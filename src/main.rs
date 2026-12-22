@@ -2049,7 +2049,7 @@ fn seed_transcript(s: &mut State, mode: Mode, slice: transcript::Slice) {
     s.conn = daemon::Conn::Connected;
     s.slice = slice;
     s.transcript = match slice {
-        transcript::Slice::Tail => transcript::seed_tail(),
+        transcript::Slice::Tail | transcript::Slice::Dock => transcript::seed_tail(),
         transcript::Slice::Top => transcript::seed_top(),
         transcript::Slice::Work | transcript::Slice::Live => transcript::seed_work(),
     };
