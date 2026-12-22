@@ -470,12 +470,29 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
         "providers.list" => json!({
             "providers": AGENT_KINDS.iter().map(|k| provider_status(k)).collect::<Vec<_>>(),
         }),
+        // AccountSummary shape at b482d8f: projects/managed/
+        // can_sign_out are required; missing them crashes the
+        // Accounts pane. Claude + Codex signed in (the R4
+        // accounts reference), the rest need sign-in.
         "providers.accounts.list" => json!({
-            "accounts": AGENT_KINDS.iter().map(|k| json!({
-                "provider": {"kind": k, "instance": "default"},
-                "name": provider_status(k)["display_name"],
-                "status": "signed_in", "is_default": true,
-            })).collect::<Vec<_>>(),
+            "accounts": AGENT_KINDS.iter().map(|k| {
+                let signed_in = matches!(*k, "claude-code" | "codex");
+                json!({
+                    "provider": {"kind": k, "instance": "default"},
+                    "name": provider_status(k)["display_name"],
+                    "status": if signed_in { "signed_in" } else { "needs_sign_in" },
+                    "is_default": true,
+                    "identity": if *k == "claude-code" {
+                        json!({"plan": "Max"})
+                    } else if *k == "codex" {
+                        json!({"plan": "Plus"})
+                    } else {
+                        json!({})
+                    },
+                    "projects": [], "managed": false,
+                    "can_sign_out": signed_in, "terminal": true,
+                })
+            }).collect::<Vec<_>>(),
         }),
         // The result is one ProviderStatus for the requested
         // account's kind, not a {models, efforts} wrapper.

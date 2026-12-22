@@ -108,7 +108,7 @@ async function shot(app: App, theme: string, scene: string) {
   await cleanFrame(app, theme)
   // Park on the titlebar centre-left, over no row: hover paint
   // must not enter the reference.
-  await app.mouse.move({ x: 500, y: 23 })
+  await app.mouse.move({ x: 700, y: 23 })
   await sleep(1500)
   const dir = path.join(out, 'r4', 'reference-b482d8f')
   mkdirSync(dir, { recursive: true })
