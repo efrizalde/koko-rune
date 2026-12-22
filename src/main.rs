@@ -18,9 +18,11 @@
 //! model chips; the model chip opens the 482x404 agent+model+
 //! effort picker popover (rail 152 + pane 328, v1 ModelPicker).
 //! Scenes `composer-typed{,-dark}` / `picker-open{,-dark}` seed
-//! that surface. Catalog is the seeded v1 reference catalog;
-//! daemon providers.list wiring is a later slice, and send
-//! records locally until the thread-send RPC slice lands.
+//! that surface. Live, the picker catalog is the daemon's
+//! `providers.list` (seeded reference catalog until it
+//! answers), send is `threads.create`/`threads.send` with
+//! busy/error settle, and attachments upload via
+//! `POST /assets` before they can send.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -218,6 +220,8 @@ struct Thread {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Project {
+    /// Daemon project id; empty for seed rows.
+    id: String,
     name: String,
     threads: Vec<Thread>,
     archived: bool,
@@ -291,7 +295,8 @@ const SEED_RECENTS: &[SeedThread] = &[
 /// Flat thread index of the seeded selection.
 const SELECTED: usize = 2;
 
-/// Picker rail agents, v1 reference order (Favorites sits above).
+/// Seeded picker rail agents, v1 reference order (Favorites
+/// sits above); the live rail is `providers.list` order.
 const AGENTS: [&str; 8] = [
     "Codex",
     "Claude Code",
@@ -345,33 +350,330 @@ const PERMISSION_MODES: [(&str, &str, &str); 4] = [
     ),
 ];
 
-fn models_for(agent: usize) -> &'static [(&'static str, &'static str)] {
-    if agent == 0 { &CODEX_MODELS } else { &[] }
+/// Harness kinds behind the seeded rail, same order
+/// (v1 `ProviderKind` / `PROVIDER_DISPLAY_NAME`).
+const AGENT_KINDS: [&str; 8] = [
+    "codex",
+    "claude-code",
+    "opencode",
+    "pi",
+    "omp",
+    "cursor",
+    "antigravity",
+    "grok-build",
+];
+
+/// Permission mode wire words behind PERMISSION_MODES
+/// (v1 `PermissionMode`).
+const PERMISSION_WIRE: [&str; 4] = ["supervised", "accept-edits", "auto", "full-access"];
+
+/// Rail length: live catalog when it answered, else seeded.
+fn agent_count(s: &State) -> usize {
+    if s.catalog.is_empty() {
+        AGENTS.len()
+    } else {
+        s.catalog.len()
+    }
 }
 
-/// Send gate: non-empty draft or at least one attachment.
+/// Rail display name for an agent index.
+fn agent_name(s: &State, agent: usize) -> &str {
+    if s.catalog.is_empty() {
+        AGENTS.get(agent).copied().unwrap_or("Agent")
+    } else {
+        s.catalog
+            .get(agent)
+            .map_or("Agent", |row| row.display_name.as_str())
+    }
+}
+
+/// Harness kind for an agent index (send target).
+fn agent_kind(s: &State, agent: usize) -> &str {
+    if s.catalog.is_empty() {
+        AGENT_KINDS.get(agent).copied().unwrap_or("claude-code")
+    } else {
+        s.catalog
+            .get(agent)
+            .map_or("claude-code", |row| row.kind.as_str())
+    }
+}
+
+/// Account instance for an agent: first configured, else the
+/// CLI account (`default`, v1 `ProviderInstance`).
+fn agent_instance(s: &State, agent: usize) -> String {
+    s.catalog
+        .get(agent)
+        .and_then(|row| row.instances.first())
+        .cloned()
+        .unwrap_or_else(|| "default".to_owned())
+}
+
+/// One picker model row: selector, display name, description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModelChoice {
+    id: String,
+    name: String,
+    desc: String,
+    efforts: Vec<String>,
+    default_effort: Option<String>,
+}
+
+/// Models for an agent: live catalog rows, else the seeded
+/// Codex reference catalog (other seeded agents: none).
+fn models_for(s: &State, agent: usize) -> Vec<ModelChoice> {
+    if let Some(row) = s.catalog.get(agent) {
+        return row
+            .models
+            .iter()
+            .map(|m| ModelChoice {
+                id: m.id.clone(),
+                name: m.display_name.clone(),
+                desc: m.description.clone(),
+                efforts: if m.efforts.is_empty() {
+                    row.supported_efforts.clone()
+                } else {
+                    m.efforts.clone()
+                },
+                default_effort: m.default_effort.clone(),
+            })
+            .collect();
+    }
+    if s.catalog.is_empty() && agent == 0 {
+        return CODEX_MODELS
+            .iter()
+            .map(|(name, desc)| ModelChoice {
+                id: (*name).to_owned(),
+                name: (*name).to_owned(),
+                desc: (*desc).to_owned(),
+                efforts: EFFORTS.iter().map(|e| e.to_lowercase()).collect(),
+                default_effort: None,
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+/// Effort display label for a wire value (`xhigh` = XHigh).
+fn effort_label(wire: &str) -> String {
+    match wire {
+        "xhigh" => "XHigh".to_owned(),
+        other => {
+            let mut chars = other.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().collect::<String>() + chars.as_str()
+            })
+        }
+    }
+}
+
+/// Send gate: not busy, every attachment uploaded, and a
+/// non-empty draft or at least one ready attachment.
 fn can_send(s: &State) -> bool {
-    !s.draft.text.trim().is_empty() || !s.attachments.is_empty()
+    !s.send_busy
+        && s.attachments
+            .iter()
+            .all(|a| matches!(a.state, AttachState::Ready { .. }))
+        && (!s.draft.text.trim().is_empty() || !s.attachments.is_empty())
 }
 
-/// Records the send locally and clears the draft, like v1's
-/// composer clearing on submit. Daemon delivery is not claimed.
+/// Selected thread id, when the selection is a live row.
+fn selected_thread_id(s: &State) -> String {
+    s.projects
+        .iter()
+        .flat_map(|p| p.threads.iter())
+        .chain(s.recents.iter())
+        .nth(s.selected)
+        .map_or_else(String::new, |t| t.id.clone())
+}
+
+/// Composer send: `threads.send` into the open/selected
+/// thread, else `threads.create` (free chat from the new-chat
+/// surface). Busy until the daemon settles it; the draft and
+/// chips clear only on success, an error keeps both and
+/// names itself. No client = not sent, said plainly.
 fn send(s: &mut State) {
     if !can_send(s) {
         return;
     }
-    let text = std::mem::take(&mut s.draft.text);
-    s.draft = TextEdit::default();
-    s.attachments.clear();
-    s.sent.push(text);
+    let thread_id = if s.new_chat {
+        String::new()
+    } else if s.open_thread.is_empty() {
+        selected_thread_id(s)
+    } else {
+        s.open_thread.clone()
+    };
+    let req = daemon::SendRequest {
+        thread_id: (!thread_id.is_empty()).then_some(thread_id),
+        project_id: None,
+        provider_kind: agent_kind(s, s.agent).to_owned(),
+        provider_instance: agent_instance(s, s.agent),
+        model: s.model_id.clone(),
+        effort: s.effort.clone(),
+        permission_mode: Some(PERMISSION_WIRE[s.permission].to_owned()),
+        text: s.draft.text.trim().to_owned(),
+        attachments: s
+            .attachments
+            .iter()
+            .filter_map(|a| match &a.state {
+                AttachState::Ready {
+                    asset_id,
+                    media_type,
+                    size,
+                } => Some(daemon::AttachmentPart {
+                    asset_id: asset_id.clone(),
+                    name: a.name.clone(),
+                    media_type: media_type.clone(),
+                    size: *size,
+                }),
+                AttachState::Uploading | AttachState::Failed(_) => None,
+            })
+            .collect(),
+    };
+    let Some(client) = &s.client else {
+        s.send_error = Some("Not connected to kokod — message not sent.".to_owned());
+        return;
+    };
+    if client
+        .commands
+        .send(daemon::Command::Send(Box::new(req)))
+        .is_err()
+    {
+        s.client = None;
+        s.conn = daemon::Conn::Unavailable {
+            reason: "daemon client stopped".to_owned(),
+        };
+        s.send_error = Some("Daemon client stopped — message not sent.".to_owned());
+        return;
+    }
+    s.send_busy = true;
+    s.send_error = None;
+    s.send_text = s.draft.text.trim().to_owned();
+    s.send_keys = s.attachments.iter().map(|a| a.key).collect();
 }
 
-/// One composer attachment chip (seeded / added locally until
-/// the upload slice wires daemon assets).
+/// Attachment chip state: uploading until `POST /assets`
+/// settles it ready (sendable) or failed (named, removable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AttachState {
+    Uploading,
+    Ready {
+        asset_id: String,
+        media_type: String,
+        size: u64,
+    },
+    Failed(String),
+}
+
+/// One composer attachment chip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Attachment {
+    /// Upload key the settle event names.
+    key: u64,
     name: String,
     image: bool,
+    state: AttachState,
+}
+
+/// MIME type by extension (v1 `uploadMediaType` fallback).
+fn media_type_for(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or_default().to_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        // `.jfif` is JPEG whatever the platform reports (v1).
+        "jpg" | "jpeg" | "jfif" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        // Unambiguous audio names (v1 AUDIO_MEDIA_TYPES).
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" | "opus" => "audio/ogg",
+        "md" => "text/markdown",
+        "txt" => "text/plain",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+/// v1 attachment size cap (`MAX_ATTACHMENT_BYTES`).
+const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Attaches picked/dropped files: read bytes (cap-checked),
+/// then upload. A read failure is a failed chip, named.
+fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
+    for path in files {
+        let name = path.file_name().map_or_else(
+            || "attachment".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
+                let key = s.next_attach_key;
+                s.next_attach_key += 1;
+                s.attachments.push(Attachment {
+                    key,
+                    name,
+                    image: false,
+                    state: AttachState::Failed("File is larger than 25 MB.".to_owned()),
+                });
+            }
+            _ => match std::fs::read(path) {
+                Ok(bytes) => attach_bytes(s, name, bytes),
+                Err(err) => {
+                    let key = s.next_attach_key;
+                    s.next_attach_key += 1;
+                    s.attachments.push(Attachment {
+                        key,
+                        name,
+                        image: false,
+                        state: AttachState::Failed(format!("Could not read file: {err}")),
+                    });
+                }
+            },
+        }
+    }
+}
+
+/// Attaches file bytes: chip appears uploading, bytes go to
+/// `POST /assets` through the daemon client.
+fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
+    let media_type = media_type_for(&name).to_owned();
+    let key = s.next_attach_key;
+    s.next_attach_key += 1;
+    let image = media_type.starts_with("image/");
+    let Some(client) = &s.client else {
+        s.attachments.push(Attachment {
+            key,
+            name,
+            image,
+            state: AttachState::Failed("Not connected to kokod.".to_owned()),
+        });
+        return;
+    };
+    let req = daemon::UploadRequest {
+        key,
+        name: name.clone(),
+        media_type,
+        bytes,
+    };
+    let queued = client
+        .commands
+        .send(daemon::Command::Upload(Box::new(req)))
+        .is_ok();
+    s.attachments.push(Attachment {
+        key,
+        name,
+        image,
+        state: if queued {
+            AttachState::Uploading
+        } else {
+            AttachState::Failed("Daemon client stopped.".to_owned())
+        },
+    });
 }
 
 struct State {
@@ -401,12 +703,27 @@ struct State {
     // R2 composer.
     draft: TextEdit,
     attachments: Vec<Attachment>,
-    /// Index into AGENTS; v1 fresh-install default is Claude Code.
+    next_attach_key: u64,
+    /// Live `providers.list` catalog; empty = seeded rail.
+    catalog: Vec<daemon::ProviderRow>,
+    /// Ask the client for a force-refresh on the next poll.
+    pending_catalog_refresh: bool,
+    /// A send is in flight until its settle event.
+    send_busy: bool,
+    /// Text/chips the in-flight send carries; typing or
+    /// attaching while busy is the next draft, not this one.
+    send_text: String,
+    send_keys: Vec<u64>,
+    /// Last send/attach failure line, painted over the pill.
+    send_error: Option<String>,
+    /// Index into the rail; v1 fresh-install default is Claude Code.
     agent: usize,
     /// Picked model display name; None = agent default.
     model: Option<String>,
-    /// Picked effort step; None = model default (chip hidden).
-    effort: Option<&'static str>,
+    /// Picked model selector for `threads.create`.
+    model_id: Option<String>,
+    /// Picked effort wire value; None = model default.
+    effort: Option<String>,
     /// Index into PERMISSION_MODES.
     permission: usize,
     picker_open: bool,
@@ -416,7 +733,7 @@ struct State {
     perm_open: bool,
     /// New-chat surface (Free chat headline + centred composer).
     new_chat: bool,
-    /// Locally recorded sends (daemon thread-send is a later slice).
+    /// Sends the daemon settled ok (draft text, in order).
     sent: Vec<String>,
 }
 
@@ -428,6 +745,7 @@ impl Default for State {
             projects: SEED_PROJECTS
                 .iter()
                 .map(|p| Project {
+                    id: String::new(),
                     name: p.name.to_owned(),
                     threads: p.threads.iter().map(Thread::from).collect(),
                     archived: p.archived,
@@ -449,8 +767,16 @@ impl Default for State {
             pending_open: None,
             draft: TextEdit::default(),
             attachments: Vec::new(),
+            next_attach_key: 1,
+            catalog: Vec::new(),
+            pending_catalog_refresh: false,
+            send_busy: false,
+            send_text: String::new(),
+            send_keys: Vec::new(),
+            send_error: None,
             agent: 1,
             model: None,
+            model_id: None,
             effort: None,
             permission: 0,
             picker_open: false,
@@ -485,6 +811,79 @@ impl State {
                 self.last_seq = self.last_seq.max(seq);
                 self.events_seen += 1;
             }
+            daemon::Event::Providers(rows) => {
+                // Keep the picked agent across the seeded→live
+                // swap by harness kind.
+                let kind = agent_kind(self, self.agent).to_owned();
+                let picker_kind = agent_kind(self, self.picker_agent).to_owned();
+                let was_favorites = self.picker_agent >= agent_count(self);
+                self.catalog = rows;
+                if self
+                    .send_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("Providers failed"))
+                {
+                    self.send_error = None;
+                }
+                let index_of = |kind: &str, fallback: usize| {
+                    self.catalog
+                        .iter()
+                        .position(|row| row.kind == kind)
+                        .unwrap_or_else(|| fallback.min(self.catalog.len().saturating_sub(1)))
+                };
+                if !self.catalog.is_empty() {
+                    self.agent = index_of(&kind, self.agent);
+                    self.picker_agent = if was_favorites {
+                        self.catalog.len()
+                    } else {
+                        index_of(&picker_kind, self.picker_agent)
+                    };
+                }
+            }
+            daemon::Event::ProvidersFailed(reason) => {
+                // Seeded catalog stands, failure named.
+                self.send_error = Some(format!("Providers failed: {reason}"));
+            }
+            daemon::Event::SendSettled(result) => {
+                self.send_busy = false;
+                match result {
+                    Ok(outcome) => {
+                        self.sent.push(std::mem::take(&mut self.send_text));
+                        // Typing while busy is the next draft.
+                        if self.draft.text.trim() == self.sent.last().map_or("", String::as_str) {
+                            self.draft = TextEdit::default();
+                        }
+                        let sent_keys = std::mem::take(&mut self.send_keys);
+                        self.attachments.retain(|a| !sent_keys.contains(&a.key));
+                        self.send_error = None;
+                        self.new_chat = false;
+                        if outcome.thread_id != self.open_thread {
+                            self.open_thread = outcome.thread_id.clone();
+                            self.pending_open = Some(outcome.thread_id);
+                            self.transcript.clear();
+                        }
+                    }
+                    Err(reason) => {
+                        self.send_error = Some(format!("Send failed: {reason}"));
+                    }
+                }
+            }
+            daemon::Event::UploadSettled { key, result } => {
+                if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
+                    att.state = match result {
+                        Ok(asset) => AttachState::Ready {
+                            asset_id: asset.id,
+                            media_type: if asset.media_type.is_empty() {
+                                media_type_for(&att.name).to_owned()
+                            } else {
+                                asset.media_type
+                            },
+                            size: asset.size,
+                        },
+                        Err(reason) => AttachState::Failed(reason),
+                    };
+                }
+            }
         }
     }
 
@@ -509,6 +908,7 @@ impl State {
             .projects
             .iter()
             .map(|p| Project {
+                id: p.id.clone(),
                 name: p.name.clone(),
                 threads: lists
                     .threads
@@ -1244,9 +1644,22 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                 .border(1.0, t.wash(0.07))
                 .child(icon(if att.image { &IMAGE } else { &FILE }, 14.0).color(hue(0x005B_8DEF)))
                 .child(
-                    label(&att.name, 13.0, 400.0, t.dim(0.9))
-                        .shrink()
-                        .truncate(),
+                    label(
+                        &match &att.state {
+                            AttachState::Ready { .. } => att.name.clone(),
+                            AttachState::Uploading => format!("{} · uploading", att.name),
+                            AttachState::Failed(_) => format!("{} · failed", att.name),
+                        },
+                        13.0,
+                        400.0,
+                        if matches!(att.state, AttachState::Failed(_)) {
+                            t.red
+                        } else {
+                            t.dim(0.9)
+                        },
+                    )
+                    .shrink()
+                    .truncate(),
                 )
                 .child(
                     el().key(format!("attachment-{i}-remove"))
@@ -1290,6 +1703,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     let ready = can_send(s);
     let mut pill = col()
         .key("composer-pill")
+        .on_drop_files(|s: &mut State, files, _| attach_paths(s, files))
         .w_full()
         .padding(7.0)
         .radius(14.0)
@@ -1314,11 +1728,17 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                     .center()
                     .hover(t.wash(0.05))
                     .press_fill(t.wash(0.08))
-                    .on_press(|s: &mut State| {
-                        let n = s.attachments.len() + 1;
-                        s.attachments.push(Attachment {
-                            name: format!("attachment-{n}.png"),
-                            image: true,
+                    .on_press(|_: &mut State, tx: &mut Tx| {
+                        let options = rune::FileDialogOptions {
+                            title: "Add attachment".into(),
+                            ..Default::default()
+                        };
+                        tx.open_files(options, |s: &mut State, result, _| match result {
+                            Ok(Some(files)) => attach_paths(s, &files),
+                            Ok(None) => {}
+                            Err(err) => {
+                                s.send_error = Some(format!("File picker failed: {err}"));
+                            }
                         });
                     })
                     .child(icon(&PLUS, 16.0).color(hue(0x005B_8DEF))),
@@ -1327,7 +1747,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .child(
                 el().key("send")
                     .role("button")
-                    .label("Send")
+                    .label(if s.send_busy { "Sending" } else { "Send" })
                     .size(30.0, 30.0)
                     .radius(15.0)
                     .center()
@@ -1364,7 +1784,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 s.picker_open = false;
             },
         ));
-    let model_label = s.model.as_deref().unwrap_or(AGENTS[s.agent]);
+    let model_label = s.model.as_deref().unwrap_or_else(|| agent_name(s, s.agent));
     let mut model_chip = row()
         .key("model-chip")
         .role("button")
@@ -1387,12 +1807,21 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 .shrink()
                 .truncate(),
         );
-    if let Some(effort) = s.effort {
-        model_chip =
-            model_chip.child(label(effort, 13.0, 500.0, hue(0x000E_7C86)).key("effort-chip"));
+    if let Some(effort) = &s.effort {
+        model_chip = model_chip
+            .child(label(&effort_label(effort), 13.0, 500.0, hue(0x000E_7C86)).key("effort-chip"));
     }
     tab = tab.child(model_chip.child(icon(&CHEV_D, 11.0).color(hue(0x003B_82F6))));
-    col().key("composer").w_full().child(pill).child(
+    let mut composer_col = col().key("composer").w_full();
+    if let Some(error) = &s.send_error {
+        composer_col = composer_col.child(
+            label(error, 12.5, 400.0, t.red)
+                .key("send-error")
+                .pl(14.0)
+                .pb(6.0),
+        );
+    }
+    composer_col.child(pill).child(
         row()
             .key("composer-strip")
             .h(35.0)
@@ -1423,7 +1852,7 @@ fn kbd(text: &str, t: Tokens) -> El {
 /// Model picker popover: v1 geometry 482x404 (rail 152 + pane
 /// 328 + border), anchored end above the footer tab.
 fn model_picker(s: &State, t: Tokens) -> El {
-    let favorites = s.picker_agent >= AGENTS.len();
+    let favorites = s.picker_agent >= agent_count(s);
     let viewed = if favorites { s.agent } else { s.picker_agent };
     let mut rail = col()
         .key("picker-rail")
@@ -1448,18 +1877,19 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     Color::TRANSPARENT
                 })
                 .hover(t.wash(0.05))
-                .on_press(|s: &mut State| s.picker_agent = AGENTS.len())
+                .on_press(|s: &mut State| s.picker_agent = agent_count(s))
                 .child(icon(&STAR, 14.0).color(t.dim(0.65)))
                 .child(label("Favorites", 13.0, 500.0, t.dim(0.55))),
         )
         .child(el().h(1.0).mx(6.0).fill(t.wash(0.07)));
-    for (i, name) in AGENTS.iter().enumerate() {
+    for i in 0..agent_count(s) {
+        let name = agent_name(s, i);
         let selected = !favorites && i == s.picker_agent;
         rail = rail.child(
             row()
                 .key(format!("picker-agent-{i}"))
                 .role("button")
-                .label((*name).to_owned())
+                .label(name.to_owned())
                 .h(30.0)
                 .items_center()
                 .gap(8.0)
@@ -1512,7 +1942,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
         .min_h(0.0);
     if favorites {
         let note = match &s.model {
-            Some(model) => format!("{model} · {}", AGENTS[s.agent]),
+            Some(model) => format!("{model} · {}", agent_name(s, s.agent)),
             None => "No favorites yet".to_owned(),
         };
         list = list.child(
@@ -1536,21 +1966,23 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .on_press(move |s: &mut State| {
                     s.agent = viewed;
                     s.model = None;
+                    s.model_id = None;
                     s.picker_open = false;
                 })
                 .child(label("Agent default", 13.5, 400.0, t.dim(0.9))),
         );
         let mut shown = 0;
-        for (i, (name, desc)) in models_for(viewed).iter().enumerate() {
-            if !query.is_empty() && !name.to_lowercase().contains(&query) {
+        for (i, choice) in models_for(s, viewed).into_iter().enumerate() {
+            if !query.is_empty() && !choice.name.to_lowercase().contains(&query) {
                 continue;
             }
             shown += 1;
+            let picked = choice.clone();
             list = list.child(
                 row()
                     .key(format!("picker-model-{i}"))
                     .role("button")
-                    .label((*name).to_owned())
+                    .label(choice.name.clone())
                     .h(43.0)
                     .items_center()
                     .gap(8.0)
@@ -1561,9 +1993,13 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     .hover(t.wash(0.05))
                     .on_press(move |s: &mut State| {
                         s.agent = viewed;
-                        s.model = Some((*name).to_owned());
+                        s.model = Some(picked.name.clone());
+                        s.model_id = Some(picked.id.clone());
                         if s.effort.is_none() {
-                            s.effort = Some(EFFORTS[0]);
+                            s.effort = picked
+                                .default_effort
+                                .clone()
+                                .or_else(|| picked.efforts.first().cloned());
                         }
                         s.picker_open = false;
                     })
@@ -1571,8 +2007,8 @@ fn model_picker(s: &State, t: Tokens) -> El {
                         col()
                             .grow(1.0)
                             .shrink()
-                            .child(label(name, 13.5, 400.0, t.text).truncate())
-                            .child(label(desc, 12.5, 400.0, t.dim(0.45)).truncate()),
+                            .child(label(&choice.name, 13.5, 400.0, t.text).truncate())
+                            .child(label(&choice.desc, 12.5, 400.0, t.dim(0.45)).truncate()),
                     )
                     .child(kbd("Ctrl", t))
                     .child(kbd(&format!("{}", i + 1), t))
@@ -1588,9 +2024,26 @@ fn model_picker(s: &State, t: Tokens) -> El {
             );
         }
     }
+    // Slider steps: the viewed agent's picked (or first)
+    // model efforts when the catalog names them, else the
+    // seeded six. Geometry spreads steps across the track;
+    // six steps reproduce the reference positions.
+    let steps: Vec<String> = {
+        let choices = models_for(s, viewed);
+        let chosen = s
+            .model_id
+            .as_ref()
+            .and_then(|id| choices.iter().find(|c| &c.id == id))
+            .or_else(|| choices.first());
+        match chosen {
+            Some(choice) if !choice.efforts.is_empty() => choice.efforts.clone(),
+            _ => EFFORTS.iter().map(|e| e.to_lowercase()).collect(),
+        }
+    };
     let effort_idx = s
         .effort
-        .and_then(|e| EFFORTS.iter().position(|x| *x == e))
+        .as_ref()
+        .and_then(|e| steps.iter().position(|x| x == e))
         .unwrap_or(0);
     let mut slider = row()
         .key("effort-slider")
@@ -1599,16 +2052,24 @@ fn model_picker(s: &State, t: Tokens) -> El {
         .items_center()
         .radius(16.0)
         .fill(t.wash(0.08));
-    for (i, step) in EFFORTS.iter().enumerate() {
+    let step_span = if steps.len() > 1 {
+        286.0 / f32::from(u16::try_from(steps.len() - 1).unwrap_or(u16::MAX))
+    } else {
+        0.0
+    };
+    for (i, step) in steps.into_iter().enumerate() {
         let thumb = i == effort_idx;
         slider = slider.child(
             el().key(format!("effort-step-{i}"))
                 .role("button")
-                .label((*step).to_owned())
+                .label(effort_label(&step))
                 .size(32.0, 32.0)
                 .center()
-                .absolute([0.0, 57.2, 114.4, 171.6, 228.8, 286.0][i], 0.0)
-                .on_press(move |s: &mut State| s.effort = Some(EFFORTS[i]))
+                .absolute(
+                    step_span * f32::from(u16::try_from(i).unwrap_or(u16::MAX)),
+                    0.0,
+                )
+                .on_press(move |s: &mut State| s.effort = Some(step.clone()))
                 .child(if thumb {
                     el().size(26.0, 26.0)
                         .radius(13.0)
@@ -1653,7 +2114,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                                     if favorites {
                                         "Search favorites".to_owned()
                                     } else {
-                                        format!("Search {} models", AGENTS[viewed])
+                                        format!("Search {} models", agent_name(s, viewed))
                                     },
                                     t.dim(0.5),
                                 )
@@ -1672,6 +2133,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                         .hover(t.wash(0.05))
                         .on_press(|s: &mut State| {
                             s.picker_search = TextEdit::default();
+                            s.pending_catalog_refresh = true;
                         })
                         .child(icon(&REFRESH, 14.0).color(t.dim(0.6))),
                 ),
@@ -1690,7 +2152,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     row()
                         .items_center()
                         .child(label(
-                            s.effort.unwrap_or("Default"),
+                            &s.effort
+                                .as_deref()
+                                .map_or_else(|| "Default".to_owned(), effort_label),
                             13.0,
                             500.0,
                             hue(0x000E_7C86),
@@ -1925,6 +2389,21 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     for event in events {
         s.apply(event);
     }
+    if s.pending_catalog_refresh {
+        s.pending_catalog_refresh = false;
+        if let Some(client) = &s.client
+            && client
+                .commands
+                .send(daemon::Command::RefreshProviders)
+                .is_err()
+        {
+            s.client = None;
+            s.conn = daemon::Conn::Unavailable {
+                reason: "daemon client stopped".to_owned(),
+            };
+            changed = true;
+        }
+    }
     if let Some(id) = s.pending_open.take()
         && let Some(client) = &s.client
         && client
@@ -2030,17 +2509,30 @@ fn seed_composer(s: &mut State, mode: Mode) {
     s.draft = TextEdit::new("Fix the flaky checkout test and add a regression case");
     s.attachments = vec![
         Attachment {
+            key: 1,
             name: "checkout.png".to_owned(),
             image: true,
+            state: AttachState::Ready {
+                asset_id: "seed-checkout".to_owned(),
+                media_type: "image/png".to_owned(),
+                size: 0,
+            },
         },
         Attachment {
+            key: 2,
             name: "notes.md".to_owned(),
             image: false,
+            state: AttachState::Ready {
+                asset_id: "seed-notes".to_owned(),
+                media_type: "text/markdown".to_owned(),
+                size: 0,
+            },
         },
     ];
     s.agent = 0;
     s.model = Some("GPT-6.1-Sol".to_owned());
-    s.effort = Some("Low");
+    s.model_id = Some("GPT-6.1-Sol".to_owned());
+    s.effort = Some("low".to_owned());
 }
 
 /// Seeded draft scene: new-chat Free chat scope, composer
@@ -2054,7 +2546,8 @@ fn seed_draft(s: &mut State, mode: Mode) {
     s.new_chat = true;
     s.agent = 0;
     s.model = Some("GPT-6.1-Sol".to_owned());
-    s.effort = Some("Low");
+    s.model_id = Some("GPT-6.1-Sol".to_owned());
+    s.effort = Some("low".to_owned());
 }
 
 /// Seeded picker scene: draft state, popover open on Codex
@@ -2166,21 +2659,122 @@ mod tests {
     }
 
     #[test]
-    fn composer_send_gate_and_clear() {
+    fn composer_send_gate_busy_and_settle() {
         let mut s = State::default();
         assert!(!can_send(&s), "empty draft cannot send");
         send(&mut s);
         assert!(s.sent.is_empty());
         s.draft = TextEdit::new("hello");
         assert!(can_send(&s));
+        // No client: not sent, draft kept, failure named.
+        send(&mut s);
+        assert!(s.sent.is_empty());
+        assert_eq!(s.draft.text, "hello");
+        assert!(s.send_error.is_some());
+        // Uploading attachment blocks the gate.
         s.attachments.push(Attachment {
+            key: 9,
             name: "a.png".to_owned(),
             image: true,
+            state: AttachState::Uploading,
         });
+        assert!(!can_send(&s), "uploading chip blocks send");
+        s.apply(daemon::Event::UploadSettled {
+            key: 9,
+            result: Ok(daemon::AssetRow {
+                id: "asset-1".to_owned(),
+                name: "a.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                size: 3,
+            }),
+        });
+        assert!(can_send(&s));
+        // With a client: command carries the ready asset,
+        // busy until settle, clear only on success.
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        s.new_chat = true;
         send(&mut s);
+        assert!(s.send_busy);
+        assert!(!can_send(&s), "busy blocks resend");
+        let daemon::Command::Send(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected send command");
+        };
+        assert_eq!(req.thread_id, None, "new chat creates");
+        assert_eq!(req.text, "hello");
+        assert_eq!(req.attachments.len(), 1);
+        assert_eq!(req.attachments[0].asset_id, "asset-1");
+        // Error settle: draft + chips kept, error named.
+        s.apply(daemon::Event::SendSettled(Err("thread is busy".to_owned())));
+        assert!(!s.send_busy);
+        assert_eq!(s.draft.text, "hello");
+        assert_eq!(s.attachments.len(), 1);
+        assert!(s.send_error.as_deref().unwrap().contains("thread is busy"));
+        // Success settle: clears what was sent, records it,
+        // opens the created thread. Typing/attaching while
+        // busy is the next draft and survives the settle.
+        send(&mut s);
+        s.draft = TextEdit::new("next draft");
+        s.attachments.push(Attachment {
+            key: 10,
+            name: "b.png".to_owned(),
+            image: true,
+            state: AttachState::Uploading,
+        });
+        s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
+            thread_id: "t-new".to_owned(),
+            queued: false,
+        })));
         assert_eq!(s.sent, vec!["hello".to_owned()]);
-        assert!(s.draft.text.is_empty());
-        assert!(s.attachments.is_empty());
+        assert_eq!(s.draft.text, "next draft");
+        assert_eq!(s.attachments.len(), 1);
+        assert_eq!(s.attachments[0].key, 10);
+        assert_eq!(s.open_thread, "t-new");
+        assert_eq!(s.pending_open.as_deref(), Some("t-new"));
+    }
+
+    #[test]
+    fn catalog_replaces_seeded_picker_and_keeps_agent_kind() {
+        let mut s = State::default();
+        assert_eq!(agent_name(&s, 1), "Claude Code", "seeded rail first");
+        s.apply(daemon::Event::Providers(vec![
+            daemon::ProviderRow {
+                kind: "codex".to_owned(),
+                display_name: "Codex".to_owned(),
+                available: true,
+                unavailable_reason: None,
+                supported_efforts: vec!["low".to_owned()],
+                models: vec![daemon::ModelRow {
+                    id: "gpt-x".to_owned(),
+                    display_name: "GPT-X".to_owned(),
+                    description: "live".to_owned(),
+                    efforts: vec!["low".to_owned(), "high".to_owned()],
+                    default_effort: Some("high".to_owned()),
+                    is_default: true,
+                }],
+                instances: vec!["work".to_owned()],
+            },
+            daemon::ProviderRow {
+                kind: "claude-code".to_owned(),
+                display_name: "Claude Code".to_owned(),
+                available: false,
+                unavailable_reason: Some("not installed".to_owned()),
+                supported_efforts: Vec::new(),
+                models: Vec::new(),
+                instances: Vec::new(),
+            },
+        ]));
+        assert_eq!(agent_count(&s), 2);
+        assert_eq!(s.agent, 1, "claude-code kept by kind");
+        let choices = models_for(&s, 0);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].id, "gpt-x");
+        assert_eq!(agent_instance(&s, 0), "work");
+        assert_eq!(agent_instance(&s, 1), "default");
     }
 
     #[test]
@@ -2208,7 +2802,8 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.agent, 0);
         assert_eq!(rt.state.model.as_deref(), Some("GPT-6-Astra"));
-        assert_eq!(rt.state.effort, Some("Low"));
+        assert_eq!(rt.state.model_id.as_deref(), Some("GPT-6-Astra"));
+        assert_eq!(rt.state.effort.as_deref(), Some("low"));
         assert!(!rt.state.picker_open);
         // Permission chip opens its menu; picking Full access commits.
         let (cx, cy) = rt.find("permission-chip").expect("permission chip");
@@ -2222,21 +2817,22 @@ mod tests {
         rt.frame(3.0 / 60.0);
         assert_eq!(rt.state.permission, 3);
         assert!(!rt.state.perm_open);
-        // Add attachment, then send clears draft + attachments.
+        // Add button opens the native picker; no fake chip.
         rt.state.draft = TextEdit::new("ship it");
         rt.frame(4.0 / 60.0);
         let (ax, ay) = rt.find("composer-add").expect("add button");
         rt.pointer_down(ax, ay);
         rt.pointer_up(ax, ay);
         rt.frame(5.0 / 60.0);
-        assert_eq!(rt.state.attachments.len(), 1);
-        assert!(rt.find("attachments").is_some(), "attachments row paints");
+        assert!(rt.state.attachments.is_empty());
+        assert!(rt.file_dialog().is_some(), "picker opened");
+        // Send without a client: draft kept, nothing recorded.
         let (sx, sy) = rt.find("send").expect("send button");
         rt.pointer_down(sx, sy);
         rt.pointer_up(sx, sy);
         rt.frame(6.0 / 60.0);
-        assert_eq!(rt.state.sent, vec!["ship it".to_owned()]);
-        assert!(rt.state.attachments.is_empty());
+        assert!(rt.state.sent.is_empty());
+        assert_eq!(rt.state.draft.text, "ship it");
     }
 
     #[test]
