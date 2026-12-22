@@ -15,7 +15,11 @@
   per surface, never inflated. No release-ready claim without
   verified Windows exe + device test.
 - Windows deliverable: double-click single exe, no terminal/env;
-  unsigned installer, SmartScreen stated; kokod required for data.
+  unsigned installer, SmartScreen stated; kokod bundled
+  (embedded sidecar, own KokoRune data dir/port/token,
+  auto-started; docs/bundled-kokod.md), remote
+  `KOKO_URL`+`KOKO_TOKEN` override only. Never v1's
+  `~/.koko`/4173.
 - rust-anything (most important, Grope): v1 original is judge.
   Record behaviour first, port piece by piece, diff/gate proof
   before any unit is done. For UI units the recording is the

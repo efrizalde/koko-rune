@@ -2,8 +2,10 @@
 //! initial lists, event subscription, heartbeat, reconnect backoff.
 //!
 //! Wire behaviour mirrors the v2 `koko-client` (which mirrors v1):
-//! `KOKO_URL`/`KOKO_TOKEN` env pair wins, else `~/.koko/daemon.token`
-//! with `daemon.listen` over `daemon.port` (default port 4173);
+//! `KOKO_URL`/`KOKO_TOKEN` env pair wins (remote override),
+//! else our own bundled-kokod data dir (`crate::bundle`:
+//! `KokoRune/data`, never v1's `~/.koko`) `daemon.token` with
+//! `daemon.listen` over `daemon.port`;
 //! Bearer auth at the WS upgrade; `daemon.info` protocol-version
 //! probe, `projects.list` + `threads.list`, then
 //! `events.subscribe(after_seq = head_seq)`. There is no separate
@@ -28,7 +30,9 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
-/// Default daemon port (v1/v2 discovery).
+/// Default port for a bare remote host spelling. The bundled
+/// daemon never uses it: it binds port 0 (OS-chosen), so a
+/// running v1 on 4173 never clashes with this app.
 pub const DEFAULT_PORT: u16 = 4173;
 /// Wire protocol version this client speaks (`daemon.info` probe).
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -205,27 +209,9 @@ struct Endpoint {
     token: String,
 }
 
-/// The default data dir: `~/.koko` on every OS.
+/// Our own bundled-kokod data dir (see `crate::bundle`).
 fn default_data_dir() -> PathBuf {
-    home_dir(std::env::var_os("HOME"), std::env::var_os("USERPROFILE")).join(".koko")
-}
-
-/// Blank/padded `HOME` is no home; Windows shells often name the
-/// profile only in `USERPROFILE` (v2 discovery semantics).
-fn home_dir(home: Option<std::ffi::OsString>, userprofile: Option<std::ffi::OsString>) -> PathBuf {
-    fn usable(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
-        let raw = raw?;
-        match raw.to_str() {
-            Some(text) => {
-                let text = text.trim();
-                (!text.is_empty()).then(|| PathBuf::from(text))
-            }
-            None => Some(PathBuf::from(raw)),
-        }
-    }
-    usable(home)
-        .or_else(|| usable(userprofile))
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::bundle::data_dir()
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -254,8 +240,12 @@ fn resolve_with(
         }
     }
     let dir = data_dir.map_or_else(default_data_dir, Path::to_path_buf);
-    let token = read_trimmed(&dir.join("daemon.token"))
-        .ok_or_else(|| format!("no daemon.token in {} (is kokod running?)", dir.display()))?;
+    let token = read_trimmed(&dir.join("daemon.token")).ok_or_else(|| {
+        format!(
+            "no daemon.token in {} (bundled kokod not running?)",
+            dir.display()
+        )
+    })?;
     let ws_url = match (
         read_trimmed(&dir.join("daemon.listen")),
         read_trimmed(&dir.join("daemon.port")),
@@ -264,7 +254,7 @@ fn resolve_with(
             let ws_url = normalize_ws_url(&listen);
             if !usable_authority(&ws_url) {
                 return Err(format!(
-                    "invalid daemon.listen in {} (is kokod running?)",
+                    "invalid daemon.listen in {} (bundled kokod not running?)",
                     dir.display()
                 ));
             }
@@ -281,7 +271,7 @@ fn resolve_with(
                 .filter(|port| *port != 0)
                 .ok_or_else(|| {
                     format!(
-                        "invalid daemon.port in {} (is kokod running?)",
+                        "invalid daemon.port in {} (bundled kokod not running?)",
                         dir.display()
                     )
                 })?;
@@ -289,7 +279,7 @@ fn resolve_with(
         }
         (None, None) => {
             return Err(format!(
-                "no daemon.port in {} (is kokod running?)",
+                "no daemon.port in {} (bundled kokod not running?)",
                 dir.display()
             ));
         }
@@ -1078,23 +1068,6 @@ mod tests {
             let err = resolve_with(None, None, Some(&dir.0)).unwrap_err();
             assert!(err.contains("invalid daemon.port"), "{port}: {err}");
         }
-    }
-
-    #[test]
-    fn home_dir_blank_home_falls_to_userprofile() {
-        use std::ffi::OsString;
-        let os = |s: &str| Some(OsString::from(s));
-        assert_eq!(
-            home_dir(os("/home/grope"), os("C:\\Users\\grope")),
-            PathBuf::from("/home/grope")
-        );
-        for home in [None, os(""), os("   ")] {
-            assert_eq!(
-                home_dir(home, os("C:\\Users\\grope")),
-                PathBuf::from("C:\\Users\\grope")
-            );
-        }
-        assert_eq!(home_dir(None, None), PathBuf::from("."));
     }
 
     #[test]

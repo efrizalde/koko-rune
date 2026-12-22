@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod bundle;
 mod daemon;
 mod transcript;
 
@@ -2066,6 +2067,27 @@ fn seed_picker(s: &mut State, mode: Mode) {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--check-bundle") {
+        std::process::exit(bundle::check_bundle());
+    }
+    // Bundled kokod auto-start (src/bundle.rs): a different
+    // app from v1, own data dir/port/token, no external
+    // daemon or env needed. Seeded snap runs never spawn it.
+    // A failure still opens the UI, whose unavailable surface
+    // names the data dir; the guard kills a spawned daemon
+    // when the window closes and `rune::run` returns.
+    let _daemon = if args.iter().any(|a| a == "--snap") {
+        None
+    } else {
+        match bundle::ensure() {
+            Ok(guard) => Some(guard),
+            Err(reason) => {
+                eprintln!("bundled kokod: {reason}");
+                None
+            }
+        }
+    };
     rune::run(AppSpec::<State> {
         scenes: &[
             ("sidebar-selected", |s: &mut State| {
@@ -2145,7 +2167,7 @@ fn main() {
             include_bytes!("../assets/fonts/GeistMono-Regular.ttf"),
         ],
         families: ("Geist", "Geist Mono"),
-        ..AppSpec::new("Koko", (1280.0, 820.0), State::default, view)
+        ..AppSpec::new("Koko Rune", (1280.0, 820.0), State::default, view)
     });
 }
 

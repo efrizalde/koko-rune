@@ -132,7 +132,9 @@ which is also a rough port-weight ranking:
 | rest | ~200 | accounts, usage, skills, plugins, archive, devices, environments, subagents, coordinator, live progress, motion, drag, split, tabs, tree, windows, privacy, fork, recap |
 
 Daemon/protocol are **not** ported: kokod stays the data backend,
-same wire protocol, same `KOKO_URL`/`KOKO_TOKEN` discovery story.
+same wire protocol. Bundled as an embedded sidecar with its
+own KokoRune data dir/port/token (docs/bundled-kokod.md);
+`KOKO_URL`/`KOKO_TOKEN` remains the remote override.
 
 ## 3. Reuse vs rewrite map (v2 → Rune)
 
@@ -230,12 +232,14 @@ product and get the proven spine.
   profile, GUI subsystem (no console), Geist fonts embedded or
   shipped beside the exe — decide in R0 by measuring exe size and
   first-frame; preference is single self-contained exe like today.
-- Deliverable shape unchanged: `koko-windows-single.zip`
-  (double-click `koko.exe`, no terminal, no env vars) +
-  `koko-windows-installer.zip` (per-user Inno, no admin, silent
-  install/uninstall CI-tested). kokod must run for data (or
-  `KOKO_URL`+`KOKO_TOKEN`); unsigned → SmartScreen may warn
-  ("More info → Run anyway"). Stated in one line, every time.
+- Deliverable shape: `koko-windows-single.zip`
+  (double-click `koko-rune.exe`, kokod embedded, no terminal,
+  no env vars) + `koko-windows-installer.zip` (per-user Inno,
+  no admin, silent install/uninstall CI-tested, sibling
+  `kokod.exe` included). No external kokod needed;
+  `KOKO_URL`+`KOKO_TOKEN` is the remote override only.
+  Unsigned → SmartScreen may warn ("More info → Run anyway").
+  Stated in one line, every time.
 - `rune bundle` (portable zip / MSIX + receipts) evaluated in R5 as
   a possible Inno replacement; not adopted on faith.
 - GPU: wgpu D3D12 with WARP fallback — must verify on a GPU-less

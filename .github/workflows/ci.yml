@@ -11,6 +11,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Dev build has no fake daemon (--check-bundle fails honestly)
+        run: |
+          export KOKO_RUNE_HOME="$(mktemp -d)/KokoRune"
+          if cargo run --quiet -- --check-bundle; then
+            echo "dev build claimed a bundled kokod" >&2; exit 1
+          fi
       - name: Headless snap parity capture
         run: |
           cargo run -- --snap sidebar-selected.png --scene sidebar-selected --scale 1
@@ -32,29 +38,112 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      # Bundled kokod: v1 daemon built from the pinned rev
+      # (b482d8f, v0.3.2). Package `koko`, bin `kokod`
+      # (crates/koko/src/bin/kokod.rs -> koko_daemon::run).
+      - uses: actions/checkout@v4
+        with:
+          repository: efrizalde/koko
+          ref: b482d8f493096d9081b78b3f6c6bad2edab4e5f8
+          path: kokod-src
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "1.100.1", targets: "x86_64-pc-windows-msvc" }
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --target x86_64-pc-windows-msvc
+        with:
+          workspaces: |
+            . -> target
+            kokod-src -> kokod-src/target
+      - name: Build bundled kokod from pinned v1 rev
+        shell: pwsh
+        env:
+          # v1 pins 1.99.1 in its rust-toolchain.toml; build
+          # with this repo's toolchain instead of downloading
+          # a second one (rust-version floor is 1.89).
+          RUSTUP_TOOLCHAIN: "1.100.1"
+        run: |
+          cargo build --release --manifest-path kokod-src/Cargo.toml -p koko --bin kokod --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "kokod build failed" }
+          Get-Item kokod-src/target/x86_64-pc-windows-msvc/release/kokod.exe | Format-List Name,Length
+      - name: Build koko-rune.exe with kokod embedded
+        shell: pwsh
+        env:
+          KOKOD_BUNDLE_PATH: ${{ github.workspace }}\kokod-src\target\x86_64-pc-windows-msvc\release\kokod.exe
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "koko-rune build failed" }
       - name: Package single exe + installer
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/koko.exe dist/
-          Compress-Archive dist/koko.exe koko-windows-single.zip
+          Copy-Item target/x86_64-pc-windows-msvc/release/koko-rune.exe dist/
+          Copy-Item kokod-src/target/x86_64-pc-windows-msvc/release/kokod.exe dist/
+          # Single-exe zip: koko-rune.exe alone, kokod embedded.
+          Compress-Archive dist/koko-rune.exe koko-windows-single.zip
+          # Installer: same exe plus sibling kokod.exe sidecar.
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" scripts\koko.iss
-          Compress-Archive dist/koko-setup.exe koko-windows-installer.zip
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          Compress-Archive dist/koko-rune-setup.exe koko-windows-installer.zip
+          Get-ChildItem dist, koko-windows-single.zip, koko-windows-installer.zip | Format-Table Name,Length
           Get-FileHash koko-windows-single.zip, koko-windows-installer.zip | Format-Table
+      - name: Bundled daemon smoke (single exe alone, own dir/port)
+        shell: pwsh
+        run: |
+          function Invoke-CheckBundle($Exe, $HomeDir, $Label) {
+            $env:KOKO_RUNE_HOME = $HomeDir
+            Remove-Item Env:KOKO_URL -ErrorAction SilentlyContinue
+            Remove-Item Env:KOKO_TOKEN -ErrorAction SilentlyContinue
+            Remove-Item Env:KOKO_RUNE_KOKOD -ErrorAction SilentlyContinue
+            $out = "$env:RUNNER_TEMP\check-$Label.out"
+            $err = "$env:RUNNER_TEMP\check-$Label.err"
+            $p = Start-Process $Exe -ArgumentList '--check-bundle' -Wait -PassThru `
+              -RedirectStandardOutput $out -RedirectStandardError $err
+            $text = Get-Content $out -Raw
+            Write-Host "--- $Label (exit $($p.ExitCode)) ---"
+            Write-Host $text
+            if ($p.ExitCode -ne 0) { Get-Content $err | Write-Host; throw "$Label check-bundle exit $($p.ExitCode)" }
+            if ($text -notmatch 'check-bundle ok') { throw "$Label: no ok line" }
+            if ($text -notmatch 'payload_bytes=([1-9][0-9]*)') { throw "$Label: empty embedded payload" }
+            if ($text -notmatch 'protocol_version=1') { throw "$Label: protocol mismatch" }
+            $ports = [regex]::Matches($text, '(?m)^port=([0-9]+)$') | ForEach-Object { [int]$_.Groups[1].Value }
+            if (-not $ports) { throw "$Label: no port reported" }
+            foreach ($port in $ports) {
+              if ($port -eq 4173) { throw "$Label: daemon on v1 default port 4173" }
+            }
+            if ($text -notmatch [regex]::Escape("data_dir=$HomeDir\data")) { throw "$Label: data dir is not the own KokoRune dir" }
+            return $text
+          }
+          # 1. Single exe alone in an empty dir: payload must
+          #    extract under KOKO_RUNE_HOME\bin and auto-start.
+          $single = "$env:RUNNER_TEMP\single"
+          New-Item -ItemType Directory $single | Out-Null
+          Copy-Item dist/koko-rune.exe $single/
+          $home1 = "$env:RUNNER_TEMP\KokoRuneSingle"
+          $text = Invoke-CheckBundle "$single\koko-rune.exe" $home1 'single'
+          if ($text -notmatch 'mode=spawned-embedded') { throw "single: daemon not spawned from embedded payload" }
+          if (-not (Get-ChildItem "$home1\bin\kokod-*.exe" -ErrorAction SilentlyContinue)) { throw "single: extracted kokod missing under own bin dir" }
+          if (-not (Test-Path "$home1\data\daemon.token")) { throw "single: own daemon.token missing" }
+          # 2. Sibling sidecar layout (installer shape).
+          $home2 = "$env:RUNNER_TEMP\KokoRuneSidecar"
+          $text = Invoke-CheckBundle "$PWD\dist\koko-rune.exe" $home2 'sidecar'
+          if ($text -notmatch 'mode=spawned-sidecar') { throw "sidecar: sibling kokod not used" }
       - name: Silent install/uninstall test
         shell: pwsh
         run: |
-          $p = Start-Process dist/koko-setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait -PassThru
+          $p = Start-Process dist/koko-rune-setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "install exit $($p.ExitCode)" }
-          $exe = "$env:LOCALAPPDATA\Programs\Koko\koko.exe"
-          if (-not (Test-Path $exe)) { throw "installed exe missing" }
-          $u = Start-Process "$env:LOCALAPPDATA\Programs\Koko\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait -PassThru
+          $app = "$env:LOCALAPPDATA\Programs\KokoRune"
+          $exe = "$app\koko-rune.exe"
+          if (-not (Test-Path $exe)) { throw "installed koko-rune.exe missing" }
+          if (-not (Test-Path "$app\kokod.exe")) { throw "installed kokod.exe sidecar missing" }
+          $env:KOKO_RUNE_HOME = "$env:RUNNER_TEMP\KokoRuneInstalled"
+          $out = "$env:RUNNER_TEMP\check-installed.out"
+          $c = Start-Process $exe -ArgumentList '--check-bundle' -Wait -PassThru -RedirectStandardOutput $out
+          Get-Content $out | Write-Host
+          if ($c.ExitCode -ne 0) { throw "installed check-bundle exit $($c.ExitCode)" }
+          $u = Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "uninstall exit $($u.ExitCode)" }
-          if (Test-Path $exe) { throw "exe remains after uninstall" }
+          if (Test-Path $exe) { throw "koko-rune.exe remains after uninstall" }
+          if (Test-Path "$app\kokod.exe") { throw "kokod.exe remains after uninstall" }
       - uses: actions/upload-artifact@v4
         with:
           name: koko-windows
