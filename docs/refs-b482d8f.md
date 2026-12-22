@@ -6,8 +6,12 @@ the seeded sidebar reference from v1 `efrizalde/koko`
 gating against the pre-`b482d8f` PNGs in
 `koko-v2/parity/sidebar/reference/` (Create-coordinator rows,
 old Projects header, no mark-all-read slot — audit §0.1).
-Until the PNGs below land, scores against the old refs stay
-informational, never the R1 gate number.
+Landed 2026-12-22: `parity/sidebar/reference-b482d8f/
+selected-{light,dark}-1280x820.png` + `manifest.json`, from
+CI run 51044613614, visually inspected clean (seeded state
+exact, no intro dialog/toast/hover, Solid light+dark).
+Scores against the old refs stay informational, never the
+R1 gate number; gate against these.
 
 ## Harness
 
