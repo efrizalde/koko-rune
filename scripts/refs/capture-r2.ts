@@ -117,6 +117,10 @@ async function until(
 
 /** Dismiss the fresh-config Machines intro; fail on any error toast. */
 async function cleanFrame(app: App, theme: string) {
+  // The intro can land a beat after the seeded sidebar; give it
+  // that beat, or it covers the scene and text probes behind the
+  // scrim never match (first R2 CI run).
+  await sleep(1000)
   if ((await app.getByTestId('network-intro').count()) > 0) {
     await app.getByTestId('network-intro-later').click()
     await sleep(1000)
@@ -135,6 +139,7 @@ async function captureTranscript(theme: 'light' | 'dark') {
     // Select by row (restore timing must not decide the scene), then
     // wait for the fixture tail to paint before framing it.
     await app.getByTestId(`thread-${TRANSCRIPT_ID}`).click()
+    await cleanFrame(app, theme)
     await until(app, theme, 'transcript-tail', async () =>
       (await app.getByTestId('transcript').count()) > 0 &&
       (await app.getByText('What about metrics?').count()) > 0 &&
@@ -161,6 +166,7 @@ async function captureComposer(theme: 'light' | 'dark') {
       (await app.getByTestId('new-chat').count()) > 0 &&
       (await app.getByText('Alpha Service').count()) > 0)
     await app.getByTestId('new-chat').click()
+    await cleanFrame(app, theme)
     // Draft scene: Free-chat headline + seeded Codex model chip.
     await until(app, theme, 'draft', async () =>
       (await app.getByTestId('draft').count()) > 0 &&

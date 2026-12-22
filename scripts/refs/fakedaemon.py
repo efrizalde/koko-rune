@@ -369,6 +369,10 @@ def result(method, params, profile="full"):
                                          "instance": "default"}},
                 "account_override": False,
                 "effective_permission_mode": "supervised"}
+    if method == "threads.diff":
+        # Per-turn diff hydration on the transcript fixture;
+        # generic {} has no files list for the footer to read.
+        return {"from": "", "to": "", "files": [], "patch": ""}
     if method == "threads.search":
         return {"hits": []}
     if method == "skills.list":
