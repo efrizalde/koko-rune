@@ -385,6 +385,8 @@ pub enum Event {
         /// Parsed payload, or the daemon's error line.
         result: Result<SearchData, String>,
     },
+    /// Terminal settle/notification (`crate::terminal`).
+    Terminal(crate::terminal::In),
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -416,6 +418,8 @@ pub enum Command {
     },
     /// Run one dock fetch/write (`crate::dock_rpc`).
     Dock(Box<DockFetch>),
+    /// Run one terminal request (`crate::terminal`).
+    Terminal(Box<crate::terminal::Out>),
     /// Whole-document `settings.update` with its base.
     UpdateSettings {
         /// Edited settings document.
@@ -1224,6 +1228,9 @@ struct Client<'a> {
     /// its settle is posted as a connection-lost error
     /// instead of leaving the surface searching forever.
     search_in_flight: Option<SearchFetch>,
+    /// A terminal request is out; session end settles it
+    /// connection-lost (input line restored, never faked).
+    term_in_flight: Option<crate::terminal::Out>,
     next_id: i64,
     events: &'a Sender<Event>,
     commands: &'a Receiver<Command>,
@@ -1347,6 +1354,47 @@ impl Client<'_> {
             }
             "settings.changed" | "schedules.changed" => {
                 self.r4_dirty = true;
+            }
+            "terminal.output" => {
+                let terminal_id = str_field(params, "terminal_id").trim().to_owned();
+                if !terminal_id.is_empty() {
+                    // Base64 PTY bytes; undecodable drops.
+                    let bytes = crate::terminal::base64_decode(str_field(params, "data"))
+                        .unwrap_or_default();
+                    self.post(Event::Terminal(crate::terminal::In::Output {
+                        terminal_id,
+                        bytes,
+                    }))?;
+                }
+            }
+            "terminal.exited" => {
+                let terminal_id = str_field(params, "terminal_id").trim().to_owned();
+                if !terminal_id.is_empty() {
+                    self.post(Event::Terminal(crate::terminal::In::Exited {
+                        terminal_id,
+                        exit_code: params
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .and_then(|n| i32::try_from(n).ok()),
+                    }))?;
+                }
+            }
+            "terminal.activity" => {
+                // Lifecycle only: an exited activity settles
+                // the tab even if `terminal.exited` is missed;
+                // output/command_finished carry no text (v1).
+                if str_field(params, "kind") == "exited" {
+                    let terminal_id = str_field(params, "terminal_id").trim().to_owned();
+                    if !terminal_id.is_empty() {
+                        self.post(Event::Terminal(crate::terminal::In::Exited {
+                            terminal_id,
+                            exit_code: params
+                                .get("exit_code")
+                                .and_then(Value::as_i64)
+                                .and_then(|n| i32::try_from(n).ok()),
+                        }))?;
+                    }
+                }
             }
             _ => {}
         }
@@ -1622,6 +1670,7 @@ impl Client<'_> {
             }
             Command::Dock(fetch) => self.run_dock(*fetch),
             Command::Search(fetch) => self.run_search(*fetch),
+            Command::Terminal(out) => self.run_terminal(*out),
             Command::UpdateSettings { settings, base } => {
                 // Saved document replaces the held one; an RPC
                 // error keeps local state (named in the log
@@ -1654,6 +1703,50 @@ impl Client<'_> {
             // Handled in poll_command; never queued.
             Command::Reconnect | Command::OpenThread(_) => Ok(()),
         }
+    }
+
+    /// Runs one terminal request, settling into
+    /// [`Event::Terminal`]. RPC errors settle named (the
+    /// session stands); transport loss ends the session and
+    /// `session` posts the connection-lost settle.
+    fn run_terminal(&mut self, out: crate::terminal::Out) -> Result<(), End> {
+        use crate::terminal::{In, Out};
+        let (method, params) = out.call();
+        self.term_in_flight = Some(out.clone());
+        let answered = self.call_rpc(method, params);
+        self.term_in_flight = None;
+        let answered = answered?;
+        let incoming = match (&out, answered) {
+            (Out::List { .. }, result) => {
+                In::Listed(result.map(|value| crate::terminal::parse_list(&value)))
+            }
+            (Out::Create { .. }, Ok(value)) => In::Created(
+                crate::terminal::parse_info(&value)
+                    .ok_or_else(|| "terminals.create answered without an id".to_owned()),
+            ),
+            (Out::Create { .. }, Err(reason)) => In::Created(Err(reason)),
+            (Out::Subscribe { terminal_id }, result) => In::Subscribed {
+                terminal_id: terminal_id.clone(),
+                result: result.map(|_| ()),
+            },
+            (Out::Input { terminal_id, line }, result) => In::InputSettled {
+                terminal_id: terminal_id.clone(),
+                line: line.clone(),
+                result: result.map(|_| ()),
+            },
+            (Out::Resize { terminal_id, .. }, result) => In::Resized {
+                terminal_id: terminal_id.clone(),
+                result: result.map(|_| ()),
+            },
+            (Out::Close { terminal_id }, result) => In::Closed {
+                terminal_id: terminal_id.clone(),
+                result: result.map(|_| ()),
+            },
+            (Out::History { .. }, result) => {
+                In::History(result.map(|value| crate::terminal::parse_history(&value)))
+            }
+        };
+        self.post(Event::Terminal(incoming))
     }
 
     /// Runs one dock fetch/write, settling into
@@ -2257,6 +2350,7 @@ fn session(
         dock_in_flight: None,
         tasks_in_flight: None,
         search_in_flight: None,
+        term_in_flight: None,
         next_id: 1,
         events,
         commands,
@@ -2307,6 +2401,9 @@ fn session(
             },
         };
         let _ = emit(events, waker, event);
+    }
+    if let Some(out) = client.term_in_flight.take() {
+        let _ = emit(events, waker, Event::Terminal(out.lost()));
     }
     if let Some(fetch) = client.dock_in_flight.take() {
         let _ = emit(
@@ -3073,6 +3170,249 @@ mod tests {
             unreachable!("expected notice payload");
         };
         assert_eq!(text, "Committed \u{b7} Add retry \u{b7} \u{2191}2");
+        drop(handle);
+        server.join().unwrap();
+    }
+
+    /// Terminal PTY over a real socket: list/create/subscribe
+    /// replay, base64 input, resize, output + exited
+    /// notifications, history, close, and an RPC error
+    /// settling named without dropping the session.
+    #[test]
+    fn terminal_session_against_fake_daemon() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        use crate::terminal::{In, Out};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            loop {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    return;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let params = &req["params"];
+                let result = match req["method"].as_str().unwrap() {
+                    "daemon.info" => json!({"protocol_version": 1, "hostname": "fake"}),
+                    "projects.list" => json!({"projects": []}),
+                    "threads.list" => json!({"threads": [], "head_seq": 0}),
+                    "events.subscribe" => json!({"subscription_id": "s1", "head_seq": 0}),
+                    "providers.list" => json!({"providers": []}),
+                    "settings.get" => json!({}),
+                    "schedules.list" => json!({"schedules": []}),
+                    "terminals.list" => {
+                        assert_eq!(params, &json!({"thread_id": "t1"}));
+                        json!({"terminals": [{
+                            "id": "term-1", "thread_id": "t1", "cwd": "/w/app",
+                            "cols": 120, "rows": 32, "title": "zsh",
+                            "alive": true, "exit_code": null,
+                        }]})
+                    }
+                    "terminals.create" => {
+                        assert_eq!(params["thread_id"], "t1");
+                        assert_eq!(params["cols"], crate::terminal::COLS);
+                        assert_eq!(params["rows"], crate::terminal::ROWS);
+                        json!({"id": "term-2", "thread_id": "t1", "cwd": "/w/app",
+                               "cols": crate::terminal::COLS,
+                               "rows": crate::terminal::ROWS,
+                               "title": "", "alive": true})
+                    }
+                    "terminals.subscribe" => {
+                        assert_eq!(params["replay"], true);
+                        json!({"subscribed": true})
+                    }
+                    "terminals.input" => {
+                        assert_eq!(params["terminal_id"], "term-2");
+                        let data = crate::terminal::base64_decode(params["data"].as_str().unwrap())
+                            .unwrap();
+                        assert_eq!(data, b"echo hi\r");
+                        json!({})
+                    }
+                    "terminals.resize" => {
+                        assert_eq!(
+                            params,
+                            &json!({"terminal_id": "term-1",
+                                    "cols": crate::terminal::COLS,
+                                    "rows": crate::terminal::ROWS})
+                        );
+                        json!({})
+                    }
+                    "terminals.history.list" => {
+                        assert_eq!(params, &json!({"thread_id": "t1", "limit": 100}));
+                        json!({"entries": [{"display_command": "echo hi",
+                                             "exit_code": 0}],
+                               "total": 1, "cap": 500})
+                    }
+                    "terminals.close" => {
+                        assert_eq!(params, &json!({"terminal_id": "term-2"}));
+                        let frame = json!({"id": id, "error": {
+                            "code": -32000, "message": "already closed"}})
+                        .to_string();
+                        ws.send(Message::Text(frame.into())).unwrap();
+                        continue;
+                    }
+                    other => {
+                        assert_eq!(other, "<known method>", "unexpected method");
+                        json!(null)
+                    }
+                };
+                let frame = json!({"id": id, "result": result}).to_string();
+                ws.send(Message::Text(frame.into())).unwrap();
+                // PTY stream after subscribe/input answers:
+                // replayed output, live output, then exit.
+                match req["method"].as_str().unwrap() {
+                    "terminals.subscribe" if params["terminal_id"] == "term-1" => {
+                        let note = json!({"method": "terminal.output", "params": {
+                            "terminal_id": "term-1",
+                            "data": crate::terminal::base64_encode(b"replayed\r\n"),
+                        }});
+                        ws.send(Message::Text(note.to_string().into())).unwrap();
+                    }
+                    "terminals.input" => {
+                        for note in [
+                            json!({"method": "terminal.output", "params": {
+                                "terminal_id": "term-2",
+                                "data": crate::terminal::base64_encode(b"hi\r\n"),
+                            }}),
+                            json!({"method": "terminal.exited", "params": {
+                                "terminal_id": "term-2", "exit_code": 0,
+                            }}),
+                        ] {
+                            ws.send(Message::Text(note.to_string().into())).unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let waker: rune::Waker = Arc::new(|| {});
+        let handle = start_at(
+            waker,
+            Some(Endpoint {
+                ws_url: format!("ws://{addr}/ws"),
+                token: "tok".to_owned(),
+            }),
+        );
+        let next_term = |handle: &Handle| loop {
+            if let Event::Terminal(incoming) = handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+            {
+                return incoming;
+            }
+        };
+        let send = |handle: &Handle, out: Out| {
+            handle
+                .commands
+                .send(Command::Terminal(Box::new(out)))
+                .unwrap();
+        };
+        send(
+            &handle,
+            Out::List {
+                thread_id: Some("t1".into()),
+            },
+        );
+        let In::Listed(Ok(infos)) = next_term(&handle) else {
+            unreachable!("expected terminal list");
+        };
+        assert_eq!(infos[0].id, "term-1");
+        assert_eq!(infos[0].cols, 120);
+        send(
+            &handle,
+            Out::Subscribe {
+                terminal_id: "term-1".into(),
+            },
+        );
+        assert!(matches!(
+            next_term(&handle),
+            In::Subscribed { result: Ok(()), .. }
+        ));
+        assert_eq!(
+            next_term(&handle),
+            In::Output {
+                terminal_id: "term-1".into(),
+                bytes: b"replayed\r\n".to_vec(),
+            }
+        );
+        send(
+            &handle,
+            Out::Resize {
+                terminal_id: "term-1".into(),
+                cols: crate::terminal::COLS,
+                rows: crate::terminal::ROWS,
+            },
+        );
+        assert!(matches!(
+            next_term(&handle),
+            In::Resized { result: Ok(()), .. }
+        ));
+        send(
+            &handle,
+            Out::Create {
+                thread_id: Some("t1".into()),
+            },
+        );
+        let In::Created(Ok(created)) = next_term(&handle) else {
+            unreachable!("expected created terminal");
+        };
+        assert_eq!(created.id, "term-2");
+        send(
+            &handle,
+            Out::Input {
+                terminal_id: "term-2".into(),
+                line: "echo hi".into(),
+            },
+        );
+        assert!(matches!(
+            next_term(&handle),
+            In::InputSettled { result: Ok(()), .. }
+        ));
+        assert_eq!(
+            next_term(&handle),
+            In::Output {
+                terminal_id: "term-2".into(),
+                bytes: b"hi\r\n".to_vec(),
+            }
+        );
+        assert_eq!(
+            next_term(&handle),
+            In::Exited {
+                terminal_id: "term-2".into(),
+                exit_code: Some(0),
+            }
+        );
+        send(
+            &handle,
+            Out::History {
+                thread_id: Some("t1".into()),
+            },
+        );
+        let In::History(Ok(entries)) = next_term(&handle) else {
+            unreachable!("expected history");
+        };
+        assert_eq!(entries[0].display_command, "echo hi");
+        // RPC error settles named; the session stands.
+        send(
+            &handle,
+            Out::Close {
+                terminal_id: "term-2".into(),
+            },
+        );
+        assert_eq!(
+            next_term(&handle),
+            In::Closed {
+                terminal_id: "term-2".into(),
+                result: Err("already closed".into()),
+            }
+        );
         drop(handle);
         server.join().unwrap();
     }

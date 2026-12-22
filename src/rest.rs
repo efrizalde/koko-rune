@@ -74,8 +74,9 @@
 //! `threads.find` over the whole history, debounced with
 //! stale answers dropped; seeded scenes (no client) keep
 //! the local fold, so snaps are unchanged. Machines list
-//! only this computer live, and the terminal records
-//! `terminals.*` intents without faking shell output.
+//! only this computer live. The terminal is wired to live
+//! kokod PTY sessions (`crate::terminal`, R5) — no shell
+//! output is faked.
 //! Keyboard entry rides Rune `on_key_preview` at the root:
 //! ⌘K palette, ⌘F find, ⌘G/⇧⌘G step, palette
 //! ↑↓/Enter/Ctrl+Tab, Escape closes (F2 rename still owed).
@@ -431,9 +432,8 @@ pub struct Rest {
     pub renaming_machine: Option<usize>,
     pub machine_name: TextEdit,
     pub terminal_open: bool,
-    pub term_tabs: Vec<String>,
-    pub term_active: usize,
-    pub term_lines: Vec<String>,
+    /// Live PTY sessions (`crate::terminal`).
+    pub term: crate::terminal::Terminals,
     pub term_input: TextEdit,
     pub term_history_open: bool,
     pub tasks: Vec<Task>,
@@ -517,9 +517,7 @@ impl Default for Rest {
             renaming_machine: None,
             machine_name: TextEdit::default(),
             terminal_open: false,
-            term_tabs: vec!["zsh".to_owned()],
-            term_active: 0,
-            term_lines: Vec::new(),
+            term: crate::terminal::Terminals::default(),
             term_input: TextEdit::default(),
             term_history_open: false,
             tasks: Vec::new(),
@@ -965,14 +963,14 @@ impl Rest {
             online: false,
             local: false,
         });
-        self.term_lines = vec![
+        self.term.seed(vec![
             "grope@this-computer alpha-service % git status --short".to_owned(),
             " M src/payments/webhook.rs".to_owned(),
             " M tests/webhook_retry.rs".to_owned(),
             "grope@this-computer alpha-service % cargo test webhook".to_owned(),
             "running 14 tests".to_owned(),
             "test result: ok. 14 passed; 0 failed; finished in 1.82s".to_owned(),
-        ];
+        ]);
     }
 
     /// Queues a list re-read (Try again / problem retry),
@@ -1629,7 +1627,8 @@ fn run_palette(s: &mut State, action: PaletteAction) {
         PaletteAction::ToggleDock => s.dock.toggle(),
         PaletteAction::OpenTerminal => {
             s.rest.terminal_open = true;
-            s.rest.intent("terminals.list { thread_id }".to_owned());
+            let thread_id = (!s.open_thread.is_empty()).then(|| s.open_thread.clone());
+            s.rest.term.open(thread_id);
         }
         PaletteAction::FindInThread => {
             s.rest.page = Page::Home;
@@ -3058,10 +3057,22 @@ fn machine_menu(s: &State, t: Tokens) -> El {
     menu
 }
 
+/// Runs the typed terminal line against the active PTY
+/// session; nowhere to send it (no session / exited) keeps
+/// the line in the box.
+fn run_terminal_input(s: &mut State) {
+    let cmd = s.rest.term_input.text.trim().to_owned();
+    if !cmd.is_empty() && s.rest.term.send_input(&cmd) {
+        s.rest.term_input = TextEdit::default();
+    }
+}
+
 /// Terminal dock pane (v1 `terminal/Terminal.tsx`): tab strip
-/// 36, mono 12/16.2 lines, input records `terminals.input`
-/// intent — no shell output is faked live.
+/// 36, mono 12/16.2 lines, live kokod PTY sessions
+/// (`crate::terminal`) — create/input/resize/close/output,
+/// seeded scene unchanged.
 pub fn terminal_view(s: &State, t: Tokens) -> El {
+    let term = &s.rest.term;
     let mut strip = row()
         .key("terminal-tabs")
         .min_h(36.0)
@@ -3069,8 +3080,9 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .gap(4.0)
         .px(6.0)
         .py(4.0);
-    for (i, name) in s.rest.term_tabs.iter().enumerate() {
-        let on = i == s.rest.term_active;
+    for (i, session) in term.sessions.iter().enumerate() {
+        let on = term.active.as_deref() == Some(session.info.id.as_str());
+        let name = session.label();
         strip = strip.child(
             row()
                 .key(format!("terminal-tab-{i}"))
@@ -3084,13 +3096,17 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 .radius(7.0)
                 .fill(if on { t.wash(0.07) } else { Color::TRANSPARENT })
                 .hover(t.wash(0.045))
-                .on_press(move |s: &mut State| s.rest.term_active = i)
+                .on_press(move |s: &mut State| s.rest.term.select(i))
                 .child(icon(&TERM, 13.0).color(hue(0x002E_8B8B)))
                 .child(label(
-                    name,
+                    &name,
                     12.5,
                     500.0,
-                    if on { t.text } else { t.dim(0.65) },
+                    if on && session.info.alive {
+                        t.text
+                    } else {
+                        t.dim(0.65)
+                    },
                 )),
         );
     }
@@ -3100,13 +3116,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             &PLUS,
             "New terminal",
             t,
-            |s: &mut State| {
-                let n = s.rest.term_tabs.len() + 1;
-                s.rest.term_tabs.push(format!("Terminal {n}"));
-                s.rest.term_active = s.rest.term_tabs.len() - 1;
-                s.rest
-                    .intent("terminals.create { thread_id, cols, rows: 24 }".to_owned());
-            },
+            |s: &mut State| s.rest.term.create(),
         ))
         .child(el().grow(1.0))
         .child(icon_btn(
@@ -3116,8 +3126,9 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             t,
             |s: &mut State| {
                 s.rest.term_history_open = !s.rest.term_history_open;
-                s.rest
-                    .intent("terminals.history.list { thread_id, limit: 100 }".to_owned());
+                if s.rest.term_history_open {
+                    s.rest.term.load_history();
+                }
             },
         ))
         .child(icon_btn(
@@ -3126,12 +3137,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             "Close terminal",
             t,
             |s: &mut State| {
-                if s.rest.term_tabs.len() > 1 {
-                    let at = s.rest.term_active.min(s.rest.term_tabs.len() - 1);
-                    s.rest.term_tabs.remove(at);
-                    s.rest.term_active = at.saturating_sub(1);
-                    s.rest.intent("terminals.close { terminal_id }".to_owned());
-                } else {
+                if !s.rest.term.close_active() {
                     s.rest.terminal_open = false;
                 }
             },
@@ -3143,25 +3149,44 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .pl(24.0)
         .pr(12.0)
         .pt(10.0);
-    if s.rest.term_lines.is_empty() {
+    if let Some(error) = &term.error {
         screen = screen.child(
-            label(
-                "Terminal session starts when the daemon answers terminals.create.",
-                12.0,
-                400.0,
-                t.dim(0.5),
-            )
-            .font(font(12.0, 400.0).mono().lh(16.2)),
+            label(error, 12.0, 400.0, t.red)
+                .key("terminal-error")
+                .font(font(12.0, 400.0).mono().lh(16.2))
+                .wrap(),
         );
     }
-    for (i, line) in s.rest.term_lines.iter().enumerate() {
-        let prompt = line.contains(" % ");
-        screen = screen.child(
-            label(line, 12.0, 400.0, if prompt { t.text } else { t.dim(0.78) })
-                .key(format!("terminal-line-{i}"))
-                .font(font(12.0, 400.0).mono().lh(16.2))
-                .truncate(),
-        );
+    match term.active_session() {
+        None => {
+            let note = if term.loading {
+                "Starting terminal\u{2026}"
+            } else {
+                "No terminal yet. Press + to start one."
+            };
+            screen = screen.child(
+                label(note, 12.0, 400.0, t.dim(0.5)).font(font(12.0, 400.0).mono().lh(16.2)),
+            );
+        }
+        Some(session) => {
+            for (i, line) in session.lines.iter().enumerate() {
+                let prompt = line.contains(" % ");
+                screen = screen.child(
+                    label(line, 12.0, 400.0, if prompt { t.text } else { t.dim(0.78) })
+                        .key(format!("terminal-line-{i}"))
+                        .font(font(12.0, 400.0).mono().lh(16.2))
+                        .truncate(),
+                );
+            }
+            if !session.partial.is_empty() {
+                screen = screen.child(
+                    label(&session.partial, 12.0, 400.0, t.dim(0.78))
+                        .key("terminal-partial")
+                        .font(font(12.0, 400.0).mono().lh(16.2))
+                        .truncate(),
+                );
+            }
+        }
     }
     let mut pane = col()
         .key("dock-terminal")
@@ -3175,26 +3200,43 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .child(strip)
         .child(el().h(1.0).fill(t.wash(0.08)));
     if s.rest.term_history_open {
-        pane = pane.child(
-            col()
-                .key("terminal-history-panel")
-                .gap(6.0)
-                .px(8.0)
-                .py(6.0)
-                .child(label(
+        let mut panel = col().key("terminal-history-panel").gap(6.0).px(8.0).py(6.0);
+        if let Some(error) = &term.history_error {
+            panel = panel.child(label(error, 11.0, 400.0, t.red).wrap());
+        } else if term.history.is_empty() {
+            panel = panel.child(
+                label(
                     "No commands recorded yet. Commands you run in Koko terminals appear here.",
                     11.0,
                     400.0,
                     t.dim(0.6),
-                ).wrap())
-                .child(label(
-                    "Enter inserts without running · Shift+Enter or Run runs it",
-                    10.0,
-                    400.0,
-                    t.dim(0.45),
-                )),
-        )
-        .child(el().h(1.0).fill(t.wash(0.08)));
+                )
+                .wrap(),
+            );
+        } else {
+            for (i, entry) in term.history.iter().enumerate() {
+                let failed = entry.exit_code.is_some_and(|code| code != 0);
+                panel = panel.child(
+                    label(
+                        &entry.display_command,
+                        11.0,
+                        400.0,
+                        if failed { t.red } else { t.dim(0.75) },
+                    )
+                    .key(format!("terminal-history-{i}"))
+                    .font(font(11.0, 400.0).mono())
+                    .truncate(),
+                );
+            }
+        }
+        pane = pane
+            .child(panel.child(label(
+                "Enter inserts without running \u{b7} Shift+Enter or Run runs it",
+                10.0,
+                400.0,
+                t.dim(0.45),
+            )))
+            .child(el().h(1.0).fill(t.wash(0.08)));
     }
     pane.child(screen.scroll(ScrollSpec::default()).shrink().min_h(0.0))
         .child(
@@ -3213,18 +3255,11 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                         .color(t.text)
                         .placeholder("Type a command", t.dim(0.4))
                         .on_edit(|s: &mut State| &mut s.rest.term_input)
+                        .on_submit(|s: &mut State, _: &mut rune::Tx| run_terminal_input(s))
                         .grow(1.0)
                         .shrink(),
                 )
-                .child(button("terminal-run", "Run", t, |s: &mut State| {
-                    let cmd = s.rest.term_input.text.trim().to_owned();
-                    if !cmd.is_empty() {
-                        s.rest.term_lines.push(format!("% {cmd}"));
-                        s.rest
-                            .intent(format!("terminals.input {{ data: {cmd:?} }}"));
-                        s.rest.term_input = TextEdit::default();
-                    }
-                })),
+                .child(button("terminal-run", "Run", t, run_terminal_input)),
         )
 }
 
@@ -4466,7 +4501,7 @@ mod tests {
             assert!(rest.tasks.iter().any(|t| t.status == status), "{status:?}");
         }
         assert_eq!(rest.machines.len(), 2);
-        assert!(!rest.term_lines.is_empty());
+        assert!(!rest.term.sessions[0].lines.is_empty());
     }
 
     #[test]
