@@ -3518,7 +3518,9 @@ fn seed_transcript(s: &mut State, mode: Mode, slice: transcript::Slice) {
     s.conn = daemon::Conn::Connected;
     s.slice = slice;
     s.transcript = match slice {
-        transcript::Slice::Tail | transcript::Slice::Dock => transcript::seed_tail(),
+        transcript::Slice::Tail | transcript::Slice::Dock | transcript::Slice::Palette => {
+            transcript::seed_tail()
+        }
         transcript::Slice::Top => transcript::seed_top(),
         transcript::Slice::Work | transcript::Slice::Live => transcript::seed_work(),
     };
@@ -3642,14 +3644,26 @@ fn seed_schedules(s: &mut State, mode: Mode) {
 /// Seeded R4 rest scenes (src/rest.rs): 0 palette, 1 find,
 /// 2 onboarding hero, 3 onboarding agents, 4 machines,
 /// 5 terminal, 6 tasks, 7 tasks board, 8 confirm dialog,
-/// 9 inline rename. Seeded data only; no v1 ref, no Δ8.
+/// 9 inline rename. Seeded data only.
 fn seed_rest(s: &mut State, mode: Mode, which: u8) {
     s.mode = mode;
     s.selected = SELECTED;
     s.conn = daemon::Conn::Connected;
     s.rest.seed_scene();
     match which {
-        0 => s.rest.palette_open = true,
+        0 => {
+            // Palette ref background: Transcript parity
+            // fixture selected, bottom-anchored tail with
+            // the edited-files card (Palette slice framing;
+            // the dock itself stays shut).
+            seed_transcript(s, mode, transcript::Slice::Tail);
+            s.rest.seed_scene();
+            s.slice = transcript::Slice::Palette;
+            if let Some(last) = s.transcript.last_mut() {
+                last.edited_card = true;
+            }
+            s.rest.palette_open = true;
+        }
         1 => {
             seed_transcript(s, mode, transcript::Slice::Tail);
             s.rest.seed_scene();

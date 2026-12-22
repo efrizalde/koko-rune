@@ -84,7 +84,7 @@ network.status shape), reviewed by eye, filed in
 | Scene | light | dark |
 | --- | ---: | ---: |
 | projects | 88.98 | 86.76 |
-| palette | 20.53 | 22.21 |
+| palette | 91.85 | 92.92 |
 | find | 87.59 | 87.57 |
 | onboarding | 92.85 | 92.88 |
 | machines | 64.48 | 64.75 |
@@ -92,16 +92,16 @@ network.status shape), reviewed by eye, filed in
 | tasks | 94.84 | 94.76 |
 
 Visual judgement: tasks/terminal/onboarding are v1-like
-side by side. Palette is a real gap, not a metric artifact:
-v1 dims the whole app with a dark scrim, selects
-"Resume session" with a green outline, shows Ctrl key
-chips and no "All machines" pill; the Rune scene paints a
-pale backdrop, different Suggested rows and ⌘ chips.
+side by side. Palette was a real gap at capture (20.53/
+22.21: pale backdrop, different Suggested rows, ⌘ chips);
+the palette parity lane (feat/palette-parity) closed it —
+dark scrim, panel at top 156, no All-machines pill or
+close X, Ctrl caps, v1 Suggested order with the green
+"Resume session" outline, Transcript-fixture background —
+to 91.85/92.92, v1-like side by side (single-colour row
+glyphs vs v1's multicolour ones are the main tell).
 Machines is structurally mismatched: v1 is Settings >
 Machines network-off (Tailscale-missing card + turn-on),
 the Rune scene paints its own machines page. Find/projects
 sit in the high 80s with the seeded transcript/sidebar
-differences. Rest mean including palette/machines is
-~79.6; excluding those two structural gaps ~91.1. Neither
-is a pass; palette scrim/rows and machines surface are the
-top rest causes.
+differences. Machines is the top rest cause.

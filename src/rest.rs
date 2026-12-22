@@ -1,16 +1,23 @@
 //! R4 rest surfaces. Recorded from v1 `b482d8f` source
-//! (rust-anything judge; no v1 reference PNG exists for these
-//! surfaces yet, so geometry/tokens/copy are transcribed from
-//! the v1 files named below and the seeded snaps are judged
-//! visually — no Δ8 number is claimed):
+//! (rust-anything judge; geometry/tokens/copy transcribed
+//! from the v1 files named below, then judged against the
+//! b482d8f reference PNGs in `parity/r5/` where they exist):
 //!
-//! Palette (`nav/Palette.tsx`): 672 dialog, search shell 36
-//! pad 10, 15px field, placeholder "Search threads, notes,
-//! tasks, projects, and commands"; status segmented
-//! Active/Archived/All (`nav/paletteTabs.ts`) + machine chip
-//! with ⌃M / ⌃Tab caps; list max-height 384 pad 6, group header
-//! 12/500 pad-left 12, rows min-height 28 radius 10 pad
-//! 10/6 (Threads 10/8), 20 icon slot, meta trailing.
+//! Palette (`nav/Palette.tsx`, b482d8f refs): 672 dialog at
+//! top 156 over a dark scrim, plain search row 46 (no
+//! field shell, no close X), 15px field, placeholder
+//! "Search threads, notes, tasks, projects, and commands";
+//! status segmented Active/Archived/All (`nav/paletteTabs.ts`)
+//! with Ctrl+Tab caps trailing (no All-machines pill);
+//! list max-height 347 pad-x 8, group header 12/500
+//! pad-left 12, rows 32 radius 10 pad-x 8, 20 icon slot,
+//! shortcut caps trailing; the highlighted row carries a
+//! 2px brand-green outline over a wash fill. Suggested
+//! opens Resume session / New thread / Toggle right
+//! sidebar / Split right / Go back / Settle thread / Mark
+//! thread unread / Next thread needing attention / Copy
+//! link or path of this surface / New space…, then the
+//! remaining commands below the fold.
 //! Find in thread (`find/FindBar.tsx`): 440 card at the
 //! transcript's top trailing corner (top 8, right 16),
 //! radius 12 pad 4/6/4/4; search field 220, count min-width
@@ -93,7 +100,7 @@ use crate::search_rpc::{
 };
 use crate::{
     ARCHIVE, ARROW_R, CHECK, CHEV_D, EDIT, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP, LOGO, MARK,
-    PANEL_R, PLUS, SEARCH, State, TASKS, Tokens, X, font, glyph, hue, label, reconnect,
+    PANEL_R, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue, label, reconnect,
 };
 
 static TERM: Icon = glyph(
@@ -131,6 +138,30 @@ static HALF: Icon = glyph(
 static EYE: Icon = glyph(
     "eye",
     r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+);
+static SPLIT: Icon = glyph(
+    "split-right",
+    r#"<rect x="3.5" y="4.5" width="7" height="15" rx="1.5" fill="currentColor"/><rect x="13.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+);
+static UNDO: Icon = glyph(
+    "go-back",
+    r#"<path d="M8.5 5.5 4 10l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 10H14a6 6 0 0 1 0 12h-3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+);
+static CHECK_CIRCLE: Icon = glyph(
+    "settle",
+    r##"<circle cx="12" cy="12" r="9" fill="currentColor"/><path d="m8 12.5 2.7 2.7L16.5 9" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+);
+static MAIL: Icon = glyph(
+    "mark-unread",
+    r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static FLAG: Icon = glyph(
+    "attention",
+    r#"<path d="M5.5 21V4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M5.5 4.5c4-2.2 7 2 12.5 0v8c-5.5 2-8.5-2.2-12.5 0Z" fill="currentColor"/>"#,
+);
+static COPY: Icon = glyph(
+    "copy-surface",
+    r#"<rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" transform="translate(2 2)" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
 );
 
 /// Which rest page replaces sidebar+content in the card.
@@ -1530,6 +1561,8 @@ struct PaletteItem {
     group: &'static str,
     label: String,
     meta: String,
+    /// Shortcut caps (Suggested commands); empty = meta text.
+    keys: &'static [&'static str],
     glyph: &'static Icon,
     color: u32,
     action: PaletteAction,
@@ -1537,6 +1570,14 @@ struct PaletteItem {
 
 #[derive(Clone)]
 enum PaletteAction {
+    ResumeSession,
+    SplitRight,
+    GoBack,
+    SettleThread,
+    MarkUnread,
+    NextAttention,
+    CopySurface,
+    NewSpace,
     NewChat,
     OpenTasks,
     NewTask,
@@ -1561,81 +1602,147 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
     let q = s.rest.palette_query.text.trim().to_lowercase();
     let hits = |text: &str| q.is_empty() || text.to_lowercase().contains(&q);
     let mut items = Vec::new();
-    let suggested: [(&str, &str, &'static Icon, u32, PaletteAction); 12] = [
+    // v1 Suggested order (b482d8f ref): the first ten rows
+    // paint above the fold, the rest scroll. Caps spell
+    // Ctrl (Windows/Linux, the ref); palette_kbd swaps in
+    // ⌘ on macOS, as v1 `platform/keys.ts`.
+    let suggested: [(
+        &str,
+        &'static [&'static str],
+        &'static Icon,
+        u32,
+        PaletteAction,
+    ); 20] = [
+        (
+            "Resume session",
+            &[],
+            &CLOCK,
+            0x005B_8DEF,
+            PaletteAction::ResumeSession,
+        ),
         (
             "New thread",
-            "⌘N",
+            &["Ctrl", "N"],
             &EDIT,
             0x00E5_6B9A,
             PaletteAction::NewChat,
         ),
         (
+            "Toggle right sidebar",
+            &["Ctrl", "J"],
+            &PANEL_R,
+            0x005B_8DEF,
+            PaletteAction::ToggleDock,
+        ),
+        (
+            "Split right",
+            &["Ctrl", "\\"],
+            &SPLIT,
+            0x005B_8DEF,
+            PaletteAction::SplitRight,
+        ),
+        (
+            "Go back",
+            &["Alt", "\u{2190}"],
+            &UNDO,
+            0x005B_8DEF,
+            PaletteAction::GoBack,
+        ),
+        (
+            "Settle thread",
+            &[],
+            &CHECK_CIRCLE,
+            0x0022_9E6B,
+            PaletteAction::SettleThread,
+        ),
+        (
+            "Mark thread unread",
+            &["Ctrl", "Shift", "U"],
+            &MAIL,
+            0x00E5_6B9A,
+            PaletteAction::MarkUnread,
+        ),
+        (
+            "Next thread needing attention",
+            &["Ctrl", "Shift", "A"],
+            &FLAG,
+            0x00E5_6B9A,
+            PaletteAction::NextAttention,
+        ),
+        (
+            "Copy link or path of this surface",
+            &["Ctrl", "Shift", "C"],
+            &COPY,
+            0x005B_8DEF,
+            PaletteAction::CopySurface,
+        ),
+        (
+            "New space\u{2026}",
+            &[],
+            &PLUS,
+            0x005B_8DEF,
+            PaletteAction::NewSpace,
+        ),
+        (
             "Find in thread",
-            "⌘F",
+            &["Ctrl", "F"],
             &SEARCH,
             0x00B4_7A2B,
             PaletteAction::FindInThread,
         ),
         (
-            "Toggle right sidebar",
-            "⌘J",
-            &PANEL_R,
-            0x0022_9E6B,
-            PaletteAction::ToggleDock,
-        ),
-        (
             "Open terminal",
-            "",
+            &[],
             &TERM,
             0x002E_8B8B,
             PaletteAction::OpenTerminal,
         ),
         (
             "Rename thread",
-            "F2",
+            &["F2"],
             &PENCIL,
             0x003B_82F6,
             PaletteAction::RenameThread,
         ),
         (
-            "Snooze thread…",
-            "",
+            "Snooze thread\u{2026}",
+            &[],
             &CLOCK,
             0x00E8_8A2B,
             PaletteAction::SnoozeThread,
         ),
         (
-            "Archive thread…",
-            "",
+            "Archive thread\u{2026}",
+            &[],
             &ARCHIVE,
             0x005B_8DEF,
             PaletteAction::ArchiveThread,
         ),
         (
             "Open Tasks",
-            "",
+            &[],
             &TASKS,
             0x0022_9E6B,
             PaletteAction::OpenTasks,
         ),
-        ("New task", "", &PLUS, 0x0022_9E6B, PaletteAction::NewTask),
+        ("New task", &[], &PLUS, 0x0022_9E6B, PaletteAction::NewTask),
         (
             "Machines",
-            "",
+            &[],
             &SERVER,
             0x002E_8B8B,
             PaletteAction::OpenMachines,
         ),
         (
             "Settings",
-            "",
+            &[],
             &GEAR,
             0x003B_82F6,
             PaletteAction::OpenSettings,
         ),
         (
             "Replay welcome",
-            "",
+            &[],
             &FEATHER,
             0x00E8_8A2B,
             PaletteAction::ReplayWelcome,
@@ -1644,12 +1751,13 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
     // The Archived tab lists archived threads only (v1);
     // Suggested/Tasks/Projects ride Active and All.
     let archived_tab = s.rest.palette_tab == PaletteTab::Archived;
-    for (name, meta, glyph, color, action) in suggested {
+    for (name, keys, glyph, color, action) in suggested {
         if !archived_tab && hits(name) {
             items.push(PaletteItem {
                 group: "Suggested",
                 label: name.to_owned(),
-                meta: meta.to_owned(),
+                meta: String::new(),
+                keys,
                 glyph,
                 color,
                 action,
@@ -1665,6 +1773,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                         group: "Threads",
                         label: th.title.clone(),
                         meta: p.name.clone(),
+                        keys: &[],
                         glyph: &MARK,
                         color: 0x00D9_7757,
                         action: PaletteAction::Thread(idx),
@@ -1679,6 +1788,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                     group: "Threads",
                     label: th.title.clone(),
                     meta: "Recents".to_owned(),
+                    keys: &[],
                     glyph: &MARK,
                     color: 0x00D9_7757,
                     action: PaletteAction::Thread(idx),
@@ -1710,6 +1820,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                         row.title.clone()
                     },
                     meta,
+                    keys: &[],
                     glyph: &ARCHIVE,
                     color: 0x005B_8DEF,
                     action: PaletteAction::ArchivedThread(row.id.clone()),
@@ -1723,6 +1834,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 group: "Tasks",
                 label: task.title.clone(),
                 meta: task.key.clone(),
+                keys: &[],
                 glyph: &TASKS,
                 color: 0x0022_9E6B,
                 action: PaletteAction::Task(i),
@@ -1735,6 +1847,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 group: "Projects",
                 label: p.name.clone(),
                 meta: format!("{} threads", p.threads.len()),
+                keys: &[],
                 glyph: &FOLDER,
                 color: 0x00D9_9A2B,
                 action: PaletteAction::Project(i),
@@ -1747,6 +1860,54 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
 fn run_palette(s: &mut State, action: PaletteAction) {
     s.rest.close_palette();
     match action {
+        PaletteAction::ResumeSession => {
+            // Back to the last open thread (the sidebar row
+            // of the same name); no session list yet.
+            s.rest.page = Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.new_chat = false;
+            s.request_open();
+        }
+        // No split/nav-history/space/clipboard-write model
+        // in the app yet (Rune paste is inbound only): the
+        // commands record their intent, nothing is faked.
+        PaletteAction::SplitRight => s.rest.intent("nav.split-right".to_owned()),
+        PaletteAction::GoBack => s.rest.intent("nav.go-back".to_owned()),
+        PaletteAction::SettleThread => {
+            s.rest.intent("threads.settle { thread_id }".to_owned());
+        }
+        PaletteAction::MarkUnread => {
+            s.rest
+                .intent("threads.mark-unread { thread_id }".to_owned());
+        }
+        PaletteAction::NextAttention => {
+            // Next pending/failed thread after the selection,
+            // wrapping (v1 attention order subset: no unread
+            // model yet).
+            let statuses: Vec<Status> = s
+                .projects
+                .iter()
+                .flat_map(|p| p.threads.iter())
+                .chain(s.recents.iter())
+                .map(|th| th.status)
+                .collect();
+            let next = (1..=statuses.len())
+                .map(|step| (s.selected + step) % statuses.len().max(1))
+                .find(|&i| matches!(statuses.get(i), Some(Status::Pending | Status::Failed)));
+            if let Some(i) = next {
+                s.rest.page = Page::Home;
+                s.settings.open = false;
+                s.settings.schedules_open = false;
+                s.selected = i;
+                s.new_chat = false;
+                s.request_open();
+            }
+        }
+        PaletteAction::CopySurface => {
+            s.rest.intent("surface.copy-link-or-path".to_owned());
+        }
+        PaletteAction::NewSpace => s.rest.intent("spaces.create".to_owned()),
         PaletteAction::NewChat => {
             s.rest.page = Page::Home;
             s.settings.open = false;
@@ -1995,7 +2156,87 @@ fn palette_tab_labels(s: &State) -> Vec<String> {
     ]
 }
 
-/// Search palette (v1 `nav/Palette.tsx`), 672 wide.
+/// Palette shortcut caps (v1 kit Kbd on the popover: no
+/// fill, hairline border). Caps spell Ctrl off macOS and
+/// ⌘ on it, as v1 `platform/keys.ts`.
+fn palette_kbd(keys: &[&str], t: Tokens) -> El {
+    let mut row_ = row().items_center().gap(3.0);
+    for key in keys {
+        let key = if *key == "Ctrl" && cfg!(target_os = "macos") {
+            "\u{2318}"
+        } else {
+            key
+        };
+        row_ = row_.child(
+            el().h(18.0)
+                .px(5.0)
+                .center()
+                .radius(5.0)
+                .border(1.0, t.wash(0.10))
+                .child(label(key, 11.0, 500.0, t.dim(0.65))),
+        );
+    }
+    row_
+}
+
+/// Palette status segmented (v1 kit Segmented on the
+/// popover): 24 tall, measured track fill — the shared
+/// segmented wash paints too dark on this surface.
+fn palette_tabs(labels: &[String], active: usize, t: Tokens) -> El {
+    let mut row_ = row()
+        .key("palette-status-tabs")
+        .h(24.0)
+        .items_center()
+        .gap(2.0)
+        .padding(2.0)
+        .radius(8.0)
+        .fill(hue(if t.dark { 0x003A_3A3A } else { 0x00E7_E6E1 }));
+    for (i, name) in labels.iter().enumerate() {
+        let on = i == active;
+        row_ = row_.child(
+            row()
+                .key(format!("palette-status-tabs-{i}"))
+                .role("button")
+                .label(name.clone())
+                .a11y_selected(on)
+                .h(20.0)
+                .items_center()
+                .px(8.0)
+                .radius(6.0)
+                .fill(if on {
+                    if t.dark { hue(0x0045_4545) } else { t.composer }
+                } else {
+                    Color::TRANSPARENT
+                })
+                .shadow(
+                    if on { 1.0 } else { 0.0 },
+                    if on { 3.0 } else { 0.0 },
+                    if on {
+                        Color::BLACK.alpha(0.10)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .on_press(move |s: &mut State| {
+                    s.rest.palette_tab = match i {
+                        1 => PaletteTab::Archived,
+                        2 => PaletteTab::All,
+                        _ => PaletteTab::Active,
+                    };
+                })
+                .child(label(
+                    name,
+                    12.5,
+                    if on { 500.0 } else { 400.0 },
+                    if on { t.text } else { t.dim(0.65) },
+                )),
+        );
+    }
+    row_
+}
+
+/// Search palette (v1 `nav/Palette.tsx`), 672 wide at top
+/// 156 over a dark scrim (b482d8f refs).
 fn palette(s: &State, t: Tokens) -> El {
     let items = palette_items(s);
     let tab = match s.rest.palette_tab {
@@ -2003,7 +2244,9 @@ fn palette(s: &State, t: Tokens) -> El {
         PaletteTab::Archived => 1,
         PaletteTab::All => 2,
     };
-    let mut list = col().key("palette-list").px(6.0).pb(6.0);
+    // Highlight outline: v1 brand accent, muted in dark.
+    let brand = hue(if t.dark { 0x00A1_B17F } else { 0x0052_6D28 });
+    let mut list = col().key("palette-list").px(8.0);
     if items.is_empty() {
         // Archived rows still loading for this query read
         // as loading, never as empty (v1); a failed search
@@ -2036,39 +2279,45 @@ fn palette(s: &State, t: Tokens) -> El {
             }
             group = item.group;
             list = list.child(
-                label(group, 12.0, 500.0, t.dim(0.62))
-                    .pl(12.0)
-                    .pt(if i == 0 { 0.0 } else { 6.0 })
-                    .pb(6.0),
+                col()
+                    .h(33.0)
+                    .justify_center()
+                    .child(label(group, 12.0, 500.0, t.dim(0.62)).pl(12.0).mt(3.0)),
             );
         }
         let action = item.action.clone();
         let highlighted = i == s.rest.palette_highlight.min(items.len().saturating_sub(1));
-        let thread_row = item.group == "Threads";
         list = list.child(
             row()
                 .key(format!("palette-item-{i}"))
                 .role("option")
                 .label(item.label.clone())
                 .a11y_selected(highlighted)
-                .min_h(28.0)
+                .h(32.0)
                 .items_center()
                 .gap(8.0)
-                .px(10.0)
-                .py(if thread_row { 8.0 } else { 6.0 })
+                .px(8.0)
                 .radius(10.0)
                 .fill(if highlighted {
-                    t.wash(0.055)
+                    t.wash(0.035)
                 } else {
                     Color::TRANSPARENT
                 })
-                .hover(t.wash(0.045))
-                .press_fill(t.wash(0.08))
+                .border(
+                    2.0,
+                    if highlighted {
+                        brand
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .hover(t.wash(0.035))
+                .press_fill(t.wash(0.06))
                 .on_press(move |s: &mut State| run_palette(s, action.clone()))
                 .child(
                     el().size(20.0, 20.0)
                         .center()
-                        .child(icon(item.glyph, 15.0).color(hue(item.color))),
+                        .child(icon(item.glyph, 16.0).color(hue(item.color))),
                 )
                 .child(
                     label(&item.label, 14.0, 400.0, t.text)
@@ -2076,7 +2325,11 @@ fn palette(s: &State, t: Tokens) -> El {
                         .shrink()
                         .truncate(),
                 )
-                .child(label(&item.meta, 12.0, 400.0, t.dim(0.55)).truncate()),
+                .child(if item.keys.is_empty() {
+                    label(&item.meta, 12.0, 400.0, t.dim(0.55)).truncate()
+                } else {
+                    palette_kbd(item.keys, t)
+                }),
         );
     }
     let panel = col()
@@ -2084,87 +2337,59 @@ fn palette(s: &State, t: Tokens) -> El {
         .w(672.0)
         .radius(16.0)
         .fill(t.popover)
-        .border(1.0, t.wash(0.10))
+        .border(1.0, t.wash(0.055))
         .shadow(6.0, 32.0, Color::BLACK.alpha(0.18))
         .clip_rounded(16.0)
         .child(
-            col().px(10.0).py(6.0).child(
-                row()
-                    .h(36.0)
-                    .items_center()
-                    .gap(8.0)
-                    .px(10.0)
-                    .radius(9.0)
-                    .fill(t.popover_field)
-                    .child(icon(&SEARCH, 16.0).color(t.dim(0.55)))
-                    .child(
-                        text_input(&s.rest.palette_query, font(15.0, 400.0))
-                            .single_line()
-                            .key("palette-input")
-                            .label("Search the palette")
-                            .color(t.text)
-                            .placeholder(
-                                "Search threads, notes, tasks, projects, and commands",
-                                t.dim(0.4),
-                            )
-                            .on_edit(|s: &mut State| &mut s.rest.palette_query)
-                            .on_submit(|s: &mut State, _| run_highlighted(s))
-                            .grow(1.0)
-                            .shrink(),
-                    )
-                    .child(icon_btn(
-                        "palette-close",
-                        &X,
-                        "Close palette",
-                        t,
-                        |s: &mut State| s.rest.close_palette(),
-                    )),
-            ),
+            row()
+                .h(46.0)
+                .items_center()
+                .gap(4.0)
+                .px(17.0)
+                .child(
+                    el().size(20.0, 20.0)
+                        .center()
+                        .child(icon(&SEARCH, 16.0).color(hue(0x00B4_7A2B))),
+                )
+                .child(
+                    text_input(&s.rest.palette_query, font(15.0, 400.0))
+                        .single_line()
+                        .key("palette-input")
+                        .label("Search the palette")
+                        .color(t.text)
+                        .placeholder(
+                            "Search threads, notes, tasks, projects, and commands",
+                            t.dim(0.42),
+                        )
+                        .on_edit(|s: &mut State| &mut s.rest.palette_query)
+                        .on_submit(|s: &mut State, _| run_highlighted(s))
+                        .grow(1.0)
+                        .shrink(),
+                ),
         )
         .child(
             row()
+                .h(26.0)
                 .items_center()
                 .gap(8.0)
-                .px(16.0)
-                .pb(8.0)
-                .child(segmented(
-                    "palette-status-tabs",
-                    &palette_tab_labels(s),
-                    tab,
-                    t,
-                    |s: &mut State, i: usize| {
-                        s.rest.palette_tab = match i {
-                            1 => PaletteTab::Archived,
-                            2 => PaletteTab::All,
-                            _ => PaletteTab::Active,
-                        };
-                    },
-                ))
-                .child(button(
-                    "palette-machine-filter",
-                    "All machines",
-                    t,
-                    |s: &mut State| {
-                        s.rest.machine_menu_open = !s.rest.machine_menu_open;
-                    },
-                ))
+                .px(17.0)
+                .child(palette_tabs(&palette_tab_labels(s), tab, t))
                 .child(el().grow(1.0))
-                .child(kbd(&["⌃", "M"], t))
-                .child(kbd(&["⌃", "Tab"], t)),
+                .child(palette_kbd(&["Ctrl", "Tab"], t)),
         )
         .child(
             list.scroll(ScrollSpec::default())
                 .shrink()
                 .min_h(0.0)
-                .max_h(384.0),
+                .max_h(347.0),
         );
     col()
         .key("palette-scrim")
         .w_full()
         .h_full()
         .items_center()
-        .pt(72.0)
-        .fill(Color::BLACK.alpha(0.18))
+        .pt(156.0)
+        .fill(Color::BLACK.alpha(0.61))
         .child(panel)
         .absolute(0.0, 0.0)
 }
@@ -5320,5 +5545,46 @@ mod tests {
         assert_eq!(rest.machines.len(), 1, "cache kept");
         assert_eq!(rest.machines_problem.as_deref(), Some("status down"));
         assert_eq!(rest.machine_code.as_deref(), Some("KOKO-9876"));
+    }
+
+    #[test]
+    fn palette_suggested_matches_v1_order_and_actions() {
+        let mut state = State::default();
+        state.rest.open_palette();
+        let items = palette_items(&state);
+        let labels: Vec<&str> = items.iter().take(10).map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Resume session",
+                "New thread",
+                "Toggle right sidebar",
+                "Split right",
+                "Go back",
+                "Settle thread",
+                "Mark thread unread",
+                "Next thread needing attention",
+                "Copy link or path of this surface",
+                "New space\u{2026}",
+            ]
+        );
+        assert_eq!(items[1].keys, ["Ctrl", "N"]);
+        assert_eq!(items[6].keys, ["Ctrl", "Shift", "U"]);
+        // Next attention lands on the failed Beta thread
+        // (flat index 3, after the selected Alpha row).
+        run_palette(&mut state, PaletteAction::NextAttention);
+        assert_eq!(state.selected, 3);
+        assert!(!state.rest.palette_open);
+        // Unwired commands record intent, never fake a run.
+        run_palette(&mut state, PaletteAction::SettleThread);
+        run_palette(&mut state, PaletteAction::NewSpace);
+        assert!(
+            state
+                .rest
+                .intents
+                .iter()
+                .any(|i| i.starts_with("threads.settle"))
+        );
+        assert!(state.rest.intents.iter().any(|i| i == "spaces.create"));
     }
 }

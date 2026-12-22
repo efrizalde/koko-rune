@@ -105,6 +105,10 @@ pub enum Slice {
     /// narrowed column — previous card tail, then the last turn
     /// whole with its edited-files card.
     Dock,
+    /// Palette-ref framing: same bottom-anchored tail at
+    /// full column width behind the command palette —
+    /// previous card rows 1..4, then the last turn whole.
+    Palette,
 }
 
 fn turn(user: &str, assistant: &str, user_at: &str, at: &str) -> Turn {
@@ -733,13 +737,17 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens) -> El {
 /// Edited-files card (v1 turn diff card): header + one row per
 /// file in the seeded thread diff. `rows` selects a slice for
 /// the scrolled-off previous card in the dock framing.
-fn edited_card(t: Tokens, rows: std::ops::Range<usize>) -> El {
+/// The palette-ref full column paints full file names
+/// with the diff stats trailing; the dock column truncates.
+fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
     let header = rows.start == 0;
-    const FILES: [(&str, &str, &str); 4] = [
-        ("src/pa…", "+42", "−18"),
-        ("src/pay…", "+87", "−0"),
-        ("tests/w…", "+64", "−6"),
-        ("", "+12", "−12"),
+    let wide = slice == Slice::Palette;
+    // (wide name, dock-truncated name, adds, dels, generated)
+    const FILES: [(&str, &str, &str, &str, bool); 4] = [
+        ("src/payments/webhook.rs", "src/pa…", "+42", "−18", false),
+        ("src/payments/retry.rs", "src/pay…", "+87", "−0", false),
+        ("tests/webhook_retry.rs", "tests/w…", "+64", "−6", false),
+        ("Cargo.lock", "", "+12", "−12", true),
     ];
     let mut card = col()
         .key(if header {
@@ -785,7 +793,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>) -> El {
                 .child(icon(&crate::CHEV_R, 12.0).color(hue(0x005B_8DEF))),
         );
     }
-    for (name, adds, dels) in &FILES[rows] {
+    for (wide_name, narrow_name, adds, dels, generated) in &FILES[rows] {
         let mut row_ = row()
             .h(44.0)
             .items_center()
@@ -800,7 +808,25 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>) -> El {
                     .fill(hue(0x00C9_6A45).alpha(0.35))
                     .border(1.4, hue(0x00C9_6A45).alpha(0.8)),
             );
-        if name.is_empty() {
+        if wide {
+            row_ = row_.child(
+                label(wide_name, 13.5, 400.0, t.text)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            );
+            if *generated {
+                row_ = row_.child(
+                    row()
+                        .h(18.0)
+                        .items_center()
+                        .px(7.0)
+                        .radius(9.0)
+                        .fill(t.wash(0.06))
+                        .child(label("generated", 11.0, 400.0, t.dim(0.55))),
+                );
+            }
+        } else if narrow_name.is_empty() {
             row_ = row_.child(
                 row()
                     .h(18.0)
@@ -811,12 +837,15 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>) -> El {
                     .child(label("generated", 11.0, 400.0, t.dim(0.55))),
             );
         } else {
-            row_ = row_.child(label(name, 13.5, 400.0, t.text).w(62.0).truncate());
+            row_ = row_.child(label(narrow_name, 13.5, 400.0, t.text).w(62.0).truncate());
         }
         row_ = row_
             .child(label(adds, 12.5, 500.0, t.green))
-            .child(label(dels, 12.5, 500.0, t.red))
-            .child(el().grow(1.0))
+            .child(label(dels, 12.5, 500.0, t.red));
+        if !wide {
+            row_ = row_.child(el().grow(1.0));
+        }
+        row_ = row_
             .child(icon(&FILE_ICON, 13.0).color(hue(0x00D9_9A2B)))
             .child(icon(&crate::PANEL_R, 13.0).color(hue(0x005B_8DEF)));
         card = card.child(row_);
@@ -883,7 +912,9 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     }
     col_el = col_el.child(body);
     if turn.edited_card {
-        col_el = col_el.child(el().h(14.0)).child(edited_card(t, 0..4));
+        col_el = col_el
+            .child(el().h(14.0))
+            .child(edited_card(t, 0..4, s.slice));
     }
     if !turn.at.is_empty() {
         col_el = col_el
@@ -947,9 +978,22 @@ pub fn view(s: &State, t: Tokens) -> El {
             // footer, then the last turn whole.
             column = column
                 .child(el().h(16.0))
-                .child(edited_card(t, 2..4))
+                .child(edited_card(t, 2..4, Slice::Dock))
                 .child(el().h(2.0))
                 .child(footer("9:15 AM", t, "footer-dock-prev"))
+                .child(el().h(20.0));
+            if let Some(turn) = s.transcript.last() {
+                column = column.child(turn_el(turn, 4, s, t));
+            }
+        }
+        Slice::Palette => {
+            // Palette ref: previous card rows 1..4 at the
+            // top, its footer, then the last turn whole.
+            column = column
+                .child(el().h(19.0))
+                .child(edited_card(t, 1..4, Slice::Palette))
+                .child(el().h(2.0))
+                .child(footer("9:15 AM", t, "footer-palette-prev"))
                 .child(el().h(20.0));
             if let Some(turn) = s.transcript.last() {
                 column = column.child(turn_el(turn, 4, s, t));
