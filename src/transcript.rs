@@ -805,7 +805,10 @@ fn prompt_rail(t: Tokens) -> El {
 /// Transcript scroll column + composer, replacing the empty
 /// placeholder once a thread is open / seeded.
 pub fn view(s: &State, t: Tokens) -> El {
-    let mut column = col().key("transcript-column").w(735.0);
+    // With the dock open the content card narrows to 426 at
+    // 1280 wide; the column follows (v1 keeps 16px gutters).
+    let column_w = if s.dock.open { 394.0 } else { 735.0 };
+    let mut column = col().key("transcript-column").w(column_w);
     match s.slice {
         Slice::Tail => {
             // b482d8f rich-bottom framing: the ship-column
@@ -860,7 +863,7 @@ pub fn view(s: &State, t: Tokens) -> El {
                 .key("thread-composer-row")
                 .justify_center()
                 .pb(18.0)
-                .child(col().w(735.0).child(crate::composer(s, t))),
+                .child(col().w(column_w).child(crate::composer(s, t))),
         )
         .child(prompt_rail(t))
 }

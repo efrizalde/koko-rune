@@ -26,6 +26,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod daemon;
+mod dock;
 mod transcript;
 
 use rune::{
@@ -42,23 +43,24 @@ enum Mode {
 
 /// v1 Solid-material tokens (audit §4), resolved values.
 #[derive(Debug, Clone, Copy)]
-struct Tokens {
+pub(crate) struct Tokens {
+    pub(crate) dark: bool,
     frame: Color,
     sidebar: Color,
-    content: Color,
+    pub(crate) content: Color,
     composer: Color,
-    text: Color,
+    pub(crate) text: Color,
     /// Ink base for alpha washes: light rgb(13,13,13), dark rgb(252,252,252).
     ink: Color,
     card_edge: Color,
-    red: Color,
-    green: Color,
+    pub(crate) red: Color,
+    pub(crate) green: Color,
     /// User bubble (transcript refs #FBFBFA / #2A2A2A).
     bubble: Color,
     /// Code block / inline-code chip / table header bg.
     code_bg: Color,
     /// Popover fill (picker panel), measured off the v1 refs.
-    popover: Color,
+    pub(crate) popover: Color,
     /// Recessed field fill inside a popover (search, default row).
     popover_field: Color,
     /// Selected rail-row fill in the picker.
@@ -69,6 +71,7 @@ impl Tokens {
     fn of(mode: Mode) -> Self {
         match mode {
             Mode::Light => Self {
+                dark: false,
                 frame: Color::srgb(0x00DE_DDD7),
                 sidebar: Color::srgb(0x00E7_E6E1),
                 content: Color::srgb(0x00F1_F0EA),
@@ -85,6 +88,7 @@ impl Tokens {
                 rail_selected: Color::srgb(0x00D7_E3E8),
             },
             Mode::Dark => Self {
+                dark: true,
                 frame: Color::srgb(0x002A_2A2A),
                 sidebar: Color::srgb(0x001E_1E1E),
                 content: Color::srgb(0x0015_1515),
@@ -104,12 +108,12 @@ impl Tokens {
     }
 
     /// Alpha wash over the surface (hover/selected/fills).
-    fn wash(self, a: f32) -> Color {
+    pub(crate) fn wash(self, a: f32) -> Color {
         self.ink.alpha(a)
     }
 
     /// Text/icon ink at a given strength.
-    fn dim(self, a: f32) -> Color {
+    pub(crate) fn dim(self, a: f32) -> Color {
         self.ink.alpha(a)
     }
 }
@@ -123,7 +127,7 @@ const CLAUDE: Color = Color {
 };
 
 /// v1 glyph colours (b482d8f refs: icons paint in colour, not ink).
-fn hue(rgb: u32) -> Color {
+pub(crate) fn hue(rgb: u32) -> Color {
     Color::srgb(rgb)
 }
 
@@ -134,11 +138,11 @@ static LOGO: Icon = Icon {
     body: r#"<path d="M28 27V93M28 60L60 27M28 60L60 93M60 27V93M60 60L92 27M60 60L92 93" fill="none" stroke="currentColor" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-fn font(size: f32, weight: f32) -> TextStyle {
+pub(crate) fn font(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight)
 }
 
-const fn glyph(name: &'static str, body: &'static str) -> Icon {
+pub(crate) const fn glyph(name: &'static str, body: &'static str) -> Icon {
     Icon {
         name,
         view: 24.0,
@@ -418,6 +422,8 @@ struct State {
     new_chat: bool,
     /// Locally recorded sends (daemon thread-send is a later slice).
     sent: Vec<String>,
+    /// R3 right dock (src/dock.rs).
+    dock: dock::Dock,
 }
 
 impl Default for State {
@@ -459,6 +465,7 @@ impl Default for State {
             perm_open: false,
             new_chat: false,
             sent: Vec::new(),
+            dock: dock::Dock::default(),
         }
     }
 }
@@ -575,7 +582,7 @@ fn reconnect(s: &mut State) {
     }
 }
 
-fn label(s: &str, size: f32, weight: f32, color: Color) -> El {
+pub(crate) fn label(s: &str, size: f32, weight: f32, color: Color) -> El {
     text(s.to_owned()).font(font(size, weight)).color(color)
 }
 
@@ -652,7 +659,12 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .child(label("Hand off", 14.0, 400.0, t.dim(0.68))),
         )
         .child(chrome_button("tb-more", &DOTS, t, hue(0x00D9_9A2B)))
-        .child(chrome_button("tb-dock", &PANEL_R, t, hue(0x0022_9E6B)))
+        .child(
+            chrome_button("tb-dock", &PANEL_R, t, hue(0x0022_9E6B))
+                .role("button")
+                .label("Toggle right sidebar")
+                .on_press(|s: &mut State| s.dock.toggle()),
+        )
         .child(chrome_button("tb-window", &WINDOW, t, hue(0x005B_8DEF)));
     if s.new_chat {
         return row()
@@ -1875,7 +1887,7 @@ fn content(s: &State, t: Tokens) -> El {
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = Tokens::of(s.mode);
-    let card = row()
+    let mut card = row()
         .key("card")
         .grow(1.0)
         .mr(8.0)
@@ -1883,6 +1895,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .clip_rounded(12.0)
         .child(sidebar(s, t))
         .child(content(s, t));
+    if s.dock.open {
+        card = card.child(dock::view(&s.dock, "Alpha Service", t));
+    }
     // Popovers overlay the whole window (picker covers the
     // titlebar in the b482d8f refs), so they sit at root.
     let mut root = col()
@@ -2065,6 +2080,13 @@ fn seed_picker(s: &mut State, mode: Mode) {
     s.picker_open = true;
 }
 
+/// Seeded dock scene: transcript fixture thread with the dock
+/// open on one pane (b482d8f dock refs, docs/refs-dock-b482d8f.md).
+fn seed_dock(s: &mut State, mode: Mode, scene: &'static str) {
+    seed_transcript(s, mode, transcript::Slice::Tail);
+    s.dock = dock::Dock::seeded(scene);
+}
+
 fn main() {
     rune::run(AppSpec::<State> {
         scenes: &[
@@ -2133,6 +2155,48 @@ fn main() {
             ("picker-open", |s: &mut State| seed_picker(s, Mode::Light)),
             ("picker-open-dark", |s: &mut State| {
                 seed_picker(s, Mode::Dark)
+            }),
+            ("dock-changes", |s: &mut State| {
+                seed_dock(s, Mode::Light, "changes")
+            }),
+            ("dock-changes-dark", |s: &mut State| {
+                seed_dock(s, Mode::Dark, "changes")
+            }),
+            ("dock-history", |s: &mut State| {
+                seed_dock(s, Mode::Light, "history")
+            }),
+            ("dock-history-dark", |s: &mut State| {
+                seed_dock(s, Mode::Dark, "history")
+            }),
+            ("dock-files", |s: &mut State| {
+                seed_dock(s, Mode::Light, "files")
+            }),
+            ("dock-files-dark", |s: &mut State| {
+                seed_dock(s, Mode::Dark, "files")
+            }),
+            ("dock-editor", |s: &mut State| {
+                seed_dock(s, Mode::Light, "editor")
+            }),
+            ("dock-editor-dark", |s: &mut State| {
+                seed_dock(s, Mode::Dark, "editor")
+            }),
+            ("dock-pulls", |s: &mut State| {
+                seed_dock(s, Mode::Light, "pulls")
+            }),
+            ("dock-pulls-dark", |s: &mut State| {
+                seed_dock(s, Mode::Dark, "pulls")
+            }),
+            ("dock-previews", |s: &mut State| {
+                seed_dock(s, Mode::Light, "previews")
+            }),
+            ("dock-previews-dark", |s: &mut State| {
+                seed_dock(s, Mode::Dark, "previews")
+            }),
+            ("dock-notes", |s: &mut State| {
+                seed_dock(s, Mode::Light, "notes")
+            }),
+            ("dock-notes-dark", |s: &mut State| {
+                seed_dock(s, Mode::Dark, "notes")
             }),
         ],
         setup: Some(setup),
