@@ -78,6 +78,23 @@ jobs:
           cargo run -- --snap settings-accounts-dark.png --scene settings-accounts-dark --scale 1
           cargo run -- --snap schedules.png --scene schedules --scale 1
           cargo run -- --snap schedules-dark.png --scene schedules-dark --scale 1
+          cargo run -- --snap palette.png --scene palette --scale 1
+          cargo run -- --snap palette-dark.png --scene palette-dark --scale 1
+          cargo run -- --snap find.png --scene find --scale 1
+          cargo run -- --snap find-dark.png --scene find-dark --scale 1
+          cargo run -- --snap onboarding.png --scene onboarding --scale 1
+          cargo run -- --snap onboarding-dark.png --scene onboarding-dark --scale 1
+          cargo run -- --snap onboarding-agents.png --scene onboarding-agents --scale 1
+          cargo run -- --snap machines.png --scene machines --scale 1
+          cargo run -- --snap machines-dark.png --scene machines-dark --scale 1
+          cargo run -- --snap terminal.png --scene terminal --scale 1
+          cargo run -- --snap terminal-dark.png --scene terminal-dark --scale 1
+          cargo run -- --snap tasks.png --scene tasks --scale 1
+          cargo run -- --snap tasks-dark.png --scene tasks-dark --scale 1
+          cargo run -- --snap tasks-board.png --scene tasks-board --scale 1
+          cargo run -- --snap dialog-confirm.png --scene dialog-confirm --scale 1
+          cargo run -- --snap dialog-confirm-dark.png --scene dialog-confirm-dark --scale 1
+          cargo run -- --snap dialog-rename.png --scene dialog-rename --scale 1
           ls -la *.png
       - uses: actions/upload-artifact@v4
         with: { name: snaps, path: "*.png" }
