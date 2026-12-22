@@ -1,0 +1,19 @@
+[package]
+name = "koko"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Koko desktop on Rust Rune — 1:1 port of koko v1"
+
+[[bin]]
+name = "koko"
+path = "src/main.rs"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "82a3204237eab1f7bf89c5acae1ad5564d2e2dcf" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

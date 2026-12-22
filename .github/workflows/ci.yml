@@ -1,0 +1,53 @@
+name: CI
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.100.1", components: "rustfmt,clippy" }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: Headless snap parity capture
+        run: |
+          cargo run --release -- --snap seeded.png --scene seeded
+          cargo run --release -- --snap seeded-dark.png --scene seeded-dark
+          ls -la *.png
+      - uses: actions/upload-artifact@v4
+        with: { name: snaps, path: "*.png" }
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.100.1", targets: "x86_64-pc-windows-msvc" }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Package single exe + installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/koko.exe dist/
+          Compress-Archive dist/koko.exe koko-windows-single.zip
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" scripts\koko.iss
+          Compress-Archive dist/koko-setup.exe koko-windows-installer.zip
+          Get-FileHash koko-windows-single.zip, koko-windows-installer.zip | Format-Table
+      - name: Silent install/uninstall test
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/koko-setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "install exit $($p.ExitCode)" }
+          $exe = "$env:LOCALAPPDATA\Programs\Koko\koko.exe"
+          if (-not (Test-Path $exe)) { throw "installed exe missing" }
+          $u = Start-Process "$env:LOCALAPPDATA\Programs\Koko\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "uninstall exit $($u.ExitCode)" }
+          if (Test-Path $exe) { throw "exe remains after uninstall" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: koko-windows
+          path: |
+            koko-windows-single.zip
+            koko-windows-installer.zip
