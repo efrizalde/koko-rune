@@ -84,6 +84,9 @@ pub struct Turn {
     pub date: String,
     /// User attachment thumbnail label (seeded screenshot tile).
     pub attachment: bool,
+    /// Thread-diff edited-files card under the body (dock refs:
+    /// v1 attaches the threads.diff card to the last turns).
+    pub edited_card: bool,
 }
 
 /// Which seeded slice a scene paints (scroll framing).
@@ -98,6 +101,10 @@ pub enum Slice {
     Work,
     /// Live daemon thread: every turn, no seed framing.
     Live,
+    /// Dock-open framing (dock refs): bottom-anchored in the
+    /// narrowed column — previous card tail, then the last turn
+    /// whole with its edited-files card.
+    Dock,
 }
 
 fn turn(user: &str, assistant: &str, user_at: &str, at: &str) -> Turn {
@@ -723,6 +730,99 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens) -> El {
     fold.child(el().h(1.0).w_full().fill(t.wash(0.08)).mt(6.0))
 }
 
+/// Edited-files card (v1 turn diff card): header + one row per
+/// file in the seeded thread diff. `rows` selects a slice for
+/// the scrolled-off previous card in the dock framing.
+fn edited_card(t: Tokens, header: bool, rows: std::ops::Range<usize>) -> El {
+    const FILES: [(&str, &str, &str); 4] = [
+        ("src/pa…", "+42", "−18"),
+        ("src/pay…", "+87", "−0"),
+        ("tests/w…", "+64", "−6"),
+        ("", "+12", "−12"),
+    ];
+    let mut card = col()
+        .key(if header {
+            "edited-card"
+        } else {
+            "edited-card-prev"
+        })
+        .w_full()
+        .radius(12.0)
+        .fill(t.wash(0.025))
+        .border(1.0, t.wash(0.07));
+    if header {
+        card = card.child(
+            row()
+                .h(52.0)
+                .items_center()
+                .gap(8.0)
+                .pl(14.0)
+                .pr(10.0)
+                .child(icon(&FILE_ICON, 14.0).color(t.dim(0.55)))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(1.0)
+                        .child(label("Edited 4 files", 13.5, 500.0, t.text))
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .child(label("+205", 12.5, 500.0, t.green))
+                                .child(label("−36", 12.5, 500.0, t.red)),
+                        ),
+                )
+                .child(label("Undo", 13.0, 400.0, t.dim(0.68)))
+                .child(
+                    row()
+                        .h(26.0)
+                        .items_center()
+                        .px(10.0)
+                        .radius(8.0)
+                        .fill(t.wash(0.06))
+                        .child(label("Review", 13.0, 500.0, t.text)),
+                )
+                .child(icon(&crate::CHEV_R, 12.0).color(hue(0x005B_8DEF))),
+        );
+    }
+    for (name, adds, dels) in &FILES[rows] {
+        let mut row_ = row()
+            .h(44.0)
+            .items_center()
+            .gap(8.0)
+            .pl(12.0)
+            .pr(12.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], t.wash(0.06))
+            .child(icon(&crate::CHEV_R, 11.0).color(hue(0x005B_8DEF).alpha(0.85)))
+            .child(
+                el().size(16.0, 16.0)
+                    .radius(8.0)
+                    .fill(hue(0x00C9_6A45).alpha(0.35))
+                    .border(1.4, hue(0x00C9_6A45).alpha(0.8)),
+            );
+        if name.is_empty() {
+            row_ = row_.child(
+                row()
+                    .h(18.0)
+                    .items_center()
+                    .px(7.0)
+                    .radius(9.0)
+                    .fill(t.wash(0.06))
+                    .child(label("generated", 11.0, 400.0, t.dim(0.55))),
+            );
+        } else {
+            row_ = row_.child(label(name, 13.5, 400.0, t.text).w(62.0).truncate());
+        }
+        row_ = row_
+            .child(label(adds, 12.5, 500.0, t.green))
+            .child(label(dels, 12.5, 500.0, t.red))
+            .child(el().grow(1.0))
+            .child(icon(&FILE_ICON, 13.0).color(hue(0x00D9_9A2B)))
+            .child(icon(&crate::PANEL_R, 13.0).color(hue(0x005B_8DEF)));
+        card = card.child(row_);
+    }
+    card
+}
+
 fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     let mut col_el = col().key(format!("turn-{idx}")).w_full();
     if !turn.date.is_empty() {
@@ -781,6 +881,9 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
         body = body.child(block_el(block, t));
     }
     col_el = col_el.child(body);
+    if turn.edited_card {
+        col_el = col_el.child(el().h(14.0)).child(edited_card(t, true, 0..4));
+    }
     if !turn.at.is_empty() {
         col_el = col_el
             .child(el().h(2.0))
@@ -806,8 +909,9 @@ fn prompt_rail(t: Tokens) -> El {
 /// placeholder once a thread is open / seeded.
 pub fn view(s: &State, t: Tokens) -> El {
     // With the dock open the content card narrows to 426 at
-    // 1280 wide; the column follows (v1 keeps 16px gutters).
-    let column_w = if s.dock.open { 394.0 } else { 735.0 };
+    // 1280 wide and v1's column narrows to 312 centred in it
+    // (dock refs: text/composer edges at 364/676).
+    let column_w = if s.dock.open { 312.0 } else { 735.0 };
     let mut column = col().key("transcript-column").w(column_w);
     match s.slice {
         Slice::Tail => {
@@ -831,6 +935,19 @@ pub fn view(s: &State, t: Tokens) -> El {
                     turn
                 };
                 column = column.child(turn_el(turn, i, s, t));
+            }
+        }
+        Slice::Dock => {
+            // Bottom-anchored: previous turn's card tail +
+            // footer, then the last turn whole.
+            column = column
+                .child(el().h(16.0))
+                .child(edited_card(t, false, 2..4))
+                .child(el().h(2.0))
+                .child(footer("9:15 AM", t, "footer-dock-prev"))
+                .child(el().h(20.0));
+            if let Some(turn) = s.transcript.last() {
+                column = column.child(turn_el(turn, 4, s, t));
             }
         }
         Slice::Top | Slice::Work | Slice::Live => {

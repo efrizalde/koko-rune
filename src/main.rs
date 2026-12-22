@@ -1218,8 +1218,16 @@ fn chip(
         .press_fill(t.wash(0.08))
         .on_press(on_press)
         .child(icon(glyph, 14.0).color(glyph_color))
-        .child(label(text, 14.0, 400.0, t.dim(0.9)).shrink().truncate())
-        .child(icon(&CHEV_D, 11.0).color(hue(0x003B_82F6)))
+        .child(if text.is_empty() {
+            el().size(0.0, 0.0)
+        } else {
+            label(text, 14.0, 400.0, t.dim(0.9)).shrink().truncate()
+        })
+        .child(if text.is_empty() {
+            el().size(0.0, 0.0)
+        } else {
+            icon(&CHEV_D, 11.0).color(hue(0x003B_82F6))
+        })
 }
 
 fn agent_mark(agent: usize, t: Tokens) -> El {
@@ -1353,6 +1361,8 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                     })),
             ),
     );
+    // Narrow (dock open): v1's footer tab keeps only the icons.
+    let narrow = s.dock.open;
     let mut tab = row()
         .key("composer-modes")
         .h(35.0)
@@ -1369,7 +1379,11 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             "permission-chip",
             &SHIELD,
             hue(0x0022_9E6B),
-            PERMISSION_MODES[s.permission].0,
+            if narrow {
+                ""
+            } else {
+                PERMISSION_MODES[s.permission].0
+            },
             t,
             |s: &mut State| {
                 s.perm_open = !s.perm_open;
@@ -1394,16 +1408,22 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             s.perm_open = false;
         })
         .child(agent_mark(s.agent, t))
-        .child(
+        .child(if narrow {
+            el().size(0.0, 0.0)
+        } else {
             label(model_label, 14.0, 400.0, t.dim(0.9))
                 .shrink()
-                .truncate(),
-        );
+                .truncate()
+        });
     if let Some(effort) = s.effort {
         model_chip =
             model_chip.child(label(effort, 13.0, 500.0, hue(0x000E_7C86)).key("effort-chip"));
     }
-    tab = tab.child(model_chip.child(icon(&CHEV_D, 11.0).color(hue(0x003B_82F6))));
+    tab = tab.child(model_chip.child(if narrow {
+        el().size(0.0, 0.0)
+    } else {
+        icon(&CHEV_D, 11.0).color(hue(0x003B_82F6))
+    }));
     col().key("composer").w_full().child(pill).child(
         row()
             .key("composer-strip")
@@ -2084,6 +2104,10 @@ fn seed_picker(s: &mut State, mode: Mode) {
 /// open on one pane (b482d8f dock refs, docs/refs-dock-b482d8f.md).
 fn seed_dock(s: &mut State, mode: Mode, scene: &'static str) {
     seed_transcript(s, mode, transcript::Slice::Tail);
+    s.slice = transcript::Slice::Dock;
+    if let Some(last) = s.transcript.last_mut() {
+        last.edited_card = true;
+    }
     s.dock = dock::Dock::seeded(scene);
 }
 

@@ -31,12 +31,10 @@ macro_rules! glyphs {
 glyphs! {
     DIFF = r#"<path d="M12 3v18M5 8l7-5 7 5M5 16l7 5 7-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
     FOLDER = r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    NOTE = r#"<path d="M6 2.5h8L19 7.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V4A1.5 1.5 0 0 1 6.5 2.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M13.5 2.5v5.5H19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
     FEATHER = r#"<path d="M12.67 19a2 2 0 0 0 1.42-.59l6.15-6.15a6 6 0 0 0-8.49-8.49L5.6 9.92A2 2 0 0 0 5 11.34V18a1 1 0 0 0 1 1Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8 2 22M17.5 15H9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
     PR = r#"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    X = r#"<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
     PANEL_R = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14.5 4v16" stroke="currentColor" stroke-width="1.7"/>"#;
     CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SEARCH = r#"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
@@ -694,7 +692,11 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             .hover(t.wash(0.10))
             .on_press(move |s: &mut State| s.dock.close(tab))
             .child(if active {
-                icon(&X, 11.0).color(t.dim(0.62))
+                // v1 tab close paints as a pink dot until hover.
+                el().size(9.0, 9.0)
+                    .radius(4.5)
+                    .fill(hue(0x00E5_6B9A).alpha(0.35))
+                    .border(1.2, hue(0x00E5_6B9A))
             } else {
                 el().size(11.0, 11.0)
             }),
@@ -838,7 +840,7 @@ fn empty_pane(t: Tokens) -> El {
 fn env_row(key: &str, glyph: &'static Icon, text: &str, trailing: Option<&str>, t: Tokens) -> El {
     let mut row_ = row()
         .key(key.to_owned())
-        .h(36.0)
+        .h(34.0)
         .items_center()
         .gap(8.0)
         .px(8.0)
@@ -881,7 +883,7 @@ fn change_row(change: &Change, t: Tokens) -> El {
         .radius(6.0)
         .hover(t.wash(0.08))
         .on_press(|s: &mut State| s.dock.choose(Tab::File))
-        .child(icon(&NOTE, 14.0).color(t.dim(0.62)))
+        .child(icon(&RUST, 15.0).color(hue(0x00C9_6A45)))
         .child(label(name, 13.0, 400.0, t.text).shrink().truncate());
     if !folder.is_empty() {
         row_ = row_.child(label(folder, 12.0, 400.0, t.dim(0.45)).shrink().truncate());
@@ -937,8 +939,8 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
                     .items_center()
                     .px(6.0)
                     .radius(8.0)
-                    .fill(accent(t).alpha(0.12))
-                    .child(label("HEAD", 10.0, 600.0, accent(t))),
+                    .fill(t.wash(0.06))
+                    .child(label("HEAD", 10.0, 600.0, t.green)),
             );
         }
         for reference in commit.refs {
@@ -953,7 +955,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
             );
         }
         // Graph lane: line through, node at centre (HEAD filled).
-        let node_color = if selected { accent(t) } else { t.dim(0.45) };
+        let node_color = if commit.head { t.green } else { t.dim(0.45) };
         let lane = col()
             .w(14.0)
             .h(44.0)
@@ -983,7 +985,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
                 .pr(8.0)
                 .radius(6.0)
                 .fill(if selected {
-                    accent(t).alpha(0.10)
+                    t.wash(0.045)
                 } else {
                     Color::TRANSPARENT
                 })
@@ -1342,17 +1344,18 @@ fn highlight(line: &str) -> Vec<Span> {
 }
 
 fn editor_pane(t: Tokens) -> El {
-    let mut code = col().key("dock-file-content").w_full().pt(8.0);
-    for (i, line) in WEBHOOK_RS.lines().enumerate() {
+    let mut code = col().key("dock-file-content").w_full().pt(6.0);
+    for (i, line) in WEBHOOK_RS.lines().chain([""]).enumerate() {
         code = code.child(
             row()
                 .h(20.0)
                 .items_center()
-                .child(
-                    label(&format!("{}", i + 1), 11.0, 400.0, t.dim(0.35))
-                        .w(44.0)
-                        .pr(12.0),
-                )
+                .child(row().w(38.0).pr(10.0).justify_end().child(label(
+                    &format!("{}", i + 1),
+                    11.0,
+                    400.0,
+                    t.dim(0.35),
+                )))
                 .child(
                     rich(line.to_owned(), highlight(line))
                         .font(font(12.5, 400.0).mono().lh(20.0))
