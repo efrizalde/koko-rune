@@ -1,0 +1,1247 @@
+//! Daemon client on `rune::task::serve`: discovery, connect/auth,
+//! initial lists, event subscription, heartbeat, reconnect backoff.
+//!
+//! Wire behaviour mirrors the v2 `koko-client` (which mirrors v1):
+//! `KOKO_URL`/`KOKO_TOKEN` env pair wins, else `~/.koko/daemon.token`
+//! with `daemon.listen` over `daemon.port` (default port 4173);
+//! Bearer auth at the WS upgrade; `daemon.info` protocol-version
+//! probe, `projects.list` + `threads.list`, then
+//! `events.subscribe(after_seq = head_seq)`. There is no separate
+//! HTTP API: `http(s)://` spellings normalize to `ws(s)://`.
+//!
+//! The serve thread owns the socket (blocking tungstenite, 250ms
+//! read ticks so commands/heartbeat stay responsive) and posts
+//! [`Event`]s to the UI, waking it via the setup [`rune::Waker`];
+//! `poll` drains them into app state. Commands flow back over a
+//! second channel the loop checks between ticks.
+
+use std::io::ErrorKind;
+use std::net::TcpStream;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+/// Default daemon port (v1/v2 discovery).
+pub const DEFAULT_PORT: u16 = 4173;
+/// Wire protocol version this client speaks (`daemon.info` probe).
+pub const PROTOCOL_VERSION: u64 = 1;
+/// Free-chat pseudo-project: its threads render under Recents.
+pub const FREE_CHAT_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000001";
+
+const READ_TICK: Duration = Duration::from_millis(250);
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const HEARTBEAT: Duration = Duration::from_secs(20);
+const REFRESH_MIN_GAP: Duration = Duration::from_millis(500);
+/// Frame cap matching the protocol's `MAX_FRAME_BYTES`.
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Connection state painted in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Conn {
+    /// First connect in flight (also the pre-setup default).
+    #[default]
+    Connecting,
+    /// Authenticated, lists loaded, events subscribed.
+    Connected,
+    /// Was connected; backing off / retrying after a loss.
+    Reconnecting {
+        /// Delay before the next attempt, when backing off.
+        delay_ms: u64,
+        /// Failure line while backing off (failed banner pill);
+        /// `None` while an attempt is in flight.
+        reason: Option<String>,
+    },
+    /// Never connected yet; discovery/connect keeps failing.
+    Unavailable {
+        /// Human-readable failure (never carries the token).
+        reason: String,
+    },
+    /// Daemon rejected the credential (401 at upgrade).
+    NeedsPairing,
+}
+
+/// One project row from `projects.list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRow {
+    /// Project id.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+}
+
+/// One thread row from `threads.list` (sidebar subset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadRow {
+    /// Owning project id ([`FREE_CHAT_PROJECT_ID`] for free chats).
+    pub project_id: String,
+    /// Thread title.
+    pub title: String,
+    /// Pinned threads carry the pin glyph.
+    pub pinned: bool,
+    /// Last turn failed (red octagon glyph).
+    pub failed: bool,
+    /// Archived threads hide from the list.
+    pub archived: bool,
+    /// Subagent/delegated child: hidden from top-level lists.
+    pub child: bool,
+}
+
+/// Initial/refresh lists, replace semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lists {
+    /// All projects, daemon order.
+    pub projects: Vec<ProjectRow>,
+    /// All threads, daemon order.
+    pub threads: Vec<ThreadRow>,
+    /// Project ids with archived threads (Archived row).
+    pub archived_projects: Vec<String>,
+    /// Event head at list time; the subscribe cursor.
+    pub head_seq: i64,
+}
+
+/// What the client posts into app state.
+#[derive(Debug)]
+pub enum Event {
+    /// Connection state changed.
+    Conn(Conn),
+    /// `daemon.info` verified; hostname for the machine row.
+    Info {
+        /// Daemon machine hostname (may be empty).
+        hostname: String,
+    },
+    /// Project/thread lists loaded or refreshed.
+    Lists(Box<Lists>),
+    /// One daemon event arrived; lists refresh separately when
+    /// its kind changes them.
+    DaemonSeq {
+        /// Per-daemon monotonic sequence number.
+        seq: i64,
+    },
+}
+
+/// UI → client commands, checked between read ticks. Dropping
+/// the handle stops the client thread (channel disconnect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Drop the socket / cut the backoff and retry now.
+    Reconnect,
+}
+
+/// UI-side handle: drain `events` in `poll`, send `commands`.
+#[derive(Debug)]
+pub struct Handle {
+    /// Client → UI events.
+    pub events: Receiver<Event>,
+    /// UI → client commands.
+    pub commands: Sender<Command>,
+}
+
+/// Starts the client on a `rune::task::serve` thread. The serve
+/// channel carries one start tick; the loop then runs until
+/// [`Command::Shutdown`] or the UI side hangs up.
+pub fn start(waker: rune::Waker) -> Handle {
+    start_at(waker, None)
+}
+
+/// `fixed` pins the endpoint (tests); production re-resolves
+/// discovery on every attempt so a daemon starting later, or a
+/// rotated token file, is picked up without a restart.
+fn start_at(waker: rune::Waker, fixed: Option<Endpoint>) -> Handle {
+    let (events_tx, events_rx) = channel::<Event>();
+    let (commands_tx, commands_rx) = channel::<Command>();
+    let (start_tx, start_rx) = channel::<()>();
+    let boot_tx = events_tx.clone();
+    let served = rune::task::serve("kokod-client", start_rx, move |()| {
+        run_loop(&events_tx, &commands_rx, &waker, fixed.as_ref());
+        ControlFlow::Break(())
+    });
+    match served {
+        Ok(()) => {
+            // Receiver lives in the serve thread; a failed send
+            // means it already exited before starting.
+            if start_tx.send(()).is_err() {
+                drop(boot_tx.send(Event::Conn(Conn::Unavailable {
+                    reason: "daemon client thread exited at startup".to_owned(),
+                })));
+            }
+        }
+        Err(err) => {
+            drop(boot_tx.send(Event::Conn(Conn::Unavailable {
+                reason: format!("could not start daemon client: {err}"),
+            })));
+        }
+    }
+    Handle {
+        events: events_rx,
+        commands: commands_tx,
+    }
+}
+
+// ---------------------------------------------------------------- discovery
+
+/// A resolved daemon endpoint + credential.
+#[derive(Debug, Clone)]
+struct Endpoint {
+    ws_url: String,
+    token: String,
+}
+
+/// The default data dir: `~/.koko` on every OS.
+fn default_data_dir() -> PathBuf {
+    home_dir(std::env::var_os("HOME"), std::env::var_os("USERPROFILE")).join(".koko")
+}
+
+/// Blank/padded `HOME` is no home; Windows shells often name the
+/// profile only in `USERPROFILE` (v2 discovery semantics).
+fn home_dir(home: Option<std::ffi::OsString>, userprofile: Option<std::ffi::OsString>) -> PathBuf {
+    fn usable(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+        let raw = raw?;
+        match raw.to_str() {
+            Some(text) => {
+                let text = text.trim();
+                (!text.is_empty()).then(|| PathBuf::from(text))
+            }
+            None => Some(PathBuf::from(raw)),
+        }
+    }
+    usable(home)
+        .or_else(|| usable(userprofile))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Env pair wins when both are present, non-blank, and the URL
+/// names a dialable authority; else the data-dir files. A named
+/// data dir without a port file is an error, never a fallback.
+fn resolve_with(
+    env_url: Option<String>,
+    env_token: Option<String>,
+    data_dir: Option<&Path>,
+) -> Result<Endpoint, String> {
+    if let (Some(url), Some(token)) = (env_url, env_token) {
+        let (url, token) = (url.trim(), token.trim());
+        let ws_url = normalize_ws_url(url);
+        if !token.is_empty() && usable_authority(&ws_url) {
+            return Ok(Endpoint {
+                ws_url,
+                token: token.to_owned(),
+            });
+        }
+    }
+    let dir = data_dir.map_or_else(default_data_dir, Path::to_path_buf);
+    let token = read_trimmed(&dir.join("daemon.token"))
+        .ok_or_else(|| format!("no daemon.token in {} (is kokod running?)", dir.display()))?;
+    let ws_url = match (
+        read_trimmed(&dir.join("daemon.listen")),
+        read_trimmed(&dir.join("daemon.port")),
+    ) {
+        (Some(listen), _) => {
+            let ws_url = normalize_ws_url(&listen);
+            if !usable_authority(&ws_url) {
+                return Err(format!(
+                    "invalid daemon.listen in {} (is kokod running?)",
+                    dir.display()
+                ));
+            }
+            ws_url
+        }
+        (None, Some(port)) => {
+            // Digits only: `+4173` parses as u16 but is not a
+            // port spelling any daemon writes.
+            let port: u16 = port
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| port.parse().ok())
+                .flatten()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| {
+                    format!(
+                        "invalid daemon.port in {} (is kokod running?)",
+                        dir.display()
+                    )
+                })?;
+            format!("ws://127.0.0.1:{port}/ws")
+        }
+        (None, None) => {
+            return Err(format!(
+                "no daemon.port in {} (is kokod running?)",
+                dir.display()
+            ));
+        }
+    };
+    Ok(Endpoint { ws_url, token })
+}
+
+fn resolve() -> Result<Endpoint, String> {
+    resolve_with(
+        std::env::var("KOKO_URL").ok(),
+        std::env::var("KOKO_TOKEN").ok(),
+        None,
+    )
+}
+
+/// Whether a normalized URL names a dialable authority: non-empty
+/// host and, when spelled out, a real port. Whitespace/control
+/// anywhere makes the whole URL one no socket accepts.
+fn usable_authority(ws_url: &str) -> bool {
+    if ws_url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((_, rest)) = ws_url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let valid_port = |port: &str| {
+        !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port != 0)
+    };
+    if let Some(bracketed) = host.strip_prefix('[') {
+        return bracketed.split_once(']').is_some_and(|(inside, after)| {
+            inside.parse::<std::net::Ipv6Addr>().is_ok()
+                && match after.strip_prefix(':') {
+                    Some(port) => valid_port(port),
+                    None => after.is_empty(),
+                }
+        });
+    }
+    if host.contains(['[', ']']) {
+        return false;
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) => !name.is_empty() && !name.contains(':') && valid_port(port),
+        None => !host.is_empty(),
+    }
+}
+
+/// Normalizes a daemon address to a `/ws` WebSocket URL:
+/// http→ws, https→wss, default port for bare hosts, `/ws` suffix.
+fn normalize_ws_url(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let secure = |scheme: &str| matches!(scheme.to_ascii_lowercase().as_str(), "https" | "wss");
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => (if secure(scheme) { "wss" } else { "ws" }, rest),
+        // A known scheme with one slash (or none) still names
+        // the scheme, not a host called "ws".
+        None => match raw.split_once(':') {
+            Some((scheme, rest))
+                if matches!(
+                    scheme.to_ascii_lowercase().as_str(),
+                    "ws" | "wss" | "http" | "https"
+                ) =>
+            {
+                (
+                    if secure(scheme) { "wss" } else { "ws" },
+                    rest.trim_start_matches('/'),
+                )
+            }
+            _ => ("ws", raw),
+        },
+    };
+    let (authority_path, suffix) = match rest.find(['?', '#']) {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    let (authority, path) = match authority_path.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (authority_path, String::new()),
+    };
+    let authority = with_default_port(authority);
+    let path = path.trim_end_matches('/');
+    let path = if path.ends_with("/ws") {
+        path.to_owned()
+    } else {
+        format!("{path}/ws")
+    };
+    format!("{scheme}://{authority}{path}{suffix}")
+}
+
+/// Adds [`DEFAULT_PORT`] when the authority carries no port
+/// (userinfo and IPv6 literals handled).
+fn with_default_port(authority: &str) -> String {
+    let (userinfo, host) = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => (format!("{userinfo}@"), host),
+        None => (String::new(), authority),
+    };
+    if host.is_empty() {
+        return authority.to_owned();
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((_, "")) => format!("{userinfo}{host}:{DEFAULT_PORT}"),
+            Some((_, ":")) => format!("{userinfo}{host}{DEFAULT_PORT}"),
+            _ => authority.to_owned(),
+        };
+    }
+    match host.matches(':').count() {
+        0 => format!("{userinfo}{host}:{DEFAULT_PORT}"),
+        1 if host.ends_with(':') => format!("{userinfo}{host}{DEFAULT_PORT}"),
+        1 => authority.to_owned(),
+        // Bare IPv6 literal: bracket it before adding the port.
+        _ if host.parse::<std::net::Ipv6Addr>().is_ok() => {
+            format!("{userinfo}[{host}]:{DEFAULT_PORT}")
+        }
+        _ => authority.to_owned(),
+    }
+}
+
+// ------------------------------------------------------------------ backoff
+
+/// Reconnect backoff: 500ms doubling to a 15s cap, full jitter
+/// (v1/v2 reference client), reset on a successful session.
+#[derive(Debug, Clone, Default)]
+struct Backoff {
+    attempt: u32,
+}
+
+impl Backoff {
+    fn reset(&mut self) {
+        self.attempt = 0;
+    }
+
+    fn ceiling(&self) -> Duration {
+        let exp = 500u64.saturating_mul(1u64 << self.attempt.min(8));
+        Duration::from_millis(exp.min(15_000))
+    }
+
+    /// Next delay: uniform in `[0, ceiling]`; `rand_unit` is
+    /// caller-supplied so tests stay deterministic.
+    fn next_delay(&mut self, rand_unit: f64) -> Duration {
+        let ceiling = self.ceiling();
+        self.attempt = self.attempt.saturating_add(1);
+        // NaN would panic in `mul_f64`; a broken jitter source
+        // means full ceiling, not a reconnect hammer.
+        let unit = if rand_unit.is_nan() {
+            1.0
+        } else {
+            rand_unit.clamp(0.0, 1.0)
+        };
+        ceiling.mul_f64(unit)
+    }
+}
+
+/// Jitter source without a rand dependency: sub-second clock bits.
+fn jitter_unit() -> f64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    f64::from(nanos % 1_000_000) / 1_000_000.0
+}
+
+// ------------------------------------------------------------------- frames
+
+/// One inbound JSON-RPC frame, classified.
+#[derive(Debug, PartialEq)]
+enum Frame {
+    Response {
+        id: i64,
+        result: Result<Value, String>,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Ignore,
+}
+
+/// Parses one text frame. A frame with `method`/`params` but no
+/// `result`/`error` is server-initiated even when it carries an
+/// id (v2 envelope rule); error wins over result.
+fn parse_frame(text: &str) -> Frame {
+    if text.len() > MAX_FRAME_BYTES {
+        return Frame::Ignore;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Frame::Ignore;
+    };
+    let Some(object) = value.as_object() else {
+        return Frame::Ignore;
+    };
+    let server_initiated = (object.contains_key("method") || object.contains_key("params"))
+        && !object.contains_key("result")
+        && !object.contains_key("error");
+    if server_initiated {
+        return match object.get("method").and_then(Value::as_str) {
+            Some(method) => Frame::Notification {
+                method: method.to_owned(),
+                params: object.get("params").cloned().unwrap_or(Value::Null),
+            },
+            None => Frame::Ignore,
+        };
+    }
+    let Some(id) = object.get("id").and_then(Value::as_i64) else {
+        return Frame::Ignore;
+    };
+    if let Some(error) = object.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("daemon error")
+            .to_owned();
+        return Frame::Response {
+            id,
+            result: Err(message),
+        };
+    }
+    Frame::Response {
+        id,
+        result: Ok(object.get("result").cloned().unwrap_or(Value::Null)),
+    }
+}
+
+/// Subscribe cursor from a raw `threads.list` result: malformed
+/// or negative heads clamp to 0, u64 heads past `i64::MAX`
+/// saturate instead of replaying from the beginning.
+fn head_seq_of(threads: &Value) -> i64 {
+    threads.get("head_seq").map_or(0, |value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_u64().map(|n| i64::try_from(n).unwrap_or(i64::MAX)))
+            .unwrap_or(0)
+            .max(0)
+    })
+}
+
+fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Decodes `projects.list` + `threads.list` results, skipping
+/// rows that do not carry the fields the sidebar paints.
+fn parse_lists(projects: &Value, threads: &Value) -> Lists {
+    let projects = projects
+        .get("projects")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| !str_field(row, "id").is_empty())
+                .map(|row| ProjectRow {
+                    id: str_field(row, "id").to_owned(),
+                    name: str_field(row, "name").to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let thread_rows = threads
+        .get("threads")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| !str_field(row, "id").is_empty())
+                .map(|row| ThreadRow {
+                    project_id: str_field(row, "project_id").to_owned(),
+                    title: str_field(row, "title").to_owned(),
+                    pinned: row.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                    failed: str_field(row, "status").trim() == "failed",
+                    archived: str_field(row, "status").trim() == "archived",
+                    child: row.get("subagent").is_some_and(|v| !v.is_null())
+                        || row.get("delegation").is_some_and(|v| !v.is_null()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let archived_projects = threads
+        .get("archived")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row.get("count").and_then(Value::as_u64).unwrap_or(0) > 0)
+                .map(|row| str_field(row, "project_id").to_owned())
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Lists {
+        projects,
+        threads: thread_rows,
+        archived_projects,
+        head_seq: head_seq_of(threads),
+    }
+}
+
+/// Event kinds that change the sidebar lists; anything else only
+/// advances the seq cursor (transcript fold is a later slice).
+fn refreshes_lists(kind: &str) -> bool {
+    matches!(
+        kind,
+        "thread_created"
+            | "thread_updated"
+            | "thread_deleted"
+            | "project_created"
+            | "project_updated"
+            | "project_deleted"
+            | "projects_changed"
+    )
+}
+
+// -------------------------------------------------------------------- loop
+
+/// How a session ended.
+enum End {
+    /// UI asked to stop (or hung up).
+    Shutdown,
+    /// UI asked for an immediate reconnect.
+    Reconnect,
+    /// Credential rejected; wait for an explicit reconnect.
+    Pairing,
+    /// Transient failure; back off and retry.
+    Retry(String),
+}
+
+fn emit(events: &Sender<Event>, waker: &rune::Waker, event: Event) -> bool {
+    if events.send(event).is_err() {
+        return false;
+    }
+    waker();
+    true
+}
+
+fn run_loop(
+    events: &Sender<Event>,
+    commands: &Receiver<Command>,
+    waker: &rune::Waker,
+    fixed: Option<&Endpoint>,
+) {
+    let mut backoff = Backoff::default();
+    let mut ever_connected = false;
+    loop {
+        if !emit(
+            events,
+            waker,
+            Event::Conn(if ever_connected {
+                Conn::Reconnecting {
+                    delay_ms: 0,
+                    reason: None,
+                }
+            } else {
+                Conn::Connecting
+            }),
+        ) {
+            return;
+        }
+        match session(events, commands, waker, fixed, &mut ever_connected) {
+            End::Shutdown => return,
+            End::Reconnect => backoff.reset(),
+            End::Pairing => {
+                if !emit(events, waker, Event::Conn(Conn::NeedsPairing)) {
+                    return;
+                }
+                // Terminal until paired: only an explicit
+                // reconnect (or shutdown) moves it on.
+                match commands.recv() {
+                    Ok(Command::Reconnect) => backoff.reset(),
+                    Err(_) => return,
+                }
+            }
+            End::Retry(reason) => {
+                let delay = backoff.next_delay(jitter_unit());
+                let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                let conn = if ever_connected {
+                    Conn::Reconnecting {
+                        delay_ms,
+                        reason: Some(reason),
+                    }
+                } else {
+                    Conn::Unavailable { reason }
+                };
+                if !emit(events, waker, Event::Conn(conn)) {
+                    return;
+                }
+                match commands.recv_timeout(delay) {
+                    Ok(Command::Reconnect) => backoff.reset(),
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+    }
+}
+
+type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+
+struct Client<'a> {
+    ws: Socket,
+    next_id: i64,
+    events: &'a Sender<Event>,
+    commands: &'a Receiver<Command>,
+    waker: &'a rune::Waker,
+    last_seq: i64,
+    lists_dirty: bool,
+    last_refresh: Instant,
+}
+
+impl Client<'_> {
+    fn post(&self, event: Event) -> Result<(), End> {
+        if emit(self.events, self.waker, event) {
+            Ok(())
+        } else {
+            Err(End::Shutdown)
+        }
+    }
+
+    /// Non-blocking command check between read ticks.
+    fn poll_command(&self) -> Result<(), End> {
+        match self.commands.try_recv() {
+            Ok(Command::Reconnect) => Err(End::Reconnect),
+            Err(TryRecvError::Disconnected) => Err(End::Shutdown),
+            Err(TryRecvError::Empty) => Ok(()),
+        }
+    }
+
+    /// Reads one text frame; `Ok(None)` on a read tick timeout.
+    fn read_text(&mut self) -> Result<Option<String>, End> {
+        match self.ws.read() {
+            Ok(Message::Text(text)) => Ok(Some(text.to_string())),
+            Ok(Message::Close(_)) => Err(End::Retry("daemon closed the connection".into())),
+            Ok(_) => {
+                // Ping/pong/binary: flush any queued pong.
+                self.ws
+                    .flush()
+                    .map_err(|e| End::Retry(format!("daemon socket write failed: {e}")))?;
+                Ok(None)
+            }
+            Err(tungstenite::Error::Io(err))
+                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(End::Retry(format!("daemon connection lost: {err}"))),
+        }
+    }
+
+    fn on_notification(&mut self, method: &str, params: &Value) -> Result<(), End> {
+        match method {
+            "event" => {
+                let event = params.get("event").unwrap_or(&Value::Null);
+                let seq = event.get("seq").and_then(Value::as_i64).unwrap_or(0);
+                let kind = str_field(event, "kind").to_owned();
+                if seq > self.last_seq {
+                    self.last_seq = seq;
+                    self.post(Event::DaemonSeq { seq })?;
+                }
+                if refreshes_lists(&kind) {
+                    self.lists_dirty = true;
+                }
+            }
+            "events.ready" => {
+                let head = params
+                    .get("head_seq")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                self.last_seq = self.last_seq.max(head);
+            }
+            "events.lagged" => {
+                // Fell behind: resubscribe from the last applied
+                // seq and refresh the lists to close the gap.
+                let after = self.last_seq;
+                self.call("events.subscribe", json!({ "after_seq": after }))?;
+                self.lists_dirty = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// One RPC call; notifications arriving meanwhile are folded,
+    /// never mistaken for the response.
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, End> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        if frame.len() > MAX_FRAME_BYTES {
+            return Err(End::Retry(format!("{method} frame too large")));
+        }
+        self.ws
+            .send(Message::Text(frame.into()))
+            .map_err(|e| End::Retry(format!("daemon socket write failed: {e}")))?;
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(End::Retry(format!("{method} timed out")));
+            }
+            self.poll_command()?;
+            let Some(text) = self.read_text()? else {
+                continue;
+            };
+            match parse_frame(&text) {
+                Frame::Response { id: got, result } if got == id => {
+                    return result.map_err(End::Retry);
+                }
+                Frame::Notification { method, params } => {
+                    self.on_notification(&method, &params)?;
+                }
+                Frame::Response { .. } | Frame::Ignore => {}
+            }
+        }
+    }
+
+    fn fetch_lists(&mut self) -> Result<Lists, End> {
+        let projects = self.call("projects.list", json!({}))?;
+        let threads = self.call("threads.list", json!({}))?;
+        Ok(parse_lists(&projects, &threads))
+    }
+}
+
+fn session(
+    events: &Sender<Event>,
+    commands: &Receiver<Command>,
+    waker: &rune::Waker,
+    fixed: Option<&Endpoint>,
+    ever_connected: &mut bool,
+) -> End {
+    let endpoint = match fixed {
+        Some(endpoint) => endpoint.clone(),
+        None => match resolve() {
+            Ok(endpoint) => endpoint,
+            Err(reason) => return End::Retry(reason),
+        },
+    };
+    let mut request = match endpoint.ws_url.as_str().into_client_request() {
+        Ok(request) => request,
+        Err(err) => return End::Retry(format!("invalid daemon address: {err}")),
+    };
+    let auth = match format!("Bearer {}", endpoint.token).parse() {
+        Ok(auth) => auth,
+        Err(_) => return End::Pairing,
+    };
+    request
+        .headers_mut()
+        .insert(tungstenite::http::header::AUTHORIZATION, auth);
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(MAX_FRAME_BYTES);
+    config.max_frame_size = Some(MAX_FRAME_BYTES);
+    let (mut ws, _response) =
+        match tungstenite::client::connect_with_config(request, Some(config), 0) {
+            Ok(pair) => pair,
+            Err(tungstenite::Error::Http(response)) if response.status().as_u16() == 401 => {
+                return End::Pairing;
+            }
+            Err(err) => {
+                return End::Retry(format!("daemon unreachable at {}: {err}", endpoint.ws_url));
+            }
+        };
+    // Read ticks keep commands/heartbeat responsive on the
+    // blocking socket.
+    let tcp = match ws.get_mut() {
+        MaybeTlsStream::Plain(stream) => stream,
+        MaybeTlsStream::Rustls(stream) => &mut stream.sock,
+        _ => return End::Retry("unsupported daemon transport".into()),
+    };
+    drop(tcp.set_read_timeout(Some(READ_TICK)));
+    drop(tcp.set_nodelay(true));
+
+    let mut client = Client {
+        ws,
+        next_id: 1,
+        events,
+        commands,
+        waker,
+        last_seq: 0,
+        lists_dirty: false,
+        last_refresh: Instant::now(),
+    };
+    match serve_session(&mut client, ever_connected) {
+        Ok(()) => End::Shutdown,
+        Err(end) => end,
+    }
+}
+
+fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(), End> {
+    let info = client.call("daemon.info", json!({}))?;
+    let version = info
+        .get("protocol_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if version != PROTOCOL_VERSION {
+        return Err(End::Retry(format!(
+            "daemon protocol version {version}, expected {PROTOCOL_VERSION}"
+        )));
+    }
+    client.post(Event::Info {
+        hostname: str_field(&info, "hostname").to_owned(),
+    })?;
+    let lists = client.fetch_lists()?;
+    client.last_seq = lists.head_seq;
+    let head_seq = lists.head_seq;
+    client.post(Event::Lists(Box::new(lists)))?;
+    client.call("events.subscribe", json!({ "after_seq": head_seq }))?;
+    *ever_connected = true;
+    client.post(Event::Conn(Conn::Connected))?;
+
+    let mut heartbeat_at = Instant::now() + HEARTBEAT;
+    loop {
+        client.poll_command()?;
+        if client.lists_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
+            client.lists_dirty = false;
+            client.last_refresh = Instant::now();
+            let lists = client.fetch_lists()?;
+            client.last_seq = client.last_seq.max(lists.head_seq);
+            client.post(Event::Lists(Box::new(lists)))?;
+            continue;
+        }
+        if Instant::now() >= heartbeat_at {
+            // The daemon sends no pings; liveness is ours.
+            client.call("daemon.info", json!({}))?;
+            heartbeat_at = Instant::now() + HEARTBEAT;
+            continue;
+        }
+        let Some(text) = client.read_text()? else {
+            continue;
+        };
+        if let Frame::Notification { method, params } = parse_frame(&text) {
+            client.on_notification(&method, &params)?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_addresses() {
+        assert_eq!(normalize_ws_url("127.0.0.1:4174"), "ws://127.0.0.1:4174/ws");
+        assert_eq!(normalize_ws_url("http://host:4173"), "ws://host:4173/ws");
+        assert_eq!(normalize_ws_url("https://host"), "wss://host:4173/ws");
+        assert_eq!(normalize_ws_url("ws://host:9/ws"), "ws://host:9/ws");
+        assert_eq!(normalize_ws_url("host:9/ws/"), "ws://host:9/ws");
+        assert_eq!(normalize_ws_url("HTTP://host"), "ws://host:4173/ws");
+        assert_eq!(normalize_ws_url("[::1]"), "ws://[::1]:4173/ws");
+        assert_eq!(normalize_ws_url("::1"), "ws://[::1]:4173/ws");
+        assert_eq!(normalize_ws_url("host:"), "ws://host:4173/ws");
+        assert_eq!(
+            normalize_ws_url("host:9?token=abc"),
+            "ws://host:9/ws?token=abc"
+        );
+        assert_eq!(normalize_ws_url("  host  "), "ws://host:4173/ws");
+        assert_eq!(normalize_ws_url(""), "");
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("koko-rune-discovery-{name}-{}", std::process::id()));
+            drop(std::fs::remove_dir_all(&dir));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, name: &str, contents: &str) {
+            std::fs::write(self.0.join(name), contents).unwrap();
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    #[test]
+    fn resolve_env_pair_wins_and_partial_env_falls_through() {
+        let dir = ScratchDir::new("env");
+        dir.write("daemon.token", "file-token");
+        dir.write("daemon.port", "9999");
+        let ep = resolve_with(
+            Some(" https://example.test ".into()),
+            Some(" env-token ".into()),
+            Some(&dir.0),
+        )
+        .unwrap();
+        assert_eq!(ep.ws_url, "wss://example.test:4173/ws");
+        assert_eq!(ep.token, "env-token");
+        // Lone/blank/hostless env never produces an
+        // unauthenticated or undialable endpoint.
+        for (url, token) in [
+            (Some("host:1".into()), None),
+            (None, Some("tok".into())),
+            (Some("ws://".into()), Some("tok".into())),
+            (Some("ws://daemon.test:abc".into()), Some("tok".into())),
+            (Some("host:1".into()), Some(String::new())),
+        ] {
+            let ep = resolve_with(url, token, Some(&dir.0)).unwrap();
+            assert_eq!(ep.ws_url, "ws://127.0.0.1:9999/ws");
+            assert_eq!(ep.token, "file-token");
+        }
+    }
+
+    #[test]
+    fn resolve_files_listen_beats_port_and_garbage_errors() {
+        let dir = ScratchDir::new("files");
+        let err = resolve_with(None, None, Some(&dir.0)).unwrap_err();
+        assert!(err.contains("no daemon.token"), "{err}");
+        dir.write("daemon.token", " tok\n");
+        let err = resolve_with(None, None, Some(&dir.0)).unwrap_err();
+        assert!(err.contains("no daemon.port"), "{err}");
+        dir.write("daemon.port", "4321");
+        dir.write("daemon.listen", "192.168.1.5:5000\n");
+        let ep = resolve_with(None, None, Some(&dir.0)).unwrap();
+        assert_eq!(ep.ws_url, "ws://192.168.1.5:5000/ws");
+        assert_eq!(ep.token, "tok");
+        // Garbage listen outranks the port file: error, no
+        // silent dial of a different address.
+        dir.write("daemon.listen", "daemon.test:abc");
+        let err = resolve_with(None, None, Some(&dir.0)).unwrap_err();
+        assert!(err.contains("invalid daemon.listen"), "{err}");
+        std::fs::remove_file(dir.0.join("daemon.listen")).unwrap();
+        for port in ["abc", "0", "65536", "+4321"] {
+            dir.write("daemon.port", port);
+            let err = resolve_with(None, None, Some(&dir.0)).unwrap_err();
+            assert!(err.contains("invalid daemon.port"), "{port}: {err}");
+        }
+    }
+
+    #[test]
+    fn home_dir_blank_home_falls_to_userprofile() {
+        use std::ffi::OsString;
+        let os = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            home_dir(os("/home/grope"), os("C:\\Users\\grope")),
+            PathBuf::from("/home/grope")
+        );
+        for home in [None, os(""), os("   ")] {
+            assert_eq!(
+                home_dir(home, os("C:\\Users\\grope")),
+                PathBuf::from("C:\\Users\\grope")
+            );
+        }
+        assert_eq!(home_dir(None, None), PathBuf::from("."));
+    }
+
+    #[test]
+    fn backoff_doubles_to_cap_and_resets() {
+        let mut b = Backoff::default();
+        let ceilings: Vec<_> = (0..7)
+            .map(|_| {
+                let ceiling = b.ceiling();
+                b.next_delay(0.0);
+                ceiling
+            })
+            .collect();
+        assert_eq!(
+            ceilings,
+            [500, 1_000, 2_000, 4_000, 8_000, 15_000, 15_000].map(Duration::from_millis)
+        );
+        b.reset();
+        assert_eq!(b.ceiling(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn backoff_jitter_scales_clamps_and_nan_is_ceiling() {
+        let mut b = Backoff::default();
+        assert_eq!(b.next_delay(0.25), Duration::from_millis(125));
+        assert_eq!(b.next_delay(-3.0), Duration::ZERO);
+        assert_eq!(b.next_delay(7.5), Duration::from_secs(2));
+        assert_eq!(b.next_delay(f64::NAN), Duration::from_secs(4));
+        for _ in 0..100 {
+            assert!(b.next_delay(1.0) <= Duration::from_secs(15));
+        }
+    }
+
+    #[test]
+    fn parse_frame_classifies_responses_and_notifications() {
+        assert_eq!(
+            parse_frame(r#"{"id":3,"result":{"head_seq":41}}"#),
+            Frame::Response {
+                id: 3,
+                result: Ok(json!({"head_seq": 41})),
+            }
+        );
+        // Error wins over a result in the same frame.
+        assert_eq!(
+            parse_frame(r#"{"id":3,"result":1,"error":{"message":"busy"}}"#),
+            Frame::Response {
+                id: 3,
+                result: Err("busy".into()),
+            }
+        );
+        // Server-initiated even with an id: never resolves a call.
+        assert_eq!(
+            parse_frame(r#"{"id":3,"method":"event","params":{"event":{"seq":1}}}"#),
+            Frame::Notification {
+                method: "event".into(),
+                params: json!({"event": {"seq": 1}}),
+            }
+        );
+        for junk in ["", "nope", "[]", r#"{"id":"3","result":1}"#, "{}"] {
+            assert_eq!(parse_frame(junk), Frame::Ignore, "{junk}");
+        }
+    }
+
+    #[test]
+    fn parse_lists_decodes_sidebar_rows_and_head() {
+        let lists = parse_lists(
+            &json!({"projects": [
+                {"id": "p1", "name": "Alpha"},
+                {"id": "", "name": "junk"},
+            ]}),
+            &json!({
+                "threads": [
+                    {"id": "t1", "project_id": "p1", "title": "Pin me", "pinned": true},
+                    {"id": "t2", "project_id": "p1", "title": "Broke", "status": "failed"},
+                    {"id": "t3", "project_id": FREE_CHAT_PROJECT_ID, "title": "Free"},
+                    {"id": "t4", "project_id": "p1", "title": "Kid", "subagent": {"x": 1}},
+                    {"id": "t5", "project_id": "p1", "title": "Old", "status": "archived"},
+                ],
+                "archived": [{"project_id": "p1", "count": 2}, {"project_id": "p2", "count": 0}],
+                "head_seq": 41,
+            }),
+        );
+        assert_eq!(lists.projects.len(), 1);
+        assert_eq!(lists.threads.len(), 5);
+        assert!(lists.threads[0].pinned);
+        assert!(lists.threads[1].failed);
+        assert!(lists.threads[3].child);
+        assert!(lists.threads[4].archived);
+        assert_eq!(lists.archived_projects, ["p1"]);
+        assert_eq!(lists.head_seq, 41);
+        // Malformed heads clamp/saturate, never replay blindly.
+        assert_eq!(head_seq_of(&json!({"head_seq": -3})), 0);
+        assert_eq!(head_seq_of(&json!({"head_seq": "41"})), 0);
+        assert_eq!(head_seq_of(&json!({"head_seq": u64::MAX})), i64::MAX);
+    }
+
+    #[test]
+    fn list_refresh_kinds_are_the_sidebar_ones() {
+        assert!(refreshes_lists("thread_updated"));
+        assert!(!refreshes_lists("message_delta"));
+    }
+
+    /// End-to-end over a real socket: auth at upgrade, info
+    /// probe, lists, subscribe, live event, list refresh on a
+    /// list-affecting kind, reconnect state after the drop.
+    #[test]
+    fn live_session_against_fake_daemon() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept_hdr(
+                stream,
+                |req: &tungstenite::handshake::server::Request,
+                 resp: tungstenite::handshake::server::Response| {
+                    let auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    assert_eq!(auth, "Bearer test-token");
+                    Ok(resp)
+                },
+            )
+            .unwrap();
+            let mut lists_served = 0;
+            loop {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    return;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "daemon.info" => json!({"protocol_version": 1, "hostname": "fake"}),
+                    "projects.list" => {
+                        lists_served += 1;
+                        json!({"projects": [{"id": "p1", "name": "Live"}]})
+                    }
+                    "threads.list" => json!({
+                        "threads": [{"id": "t1", "project_id": "p1", "title": "Hi"}],
+                        "head_seq": 7,
+                    }),
+                    "events.subscribe" => {
+                        assert_eq!(req["params"]["after_seq"], 7);
+                        json!({"subscription_id": "s1", "head_seq": 7})
+                    }
+                    other => {
+                        assert_eq!(other, "<known method>", "unexpected method");
+                        json!(null)
+                    }
+                };
+                let frame = json!({"id": id, "result": result}).to_string();
+                ws.send(Message::Text(frame.into())).unwrap();
+                if req["method"] == "events.subscribe" {
+                    let event = json!({
+                        "method": "event",
+                        "params": {"subscription_id": "s1", "event": {
+                            "seq": 8, "kind": "thread_updated", "thread_id": "t1",
+                        }},
+                    })
+                    .to_string();
+                    ws.send(Message::Text(event.into())).unwrap();
+                }
+                if lists_served == 2 && req["method"] == "threads.list" {
+                    // Refresh served; drop the socket.
+                    return;
+                }
+            }
+        });
+
+        let waker: rune::Waker = Arc::new(|| {});
+        let handle = start_at(
+            waker,
+            Some(Endpoint {
+                ws_url: format!("ws://{addr}/ws"),
+                token: "test-token".to_owned(),
+            }),
+        );
+        let next = |handle: &Handle| {
+            handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+        };
+        assert!(matches!(next(&handle), Event::Conn(Conn::Connecting)));
+        assert!(matches!(next(&handle), Event::Info { hostname } if hostname == "fake"));
+        let Event::Lists(lists) = next(&handle) else {
+            assert!(matches!(next(&handle), Event::Lists(_)), "expected lists");
+            return;
+        };
+        assert_eq!(lists.projects[0].name, "Live");
+        assert_eq!(lists.head_seq, 7);
+        assert!(matches!(next(&handle), Event::Conn(Conn::Connected)));
+        assert!(matches!(next(&handle), Event::DaemonSeq { seq: 8 }));
+        assert!(
+            matches!(next(&handle), Event::Lists(_)),
+            "refresh after event"
+        );
+        // Socket dropped after a live session: reconnecting,
+        // not unavailable.
+        assert!(
+            matches!(next(&handle), Event::Conn(Conn::Reconnecting { .. })),
+            "expected reconnecting after drop"
+        );
+        drop(handle);
+        server.join().unwrap();
+    }
+}
