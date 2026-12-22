@@ -15,6 +15,10 @@ jobs:
         run: |
           cargo run -- --snap sidebar-selected.png --scene sidebar-selected --scale 1
           cargo run -- --snap sidebar-selected-dark.png --scene sidebar-selected-dark --scale 1
+          cargo run -- --snap transcript.png --scene transcript --scale 1
+          cargo run -- --snap transcript-dark.png --scene transcript-dark --scale 1
+          cargo run -- --snap transcript-top.png --scene transcript-top --scale 1
+          cargo run -- --snap transcript-work.png --scene transcript-work --scale 1
           ls -la *.png
       - uses: actions/upload-artifact@v4
         with: { name: snaps, path: "*.png" }

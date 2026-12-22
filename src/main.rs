@@ -17,6 +17,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod daemon;
+mod transcript;
 
 use rune::{AppSpec, Color, Cx, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 
@@ -40,6 +41,10 @@ struct Tokens {
     card_edge: Color,
     red: Color,
     green: Color,
+    /// User bubble (transcript refs #FBFBFA / #2A2A2A).
+    bubble: Color,
+    /// Code block / inline-code chip / table header bg.
+    code_bg: Color,
 }
 
 impl Tokens {
@@ -55,6 +60,8 @@ impl Tokens {
                 card_edge: Color::BLACK.alpha(26.0 / 255.0),
                 red: Color::srgb(0x00BA_2623),
                 green: Color::srgb(0x0000_BC7D),
+                bubble: Color::srgb(0x00FB_FBFA),
+                code_bg: Color::srgb(0x00E9_E8E2),
             },
             Mode::Dark => Self {
                 frame: Color::srgb(0x002A_2A2A),
@@ -66,6 +73,8 @@ impl Tokens {
                 card_edge: Color::WHITE.alpha(20.0 / 255.0),
                 red: Color::srgb(0x00FA_423E),
                 green: Color::srgb(0x0000_BC7D),
+                bubble: Color::srgb(0x002A_2A2A),
+                code_bg: Color::srgb(0x001B_1B1A),
             },
         }
     }
@@ -167,6 +176,7 @@ enum Status {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Thread {
+    id: String,
     title: String,
     status: Status,
 }
@@ -198,6 +208,7 @@ const fn thread(title: &'static str, status: Status) -> SeedThread {
 impl From<&SeedThread> for Thread {
     fn from(seed: &SeedThread) -> Self {
         Self {
+            id: String::new(),
             title: seed.title.to_owned(),
             status: seed.status,
         }
@@ -260,6 +271,16 @@ struct State {
     spinner_angle: f32,
     connecting_since: Option<f64>,
     client: Option<daemon::Handle>,
+    /// Open thread's transcript (seeded scene or daemon fold).
+    transcript: Vec<transcript::Turn>,
+    /// Seeded slice framing / live rendering.
+    slice: transcript::Slice,
+    /// Turn whose user footer hover overlay paints.
+    hover_turn: Option<usize>,
+    /// Daemon thread id the transcript belongs to.
+    open_thread: String,
+    /// Thread id to fetch via the client on the next poll.
+    pending_open: Option<String>,
 }
 
 impl Default for State {
@@ -284,6 +305,11 @@ impl Default for State {
             spinner_angle: 0.0,
             connecting_since: None,
             client: None,
+            transcript: Vec::new(),
+            slice: transcript::Slice::Live,
+            hover_turn: None,
+            open_thread: String::new(),
+            pending_open: None,
         }
     }
 }
@@ -299,6 +325,13 @@ impl State {
             daemon::Event::Conn(conn) => self.conn = conn,
             daemon::Event::Info { hostname } => self.hostname = hostname,
             daemon::Event::Lists(lists) => self.apply_lists(&lists),
+            daemon::Event::Transcript { thread_id, turns } => {
+                if thread_id == self.open_thread {
+                    self.transcript = turns;
+                    self.slice = transcript::Slice::Live;
+                    self.hover_turn = None;
+                }
+            }
             daemon::Event::DaemonSeq { seq } => {
                 self.last_seq = self.last_seq.max(seq);
                 self.events_seen += 1;
@@ -312,6 +345,7 @@ impl State {
     fn apply_lists(&mut self, lists: &daemon::Lists) {
         self.last_seq = self.last_seq.max(lists.head_seq);
         let row = |t: &daemon::ThreadRow| Thread {
+            id: t.id.clone(),
             title: t.title.clone(),
             status: if t.failed {
                 Status::Failed
@@ -347,6 +381,25 @@ impl State {
             self.selected = 0;
         } else if self.selected >= count {
             self.selected = count - 1;
+        }
+        self.request_open();
+    }
+
+    /// Asks the daemon client for the selected thread's
+    /// transcript (no-op for seed rows without an id).
+    fn request_open(&mut self) {
+        let id = self
+            .projects
+            .iter()
+            .flat_map(|p| p.threads.iter())
+            .chain(self.recents.iter())
+            .nth(self.selected)
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        if !id.is_empty() && id != self.open_thread {
+            self.open_thread = id.clone();
+            self.pending_open = Some(id);
+            self.transcript.clear();
         }
     }
 }
@@ -548,7 +601,10 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         })
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
-        .on_press(move |s: &mut State| s.selected = idx)
+        .on_press(move |s: &mut State| {
+            s.selected = idx;
+            s.request_open();
+        })
         .child(
             el().size(16.0, 16.0)
                 .center()
@@ -979,6 +1035,21 @@ fn content(s: &State, t: Tokens) -> El {
         }
         daemon::Conn::Connected | daemon::Conn::Reconnecting { .. } => {}
     }
+    if !s.transcript.is_empty() {
+        let body = col()
+            .key("content")
+            .grow(1.0)
+            .h_full()
+            .min_h(0.0)
+            .fill(t.content)
+            .corners([0.0, 12.0, 12.0, 0.0])
+            .border(0.6, t.card_edge)
+            .child(transcript::view(s, t));
+        return match banner(s, t) {
+            Some(pill) => body.child(pill),
+            None => body,
+        };
+    }
     // b482d8f empty-thread composer: single-line pill
     // ("Type / for commands") over a strip with flag/keyboard
     // left and the Ask / Claude Code pill right.
@@ -1111,6 +1182,19 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     for event in events {
         s.apply(event);
     }
+    if let Some(id) = s.pending_open.take()
+        && let Some(client) = &s.client
+        && client
+            .commands
+            .send(daemon::Command::OpenThread(id))
+            .is_err()
+    {
+        s.client = None;
+        s.conn = daemon::Conn::Unavailable {
+            reason: "daemon client stopped".to_owned(),
+        };
+        changed = true;
+    }
     let spinning = matches!(s.conn, daemon::Conn::Connecting)
         || matches!(s.conn, daemon::Conn::Reconnecting { reason: None, .. });
     if spinning {
@@ -1132,6 +1216,27 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Seeded transcript scene: fixture title in the titlebar,
+/// hover footer on the CAS turn like rich-bottom.
+fn seed_transcript(s: &mut State, mode: Mode, slice: transcript::Slice) {
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    if let Some(thread) = s.projects[0].threads.get_mut(SELECTED) {
+        thread.title = "Transcript parity fixture".to_owned();
+    }
+    s.slice = slice;
+    s.transcript = match slice {
+        transcript::Slice::Tail => transcript::seed_tail(),
+        transcript::Slice::Top => transcript::seed_top(),
+        transcript::Slice::Work | transcript::Slice::Live => transcript::seed_work(),
+    };
+    s.hover_turn = match slice {
+        transcript::Slice::Tail => Some(3),
+        _ => None,
+    };
 }
 
 fn main() {
@@ -1163,6 +1268,24 @@ fn main() {
                 };
                 s.show_spinner = true;
                 s.spinner_angle = 0.8;
+            }),
+            ("transcript", |s: &mut State| {
+                seed_transcript(s, Mode::Light, transcript::Slice::Tail)
+            }),
+            ("transcript-dark", |s: &mut State| {
+                seed_transcript(s, Mode::Dark, transcript::Slice::Tail);
+            }),
+            ("transcript-top", |s: &mut State| {
+                seed_transcript(s, Mode::Light, transcript::Slice::Top);
+            }),
+            ("transcript-top-dark", |s: &mut State| {
+                seed_transcript(s, Mode::Dark, transcript::Slice::Top);
+            }),
+            ("transcript-work", |s: &mut State| {
+                seed_transcript(s, Mode::Light, transcript::Slice::Work);
+            }),
+            ("transcript-work-dark", |s: &mut State| {
+                seed_transcript(s, Mode::Dark, transcript::Slice::Work);
             }),
             ("sidebar-unavailable", |s: &mut State| {
                 s.mode = Mode::Light;
@@ -1212,6 +1335,7 @@ mod tests {
             }],
             threads: vec![
                 daemon::ThreadRow {
+                    id: "t1".to_owned(),
                     project_id: "p1".to_owned(),
                     title: "Live thread".to_owned(),
                     pinned: true,
@@ -1220,6 +1344,7 @@ mod tests {
                     child: false,
                 },
                 daemon::ThreadRow {
+                    id: "t2".to_owned(),
                     project_id: daemon::FREE_CHAT_PROJECT_ID.to_owned(),
                     title: "Free chat".to_owned(),
                     pinned: false,
@@ -1228,6 +1353,7 @@ mod tests {
                     child: false,
                 },
                 daemon::ThreadRow {
+                    id: "t3".to_owned(),
                     project_id: "p1".to_owned(),
                     title: "Hidden child".to_owned(),
                     pinned: false,
@@ -1248,6 +1374,33 @@ mod tests {
         s.apply(daemon::Event::DaemonSeq { seq: 42 });
         assert_eq!(s.last_seq, 42);
         assert_eq!(s.events_seen, 1);
+    }
+
+    #[test]
+    fn transcript_scenes_paint_turns_and_work_fold_toggles() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_transcript(&mut state, Mode::Light, transcript::Slice::Tail);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("transcript-column").is_some());
+        assert!(rt.find("user-3").is_some());
+        assert!(rt.find("user-footer").is_some(), "hover footer seeded");
+        assert!(rt.find("footer-4").is_some());
+        assert!(rt.find("thread-composer").is_some());
+        let mut state = State::default();
+        seed_transcript(&mut state, Mode::Light, transcript::Slice::Top);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (x, y) = rt.find("work-head-0").expect("work fold head");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.transcript[0].work_open, "fold toggles open");
+        assert!(rt.find("diff").is_some(), "tool diff paints when open");
     }
 
     #[test]
