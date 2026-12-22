@@ -34,6 +34,7 @@ use crate::dock_rpc::{
     LinksKind, git_notice, parse_artifacts, parse_diff, parse_file, parse_git, parse_history,
     parse_issues, parse_notes, parse_pulls, parse_search, parse_tree, parse_turns, publish_prompt,
 };
+use crate::rest::{Task, TaskCall, TaskStatus, relative_when, split_criteria};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
@@ -354,6 +355,27 @@ pub enum Event {
     },
     /// `notes.changed`: re-read the notes list.
     NotesChanged,
+    /// `tasks.items.list` settled (bootstrap or retry):
+    /// rows replace, or the failure line (v1 LoadFailure /
+    /// problem line; prior rows stay on a refresh failure).
+    TasksList(Result<Vec<Task>, String>),
+    /// One queued tasks mutation settled; `call` echoes the
+    /// request so the page folds the right settle. `Ok`
+    /// carries the daemon's task (create/update/restore),
+    /// `None` for delete.
+    TaskSettled {
+        /// The call that settled.
+        call: Box<TaskCall>,
+        /// Daemon task / deleted, or the failure line.
+        result: Result<Option<Task>, String>,
+    },
+    /// `tasks.items.changed`: upsert and/or delete fold.
+    TasksChanged {
+        /// Changed task, when the event carries one.
+        task: Option<Task>,
+        /// Deleted task id, when the event carries one.
+        deleted_id: Option<String>,
+    },
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -406,6 +428,9 @@ pub enum Command {
         /// New enabled state.
         enabled: bool,
     },
+    /// Run one tasks call (`crate::rest::TaskCall`):
+    /// list/create/update/delete/restore.
+    Tasks(Box<TaskCall>),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -1170,6 +1195,10 @@ struct Client<'a> {
     /// settle is posted as a connection-lost error instead
     /// of leaving the pane loading forever.
     dock_in_flight: Option<DockFetch>,
+    /// A tasks call is out; if the session ends first, its
+    /// settle is posted as a connection-lost error instead
+    /// of leaving quick-add busy / the page loading forever.
+    tasks_in_flight: Option<TaskCall>,
     next_id: i64,
     events: &'a Sender<Event>,
     commands: &'a Receiver<Command>,
@@ -1262,6 +1291,19 @@ impl Client<'_> {
             }
             "notes.changed" => {
                 self.post(Event::NotesChanged)?;
+            }
+            "tasks.items.changed" => {
+                self.post(Event::TasksChanged {
+                    task: params
+                        .get("task")
+                        .and_then(|task| parse_task(task, now_secs())),
+                    deleted_id: params
+                        .get("deleted_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned),
+                })?;
             }
             "events.ready" => {
                 let head = params
@@ -1435,6 +1477,44 @@ impl Client<'_> {
         Ok(())
     }
 
+    /// `tasks.items.list {}` (v1 `refreshTasks`, local
+    /// machine only; federation is owed): rows or the
+    /// failure line settle into the page, session stands.
+    fn fetch_tasks(&mut self) -> Result<(), End> {
+        self.tasks_in_flight = Some(TaskCall::List);
+        let answered = self.call_rpc("tasks.items.list", json!({}));
+        self.tasks_in_flight = None;
+        let result = answered?.map(|value| parse_tasks(&value, now_secs()));
+        self.post(Event::TasksList(result))
+    }
+
+    /// Runs one queued tasks call. RPC errors settle named
+    /// (the page keeps its rows/draft); transport loss ends
+    /// the session and `session` posts the connection-lost
+    /// settle via `tasks_in_flight`.
+    fn run_tasks(&mut self, call: TaskCall) -> Result<(), End> {
+        if matches!(call, TaskCall::List) {
+            return self.fetch_tasks();
+        }
+        let (method, params) = task_call_rpc(&call);
+        self.tasks_in_flight = Some(call.clone());
+        let answered = self.call_rpc(method, params);
+        self.tasks_in_flight = None;
+        let result = answered?.and_then(|value| {
+            if matches!(call, TaskCall::Delete { .. }) {
+                return Ok(None);
+            }
+            // create/update/restore answer the TaskItem.
+            parse_task(&value, now_secs())
+                .map(Some)
+                .ok_or_else(|| format!("{method} answered without a task"))
+        });
+        self.post(Event::TaskSettled {
+            call: Box::new(call),
+            result,
+        })
+    }
+
     /// Runs one queued UI command, settling its outcome.
     /// RPC/HTTP failures settle as errors; transport loss
     /// mid-send ends the session and `session` posts the
@@ -1544,6 +1624,7 @@ impl Client<'_> {
                 self.r4_dirty = true;
                 Ok(())
             }
+            Command::Tasks(call) => self.run_tasks(*call),
             // Handled in poll_command; never queued.
             Command::Reconnect | Command::OpenThread(_) => Ok(()),
         }
@@ -1881,6 +1962,100 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Epoch seconds now, for `relative_when` at fold time.
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Wire call for one queued tasks mutation (v1
+/// `tasks/store.ts` params; list is `fetch_tasks`).
+fn task_call_rpc(call: &TaskCall) -> (&'static str, Value) {
+    match call {
+        TaskCall::List => ("tasks.items.list", json!({})),
+        TaskCall::Create { title, project_id } => (
+            "tasks.items.create",
+            json!({
+                "scope": if project_id.is_some() { "project" } else { "global" },
+                "project_id": project_id,
+                "title": title,
+                "status": "inbox",
+            }),
+        ),
+        TaskCall::SetStatus { id, status } => (
+            "tasks.items.update",
+            json!({ "id": id, "status": status.wire() }),
+        ),
+        TaskCall::SetPriority { id, priority } => (
+            "tasks.items.update",
+            json!({ "id": id, "priority": priority }),
+        ),
+        TaskCall::SetBody {
+            id,
+            body,
+            expected_revision,
+        } => (
+            "tasks.items.update",
+            json!({
+                "id": id,
+                "body": body,
+                "expected_revision": expected_revision,
+            }),
+        ),
+        TaskCall::Delete { id } => ("tasks.items.delete", json!({ "id": id })),
+        TaskCall::Restore { id } => ("tasks.items.restore", json!({ "id": id })),
+    }
+}
+
+/// One `TaskItem` row. A row without an id, or with a
+/// status this client predates, is skipped (`None`), never
+/// painted wrong. `project` is named by the UI from the
+/// project lists; global rows paint "Global" (v1).
+fn parse_task(value: &Value, now: i64) -> Option<Task> {
+    let id = str_field(value, "id").trim().to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let status = TaskStatus::from_wire(str_field(value, "status"))?;
+    let project_id = str_field(value, "project_id").trim().to_owned();
+    let body = str_field(value, "body").to_owned();
+    let created_at = str_field(value, "created_at").to_owned();
+    Some(Task {
+        id,
+        key: str_field(value, "key").to_owned(),
+        title: str_field(value, "title").to_owned(),
+        status,
+        priority: usize::try_from(value.get("priority").and_then(Value::as_u64).unwrap_or(0))
+            .unwrap_or(0)
+            .min(4),
+        project: if project_id.is_empty() {
+            "Global".to_owned()
+        } else {
+            String::new()
+        },
+        project_id,
+        when: relative_when(&created_at, now),
+        criteria: split_criteria(&body).1,
+        body,
+        revision: value.get("revision").and_then(Value::as_i64).unwrap_or(0),
+        rank: value.get("rank").and_then(Value::as_f64).unwrap_or(0.0),
+        created_at,
+        updated_at: str_field(value, "updated_at").to_owned(),
+    })
+}
+
+/// `tasks.items.list` result rows, daemon order kept (the
+/// page groups by status; rank order inside a group is the
+/// daemon's, as v1's manual ordering reads it).
+fn parse_tasks(result: &Value, now: i64) -> Vec<Task> {
+    result
+        .get("tasks")
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().filter_map(|row| parse_task(row, now)).collect())
+        .unwrap_or_default()
+}
+
 /// `schedules.list` rows: name, listLine timing (project
 /// named by the UI once lists land), enabled, project id.
 fn parse_schedules(result: &Value) -> Vec<crate::settings::ScheduleRow> {
@@ -2032,6 +2207,7 @@ fn session(
         in_flight: None,
         target_dirty: open_thread.is_some(),
         dock_in_flight: None,
+        tasks_in_flight: None,
         next_id: 1,
         events,
         commands,
@@ -2069,6 +2245,18 @@ fn session(
         None => None,
     };
     if let Some(event) = lost {
+        let _ = emit(events, waker, event);
+    }
+    if let Some(call) = client.tasks_in_flight.take() {
+        // May or may not have landed; the settle says so and
+        // the draft/row stays for the user to decide.
+        let event = match call {
+            TaskCall::List => Event::TasksList(Err("connection lost while loading".to_owned())),
+            call => Event::TaskSettled {
+                call: Box::new(call),
+                result: Err("connection lost \u{2014} the change may not have applied".to_owned()),
+            },
+        };
         let _ = emit(events, waker, event);
     }
     if let Some(fetch) = client.dock_in_flight.take() {
@@ -2114,6 +2302,10 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
     // and never ends the session.
     client.fetch_providers(Refresh::Cached)?;
     client.fetch_r4()?;
+    // Tasks feed (v1 useTasksFeed at workspace mount): the
+    // page and palette read it; failure settles into the
+    // page's LoadFailure state, never ends the session.
+    client.fetch_tasks()?;
 
     let mut heartbeat_at = Instant::now() + HEARTBEAT;
     loop {
@@ -2642,6 +2834,7 @@ mod tests {
                     }
                     "settings.get" => json!({}),
                     "schedules.list" => json!({"schedules": []}),
+                    "tasks.items.list" => json!({"tasks": []}),
                     "git.commit" => {
                         assert_eq!(params, &json!({"thread_id": "t1"}));
                         json!({"commit": "b2c3d4e", "message": "Add retry", "ahead": 2})
@@ -2712,7 +2905,8 @@ mod tests {
                     | Event::DaemonSeq { .. }
                     | Event::Lists(_)
                     | Event::SettingsDoc(_)
-                    | Event::Schedules(_) => {}
+                    | Event::Schedules(_)
+                    | Event::TasksList(_) => {}
                     other => unreachable!("expected dock settle, got {other:?}"),
                 }
             }
@@ -2975,6 +3169,7 @@ mod tests {
                         "project_id": "p1", "enabled": true,
                         "timing": {"kind": "weekly", "days": [1,2,3,4,5], "time": "09:00"},
                     }]}),
+                    "tasks.items.list" => json!({"tasks": []}),
                     "schedules.set_enabled" => {
                         assert_eq!(req["params"], json!({"id": "s1", "enabled": false}));
                         json!({"id": "s1"})
@@ -3064,6 +3259,11 @@ mod tests {
         };
         assert_eq!(schedules.len(), 1);
         assert_eq!(schedules[0].line, "Weekdays at 9:00 AM");
+        // Tasks feed bootstrap settles after R4 docs.
+        let Event::TasksList(tasks) = next(&handle) else {
+            unreachable!("expected tasks list");
+        };
+        assert!(tasks.unwrap().is_empty());
         assert!(
             matches!(next(&handle), Event::Lists(_)),
             "refresh after event"
@@ -3293,6 +3493,7 @@ mod tests {
                     "providers.list" => json!({"providers": []}),
                     "settings.get" => json!({}),
                     "schedules.list" => json!({"schedules": []}),
+                    "tasks.items.list" => json!({"tasks": []}),
                     // No answer: the socket just dies.
                     "threads.target.set" => return,
                     other => {
@@ -3319,9 +3520,9 @@ mod tests {
                 .expect("client event within 10s")
         };
         // Drain bootstrap to Connected + catalog + R4 docs
-        // (schedules settles last).
+        // (tasks list settles last).
         loop {
-            if matches!(next(&handle), Event::Schedules(_)) {
+            if matches!(next(&handle), Event::TasksList(_)) {
                 break;
             }
         }
@@ -3355,5 +3556,240 @@ mod tests {
         );
         drop(handle);
         server.join().unwrap();
+    }
+    /// Tasks CRUD over a real socket: bootstrap list, create/
+    /// update/delete/restore params + settles, an RPC error
+    /// settling without dropping the session, and the
+    /// `tasks.items.changed` fold.
+    #[test]
+    fn tasks_session_against_fake_daemon() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let task = |status: &str, revision: i64| {
+            json!({
+                "id": "k1", "key": "ALP-1", "scope": "project",
+                "project_id": "p1", "title": "Ship it",
+                "body": "Prose.\n\n- [ ] First\n- [x] Second",
+                "status": status, "priority": 2, "rank": 1.5,
+                "revision": revision,
+                "created_at": "2026-12-09T09:00:00Z",
+                "updated_at": "2026-12-09T10:00:00Z",
+            })
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut lists = 0;
+            loop {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    return;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let params = &req["params"];
+                let frame = match req["method"].as_str().unwrap() {
+                    "daemon.info" => json!({"id": id, "result":
+                        {"protocol_version": 1, "hostname": "fake"}}),
+                    "projects.list" => json!({"id": id, "result":
+                        {"projects": [{"id": "p1", "name": "Live"}]}}),
+                    "threads.list" => json!({"id": id, "result":
+                        {"threads": [], "head_seq": 0}}),
+                    "events.subscribe" => json!({"id": id, "result":
+                        {"subscription_id": "s1", "head_seq": 0}}),
+                    "providers.list" => json!({"id": id, "result": {"providers": []}}),
+                    "settings.get" => json!({"id": id, "result": {}}),
+                    "schedules.list" => json!({"id": id, "result": {"schedules": []}}),
+                    "tasks.items.list" => {
+                        assert_eq!(params, &json!({}));
+                        lists += 1;
+                        if lists == 1 {
+                            // Bootstrap fails: LoadFailure settle,
+                            // session stands for the retry.
+                            json!({"id": id, "error": {"message": "busy"}})
+                        } else {
+                            json!({"id": id, "result": {"tasks": [task("todo", 3)]}})
+                        }
+                    }
+                    "tasks.items.create" => {
+                        assert_eq!(
+                            params,
+                            &json!({"scope": "project", "project_id": "p1",
+                                    "title": "Ship it", "status": "inbox"})
+                        );
+                        json!({"id": id, "result": task("inbox", 1)})
+                    }
+                    "tasks.items.update" => {
+                        if params.get("status").is_some() {
+                            assert_eq!(params, &json!({"id": "k1", "status": "done"}));
+                            json!({"id": id, "result": task("done", 4)})
+                        } else if params.get("priority").is_some() {
+                            assert_eq!(params, &json!({"id": "k1", "priority": 1}));
+                            json!({"id": id, "error": {"message": "nope"}})
+                        } else {
+                            assert_eq!(params["expected_revision"], 4);
+                            assert!(params["body"].as_str().unwrap().contains("- [x] First"));
+                            json!({"id": id, "result": task("done", 5)})
+                        }
+                    }
+                    "tasks.items.delete" => {
+                        assert_eq!(params, &json!({"id": "k1"}));
+                        json!({"id": id, "result": {"id": "k1"}})
+                    }
+                    "tasks.items.restore" => {
+                        assert_eq!(params, &json!({"id": "k1"}));
+                        json!({"id": id, "result": task("done", 6)})
+                    }
+                    other => {
+                        assert_eq!(other, "<known method>", "unexpected method");
+                        json!({"id": id, "result": null})
+                    }
+                };
+                ws.send(Message::Text(frame.to_string().into())).unwrap();
+                if req["method"] == "tasks.items.restore" {
+                    let note = json!({"method": "tasks.items.changed",
+                        "params": {"deleted_id": " k9 "}});
+                    ws.send(Message::Text(note.to_string().into())).unwrap();
+                }
+            }
+        });
+        let waker: rune::Waker = Arc::new(|| {});
+        let handle = start_at(
+            waker,
+            Some(Endpoint {
+                ws_url: format!("ws://{addr}/ws"),
+                token: "test-token".to_owned(),
+            }),
+        );
+        let next = |handle: &Handle| {
+            handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+        };
+        // Bootstrap list failure settles named; retry lists.
+        loop {
+            if let Event::TasksList(result) = next(&handle) {
+                assert_eq!(result.unwrap_err(), "busy");
+                break;
+            }
+        }
+        let settle = |handle: &Handle, call: TaskCall| {
+            handle
+                .commands
+                .send(Command::Tasks(Box::new(call)))
+                .unwrap();
+            loop {
+                match next(handle) {
+                    Event::TaskSettled { call, result } => return (*call, result),
+                    Event::TasksList(result) => return (TaskCall::List, result.map(|_| None)),
+                    _ => {}
+                }
+            }
+        };
+        handle
+            .commands
+            .send(Command::Tasks(Box::new(TaskCall::List)))
+            .unwrap();
+        loop {
+            if let Event::TasksList(result) = next(&handle) {
+                let tasks = result.unwrap();
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].key, "ALP-1");
+                assert_eq!(tasks[0].status, TaskStatus::Todo);
+                assert_eq!(tasks[0].criteria.len(), 2);
+                assert_eq!(tasks[0].project_id, "p1");
+                break;
+            }
+        }
+        let (_, created) = settle(
+            &handle,
+            TaskCall::Create {
+                title: "Ship it".to_owned(),
+                project_id: Some("p1".to_owned()),
+            },
+        );
+        assert_eq!(created.unwrap().unwrap().status, TaskStatus::Inbox);
+        let (_, updated) = settle(
+            &handle,
+            TaskCall::SetStatus {
+                id: "k1".to_owned(),
+                status: TaskStatus::Done,
+            },
+        );
+        assert_eq!(updated.unwrap().unwrap().revision, 4);
+        // RPC error settles; the session stands for the next call.
+        let (_, failed) = settle(
+            &handle,
+            TaskCall::SetPriority {
+                id: "k1".to_owned(),
+                priority: 1,
+            },
+        );
+        assert_eq!(failed.unwrap_err(), "nope");
+        let (_, bodied) = settle(
+            &handle,
+            TaskCall::SetBody {
+                id: "k1".to_owned(),
+                body: "Prose.\n\n- [x] First\n- [x] Second".to_owned(),
+                expected_revision: 4,
+            },
+        );
+        assert_eq!(bodied.unwrap().unwrap().revision, 5);
+        let (_, deleted) = settle(
+            &handle,
+            TaskCall::Delete {
+                id: "k1".to_owned(),
+            },
+        );
+        assert_eq!(deleted.unwrap(), None);
+        let (_, restored) = settle(
+            &handle,
+            TaskCall::Restore {
+                id: "k1".to_owned(),
+            },
+        );
+        assert_eq!(restored.unwrap().unwrap().revision, 6);
+        // Changed notification folds (id trimmed).
+        loop {
+            if let Event::TasksChanged { task, deleted_id } = next(&handle) {
+                assert!(task.is_none());
+                assert_eq!(deleted_id.as_deref(), Some("k9"));
+                break;
+            }
+        }
+        drop(handle);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_task_skips_unpaintable_rows() {
+        let now = 1_766_000_000;
+        assert!(
+            parse_task(&json!({"status": "todo"}), now).is_none(),
+            "no id"
+        );
+        assert!(
+            parse_task(&json!({"id": "k1", "status": "blocked"}), now).is_none(),
+            "future status"
+        );
+        let global = parse_task(
+            &json!({"id": "k2", "key": "TSK-1", "scope": "global",
+                    "title": "Loose", "status": "inbox", "priority": 9}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(global.project, "Global");
+        assert_eq!(global.priority, 4, "priority clamps to v1 range");
+        assert_eq!(global.when, "", "no created_at paints empty");
+        let (method, params) = task_call_rpc(&TaskCall::Create {
+            title: "Loose".to_owned(),
+            project_id: None,
+        });
+        assert_eq!(method, "tasks.items.create");
+        assert_eq!(params["scope"], "global");
+        assert_eq!(params["project_id"], Value::Null);
     }
 }
