@@ -44,7 +44,13 @@ fi
 
 # --- v1 checkout at the pinned rev ----------------------------
 if [ ! -d "$v1/.git" ]; then
-  git clone --filter=blob:none "${V1_REPO:-https://github.com/efrizalde/koko}" "$v1"
+  if [ -d "$v1" ] && [ -n "$(ls -A "$v1")" ]; then
+    # CI cache restored native/build without the checkout.
+    git init -q "$v1"
+    git -C "$v1" remote add origin "${V1_REPO:-https://github.com/efrizalde/koko}"
+  else
+    git clone --filter=blob:none "${V1_REPO:-https://github.com/efrizalde/koko}" "$v1"
+  fi
 fi
 git -C "$v1" fetch -q origin "$V1_REV" || true
 git -C "$v1" checkout -q --detach "$V1_REV"
