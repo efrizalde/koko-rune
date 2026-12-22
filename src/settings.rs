@@ -2110,7 +2110,7 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
                     "Add by code",
                     "Pair a machine with a code, an SSH address, or a shown code.",
                     button("machines-add", "Add machine", t, |s: &mut State| {
-                        s.settings.patch("machine_add", "open")
+                        crate::rest::open_add_machine(s)
                     }),
                     t,
                 )],

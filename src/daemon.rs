@@ -34,6 +34,7 @@ use crate::dock_rpc::{
     LinksKind, git_notice, parse_artifacts, parse_diff, parse_file, parse_git, parse_history,
     parse_issues, parse_notes, parse_pulls, parse_search, parse_tree, parse_turns, publish_prompt,
 };
+use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
@@ -354,6 +355,14 @@ pub enum Event {
     },
     /// `notes.changed`: re-read the notes list.
     NotesChanged,
+    /// A machines/network call settled; `action` echoes the
+    /// request so only its own guard settles.
+    Machines {
+        /// The action that settled.
+        action: Box<MachineAction>,
+        /// Parsed status/code, or the daemon's error line.
+        result: Result<MachineOutcome, String>,
+    },
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -406,6 +415,8 @@ pub enum Command {
         /// New enabled state.
         enabled: bool,
     },
+    /// Run one machines/network call (`crate::machines_rpc`).
+    Machines(Box<MachineAction>),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -1170,6 +1181,10 @@ struct Client<'a> {
     /// settle is posted as a connection-lost error instead
     /// of leaving the pane loading forever.
     dock_in_flight: Option<DockFetch>,
+    /// A machines mutation is out; if the session ends first,
+    /// its settle is posted as a connection-lost error instead
+    /// of leaving the page/dialog busy forever.
+    machines_in_flight: Option<MachineAction>,
     next_id: i64,
     events: &'a Sender<Event>,
     commands: &'a Receiver<Command>,
@@ -1435,6 +1450,31 @@ impl Client<'_> {
         Ok(())
     }
 
+    /// `network.status` on connect (v1 shell fetch): the
+    /// machines page paints live members/found/enabled, and a
+    /// failure settles as the page problem, never a session end
+    /// and never a wiped cache.
+    fn fetch_machines(&mut self) -> Result<(), End> {
+        self.run_machines(MachineAction::Refresh)
+    }
+
+    /// Runs one machines/network call, settling into
+    /// [`Event::Machines`]. RPC errors settle as errors (the
+    /// session stands); transport loss ends the session and
+    /// `session` posts the connection-lost settle.
+    fn run_machines(&mut self, action: MachineAction) -> Result<(), End> {
+        if action.is_mutation() {
+            self.machines_in_flight = Some(action.clone());
+        }
+        let answered = self.call_rpc(action.method(), action.params());
+        self.machines_in_flight = None;
+        let result = answered?.and_then(|value| parse_outcome(&action, &value));
+        self.post(Event::Machines {
+            action: Box::new(action),
+            result,
+        })
+    }
+
     /// Runs one queued UI command, settling its outcome.
     /// RPC/HTTP failures settle as errors; transport loss
     /// mid-send ends the session and `session` posts the
@@ -1516,6 +1556,7 @@ impl Client<'_> {
                 })
             }
             Command::Dock(fetch) => self.run_dock(*fetch),
+            Command::Machines(action) => self.run_machines(*action),
             Command::UpdateSettings { settings, base } => {
                 // Saved document replaces the held one; an RPC
                 // error keeps local state (named in the log
@@ -2032,6 +2073,7 @@ fn session(
         in_flight: None,
         target_dirty: open_thread.is_some(),
         dock_in_flight: None,
+        machines_in_flight: None,
         next_id: 1,
         events,
         commands,
@@ -2070,6 +2112,19 @@ fn session(
     };
     if let Some(event) = lost {
         let _ = emit(events, waker, event);
+    }
+    if let Some(action) = client.machines_in_flight.take() {
+        let _ = emit(
+            events,
+            waker,
+            Event::Machines {
+                action: Box::new(action),
+                result: Err(
+                    "connection lost while updating machines \u{2014} change may not have applied"
+                        .to_owned(),
+                ),
+            },
+        );
     }
     if let Some(fetch) = client.dock_in_flight.take() {
         let _ = emit(
@@ -2114,6 +2169,7 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
     // and never ends the session.
     client.fetch_providers(Refresh::Cached)?;
     client.fetch_r4()?;
+    client.fetch_machines()?;
 
     let mut heartbeat_at = Instant::now() + HEARTBEAT;
     loop {
@@ -2642,6 +2698,9 @@ mod tests {
                     }
                     "settings.get" => json!({}),
                     "schedules.list" => json!({"schedules": []}),
+                    "network.status" => json!({"enabled": false, "members": [
+                        {"machine_id": "m-self", "name": "fake", "is_self": true,
+                         "status": "online"}]}),
                     "git.commit" => {
                         assert_eq!(params, &json!({"thread_id": "t1"}));
                         json!({"commit": "b2c3d4e", "message": "Add retry", "ahead": 2})
@@ -2712,6 +2771,7 @@ mod tests {
                     | Event::DaemonSeq { .. }
                     | Event::Lists(_)
                     | Event::SettingsDoc(_)
+                    | Event::Machines { .. }
                     | Event::Schedules(_) => {}
                     other => unreachable!("expected dock settle, got {other:?}"),
                 }
@@ -2975,6 +3035,11 @@ mod tests {
                         "project_id": "p1", "enabled": true,
                         "timing": {"kind": "weekly", "days": [1,2,3,4,5], "time": "09:00"},
                     }]}),
+                    "network.status" => json!({"enabled": true, "members": [
+                        {"machine_id": "m-self", "name": "fake", "is_self": true,
+                         "status": "online"},
+                        {"machine_id": "m-studio", "name": "Studio Mac",
+                         "status": "offline"}]}),
                     "schedules.set_enabled" => {
                         assert_eq!(req["params"], json!({"id": "s1", "enabled": false}));
                         json!({"id": "s1"})
@@ -3064,6 +3129,18 @@ mod tests {
         };
         assert_eq!(schedules.len(), 1);
         assert_eq!(schedules[0].line, "Weekdays at 9:00 AM");
+        // Machines bootstrap: network.status members fold.
+        let Event::Machines { action, result } = next(&handle) else {
+            unreachable!("expected machines status");
+        };
+        assert_eq!(*action, MachineAction::Refresh);
+        let MachineOutcome::Status(status) = result.unwrap() else {
+            unreachable!("expected status outcome");
+        };
+        assert!(status.enabled);
+        assert_eq!(status.machines.len(), 2);
+        assert!(status.machines[0].local);
+        assert_eq!(status.machines[1].status, "Offline");
         assert!(
             matches!(next(&handle), Event::Lists(_)),
             "refresh after event"
@@ -3293,6 +3370,9 @@ mod tests {
                     "providers.list" => json!({"providers": []}),
                     "settings.get" => json!({}),
                     "schedules.list" => json!({"schedules": []}),
+                    "network.status" => json!({"enabled": false, "members": [
+                        {"machine_id": "m-self", "name": "fake", "is_self": true,
+                         "status": "online"}]}),
                     // No answer: the socket just dies.
                     "threads.target.set" => return,
                     other => {
@@ -3319,9 +3399,9 @@ mod tests {
                 .expect("client event within 10s")
         };
         // Drain bootstrap to Connected + catalog + R4 docs
-        // (schedules settles last).
+        // (machines status settles last).
         loop {
-            if matches!(next(&handle), Event::Schedules(_)) {
+            if matches!(next(&handle), Event::Machines { .. }) {
                 break;
             }
         }
@@ -3353,6 +3433,194 @@ mod tests {
             matches!(next(&handle), Event::Conn(Conn::Reconnecting { .. })),
             "expected reconnecting after drop"
         );
+        drop(handle);
+        server.join().unwrap();
+    }
+
+    /// Machines pairing over a real socket: bootstrap
+    /// `network.status`, join/enable/rename/remove/pause/
+    /// add-found answer with fresh status, show-code answers
+    /// code+endpoints, an RPC error settles without dropping
+    /// the session. Params asserted per v1/v2 shapes.
+    #[test]
+    fn machines_session_against_fake_daemon() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let status = |enabled: bool| {
+            json!({"enabled": enabled, "members": [
+                {"machine_id": "m-self", "name": "fake", "is_self": true,
+                 "os": "Windows", "version": "0.3.2", "status": "online"},
+                {"machine_id": "m-studio", "name": "Studio Mac",
+                 "os": "macOS", "version": "0.3.2", "status": "offline"}],
+                "found": [{"found_id": "f1", "name": "Laptop", "os": "Linux"}],
+                "tailscale": {"installed": true, "running": true}})
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            loop {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    return;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let params = &req["params"];
+                let result = match req["method"].as_str().unwrap() {
+                    "daemon.info" => json!({"protocol_version": 1, "hostname": "fake"}),
+                    "projects.list" => json!({"projects": []}),
+                    "threads.list" => json!({"threads": [], "head_seq": 0}),
+                    "events.subscribe" => json!({"subscription_id": "s1", "head_seq": 0}),
+                    "providers.list" => json!({"providers": []}),
+                    "settings.get" => json!({}),
+                    "schedules.list" => json!({"schedules": []}),
+                    "network.status" => {
+                        assert_eq!(params, &json!({}));
+                        status(false)
+                    }
+                    "network.set_enabled" => {
+                        assert_eq!(
+                            params,
+                            &json!({"enabled": true, "only_if_unconfigured": false})
+                        );
+                        status(true)
+                    }
+                    "network.join" => {
+                        assert_eq!(
+                            params,
+                            &json!({"code": "KOKO-1234", "address": "100.64.0.2:4173"})
+                        );
+                        status(true)
+                    }
+                    "network.code.create" => {
+                        assert_eq!(params, &json!({}));
+                        json!({"code": "KOKO-9876",
+                               "endpoints": ["100.64.0.9:4173"]})
+                    }
+                    "network.rename" => {
+                        assert_eq!(
+                            params,
+                            &json!({"machine_id": "m-studio", "name": "Studio Mac Pro"})
+                        );
+                        status(true)
+                    }
+                    "network.pause" => {
+                        assert_eq!(params, &json!({"machine_id": "m-studio", "paused": true}));
+                        status(true)
+                    }
+                    "network.add" => {
+                        assert_eq!(params, &json!({"found_id": "f1"}));
+                        status(true)
+                    }
+                    "network.remove" => {
+                        assert_eq!(
+                            params,
+                            &json!({"machine_id": "m-studio", "stolen": false,
+                                    "also_remove": true})
+                        );
+                        let frame = json!({"id": id, "error": {
+                            "code": -32000, "message": "machine is busy"}})
+                        .to_string();
+                        ws.send(Message::Text(frame.into())).unwrap();
+                        continue;
+                    }
+                    other => {
+                        assert_eq!(other, "<known method>", "unexpected method");
+                        json!(null)
+                    }
+                };
+                let frame = json!({"id": id, "result": result}).to_string();
+                ws.send(Message::Text(frame.into())).unwrap();
+            }
+        });
+        let waker: rune::Waker = Arc::new(|| {});
+        let handle = start_at(
+            waker,
+            Some(Endpoint {
+                ws_url: format!("ws://{addr}/ws"),
+                token: "test-token".to_owned(),
+            }),
+        );
+        let next_machines = |handle: &Handle| loop {
+            if let Event::Machines { action, result } = handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+            {
+                return (action, result);
+            }
+        };
+        // Bootstrap status: network off, self + offline member,
+        // one found machine.
+        let (action, result) = next_machines(&handle);
+        assert_eq!(*action, MachineAction::Refresh);
+        let MachineOutcome::Status(boot) = result.unwrap() else {
+            unreachable!("expected status outcome");
+        };
+        assert!(!boot.enabled);
+        assert_eq!(boot.machines.len(), 2);
+        assert_eq!(boot.found.len(), 1);
+        let run = |handle: &Handle, action: MachineAction| {
+            handle
+                .commands
+                .send(Command::Machines(Box::new(action)))
+                .unwrap();
+            next_machines(handle).1
+        };
+        let MachineOutcome::Status(on) = run(&handle, MachineAction::SetEnabled(true)).unwrap()
+        else {
+            unreachable!("expected status outcome");
+        };
+        assert!(on.enabled);
+        assert!(matches!(
+            run(
+                &handle,
+                MachineAction::Join {
+                    code: "KOKO-1234".into(),
+                    address: "100.64.0.2:4173".into(),
+                },
+            )
+            .unwrap(),
+            MachineOutcome::Status(_)
+        ));
+        let MachineOutcome::Code { code, endpoints } =
+            run(&handle, MachineAction::ShowCode).unwrap()
+        else {
+            unreachable!("expected code outcome");
+        };
+        assert_eq!(code, "KOKO-9876");
+        assert_eq!(endpoints, vec!["100.64.0.9:4173"]);
+        for action in [
+            MachineAction::Rename {
+                machine_id: "m-studio".into(),
+                name: "Studio Mac Pro".into(),
+            },
+            MachineAction::Pause {
+                machine_id: "m-studio".into(),
+                paused: true,
+            },
+            MachineAction::AddFound {
+                found_id: "f1".into(),
+            },
+        ] {
+            assert!(matches!(
+                run(&handle, action).unwrap(),
+                MachineOutcome::Status(_)
+            ));
+        }
+        // RPC error settles named; the session stands (a
+        // refresh still answers after it).
+        let err = run(
+            &handle,
+            MachineAction::Remove {
+                machine_id: "m-studio".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("machine is busy"), "{err}");
+        assert!(run(&handle, MachineAction::Refresh).is_ok());
         drop(handle);
         server.join().unwrap();
     }

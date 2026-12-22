@@ -91,6 +91,9 @@ geometry in `src/rest.rs`'s header).
   dialog-rename (light). CI snaps added; PNGs in
   `parity/`.
 
+Machines network/pairing daemon wiring landed in R5
+(feat/r5-machines, docs/machines-rpc.md).
+
 ## Owed
 
 - v1 reference captures for these surfaces (tools/refs
@@ -98,8 +101,7 @@ geometry in `src/rest.rs`'s header).
   terminal/dialog testids exist in v1) before any Δ8.
 - Daemon wiring: palette archived/message search
   (`threads.search`), find whole-history, tasks CRUD +
-  run, terminals PTY subscribe/input, machines network/
-  pairing, onboarding gate (empty env + completed
+  run, terminals PTY subscribe/input, onboarding gate (empty env + completed
   marker) and project discovery scan, settings Machines
   pane depth (this page is the surface; the settings tab
   still shows generic rows).

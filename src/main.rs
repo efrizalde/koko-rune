@@ -41,6 +41,7 @@ mod bundle;
 mod daemon;
 mod dock;
 mod dock_rpc;
+mod machines_rpc;
 mod projects;
 mod rest;
 mod settings;
@@ -1251,6 +1252,9 @@ impl State {
             }
             daemon::Event::NotesChanged => {
                 self.dock.refresh_notes();
+            }
+            daemon::Event::Machines { action, result } => {
+                self.rest.apply_machines(&action, result);
             }
             daemon::Event::UploadSettled { key, result } => {
                 if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
@@ -3219,6 +3223,44 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             s.settings.base_doc = s.settings.doc.clone();
         }
     }
+    // Machines calls queued by the page/dialog. Offline
+    // mutations drop unsent and settle named (v1/v2: no busy
+    // guard wedged until reconnect); a dropped refresh is
+    // silent because the connect fetch re-reads the status.
+    if !s.rest.machines_outbox.is_empty() {
+        let outbox = std::mem::take(&mut s.rest.machines_outbox);
+        for action in outbox {
+            if s.conn != daemon::Conn::Connected {
+                if action.is_mutation() {
+                    s.rest.apply_machines(
+                        &action,
+                        Err("Not connected to kokod — change not sent.".to_owned()),
+                    );
+                    changed = true;
+                }
+                continue;
+            }
+            let sent = s.client.as_ref().is_some_and(|client| {
+                client
+                    .commands
+                    .send(daemon::Command::Machines(Box::new(action.clone())))
+                    .is_ok()
+            });
+            if !sent {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                if action.is_mutation() {
+                    s.rest.apply_machines(
+                        &action,
+                        Err("Daemon client stopped — change not sent.".to_owned()),
+                    );
+                }
+                changed = true;
+            }
+        }
+    }
     if s.pending_catalog_refresh {
         s.pending_catalog_refresh = false;
         if let Some(client) = &s.client
@@ -4421,7 +4463,7 @@ mod tests {
                 .rest
                 .intents
                 .iter()
-                .any(|i| i.starts_with("machines.rename"))
+                .any(|i| i.starts_with("network.rename"))
         );
         // Onboarding hero -> agents -> projects -> prefs -> done,
         // entered via the palette's Replay welcome command.

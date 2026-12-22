@@ -57,17 +57,23 @@
 //!
 //! Honesty: seeded tasks/machines/terminal lines exist only
 //! in `--snap` scenes (`seed_scene`); live, tasks start empty
-//! (v1 empty state), machines list only this computer, and
-//! the terminal records `terminals.*` intents without faking
-//! shell output. Every action that would call the daemon
-//! records its daemon-shaped intent in `intents`; no daemon
-//! write is claimed. Keyboard entry (⌘K palette, ⌘F find,
+//! (v1 empty state) and the terminal records `terminals.*`
+//! intents without faking shell output. Machines are live
+//! (R5, docs/machines-rpc.md): `network.status` on connect +
+//! page open, pairing `network.join {code, address}` /
+//! `network.code.create`, rename/remove/pause/enable/add/
+//! merge over `crate::machines_rpc`, v1 loading/problem/
+//! single/found states; seeded scenes paint exactly as
+//! before (no live flag, no problem/found/code sections).
+//! Remaining daemon-shaped actions record their intent in
+//! `intents`. Keyboard entry (⌘K palette, ⌘F find,
 //! F2 rename) is owed — Rune key handling is not wired in
 //! this app yet, so entry points are the visible controls
 //! and palette commands.
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 
+use crate::machines_rpc::{FoundRow, MachineAction, MachineOutcome};
 use crate::{
     ARCHIVE, ARROW_R, CHECK, CHEV_D, EDIT, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP, LOGO, MARK,
     PANEL_R, PLUS, SEARCH, State, TASKS, Tokens, X, font, glyph, hue, label, reconnect,
@@ -231,14 +237,20 @@ pub enum TaskView {
     Board,
 }
 
-/// One machine card. Live: only this computer; scenes seed a
-/// second, offline machine so the card states paint.
+/// One machine card: a `network.status` member live, or a
+/// seeded scene row (second, offline machine so the card
+/// states paint; seeded ids never reach the daemon because
+/// snap runs start no client).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Machine {
+    pub id: String,
     pub name: String,
     pub detail: String,
+    /// Card status word (Online/Offline/Paused/Link down).
+    pub status: String,
     pub online: bool,
     pub local: bool,
+    pub paused: bool,
 }
 
 /// Modal dialog kinds (v1 `dialogs/Dialogs.tsx` subset).
@@ -281,6 +293,31 @@ pub struct Rest {
     pub onboard_projects: Vec<bool>,
     pub onboard_permission: usize,
     pub machines: Vec<Machine>,
+    /// A `network.status` answer has landed (or the scene
+    /// seeded its rows): the loading line hides.
+    pub machines_loaded: bool,
+    /// Live status has replaced the seeded/placeholder rows:
+    /// live-only controls (self rename, pause) may paint.
+    pub machines_live: bool,
+    /// Network on/off from the last status (seeded: off, so
+    /// the turn-on card paints as before).
+    pub network_enabled: bool,
+    /// Last machines failure, painted over the cached list.
+    pub machines_problem: Option<String>,
+    /// Tailnet machines that can be added/merged.
+    pub found_machines: Vec<FoundRow>,
+    /// Why nothing can be found (Tailscale missing/stopped).
+    pub tailscale_note: Option<String>,
+    /// Shown pairing code for this machine + its endpoints.
+    pub machine_code: Option<String>,
+    pub machine_code_endpoints: Vec<String>,
+    /// A machines mutation is in flight (single-flight).
+    pub machines_busy: bool,
+    /// The in-flight mutation is the dialog's join.
+    pub join_busy: bool,
+    /// Machines calls queued for the daemon client (poll
+    /// drains; offline mutations settle named, v1/v2).
+    pub machines_outbox: Vec<MachineAction>,
     pub renaming_machine: Option<usize>,
     pub machine_name: TextEdit,
     pub terminal_open: bool,
@@ -300,6 +337,10 @@ pub struct Rest {
     pub task_show_done: bool,
     pub dialog: Option<Dialog>,
     pub dialog_input: TextEdit,
+    /// Add-machine address field (v1 join needs code+address).
+    pub dialog_address: TextEdit,
+    /// Add-machine failure, painted inside the dialog.
+    pub dialog_error: Option<String>,
     /// Flat thread index being renamed inline (v1 F2 row).
     pub rename_thread: Option<usize>,
     pub rename_input: TextEdit,
@@ -325,12 +366,18 @@ impl Default for Rest {
             onboard_agent: 1,
             onboard_projects: vec![true, true, false],
             onboard_permission: 0,
-            machines: vec![Machine {
-                name: "This computer".to_owned(),
-                detail: "Running Koko".to_owned(),
-                online: true,
-                local: true,
-            }],
+            machines: Vec::new(),
+            machines_loaded: false,
+            machines_live: false,
+            network_enabled: false,
+            machines_problem: None,
+            found_machines: Vec::new(),
+            tailscale_note: None,
+            machine_code: None,
+            machine_code_endpoints: Vec::new(),
+            machines_busy: false,
+            join_busy: false,
+            machines_outbox: Vec::new(),
             renaming_machine: None,
             machine_name: TextEdit::default(),
             terminal_open: false,
@@ -350,6 +397,8 @@ impl Default for Rest {
             task_show_done: true,
             dialog: None,
             dialog_input: TextEdit::default(),
+            dialog_address: TextEdit::default(),
+            dialog_error: None,
             rename_thread: None,
             rename_input: TextEdit::default(),
             intents: Vec::new(),
@@ -360,6 +409,85 @@ impl Default for Rest {
 impl Rest {
     fn intent(&mut self, call: String) {
         self.intents.push(call);
+    }
+
+    /// Queues one machines call for the daemon client.
+    /// Mutations are single-flight: a second press while one
+    /// flies is dropped, never a twin join/remove (v1/v2).
+    /// Returns false when dropped. The intent log records the
+    /// method only — never a pairing code.
+    pub fn queue_machine(&mut self, action: MachineAction) -> bool {
+        if action.is_mutation() {
+            if self.machines_busy {
+                return false;
+            }
+            self.machines_busy = true;
+            self.join_busy = matches!(action, MachineAction::Join { .. });
+        }
+        self.intent(action.method().to_owned());
+        self.machines_outbox.push(action);
+        true
+    }
+
+    /// Folds one settled machines call. A status answer
+    /// replaces the list (and clears any shown code, v1/v2);
+    /// an unreadable/refused answer keeps the cache under the
+    /// problem line. Only the join's own settle closes the
+    /// dialog or clears its guard.
+    pub fn apply_machines(
+        &mut self,
+        action: &MachineAction,
+        result: Result<MachineOutcome, String>,
+    ) {
+        if action.is_mutation() {
+            self.machines_busy = false;
+        }
+        if matches!(action, MachineAction::Join { .. }) {
+            self.join_busy = false;
+        }
+        match result {
+            Ok(MachineOutcome::Status(status)) => {
+                self.machines = status
+                    .machines
+                    .into_iter()
+                    .map(|row| Machine {
+                        id: row.id,
+                        name: row.name,
+                        detail: row.detail,
+                        status: row.status,
+                        online: row.online,
+                        local: row.local,
+                        paused: row.paused,
+                    })
+                    .collect();
+                self.found_machines = status.found;
+                self.tailscale_note = status.tailscale_note;
+                self.network_enabled = status.enabled;
+                self.machines_loaded = true;
+                self.machines_live = true;
+                self.machines_problem = None;
+                self.machine_code = None;
+                self.machine_code_endpoints.clear();
+                if matches!(action, MachineAction::Join { .. }) {
+                    self.dialog = None;
+                    self.dialog_input = TextEdit::default();
+                    self.dialog_address = TextEdit::default();
+                    self.dialog_error = None;
+                }
+            }
+            Ok(MachineOutcome::Code { code, endpoints }) => {
+                self.machine_code = Some(code);
+                self.machine_code_endpoints = endpoints;
+                self.machines_problem = None;
+            }
+            Err(reason) => {
+                if matches!(action, MachineAction::Join { .. }) {
+                    self.dialog_error = Some(reason);
+                } else {
+                    self.machines_problem = Some(reason);
+                }
+            }
+        }
     }
 
     /// Seeded scene data, clearly scene-only: tasks across the
@@ -441,12 +569,27 @@ impl Rest {
                 ("Backfill runs in batches of 5k".to_owned(), false),
             ];
         }
-        self.machines.push(Machine {
-            name: "Studio Mac".to_owned(),
-            detail: "Offline · last seen 2h ago".to_owned(),
-            online: false,
-            local: false,
-        });
+        self.machines = vec![
+            Machine {
+                id: "seed-self".to_owned(),
+                name: "This computer".to_owned(),
+                detail: "Running Koko".to_owned(),
+                status: "Online".to_owned(),
+                online: true,
+                local: true,
+                paused: false,
+            },
+            Machine {
+                id: "seed-studio".to_owned(),
+                name: "Studio Mac".to_owned(),
+                detail: "Offline · last seen 2h ago".to_owned(),
+                status: "Offline".to_owned(),
+                online: false,
+                local: false,
+                paused: false,
+            },
+        ];
+        self.machines_loaded = true;
         self.term_lines = vec![
             "grope@this-computer alpha-service % git status --short".to_owned(),
             " M src/payments/webhook.rs".to_owned(),
@@ -821,11 +964,7 @@ fn run_palette(s: &mut State, action: PaletteAction) {
             s.settings.open = true;
             s.settings.schedules_open = false;
         }
-        PaletteAction::OpenMachines => {
-            s.rest.page = Page::Machines;
-            s.settings.open = false;
-            s.settings.schedules_open = false;
-        }
+        PaletteAction::OpenMachines => open_machines(s),
         PaletteAction::ReplayWelcome => s.rest.onboard = Some(0),
         PaletteAction::Thread(idx) => {
             s.rest.page = Page::Home;
@@ -1368,9 +1507,7 @@ fn onboard_hero(t: Tokens) -> El {
                     "onboarding-connect",
                     "Connect to another machine",
                     t,
-                    |s: &mut State| {
-                        s.rest.dialog = Some(Dialog::AddMachine);
-                    },
+                    |s: &mut State| open_add_machine(s),
                 )),
         )
         .child(el().h(64.0))
@@ -1652,9 +1789,133 @@ fn onboard_prefs(s: &State, t: Tokens) -> El {
     )
 }
 
+/// Opens the machines page and re-reads `network.status`
+/// (v1 machines-tab fetch; connect already fetched once).
+pub fn open_machines(s: &mut State) {
+    s.rest.page = Page::Machines;
+    s.settings.open = false;
+    s.settings.schedules_open = false;
+    s.rest.queue_machine(MachineAction::Refresh);
+}
+
+/// Opens the add-machine dialog with a clean error line.
+pub fn open_add_machine(s: &mut State) {
+    s.rest.dialog_error = None;
+    s.rest.dialog = Some(Dialog::AddMachine);
+}
+
 /// Machines page (v1 `settings/Machines.tsx` copy/geometry
 /// adapted to a card page like Settings).
 pub fn machines_view(s: &State, t: Tokens) -> El {
+    let rest = &s.rest;
+    // Network card: seeded/off paints the turn-on card exactly
+    // as R4; live-enabled swaps copy + Show-a-code controls.
+    let mut network = col()
+        .padding(18.0)
+        .gap(4.0)
+        .radius(12.0)
+        .fill(t.card)
+        .border(1.0, t.wash(0.10))
+        .child(label(
+            if rest.network_enabled {
+                "Your machines can find each other"
+            } else {
+                "Use all your computers from one window"
+            },
+            15.0,
+            600.0,
+            t.text,
+        ))
+        .child(
+            label(
+                if rest.network_enabled {
+                    "Machines signed in to the same Tailscale account join without a code."
+                } else {
+                    "Turn on the Koko network to find your other computers."
+                },
+                13.5,
+                400.0,
+                t.dim(0.62),
+            )
+            .wrap(),
+        )
+        .child(el().h(8.0));
+    if rest.network_enabled {
+        network = network.child(
+            row()
+                .gap(8.0)
+                .child(primary(
+                    "machines-show-code",
+                    if rest.machines_busy {
+                        "Working…"
+                    } else {
+                        "Show a code"
+                    },
+                    t,
+                    |s: &mut State| {
+                        s.rest.queue_machine(MachineAction::ShowCode);
+                    },
+                ))
+                .child(button(
+                    "machines-add",
+                    "Add a machine",
+                    t,
+                    |s: &mut State| open_add_machine(s),
+                ))
+                .child(ghost(
+                    "machines-network-off",
+                    "Turn off",
+                    t,
+                    |s: &mut State| {
+                        s.rest.queue_machine(MachineAction::SetEnabled(false));
+                    },
+                )),
+        );
+        if let Some(code) = &rest.machine_code {
+            let address = if rest.machine_code_endpoints.is_empty() {
+                "No reachable address yet.".to_owned()
+            } else {
+                format!("Address: {}", rest.machine_code_endpoints.join(", "))
+            };
+            network = network
+                .child(el().h(8.0))
+                .child(
+                    label(code, 20.0, 600.0, t.text)
+                        .key("machines-shown-code")
+                        .font(font(20.0, 600.0).mono()),
+                )
+                .child(label(&address, 13.0, 400.0, t.dim(0.62)).wrap())
+                .child(label(
+                    "Another machine of yours enters it to add this one. The code works for ten minutes.",
+                    12.5,
+                    400.0,
+                    t.dim(0.5),
+                ).wrap());
+        }
+    } else {
+        network = network.child(
+            row()
+                .gap(8.0)
+                .child(primary(
+                    "machines-network",
+                    if rest.machines_busy {
+                        "Turning on…"
+                    } else {
+                        "Turn on Koko network"
+                    },
+                    t,
+                    |s: &mut State| {
+                        s.rest.queue_machine(MachineAction::SetEnabled(true));
+                    },
+                ))
+                .child(button(
+                    "machines-add",
+                    "Add a machine",
+                    t,
+                    |s: &mut State| open_add_machine(s),
+                )),
+        );
+    }
     let mut column = col()
         .key("page-machines")
         .w(680.0)
@@ -1673,117 +1934,133 @@ pub fn machines_view(s: &State, t: Tokens) -> El {
             .wrap(),
         )
         .child(el().h(18.0))
-        .child(
+        .child(network)
+        .child(el().h(18.0));
+    // v1 states over the cached list: loading until the first
+    // status, problem named without wiping rows. Seeded rows
+    // are loaded with no problem, so the snap is unchanged.
+    if !rest.machines_loaded && rest.machines_problem.is_none() {
+        column = column
+            .child(
+                label("Looking for machines…", 13.5, 400.0, t.dim(0.62))
+                    .key("machines-loading")
+                    .pl(2.0),
+            )
+            .child(el().h(12.0));
+    }
+    if let Some(problem) = &rest.machines_problem {
+        column = column
+            .child(
+                label(problem, 13.5, 400.0, t.red)
+                    .key("machines-problem")
+                    .pl(2.0)
+                    .wrap(),
+            )
+            .child(el().h(12.0));
+    }
+    for (i, machine) in rest.machines.iter().enumerate() {
+        let renaming = rest.renaming_machine == Some(i);
+        let live = rest.machines_live;
+        let paused = machine.paused;
+        let mut actions = row().gap(6.0);
+        if !machine.local || live {
+            actions = actions.child(button(
+                &format!("machine-rename-{i}"),
+                "Rename",
+                t,
+                move |s: &mut State| {
+                    let name = s
+                        .rest
+                        .machines
+                        .get(i)
+                        .map_or_else(String::new, |m| m.name.clone());
+                    s.rest.renaming_machine = Some(i);
+                    s.rest.machine_name = TextEdit::new(&name);
+                },
+            ));
+        }
+        if !machine.local && live {
+            actions = actions.child(button(
+                &format!("machine-pause-{i}"),
+                if paused { "Resume" } else { "Pause" },
+                t,
+                move |s: &mut State| {
+                    if let Some(id) = s.rest.machines.get(i).map(|m| m.id.clone()) {
+                        s.rest.queue_machine(MachineAction::Pause {
+                            machine_id: id,
+                            paused: !paused,
+                        });
+                    }
+                },
+            ));
+        }
+        if !machine.local {
+            actions = actions.child(button(
+                &format!("machine-remove-{i}"),
+                "Remove",
+                t,
+                move |s: &mut State| {
+                    let name = s
+                        .rest
+                        .machines
+                        .get(i)
+                        .map_or_else(String::new, |m| m.name.clone());
+                    s.rest.dialog = Some(Dialog::Confirm {
+                        title: format!("Remove {name}?"),
+                        desc: "Every machine then drops the keys and device tokens it gave it."
+                            .to_owned(),
+                        action: "Remove".to_owned(),
+                        intent: "network.remove".to_owned(),
+                        drop_task: None,
+                        drop_machine: Some(i),
+                    });
+                },
+            ));
+        }
+        let mut card =
             col()
+                .key(format!("machine-card-{i}"))
                 .padding(18.0)
-                .gap(4.0)
+                .gap(10.0)
                 .radius(12.0)
                 .fill(t.card)
                 .border(1.0, t.wash(0.10))
-                .child(label(
-                    "Use all your computers from one window",
-                    15.0,
-                    600.0,
-                    t.text,
-                ))
-                .child(
-                    label(
-                        "Turn on the Koko network to find your other computers.",
-                        13.5,
-                        400.0,
-                        t.dim(0.62),
-                    )
-                    .wrap(),
-                )
-                .child(el().h(8.0))
                 .child(
                     row()
-                        .gap(8.0)
-                        .child(primary(
-                            "machines-network",
-                            "Turn on Koko network",
-                            t,
-                            |s: &mut State| {
-                                s.rest.intent("machines.network.enable".to_owned());
-                            },
-                        ))
-                        .child(button(
-                            "machines-add",
-                            "Add a machine",
-                            t,
-                            |s: &mut State| {
-                                s.rest.dialog = Some(Dialog::AddMachine);
-                            },
-                        )),
-                ),
-        )
-        .child(el().h(18.0));
-    for (i, machine) in s.rest.machines.iter().enumerate() {
-        let renaming = s.rest.renaming_machine == Some(i);
-        let mut card = col()
-            .key(format!("machine-card-{i}"))
-            .padding(18.0)
-            .gap(10.0)
-            .radius(12.0)
-            .fill(t.card)
-            .border(1.0, t.wash(0.10))
-            .child(
-                row()
-                    .items_center()
-                    .gap(12.0)
-                    .child(
-                        el().size(36.0, 36.0)
-                            .radius(10.0)
-                            .center()
-                            .fill(t.wash(0.05))
-                            .child(icon(if machine.local { &LAPTOP } else { &SERVER }, 18.0).color(hue(0x002E_8B8B))),
-                    )
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(8.0)
-                                    .child(label(&machine.name, 15.0, 600.0, t.text).truncate())
-                                    .child(
-                                        el().size(7.0, 7.0)
-                                            .radius(3.5)
-                                            .fill(if machine.online { t.green } else { t.dim(0.35) }),
-                                    )
-                                    .child(label(
-                                        if machine.online { "Online" } else { "Offline" },
-                                        12.0,
-                                        400.0,
-                                        t.dim(0.55),
-                                    )),
-                            )
-                            .child(label(&machine.detail, 13.0, 400.0, t.dim(0.6)).truncate()),
-                    )
-                    .child(if machine.local {
-                        el().size(0.0, 0.0)
-                    } else {
-                        row()
-                            .gap(6.0)
-                            .child(button(&format!("machine-rename-{i}"), "Rename", t, move |s: &mut State| {
-                                let name = s.rest.machines.get(i).map_or_else(String::new, |m| m.name.clone());
-                                s.rest.renaming_machine = Some(i);
-                                s.rest.machine_name = TextEdit::new(&name);
-                            }))
-                            .child(button(&format!("machine-remove-{i}"), "Remove", t, move |s: &mut State| {
-                                let name = s.rest.machines.get(i).map_or_else(String::new, |m| m.name.clone());
-                                s.rest.dialog = Some(Dialog::Confirm {
-                                    title: format!("Remove {name}?"),
-                                    desc: "Every machine then drops the keys and device tokens it gave it.".to_owned(),
-                                    action: "Remove".to_owned(),
-                                    intent: "machines.remove { machine_id }".to_owned(),
-                                    drop_task: None,
-                                    drop_machine: Some(i),
-                                });
-                            }))
-                    }),
-            );
+                        .items_center()
+                        .gap(12.0)
+                        .child(
+                            el().size(36.0, 36.0)
+                                .radius(10.0)
+                                .center()
+                                .fill(t.wash(0.05))
+                                .child(
+                                    icon(if machine.local { &LAPTOP } else { &SERVER }, 18.0)
+                                        .color(hue(0x002E_8B8B)),
+                                ),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(8.0)
+                                        .child(label(&machine.name, 15.0, 600.0, t.text).truncate())
+                                        .child(el().size(7.0, 7.0).radius(3.5).fill(
+                                            if machine.online { t.green } else { t.dim(0.35) },
+                                        ))
+                                        .child(label(&machine.status, 12.0, 400.0, t.dim(0.55))),
+                                )
+                                .child(label(&machine.detail, 13.0, 400.0, t.dim(0.6)).truncate()),
+                        )
+                        .child(if machine.local && !live {
+                            el().size(0.0, 0.0)
+                        } else {
+                            actions
+                        }),
+                );
         if renaming {
             card = card.child(
                 row()
@@ -1799,7 +2076,7 @@ pub fn machines_view(s: &State, t: Tokens) -> El {
                             .fill(t.popover_field)
                             .border(1.0, t.wash(0.08))
                             .child(
-                                text_input(&s.rest.machine_name, font(14.0, 400.0))
+                                text_input(&rest.machine_name, font(14.0, 400.0))
                                     .single_line()
                                     .key("machine-name-input")
                                     .label("Machine name")
@@ -1817,11 +2094,19 @@ pub fn machines_view(s: &State, t: Tokens) -> El {
                         move |s: &mut State| {
                             let name = s.rest.machine_name.text.trim().to_owned();
                             if !name.is_empty() {
-                                if let Some(m) = s.rest.machines.get_mut(i) {
-                                    m.name = name;
+                                let id = s.rest.machines.get(i).map(|m| m.id.clone());
+                                // Live: the status answer renames
+                                // the card; offline/seeded keeps
+                                // the local edit (snap + tests).
+                                if !s.rest.machines_live
+                                    && let Some(m) = s.rest.machines.get_mut(i)
+                                {
+                                    m.name.clone_from(&name);
                                 }
-                                s.rest
-                                    .intent("machines.rename { machine_id, name }".to_owned());
+                                if let Some(machine_id) = id {
+                                    s.rest
+                                        .queue_machine(MachineAction::Rename { machine_id, name });
+                                }
                             }
                             s.rest.renaming_machine = None;
                         },
@@ -1837,6 +2122,71 @@ pub fn machines_view(s: &State, t: Tokens) -> El {
             );
         }
         column = column.child(card).child(el().h(12.0));
+    }
+    if rest.machines_live && rest.machines_loaded && rest.machines.len() <= 1 {
+        column = column
+            .child(
+                label(
+                    "This is your only machine. Machines on your Tailscale network show up below, and you can add one with a code.",
+                    13.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .key("machines-single")
+                .pl(2.0)
+                .wrap(),
+            )
+            .child(el().h(12.0));
+    }
+    if !rest.found_machines.is_empty() || rest.tailscale_note.is_some() {
+        column = column.child(label("Found on your tailnet", 15.0, 600.0, t.text).pl(2.0));
+        if let Some(note) = &rest.tailscale_note {
+            column = column.child(
+                label(note, 13.0, 400.0, t.dim(0.62))
+                    .key("found-tailscale-note")
+                    .pl(2.0)
+                    .wrap(),
+            );
+        }
+        for entry in &rest.found_machines {
+            let id = entry.id.clone();
+            let mergeable = entry.mergeable;
+            column = column
+                .child(
+                    row()
+                        .key(format!("found-{id}"))
+                        .items_center()
+                        .gap(12.0)
+                        .padding(14.0)
+                        .radius(12.0)
+                        .fill(t.card)
+                        .border(1.0, t.wash(0.10))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .child(label(&entry.name, 15.0, 600.0, t.text).truncate())
+                                .child(label(&entry.detail, 13.0, 400.0, t.dim(0.6)).truncate()),
+                        )
+                        .child(button(
+                            &format!("found-add-{id}"),
+                            if mergeable { "Merge" } else { "Add" },
+                            t,
+                            move |s: &mut State| {
+                                s.rest.queue_machine(if mergeable {
+                                    MachineAction::MergeFound {
+                                        found_id: id.clone(),
+                                    }
+                                } else {
+                                    MachineAction::AddFound {
+                                        found_id: id.clone(),
+                                    }
+                                });
+                            },
+                        )),
+                )
+                .child(el().h(12.0));
+        }
     }
     column = column.child(
         label(
@@ -1913,7 +2263,7 @@ fn machine_menu(s: &State, t: Tokens) -> El {
             "",
             |s: &mut State| {
                 s.rest.machine_menu_open = false;
-                s.rest.page = Page::Machines;
+                open_machines(s);
             },
         ))
         .child(item(
@@ -1923,7 +2273,7 @@ fn machine_menu(s: &State, t: Tokens) -> El {
             "",
             |s: &mut State| {
                 s.rest.machine_menu_open = false;
-                s.rest.dialog = Some(Dialog::AddMachine);
+                open_add_machine(s);
             },
         ))
         .child(item(
@@ -2910,17 +3260,27 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         },
                         t,
                         move |s: &mut State| {
-                            s.rest.intent(intent.clone());
                             if let Some(i) = drop_task {
+                                s.rest.intent(intent.clone());
                                 if i < s.rest.tasks.len() {
                                     s.rest.tasks.remove(i);
                                 }
                                 s.rest.task_open = None;
                             }
-                            if let Some(i) = drop_machine
-                                && i < s.rest.machines.len()
-                            {
-                                s.rest.machines.remove(i);
+                            if let Some(i) = drop_machine {
+                                // Live: network.remove answers with
+                                // the fresh list; offline/seeded
+                                // drops the row locally.
+                                if let Some(id) = s.rest.machines.get(i).map(|m| m.id.clone()) {
+                                    s.rest
+                                        .queue_machine(MachineAction::Remove { machine_id: id });
+                                }
+                                if !s.rest.machines_live && i < s.rest.machines.len() {
+                                    s.rest.machines.remove(i);
+                                }
+                            }
+                            if drop_task.is_none() && drop_machine.is_none() {
+                                s.rest.intent(intent.clone());
                             }
                             s.rest.dialog = None;
                         },
@@ -2928,54 +3288,102 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                 t,
             )
         }
-        Some(Dialog::AddMachine) => dialog_shell(
-            "Add a machine",
-            "On the other computer, open Machines and choose “Show a code”, then enter it here.",
-            col().px(16.0).pb(4.0).child(
-                row()
-                    .h(38.0)
-                    .items_center()
-                    .px(12.0)
-                    .radius(9.0)
-                    .fill(t.popover_field)
-                    .border(1.0, t.wash(0.08))
+        Some(Dialog::AddMachine) => {
+            // v1 join: code + address, both required; the
+            // dialog stays open busy/error until the join
+            // settles (apply_machines closes it on success).
+            let field = |key: &'static str,
+                         label_text: &'static str,
+                         placeholder: &'static str,
+                         edit: &TextEdit,
+                         on_edit: fn(&mut State) -> &mut TextEdit| {
+                col()
+                    .gap(6.0)
+                    .child(label(label_text, 12.0, 500.0, t.dim(0.62)))
                     .child(
-                        text_input(&s.rest.dialog_input, font(15.0, 500.0).mono())
-                            .single_line()
-                            .key("add-machine-code")
-                            .label("Pairing code")
-                            .color(t.text)
-                            .placeholder("KOKO-0000", t.dim(0.4))
-                            .on_edit(|s: &mut State| &mut s.rest.dialog_input)
-                            .grow(1.0)
-                            .shrink(),
-                    ),
-            ),
-            row()
-                .gap(8.0)
-                .child(dialog_button(
-                    "dialog-cancel",
-                    "Cancel",
-                    DialogButton::Secondary,
-                    t,
-                    |s: &mut State| s.rest.dialog = None,
+                        row()
+                            .h(38.0)
+                            .items_center()
+                            .px(12.0)
+                            .radius(9.0)
+                            .fill(t.popover_field)
+                            .border(1.0, t.wash(0.08))
+                            .child(
+                                text_input(edit, font(15.0, 500.0).mono())
+                                    .single_line()
+                                    .key(key)
+                                    .label(label_text)
+                                    .color(t.text)
+                                    .placeholder(placeholder, t.dim(0.4))
+                                    .on_edit(on_edit)
+                                    .grow(1.0)
+                                    .shrink(),
+                            ),
+                    )
+            };
+            let mut body = col()
+                .px(16.0)
+                .pb(4.0)
+                .gap(12.0)
+                .child(field(
+                    "add-machine-code",
+                    "Code",
+                    "KOKO-0000",
+                    &s.rest.dialog_input,
+                    |s: &mut State| &mut s.rest.dialog_input,
                 ))
-                .child(dialog_button(
-                    "dialog-confirm",
-                    "Add",
-                    DialogButton::Primary,
-                    t,
-                    |s: &mut State| {
-                        let code = s.rest.dialog_input.text.trim().to_owned();
-                        if !code.is_empty() {
-                            s.rest.intent(format!("machines.pair {{ code: {code:?} }}"));
-                        }
-                        s.rest.dialog_input = TextEdit::default();
-                        s.rest.dialog = None;
-                    },
-                )),
-            t,
-        ),
+                .child(field(
+                    "add-machine-address",
+                    "Address",
+                    "100.64.0.2:4173",
+                    &s.rest.dialog_address,
+                    |s: &mut State| &mut s.rest.dialog_address,
+                ));
+            if let Some(error) = &s.rest.dialog_error {
+                body = body.child(
+                    label(error, 13.0, 400.0, t.red)
+                        .key("add-machine-error")
+                        .wrap(),
+                );
+            }
+            dialog_shell(
+                "Add a machine",
+                "On the other machine, choose Show a code for this machine (or run koko machines code), then enter the code and its address here.",
+                body,
+                row()
+                    .gap(8.0)
+                    .child(dialog_button(
+                        "dialog-cancel",
+                        "Cancel",
+                        DialogButton::Secondary,
+                        t,
+                        |s: &mut State| {
+                            if !s.rest.join_busy {
+                                s.rest.dialog = None;
+                                s.rest.dialog_error = None;
+                            }
+                        },
+                    ))
+                    .child(dialog_button(
+                        "dialog-confirm",
+                        if s.rest.join_busy { "Adding…" } else { "Add" },
+                        DialogButton::Primary,
+                        t,
+                        |s: &mut State| {
+                            let code = s.rest.dialog_input.text.trim().to_owned();
+                            let address = s.rest.dialog_address.text.trim().to_owned();
+                            if code.is_empty() || address.is_empty() {
+                                s.rest.dialog_error =
+                                    Some("Enter the code and its address.".to_owned());
+                                return;
+                            }
+                            s.rest.dialog_error = None;
+                            s.rest.queue_machine(MachineAction::Join { code, address });
+                        },
+                    )),
+                t,
+            )
+        }
         Some(Dialog::Snooze) => {
             let mut options = col().px(8.0).pb(4.0);
             for (i, name) in [
@@ -3121,5 +3529,70 @@ mod tests {
     fn filter_matches_v1_labels() {
         assert_eq!(TaskFilter::Done.label(), "Recently done");
         assert_eq!(TaskFilter::All.label(), "All tasks");
+    }
+
+    #[test]
+    fn machines_live_fold_and_single_flight() {
+        use crate::machines_rpc::{MachineRow, NetworkStatus};
+        let mut rest = Rest::default();
+        assert!(rest.machines.is_empty() && !rest.machines_loaded);
+        // Mutations are single-flight; refresh never blocks.
+        let join = MachineAction::Join {
+            code: "KOKO-1234".into(),
+            address: "100.64.0.2:4173".into(),
+        };
+        rest.dialog = Some(Dialog::AddMachine);
+        assert!(rest.queue_machine(join.clone()));
+        assert!(rest.join_busy && rest.machines_busy);
+        assert!(
+            !rest.queue_machine(MachineAction::ShowCode),
+            "no twin mutation"
+        );
+        assert!(rest.queue_machine(MachineAction::Refresh));
+        assert!(
+            rest.intents.iter().all(|i| !i.contains("KOKO-1234")),
+            "pairing code never lands in the intent log"
+        );
+        // Join failure keeps the dialog + names the error.
+        rest.apply_machines(&join, Err("code expired".to_owned()));
+        assert!(!rest.join_busy && !rest.machines_busy);
+        assert_eq!(rest.dialog, Some(Dialog::AddMachine));
+        assert_eq!(rest.dialog_error.as_deref(), Some("code expired"));
+        // Join success folds status and closes the dialog.
+        assert!(rest.queue_machine(join.clone()));
+        rest.apply_machines(
+            &join,
+            Ok(MachineOutcome::Status(Box::new(NetworkStatus {
+                enabled: true,
+                machines: vec![MachineRow {
+                    id: "m-self".into(),
+                    name: "Desk".into(),
+                    detail: "This computer · Windows".into(),
+                    status: "Online".into(),
+                    online: true,
+                    local: true,
+                    paused: false,
+                }],
+                found: Vec::new(),
+                tailscale_note: None,
+            }))),
+        );
+        assert!(rest.dialog.is_none() && rest.dialog_error.is_none());
+        assert!(rest.machines_loaded && rest.machines_live && rest.network_enabled);
+        assert_eq!(rest.machines.len(), 1);
+        // A refused refresh keeps the cached list under the
+        // problem; a shown code survives only until a status.
+        rest.apply_machines(
+            &MachineAction::ShowCode,
+            Ok(MachineOutcome::Code {
+                code: "KOKO-9876".into(),
+                endpoints: vec!["100.64.0.9:4173".into()],
+            }),
+        );
+        assert_eq!(rest.machine_code.as_deref(), Some("KOKO-9876"));
+        rest.apply_machines(&MachineAction::Refresh, Err("status down".to_owned()));
+        assert_eq!(rest.machines.len(), 1, "cache kept");
+        assert_eq!(rest.machines_problem.as_deref(), Some("status down"));
+        assert_eq!(rest.machine_code.as_deref(), Some("KOKO-9876"));
     }
 }
