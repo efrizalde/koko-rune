@@ -230,7 +230,7 @@ impl Source {
 /// refresh/failure so rows never blank under the reader (v1
 /// keeps the last diff/list while refetching).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-enum Load<T> {
+pub(crate) enum Load<T> {
     #[default]
     Idle,
     Loading(Option<T>),
@@ -239,7 +239,7 @@ enum Load<T> {
 }
 
 impl<T> Load<T> {
-    fn data(&self) -> Option<&T> {
+    pub(crate) fn data(&self) -> Option<&T> {
         match self {
             Self::Idle => None,
             Self::Loading(data) | Self::Failed(_, data) => data.as_ref(),
@@ -247,19 +247,19 @@ impl<T> Load<T> {
         }
     }
 
-    fn error(&self) -> Option<&str> {
+    pub(crate) fn error(&self) -> Option<&str> {
         match self {
             Self::Failed(reason, _) => Some(reason),
             _ => None,
         }
     }
 
-    fn loading(&self) -> bool {
+    pub(crate) fn loading(&self) -> bool {
         matches!(self, Self::Loading(_))
     }
 
     /// Starts a (re)fetch, keeping any current data painted.
-    fn begin(&mut self) {
+    pub(crate) fn begin(&mut self) {
         let data = match std::mem::replace(self, Self::Idle) {
             Self::Ready(data) => Some(data),
             Self::Loading(data) | Self::Failed(_, data) => data,
@@ -268,7 +268,7 @@ impl<T> Load<T> {
         *self = Self::Loading(data);
     }
 
-    fn fail(&mut self, reason: String) {
+    pub(crate) fn fail(&mut self, reason: String) {
         let data = match std::mem::replace(self, Self::Idle) {
             Self::Ready(data) => Some(data),
             Self::Loading(data) | Self::Failed(_, data) => data,

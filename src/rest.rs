@@ -59,15 +59,24 @@
 //! in `--snap` scenes (`seed_scene`); live, tasks start empty
 //! (v1 empty state), machines list only this computer, and
 //! the terminal records `terminals.*` intents without faking
-//! shell output. Every action that would call the daemon
-//! records its daemon-shaped intent in `intents`; no daemon
-//! write is claimed. Keyboard entry (⌘K palette, ⌘F find,
-//! F2 rename) is owed — Rune key handling is not wired in
-//! this app yet, so entry points are the visible controls
-//! and palette commands.
+//! shell output. Search is daemon-wired (R5,
+//! docs/search-r5.md): the palette's Archived/All rows read
+//! `threads.search` and find reads `threads.find` over the
+//! whole history, debounced with stale answers dropped;
+//! seeded scenes (no client) keep the local fold, so snaps
+//! are unchanged. Other daemon-shaped actions still record
+//! their intent in `intents`; no other daemon write is
+//! claimed. Keyboard entry rides Rune `on_key_preview` at
+//! the root: ⌘K palette, ⌘F find, ⌘G/⇧⌘G step, palette
+//! ↑↓/Enter/Ctrl+Tab, Escape closes (F2 rename still owed).
 
-use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input};
+use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 
+use crate::dock::{Link, Load};
+use crate::search_rpc::{
+    ArchivedRow, FIND_DEBOUNCE, FIND_RENDER_PAGE, FindHit, FindPage, PALETTE_DEBOUNCE, SearchData,
+    SearchFetch, find_day,
+};
 use crate::{
     ARCHIVE, ARROW_R, CHECK, CHEV_D, EDIT, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP, LOGO, MARK,
     PANEL_R, PLUS, SEARCH, State, TASKS, Tokens, X, font, glyph, hue, label, reconnect,
@@ -269,12 +278,46 @@ pub struct Rest {
     pub palette_open: bool,
     pub palette_query: TextEdit,
     pub palette_tab: PaletteTab,
+    /// Highlighted palette row (v1 ↑↓/Enter target).
+    pub palette_highlight: usize,
+    /// Archived rows from `threads.search` (live only;
+    /// seeded scenes never fetch and paint the local fold).
+    archived: Load<Vec<ArchivedRow>>,
+    /// Trimmed query `archived` belongs to / is loading.
+    archived_key: Option<String>,
     pub machine_menu_open: bool,
     pub find_open: bool,
     pub find_query: TextEdit,
     pub find_from: TextEdit,
     pub find_to: TextEdit,
     pub find_index: usize,
+    /// Whole-history hits from `threads.find` (live only).
+    find: Load<FindPage>,
+    /// Criteria `find` belongs to / is loading:
+    /// (thread, query, committed from, committed to).
+    find_key: Option<(String, String, String, String)>,
+    /// Thread the open find bar searches.
+    find_thread: String,
+    /// Committed inclusive days; invalid field text never
+    /// commits (v1 `DateField`), it just paints invalid.
+    find_from_day: String,
+    find_to_day: String,
+    /// Result rows drawn (v1 render cap, +50 per Show more).
+    find_render_cap: usize,
+    /// A further find page is loading (v1 `paging`).
+    find_paging: bool,
+    /// The paging answer should land on its first new hit
+    /// (v1 `selectNext` stepping past the loaded page).
+    find_select_next: bool,
+    /// Search fetches the main poll drains into daemon
+    /// commands (the dock's pending pattern).
+    pending: Vec<SearchFetch>,
+    // Debounce bookkeeping for tick() (frame-clock seconds).
+    seen_palette_query: String,
+    palette_query_at: f64,
+    seen_palette_tab: PaletteTab,
+    seen_find: (String, String, String),
+    find_at: f64,
     /// Onboarding scene 0 hero, 1 agents, 2 projects, 3 prefs.
     pub onboard: Option<usize>,
     pub onboard_agent: usize,
@@ -315,12 +358,29 @@ impl Default for Rest {
             palette_open: false,
             palette_query: TextEdit::default(),
             palette_tab: PaletteTab::Active,
+            palette_highlight: 0,
+            archived: Load::Idle,
+            archived_key: None,
             machine_menu_open: false,
             find_open: false,
             find_query: TextEdit::default(),
             find_from: TextEdit::default(),
             find_to: TextEdit::default(),
             find_index: 0,
+            find: Load::Idle,
+            find_key: None,
+            find_thread: String::new(),
+            find_from_day: String::new(),
+            find_to_day: String::new(),
+            find_render_cap: FIND_RENDER_PAGE,
+            find_paging: false,
+            find_select_next: false,
+            pending: Vec::new(),
+            seen_palette_query: String::new(),
+            palette_query_at: 0.0,
+            seen_palette_tab: PaletteTab::Active,
+            seen_find: (String::new(), String::new(), String::new()),
+            find_at: 0.0,
             onboard: None,
             onboard_agent: 1,
             onboard_projects: vec![true, true, false],
@@ -357,9 +417,329 @@ impl Default for Rest {
     }
 }
 
+/// Find stepping direction (v1 `stepFind` backwards flag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Next match (⌘G / Enter / next button).
+    Next,
+    /// Previous match (⇧⌘G / previous button).
+    Prev,
+}
+
 impl Rest {
     fn intent(&mut self, call: String) {
         self.intents.push(call);
+    }
+
+    /// Open the palette fresh (v1 dialog mounts per open:
+    /// Active tab, empty query, no machine scope).
+    pub fn open_palette(&mut self) {
+        self.palette_open = true;
+        self.palette_query = TextEdit::default();
+        self.palette_tab = PaletteTab::Active;
+        self.palette_highlight = 0;
+        self.machine_menu_open = false;
+        self.seen_palette_query.clear();
+        self.seen_palette_tab = PaletteTab::Active;
+    }
+
+    /// Close the palette, dropping its query (v1 unmount).
+    pub fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_query = TextEdit::default();
+        self.machine_menu_open = false;
+    }
+
+    /// Open find on `thread_id`, keeping the last criteria
+    /// (v1 `openFind`); a thread switch re-searches them.
+    pub fn open_find(&mut self, thread_id: &str) {
+        if !thread_id.is_empty() && thread_id != self.find_thread {
+            self.find_thread = thread_id.to_owned();
+            self.find_key = None;
+            self.find = Load::Idle;
+            self.find_index = 0;
+            self.find_render_cap = FIND_RENDER_PAGE;
+            self.find_paging = false;
+        }
+        self.find_open = true;
+    }
+
+    /// Close find; criteria stay for the next open (v1
+    /// session survives close in the bar's fields here).
+    pub fn close_find(&mut self) {
+        self.find_open = false;
+        self.find_paging = false;
+    }
+
+    /// Fetches the main poll drains into daemon commands.
+    pub fn take_pending(&mut self) -> Vec<SearchFetch> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn queue(&mut self, fetch: SearchFetch) {
+        // A newer fetch of the same surface supersedes a
+        // queued one; it could only settle stale.
+        self.pending.retain(|queued| !queued.same_kind(&fetch));
+        self.pending.push(fetch);
+    }
+
+    /// Whether the palette wants archived rows now: the
+    /// Archived/All tabs always, Active only with a query
+    /// (for the tab counts), as v1 fetches.
+    fn archived_wanted(&self) -> bool {
+        self.palette_open
+            && (self.palette_tab != PaletteTab::Active
+                || !self.palette_query.text.trim().is_empty())
+    }
+
+    /// Committed find criteria, when they search for
+    /// anything (v1 `hasFindCriteria` over query/days).
+    fn find_criteria(&self) -> Option<(String, String, String)> {
+        let query = self.find_query.text.clone();
+        if query.is_empty() && self.find_from_day.is_empty() && self.find_to_day.is_empty() {
+            None
+        } else {
+            Some((query, self.find_from_day.clone(), self.find_to_day.clone()))
+        }
+    }
+
+    /// Debounced live inputs (v1 timers): palette archived
+    /// search 180ms with a query (immediate browsing
+    /// without), find 120ms. `live` is a daemon client
+    /// existing; seeded scenes pass false and never fetch.
+    /// `thread_id` is the open thread find searches.
+    pub fn tick(&mut self, now: f64, live: Link, thread_id: &str) -> bool {
+        let live = live == Link::Online;
+        let before = self.pending.len();
+        // Palette: query edits reset the highlight (v1
+        // onChange) even seeded, so ↑↓/Enter stay honest.
+        if self.palette_query.text != self.seen_palette_query {
+            self.seen_palette_query = self.palette_query.text.clone();
+            self.palette_query_at = now;
+            self.palette_highlight = 0;
+        }
+        let tab_changed = self.palette_tab != self.seen_palette_tab;
+        if tab_changed {
+            self.seen_palette_tab = self.palette_tab;
+            self.palette_highlight = 0;
+        }
+        if live && self.archived_wanted() {
+            let query = self.palette_query.text.trim().to_owned();
+            // A failed search retries on the next tab switch
+            // or keystroke (v1 leaves it uncached), never in
+            // a frame loop.
+            let retry = tab_changed && self.archived.error().is_some();
+            if self.archived_key.as_deref() != Some(query.as_str()) || retry {
+                let wait = if query.is_empty() {
+                    0.0
+                } else {
+                    PALETTE_DEBOUNCE
+                };
+                if retry || now - self.palette_query_at >= wait {
+                    self.archived.begin();
+                    self.archived_key = Some(query.clone());
+                    self.queue(SearchFetch::Archived { query });
+                }
+            }
+        }
+        // Find: invalid day text never commits.
+        for (field, committed) in [
+            (&self.find_from.text, &mut self.find_from_day),
+            (&self.find_to.text, &mut self.find_to_day),
+        ] {
+            if field.is_empty() || find_day(field).is_some() {
+                committed.clone_from(field);
+            }
+        }
+        if self.find_open && !thread_id.is_empty() && thread_id != self.find_thread {
+            self.open_find(thread_id);
+        }
+        let seen = (
+            self.find_query.text.clone(),
+            self.find_from_day.clone(),
+            self.find_to_day.clone(),
+        );
+        if seen != self.seen_find {
+            self.seen_find = seen;
+            self.find_at = now;
+            self.find_render_cap = FIND_RENDER_PAGE;
+            if self.find_criteria().is_none() {
+                // Nothing left to search for: clear (v1
+                // `cleared`), in-flight answers go stale.
+                self.find = Load::Idle;
+                self.find_key = None;
+                self.find_index = 0;
+                self.find_paging = false;
+            }
+        } else if live && self.find_open && now - self.find_at >= FIND_DEBOUNCE {
+            self.queue_find(0);
+        }
+        self.pending.len() != before
+    }
+
+    /// Queue the current find criteria unless that exact
+    /// search already settled or is in flight. `offset`
+    /// pages append; 0 replaces.
+    fn queue_find(&mut self, offset: u64) {
+        if self.find_thread.is_empty() {
+            return;
+        }
+        let Some((query, from, to)) = self.find_criteria() else {
+            return;
+        };
+        let key = (
+            self.find_thread.clone(),
+            query.clone(),
+            from.clone(),
+            to.clone(),
+        );
+        if offset == 0 {
+            // Settled, in flight, or failed for these exact
+            // criteria: no requeue (a failure retries on
+            // criteria change or step, v1, never per frame).
+            if self.find_key.as_ref() == Some(&key) {
+                return;
+            }
+            self.find.begin();
+            self.find_key = Some(key);
+        } else {
+            if self.find_paging {
+                return;
+            }
+            self.find_paging = true;
+        }
+        self.queue(SearchFetch::Find {
+            thread_id: self.find_thread.clone(),
+            query,
+            from,
+            to,
+            offset,
+        });
+    }
+
+    /// A debounce is still pending: poll must keep ticking
+    /// until it fires.
+    pub fn needs_tick(&self, live: Link) -> bool {
+        if live != Link::Online {
+            return false;
+        }
+        let palette = self.archived_wanted()
+            && self.archived_key.as_deref() != Some(self.palette_query.text.trim());
+        let find = self.find_open
+            && self.find_criteria().is_some_and(|(query, from, to)| {
+                self.find_key.as_ref() != Some(&(self.find_thread.clone(), query, from, to))
+            });
+        palette || find
+    }
+
+    /// Folds one settled search fetch into surface state.
+    /// Stale answers (query/criteria/thread moved on) are
+    /// dropped, as v1's request-id guard drops them.
+    pub fn apply(&mut self, fetch: &SearchFetch, result: Result<SearchData, String>) {
+        match (fetch, result) {
+            (SearchFetch::Archived { query }, Ok(SearchData::Archived(rows)))
+                if self.archived_key.as_deref() == Some(query.as_str()) =>
+            {
+                self.archived = Load::Ready(rows);
+            }
+            (SearchFetch::Archived { query }, Err(reason))
+                if self.archived_key.as_deref() == Some(query.as_str()) =>
+            {
+                self.archived.fail(reason);
+            }
+            (
+                SearchFetch::Find {
+                    thread_id,
+                    query,
+                    from,
+                    to,
+                    offset,
+                },
+                Ok(SearchData::Find(page)),
+            ) if self.find_key.as_ref()
+                == Some(&(thread_id.clone(), query.clone(), from.clone(), to.clone())) =>
+            {
+                self.find_paging = false;
+                if *offset == 0 {
+                    self.find_index = 0;
+                    self.find = Load::Ready(page);
+                } else if let Load::Ready(current) = &mut self.find {
+                    // Append the next page; the total the
+                    // daemon just counted wins (v1 paging).
+                    if self.find_select_next && !page.hits.is_empty() {
+                        self.find_index = current.hits.len();
+                    }
+                    self.find_select_next = false;
+                    current.hits.extend(page.hits);
+                    current.truncated = page.truncated;
+                    if page.total.is_some() {
+                        current.total = page.total;
+                    }
+                }
+            }
+            (
+                SearchFetch::Find {
+                    thread_id,
+                    query,
+                    from,
+                    to,
+                    offset,
+                },
+                Err(reason),
+            ) if self.find_key.as_ref()
+                == Some(&(thread_id.clone(), query.clone(), from.clone(), to.clone())) =>
+            {
+                self.find_paging = false;
+                // A failed further page keeps the results
+                // already shown (v1); a failed search names
+                // itself in the count.
+                if *offset == 0 {
+                    self.find.fail(reason);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Step the find index (v1 `stepFind`): criteria not
+    /// searched yet search now; past the loaded page the
+    /// next hit loads with its page instead of wrapping.
+    /// Seeded (no live page) steps the local fold by
+    /// `local_hits`.
+    pub fn step_find(&mut self, step: Step, local_hits: usize) {
+        let backwards = step == Step::Prev;
+        let Some(page) = self.find.data() else {
+            if local_hits > 0 {
+                self.find_index = if backwards {
+                    (self.find_index + local_hits - 1) % local_hits
+                } else {
+                    (self.find_index + 1) % local_hits
+                };
+            } else {
+                self.queue_find(0);
+            }
+            return;
+        };
+        let hits = page.hits.len();
+        if hits == 0 {
+            if self.find.error().is_some() {
+                self.find_key = None;
+                self.queue_find(0);
+            }
+            return;
+        }
+        if !backwards && self.find_index >= hits - 1 && page.truncated {
+            let offset = u64::try_from(hits).unwrap_or(u64::MAX);
+            self.find_select_next = true;
+            self.queue_find(offset);
+            self.find_index = hits - 1;
+            return;
+        }
+        self.find_index = if backwards {
+            (self.find_index + hits - 1) % hits
+        } else {
+            (self.find_index + 1) % hits
+        };
     }
 
     /// Seeded scene data, clearly scene-only: tasks across the
@@ -546,7 +926,7 @@ fn kbd(keys: &[&str], t: Tokens) -> El {
 /// Segmented control (v1 kit Segmented sm, neutral).
 fn segmented(
     key: &str,
-    options: &[&str],
+    options: &[String],
     active: usize,
     t: Tokens,
     pick: fn(&mut State, usize),
@@ -565,7 +945,7 @@ fn segmented(
             row()
                 .key(format!("{key}-{i}"))
                 .role("button")
-                .label((*name).to_owned())
+                .label(name.clone())
                 .a11y_selected(on)
                 .h(22.0)
                 .items_center()
@@ -596,7 +976,7 @@ struct PaletteItem {
     action: PaletteAction,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum PaletteAction {
     NewChat,
     OpenTasks,
@@ -611,6 +991,9 @@ enum PaletteAction {
     OpenMachines,
     ReplayWelcome,
     Thread(usize),
+    /// Archived thread by daemon id (viewing it never
+    /// un-archives it, v1).
+    ArchivedThread(String),
     Project(usize),
     Task(usize),
 }
@@ -699,8 +1082,11 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             PaletteAction::ReplayWelcome,
         ),
     ];
+    // The Archived tab lists archived threads only (v1);
+    // Suggested/Tasks/Projects ride Active and All.
+    let archived_tab = s.rest.palette_tab == PaletteTab::Archived;
     for (name, meta, glyph, color, action) in suggested {
-        if hits(name) {
+        if !archived_tab && hits(name) {
             items.push(PaletteItem {
                 group: "Suggested",
                 label: name.to_owned(),
@@ -742,8 +1128,38 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             idx += 1;
         }
     }
+    if s.rest.palette_tab != PaletteTab::Active {
+        // Daemon-matched rows skip the label filter (v1:
+        // titles and messages matched daemon-side); rows
+        // for another query never paint (stale-drop).
+        let loaded = s.rest.archived_key.as_deref() == Some(s.rest.palette_query.text.trim());
+        if loaded && let Some(rows) = s.rest.archived.data() {
+            for row in rows {
+                let meta = if row.project_id == crate::daemon::FREE_CHAT_PROJECT_ID {
+                    "Free chat".to_owned()
+                } else {
+                    s.projects
+                        .iter()
+                        .find(|p| p.id == row.project_id)
+                        .map_or_else(String::new, |p| p.name.clone())
+                };
+                items.push(PaletteItem {
+                    group: "Threads",
+                    label: if row.title.is_empty() {
+                        "Untitled".to_owned()
+                    } else {
+                        row.title.clone()
+                    },
+                    meta,
+                    glyph: &ARCHIVE,
+                    color: 0x005B_8DEF,
+                    action: PaletteAction::ArchivedThread(row.id.clone()),
+                });
+            }
+        }
+    }
     for (i, task) in s.rest.tasks.iter().enumerate() {
-        if hits(&task.title) {
+        if !archived_tab && hits(&task.title) {
             items.push(PaletteItem {
                 group: "Tasks",
                 label: task.title.clone(),
@@ -755,7 +1171,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         }
     }
     for (i, p) in s.projects.iter().enumerate() {
-        if hits(&p.name) {
+        if !archived_tab && hits(&p.name) {
             items.push(PaletteItem {
                 group: "Projects",
                 label: p.name.clone(),
@@ -770,8 +1186,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
 }
 
 fn run_palette(s: &mut State, action: PaletteAction) {
-    s.rest.palette_open = false;
-    s.rest.palette_query = TextEdit::default();
+    s.rest.close_palette();
     match action {
         PaletteAction::NewChat => {
             s.rest.page = Page::Home;
@@ -796,7 +1211,8 @@ fn run_palette(s: &mut State, action: PaletteAction) {
         }
         PaletteAction::FindInThread => {
             s.rest.page = Page::Home;
-            s.rest.find_open = true;
+            let thread_id = crate::current_thread_id(s);
+            s.rest.open_find(&thread_id);
         }
         PaletteAction::RenameThread => {
             let title = crate::selected_title(s).to_owned();
@@ -833,6 +1249,20 @@ fn run_palette(s: &mut State, action: PaletteAction) {
             s.new_chat = false;
             s.request_open();
         }
+        PaletteAction::ArchivedThread(id) => {
+            // Viewing an archived thread never un-archives
+            // it (v1); it is not in the sidebar lists, so
+            // open it by id directly.
+            s.rest.page = Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.new_chat = false;
+            if id != s.open_thread {
+                s.open_thread = id.clone();
+                s.pending_open = Some(id);
+                s.transcript.clear();
+            }
+        }
         PaletteAction::Project(pi) => {
             s.rest.page = Page::Home;
             if let Some(p) = s.projects.get_mut(pi) {
@@ -852,6 +1282,163 @@ fn run_palette(s: &mut State, action: PaletteAction) {
     }
 }
 
+/// Enter in the palette: run the highlighted row (v1).
+fn run_highlighted(s: &mut State) {
+    let items = palette_items(s);
+    if items.is_empty() {
+        return;
+    }
+    let at = s.rest.palette_highlight.min(items.len() - 1);
+    run_palette(s, items[at].action.clone());
+}
+
+/// Root keyboard entry (Rune `on_key_preview`, capture
+/// phase so chords work while a field has focus): ⌘K
+/// toggles the palette, ⌘F opens find on the open thread,
+/// ⌘G/⇧⌘G step it, palette ↑↓ (and Ctrl+N/P) move the
+/// highlight, Ctrl+Tab steps status tabs, Escape closes
+/// the machine menu, then palette, then find. Returns
+/// true when consumed. ⌘ is Ctrl off macOS (Rune
+/// `Key::Command`, as v1 `platform/keys.ts`).
+pub fn key(s: &mut State, ev: &KeyEvent) -> bool {
+    if ev.is_command('k') && !ev.mods.shift && !ev.mods.alt {
+        if s.rest.palette_open {
+            s.rest.close_palette();
+        } else {
+            s.rest.open_palette();
+        }
+        return true;
+    }
+    if ev.is_command('f') && !ev.mods.shift && !ev.mods.alt {
+        // A focused terminal keeps ⌘F for itself (v1); the
+        // tasks/machines/settings pages have their own.
+        if s.rest.page != Page::Home || s.settings.open || s.rest.terminal_open {
+            return false;
+        }
+        let thread_id = crate::current_thread_id(s);
+        if thread_id.is_empty() && !s.open_thread.is_empty() {
+            s.rest.open_find(&s.open_thread.clone());
+        } else if !thread_id.is_empty() {
+            s.rest.open_find(&thread_id);
+        } else if s.client.is_none() {
+            // Seeded scenes: find folds the open transcript.
+            s.rest.open_find("");
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if ev.is_command('g') && !ev.mods.alt && s.rest.find_open {
+        let local = find_hits(s).len();
+        s.rest.step_find(
+            if ev.mods.shift {
+                Step::Prev
+            } else {
+                Step::Next
+            },
+            local,
+        );
+        return true;
+    }
+    if s.rest.palette_open {
+        match &ev.key {
+            Key::Down => {
+                let len = palette_items(s).len();
+                if len > 0 {
+                    s.rest.palette_highlight = (s.rest.palette_highlight + 1) % len;
+                }
+                true
+            }
+            Key::Up => {
+                let len = palette_items(s).len();
+                if len > 0 {
+                    s.rest.palette_highlight = (s.rest.palette_highlight + len - 1) % len;
+                }
+                true
+            }
+            Key::Tab if ev.mods.ctrl && !ev.mods.alt => {
+                // Ctrl+Tab forward, Ctrl+Shift+Tab back,
+                // clamped at either end (v1 paletteTabStep).
+                // Off macOS Rune reports Ctrl as cmd too, so
+                // ctrl alone is the test that travels.
+                let at: usize = match s.rest.palette_tab {
+                    PaletteTab::Active => 0,
+                    PaletteTab::Archived => 1,
+                    PaletteTab::All => 2,
+                };
+                let next = if ev.mods.shift {
+                    at.saturating_sub(1)
+                } else {
+                    (at + 1).min(2)
+                };
+                s.rest.palette_tab =
+                    [PaletteTab::Active, PaletteTab::Archived, PaletteTab::All][next];
+                s.rest.palette_highlight = 0;
+                true
+            }
+            Key::Text(text) if ev.mods.ctrl && !ev.mods.alt => {
+                // Emacs Ctrl+N/P move the highlight (v1).
+                let len = palette_items(s).len();
+                if len > 0 && text == "n" {
+                    s.rest.palette_highlight = (s.rest.palette_highlight + 1) % len;
+                    return true;
+                }
+                if len > 0 && text == "p" {
+                    s.rest.palette_highlight = (s.rest.palette_highlight + len - 1) % len;
+                    return true;
+                }
+                false
+            }
+            Key::Escape => {
+                if s.rest.machine_menu_open {
+                    s.rest.machine_menu_open = false;
+                } else {
+                    s.rest.close_palette();
+                }
+                true
+            }
+            _ => false,
+        }
+    } else if s.rest.find_open && ev.key == Key::Escape {
+        s.rest.close_find();
+        true
+    } else {
+        false
+    }
+}
+
+/// Status tab labels; with a query they carry their
+/// thread-match counts (v1 `paletteStatusCounts`): Active
+/// counts local thread rows, Archived/All wait for the
+/// daemon answer for this query.
+fn palette_tab_labels(s: &State) -> Vec<String> {
+    let labels = ["Active", "Archived", "All"];
+    if s.rest.palette_query.text.trim().is_empty() {
+        return labels.iter().map(|label| (*label).to_owned()).collect();
+    }
+    let items = palette_items(s);
+    let active = items
+        .iter()
+        .filter(|item| item.group == "Threads" && matches!(item.action, PaletteAction::Thread(_)))
+        .count();
+    let loaded = s.rest.archived_key.as_deref() == Some(s.rest.palette_query.text.trim())
+        && s.rest.archived.data().is_some()
+        && !s.rest.archived.loading();
+    if !loaded {
+        return vec![
+            format!("Active {active}"),
+            "Archived".to_owned(),
+            "All".to_owned(),
+        ];
+    }
+    let archived = s.rest.archived.data().map_or(0, Vec::len);
+    vec![
+        format!("Active {active}"),
+        format!("Archived {archived}"),
+        format!("All {}", active + archived),
+    ]
+}
+
 /// Search palette (v1 `nav/Palette.tsx`), 672 wide.
 fn palette(s: &State, t: Tokens) -> El {
     let items = palette_items(s);
@@ -862,8 +1449,20 @@ fn palette(s: &State, t: Tokens) -> El {
     };
     let mut list = col().key("palette-list").px(6.0).pb(6.0);
     if items.is_empty() {
+        // Archived rows still loading for this query read
+        // as loading, never as empty (v1); a failed search
+        // settles to the empty copy and retries on the
+        // next keystroke/tab switch.
+        let archived_loading = s.client.is_some()
+            && s.rest.palette_tab != PaletteTab::Active
+            && (s.rest.archived_key.as_deref() != Some(s.rest.palette_query.text.trim())
+                || s.rest.archived.loading());
         list = list.child(col().items_center().py(40.0).child(label(
-            if s.rest.palette_tab == PaletteTab::Archived {
+            if archived_loading {
+                "Loading archived threads\u{2026}"
+            } else if s.rest.palette_tab == PaletteTab::Archived
+                && s.rest.palette_query.text.trim().is_empty()
+            {
                 "No archived threads."
             } else {
                 "No matches. Try a thread title or a project name."
@@ -887,28 +1486,29 @@ fn palette(s: &State, t: Tokens) -> El {
                     .pb(6.0),
             );
         }
-        let action = item.action;
+        let action = item.action.clone();
+        let highlighted = i == s.rest.palette_highlight.min(items.len().saturating_sub(1));
         let thread_row = item.group == "Threads";
         list = list.child(
             row()
                 .key(format!("palette-item-{i}"))
                 .role("option")
                 .label(item.label.clone())
-                .a11y_selected(i == 0)
+                .a11y_selected(highlighted)
                 .min_h(28.0)
                 .items_center()
                 .gap(8.0)
                 .px(10.0)
                 .py(if thread_row { 8.0 } else { 6.0 })
                 .radius(10.0)
-                .fill(if i == 0 {
+                .fill(if highlighted {
                     t.wash(0.055)
                 } else {
                     Color::TRANSPARENT
                 })
                 .hover(t.wash(0.045))
                 .press_fill(t.wash(0.08))
-                .on_press(move |s: &mut State| run_palette(s, action))
+                .on_press(move |s: &mut State| run_palette(s, action.clone()))
                 .child(
                     el().size(20.0, 20.0)
                         .center()
@@ -952,6 +1552,7 @@ fn palette(s: &State, t: Tokens) -> El {
                                 t.dim(0.4),
                             )
                             .on_edit(|s: &mut State| &mut s.rest.palette_query)
+                            .on_submit(|s: &mut State, _| run_highlighted(s))
                             .grow(1.0)
                             .shrink(),
                     )
@@ -960,10 +1561,7 @@ fn palette(s: &State, t: Tokens) -> El {
                         &X,
                         "Close palette",
                         t,
-                        |s: &mut State| {
-                            s.rest.palette_open = false;
-                            s.rest.palette_query = TextEdit::default();
-                        },
+                        |s: &mut State| s.rest.close_palette(),
                     )),
             ),
         )
@@ -975,7 +1573,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 .pb(8.0)
                 .child(segmented(
                     "palette-status-tabs",
-                    &["Active", "Archived", "All"],
+                    &palette_tab_labels(s),
                     tab,
                     t,
                     |s: &mut State, i: usize| {
@@ -1016,13 +1614,13 @@ fn palette(s: &State, t: Tokens) -> El {
 }
 
 /// One find hit over the open transcript (seeded/live fold).
-struct FindHit {
+struct LocalFindHit {
     role: &'static str,
     when: String,
     snippet: String,
 }
 
-fn find_hits(s: &State) -> Vec<FindHit> {
+fn find_hits(s: &State) -> Vec<LocalFindHit> {
     let q = s.rest.find_query.text.trim().to_lowercase();
     if q.is_empty() {
         return Vec::new();
@@ -1035,7 +1633,7 @@ fn find_hits(s: &State) -> Vec<FindHit> {
         ] {
             if text.to_lowercase().contains(&q) {
                 let flat: String = text.chars().filter(|c| *c != '\n').collect();
-                hits.push(FindHit {
+                hits.push(LocalFindHit {
                     role,
                     when: when.clone(),
                     snippet: flat.chars().take(110).collect(),
@@ -1046,22 +1644,91 @@ fn find_hits(s: &State) -> Vec<FindHit> {
     hits
 }
 
+/// One painted find row, live daemon hit or seeded fold.
+struct FindRow {
+    role: String,
+    when: String,
+    snippet: String,
+}
+
 /// Find in thread (v1 `find/FindBar.tsx`), 440 top-trailing.
+/// Live, rows/count read the `threads.find` page for the
+/// current criteria (stale pages never paint); seeded (no
+/// client) they fold the open transcript, snap unchanged.
 fn find_bar(s: &State, t: Tokens) -> El {
-    let hits = find_hits(s);
-    let count = if s.rest.find_query.text.trim().is_empty() {
-        String::new()
-    } else if hits.is_empty() {
-        "No results".to_owned()
+    let live = s.client.is_some();
+    let criteria = s.rest.find_criteria();
+    let searched_current = criteria.as_ref().is_some_and(|(query, from, to)| {
+        s.rest.find_key.as_ref()
+            == Some(&(
+                s.rest.find_thread.clone(),
+                query.clone(),
+                from.clone(),
+                to.clone(),
+            ))
+    });
+    let page = if live && searched_current {
+        s.rest.find.data()
     } else {
-        format!(
-            "{} of {}",
-            s.rest.find_index.min(hits.len() - 1) + 1,
-            hits.len()
-        )
+        None
     };
+    let rows: Vec<FindRow> = match page {
+        Some(page) => page
+            .hits
+            .iter()
+            .map(|hit: &FindHit| FindRow {
+                role: hit.role_label().to_owned(),
+                when: hit.when_label(),
+                snippet: hit.snippet.clone(),
+            })
+            .collect(),
+        None if live => Vec::new(),
+        None => find_hits(s)
+            .into_iter()
+            .map(|hit| FindRow {
+                role: hit.role.to_owned(),
+                when: hit.when,
+                snippet: hit.snippet,
+            })
+            .collect(),
+    };
+    // v1 findCount: failure headline, Searching… while the
+    // daemon looks, No results, else "3 of 41" against the
+    // whole-history total.
+    let failed = live && searched_current && s.rest.find.error().is_some();
+    let count = if criteria.is_none() && !(!live && !s.rest.find_query.text.trim().is_empty()) {
+        String::new()
+    } else if failed {
+        s.rest.find.error().unwrap_or_default().to_owned()
+    } else if rows.is_empty() {
+        if live && (s.rest.find.loading() || !searched_current) {
+            "Searching\u{2026}".to_owned()
+        } else {
+            "No results".to_owned()
+        }
+    } else {
+        let total = page.and_then(|page| page.total).map_or_else(
+            || {
+                format!(
+                    "{}{}",
+                    rows.len(),
+                    if page.is_some_and(|page| page.truncated) {
+                        "+"
+                    } else {
+                        ""
+                    }
+                )
+            },
+            |total| total.to_string(),
+        );
+        format!("{} of {}", s.rest.find_index.min(rows.len() - 1) + 1, total)
+    };
+    let shown = rows.len().min(s.rest.find_render_cap);
+    let more_shown = shown < rows.len();
+    let more_loaded = page.is_some_and(|page| page.truncated);
     let date_field =
         |key: &str, name: &str, edit: &TextEdit, pick: fn(&mut State) -> &mut TextEdit| {
+            let invalid = !edit.text.is_empty() && find_day(&edit.text).is_none();
             row()
                 .key(key.to_owned())
                 .w(104.0)
@@ -1070,7 +1737,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                 .px(8.0)
                 .radius(7.0)
                 .fill(t.popover_field)
-                .border(1.0, t.wash(0.08))
+                .border(1.0, if invalid { t.red } else { t.wash(0.08) })
                 .child(
                     text_input(edit, font(12.0, 400.0).mono())
                         .single_line()
@@ -1118,12 +1785,16 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 .color(t.text)
                                 .placeholder("Find", t.dim(0.4))
                                 .on_edit(|s: &mut State| &mut s.rest.find_query)
+                                .on_submit(|s: &mut State, _| {
+                                    let local = find_hits(s).len();
+                                    s.rest.step_find(Step::Next, local);
+                                })
                                 .grow(1.0)
                                 .shrink(),
                         ),
                 )
                 .child(
-                    label(&count, 12.0, 400.0, t.dim(0.6))
+                    label(&count, 12.0, 400.0, if failed { t.red } else { t.dim(0.6) })
                         .key("thread-find-count")
                         .pl(4.0)
                         .grow(1.0)
@@ -1135,10 +1806,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     "Previous match",
                     t,
                     |s: &mut State| {
-                        let n = find_hits(s).len();
-                        if n > 0 {
-                            s.rest.find_index = (s.rest.find_index + n - 1) % n;
-                        }
+                        let local = find_hits(s).len();
+                        s.rest.step_find(Step::Prev, local);
                     },
                 ))
                 .child(icon_btn(
@@ -1147,10 +1816,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     "Next match",
                     t,
                     |s: &mut State| {
-                        let n = find_hits(s).len();
-                        if n > 0 {
-                            s.rest.find_index = (s.rest.find_index + 1) % n;
-                        }
+                        let local = find_hits(s).len();
+                        s.rest.step_find(Step::Next, local);
                     },
                 ))
                 .child(icon_btn(
@@ -1158,9 +1825,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     &X,
                     "Close find",
                     t,
-                    |s: &mut State| {
-                        s.rest.find_open = false;
-                    },
+                    |s: &mut State| s.rest.close_find(),
                 )),
         )
         .child(
@@ -1182,22 +1847,21 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     &s.rest.find_to,
                     |s: &mut State| &mut s.rest.find_to,
                 ))
-                .child(if hits.is_empty() {
+                .child(if rows.is_empty() {
                     el().size(0.0, 0.0)
                 } else {
-                    label(
-                        &format!("Showing {} of {}", hits.len(), hits.len()),
-                        11.0,
-                        400.0,
-                        t.dim(0.5),
-                    )
-                    .truncate()
+                    // v1: Showing {shown} of {total|loaded+}
+                    let of = page.and_then(|page| page.total).map_or_else(
+                        || format!("{}{}", rows.len(), if more_loaded { "+" } else { "" }),
+                        |total| total.to_string(),
+                    );
+                    label(&format!("Showing {shown} of {of}"), 11.0, 400.0, t.dim(0.5)).truncate()
                 }),
         );
-    if !hits.is_empty() {
+    if !rows.is_empty() {
         let mut results = col().key("thread-find-results").max_h(320.0).pr(2.0);
-        for (i, hit) in hits.iter().enumerate() {
-            let active = i == s.rest.find_index.min(hits.len() - 1);
+        for (i, hit) in rows.iter().take(shown).enumerate() {
+            let active = i == s.rest.find_index.min(rows.len() - 1);
             results = results.child(
                 col()
                     .key(format!("thread-find-result-{i}"))
@@ -1215,16 +1879,47 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     .hover(t.wash(0.045))
                     .on_press(move |s: &mut State| {
                         s.rest.find_index = i;
-                        s.rest
-                            .intent("threads.find { thread_id, query }".to_owned());
                     })
                     .child(
                         row()
                             .gap(6.0)
-                            .child(label(hit.role, 11.0, 500.0, t.dim(0.65)))
+                            .child(label(&hit.role, 11.0, 500.0, t.dim(0.65)))
                             .child(label(&hit.when, 11.0, 400.0, t.dim(0.45))),
                     )
                     .child(label(&hit.snippet, 12.0, 400.0, t.text).truncate()),
+            );
+        }
+        if more_shown || more_loaded {
+            let more_label = if s.rest.find_paging {
+                "Loading\u{2026}".to_owned()
+            } else if let Some(total) = page.and_then(|page| page.total) {
+                format!(
+                    "Show more ({} more)",
+                    total.saturating_sub(u64::try_from(rows.len()).unwrap_or(u64::MAX))
+                )
+            } else {
+                "Show more results".to_owned()
+            };
+            results = results.child(
+                row()
+                    .key("thread-find-more")
+                    .role("button")
+                    .label(more_label.clone())
+                    .pt(6.0)
+                    .pb(6.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .hover(t.wash(0.045))
+                    .on_press(move |s: &mut State| {
+                        s.rest.find_render_cap += FIND_RENDER_PAGE;
+                        if !more_shown {
+                            let offset =
+                                u64::try_from(s.rest.find.data().map_or(0, |p| p.hits.len()))
+                                    .unwrap_or(u64::MAX);
+                            s.rest.queue_find(offset);
+                        }
+                    })
+                    .child(label(&more_label, 12.0, 400.0, t.text)),
             );
         }
         panel = panel.child(results.scroll(ScrollSpec::default()).shrink().min_h(0.0));
@@ -1581,7 +2276,7 @@ fn onboard_prefs(s: &State, t: Tokens) -> El {
             )
             .child(segmented(
                 "onboarding-theme",
-                &["Light", "Dark"],
+                &["Light".to_owned(), "Dark".to_owned()],
                 usize::from(t.dark),
                 t,
                 |s: &mut State, i: usize| {
@@ -2420,7 +3115,7 @@ fn tasks_content(s: &State, t: Tokens) -> El {
         .child(el().grow(1.0))
         .child(segmented(
             "task-view",
-            &["List", "Board"],
+            &["List".to_owned(), "Board".to_owned()],
             usize::from(s.rest.task_view == TaskView::Board),
             t,
             |s: &mut State, i: usize| {
@@ -3121,5 +3816,189 @@ mod tests {
     fn filter_matches_v1_labels() {
         assert_eq!(TaskFilter::Done.label(), "Recently done");
         assert_eq!(TaskFilter::All.label(), "All tasks");
+    }
+
+    fn archived_row(id: &str) -> ArchivedRow {
+        ArchivedRow {
+            id: id.to_owned(),
+            project_id: "p1".to_owned(),
+            title: id.to_owned(),
+            updated_at: "2026-12-09T00:00:00Z".to_owned(),
+            matched_seq: None,
+            matched_item_id: None,
+        }
+    }
+
+    #[test]
+    fn palette_archived_debounces_and_drops_stale() {
+        let mut rest = Rest::default();
+        rest.open_palette();
+        rest.palette_tab = PaletteTab::Archived;
+        // Browsing (no query) fetches immediately, once.
+        assert!(rest.tick(0.0, Link::Online, ""));
+        assert_eq!(
+            rest.take_pending(),
+            [SearchFetch::Archived {
+                query: String::new()
+            }]
+        );
+        assert!(!rest.tick(0.1, Link::Online, ""), "in flight, no requeue");
+        // Typing debounces 180ms (v1).
+        rest.palette_query = TextEdit::new("webhook");
+        assert!(!rest.tick(1.0, Link::Online, ""));
+        assert!(rest.needs_tick(Link::Online));
+        assert!(!rest.tick(1.1, Link::Online, ""));
+        assert!(rest.tick(1.2, Link::Online, ""));
+        let pending = rest.take_pending();
+        assert_eq!(
+            pending,
+            [SearchFetch::Archived {
+                query: "webhook".to_owned()
+            }]
+        );
+        // The browsing answer is stale now and drops.
+        rest.apply(
+            &SearchFetch::Archived {
+                query: String::new(),
+            },
+            Ok(SearchData::Archived(vec![archived_row("stale")])),
+        );
+        assert!(rest.archived.data().is_none(), "stale answer dropped");
+        rest.apply(
+            &pending[0],
+            Ok(SearchData::Archived(vec![archived_row("hit")])),
+        );
+        assert_eq!(rest.archived.data().unwrap()[0].id, "hit");
+        // Active without a query never fetches (v1).
+        let mut rest = Rest::default();
+        rest.open_palette();
+        assert!(!rest.tick(0.0, Link::Online, ""));
+        assert!(rest.take_pending().is_empty());
+        // Seeded (no client) never fetches.
+        rest.palette_tab = PaletteTab::Archived;
+        assert!(!rest.tick(0.0, Link::Offline, ""));
+        assert!(rest.take_pending().is_empty());
+    }
+
+    #[test]
+    fn find_debounces_commits_days_and_pages() {
+        let mut rest = Rest::default();
+        rest.open_find("t1");
+        rest.find_query = TextEdit::new("swap");
+        assert!(!rest.tick(0.0, Link::Online, "t1"));
+        assert!(!rest.tick(0.1, Link::Online, "t1"), "120ms debounce");
+        assert!(rest.tick(0.13, Link::Online, "t1"));
+        let pending = rest.take_pending();
+        assert_eq!(
+            pending,
+            [SearchFetch::Find {
+                thread_id: "t1".to_owned(),
+                query: "swap".to_owned(),
+                from: String::new(),
+                to: String::new(),
+                offset: 0,
+            }]
+        );
+        let hit = |seq: i64| FindHit {
+            seq,
+            part: "message".to_owned(),
+            snippet: "swap".to_owned(),
+            role: Some("user".to_owned()),
+            at: None,
+        };
+        rest.apply(
+            &pending[0],
+            Ok(SearchData::Find(FindPage {
+                hits: vec![hit(1), hit(2)],
+                truncated: true,
+                total: Some(3),
+            })),
+        );
+        // Stepping past the loaded page loads the next one.
+        rest.step_find(Step::Next, 0);
+        assert_eq!(rest.find_index, 1);
+        rest.step_find(Step::Next, 0);
+        let pending = rest.take_pending();
+        assert_eq!(
+            pending,
+            [SearchFetch::Find {
+                thread_id: "t1".to_owned(),
+                query: "swap".to_owned(),
+                from: String::new(),
+                to: String::new(),
+                offset: 2,
+            }],
+            "paging by offset instead of wrapping"
+        );
+        rest.apply(
+            &pending[0],
+            Ok(SearchData::Find(FindPage {
+                hits: vec![hit(3)],
+                truncated: false,
+                total: Some(3),
+            })),
+        );
+        assert_eq!(rest.find_index, 2, "lands on first new hit");
+        assert_eq!(rest.find.data().unwrap().hits.len(), 3);
+        // Invalid day text never commits; a real day does.
+        rest.find_from = TextEdit::new("2026-13-40");
+        rest.tick(1.0, Link::Online, "t1");
+        assert_eq!(rest.find_from_day, "");
+        rest.find_from = TextEdit::new("2026-12-01");
+        rest.tick(1.1, Link::Online, "t1");
+        assert_eq!(rest.find_from_day, "2026-12-01");
+        // Clearing criteria clears results (v1).
+        rest.find_query = TextEdit::default();
+        rest.find_from = TextEdit::default();
+        rest.tick(1.2, Link::Online, "t1");
+        assert!(rest.find.data().is_none());
+        assert!(rest.find_key.is_none());
+    }
+
+    #[test]
+    fn keyboard_entry_opens_and_steps() {
+        use rune::Mods;
+        let cmd = |c: char| KeyEvent {
+            key: Key::Command(c),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        let mut s = State::default();
+        assert!(key(&mut s, &cmd('k')), "cmd-K consumed");
+        assert!(s.rest.palette_open);
+        assert_eq!(s.rest.palette_tab, PaletteTab::Active);
+        // Ctrl+Tab steps tabs, clamped; Escape closes.
+        let tab = KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        assert!(key(&mut s, &tab));
+        assert_eq!(s.rest.palette_tab, PaletteTab::Archived);
+        assert!(key(&mut s, &tab));
+        assert!(key(&mut s, &tab));
+        assert_eq!(s.rest.palette_tab, PaletteTab::All, "clamped");
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        assert!(key(&mut s, &esc));
+        assert!(!s.rest.palette_open);
+        // Cmd-F seeded (no client) opens the local fold;
+        // Escape closes it. Plain typing is never consumed.
+        assert!(key(&mut s, &cmd('f')));
+        assert!(s.rest.find_open);
+        assert!(key(&mut s, &esc));
+        assert!(!s.rest.find_open);
+        let plain = KeyEvent {
+            key: Key::Text("k".to_owned()),
+            mods: Mods::default(),
+        };
+        assert!(!key(&mut s, &plain));
     }
 }
