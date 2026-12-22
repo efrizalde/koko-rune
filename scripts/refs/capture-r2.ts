@@ -174,14 +174,27 @@ async function captureComposer(theme: 'light' | 'dark') {
       (await app.getByText('Alpha Service').count()) > 0)
     await app.getByTestId('new-chat').click()
     await cleanFrame(app, theme)
+    // New-chat scope resolves to the current project (Alpha), not
+    // the stored Free-chat choice; pick Free chat in the headline
+    // picker, which is the draft scene the gate was measured on.
+    await until(app, theme, 'draft-headline', async () =>
+      (await app.getByTestId('heading-project').count()) > 0)
+    await app.getByTestId('heading-project').click()
+    await until(app, theme, 'headline-menu', async () =>
+      (await app.getByTestId('heading-project-free').count()) > 0)
+    await app.getByTestId('heading-project-free').click()
+    await sleep(1000)
     // Draft scene: Free-chat headline + seeded Codex model chip.
     await until(app, theme, 'draft', async () => {
       const draft = await app.getByTestId('draft').count()
       const composer = await app.getByTestId('composer').count()
       const label = await app.getByTestId('model-label')
         .textContent().catch(() => '')
-      console.log(`[refs] ${group} ${theme}: draft=${draft} composer=${composer} model=${JSON.stringify(label)}`)
-      return draft > 0 && composer > 0 && label.includes('GPT-6.1-Sol')
+      const hero = await app.getByTestId('draft-hero')
+        .textContent().catch(() => '')
+      console.log(`[refs] ${group} ${theme}: draft=${draft} composer=${composer} hero=${JSON.stringify(hero)} model=${JSON.stringify(label)}`)
+      return draft > 0 && composer > 0 && hero.includes('Free chat') &&
+        label.includes('GPT-6.1-Sol')
     })
     await cleanFrame(app, theme)
     await app.mouse.move({ x: 1200, y: 700 })

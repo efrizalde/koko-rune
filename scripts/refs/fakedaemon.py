@@ -373,6 +373,13 @@ def result(method, params, profile="full"):
         # Per-turn diff hydration on the transcript fixture;
         # generic {} has no files list for the footer to read.
         return {"from": "", "to": "", "files": [], "patch": ""}
+    if method == "git.branches":
+        # New-chat scope resolves to Alpha first, so the draft
+        # tray loads branches before Free chat is picked;
+        # generic {} crashes the page on result.branches.
+        return {"current": "main", "remembered": None,
+                "branches": [{"name": "main", "is_current": True,
+                              "committed_at": 1765267200}]}
     if method == "threads.search":
         return {"hits": []}
     if method == "skills.list":
