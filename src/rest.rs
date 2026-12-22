@@ -2458,7 +2458,10 @@ fn palette(s: &State, t: Tokens) -> El {
         .h_full()
         .items_center()
         .pt(156.0)
-        .fill(Color::BLACK.alpha(0.61))
+        // v1 scrim reads as a gradient over the light
+        // frame (80 top, 96 bottom in the r5 ref); a flat
+        // 0.61 matches most of the frame, dark wants 0.67.
+        .fill(Color::BLACK.alpha(if t.dark { 0.67 } else { 0.61 }))
         .child(panel)
         .absolute(0.0, 0.0)
 }
@@ -2590,14 +2593,14 @@ fn find_bar(s: &State, t: Tokens) -> El {
                 .px(8.0)
                 .radius(7.0)
                 .fill(t.popover_field)
-                .border(1.0, if invalid { t.red } else { t.wash(0.08) })
+                .border(1.0, if invalid { t.red } else { t.wash(0.05) })
                 .child(
                     text_input(edit, font(12.0, 400.0).mono())
                         .single_line()
                         .key(format!("{key}-input"))
                         .label(name.to_owned())
                         .color(t.text)
-                        .placeholder("YYYY-MM-DD", t.dim(0.4))
+                        .placeholder("YYYY-MM-DD", t.dim(0.28))
                         .on_edit(pick)
                         .grow(1.0)
                         .shrink(),
@@ -2654,12 +2657,12 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 .size(16.0, 16.0)
                                 .radius(8.0)
                                 .center()
-                                .fill(hue(0x00FF_5D78))
+                                .fill(hue(0x00FD_E8EC))
                                 .on_press(|s: &mut State| {
                                     s.rest.find_query = TextEdit::default();
                                     s.rest.find_index = 0;
                                 })
-                                .child(icon(&X, 9.0).color(Color::WHITE))
+                                .child(icon(&X, 9.0).color(hue(0x00FC_7E92)))
                         }),
                 )
                 .child(
@@ -2758,10 +2761,14 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     .child(
                         row()
                             .gap(6.0)
-                            .child(label(&hit.role, 11.5, 500.0, t.dim(0.65)))
-                            .child(label(&hit.when, 11.5, 400.0, t.dim(0.45))),
+                            .child(label(&hit.role, 11.0, 500.0, t.dim(0.6)))
+                            .child(label(&hit.when, 11.0, 400.0, t.dim(0.42))),
                     )
-                    .child(label(&hit.snippet, 12.5, 400.0, t.text).truncate()),
+                    .child(
+                        label(&hit.snippet, 12.0, 400.0, t.dim(0.88))
+                            .font(font(12.0, 400.0).lh(16.0))
+                            .truncate(),
+                    ),
             );
         }
         if more_shown || more_loaded {
@@ -2815,11 +2822,13 @@ fn onboarding(s: &State, t: Tokens) -> El {
     };
     // Dot grid every 48 (v1 24; halved so the element count
     // stays sane — recorded deviation, docs/r4-rest.md).
+    // v1 base dots are near-invisible (they light around the
+    // pointer); the r5 ref shows them at ~3% over canvas.
     let mut grid = col().key("onboarding-grid").absolute(24.0, 24.0);
     for _ in 0..16 {
-        let mut line = row().h(48.0).gap(45.0);
+        let mut line = row().h(48.0).gap(45.5);
         for _ in 0..26 {
-            line = line.child(el().size(3.0, 3.0).radius(1.5).fill(t.dim(0.10)));
+            line = line.child(el().size(2.5, 2.5).radius(1.25).fill(t.dim(0.035)));
         }
         grid = grid.child(line);
     }
@@ -2889,39 +2898,58 @@ fn cta(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static
         .press_fill(t.dim(0.75))
         .on_press(on_press)
         .child(label(text, 15.0, 600.0, t.composer))
-        .child(icon(&ARROW_R, 15.0).color(t.composer))
+        // v1 Cta arrow sits in a blue disc.
+        .child(
+            el().size(16.0, 16.0)
+                .radius(8.0)
+                .center()
+                .fill(hue(0x004B_A8F5))
+                .child(icon(&ARROW_R, 10.0).color(Color::WHITE)),
+        )
 }
 
 fn onboard_hero(t: Tokens) -> El {
+    // v1 hero anchors (r5 ref): mark ink y184, headline caps
+    // 282/361 (76px, pitch 79, tight tracking, break after
+    // "task"), subline 457, CTA 532, Press row bottom 28.
+    let headline = |line: &str| {
+        label(line, 76.0, 600.0, t.text).font(font(76.0, 600.0).lh(79.0).tracking(-2.2))
+    };
     col()
         .grow(1.0)
         .items_center()
-        .justify_center()
-        .pb(33.0)
+        .pb(28.0)
         .px(32.0)
+        .child(el().h(126.0))
         .child(icon(&LOGO, 64.0).color(t.text))
         .child(el().h(36.0))
-        .child(label("Start another task while", 76.0, 600.0, t.text).key("onboarding-headline"))
-        .child(label("your agent works.", 76.0, 600.0, t.text))
+        .child(headline("Start another task").key("onboarding-headline"))
+        .child(headline("while your agent works."))
         .child(el().h(20.0))
         .child(
             col()
                 .w(500.0)
                 .items_center()
-                .child(label(
-                    "Run Claude Code, Codex, OpenCode, Cursor, and Antigravity",
-                    17.0,
-                    400.0,
-                    t.dim(0.62),
-                ))
-                .child(label(
-                    "in parallel. Review changes when you’re ready.",
-                    17.0,
-                    400.0,
-                    t.dim(0.62),
-                )),
+                .child(
+                    label(
+                        "Run Claude Code, Codex, OpenCode, Cursor, and Antigravity",
+                        17.0,
+                        400.0,
+                        t.dim(0.58),
+                    )
+                    .font(font(17.0, 400.0).lh(25.5)),
+                )
+                .child(
+                    label(
+                        "in parallel. Review changes when you’re ready.",
+                        17.0,
+                        400.0,
+                        t.dim(0.58),
+                    )
+                    .font(font(17.0, 400.0).lh(25.5)),
+                ),
         )
-        .child(el().h(32.0))
+        .child(el().h(30.0))
         .child(
             col()
                 .items_center()
@@ -2941,7 +2969,7 @@ fn onboard_hero(t: Tokens) -> El {
                     |s: &mut State| open_add_machine(s),
                 )),
         )
-        .child(el().h(64.0))
+        .child(el().grow(1.0))
         .child(
             row()
                 .items_center()
@@ -3928,16 +3956,25 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 )),
         );
     }
-    strip = strip
-        .child(icon_btn(
-            "terminal-new",
-            &PLUS,
-            "New terminal",
-            t,
-            t.dim(0.75),
-            None,
-            |s: &mut State| s.rest.term.create(),
-        ))
+    // v1 panel chrome (r5 ref): green terminal glyph +
+    // "Terminal" + pink alive dot, trailing actions. The
+    // session tab strip only paints with >1 session; a
+    // single terminal is just the panel.
+    let alive = term.active_session().is_some_and(|s| s.info.alive);
+    let header = row()
+        .key("terminal-header")
+        .h(44.0)
+        .items_center()
+        .gap(8.0)
+        .pl(16.0)
+        .pr(10.0)
+        .child(icon(&TERM, 15.0).color(hue(0x005F_CF8C)))
+        .child(label("Terminal", 13.5, 500.0, t.text))
+        .child(if alive {
+            el().size(7.0, 7.0).radius(3.5).fill(hue(0x00FA_8D9D))
+        } else {
+            el().size(0.0, 0.0)
+        })
         .child(el().grow(1.0))
         .child(icon_btn(
             "terminal-history",
@@ -3954,6 +3991,15 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             },
         ))
         .child(icon_btn(
+            "terminal-new",
+            &PLUS,
+            "New terminal",
+            t,
+            t.dim(0.75),
+            None,
+            |s: &mut State| s.rest.term.create(),
+        ))
+        .child(icon_btn(
             "terminal-close-pane",
             &X,
             "Close terminal",
@@ -3966,18 +4012,22 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 }
             },
         ));
+    // v1 screen (r5 ref): first line cap y113 under the
+    // 44 header, mono pitch 21, text x760 (24 from pane
+    // edge), one ink tone for prompt and output alike.
+    let mono = font(12.0, 400.0).mono().lh(21.0).tracking(-0.3);
     let mut screen = col()
         .key("terminal-screen")
         .grow(1.0)
         .min_h(0.0)
         .pl(24.0)
         .pr(12.0)
-        .pt(10.0);
+        .pt(18.0);
     if let Some(error) = &term.error {
         screen = screen.child(
             label(error, 12.0, 400.0, t.red)
                 .key("terminal-error")
-                .font(font(12.0, 400.0).mono().lh(16.2))
+                .font(mono)
                 .wrap(),
         );
     }
@@ -3988,28 +4038,46 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             } else {
                 "No terminal yet. Press + to start one."
             };
-            screen = screen.child(
-                label(note, 12.0, 400.0, t.dim(0.5)).font(font(12.0, 400.0).mono().lh(16.2)),
-            );
+            screen = screen.child(label(note, 12.0, 400.0, t.dim(0.5)).font(mono));
         }
         Some(session) => {
             for (i, line) in session.lines.iter().enumerate() {
-                let prompt = line.contains(" % ");
                 screen = screen.child(
-                    label(line, 12.0, 400.0, if prompt { t.text } else { t.dim(0.78) })
+                    label(line, 12.0, 400.0, t.dim(0.88))
                         .key(format!("terminal-line-{i}"))
-                        .font(font(12.0, 400.0).mono().lh(16.2))
+                        .font(mono)
                         .truncate(),
                 );
             }
             if !session.partial.is_empty() {
                 screen = screen.child(
-                    label(&session.partial, 12.0, 400.0, t.dim(0.78))
+                    label(&session.partial, 12.0, 400.0, t.dim(0.88))
                         .key("terminal-partial")
-                        .font(font(12.0, 400.0).mono().lh(16.2))
+                        .font(mono)
                         .truncate(),
                 );
             }
+            // v1 has no input bar — typing lands in the
+            // terminal. The line field sits inline under
+            // the output like a shell prompt, no Run pill.
+            screen = screen.child(
+                row()
+                    .h(21.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(label("%", 12.0, 400.0, t.dim(0.45)).font(mono))
+                    .child(
+                        text_input(&s.rest.term_input, font(12.0, 400.0).mono())
+                            .single_line()
+                            .key("terminal-input")
+                            .label("Terminal input")
+                            .color(t.text)
+                            .on_edit(|s: &mut State| &mut s.rest.term_input)
+                            .on_submit(|s: &mut State, _: &mut rune::Tx| run_terminal_input(s))
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            );
         }
     }
     let mut pane = col()
@@ -4021,8 +4089,10 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .corners([0.0, 12.0, 12.0, 0.0])
         .border_sides([0.0, 0.0, 0.0, 0.6], t.dim(0.08))
         .clip_rounded(12.0)
-        .child(strip)
-        .child(el().h(1.0).fill(t.wash(0.08)));
+        .child(header);
+    if term.sessions.len() > 1 {
+        pane = pane.child(strip);
+    }
     if s.rest.term_history_open {
         let mut panel = col().key("terminal-history-panel").gap(6.0).px(8.0).py(6.0);
         if let Some(error) = &term.history_error {
@@ -4055,7 +4125,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         }
         pane = pane
             .child(panel.child(label(
-                "Enter inserts without running \u{b7} Shift+Enter or Run runs it",
+                "Enter runs the typed line in the active terminal",
                 10.0,
                 400.0,
                 t.dim(0.45),
@@ -4063,28 +4133,6 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             .child(el().h(1.0).fill(t.wash(0.08)));
     }
     pane.child(screen.scroll(ScrollSpec::default()).shrink().min_h(0.0))
-        .child(
-            row()
-                .h(38.0)
-                .items_center()
-                .gap(8.0)
-                .pl(24.0)
-                .pr(10.0)
-                .child(label("%", 12.0, 500.0, t.dim(0.55)).font(font(12.0, 500.0).mono()))
-                .child(
-                    text_input(&s.rest.term_input, font(12.0, 400.0).mono())
-                        .single_line()
-                        .key("terminal-input")
-                        .label("Terminal input")
-                        .color(t.text)
-                        .placeholder("Type a command", t.dim(0.4))
-                        .on_edit(|s: &mut State| &mut s.rest.term_input)
-                        .on_submit(|s: &mut State, _: &mut rune::Tx| run_terminal_input(s))
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(button("terminal-run", "Run", t, run_terminal_input)),
-        )
 }
 
 /// Status glyph (v1 `tasks/Glyphs.tsx` shapes, mono tints).

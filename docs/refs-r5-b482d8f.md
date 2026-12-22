@@ -122,3 +122,21 @@ surfaces near 91.5. The shared edited-card geometry
 palette to 92.04/93.15 and dock-changes 89.75 -> 89.86,
 transcript rich-bottom unchanged at 91.56. Machines is
 the top rest cause.
+
+Rest parity lane 2 (feat/parity-rest2, off main b2ca2d2;
+baseline re-snapped there, committed PNGs were stale):
+onboarding 92.85/92.88 -> 96.18/96.29 (hero anchors from
+the ref: mark y184, headline 76px pitch 79 tracking -2.2
+breaking after "task", near-invisible dot grid, blue-disc
+CTA arrow, Press row pinned bottom 28); terminal
+91.96/92.08 -> 92.26/92.35 (v1 panel chrome "Terminal" +
+alive dot instead of the zsh tab strip, mono pitch 21,
+inline prompt input with no Run bar, edited-card dock
+background, icon-cluster titlebar); palette 92.07/93.21
+-> 92.07/93.36 (dark scrim 0.67; light stays 0.61 — the
+v1 light scrim is a gradient and a flat 0.67 crosses the
+Δ8 cliff frame-wide); find 91.45/91.70 -> 91.54/91.81
+(pale clear disc, v1 12/16 snippet + 11 role sizes,
+fainter date placeholders). All four judged v1-like side
+by side; remaining tells are the shared sidebar/
+transcript glyphs and AA, owned by other lanes.
