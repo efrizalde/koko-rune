@@ -14,6 +14,7 @@ PNGs predate b482d8f sidebar changes; re-capture before gating R1.
 | --- | --- | --- |
 | R0 shell spike | done 2026-12-22, CI 51023371836 green linux+windows | snap PNG + exe in CI |
 | R1 shell+sidebar | claimed 2026-12-22, seeded scene (feat/r1-sidebar) | sidebar >=95.4 |
+| R1 daemon client | done 2026-12-22 (feat/daemon-client): discovery/backoff/WS lists+events on `task::serve`, v1 connection surfaces (connecting 400ms spinner, unavailable, reconnecting/failed banner pill); sidebar ordering/org overlay still view-model slice | fake-daemon live test + seeded snap unchanged |
 | R2 transcript+composer+picker | open | 91.9 / 95.3 / 91.0 |
 | R3 dock+projects | open | seeded captures |
 | R4 settings+requests+rest | open | inventory checked |

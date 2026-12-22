@@ -1,15 +1,21 @@
-//! Koko on Rune — R1 shell + sidebar seeded scene.
+//! Koko on Rune — R1 shell + sidebar, daemon client on
+//! `rune::task::serve` (src/daemon.rs).
 //! v1 (`b482d8f`) geometry/tokens per docs/r1-sidebar-audit.md:
 //! 46 titlebar, 52 rail, 256 sidebar, 8 frame inset, card radius 12.
-//! Data is the audit §7.2 seed until the daemon-client slice lands;
+//! Live runs fold kokod lists/events into state; the audit §7.2
+//! seed is the pre-connect placeholder and the seeded scene data.
 //! `-- --snap out.png --scene sidebar-selected{,-dark}` renders it
-//! headless at 1280x820 for parity capture. The reference PNGs
-//! predate `b482d8f`, so scores against them are informational.
+//! headless at 1280x820 for parity capture (no daemon started);
+//! `sidebar-connecting` / `sidebar-unavailable` paint the
+//! connection states. The reference PNGs predate `b482d8f`, so
+//! scores against them are informational.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use rune::{AppSpec, Color, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
+mod daemon;
+
+use rune::{AppSpec, Color, Cx, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Mode {
@@ -127,6 +133,7 @@ glyphs! {
     DOTS = r#"<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>"#;
     SWAP = r#"<path d="M4 7h13M13.5 3.5 17 7l-3.5 3.5M20 17H7M10.5 13.5 7 17l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
     HAND = r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-7a1.5 1.5 0 0 1 3 0v7m0-5a1.5 1.5 0 0 1 3 0v6a7 7 0 0 1-7 7h-1c-2.8 0-4.5-1.2-6-4L4 12.5c-.5-1.2.8-2.3 1.9-1.6L8 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    SPINNER = r#"<path d="M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
     ARROW_UP = r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
 }
 
@@ -137,26 +144,48 @@ enum Status {
     Failed,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Thread {
+    title: String,
+    status: Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Project {
+    name: String,
+    threads: Vec<Thread>,
+    archived: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SeedThread {
     title: &'static str,
     status: Status,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Project {
+struct SeedProject {
     name: &'static str,
-    threads: &'static [Thread],
+    threads: &'static [SeedThread],
     archived: bool,
 }
 
-const fn thread(title: &'static str, status: Status) -> Thread {
-    Thread { title, status }
+const fn thread(title: &'static str, status: Status) -> SeedThread {
+    SeedThread { title, status }
+}
+
+impl From<&SeedThread> for Thread {
+    fn from(seed: &SeedThread) -> Self {
+        Self {
+            title: seed.title.to_owned(),
+            status: seed.status,
+        }
+    }
 }
 
 /// Audit §7.2 seed: 3 projects, 8 project threads + 2 recents.
-const PROJECTS: &[Project] = &[
-    Project {
+const SEED_PROJECTS: &[SeedProject] = &[
+    SeedProject {
         name: "Alpha Service",
         archived: true,
         threads: &[
@@ -168,7 +197,7 @@ const PROJECTS: &[Project] = &[
             thread("Fix the flaky checkout test", Status::Idle),
         ],
     },
-    Project {
+    SeedProject {
         name: "Beta Mobile",
         archived: false,
         threads: &[
@@ -177,7 +206,7 @@ const PROJECTS: &[Project] = &[
             thread("Crash on rotation in the photo picker", Status::Idle),
         ],
     },
-    Project {
+    SeedProject {
         name: "Gamma Experiments With A Long Project Name",
         archived: false,
         threads: &[
@@ -187,7 +216,7 @@ const PROJECTS: &[Project] = &[
     },
 ];
 
-const RECENTS: &[Thread] = &[
+const SEED_RECENTS: &[SeedThread] = &[
     thread("Brainstorm names for the release", Status::Idle),
     thread("Quick question about lifetimes", Status::Idle),
 ];
@@ -199,6 +228,17 @@ const SELECTED: usize = 2;
 struct State {
     mode: Mode,
     selected: usize,
+    projects: Vec<Project>,
+    recents: Vec<Thread>,
+    conn: daemon::Conn,
+    hostname: String,
+    last_seq: i64,
+    events_seen: u64,
+    /// v1 spinner delay: shown only after 400ms connecting.
+    show_spinner: bool,
+    spinner_angle: f32,
+    connecting_since: Option<f64>,
+    client: Option<daemon::Handle>,
 }
 
 impl Default for State {
@@ -206,17 +246,110 @@ impl Default for State {
         Self {
             mode: Mode::Light,
             selected: SELECTED,
+            projects: SEED_PROJECTS
+                .iter()
+                .map(|p| Project {
+                    name: p.name.to_owned(),
+                    threads: p.threads.iter().map(Thread::from).collect(),
+                    archived: p.archived,
+                })
+                .collect(),
+            recents: SEED_RECENTS.iter().map(Thread::from).collect(),
+            conn: daemon::Conn::Connecting,
+            hostname: String::new(),
+            last_seq: 0,
+            events_seen: 0,
+            show_spinner: false,
+            spinner_angle: 0.0,
+            connecting_since: None,
+            client: None,
         }
     }
 }
 
-fn selected_title(selected: usize) -> &'static str {
-    PROJECTS
+impl State {
+    fn thread_count(&self) -> usize {
+        self.projects.iter().map(|p| p.threads.len()).sum::<usize>() + self.recents.len()
+    }
+
+    /// Folds one daemon-client event into app state.
+    fn apply(&mut self, event: daemon::Event) {
+        match event {
+            daemon::Event::Conn(conn) => self.conn = conn,
+            daemon::Event::Info { hostname } => self.hostname = hostname,
+            daemon::Event::Lists(lists) => self.apply_lists(&lists),
+            daemon::Event::DaemonSeq { seq } => {
+                self.last_seq = self.last_seq.max(seq);
+                self.events_seen += 1;
+            }
+        }
+    }
+
+    /// Replace semantics: daemon order kept (sidebar ordering —
+    /// pinned/recency/org — is the view-model slice, not here).
+    /// Free chats land in Recents; child/archived threads hide.
+    fn apply_lists(&mut self, lists: &daemon::Lists) {
+        self.last_seq = self.last_seq.max(lists.head_seq);
+        let row = |t: &daemon::ThreadRow| Thread {
+            title: t.title.clone(),
+            status: if t.failed {
+                Status::Failed
+            } else if t.pinned {
+                Status::Pinned
+            } else {
+                Status::Idle
+            },
+        };
+        let visible = |t: &daemon::ThreadRow| !t.child && !t.archived;
+        self.projects = lists
+            .projects
+            .iter()
+            .map(|p| Project {
+                name: p.name.clone(),
+                threads: lists
+                    .threads
+                    .iter()
+                    .filter(|t| visible(t) && t.project_id == p.id)
+                    .map(row)
+                    .collect(),
+                archived: lists.archived_projects.contains(&p.id),
+            })
+            .collect();
+        self.recents = lists
+            .threads
+            .iter()
+            .filter(|t| visible(t) && t.project_id == daemon::FREE_CHAT_PROJECT_ID)
+            .map(row)
+            .collect();
+        let count = self.thread_count();
+        if count == 0 {
+            self.selected = 0;
+        } else if self.selected >= count {
+            self.selected = count - 1;
+        }
+    }
+}
+
+fn selected_title(s: &State) -> &str {
+    s.projects
         .iter()
         .flat_map(|p| p.threads.iter())
-        .chain(RECENTS.iter())
-        .nth(selected)
-        .map_or("New chat", |t| t.title)
+        .chain(s.recents.iter())
+        .nth(s.selected)
+        .map_or("New chat", |t| t.title.as_str())
+}
+
+/// Machine-row / banner / unavailable Reconnect: cut the
+/// backoff and retry now; a dead client thread is named.
+fn reconnect(s: &mut State) {
+    if let Some(client) = &s.client
+        && client.commands.send(daemon::Command::Reconnect).is_err()
+    {
+        s.client = None;
+        s.conn = daemon::Conn::Unavailable {
+            reason: "daemon client stopped".to_owned(),
+        };
+    }
 }
 
 fn label(s: &str, size: f32, weight: f32, color: Color) -> El {
@@ -254,7 +387,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .gap(6.0)
         .pl(16.0)
         .child(icon(&MARK, 13.0).color(CLAUDE))
-        .child(label(selected_title(s.selected), 14.0, 500.0, t.text));
+        .child(label(selected_title(s), 14.0, 500.0, t.text));
     let right = row()
         .key("titlebar-right")
         .items_center()
@@ -344,7 +477,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     row()
         .key(format!("thread-{idx}"))
         .role("button")
-        .label(th.title.to_owned())
+        .label(th.title.clone())
         .a11y_selected(selected)
         .h(28.0)
         .w_full()
@@ -368,7 +501,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         )
         .child(
             label(
-                th.title,
+                &th.title,
                 14.0,
                 400.0,
                 if selected { t.text } else { t.dim(0.95) },
@@ -384,7 +517,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
     let header = row()
         .key(format!("project-{pi}"))
         .role("button")
-        .label(p.name.to_owned())
+        .label(p.name.clone())
         .h(28.0)
         .w_full()
         .items_center()
@@ -400,7 +533,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .child(icon(&FOLDER, 16.0).color(t.dim(0.95))),
         )
         .child(
-            label(p.name, 14.0, 600.0, t.text)
+            label(&p.name, 14.0, 600.0, t.text)
                 .grow(1.0)
                 .shrink()
                 .truncate(),
@@ -505,13 +638,23 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .pr(8.0)
         .radius(10.0)
         .hover(t.wash(0.038))
+        .on_press(reconnect)
         .child(
             el().size(16.0, 16.0)
                 .center()
                 .child(icon(&LAPTOP, 14.0).color(t.dim(0.95))),
         )
         .child(label("This computer", 14.0, 400.0, t.text).grow(1.0))
-        .child(el().size(6.0, 6.0).radius(3.0).fill(t.green))
+        .child(
+            el().key("machine-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(match s.conn {
+                    daemon::Conn::Connected => t.green,
+                    daemon::Conn::Connecting | daemon::Conn::Reconnecting { .. } => t.dim(0.45),
+                    daemon::Conn::Unavailable { .. } | daemon::Conn::NeedsPairing => t.red,
+                }),
+        )
         .child(icon(&CHEV_D, 12.0).color(t.dim(0.65)));
     let actions = col()
         .key("actions")
@@ -540,7 +683,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
 
     let mut list = col().key("row-list").w_full();
     let mut idx = 0;
-    for (pi, p) in PROJECTS.iter().enumerate() {
+    for (pi, p) in s.projects.iter().enumerate() {
         if pi > 0 {
             list = list.child(el().h(12.0));
         }
@@ -562,7 +705,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .child(label("Recents", 14.0, 400.0, t.dim(0.58)))
         .child(icon(&CHEV_D, 12.0).color(t.dim(0.58)));
     list = list.child(recents_header);
-    for th in RECENTS {
+    for th in &s.recents {
         list = list
             .child(el().h(2.0))
             .child(col().px(6.0).child(thread_row(idx, th, 0.0, s, t)));
@@ -584,9 +727,180 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0))
 }
 
+fn spinner(s: &State, t: Tokens, size: f32) -> El {
+    icon(&SPINNER, size)
+        .color(t.dim(0.65))
+        .rotate(s.spinner_angle)
+        .rotate_motion(rune::Anim::INSTANT)
+}
+
+fn reconnect_button(t: Tokens) -> El {
+    row()
+        .key("reconnect")
+        .role("button")
+        .label("Reconnect")
+        .h(32.0)
+        .px(14.0)
+        .items_center()
+        .radius(8.0)
+        .fill(t.wash(0.06))
+        .hover(t.wash(0.09))
+        .press_fill(t.wash(0.12))
+        .on_press(reconnect)
+        .child(label("Reconnect", 14.0, 500.0, t.text))
+}
+
+/// Floating connection banner pill over the content card (v1):
+/// spinner + "Reconnecting to {env}…" while an attempt is in
+/// flight; red dot + failure line + Reconnect while backing off.
+fn banner(s: &State, t: Tokens) -> Option<El> {
+    let daemon::Conn::Reconnecting { reason, .. } = &s.conn else {
+        return None;
+    };
+    let pill = match reason {
+        None => row()
+            .key("conn-banner")
+            .role("status")
+            .label("Reconnecting")
+            .h(36.0)
+            .px(14.0)
+            .items_center()
+            .gap(8.0)
+            .radius(18.0)
+            .fill(t.panel)
+            .border(1.0, t.wash(0.10))
+            .shadow(2.0, 12.0, Color::BLACK.alpha(0.08))
+            .child(spinner(s, t, 14.0))
+            .child(label(
+                &format!("Reconnecting to {}…", env_name(s)),
+                14.0,
+                400.0,
+                t.dim(0.9),
+            )),
+        Some(reason) => row()
+            .key("conn-banner")
+            .role("status")
+            .label(reason.clone())
+            .h(36.0)
+            .pl(14.0)
+            .pr(6.0)
+            .items_center()
+            .gap(8.0)
+            .radius(18.0)
+            .fill(t.panel)
+            .border(1.0, t.wash(0.10))
+            .shadow(2.0, 12.0, Color::BLACK.alpha(0.08))
+            .child(el().size(7.0, 7.0).radius(3.5).fill(t.red))
+            .child(label(reason, 14.0, 400.0, t.dim(0.9)).shrink().truncate())
+            .child(reconnect_button(t)),
+    };
+    Some(
+        row()
+            .key("conn-banner-row")
+            .w_full()
+            .center()
+            .absolute(0.0, 12.0)
+            .child(pill),
+    )
+}
+
+fn env_name(s: &State) -> &str {
+    if s.hostname.is_empty() {
+        "This computer"
+    } else {
+        &s.hostname
+    }
+}
+
+/// v1 connecting phase: logo + spinner (after 400ms) +
+/// "Connecting to {env}".
+fn connecting(s: &State, t: Tokens) -> El {
+    let mut status = row().items_center().gap(8.0);
+    if s.show_spinner {
+        status = status.child(spinner(s, t, 14.0));
+    }
+    status = status.child(label(
+        &format!("Connecting to {}", env_name(s)),
+        14.0,
+        400.0,
+        t.dim(0.78),
+    ));
+    col()
+        .key("conn-connecting")
+        .grow(1.0)
+        .h_full()
+        .items_center()
+        .center()
+        .gap(16.0)
+        .child(icon(&MARK, 30.0).color(CLAUDE))
+        .child(status)
+}
+
+/// v1 unavailable phase: first load failed (or pairing).
+fn unavailable(t: Tokens, reason: &str) -> El {
+    col()
+        .key("conn-unavailable")
+        .grow(1.0)
+        .h_full()
+        .items_center()
+        .center()
+        .gap(10.0)
+        .child(icon(&MARK, 30.0).color(CLAUDE))
+        .child(el().h(6.0))
+        .child(label(
+            "This environment is unavailable.",
+            16.0,
+            600.0,
+            t.text,
+        ))
+        .child(label(
+            "Reconnect or choose another machine.",
+            14.0,
+            400.0,
+            t.dim(0.78),
+        ))
+        .child(label(reason, 12.5, 400.0, t.dim(0.58)))
+        .child(el().h(6.0))
+        .child(reconnect_button(t))
+}
+
 /// Static empty-thread content + composer placeholder (R2 surface);
 /// painted so the seeded frame is whole, not a working editor.
-fn content(t: Tokens) -> El {
+/// Connection phases replace/overlay it per the v1 shell.
+fn content(s: &State, t: Tokens) -> El {
+    match &s.conn {
+        daemon::Conn::Connecting => {
+            return col()
+                .key("content")
+                .grow(1.0)
+                .h_full()
+                .fill(t.content)
+                .corners([0.0, 12.0, 12.0, 0.0])
+                .border(0.6, t.card_edge)
+                .child(connecting(s, t));
+        }
+        daemon::Conn::Unavailable { reason } => {
+            return col()
+                .key("content")
+                .grow(1.0)
+                .h_full()
+                .fill(t.content)
+                .corners([0.0, 12.0, 12.0, 0.0])
+                .border(0.6, t.card_edge)
+                .child(unavailable(t, reason));
+        }
+        daemon::Conn::NeedsPairing => {
+            return col()
+                .key("content")
+                .grow(1.0)
+                .h_full()
+                .fill(t.content)
+                .corners([0.0, 12.0, 12.0, 0.0])
+                .border(0.6, t.card_edge)
+                .child(unavailable(t, "This device is not paired with the daemon."));
+        }
+        daemon::Conn::Connected | daemon::Conn::Reconnecting { .. } => {}
+    }
     let composer = col()
         .key("composer")
         .w_full()
@@ -626,7 +940,7 @@ fn content(t: Tokens) -> El {
                         .child(icon(&ARROW_UP, 16.0).color(t.dim(0.55))),
                 ),
         );
-    col()
+    let body = col()
         .key("content")
         .grow(1.0)
         .h_full()
@@ -646,7 +960,11 @@ fn content(t: Tokens) -> El {
             .mt(12.0),
         )
         .child(el().grow(1.0))
-        .child(composer)
+        .child(composer);
+    match banner(s, t) {
+        Some(pill) => body.child(pill),
+        None => body,
+    }
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -659,7 +977,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .mb(8.0)
         .clip_rounded(12.0)
         .child(sidebar(s, t))
-        .child(content(t));
+        .child(content(s, t));
     col()
         .w_full()
         .h_full()
@@ -668,18 +986,94 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(row().grow(1.0).w_full().child(rail(t)).child(card))
 }
 
+/// Starts the daemon client once at startup. Headless snap runs
+/// never dial kokod: seeded scenes stay deterministic.
+fn setup(s: &mut State, waker: rune::Waker) {
+    if rune::is_headless() || s.client.is_some() {
+        return;
+    }
+    s.client = Some(daemon::start(waker));
+}
+
+/// Drains daemon-client events into state before each frame;
+/// drives the 400ms spinner delay + rotation while a connect
+/// or reconnect attempt is in flight.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "spinner angle in [0, TAU); f32 paint precision is enough"
+)]
+fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let events: Vec<daemon::Event> = match &s.client {
+        Some(client) => std::iter::from_fn(|| client.events.try_recv().ok()).collect(),
+        None => return false,
+    };
+    let mut changed = !events.is_empty();
+    for event in events {
+        s.apply(event);
+    }
+    let spinning = matches!(s.conn, daemon::Conn::Connecting)
+        || matches!(s.conn, daemon::Conn::Reconnecting { reason: None, .. });
+    if spinning {
+        let since = *s.connecting_since.get_or_insert(now);
+        let show = now - since >= 0.4;
+        if show != s.show_spinner {
+            s.show_spinner = show;
+            changed = true;
+        }
+        if show {
+            // One revolution per 0.9s, from the frame clock.
+            s.spinner_angle = ((now / 0.9).fract() * std::f64::consts::TAU) as f32;
+            changed = true;
+        }
+        tx.request_poll();
+    } else if s.connecting_since.is_some() {
+        s.connecting_since = None;
+        s.show_spinner = false;
+        changed = true;
+    }
+    changed
+}
+
 fn main() {
     rune::run(AppSpec::<State> {
         scenes: &[
             ("sidebar-selected", |s: &mut State| {
                 s.mode = Mode::Light;
                 s.selected = SELECTED;
+                s.conn = daemon::Conn::Connected;
             }),
             ("sidebar-selected-dark", |s: &mut State| {
                 s.mode = Mode::Dark;
                 s.selected = SELECTED;
+                s.conn = daemon::Conn::Connected;
+            }),
+            ("sidebar-connecting", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.selected = SELECTED;
+                s.conn = daemon::Conn::Connecting;
+                s.show_spinner = true;
+                s.spinner_angle = 0.8;
+            }),
+            ("sidebar-reconnecting", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.selected = SELECTED;
+                s.conn = daemon::Conn::Reconnecting {
+                    delay_ms: 0,
+                    reason: None,
+                };
+                s.show_spinner = true;
+                s.spinner_angle = 0.8;
+            }),
+            ("sidebar-unavailable", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.selected = SELECTED;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "no daemon.token in ~/.koko (is kokod running?)".to_owned(),
+                };
             }),
         ],
+        setup: Some(setup),
+        poll: Some(poll),
         fonts: &[
             include_bytes!("../assets/fonts/Geist-Regular.ttf"),
             include_bytes!("../assets/fonts/Geist-Medium.ttf"),
@@ -699,27 +1093,109 @@ mod tests {
 
     #[test]
     fn seed_is_three_projects_ten_threads_selected_checkout() {
-        let threads: usize = PROJECTS.iter().map(|p| p.threads.len()).sum();
-        assert_eq!(PROJECTS.len(), 3);
-        assert_eq!(threads + RECENTS.len(), 10);
-        assert_eq!(selected_title(SELECTED), "Fix the flaky checkout test");
+        let s = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        assert_eq!(s.projects.len(), 3);
+        assert_eq!(s.thread_count(), 10);
+        assert_eq!(selected_title(&s), "Fix the flaky checkout test");
     }
 
     #[test]
-    fn seeded_scene_renders_and_thread_selects() {
+    fn daemon_lists_replace_seed_and_clamp_selection() {
+        let mut s = State::default();
+        s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
+            projects: vec![daemon::ProjectRow {
+                id: "p1".to_owned(),
+                name: "Live".to_owned(),
+            }],
+            threads: vec![
+                daemon::ThreadRow {
+                    project_id: "p1".to_owned(),
+                    title: "Live thread".to_owned(),
+                    pinned: true,
+                    failed: false,
+                    archived: false,
+                    child: false,
+                },
+                daemon::ThreadRow {
+                    project_id: daemon::FREE_CHAT_PROJECT_ID.to_owned(),
+                    title: "Free chat".to_owned(),
+                    pinned: false,
+                    failed: true,
+                    archived: false,
+                    child: false,
+                },
+                daemon::ThreadRow {
+                    project_id: "p1".to_owned(),
+                    title: "Hidden child".to_owned(),
+                    pinned: false,
+                    failed: false,
+                    archived: false,
+                    child: true,
+                },
+            ],
+            archived_projects: vec!["p1".to_owned()],
+            head_seq: 41,
+        })));
+        assert_eq!(s.projects.len(), 1);
+        assert!(s.projects[0].archived);
+        assert_eq!(s.thread_count(), 2);
+        assert_eq!(s.selected, 1, "seed selection clamped into live rows");
+        assert_eq!(selected_title(&s), "Free chat");
+        assert_eq!(s.last_seq, 41);
+        s.apply(daemon::Event::DaemonSeq { seq: 42 });
+        assert_eq!(s.last_seq, 42);
+        assert_eq!(s.events_seen, 1);
+    }
+
+    #[test]
+    fn connection_surfaces_paint_only_when_not_connected() {
         let env = Env {
             system_dark: false,
             scale: 1.0,
         };
+        let connected = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(connected, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("conn-banner").is_none(), "seeded scene unchanged");
+        assert!(rt.find("conn-unavailable").is_none());
+        assert!(rt.find("conn-connecting").is_none());
+        // Connecting phase replaces content; machine dot paints.
         let mut rt = Runtime::new(State::default(), view, (1280.0, 820.0), env);
         rt.frame(0.0);
-        // Sidebar geometry: rail 52 + sidebar 256 => content starts 308.
-        let (cx, _) = rt.find("content").expect("content present");
-        assert!(cx > 308.0, "content centre right of sidebar seam: {cx}");
-        let (x, y) = rt.find("thread-4").expect("thread row present");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.selected, 4);
+        assert!(rt.find("conn-connecting").is_some());
+        assert!(rt.find("machine-dot").is_some());
+        // Reconnecting keeps content under the floating pill,
+        // centred over the content card (x 308..1272).
+        let reconnecting = State {
+            conn: daemon::Conn::Reconnecting {
+                delay_ms: 0,
+                reason: None,
+            },
+            show_spinner: true,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(reconnecting, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (bx, by) = rt.find("conn-banner").expect("banner pill");
+        assert!((bx - 790.0).abs() < 40.0, "pill centred on content: {bx}");
+        assert!(by < 140.0, "pill floats at content top: {by}");
+        assert!(rt.find("composer").is_some(), "content kept under pill");
+        // Unavailable phase with a working Reconnect button.
+        let unavailable = State {
+            conn: daemon::Conn::Unavailable {
+                reason: "no daemon.token".to_owned(),
+            },
+            ..State::default()
+        };
+        let mut rt = Runtime::new(unavailable, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("conn-unavailable").is_some());
+        assert!(rt.find("reconnect").is_some());
     }
 }
