@@ -1540,10 +1540,8 @@ fn titlebar(s: &State, t: Tokens) -> El {
             format!("Settings  /  {}", s.settings.tab_label())
         } else if s.settings.schedules_open {
             "Schedules".to_owned()
-        } else if s.rest.page == rest::Page::Tasks {
-            "Tasks".to_owned()
         } else {
-            "Machines".to_owned()
+            "Tasks".to_owned()
         };
         return row()
             .key("titlebar")
@@ -3143,8 +3141,6 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         card = card.child(settings::schedules_view(s, t));
     } else if s.rest.page == rest::Page::Tasks {
         card = card.child(rest::tasks_view(s, t));
-    } else if s.rest.page == rest::Page::Machines {
-        card = card.child(rest::machines_view(s, t));
     } else {
         card = card.child(sidebar(s, t)).child(content(s, t));
         if s.rest.terminal_open {
@@ -3658,7 +3654,13 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
         }
         2 => s.rest.onboard = Some(0),
         3 => s.rest.onboard = Some(1),
-        4 => s.rest.page = rest::Page::Machines,
+        4 => {
+            // Machines is the Settings pane in the v1
+            // Tailscale-missing state (r5 ref).
+            s.settings.open = true;
+            s.settings.tab = settings::MACHINES_TAB;
+            s.rest.tailscale_missing = true;
+        }
         5 => {
             seed_transcript(s, mode, transcript::Slice::Tail);
             s.rest.seed_scene();
@@ -4602,10 +4604,13 @@ mod tests {
         assert_eq!(rt.state.rest.find_index, 1);
         click(&mut rt, "thread-find-close");
         assert!(!rt.state.rest.find_open);
-        // Machine menu -> machines page -> rename seeded machine.
+        // Machine menu -> Settings > Machines pane -> rename
+        // seeded machine (list paints: Tailscale present here).
         click(&mut rt, "machine");
         assert!(rt.find("machine-menu").is_some());
         click(&mut rt, "machine-manage");
+        assert!(rt.state.settings.open);
+        assert_eq!(rt.state.settings.tab, settings::MACHINES_TAB);
         assert!(rt.find("page-machines").is_some());
         click(&mut rt, "machine-rename-1");
         rt.state.rest.machine_name = TextEdit::new("Studio Mac Pro");

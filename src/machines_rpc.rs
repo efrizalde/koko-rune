@@ -1,5 +1,5 @@
 //! Machines/network daemon RPC: request/response shapes for
-//! the machines page + add-machine dialog, recorded from v1
+//! the Settings > Machines pane + add-machine dialog, recorded from v1
 //! `efrizalde/koko` `b482d8f` as carried by the v2 sources
 //! (`settings_ui/domain_machines.rs`, `settings_ui/machines.rs`,
 //! `shell_ui/values.rs`): the list is `network.status`, pairing
@@ -67,6 +67,10 @@ pub struct NetworkStatus {
     /// Why nothing can be found, when Tailscale is missing or
     /// stopped (v1 found-section notes); `None` otherwise.
     pub tailscale_note: Option<String>,
+    /// Tailscale is not installed at all: the settings pane
+    /// paints v1's "Koko couldn't find Tailscale" card row
+    /// instead of the found-section note.
+    pub tailscale_missing: bool,
 }
 
 /// One machines call the UI asks the daemon client to run.
@@ -75,7 +79,7 @@ pub struct NetworkStatus {
 /// shown code it predates (v1/v2 slot discipline).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineAction {
-    /// `network.status` (connect + page open refresh).
+    /// `network.status` (connect + pane open refresh).
     Refresh,
     /// `network.set_enabled` (turn the network on/off).
     SetEnabled(bool),
@@ -319,6 +323,7 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
         machines,
         found,
         tailscale_note,
+        tailscale_missing: matches!(tailscale, Some(ts) if !bool_field(ts, "installed")),
     })
 }
 
@@ -394,6 +399,14 @@ mod tests {
         assert!(status.found[0].mergeable);
         assert_eq!(status.found[0].detail, "Linux");
         assert!(status.tailscale_note.unwrap().contains("isn’t running"));
+        assert!(!status.tailscale_missing, "installed but stopped");
+        // Not installed at all: the pane's couldn't-find card.
+        let missing = parse_status(&json!({
+            "members": [],
+            "tailscale": {"installed": false, "running": false},
+        }))
+        .unwrap();
+        assert!(missing.tailscale_missing);
         // No member list is unreadable, never an empty network.
         assert!(parse_status(&json!({})).is_err());
         assert!(parse_status(&json!({"machines": []})).is_err());
