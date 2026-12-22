@@ -45,6 +45,10 @@ static FILE_ICON: Icon = glyph(
     "file",
     r#"<path d="M6 3h8l4 4v14H6Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14 3v4h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
 );
+static GEAR_ICON: Icon = glyph(
+    "gear-file",
+    r#"<circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-dasharray="3.4 2.2"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
+);
 static TERM: Icon = glyph(
     "term",
     r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m7 9 3 3-3 3M12.5 15.5H17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -757,8 +761,19 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
         })
         .w_full()
         .radius(12.0)
-        .fill(t.wash(0.025))
-        .border(1.0, t.wash(0.07));
+        .fill(if slice == Slice::Dock {
+            Color::TRANSPARENT
+        } else {
+            t.wash(0.025)
+        })
+        .border(
+            1.0,
+            if slice == Slice::Dock {
+                Color::TRANSPARENT
+            } else {
+                t.wash(0.07)
+            },
+        );
     if header {
         card = card.child(
             row()
@@ -800,14 +815,8 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             .gap(8.0)
             .pl(12.0)
             .pr(12.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], t.wash(0.06))
             .child(icon(&crate::CHEV_R, 11.0).color(hue(0x005B_8DEF).alpha(0.85)))
-            .child(
-                el().size(16.0, 16.0)
-                    .radius(8.0)
-                    .fill(hue(0x00C9_6A45).alpha(0.35))
-                    .border(1.4, hue(0x00C9_6A45).alpha(0.8)),
-            );
+            .child(icon(&GEAR_ICON, 15.0).color(t.dim(0.55)));
         if wide {
             row_ = row_.child(
                 label(wide_name, 13.5, 400.0, t.text)
@@ -846,8 +855,8 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             row_ = row_.child(el().grow(1.0));
         }
         row_ = row_
-            .child(icon(&FILE_ICON, 13.0).color(hue(0x00D9_9A2B)))
-            .child(icon(&crate::PANEL_R, 13.0).color(hue(0x005B_8DEF)));
+            .child(icon(&FILE_ICON, 13.0).color(hue(0x00C9_9E36)))
+            .child(icon(&crate::PANEL_R, 13.0).color(t.dim(0.55)));
         card = card.child(row_);
     }
     card
@@ -905,7 +914,13 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
         col_el = col_el.child(el().h(14.0)).child(work_fold(turn, idx, t));
     }
     let blocks = parse_blocks(&turn.assistant);
-    let body_pt = if !turn.user.is_empty() { 38.0 } else { 16.0 };
+    let body_pt = if turn.user.is_empty() {
+        16.0
+    } else if s.slice == Slice::Dock {
+        42.0
+    } else {
+        38.0
+    };
     let mut body = col().key(format!("assistant-{idx}")).gap(14.0).pt(body_pt);
     for block in &blocks {
         body = body.child(block_el(block, t));

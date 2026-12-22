@@ -69,30 +69,30 @@ macro_rules! glyphs {
 }
 
 glyphs! {
-    DIFF = r#"<path d="M12 3v18M5 8l7-5 7 5M5 16l7 5 7-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    FOLDER = r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    FEATHER = r#"<path d="M12.67 19a2 2 0 0 0 1.42-.59l6.15-6.15a6 6 0 0 0-8.49-8.49L5.6 9.92A2 2 0 0 0 5 11.34V18a1 1 0 0 0 1 1Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8 2 22M17.5 15H9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    PR = r#"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    PANEL_R = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14.5 4v16" stroke="currentColor" stroke-width="1.7"/>"#;
-    CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    SEARCH = r#"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    LAPTOP = r#"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3 19h18l-1.5-3h-15Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    BRANCH = r#"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    COMMIT = r#"<circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3 12h5.8M15.2 12H21" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    ARROW_UP = r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    SLIDERS = r#"<path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="10" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="18" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.7"/>"#;
-    REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    DIFF = r#"<path d="M12 3v18M5 8l7-5 7 5M5 16l7 5 7-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    FOLDER = r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    FEATHER = r#"<path d="M12.67 19a2 2 0 0 0 1.42-.59l6.15-6.15a6 6 0 0 0-8.49-8.49L5.6 9.92A2 2 0 0 0 5 11.34V18a1 1 0 0 0 1 1Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8 2 22M17.5 15H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    PR = r#"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    PANEL_R = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M14.5 4v16" stroke="currentColor" stroke-width="2.1"/>"#;
+    CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    SEARCH = r#"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    LAPTOP = r#"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M3 19h18l-1.5-3h-15Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    BRANCH = r#"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    COMMIT = r#"<circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M3 12h5.8M15.2 12H21" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    ARROW_UP = r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    SLIDERS = r#"<path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="10" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="18" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/>"#;
+    REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>"#;
-    PENCIL = r#"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    CLOCK = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    CHECK_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m8.5 12.5 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    X_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m9.5 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
+    PENCIL = r#"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    CLOCK = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    CHECK_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m8.5 12.5 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    X_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m9.5 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     FOLDER_FILL = r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor"/>"#;
-    RUST = r#"<circle cx="12" cy="12" r="8" fill="currentColor" opacity="0.55"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/>"#;
+    RUST = r#"<circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-dasharray="3.4 2.2"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/>"#;
     MD = r#"<rect x="3" y="6" width="18" height="12" rx="2" fill="currentColor" opacity="0.75"/><path d="M7 15V9l2.5 3L12 9v6M15 9v6m0 0 2-2m-2 2-2-2" stroke="white" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    WARN = r#"<path d="M12 4 21 20H3Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor"/>"#;
+    WARN = r#"<path d="M12 4 21 20H3Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor"/>"#;
 }
 
 /// One dock tab. `File` is the seeded webhook.rs document tab
@@ -1739,7 +1739,14 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
         .radius(8.0)
         .hover(t.wash(0.05))
         .on_press(move |s: &mut State| s.dock.choose(tab))
-        .child(icon(tab.icon(), 14.0).color(if active { t.text } else { t.dim(0.62) }))
+        .child(icon(tab.icon(), 14.0).color(match tab {
+            Tab::Changes => t.text,
+            Tab::Explorer => hue(0x004A_9ED6),
+            Tab::File => hue(0x00DE_A584),
+            Tab::Links => hue(0x00D6_4A8A),
+            Tab::Artifacts => hue(0x00E8_8A2B),
+            Tab::Notes => hue(0x00E8_8A2B),
+        }))
         .child(label(
             &tab.label(dock),
             13.0,
@@ -1813,21 +1820,21 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
     let mut strip = row()
         .key("dock-tabs")
         .w_full()
-        .h(46.0)
+        .h(47.0)
         .items_center()
         .gap(4.0)
         .pl(6.0)
         .pr(6.0)
         .fill(t.content)
         .corners([0.0, 12.0, 0.0, 0.0])
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.dim(0.08));
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.dim(0.05));
     for tab in &dock.tabs {
         strip = strip.child(tab_el(*tab, dock, t));
     }
     // v1 strip: tabs left, add + collapse at the right edge.
     strip = strip
         .child(el().grow(1.0))
-        .child(icon_btn("dock-add", &PLUS, t, t.dim(0.68), |s| {
+        .child(icon_btn("dock-add", &PLUS, t, hue(0x003B_82F6), |s| {
             s.dock.add_open = !s.dock.add_open;
         }))
         .child(icon_btn("dock-collapse", &PANEL_R, t, t.dim(0.68), |s| {
@@ -1937,15 +1944,15 @@ fn env_row(
 ) -> El {
     let mut row_ = row()
         .key(key.to_owned())
-        .h(34.0)
+        .h(29.0)
         .items_center()
         .gap(8.0)
         .px(8.0)
         .radius(8.0)
         .hover(t.wash(0.08))
-        .child(icon(glyph, 16.0).color(t.text))
+        .child(icon(glyph, 16.0).color(env_icon_color(key, t)))
         .child(
-            label(text, 14.0, 400.0, t.text)
+            label(text, 13.5, 400.0, t.text)
                 .grow(1.0)
                 .shrink()
                 .truncate(),
@@ -1962,11 +1969,22 @@ fn env_row(
     row_
 }
 
+fn env_icon_color(key: &str, t: Tokens) -> Color {
+    match key {
+        "env-project" => hue(0x004A_9ED6),
+        "env-branch" | "env-repo" => hue(0x002E_8B8B),
+        "dock-commit" => hue(0x0022_9E6B),
+        "dock-push" => hue(0x003B_82F6),
+        "dock-create-pr" | "dock-pr" => hue(0x00D6_4A8A),
+        _ => t.text,
+    }
+}
+
 fn section_label(text: &str, size: f32, t: Tokens) -> El {
     label(text, size, 400.0, t.dim(0.38))
         .pl(8.0)
-        .pt(2.0)
-        .pb(2.0)
+        .pt(6.0)
+        .pb(4.0)
 }
 
 /// Environment section rows below the project row, folded
@@ -2035,6 +2053,8 @@ fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
         .w_full()
         .gap(2.0)
         .padding(6.0)
+        .pt(3.0)
+        .pb(12.0)
         .child(section_label("Environment", 14.0, t))
         .child(env_row(
             "env-project",
@@ -2133,7 +2153,7 @@ fn change_row(path: &str, additions: u64, deletions: u64, generated: On, t: Toke
                 s.dock.open_file(owned.clone());
             }
         })
-        .child(icon(&RUST, 15.0).color(hue(0x00C9_6A45)))
+        .child(icon(&RUST, 15.0).color(t.dim(0.55)))
         .child(label(name, 13.0, 400.0, t.text).shrink().truncate());
     if !folder.is_empty() {
         row_ = row_.child(label(folder, 12.0, 400.0, t.dim(0.45)).shrink().truncate());
@@ -2236,8 +2256,7 @@ fn commit_row(
                 .items_center()
                 .px(6.0)
                 .radius(8.0)
-                .fill(t.wash(0.06))
-                .child(label("HEAD", 10.0, 600.0, t.green)),
+                .child(label("HEAD", 10.0, 600.0, hue(0x00C9_9E36))),
         );
     }
     for reference in refs.iter().take(2) {
@@ -2247,8 +2266,7 @@ fn commit_row(
                 .items_center()
                 .px(6.0)
                 .radius(8.0)
-                .fill(t.wash(0.06))
-                .child(label(reference, 10.0, 400.0, t.dim(0.62))),
+                .child(label(reference, 10.0, 400.0, t.dim(0.45))),
         );
     }
     if refs.len() > 2 {
@@ -2260,7 +2278,7 @@ fn commit_row(
         ));
     }
     // Graph lane: line through, node at centre (HEAD filled).
-    let node_color = if head { t.green } else { t.dim(0.45) };
+    let node_color = if head { hue(0x00C9_9E36) } else { t.dim(0.45) };
     let lane = col()
         .w(14.0)
         .h(44.0)
@@ -2284,11 +2302,7 @@ fn commit_row(
         .pl(4.0)
         .pr(8.0)
         .radius(6.0)
-        .fill(if selected {
-            t.wash(0.045)
-        } else {
-            Color::TRANSPARENT
-        })
+        .fill(Color::TRANSPARENT)
         .hover(t.wash(0.08))
         .on_press(on_press)
         .child(lane)
@@ -2339,7 +2353,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
     let mut pane = col()
         .key("commit-history")
         .px(8.0)
-        .pt(4.0)
+        .pt(5.0)
         .gap(4.0)
         .child(header);
     if dock.seeded {
@@ -2622,7 +2636,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
     pane = pane.child(
         col()
             .px(8.0)
-            .pt(4.0)
+            .pt(10.0)
             .gap(4.0)
             .child(source_row)
             .child(caption),
@@ -2645,7 +2659,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             ));
         }
         return pane
-            .child(files_header(files.len(), adds, dels, None, t))
+            .child(files_header(files.len(), adds, dels, None, t).mt(5.0))
             .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     }
     match dock
@@ -2728,7 +2742,7 @@ fn tree_row(path: &str, name: &str, depth: usize, is_dir: On, selected: On, t: T
     } else if name.ends_with(".md") {
         (&MD, hue(0x005B_8DEF))
     } else {
-        (&RUST, hue(0x00C9_6A45))
+        (&RUST, hue(0x00DE_A584))
     };
     let owned = path.to_owned();
     row()
@@ -2736,7 +2750,7 @@ fn tree_row(path: &str, name: &str, depth: usize, is_dir: On, selected: On, t: T
         .role("button")
         .label(name.to_owned())
         .a11y_selected(selected)
-        .h(32.0)
+        .h(28.0)
         .items_center()
         .gap(6.0)
         .mx(6.0)
@@ -2748,7 +2762,7 @@ fn tree_row(path: &str, name: &str, depth: usize, is_dir: On, selected: On, t: T
         .pr(8.0)
         .radius(6.0)
         .fill(if selected {
-            t.wash(0.06)
+            t.wash(0.035)
         } else {
             Color::TRANSPARENT
         })
@@ -2953,7 +2967,27 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
 
 /// Tiny Rust tint for the editor (keyword/string/type/fn),
 /// same hues as the transcript code block.
-fn highlight(line: &str) -> Vec<Span> {
+fn highlight(line: &str, t: Tokens) -> Vec<Span> {
+    // v1 editor hues: muted warm in dark, saturated in light.
+    let (keyword, ty, func, self_c, comment, string) = if t.dark {
+        (
+            hue(0x00C9_6A5A),
+            hue(0x005B_9BC4),
+            hue(0x007F_B3D9),
+            hue(0x00D9_8A4B),
+            hue(0x008D_8D87),
+            hue(0x00A8_C686),
+        )
+    } else {
+        (
+            hue(0x00D7_3A49),
+            hue(0x0000_5CC5),
+            hue(0x006F_42C1),
+            hue(0x00E3_6235),
+            hue(0x006A_737D),
+            hue(0x0022_863A),
+        )
+    };
     const KEYWORDS: &[&str] = &[
         "use", "pub", "struct", "impl", "fn", "let", "mut", "match", "if", "else", "return",
         "async", "await", "crate", "self", "Self",
@@ -2961,7 +2995,7 @@ fn highlight(line: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     if line.trim_start().starts_with("//") {
         let start = line.len() - line.trim_start().len();
-        spans.push(Span::new(start, line.len()).color(hue(0x006A_737D)));
+        spans.push(Span::new(start, line.len()).color(comment));
         return spans;
     }
     let chars: Vec<(usize, char)> = line.char_indices().collect();
@@ -2981,15 +3015,27 @@ fn highlight(line: &str) -> Vec<Span> {
             let word = &line[pos..end];
             let next = line[end..].trim_start();
             if word == "self" || word == "Self" {
-                spans.push(Span::new(pos, end).color(hue(0x00E3_6235)));
+                spans.push(Span::new(pos, end).color(self_c));
             } else if KEYWORDS.contains(&word) {
-                spans.push(Span::new(pos, end).color(hue(0x00D7_3A49)));
+                spans.push(Span::new(pos, end).color(keyword));
             } else if next.starts_with('(') {
-                spans.push(Span::new(pos, end).color(hue(0x006F_42C1)));
+                spans.push(Span::new(pos, end).color(func));
             } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                spans.push(Span::new(pos, end).color(hue(0x0000_5CC5)));
+                spans.push(Span::new(pos, end).color(ty));
             }
             i = j;
+        } else if ch == '"' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].1 != '"' {
+                j += 1;
+            }
+            let end = if j < chars.len() {
+                chars[j].0 + 1
+            } else {
+                line.len()
+            };
+            spans.push(Span::new(pos, end).color(string));
+            i = j + 1;
         } else if ch.is_ascii_digit() {
             let mut j = i;
             while j < chars.len() && chars[j].1.is_ascii_alphanumeric() {
@@ -3000,7 +3046,7 @@ fn highlight(line: &str) -> Vec<Span> {
             } else {
                 line.len()
             };
-            spans.push(Span::new(pos, end).color(hue(0x0000_5CC5)));
+            spans.push(Span::new(pos, end).color(ty));
             i = j;
         } else {
             i += 1;
@@ -3099,16 +3145,20 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
     row()
         .h(20.0)
         .items_center()
-        .child(row().w(38.0).pr(10.0).justify_end().child(label(
+        .child(row().w(43.0).pr(10.0).justify_end().child(label(
             &format!("{}", index + 1),
             11.0,
             400.0,
             t.dim(0.35),
         )))
         .child(
-            rich(line.to_owned(), highlight(line))
-                .font(font(12.0, 400.0).mono().lh(20.0))
-                .color(t.text)
+            rich(line.to_owned(), highlight(line, t))
+                .font(font(12.2, 400.0).mono().lh(20.0))
+                .color(if t.dark {
+                    hue(0x00D8_D2C8)
+                } else {
+                    hue(0x003A_3A38)
+                })
                 .truncate(),
         )
 }
@@ -3206,7 +3256,7 @@ fn pull_row(
                                 .pr(6.0)
                                 .radius(5.0)
                                 .fill(t.wash(0.06))
-                                .child(el().size(6.0, 6.0).radius(3.0).fill(hue(0x005B_8DEF)))
+                                .child(el().size(6.0, 6.0).radius(3.0).fill(hue(0x009B_8CF0)))
                                 .child(label(project, 11.5, 500.0, t.dim(0.62))),
                         )
                         .child(
@@ -3214,7 +3264,7 @@ fn pull_row(
                                 .items_center()
                                 .gap(4.0)
                                 .child(icon(glyph, 12.0).color(color))
-                                .child(label(reason, 11.5, 400.0, color)),
+                                .child(label(reason, 11.5, 400.0, t.dim(0.62))),
                         ),
                 ),
         )
@@ -3238,7 +3288,7 @@ fn issue_row(
             .pr(6.0)
             .radius(5.0)
             .fill(t.wash(0.06))
-            .child(el().size(6.0, 6.0).radius(3.0).fill(hue(0x005B_8DEF)))
+            .child(el().size(6.0, 6.0).radius(3.0).fill(hue(0x009B_8CF0)))
             .child(label(project, 11.5, 500.0, t.dim(0.62))),
     );
     for name in labels.iter().take(2) {
@@ -3544,7 +3594,7 @@ fn artifact_card(
 ) -> El {
     let published = published == On::Yes;
     let preview_path = path.clone();
-    let mut actions = row().gap(8.0).mt(12.0).child(button(
+    let mut actions = row().gap(8.0).mt(14.0).child(button(
         &format!("{key}-preview"),
         "Preview",
         t,
@@ -3607,11 +3657,11 @@ fn artifact_card(
     col()
         .key(key.to_owned())
         .mx(12.0)
-        .mb(12.0)
-        .padding(12.0)
+        .mb(14.0)
+        .padding(14.0)
         .radius(14.0)
-        .fill(t.wash(0.05))
-        .border(1.0, t.wash(0.10))
+        .fill(t.wash(0.035))
+        .border(1.0, t.wash(0.06))
         .child(label(title, 14.0, 500.0, t.text).truncate())
         .child(label(status, 12.0, 400.0, t.dim(0.62)).mt(4.0))
         .child(actions)
@@ -3822,7 +3872,7 @@ fn note_row(id: &str, title: &str, preview: &str, when: &str, checklist: On, t: 
         .key(format!("dock-note-{id}"))
         .role("button")
         .label(title.to_owned())
-        .h(54.0)
+        .h(56.0)
         .justify_center()
         .gap(2.0)
         .mx(6.0)
@@ -3972,7 +4022,7 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                 .child(
                     el().size(14.0, 14.0)
                         .center()
-                        .child(el().size(7.0, 7.0).radius(3.5).fill(hue(0x005B_8DEF))),
+                        .child(el().size(7.0, 7.0).radius(3.5).fill(hue(0x009B_8CF0))),
                 )
                 .child(
                     label(project, 14.0, 500.0, t.dim(0.85))
@@ -4082,7 +4132,7 @@ pub fn view(dock: &Dock, t: Tokens) -> El {
         .min_h(0.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
-        .border_sides([0.0, 0.0, 0.0, 0.6], t.dim(0.08))
+        .border_sides([0.6, 0.6, 0.6, 0.6], t.dim(0.10))
         .clip_rounded(12.0)
         .child(tab_strip(dock, t))
         .child(pane);

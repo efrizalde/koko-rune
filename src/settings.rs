@@ -56,6 +56,14 @@ static SUN: Icon = glyph(
     "sun",
     r#"<circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2 19 19M19 5l-1.8 1.8M6.8 17.2 5 19" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
 );
+static MOON: Icon = glyph(
+    "moon",
+    r#"<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z" fill="currentColor"/>"#,
+);
+static HALF: Icon = glyph(
+    "half",
+    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17Z" fill="currentColor"/>"#,
+);
 static USERS: Icon = glyph(
     "users",
     r#"<circle cx="9" cy="8.5" r="3.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3 20c.6-3.2 3-5 6-5s5.4 1.8 6 5M16 5.6a3.5 3.5 0 0 1 0 5.9M17.8 15.4c1.7.7 2.8 2.2 3.2 4.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
@@ -823,18 +831,17 @@ fn select(key: &str, value: &str, t: Tokens, on_press: impl Fn(&mut State) + 'st
         .key(key.to_owned())
         .role("button")
         .label(value.to_owned())
-        .h(32.0)
+        .h(28.0)
         .items_center()
         .gap(6.0)
         .pl(12.0)
-        .pr(8.0)
-        .radius(8.0)
-        .fill(t.wash(if t.dark { 0.08 } else { 0.05 }))
-        .border(1.0, t.wash(0.10))
+        .pr(10.0)
+        .radius(14.0)
+        .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
         .hover(t.wash(0.08))
         .on_press(on_press)
-        .child(label(value, 14.0, 400.0, t.text).truncate())
-        .child(icon(&CHEV_D, 12.0).color(t.dim(0.5)))
+        .child(label(value, 13.5, 400.0, t.text).truncate())
+        .child(icon(&CHEV_D, 12.0).color(accent(t)))
 }
 
 /// Small secondary button (v1 kit Button sm, secondary fill).
@@ -846,7 +853,7 @@ fn button(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'sta
         .h(28.0)
         .items_center()
         .px(12.0)
-        .radius(7.0)
+        .radius(8.0)
         .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
         .hover(t.wash(0.09))
         .on_press(on_press)
@@ -867,7 +874,7 @@ fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
     if !desc.is_empty() {
         text_col = text_col.child(
             label(desc, 14.0, 400.0, t.dim(0.62))
-                .font(font(14.0, 400.0).lh(21.7))
+                .font(font(14.0, 400.0).lh(22.4))
                 .wrap()
                 .w(451.0)
                 .shrink(),
@@ -1276,11 +1283,11 @@ fn segmented(
 ) -> El {
     let mut track = row()
         .key(key.to_owned())
-        .h(32.0)
+        .h(28.0)
         .items_center()
-        .padding(3.0)
+        .padding(2.0)
         .gap(2.0)
-        .radius(9.0)
+        .radius(14.0)
         .fill(t.wash(if t.dark { 0.06 } else { 0.05 }));
     for (i, name) in options.iter().enumerate() {
         let on = i == selected;
@@ -1290,10 +1297,10 @@ fn segmented(
                 .role("button")
                 .label((*name).to_owned())
                 .a11y_selected(on)
-                .h(26.0)
+                .h(24.0)
                 .items_center()
-                .px(14.0)
-                .radius(6.0)
+                .px(11.0)
+                .radius(12.0)
                 .fill(if on {
                     accent(t).alpha(if t.dark { 0.26 } else { 0.12 })
                 } else {
@@ -1303,7 +1310,7 @@ fn segmented(
                 .on_press(move |s: &mut State| pick(s, i))
                 .child(label(
                     name,
-                    13.0,
+                    12.5,
                     500.0,
                     if on {
                         if t.dark {
@@ -1371,9 +1378,8 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
     // radius 10, pad 10; sidebar skeleton 28% with divider,
     // content bars 48%/76%, composer box, bottom bar.
     // Frame #f7f7f8/#202023, ink #27272a/#ededf0, System
-    // ink #929299 over a split frame (v1 diagonal gradient;
-    // Rune has no gradient fill, so the split is vertical
-    // under one continuous skeleton).
+    // ink #929299 over a split frame (v1 diagonal gradient,
+    // approximated by strips under one skeleton).
     let preview = |i: usize| {
         let frame = if i == 1 {
             hue(0x0020_2023)
@@ -1394,12 +1400,19 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
             .fill(frame)
             .padding(10.0);
         if i == 2 {
-            card = card.child(
-                el().w(109.0)
-                    .h(112.0)
-                    .fill(hue(0x0020_2023))
-                    .absolute(108.0, 0.0),
-            );
+            // v1 diagonal gradient split, approximated with
+            // 4px strips under the skeleton (no gradient fill
+            // in Rune; a rotated slab pivots on its corner).
+            for strip in 0..28_u8 {
+                let y = f32::from(strip) * 4.0;
+                let x = 103.0 - 30.0 * (y / 112.0);
+                card = card.child(
+                    el().w(217.0 - x)
+                        .h(4.0)
+                        .fill(hue(0x0020_2023))
+                        .absolute(x, y),
+                );
+            }
         }
         card.child(
             col()
@@ -1451,8 +1464,22 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                     row()
                         .items_center()
                         .gap(7.0)
-                        .pt(13.0)
-                        .child(icon(&SUN, 16.0).color(if on { accent(t) } else { t.text }))
+                        .pt(15.0)
+                        .child(
+                            icon(
+                                match i {
+                                    1 => &MOON,
+                                    2 => &HALF,
+                                    _ => &SUN,
+                                },
+                                16.0,
+                            )
+                            .color(match i {
+                                1 => hue(0x00F5_C542),
+                                2 => accent(t),
+                                _ => hue(0x00E8_8A2B),
+                            }),
+                        )
                         .child(label(
                             name,
                             13.0,
@@ -1463,7 +1490,7 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
         );
     }
     let theme_section = col()
-        .pb(30.0)
+        .pb(33.0)
         .child(label("Theme", 14.0, 600.0, t.text).pl(2.0).pb(12.0).h(36.0))
         .child(theme_cards)
         .child(
@@ -2274,7 +2301,10 @@ pub fn view(s: &State, t: Tokens) -> El {
             s.settings.patch("account_add", "open");
         }));
     }
-    let mut heading = col().gap(9.0).pb(34.0).child(title_row);
+    let mut heading = col()
+        .gap(9.0)
+        .pb(if tab.desc.is_empty() { 34.0 } else { 38.0 })
+        .child(title_row);
     if !tab.desc.is_empty() {
         heading = heading.child(label(tab.desc, 14.0, 400.0, t.dim(0.62)).wrap());
     }
@@ -2439,7 +2469,11 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .pr(12.0)
             .py(9.0)
             .radius(9.0)
-            .fill(t.wash(if t.dark { 0.24 } else { 0.04 }))
+            .fill(if t.dark {
+                hue(0x0023_2323)
+            } else {
+                hue(0x00EA_E9E4)
+            })
             .border(1.0, t.wash(0.06))
             .child(well_text),
     );
