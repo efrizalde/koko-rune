@@ -28,6 +28,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel}
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+use crate::dock_rpc::{
+    ChangesData, DockData, DockFetch, EDITABLE_BYTES, GitAction, HISTORY_PAGE, LINKS_LIMIT,
+    LinksKind, git_notice, parse_artifacts, parse_diff, parse_file, parse_git, parse_history,
+    parse_issues, parse_notes, parse_pulls, parse_search, parse_tree, parse_turns, publish_prompt,
+};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
@@ -270,6 +276,22 @@ pub enum Event {
         /// Asset, or the failure line.
         result: Result<AssetRow, String>,
     },
+    /// A dock fetch/write settled; `fetch` echoes the request
+    /// so the pane can drop stale answers.
+    Dock {
+        /// The fetch that settled.
+        fetch: Box<DockFetch>,
+        /// Parsed payload, or the daemon's error line.
+        result: Result<DockData, String>,
+    },
+    /// A turn settled / the workspace reverted under a thread
+    /// (v1 Diff/Artifacts refresh trigger).
+    WorkspaceChanged {
+        /// Thread whose workspace changed.
+        thread_id: String,
+    },
+    /// `notes.changed`: re-read the notes list.
+    NotesChanged,
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -288,6 +310,8 @@ pub enum Command {
     Send(Box<SendRequest>),
     /// Upload one attachment (`POST /assets`).
     Upload(Box<UploadRequest>),
+    /// Run one dock fetch/write (`crate::dock_rpc`).
+    Dock(Box<DockFetch>),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -994,6 +1018,10 @@ struct Client<'a> {
     /// settle is posted as a connection-lost error instead
     /// of leaving the composer busy forever.
     send_in_flight: bool,
+    /// A dock fetch is out; if the session ends first, its
+    /// settle is posted as a connection-lost error instead
+    /// of leaving the pane loading forever.
+    dock_in_flight: Option<DockFetch>,
     next_id: i64,
     events: &'a Sender<Event>,
     commands: &'a Receiver<Command>,
@@ -1069,6 +1097,18 @@ impl Client<'_> {
                 if self.open_thread.as_deref() == event.get("thread_id").and_then(Value::as_str) {
                     self.transcript_dirty = true;
                 }
+                if matches!(
+                    kind.as_str(),
+                    "turn_completed" | "turn_failed" | "workspace_reverted"
+                ) && let Some(thread_id) = event.get("thread_id").and_then(Value::as_str)
+                {
+                    self.post(Event::WorkspaceChanged {
+                        thread_id: thread_id.to_owned(),
+                    })?;
+                }
+            }
+            "notes.changed" => {
+                self.post(Event::NotesChanged)?;
             }
             "events.ready" => {
                 let head = params
@@ -1251,9 +1291,218 @@ impl Client<'_> {
                 });
                 Ok(())
             }
+            Command::Dock(fetch) => self.run_dock(*fetch),
             // Handled in poll_command; never queued.
             Command::Reconnect | Command::OpenThread(_) => Ok(()),
         }
+    }
+
+    /// Runs one dock fetch/write, settling into
+    /// [`Event::Dock`]. RPC errors settle as errors (the
+    /// session stands); transport loss ends the session and
+    /// `session` posts the connection-lost settle.
+    fn run_dock(&mut self, fetch: DockFetch) -> Result<(), End> {
+        self.dock_in_flight = Some(fetch.clone());
+        let result = self.dock_call(&fetch);
+        self.dock_in_flight = None;
+        let result = result?;
+        self.post(Event::Dock {
+            fetch: Box::new(fetch),
+            result,
+        })
+    }
+
+    /// The RPC leg(s) of one dock fetch (v1 pane calls,
+    /// recorded in `crate::dock_rpc`).
+    fn dock_call(&mut self, fetch: &DockFetch) -> Result<Result<DockData, String>, End> {
+        let data = match fetch {
+            DockFetch::Changes { thread_id, source } => {
+                let git = self
+                    .call_rpc("git.status", json!({ "thread_id": thread_id }))?
+                    .map(|result| parse_git(&result));
+                let files = self
+                    .call_rpc(
+                        "threads.diff",
+                        json!({
+                            "thread_id": thread_id,
+                            "source": source.params(),
+                            "include_patch": false,
+                        }),
+                    )?
+                    .map(|result| parse_diff(&result));
+                // No checkpoints yet is not an error (v1).
+                let turns = match self
+                    .call_rpc("threads.checkpoints", json!({ "thread_id": thread_id }))?
+                {
+                    Ok(result) => parse_turns(&result),
+                    Err(_) => Vec::new(),
+                };
+                let (files, base) = match files {
+                    Ok((files, base)) => (Ok(files), base),
+                    Err(reason) => (Err(reason), None),
+                };
+                Ok(DockData::Changes(Box::new(ChangesData {
+                    git,
+                    files,
+                    base,
+                    turns,
+                })))
+            }
+            DockFetch::History {
+                thread_id,
+                query,
+                all_branches,
+                offset,
+            } => {
+                let mut params = json!({
+                    "thread_id": thread_id,
+                    "limit": HISTORY_PAGE,
+                    "offset": offset,
+                    "all_branches": all_branches,
+                });
+                if !query.is_empty() {
+                    params["query"] = json!(query);
+                }
+                self.call_rpc("git.log", params)?.map(|result| {
+                    let (commits, has_more) = parse_history(&result);
+                    DockData::History { commits, has_more }
+                })
+            }
+            DockFetch::Tree { project_id, path } => self
+                .call_rpc(
+                    "files.list",
+                    json!({ "project_id": project_id, "path": path }),
+                )?
+                .map(|result| DockData::Tree(parse_tree(&result))),
+            DockFetch::Search { project_id, query } => self
+                .call_rpc(
+                    "files.search",
+                    json!({ "project_id": project_id, "query": query, "limit": 80 }),
+                )?
+                .map(|result| DockData::Search(parse_search(&result))),
+            DockFetch::File { project_id, path } => self
+                .call_rpc(
+                    "files.read",
+                    json!({
+                        "project_id": project_id,
+                        "path": path,
+                        "max_bytes": EDITABLE_BYTES,
+                    }),
+                )?
+                .map(|result| DockData::File(parse_file(&result))),
+            DockFetch::Links {
+                project_id,
+                kind,
+                state,
+            } => match kind {
+                LinksKind::Pulls => self
+                    .call_rpc(
+                        "github.pr.list",
+                        json!({
+                            "project_id": project_id,
+                            "state": state,
+                            "limit": LINKS_LIMIT,
+                        }),
+                    )?
+                    .map(|result| DockData::Links(parse_pulls(&result))),
+                LinksKind::Issues => self
+                    .call_rpc(
+                        "github.issue.list",
+                        json!({
+                            "project_id": project_id,
+                            "state": state,
+                            "limit": LINKS_LIMIT,
+                            "offset": 0,
+                        }),
+                    )?
+                    .map(|result| DockData::Links(parse_issues(&result))),
+            },
+            DockFetch::Artifacts {
+                thread_id,
+                before_seq,
+            } => {
+                let mut params = json!({ "thread_id": thread_id });
+                if let Some(before) = before_seq {
+                    params["before_seq"] = json!(before);
+                }
+                self.call_rpc("threads.artifacts.list", params)?
+                    .map(|result| {
+                        let (items, next_before_seq) = parse_artifacts(&result);
+                        DockData::Artifacts {
+                            items,
+                            next_before_seq,
+                        }
+                    })
+            }
+            DockFetch::Notes => self
+                .call_rpc("notes.list", json!({}))?
+                .map(|result| DockData::Notes(parse_notes(&result))),
+            DockFetch::NoteSave { thread_id, body } => self
+                .call_rpc(
+                    "notes.update",
+                    json!({
+                        "thread_id": thread_id,
+                        "expected_revision": 0,
+                        "body": body,
+                    }),
+                )?
+                .map(|result| DockData::NoteSaved {
+                    id: str_field(&result, "id").to_owned(),
+                    revision: result.get("revision").and_then(Value::as_u64).unwrap_or(0),
+                }),
+            DockFetch::NoteCreate { project_id } => self
+                .call_rpc(
+                    "notes.create",
+                    json!({
+                        "scope": if project_id.is_some() { "project" } else { "global" },
+                        "project_id": project_id,
+                        "title": "",
+                        "body": "",
+                    }),
+                )?
+                .map(|result| DockData::NoteSaved {
+                    id: str_field(&result, "id").to_owned(),
+                    revision: result.get("revision").and_then(Value::as_u64).unwrap_or(0),
+                }),
+            DockFetch::Git { thread_id, action } => {
+                let action: GitAction = *action;
+                self.call_rpc(action.method(), json!({ "thread_id": thread_id }))?
+                    .map(|result| DockData::Notice(git_notice(action, &result)))
+            }
+            DockFetch::Publish {
+                thread_id,
+                path,
+                url,
+                running,
+            } => {
+                let message = json!({ "parts": [{
+                    "type": "text",
+                    "text": publish_prompt(path, url.as_deref()),
+                }] });
+                if *running {
+                    // v1 queue.add carries a client uuid; the
+                    // frame id + thread make ours unique enough
+                    // for the daemon's idempotency key.
+                    let id = format!("dock-publish-{}-{}", thread_id, self.next_id);
+                    self.call_rpc(
+                        "queue.add",
+                        json!({ "id": id, "thread_id": thread_id, "message": message }),
+                    )?
+                    .map(|_| DockData::Notice("Publishing capability check queued.".to_owned()))
+                } else {
+                    self.call_rpc(
+                        "threads.send",
+                        json!({ "thread_id": thread_id, "message": message }),
+                    )?
+                    .map(|_| {
+                        DockData::Notice(
+                            "Claude is checking which publishing tools are available.".to_owned(),
+                        )
+                    })
+                }
+            }
+        };
+        Ok(data)
     }
 }
 
@@ -1437,6 +1686,7 @@ fn session(
         providers_at: None,
         providers_rereads: 0,
         send_in_flight: false,
+        dock_in_flight: None,
         next_id: 1,
         events,
         commands,
@@ -1458,6 +1708,16 @@ fn session(
             Event::SendSettled(Err(
                 "connection lost while sending \u{2014} message may not have been sent".to_owned(),
             )),
+        );
+    }
+    if let Some(fetch) = client.dock_in_flight.take() {
+        let _ = emit(
+            events,
+            waker,
+            Event::Dock {
+                fetch: Box::new(fetch),
+                result: Err("connection lost while loading".to_owned()),
+            },
         );
     }
     *open_thread = client.open_thread.clone();
@@ -1851,6 +2111,307 @@ mod tests {
         // Header-unsafe bytes encode; printable ASCII stays raw.
         assert_eq!(filename_header("caf\u{e9}.png"), "caf%C3%A9.png");
         assert_eq!(filename_header("a\r\nb.png"), "a%0D%0Ab.png");
+    }
+
+    /// Dock fetches over a real socket: v1 method/params per
+    /// pane, parsed settles, an RPC error settling without
+    /// dropping the session, workspace/notes notifications.
+    #[test]
+    fn dock_session_against_fake_daemon() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        use crate::dock_rpc::{DiffSource, DockData, DockFetch, GitAction, LinksKind};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            loop {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    return;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let params = &req["params"];
+                let result = match req["method"].as_str().unwrap() {
+                    "daemon.info" => json!({"protocol_version": 1, "hostname": "fake"}),
+                    "projects.list" => json!({"projects": [{"id": "p1", "name": "Live"}]}),
+                    "threads.list" => json!({
+                        "threads": [{"id": "t1", "project_id": "p1", "title": "Hi"}],
+                        "head_seq": 7,
+                    }),
+                    "events.subscribe" => json!({"subscription_id": "s1", "head_seq": 7}),
+                    "providers.list" => json!({"providers": []}),
+                    "git.status" => {
+                        assert_eq!(params, &json!({"thread_id": "t1"}));
+                        json!({"is_git": true, "branch": "main", "dirty_files": 3,
+                               "ahead": 1, "behind": 0, "remote": "origin",
+                               "remote_url": "https://github.com/efrizalde/alpha-service",
+                               "pull_request": null})
+                    }
+                    "threads.diff" => {
+                        assert_eq!(params["thread_id"], "t1");
+                        assert_eq!(params["include_patch"], false);
+                        assert_eq!(
+                            params["source"],
+                            json!({"kind": "commit", "commit": "a41f9c2"})
+                        );
+                        json!({"from": "9f31c2a", "to": "a41f9c2", "patch": "",
+                               "files": [{"path": "src/payments/webhook.rs",
+                                          "additions": 42, "deletions": 18}]})
+                    }
+                    "threads.checkpoints" => {
+                        assert_eq!(params, &json!({"thread_id": "t1"}));
+                        json!({"checkpoints": [{"thread_id": "t1", "turn_id": "turn-1",
+                                "before": "9f31c2a", "created_at": "2026-12-09T09:15:00Z"}]})
+                    }
+                    "git.log" => {
+                        assert_eq!(params["thread_id"], "t1");
+                        assert_eq!(params["limit"], 100);
+                        assert_eq!(params["offset"], 0);
+                        assert_eq!(params["all_branches"], false);
+                        assert!(params.get("query").is_none(), "empty query omitted");
+                        json!({"commits": [{"hash": "a41f9c2e", "author": "Grope",
+                                "date": "2026-12-09T08:42:00Z", "subject": "Retry",
+                                "refs": ["main"], "is_head": true,
+                                "parents": ["9f31c2a"]}], "has_more": false})
+                    }
+                    "files.list" => {
+                        assert_eq!(params, &json!({"project_id": "p1", "path": "src"}));
+                        json!({"entries": [
+                            {"name": "payments", "path": "src/payments", "kind": "directory"},
+                            {"name": "lib.rs", "path": "src/lib.rs", "kind": "file"}]})
+                    }
+                    "files.read" => {
+                        assert_eq!(params["project_id"], "p1");
+                        assert_eq!(params["path"], "src/lib.rs");
+                        assert_eq!(params["max_bytes"], 2 * 1024 * 1024);
+                        json!({"content": "fn main() {}\n", "truncated": false,
+                               "binary": false, "size": 12})
+                    }
+                    "github.pr.list" => {
+                        assert_eq!(
+                            params,
+                            &json!({"project_id": "p1", "state": "open", "limit": 100})
+                        );
+                        json!({"pull_requests": [{"number": 128, "title": "Retry",
+                                "url": "https://github.com/x/y/pull/128", "state": "OPEN",
+                                "review_decision": "REVIEW_REQUIRED",
+                                "additions": 193, "deletions": 24}]})
+                    }
+                    "github.issue.list" => {
+                        assert_eq!(params["offset"], 0);
+                        let frame = json!({"id": id, "error": {
+                            "code": -32000, "message": "gh is not authenticated"}})
+                        .to_string();
+                        ws.send(Message::Text(frame.into())).unwrap();
+                        continue;
+                    }
+                    "threads.artifacts.list" => {
+                        assert_eq!(params, &json!({"thread_id": "t1"}));
+                        json!({"artifacts": [{"seq": 41,
+                                "call": {"id": "a", "name": "Artifact",
+                                         "input": {"title": "Dash",
+                                                   "file_path": "artifacts/d.html"}},
+                                "output": {"url": "https://claude.ai/artifacts/dash"},
+                                "is_error": false}],
+                               "next_before_seq": null})
+                    }
+                    "notes.list" => {
+                        assert_eq!(params, &json!({}));
+                        json!({"notes": [{"id": "n1", "scope": "project",
+                                "project_id": "p1", "thread_id": null,
+                                "title": "Rollout order", "preview": "First",
+                                "checklist": {"done": 0, "total": 0},
+                                "pinned": true, "revision": 1,
+                                "updated_at": "2026-12-09T09:20:00Z"}]})
+                    }
+                    "notes.update" => {
+                        assert_eq!(
+                            params,
+                            &json!({"thread_id": "t1", "expected_revision": 0,
+                                    "body": "remember this"})
+                        );
+                        json!({"id": "n2", "revision": 1, "body": "remember this"})
+                    }
+                    "git.commit" => {
+                        assert_eq!(params, &json!({"thread_id": "t1"}));
+                        json!({"commit": "b2c3d4e", "message": "Add retry", "ahead": 2})
+                    }
+                    other => {
+                        assert_eq!(other, "<known method>", "unexpected method");
+                        json!(null)
+                    }
+                };
+                let frame = json!({"id": id, "result": result}).to_string();
+                ws.send(Message::Text(frame.into())).unwrap();
+                if req["method"] == "events.subscribe" {
+                    for note in [
+                        json!({"method": "event", "params": {
+                            "subscription_id": "s1",
+                            "event": {"seq": 8, "kind": "turn_completed",
+                                      "thread_id": "t1"}}}),
+                        json!({"method": "notes.changed", "params": {}}),
+                    ] {
+                        ws.send(Message::Text(note.to_string().into())).unwrap();
+                    }
+                }
+            }
+        });
+
+        let waker: rune::Waker = Arc::new(|| {});
+        let handle = start_at(
+            waker,
+            Some(Endpoint {
+                ws_url: format!("ws://{addr}/ws"),
+                token: "sekret".into(),
+            }),
+        );
+        let next = |handle: &Handle| {
+            handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+        };
+        // Bootstrap: connecting, info, lists, connected,
+        // workspace + notes notifications, providers, seq.
+        let mut saw_workspace = false;
+        let mut saw_notes = false;
+        for _ in 0..8 {
+            match next(&handle) {
+                Event::WorkspaceChanged { thread_id } => {
+                    assert_eq!(thread_id, "t1");
+                    saw_workspace = true;
+                }
+                Event::NotesChanged => saw_notes = true,
+                _ => {}
+            }
+            if saw_workspace && saw_notes {
+                break;
+            }
+        }
+        assert!(saw_workspace && saw_notes, "dock notifications posted");
+        // Drain the providers settle if it trails the notes.
+        let dock = |handle: &Handle, fetch: DockFetch| {
+            handle
+                .commands
+                .send(Command::Dock(Box::new(fetch)))
+                .unwrap();
+            loop {
+                match next(handle) {
+                    Event::Dock { result, .. } => return result,
+                    Event::Providers(_) | Event::DaemonSeq { .. } | Event::Lists(_) => {}
+                    other => unreachable!("expected dock settle, got {other:?}"),
+                }
+            }
+        };
+        let changes = dock(
+            &handle,
+            DockFetch::Changes {
+                thread_id: "t1".into(),
+                source: DiffSource::Commit {
+                    commit: "a41f9c2".into(),
+                },
+            },
+        )
+        .unwrap();
+        let DockData::Changes(data) = changes else {
+            unreachable!("expected changes payload");
+        };
+        assert_eq!(data.git.unwrap().branch.as_deref(), Some("main"));
+        assert_eq!(data.files.unwrap()[0].additions, 42);
+        assert_eq!(data.turns[0].turn_id, "turn-1");
+        let history = dock(
+            &handle,
+            DockFetch::History {
+                thread_id: "t1".into(),
+                query: String::new(),
+                all_branches: false,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        assert!(matches!(history, DockData::History { .. }));
+        let tree = dock(
+            &handle,
+            DockFetch::Tree {
+                project_id: "p1".into(),
+                path: "src".into(),
+            },
+        )
+        .unwrap();
+        let DockData::Tree(entries) = tree else {
+            unreachable!("expected tree payload");
+        };
+        assert!(entries[0].is_dir, "directories first");
+        let file = dock(
+            &handle,
+            DockFetch::File {
+                project_id: "p1".into(),
+                path: "src/lib.rs".into(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(file, DockData::File(_)));
+        let pulls = dock(
+            &handle,
+            DockFetch::Links {
+                project_id: "p1".into(),
+                kind: LinksKind::Pulls,
+                state: "open".into(),
+            },
+        )
+        .unwrap();
+        let DockData::Links(data) = pulls else {
+            unreachable!("expected links payload");
+        };
+        assert_eq!(data.pulls[0].reason, "Needs review");
+        // RPC error settles as Err; the session stands.
+        let issues = dock(
+            &handle,
+            DockFetch::Links {
+                project_id: "p1".into(),
+                kind: LinksKind::Issues,
+                state: "open".into(),
+            },
+        );
+        assert_eq!(issues.unwrap_err(), "gh is not authenticated");
+        let artifacts = dock(
+            &handle,
+            DockFetch::Artifacts {
+                thread_id: "t1".into(),
+                before_seq: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(artifacts, DockData::Artifacts { .. }));
+        let notes = dock(&handle, DockFetch::Notes).unwrap();
+        assert!(matches!(notes, DockData::Notes(_)));
+        let saved = dock(
+            &handle,
+            DockFetch::NoteSave {
+                thread_id: "t1".into(),
+                body: "remember this".into(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(saved, DockData::NoteSaved { .. }));
+        let notice = dock(
+            &handle,
+            DockFetch::Git {
+                thread_id: "t1".into(),
+                action: GitAction::Commit,
+            },
+        )
+        .unwrap();
+        let DockData::Notice(text) = notice else {
+            unreachable!("expected notice payload");
+        };
+        assert_eq!(text, "Committed \u{b7} Add retry \u{b7} \u{2191}2");
+        drop(handle);
+        server.join().unwrap();
     }
 
     /// End-to-end over a real socket: auth at upgrade, info
