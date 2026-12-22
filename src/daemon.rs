@@ -3264,6 +3264,12 @@ mod tests {
                     "providers.list" => json!({"providers": []}),
                     "settings.get" => json!({}),
                     "schedules.list" => json!({"schedules": []}),
+                    // R5 bootstrap feeds (tasks + machines)
+                    // settle alongside this lane's calls.
+                    "tasks.items.list" => json!({"tasks": []}),
+                    "network.status" => json!({"enabled": false, "members": [
+                        {"machine_id": "m-self", "name": "fake", "is_self": true,
+                         "status": "online"}]}),
                     "terminals.list" => {
                         assert_eq!(params, &json!({"thread_id": "t1"}));
                         json!({"terminals": [{
@@ -4080,6 +4086,10 @@ mod tests {
                     "providers.list" => json!({"id": id, "result": {"providers": []}}),
                     "settings.get" => json!({"id": id, "result": {}}),
                     "schedules.list" => json!({"id": id, "result": {"schedules": []}}),
+                    "network.status" => json!({"id": id, "result":
+                        {"enabled": false, "members": [
+                            {"machine_id": "m-self", "name": "fake",
+                             "is_self": true, "status": "online"}]}}),
                     "tasks.items.list" => {
                         assert_eq!(params, &json!({}));
                         lists += 1;
@@ -4301,6 +4311,12 @@ mod tests {
                     "providers.list" => json!({"providers": []}),
                     "settings.get" => json!({}),
                     "schedules.list" => json!({"schedules": []}),
+                    // R5 bootstrap feeds (tasks + machines)
+                    // settle alongside this lane's calls.
+                    "tasks.items.list" => json!({"tasks": []}),
+                    "network.status" => json!({"enabled": false, "members": [
+                        {"machine_id": "m-self", "name": "fake", "is_self": true,
+                         "status": "online"}]}),
                     "threads.search" => {
                         assert_eq!(
                             params,
@@ -4372,7 +4388,8 @@ mod tests {
                 .expect("client event within 10s")
         };
         loop {
-            if matches!(next(&handle), Event::Schedules(_)) {
+            // Bootstrap settles last with machines status.
+            if matches!(next(&handle), Event::Machines { .. }) {
                 break;
             }
         }
@@ -4503,6 +4520,7 @@ mod tests {
                     "providers.list" => json!({"providers": []}),
                     "settings.get" => json!({}),
                     "schedules.list" => json!({"schedules": []}),
+                    "tasks.items.list" => json!({"tasks": []}),
                     "network.status" => {
                         assert_eq!(params, &json!({}));
                         status(false)
