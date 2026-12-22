@@ -10,6 +10,8 @@
 //!   threads, so Recents is on screen like the M2 reference.
 //! - `composer`: Alpha in the M4 draft/model-picker order
 //!   (Streaming second), same thread set as `full`.
+//! - `r4`: sidebar thread set (no fixtures) + pending
+//!   approvals on tid(1) + seeded schedules (seed_r4.rs).
 
 use serde_json::{Value, json};
 
@@ -17,12 +19,14 @@ use crate::seed_dock::{
     WEBHOOK_RS, dock_artifacts, dock_diff, dock_git_log, dock_git_status, dock_notes, dock_pulls,
     dock_tree,
 };
+use crate::seed_r4::{pending_approvals, schedules};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     Full,
     Sidebar,
     Composer,
+    R4,
 }
 
 impl Profile {
@@ -31,6 +35,7 @@ impl Profile {
             "full" => Some(Self::Full),
             "sidebar" => Some(Self::Sidebar),
             "composer" => Some(Self::Composer),
+            "r4" => Some(Self::R4),
             _ => None,
         }
     }
@@ -40,6 +45,7 @@ impl Profile {
             Self::Full => "full",
             Self::Sidebar => "sidebar",
             Self::Composer => "composer",
+            Self::R4 => "r4",
         }
     }
 }
@@ -138,7 +144,7 @@ fn threads(profile: Profile) -> Value {
             alpha_updated(1),
         ),
     ];
-    if profile != Profile::Sidebar {
+    if profile != Profile::Sidebar && profile != Profile::R4 {
         // M3 fixture threads; absent from the M2 sidebar seed,
         // where their rows push Recents off the 820px frame.
         rows.push(thread(
@@ -451,9 +457,14 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
             } else {
                 json!([])
             };
+            let pending = if profile == Profile::R4 && want == tid(1) {
+                pending_approvals()
+            } else {
+                json!([])
+            };
             json!({
                 "thread": row, "transcript": entries, "as_of_seq": 100,
-                "pending_approvals": [], "notes": null,
+                "pending_approvals": pending, "notes": null,
             })
         }
         "providers.list" => json!({
@@ -473,7 +484,13 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
         }
         "spaces.list" => json!({"spaces": []}),
         "network.status" => json!({"enabled": false, "machines": []}),
-        "schedules.list" => json!({"schedules": []}),
+        "schedules.list" => {
+            if profile == Profile::R4 {
+                schedules()
+            } else {
+                json!({"schedules": []})
+            }
+        }
         "notes.list" => dock_notes(),
         "tasks.items.list" => json!({"items": []}),
         "sessions.scan_projects" => json!({"projects": []}),
@@ -571,6 +588,12 @@ mod tests {
         assert_eq!(count(Profile::Full), 13);
         assert_eq!(count(Profile::Composer), 13);
         assert_eq!(count(Profile::Sidebar), 10);
+        assert_eq!(count(Profile::R4), 10);
+        let got = result("threads.get", &json!({"thread_id": tid(1)}), Profile::R4);
+        assert_eq!(got["pending_approvals"].as_array().unwrap().len(), 3);
+        let listed = result("schedules.list", &json!({}), Profile::R4);
+        assert_eq!(listed["schedules"].as_array().unwrap().len(), 3);
+        assert_eq!(listed["schedules"][0]["name"], "Morning triage");
         // Composer era: Streaming (tid 12) is second-newest Alpha.
         let rows = result("threads.list", &json!({}), Profile::Composer);
         let streaming = rows["threads"]
