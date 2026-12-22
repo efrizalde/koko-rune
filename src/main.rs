@@ -36,6 +36,7 @@ mod bundle;
 mod daemon;
 mod dock;
 mod projects;
+mod rest;
 mod settings;
 mod transcript;
 
@@ -761,6 +762,8 @@ struct State {
     projects_ui: projects::Ui,
     /// R4 settings/requests/schedules (src/settings.rs).
     settings: settings::Settings,
+    /// R4 rest surfaces (src/rest.rs).
+    rest: rest::Rest,
 }
 
 impl Default for State {
@@ -816,6 +819,7 @@ impl Default for State {
             dock: dock::Dock::default(),
             projects_ui: projects::Ui::default(),
             settings: settings::Settings::default(),
+            rest: rest::Rest::default(),
         }
     }
 }
@@ -1106,11 +1110,15 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .on_press(|s: &mut State| s.dock.toggle()),
         )
         .child(chrome_button("tb-window", &WINDOW, t, hue(0x005B_8DEF)));
-    if s.settings.open || s.settings.schedules_open {
+    if s.settings.open || s.settings.schedules_open || s.rest.page != rest::Page::Home {
         let crumb = if s.settings.open {
             format!("Settings  /  {}", s.settings.tab_label())
-        } else {
+        } else if s.settings.schedules_open {
             "Schedules".to_owned()
+        } else if s.rest.page == rest::Page::Tasks {
+            "Tasks".to_owned()
+        } else {
+            "Machines".to_owned()
         };
         return row()
             .key("titlebar")
@@ -1178,7 +1186,8 @@ fn rail(s: &State, t: Tokens) -> El {
         .fill(t.frame);
     for (i, (name, glyph, color)) in destinations.iter().enumerate() {
         let active = match i {
-            0 => !s.settings.open && !s.settings.schedules_open,
+            0 => !s.settings.open && !s.settings.schedules_open && s.rest.page == rest::Page::Home,
+            1 => s.rest.page == rest::Page::Tasks && !s.settings.open,
             3 => s.settings.schedules_open,
             _ => false,
         };
@@ -1201,6 +1210,12 @@ fn rail(s: &State, t: Tokens) -> El {
             0 => dest.on_press(|s: &mut State| {
                 s.settings.open = false;
                 s.settings.schedules_open = false;
+                s.rest.page = rest::Page::Home;
+            }),
+            1 => dest.on_press(|s: &mut State| {
+                s.settings.open = false;
+                s.settings.schedules_open = false;
+                s.rest.page = rest::Page::Tasks;
             }),
             3 => dest.on_press(|s: &mut State| {
                 s.settings.open = false;
@@ -1247,6 +1262,58 @@ fn rail(s: &State, t: Tokens) -> El {
 /// Custom thread row (kit defaults don't match v1): 28 tall, radius 8,
 /// 16 mark slot + 4 gap, 14px truncated title, status glyph trailing.
 fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
+    // Inline rename (v1 F2 row edit, sidebar/renameThread.ts).
+    if s.rest.rename_thread == Some(idx) {
+        return row()
+            .key(format!("thread-rename-{idx}"))
+            .h(28.0)
+            .w_full()
+            .items_center()
+            .gap(4.0)
+            .pl(2.0 + depth * 8.0)
+            .pr(4.0)
+            .radius(8.0)
+            .fill(t.wash(0.037))
+            .child(
+                el().size(16.0, 16.0)
+                    .center()
+                    .child(icon(&MARK, 12.0).color(CLAUDE)),
+            )
+            .child(
+                text_input(&s.rest.rename_input, font(14.0, 400.0))
+                    .single_line()
+                    .key("thread-rename-input")
+                    .label("Thread name")
+                    .color(t.text)
+                    .placeholder("Thread name", t.dim(0.4))
+                    .on_edit(|s: &mut State| &mut s.rest.rename_input)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(
+                el().key("thread-rename-commit")
+                    .role("button")
+                    .label("Rename")
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .center()
+                    .hover(t.wash(0.05))
+                    .on_press(rest::commit_rename)
+                    .child(icon(&CHECK, 14.0).color(t.green)),
+            )
+            .child(
+                el().key("thread-rename-cancel")
+                    .role("button")
+                    .label("Cancel rename")
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .center()
+                    .hover(t.wash(0.05))
+                    .on_press(|s: &mut State| s.rest.rename_thread = None)
+                    .child(icon(&X, 13.0).color(t.dim(0.65))),
+            );
+    }
     let selected = idx == s.selected;
     let trailing = match th.status {
         Status::Pinned => icon(&PIN, 12.0).color(hue(0x00E5_6B9A)),
@@ -1469,7 +1536,9 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .pr(2.0)
         .radius(10.0)
         .hover(t.wash(0.037))
-        .on_press(reconnect)
+        .on_press(|s: &mut State| {
+            s.rest.machine_menu_open = !s.rest.machine_menu_open;
+        })
         .child(
             el().size(16.0, 16.0)
                 .center()
@@ -1511,7 +1580,8 @@ fn sidebar(s: &State, t: Tokens) -> El {
             t,
             hue(0x00B4_7A2B),
             |s: &mut State| {
-                s.projects_ui.search_open = !s.projects_ui.search_open;
+                // v1 sidebar search opens the command palette.
+                s.rest.palette_open = !s.rest.palette_open;
                 s.projects_ui.menu = projects::Menu::None;
             },
         ))
@@ -2014,7 +2084,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             ),
     );
     // Narrow (dock open): v1's footer tab keeps only the icons.
-    let narrow = s.dock.open;
+    let narrow = s.dock.open || s.rest.terminal_open;
     let mut tab = row()
         .key("composer-modes")
         .h(35.0)
@@ -2634,9 +2704,15 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         card = card.child(settings::view(s, t));
     } else if s.settings.schedules_open {
         card = card.child(settings::schedules_view(s, t));
+    } else if s.rest.page == rest::Page::Tasks {
+        card = card.child(rest::tasks_view(s, t));
+    } else if s.rest.page == rest::Page::Machines {
+        card = card.child(rest::machines_view(s, t));
     } else {
         card = card.child(sidebar(s, t)).child(content(s, t));
-        if s.dock.open {
+        if s.rest.terminal_open {
+            card = card.child(rest::terminal_view(s, t));
+        } else if s.dock.open {
             card = card.child(dock::view(&s.dock, "Alpha Service", t));
         }
     }
@@ -2655,6 +2731,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(permission_menu(s, t));
     }
     if let Some(overlay) = projects::overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = rest::overlay(s, t) {
         root = root.child(overlay);
     }
     root
@@ -2897,6 +2976,54 @@ fn seed_settings(s: &mut State, mode: Mode) {
     s.settings.theme = if mode == Mode::Dark { 1 } else { 0 };
 }
 
+/// Seeded R4 rest scenes (src/rest.rs): 0 palette, 1 find,
+/// 2 onboarding hero, 3 onboarding agents, 4 machines,
+/// 5 terminal, 6 tasks, 7 tasks board, 8 confirm dialog,
+/// 9 inline rename. Seeded data only; no v1 ref, no Δ8.
+fn seed_rest(s: &mut State, mode: Mode, which: u8) {
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    s.rest.seed_scene();
+    match which {
+        0 => s.rest.palette_open = true,
+        1 => {
+            seed_transcript(s, mode, transcript::Slice::Tail);
+            s.rest.seed_scene();
+            s.rest.find_open = true;
+            s.rest.find_query = TextEdit::new("compare-and-swap");
+        }
+        2 => s.rest.onboard = Some(0),
+        3 => s.rest.onboard = Some(1),
+        4 => s.rest.page = rest::Page::Machines,
+        5 => {
+            seed_transcript(s, mode, transcript::Slice::Tail);
+            s.rest.seed_scene();
+            s.slice = transcript::Slice::Dock;
+            s.rest.terminal_open = true;
+        }
+        6 => s.rest.page = rest::Page::Tasks,
+        7 => {
+            s.rest.page = rest::Page::Tasks;
+            s.rest.task_view = rest::TaskView::Board;
+        }
+        8 => {
+            s.rest.dialog = Some(rest::Dialog::Confirm {
+                title: "Archive this thread?".to_owned(),
+                desc: "“Fix the flaky checkout test” moves to Archived. Its worktree stays until cleanup removes it.".to_owned(),
+                action: "Archive".to_owned(),
+                intent: "threads.archive { thread_id }".to_owned(),
+                drop_task: None,
+                drop_machine: None,
+            });
+        }
+        _ => {
+            s.rest.rename_thread = Some(SELECTED);
+            s.rest.rename_input = TextEdit::new("Fix the flaky checkout test");
+        }
+    }
+}
+
 /// Seeded requests scene: three-card queue over the composer.
 fn seed_requests(s: &mut State, mode: Mode) {
     s.mode = mode;
@@ -3081,6 +3208,33 @@ fn main() {
             ("requests", |s: &mut State| seed_requests(s, Mode::Light)),
             ("requests-dark", |s: &mut State| {
                 seed_requests(s, Mode::Dark);
+            }),
+            ("palette", |s: &mut State| seed_rest(s, Mode::Light, 0)),
+            ("palette-dark", |s: &mut State| seed_rest(s, Mode::Dark, 0)),
+            ("find", |s: &mut State| seed_rest(s, Mode::Light, 1)),
+            ("find-dark", |s: &mut State| seed_rest(s, Mode::Dark, 1)),
+            ("onboarding", |s: &mut State| seed_rest(s, Mode::Light, 2)),
+            ("onboarding-dark", |s: &mut State| {
+                seed_rest(s, Mode::Dark, 2);
+            }),
+            ("onboarding-agents", |s: &mut State| {
+                seed_rest(s, Mode::Light, 3);
+            }),
+            ("machines", |s: &mut State| seed_rest(s, Mode::Light, 4)),
+            ("machines-dark", |s: &mut State| seed_rest(s, Mode::Dark, 4)),
+            ("terminal", |s: &mut State| seed_rest(s, Mode::Light, 5)),
+            ("terminal-dark", |s: &mut State| seed_rest(s, Mode::Dark, 5)),
+            ("tasks", |s: &mut State| seed_rest(s, Mode::Light, 6)),
+            ("tasks-dark", |s: &mut State| seed_rest(s, Mode::Dark, 6)),
+            ("tasks-board", |s: &mut State| seed_rest(s, Mode::Light, 7)),
+            ("dialog-confirm", |s: &mut State| {
+                seed_rest(s, Mode::Light, 8);
+            }),
+            ("dialog-confirm-dark", |s: &mut State| {
+                seed_rest(s, Mode::Dark, 8);
+            }),
+            ("dialog-rename", |s: &mut State| {
+                seed_rest(s, Mode::Light, 9);
             }),
         ],
         setup: Some(setup),
@@ -3499,17 +3653,120 @@ mod tests {
             "/home/grope/delta-api"
         );
         assert!(rt.find("project-block-3").is_some(), "new card paints");
-        // Search palette: query narrows, thread result selects.
+        // Command palette: query narrows, thread result selects.
         click(&mut rt, "search");
-        assert!(rt.find("projects-search").is_some());
-        click(&mut rt, "search-input");
+        assert!(rt.find("palette").is_some());
+        click(&mut rt, "palette-input");
         rt.paste("offline");
         rt.frame(60.0);
-        assert!(rt.find("search-thread-4").is_some());
-        assert!(rt.find("search-project-0").is_none(), "Alpha filtered out");
-        click(&mut rt, "search-thread-4");
+        assert!(rt.find("palette-item-0").is_some());
+        click(&mut rt, "palette-item-0");
         assert_eq!(rt.state.selected, 4);
-        assert!(!rt.state.projects_ui.search_open);
+        assert!(!rt.state.rest.palette_open);
+    }
+
+    #[test]
+    fn rest_palette_find_tasks_dialogs_and_onboarding() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_rest(&mut state, Mode::Light, 6);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        let mut tick = 0.0;
+        let mut click = |rt: &mut Runtime<State>, key: &str| {
+            tick += 0.5;
+            let (x, y) = rt.find(key).expect("click target present");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(tick);
+        };
+        // Palette command by name: sidebar search, type, pick.
+        // (Direct state mutation does not mark the view dirty in
+        // Rune, so surfaces are opened through real controls.)
+        macro_rules! command {
+            ($name:expr) => {{
+                click(&mut rt, "search");
+                click(&mut rt, "palette-input");
+                rt.paste($name);
+                rt.frame(1.0);
+                click(&mut rt, "palette-item-0");
+            }};
+        }
+        rt.frame(0.0);
+        assert!(rt.find("page-tasks").is_some());
+        assert!(rt.find("task-list").is_some());
+        // Board switch, then back to list and open a task.
+        click(&mut rt, "task-view-1");
+        assert!(rt.find("task-board").is_some());
+        click(&mut rt, "task-view-0");
+        click(&mut rt, "task-row-0");
+        assert!(rt.find("task-detail").is_some());
+        click(&mut rt, "task-criterion-2");
+        assert!(rt.state.rest.tasks[0].criteria[2].1);
+        // Delete asks first; cancel keeps the task.
+        click(&mut rt, "task-delete");
+        assert!(rt.find("alert-dialog").is_some());
+        click(&mut rt, "dialog-cancel");
+        assert_eq!(rt.state.rest.tasks.len(), 6);
+        click(&mut rt, "task-back");
+        // Rail home, palette command opens find over the
+        // transcript (query seeded before the opening click).
+        click(&mut rt, "rail-home");
+        seed_transcript(&mut rt.state, Mode::Light, transcript::Slice::Tail);
+        rt.state.rest.find_query = TextEdit::new("compare-and-swap");
+        command!("Find in thread");
+        assert!(rt.find("thread-find-bar").is_some());
+        assert!(rt.find("thread-find-result-2").is_some());
+        click(&mut rt, "thread-find-next");
+        assert_eq!(rt.state.rest.find_index, 1);
+        click(&mut rt, "thread-find-close");
+        assert!(!rt.state.rest.find_open);
+        // Machine menu -> machines page -> rename seeded machine.
+        click(&mut rt, "machine");
+        assert!(rt.find("machine-menu").is_some());
+        click(&mut rt, "machine-manage");
+        assert!(rt.find("page-machines").is_some());
+        click(&mut rt, "machine-rename-1");
+        rt.state.rest.machine_name = TextEdit::new("Studio Mac Pro");
+        click(&mut rt, "machine-name-save");
+        assert_eq!(rt.state.rest.machines[1].name, "Studio Mac Pro");
+        assert!(
+            rt.state
+                .rest
+                .intents
+                .iter()
+                .any(|i| i.starts_with("machines.rename"))
+        );
+        // Onboarding hero -> agents -> projects -> prefs -> done,
+        // entered via the palette's Replay welcome command.
+        click(&mut rt, "rail-home");
+        command!("Replay welcome");
+        assert!(rt.find("onboarding").is_some());
+        click(&mut rt, "onboarding-start");
+        assert_eq!(rt.state.rest.onboard, Some(1));
+        click(&mut rt, "onboarding-continue");
+        assert_eq!(rt.state.rest.onboard, Some(2));
+        click(&mut rt, "onboarding-continue");
+        assert_eq!(rt.state.rest.onboard, Some(3));
+        click(&mut rt, "onboarding-continue");
+        assert_eq!(rt.state.rest.onboard, None);
+        assert!(rt.state.new_chat);
+        // Inline rename via palette command commits locally and
+        // records the daemon-shaped intent.
+        rt.state.new_chat = false;
+        command!("Rename thread");
+        rt.state.rest.rename_input = TextEdit::new("Renamed thread");
+        click(&mut rt, "thread-rename-commit");
+        assert_eq!(selected_title(&rt.state), "Renamed thread");
+        assert!(
+            rt.state
+                .rest
+                .intents
+                .iter()
+                .any(|i| i.starts_with("threads.rename"))
+        );
     }
 
     #[test]

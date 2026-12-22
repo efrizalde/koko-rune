@@ -1,0 +1,3125 @@
+//! R4 rest surfaces. Recorded from v1 `b482d8f` source
+//! (rust-anything judge; no v1 reference PNG exists for these
+//! surfaces yet, so geometry/tokens/copy are transcribed from
+//! the v1 files named below and the seeded snaps are judged
+//! visually — no Δ8 number is claimed):
+//!
+//! Palette (`nav/Palette.tsx`): 672 dialog, search shell 36
+//! pad 10, 15px field, placeholder "Search threads, notes,
+//! tasks, projects, and commands"; status segmented
+//! Active/Archived/All (`nav/paletteTabs.ts`) + machine chip
+//! with ⌃M / ⌃Tab caps; list max-height 384 pad 6, group header
+//! 12/500 pad-left 12, rows min-height 28 radius 10 pad
+//! 10/6 (Threads 10/8), 20 icon slot, meta trailing.
+//! Find in thread (`find/FindBar.tsx`): 440 card at the
+//! transcript's top trailing corner (top 8, right 16),
+//! radius 12 pad 4/6/4/4; search field 220, count min-width
+//! 72 at 12 secondary, prev/next/close; From/To 11 tertiary
+//! labels + 104 mono date fields; result rows pad 5/8
+//! radius 8, role 11/500 + date 11, snippet 12/16 truncate.
+//! Onboarding (`onboarding/{Welcome,Hero,flow,Grid,Cta}.tsx`):
+//! window layer, flat canvas `#f3f3f4`/`#0b0b0c`, dot grid
+//! 24; hero mark 64, headline clamp(40, 6.4vw, 76),
+//! subline 17/25.5 width 500, CTA pill 44 pad 22/18 15/600,
+//! ghost "Connect to another machine", "Press Enter to
+//! start" at bottom 28; progress "Agents · 1 of 3" + three
+//! 28x4 segments top-right; scenes hero/agents/projects/
+//! prefs in that order.
+//! Machines (`settings/Machines.tsx`,
+//! `sidebar/MachineFilter.tsx`): "Use all your computers
+//! from one window", "Turn on the Koko network to find your
+//! other computers.", machine cards with status, Rename /
+//! Remove / Add a machine; sidebar machine row opens the
+//! filter menu (This computer / All machines).
+//! Terminal (`terminal/Terminal.tsx`): dock pane, tab strip
+//! min-height 36 pad 6/4, new/history/agent-CLI/close
+//! trailing; mono 12, row 16.2 (1.35), text starts 24 from
+//! the dock edge; RPC `terminals.list/create/close/input/
+//! resize/subscribe/history.list`.
+//! Tasks (`tasks/{TasksPage,TasksSidebar,Header,TaskList}.tsx`,
+//! `shared/state/tasksModel.ts`): sidebar header 48 pad
+//! 16/10 "Tasks" 15/600 + new, search pad 10, filter rows
+//! 30 radius 7 gap 9 pad 8 (All tasks/Inbox/Running/Needs
+//! review/Recently done/Global, then Projects heading 42);
+//! content header filter label 13/500 + List/Board segmented
+//! and Display; group header 40/50 pad-left 30, label 13 +
+//! count; task rows 40 pad 8/20, status glyph slot 26,
+//! title 13, project+time right block 132; hints bar 36.
+//! Statuses Inbox/To do/Running/Needs review/Done/Canceled,
+//! list order running, needs_review, todo, inbox, done,
+//! canceled; priorities No priority/Urgent/High/Medium/Low.
+//! Dialogs (`kit/AlertDialog.tsx`, `dialogs/Dialogs.tsx`):
+//! 512 card radius 22, scrim rgba(0,0,0,0.6), header pad
+//! 16/16/8 gap 6, title 18/600, description 14, footer
+//! right gap 8 pad 12/16, large buttons. Thread/project
+//! rename is inline in v1 (`sidebar/rename*.ts`), so rename
+//! edits the sidebar row in place, not a dialog.
+//!
+//! Honesty: seeded tasks/machines/terminal lines exist only
+//! in `--snap` scenes (`seed_scene`); live, tasks start empty
+//! (v1 empty state), machines list only this computer, and
+//! the terminal records `terminals.*` intents without faking
+//! shell output. Every action that would call the daemon
+//! records its daemon-shaped intent in `intents`; no daemon
+//! write is claimed. Keyboard entry (⌘K palette, ⌘F find,
+//! F2 rename) is owed — Rune key handling is not wired in
+//! this app yet, so entry points are the visible controls
+//! and palette commands.
+
+use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input};
+
+use crate::{
+    ARCHIVE, ARROW_R, CHECK, CHEV_D, EDIT, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP, LOGO, MARK,
+    PANEL_R, PLUS, SEARCH, State, TASKS, Tokens, X, font, glyph, hue, label, reconnect,
+};
+
+static TERM: Icon = glyph(
+    "terminal",
+    r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static CHEV_U: Icon = glyph(
+    "chevron-up",
+    r#"<path d="m5.5 14.5 6.5-6.5 6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static CLOCK: Icon = glyph(
+    "clock",
+    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static MOON: Icon = glyph(
+    "moon",
+    r#"<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
+);
+static PENCIL: Icon = glyph(
+    "pencil",
+    r#"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4.2 1.2L5 16Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m14.5 6.5 3 3" stroke="currentColor" stroke-width="1.7"/>"#,
+);
+static SERVER: Icon = glyph(
+    "server",
+    r#"<rect x="3.5" y="4" width="17" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="3.5" y="13" width="17" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="7" cy="7.5" r="1" fill="currentColor"/><circle cx="7" cy="16.5" r="1" fill="currentColor"/>"#,
+);
+static CIRCLE: Icon = glyph(
+    "circle",
+    r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+);
+static HALF: Icon = glyph(
+    "circle-half",
+    r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/>"#,
+);
+static EYE: Icon = glyph(
+    "eye",
+    r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+);
+
+/// Which rest page replaces sidebar+content in the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Page {
+    #[default]
+    Home,
+    Tasks,
+    Machines,
+}
+
+/// Palette status tab (v1 `PALETTE_STATUS_TABS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaletteTab {
+    #[default]
+    Active,
+    Archived,
+    All,
+}
+
+/// Task status (v1 `TaskStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    Inbox,
+    Todo,
+    Running,
+    NeedsReview,
+    Done,
+    Canceled,
+}
+
+impl TaskStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Inbox => "Inbox",
+            Self::Todo => "To do",
+            Self::Running => "Running",
+            Self::NeedsReview => "Needs review",
+            Self::Done => "Done",
+            Self::Canceled => "Canceled",
+        }
+    }
+
+    /// v1 `LIST_STATUS_ORDER`.
+    const ORDER: [Self; 6] = [
+        Self::Running,
+        Self::NeedsReview,
+        Self::Todo,
+        Self::Inbox,
+        Self::Done,
+        Self::Canceled,
+    ];
+
+    /// Next user-settable status (v1 `USER_STATUSES` cycle).
+    const fn next_user(self) -> Self {
+        match self {
+            Self::Inbox => Self::Todo,
+            Self::Todo => Self::Done,
+            Self::Done => Self::Canceled,
+            _ => Self::Inbox,
+        }
+    }
+}
+
+/// One task row. Seeded in scenes; live list starts empty
+/// until the tasks RPC slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub key: String,
+    pub title: String,
+    pub status: TaskStatus,
+    /// 0 none, 1 urgent, 2 high, 3 medium, 4 low (v1).
+    pub priority: usize,
+    pub project: String,
+    pub when: String,
+    pub body: String,
+    pub criteria: Vec<(String, bool)>,
+}
+
+/// Tasks sidebar filter (v1 `TaskFilter` head rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskFilter {
+    #[default]
+    All,
+    Inbox,
+    Running,
+    NeedsReview,
+    Done,
+    Global,
+}
+
+impl TaskFilter {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All tasks",
+            Self::Inbox => "Inbox",
+            Self::Running => "Running",
+            Self::NeedsReview => "Needs review",
+            Self::Done => "Recently done",
+            Self::Global => "Global",
+        }
+    }
+
+    fn matches(self, task: &Task) -> bool {
+        match self {
+            Self::All => true,
+            Self::Inbox => task.status == TaskStatus::Inbox,
+            Self::Running => task.status == TaskStatus::Running,
+            Self::NeedsReview => task.status == TaskStatus::NeedsReview,
+            Self::Done => task.status == TaskStatus::Done,
+            Self::Global => task.project == "Global",
+        }
+    }
+}
+
+/// Tasks content layout (v1 `prefs.view`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskView {
+    #[default]
+    List,
+    Board,
+}
+
+/// One machine card. Live: only this computer; scenes seed a
+/// second, offline machine so the card states paint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Machine {
+    pub name: String,
+    pub detail: String,
+    pub online: bool,
+    pub local: bool,
+}
+
+/// Modal dialog kinds (v1 `dialogs/Dialogs.tsx` subset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dialog {
+    /// Confirm a destructive/settling action; `intent` is the
+    /// daemon-shaped call recorded on confirm.
+    Confirm {
+        title: String,
+        desc: String,
+        action: String,
+        intent: String,
+        /// Task index to drop locally on confirm, if any.
+        drop_task: Option<usize>,
+        /// Machine index to drop locally on confirm, if any.
+        drop_machine: Option<usize>,
+    },
+    /// Add a machine by code (`environments/Dialogs.tsx`).
+    AddMachine,
+    /// Snooze the selected thread (`dialogs/Snooze.tsx`).
+    Snooze,
+}
+
+/// R4 rest state, owned by `State`.
+#[derive(Debug)]
+pub struct Rest {
+    pub page: Page,
+    pub palette_open: bool,
+    pub palette_query: TextEdit,
+    pub palette_tab: PaletteTab,
+    pub machine_menu_open: bool,
+    pub find_open: bool,
+    pub find_query: TextEdit,
+    pub find_from: TextEdit,
+    pub find_to: TextEdit,
+    pub find_index: usize,
+    /// Onboarding scene 0 hero, 1 agents, 2 projects, 3 prefs.
+    pub onboard: Option<usize>,
+    pub onboard_agent: usize,
+    pub onboard_projects: Vec<bool>,
+    pub onboard_permission: usize,
+    pub machines: Vec<Machine>,
+    pub renaming_machine: Option<usize>,
+    pub machine_name: TextEdit,
+    pub terminal_open: bool,
+    pub term_tabs: Vec<String>,
+    pub term_active: usize,
+    pub term_lines: Vec<String>,
+    pub term_input: TextEdit,
+    pub term_history_open: bool,
+    pub tasks: Vec<Task>,
+    pub task_filter: TaskFilter,
+    pub task_query: TextEdit,
+    pub task_view: TaskView,
+    pub task_open: Option<usize>,
+    pub task_quick_open: bool,
+    pub task_quick: TextEdit,
+    pub task_display_open: bool,
+    pub task_show_done: bool,
+    pub dialog: Option<Dialog>,
+    pub dialog_input: TextEdit,
+    /// Flat thread index being renamed inline (v1 F2 row).
+    pub rename_thread: Option<usize>,
+    pub rename_input: TextEdit,
+    /// Daemon-shaped intents recorded, in order. No daemon
+    /// write is claimed for any of these.
+    pub intents: Vec<String>,
+}
+
+impl Default for Rest {
+    fn default() -> Self {
+        Self {
+            page: Page::Home,
+            palette_open: false,
+            palette_query: TextEdit::default(),
+            palette_tab: PaletteTab::Active,
+            machine_menu_open: false,
+            find_open: false,
+            find_query: TextEdit::default(),
+            find_from: TextEdit::default(),
+            find_to: TextEdit::default(),
+            find_index: 0,
+            onboard: None,
+            onboard_agent: 1,
+            onboard_projects: vec![true, true, false],
+            onboard_permission: 0,
+            machines: vec![Machine {
+                name: "This computer".to_owned(),
+                detail: "Running Koko".to_owned(),
+                online: true,
+                local: true,
+            }],
+            renaming_machine: None,
+            machine_name: TextEdit::default(),
+            terminal_open: false,
+            term_tabs: vec!["zsh".to_owned()],
+            term_active: 0,
+            term_lines: Vec::new(),
+            term_input: TextEdit::default(),
+            term_history_open: false,
+            tasks: Vec::new(),
+            task_filter: TaskFilter::All,
+            task_query: TextEdit::default(),
+            task_view: TaskView::List,
+            task_open: None,
+            task_quick_open: false,
+            task_quick: TextEdit::default(),
+            task_display_open: false,
+            task_show_done: true,
+            dialog: None,
+            dialog_input: TextEdit::default(),
+            rename_thread: None,
+            rename_input: TextEdit::default(),
+            intents: Vec::new(),
+        }
+    }
+}
+
+impl Rest {
+    fn intent(&mut self, call: String) {
+        self.intents.push(call);
+    }
+
+    /// Seeded scene data, clearly scene-only: tasks across the
+    /// v1 statuses, a second offline machine, a shell session.
+    pub fn seed_scene(&mut self) {
+        let task = |key: &str,
+                    title: &str,
+                    status: TaskStatus,
+                    priority: usize,
+                    project: &str,
+                    when: &str| Task {
+            key: key.to_owned(),
+            title: title.to_owned(),
+            status,
+            priority,
+            project: project.to_owned(),
+            when: when.to_owned(),
+            body: String::new(),
+            criteria: Vec::new(),
+        };
+        self.tasks = vec![
+            task(
+                "ALP-14",
+                "Backfill rollout order for the nullable column",
+                TaskStatus::Running,
+                2,
+                "Alpha Service",
+                "12m",
+            ),
+            task(
+                "ALP-13",
+                "Review the webhook retry diff",
+                TaskStatus::NeedsReview,
+                1,
+                "Alpha Service",
+                "1h",
+            ),
+            task(
+                "BET-7",
+                "Offline queue drains twice after rotation",
+                TaskStatus::Todo,
+                2,
+                "Beta Mobile",
+                "3h",
+            ),
+            task(
+                "BET-6",
+                "Photo picker crash on large libraries",
+                TaskStatus::Todo,
+                3,
+                "Beta Mobile",
+                "5h",
+            ),
+            task(
+                "GAM-3",
+                "Spike: on-device summarization budget",
+                TaskStatus::Inbox,
+                0,
+                "Gamma Experiments",
+                "1d",
+            ),
+            task(
+                "ALP-11",
+                "Pin the p99 dashboard link in the runbook",
+                TaskStatus::Done,
+                4,
+                "Alpha Service",
+                "2d",
+            ),
+        ];
+        if let Some(first) = self.tasks.first_mut() {
+            first.body = "Start with the nullable column, then the compare-and-swap, and only then the backfill, so every step can be rolled back on its own.".to_owned();
+            first.criteria = vec![
+                ("Nullable column ships behind the flag".to_owned(), true),
+                (
+                    "Compare-and-swap lands with the regression test".to_owned(),
+                    true,
+                ),
+                ("Backfill runs in batches of 5k".to_owned(), false),
+            ];
+        }
+        self.machines.push(Machine {
+            name: "Studio Mac".to_owned(),
+            detail: "Offline · last seen 2h ago".to_owned(),
+            online: false,
+            local: false,
+        });
+        self.term_lines = vec![
+            "grope@this-computer alpha-service % git status --short".to_owned(),
+            " M src/payments/webhook.rs".to_owned(),
+            " M tests/webhook_retry.rs".to_owned(),
+            "grope@this-computer alpha-service % cargo test webhook".to_owned(),
+            "running 14 tests".to_owned(),
+            "test result: ok. 14 passed; 0 failed; finished in 1.82s".to_owned(),
+        ];
+    }
+}
+
+/// Small secondary button (v1 kit Button sm).
+fn button(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .px(12.0)
+        .radius(7.0)
+        .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
+        .hover(t.wash(0.09))
+        .press_fill(t.wash(0.12))
+        .on_press(on_press)
+        .child(label(text, 13.0, 500.0, t.text))
+}
+
+/// Primary button (v1 kit Button primary: ink fill).
+fn primary(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(32.0)
+        .items_center()
+        .px(14.0)
+        .radius(8.0)
+        .fill(t.text)
+        .hover(t.dim(0.85))
+        .on_press(on_press)
+        .child(label(text, 13.5, 500.0, t.composer))
+}
+
+/// Ghost button (v1 kit Button ghost).
+fn ghost(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .px(10.0)
+        .radius(7.0)
+        .hover(t.wash(0.05))
+        .on_press(on_press)
+        .child(label(text, 13.0, 400.0, t.dim(0.8)))
+}
+
+/// 24px icon button, glyph 15 (kit sm).
+fn icon_btn(
+    key: &str,
+    glyph: &'static Icon,
+    name: &str,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .hover(t.wash(0.05))
+        .press_fill(t.wash(0.08))
+        .on_press(on_press)
+        .child(icon(glyph, 15.0).color(t.dim(0.75)))
+}
+
+/// Keyboard cap (v1 kit Kbd): 18 tall, radius 5, 11px.
+fn kbd(keys: &[&str], t: Tokens) -> El {
+    let mut row_ = row().items_center().gap(3.0);
+    for key in keys {
+        row_ = row_.child(
+            el().h(18.0)
+                .px(5.0)
+                .center()
+                .radius(5.0)
+                .fill(t.wash(0.05))
+                .border(1.0, t.wash(0.10))
+                .child(label(key, 11.0, 500.0, t.dim(0.65))),
+        );
+    }
+    row_
+}
+
+/// Segmented control (v1 kit Segmented sm, neutral).
+fn segmented(
+    key: &str,
+    options: &[&str],
+    active: usize,
+    t: Tokens,
+    pick: fn(&mut State, usize),
+) -> El {
+    let mut row_ = row()
+        .key(key.to_owned())
+        .h(26.0)
+        .items_center()
+        .gap(2.0)
+        .padding(2.0)
+        .radius(8.0)
+        .fill(t.wash(0.05));
+    for (i, name) in options.iter().enumerate() {
+        let on = i == active;
+        row_ = row_.child(
+            row()
+                .key(format!("{key}-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .a11y_selected(on)
+                .h(22.0)
+                .items_center()
+                .px(9.0)
+                .radius(6.0)
+                .fill(if on { t.composer } else { Color::TRANSPARENT })
+                .shadow(if on { 1.0 } else { 0.0 }, 3.0, Color::BLACK.alpha(0.10))
+                .hover(t.wash(0.04))
+                .on_press(move |s: &mut State| pick(s, i))
+                .child(label(
+                    name,
+                    12.5,
+                    if on { 500.0 } else { 400.0 },
+                    if on { t.text } else { t.dim(0.65) },
+                )),
+        );
+    }
+    row_
+}
+
+/// One palette row: group, label, meta, action kind.
+struct PaletteItem {
+    group: &'static str,
+    label: String,
+    meta: String,
+    glyph: &'static Icon,
+    color: u32,
+    action: PaletteAction,
+}
+
+#[derive(Clone, Copy)]
+enum PaletteAction {
+    NewChat,
+    OpenTasks,
+    NewTask,
+    ToggleDock,
+    OpenTerminal,
+    FindInThread,
+    RenameThread,
+    ArchiveThread,
+    SnoozeThread,
+    OpenSettings,
+    OpenMachines,
+    ReplayWelcome,
+    Thread(usize),
+    Project(usize),
+    Task(usize),
+}
+
+fn palette_items(s: &State) -> Vec<PaletteItem> {
+    let q = s.rest.palette_query.text.trim().to_lowercase();
+    let hits = |text: &str| q.is_empty() || text.to_lowercase().contains(&q);
+    let mut items = Vec::new();
+    let suggested: [(&str, &str, &'static Icon, u32, PaletteAction); 12] = [
+        (
+            "New thread",
+            "⌘N",
+            &EDIT,
+            0x00E5_6B9A,
+            PaletteAction::NewChat,
+        ),
+        (
+            "Find in thread",
+            "⌘F",
+            &SEARCH,
+            0x00B4_7A2B,
+            PaletteAction::FindInThread,
+        ),
+        (
+            "Toggle right sidebar",
+            "⌘J",
+            &PANEL_R,
+            0x0022_9E6B,
+            PaletteAction::ToggleDock,
+        ),
+        (
+            "Open terminal",
+            "",
+            &TERM,
+            0x002E_8B8B,
+            PaletteAction::OpenTerminal,
+        ),
+        (
+            "Rename thread",
+            "F2",
+            &PENCIL,
+            0x003B_82F6,
+            PaletteAction::RenameThread,
+        ),
+        (
+            "Snooze thread…",
+            "",
+            &CLOCK,
+            0x00E8_8A2B,
+            PaletteAction::SnoozeThread,
+        ),
+        (
+            "Archive thread…",
+            "",
+            &ARCHIVE,
+            0x005B_8DEF,
+            PaletteAction::ArchiveThread,
+        ),
+        (
+            "Open Tasks",
+            "",
+            &TASKS,
+            0x0022_9E6B,
+            PaletteAction::OpenTasks,
+        ),
+        ("New task", "", &PLUS, 0x0022_9E6B, PaletteAction::NewTask),
+        (
+            "Machines",
+            "",
+            &SERVER,
+            0x002E_8B8B,
+            PaletteAction::OpenMachines,
+        ),
+        (
+            "Settings",
+            "",
+            &GEAR,
+            0x003B_82F6,
+            PaletteAction::OpenSettings,
+        ),
+        (
+            "Replay welcome",
+            "",
+            &FEATHER,
+            0x00E8_8A2B,
+            PaletteAction::ReplayWelcome,
+        ),
+    ];
+    for (name, meta, glyph, color, action) in suggested {
+        if hits(name) {
+            items.push(PaletteItem {
+                group: "Suggested",
+                label: name.to_owned(),
+                meta: meta.to_owned(),
+                glyph,
+                color,
+                action,
+            });
+        }
+    }
+    if s.rest.palette_tab != PaletteTab::Archived {
+        let mut idx = 0;
+        for p in &s.projects {
+            for th in &p.threads {
+                if hits(&th.title) {
+                    items.push(PaletteItem {
+                        group: "Threads",
+                        label: th.title.clone(),
+                        meta: p.name.clone(),
+                        glyph: &MARK,
+                        color: 0x00D9_7757,
+                        action: PaletteAction::Thread(idx),
+                    });
+                }
+                idx += 1;
+            }
+        }
+        for th in &s.recents {
+            if hits(&th.title) {
+                items.push(PaletteItem {
+                    group: "Threads",
+                    label: th.title.clone(),
+                    meta: "Recents".to_owned(),
+                    glyph: &MARK,
+                    color: 0x00D9_7757,
+                    action: PaletteAction::Thread(idx),
+                });
+            }
+            idx += 1;
+        }
+    }
+    for (i, task) in s.rest.tasks.iter().enumerate() {
+        if hits(&task.title) {
+            items.push(PaletteItem {
+                group: "Tasks",
+                label: task.title.clone(),
+                meta: task.key.clone(),
+                glyph: &TASKS,
+                color: 0x0022_9E6B,
+                action: PaletteAction::Task(i),
+            });
+        }
+    }
+    for (i, p) in s.projects.iter().enumerate() {
+        if hits(&p.name) {
+            items.push(PaletteItem {
+                group: "Projects",
+                label: p.name.clone(),
+                meta: format!("{} threads", p.threads.len()),
+                glyph: &FOLDER,
+                color: 0x00D9_9A2B,
+                action: PaletteAction::Project(i),
+            });
+        }
+    }
+    items
+}
+
+fn run_palette(s: &mut State, action: PaletteAction) {
+    s.rest.palette_open = false;
+    s.rest.palette_query = TextEdit::default();
+    match action {
+        PaletteAction::NewChat => {
+            s.rest.page = Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.new_chat = true;
+            s.transcript.clear();
+        }
+        PaletteAction::OpenTasks => {
+            s.rest.page = Page::Tasks;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+        }
+        PaletteAction::NewTask => {
+            s.rest.page = Page::Tasks;
+            s.rest.task_quick_open = true;
+        }
+        PaletteAction::ToggleDock => s.dock.toggle(),
+        PaletteAction::OpenTerminal => {
+            s.rest.terminal_open = true;
+            s.rest.intent("terminals.list { thread_id }".to_owned());
+        }
+        PaletteAction::FindInThread => {
+            s.rest.page = Page::Home;
+            s.rest.find_open = true;
+        }
+        PaletteAction::RenameThread => {
+            let title = crate::selected_title(s).to_owned();
+            s.rest.rename_thread = Some(s.selected);
+            s.rest.rename_input = TextEdit::new(&title);
+        }
+        PaletteAction::ArchiveThread => {
+            let title = crate::selected_title(s).to_owned();
+            s.rest.dialog = Some(Dialog::Confirm {
+                title: "Archive this thread?".to_owned(),
+                desc: format!(
+                    "“{title}” moves to Archived. Its worktree stays until cleanup removes it."
+                ),
+                action: "Archive".to_owned(),
+                intent: "threads.archive { thread_id }".to_owned(),
+                drop_task: None,
+                drop_machine: None,
+            });
+        }
+        PaletteAction::SnoozeThread => s.rest.dialog = Some(Dialog::Snooze),
+        PaletteAction::OpenSettings => {
+            s.settings.open = true;
+            s.settings.schedules_open = false;
+        }
+        PaletteAction::OpenMachines => {
+            s.rest.page = Page::Machines;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+        }
+        PaletteAction::ReplayWelcome => s.rest.onboard = Some(0),
+        PaletteAction::Thread(idx) => {
+            s.rest.page = Page::Home;
+            s.selected = idx;
+            s.new_chat = false;
+            s.request_open();
+        }
+        PaletteAction::Project(pi) => {
+            s.rest.page = Page::Home;
+            if let Some(p) = s.projects.get_mut(pi) {
+                p.collapsed = false;
+            }
+            let first: usize = s.projects[..pi].iter().map(|p| p.threads.len()).sum();
+            if s.projects.get(pi).is_some_and(|p| !p.threads.is_empty()) {
+                s.selected = first;
+                s.new_chat = false;
+                s.request_open();
+            }
+        }
+        PaletteAction::Task(i) => {
+            s.rest.page = Page::Tasks;
+            s.rest.task_open = Some(i);
+        }
+    }
+}
+
+/// Search palette (v1 `nav/Palette.tsx`), 672 wide.
+fn palette(s: &State, t: Tokens) -> El {
+    let items = palette_items(s);
+    let tab = match s.rest.palette_tab {
+        PaletteTab::Active => 0,
+        PaletteTab::Archived => 1,
+        PaletteTab::All => 2,
+    };
+    let mut list = col().key("palette-list").px(6.0).pb(6.0);
+    if items.is_empty() {
+        list = list.child(col().items_center().py(40.0).child(label(
+            if s.rest.palette_tab == PaletteTab::Archived {
+                "No archived threads."
+            } else {
+                "No matches. Try a thread title or a project name."
+            },
+            13.5,
+            400.0,
+            t.dim(0.6),
+        )));
+    }
+    let mut group = "";
+    for (i, item) in items.iter().enumerate() {
+        if item.group != group {
+            if !group.is_empty() {
+                list = list.child(el().h(1.0).mx(8.0).my(5.0).fill(t.wash(0.09)));
+            }
+            group = item.group;
+            list = list.child(
+                label(group, 12.0, 500.0, t.dim(0.62))
+                    .pl(12.0)
+                    .pt(if i == 0 { 0.0 } else { 6.0 })
+                    .pb(6.0),
+            );
+        }
+        let action = item.action;
+        let thread_row = item.group == "Threads";
+        list = list.child(
+            row()
+                .key(format!("palette-item-{i}"))
+                .role("option")
+                .label(item.label.clone())
+                .a11y_selected(i == 0)
+                .min_h(28.0)
+                .items_center()
+                .gap(8.0)
+                .px(10.0)
+                .py(if thread_row { 8.0 } else { 6.0 })
+                .radius(10.0)
+                .fill(if i == 0 {
+                    t.wash(0.055)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.045))
+                .press_fill(t.wash(0.08))
+                .on_press(move |s: &mut State| run_palette(s, action))
+                .child(
+                    el().size(20.0, 20.0)
+                        .center()
+                        .child(icon(item.glyph, 15.0).color(hue(item.color))),
+                )
+                .child(
+                    label(&item.label, 14.0, 400.0, t.text)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(label(&item.meta, 12.0, 400.0, t.dim(0.55)).truncate()),
+        );
+    }
+    let panel = col()
+        .key("palette")
+        .w(672.0)
+        .radius(16.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(6.0, 32.0, Color::BLACK.alpha(0.18))
+        .clip_rounded(16.0)
+        .child(
+            col().px(10.0).py(6.0).child(
+                row()
+                    .h(36.0)
+                    .items_center()
+                    .gap(8.0)
+                    .px(10.0)
+                    .radius(9.0)
+                    .fill(t.popover_field)
+                    .child(icon(&SEARCH, 16.0).color(t.dim(0.55)))
+                    .child(
+                        text_input(&s.rest.palette_query, font(15.0, 400.0))
+                            .single_line()
+                            .key("palette-input")
+                            .label("Search the palette")
+                            .color(t.text)
+                            .placeholder(
+                                "Search threads, notes, tasks, projects, and commands",
+                                t.dim(0.4),
+                            )
+                            .on_edit(|s: &mut State| &mut s.rest.palette_query)
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(icon_btn(
+                        "palette-close",
+                        &X,
+                        "Close palette",
+                        t,
+                        |s: &mut State| {
+                            s.rest.palette_open = false;
+                            s.rest.palette_query = TextEdit::default();
+                        },
+                    )),
+            ),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .px(16.0)
+                .pb(8.0)
+                .child(segmented(
+                    "palette-status-tabs",
+                    &["Active", "Archived", "All"],
+                    tab,
+                    t,
+                    |s: &mut State, i: usize| {
+                        s.rest.palette_tab = match i {
+                            1 => PaletteTab::Archived,
+                            2 => PaletteTab::All,
+                            _ => PaletteTab::Active,
+                        };
+                    },
+                ))
+                .child(button(
+                    "palette-machine-filter",
+                    "All machines",
+                    t,
+                    |s: &mut State| {
+                        s.rest.machine_menu_open = !s.rest.machine_menu_open;
+                    },
+                ))
+                .child(el().grow(1.0))
+                .child(kbd(&["⌃", "M"], t))
+                .child(kbd(&["⌃", "Tab"], t)),
+        )
+        .child(
+            list.scroll(ScrollSpec::default())
+                .shrink()
+                .min_h(0.0)
+                .max_h(384.0),
+        );
+    col()
+        .key("palette-scrim")
+        .w_full()
+        .h_full()
+        .items_center()
+        .pt(72.0)
+        .fill(Color::BLACK.alpha(0.18))
+        .child(panel)
+        .absolute(0.0, 0.0)
+}
+
+/// One find hit over the open transcript (seeded/live fold).
+struct FindHit {
+    role: &'static str,
+    when: String,
+    snippet: String,
+}
+
+fn find_hits(s: &State) -> Vec<FindHit> {
+    let q = s.rest.find_query.text.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for turn in &s.transcript {
+        for (role, text, when) in [
+            ("You", &turn.user, &turn.user_at),
+            ("Assistant", &turn.assistant, &turn.at),
+        ] {
+            if text.to_lowercase().contains(&q) {
+                let flat: String = text.chars().filter(|c| *c != '\n').collect();
+                hits.push(FindHit {
+                    role,
+                    when: when.clone(),
+                    snippet: flat.chars().take(110).collect(),
+                });
+            }
+        }
+    }
+    hits
+}
+
+/// Find in thread (v1 `find/FindBar.tsx`), 440 top-trailing.
+fn find_bar(s: &State, t: Tokens) -> El {
+    let hits = find_hits(s);
+    let count = if s.rest.find_query.text.trim().is_empty() {
+        String::new()
+    } else if hits.is_empty() {
+        "No results".to_owned()
+    } else {
+        format!(
+            "{} of {}",
+            s.rest.find_index.min(hits.len() - 1) + 1,
+            hits.len()
+        )
+    };
+    let date_field =
+        |key: &str, name: &str, edit: &TextEdit, pick: fn(&mut State) -> &mut TextEdit| {
+            row()
+                .key(key.to_owned())
+                .w(104.0)
+                .h(26.0)
+                .items_center()
+                .px(8.0)
+                .radius(7.0)
+                .fill(t.popover_field)
+                .border(1.0, t.wash(0.08))
+                .child(
+                    text_input(edit, font(12.0, 400.0).mono())
+                        .single_line()
+                        .key(format!("{key}-input"))
+                        .label(name.to_owned())
+                        .color(t.text)
+                        .placeholder("YYYY-MM-DD", t.dim(0.4))
+                        .on_edit(pick)
+                        .grow(1.0)
+                        .shrink(),
+                )
+        };
+    let mut panel = col()
+        .key("thread-find-bar")
+        .w(440.0)
+        .gap(4.0)
+        .pt(4.0)
+        .pb(4.0)
+        .pl(6.0)
+        .pr(4.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(2.0, 12.0, Color::BLACK.alpha(0.12))
+        .child(
+            row()
+                .h(32.0)
+                .items_center()
+                .gap(4.0)
+                .child(
+                    row()
+                        .w(220.0)
+                        .h(30.0)
+                        .items_center()
+                        .gap(6.0)
+                        .px(8.0)
+                        .radius(8.0)
+                        .fill(t.popover_field)
+                        .child(icon(&SEARCH, 14.0).color(t.dim(0.55)))
+                        .child(
+                            text_input(&s.rest.find_query, font(13.5, 400.0))
+                                .single_line()
+                                .key("thread-find-field")
+                                .label("Find in thread")
+                                .color(t.text)
+                                .placeholder("Find", t.dim(0.4))
+                                .on_edit(|s: &mut State| &mut s.rest.find_query)
+                                .grow(1.0)
+                                .shrink(),
+                        ),
+                )
+                .child(
+                    label(&count, 12.0, 400.0, t.dim(0.6))
+                        .key("thread-find-count")
+                        .pl(4.0)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(icon_btn(
+                    "thread-find-previous",
+                    &CHEV_U,
+                    "Previous match",
+                    t,
+                    |s: &mut State| {
+                        let n = find_hits(s).len();
+                        if n > 0 {
+                            s.rest.find_index = (s.rest.find_index + n - 1) % n;
+                        }
+                    },
+                ))
+                .child(icon_btn(
+                    "thread-find-next",
+                    &CHEV_D,
+                    "Next match",
+                    t,
+                    |s: &mut State| {
+                        let n = find_hits(s).len();
+                        if n > 0 {
+                            s.rest.find_index = (s.rest.find_index + 1) % n;
+                        }
+                    },
+                ))
+                .child(icon_btn(
+                    "thread-find-close",
+                    &X,
+                    "Close find",
+                    t,
+                    |s: &mut State| {
+                        s.rest.find_open = false;
+                    },
+                )),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .pl(2.0)
+                .child(label("From", 11.0, 400.0, t.dim(0.5)))
+                .child(date_field(
+                    "thread-find-from",
+                    "Find from date",
+                    &s.rest.find_from,
+                    |s: &mut State| &mut s.rest.find_from,
+                ))
+                .child(label("To", 11.0, 400.0, t.dim(0.5)))
+                .child(date_field(
+                    "thread-find-to",
+                    "Find to date",
+                    &s.rest.find_to,
+                    |s: &mut State| &mut s.rest.find_to,
+                ))
+                .child(if hits.is_empty() {
+                    el().size(0.0, 0.0)
+                } else {
+                    label(
+                        &format!("Showing {} of {}", hits.len(), hits.len()),
+                        11.0,
+                        400.0,
+                        t.dim(0.5),
+                    )
+                    .truncate()
+                }),
+        );
+    if !hits.is_empty() {
+        let mut results = col().key("thread-find-results").max_h(320.0).pr(2.0);
+        for (i, hit) in hits.iter().enumerate() {
+            let active = i == s.rest.find_index.min(hits.len() - 1);
+            results = results.child(
+                col()
+                    .key(format!("thread-find-result-{i}"))
+                    .role("button")
+                    .label(format!("{}: {}", hit.role, hit.snippet))
+                    .gap(1.0)
+                    .py(5.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .fill(if active {
+                        t.wash(0.07)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(t.wash(0.045))
+                    .on_press(move |s: &mut State| {
+                        s.rest.find_index = i;
+                        s.rest
+                            .intent("threads.find { thread_id, query }".to_owned());
+                    })
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .child(label(hit.role, 11.0, 500.0, t.dim(0.65)))
+                            .child(label(&hit.when, 11.0, 400.0, t.dim(0.45))),
+                    )
+                    .child(label(&hit.snippet, 12.0, 400.0, t.text).truncate()),
+            );
+        }
+        panel = panel.child(results.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+    }
+    // Transcript card starts at x=308 (rail 52 + sidebar 256);
+    // v1 anchors right 16 inside it: 1280-8-16-440 = 816.
+    panel.absolute(816.0, 54.0)
+}
+
+/// Onboarding layer (v1 `onboarding/Welcome.tsx`): flat
+/// canvas, dot grid, progress top-right, one scene at a time.
+fn onboarding(s: &State, t: Tokens) -> El {
+    let scene = s.rest.onboard.unwrap_or(0);
+    let canvas = if t.dark {
+        Color::srgb(0x000B_0B0C)
+    } else {
+        Color::srgb(0x00F3_F3F4)
+    };
+    // Dot grid every 48 (v1 24; halved so the element count
+    // stays sane — recorded deviation, docs/r4-rest.md).
+    let mut grid = col().key("onboarding-grid").absolute(24.0, 24.0);
+    for _ in 0..16 {
+        let mut line = row().h(48.0).gap(45.0);
+        for _ in 0..26 {
+            line = line.child(el().size(3.0, 3.0).radius(1.5).fill(t.dim(0.10)));
+        }
+        grid = grid.child(line);
+    }
+    let (step_label, step) = match scene {
+        1 => ("Agents · 1 of 3", 1),
+        2 => ("Projects · 2 of 3", 2),
+        3 => ("Preferences · 3 of 3", 3),
+        _ => ("", 0),
+    };
+    let mut segments = row().gap(4.0);
+    for n in 1..=3 {
+        segments = segments.child(el().size(28.0, 4.0).radius(2.0).fill(if step >= n {
+            t.text
+        } else {
+            t.dim(0.12)
+        }));
+    }
+    let chrome = row()
+        .key("onboarding-chrome")
+        .h(46.0)
+        .items_center()
+        .px(20.0)
+        .child(el().grow(1.0))
+        .child(if scene == 0 {
+            el().size(0.0, 0.0)
+        } else {
+            row()
+                .items_center()
+                .gap(10.0)
+                .child(label(step_label, 12.5, 500.0, t.dim(0.62)))
+                .child(segments)
+        });
+    // Keyed per scene so retained identity does not shift
+    // across the hero/agents/projects/prefs child counts.
+    let body = match scene {
+        1 => onboard_agents(s, t),
+        2 => onboard_projects(s, t),
+        3 => onboard_prefs(s, t),
+        _ => onboard_hero(t),
+    }
+    .key(format!("onboarding-scene-{scene}"));
+    col()
+        .key("onboarding")
+        .w_full()
+        .h_full()
+        .fill(canvas)
+        .child(grid)
+        .child(chrome)
+        .child(body)
+        .absolute(0.0, 0.0)
+}
+
+/// CTA pill (v1 `onboarding/Cta.tsx`): 44 tall, radius 22.
+fn cta(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(44.0)
+        .items_center()
+        .gap(8.0)
+        .pl(22.0)
+        .pr(18.0)
+        .radius(22.0)
+        .fill(t.text)
+        .hover(t.dim(0.85))
+        .press_fill(t.dim(0.75))
+        .on_press(on_press)
+        .child(label(text, 15.0, 600.0, t.composer))
+        .child(icon(&ARROW_R, 15.0).color(t.composer))
+}
+
+fn onboard_hero(t: Tokens) -> El {
+    col()
+        .grow(1.0)
+        .items_center()
+        .justify_center()
+        .pb(33.0)
+        .px(32.0)
+        .child(icon(&LOGO, 64.0).color(t.text))
+        .child(el().h(36.0))
+        .child(label("Start another task while", 76.0, 600.0, t.text).key("onboarding-headline"))
+        .child(label("your agent works.", 76.0, 600.0, t.text))
+        .child(el().h(20.0))
+        .child(
+            col()
+                .w(500.0)
+                .items_center()
+                .child(label(
+                    "Run Claude Code, Codex, OpenCode, Cursor, and Antigravity",
+                    17.0,
+                    400.0,
+                    t.dim(0.62),
+                ))
+                .child(label(
+                    "in parallel. Review changes when you’re ready.",
+                    17.0,
+                    400.0,
+                    t.dim(0.62),
+                )),
+        )
+        .child(el().h(32.0))
+        .child(
+            col()
+                .items_center()
+                .gap(10.0)
+                .child(cta(
+                    "onboarding-start",
+                    "Get started",
+                    t,
+                    |s: &mut State| {
+                        s.rest.onboard = Some(1);
+                    },
+                ))
+                .child(ghost(
+                    "onboarding-connect",
+                    "Connect to another machine",
+                    t,
+                    |s: &mut State| {
+                        s.rest.dialog = Some(Dialog::AddMachine);
+                    },
+                )),
+        )
+        .child(el().h(64.0))
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(label("Press", 12.0, 400.0, t.dim(0.45)))
+                .child(kbd(&["Enter"], t))
+                .child(label("to start", 12.0, 400.0, t.dim(0.45))),
+        )
+}
+
+/// Scene shell for agents/projects/prefs: centred column,
+/// heading, card, Back + Continue row.
+fn onboard_scene(
+    title: &str,
+    desc: &str,
+    card: El,
+    next_label: &str,
+    t: Tokens,
+    next: fn(&mut State),
+) -> El {
+    col()
+        .grow(1.0)
+        .items_center()
+        .justify_center()
+        .pb(24.0)
+        .child(
+            col()
+                .w(560.0)
+                .gap(6.0)
+                .child(label(title, 34.0, 600.0, t.text))
+                .child(label(desc, 15.0, 400.0, t.dim(0.62)).wrap()),
+        )
+        .child(el().h(24.0))
+        .child(card)
+        .child(el().h(24.0))
+        .child(
+            row()
+                .w(560.0)
+                .items_center()
+                .child(ghost("onboarding-back", "Back", t, |s: &mut State| {
+                    if let Some(scene) = s.rest.onboard {
+                        s.rest.onboard = Some(scene.saturating_sub(1));
+                    }
+                }))
+                .child(el().grow(1.0))
+                .child(cta(
+                    "onboarding-continue",
+                    next_label,
+                    t,
+                    move |s: &mut State| {
+                        next(s);
+                    },
+                )),
+        )
+}
+
+fn onboard_card(t: Tokens) -> El {
+    col()
+        .w(560.0)
+        .padding(8.0)
+        .radius(16.0)
+        .fill(t.card)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.08))
+}
+
+fn onboard_agents(s: &State, t: Tokens) -> El {
+    let mut card = onboard_card(t);
+    for (i, name) in crate::AGENTS.iter().enumerate().take(5) {
+        let on = s.rest.onboard_agent == i;
+        card = card.child(
+            row()
+                .key(format!("onboarding-agent-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .a11y_selected(on)
+                .h(48.0)
+                .items_center()
+                .gap(12.0)
+                .px(12.0)
+                .radius(10.0)
+                .fill(if on { t.wash(0.05) } else { Color::TRANSPARENT })
+                .hover(t.wash(0.04))
+                .on_press(move |s: &mut State| s.rest.onboard_agent = i)
+                .child(icon(&MARK, 16.0).color(crate::CLAUDE))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .child(label(name, 14.5, 500.0, t.text))
+                        .child(label(
+                            if i == 1 {
+                                "Default agent"
+                            } else {
+                                "Installed on this computer"
+                            },
+                            12.5,
+                            400.0,
+                            t.dim(0.55),
+                        )),
+                )
+                .child(if on {
+                    icon(&CHECK, 16.0).color(t.text)
+                } else {
+                    el().size(16.0, 16.0)
+                }),
+        );
+    }
+    onboard_scene(
+        "Bring your agents",
+        "Pick the agent new threads start with. Choose it in Settings › General anytime.",
+        card,
+        "Continue",
+        t,
+        |s: &mut State| {
+            s.agent = s.rest.onboard_agent;
+            s.rest.intent(format!(
+                "settings.update {{ default_provider: {} }}",
+                crate::AGENT_KINDS[s.rest.onboard_agent.min(7)]
+            ));
+            s.rest.onboard = Some(2);
+        },
+    )
+}
+
+fn onboard_projects(s: &State, t: Tokens) -> El {
+    let mut card = onboard_card(t);
+    for (i, p) in s.projects.iter().enumerate() {
+        let on = s.rest.onboard_projects.get(i).copied().unwrap_or(false);
+        card = card.child(
+            row()
+                .key(format!("onboarding-project-{i}"))
+                .role("button")
+                .label(p.name.clone())
+                .a11y_selected(on)
+                .h(48.0)
+                .items_center()
+                .gap(12.0)
+                .px(12.0)
+                .radius(10.0)
+                .hover(t.wash(0.04))
+                .on_press(move |s: &mut State| {
+                    if let Some(flag) = s.rest.onboard_projects.get_mut(i) {
+                        *flag = !*flag;
+                    }
+                })
+                .child(
+                    el().size(20.0, 20.0)
+                        .radius(6.0)
+                        .center()
+                        .fill(if on { t.text } else { Color::TRANSPARENT })
+                        .border(1.0, t.wash(0.18))
+                        .child(if on {
+                            icon(&CHECK, 13.0).color(t.composer)
+                        } else {
+                            el().size(13.0, 13.0)
+                        }),
+                )
+                .child(icon(&FOLDER, 16.0).color(hue(0x00D9_9A2B)))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .child(label(&p.name, 14.5, 500.0, t.text))
+                        .child(label(
+                            &format!("{} threads", p.threads.len()),
+                            12.5,
+                            400.0,
+                            t.dim(0.55),
+                        )),
+                ),
+        );
+    }
+    onboard_scene(
+        "Pick the projects to bring in.",
+        "Found in your agents’ chat history. Scan again, or choose a folder to work in.",
+        card,
+        "Continue",
+        t,
+        |s: &mut State| {
+            let picked = s.rest.onboard_projects.iter().filter(|f| **f).count();
+            s.rest
+                .intent(format!("projects.import {{ count: {picked} }}"));
+            s.rest.onboard = Some(3);
+        },
+    )
+}
+
+fn onboard_prefs(s: &State, t: Tokens) -> El {
+    let mut card = onboard_card(t).child(
+        row()
+            .h(48.0)
+            .items_center()
+            .gap(12.0)
+            .px(12.0)
+            .child(icon(&MOON, 16.0).color(hue(0x003B_82F6)))
+            .child(
+                col()
+                    .grow(1.0)
+                    .child(label("Appearance", 14.5, 500.0, t.text))
+                    .child(label(
+                        "You can change these anytime in Settings.",
+                        12.5,
+                        400.0,
+                        t.dim(0.55),
+                    )),
+            )
+            .child(segmented(
+                "onboarding-theme",
+                &["Light", "Dark"],
+                usize::from(t.dark),
+                t,
+                |s: &mut State, i: usize| {
+                    s.mode = if i == 1 {
+                        crate::Mode::Dark
+                    } else {
+                        crate::Mode::Light
+                    };
+                    s.settings.theme = i;
+                },
+            )),
+    );
+    card = card.child(el().h(1.0).mx(12.0).my(4.0).fill(t.wash(0.08)));
+    card = card.child(
+        label(
+            "When an agent wants to change something",
+            12.5,
+            500.0,
+            t.dim(0.55),
+        )
+        .px(12.0)
+        .pt(6.0)
+        .pb(2.0),
+    );
+    for (i, (_, name, desc)) in crate::PERMISSION_MODES.iter().enumerate() {
+        let on = s.rest.onboard_permission == i;
+        card = card.child(
+            row()
+                .key(format!("onboarding-permission-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .a11y_selected(on)
+                .min_h(44.0)
+                .items_center()
+                .gap(12.0)
+                .px(12.0)
+                .py(6.0)
+                .radius(10.0)
+                .fill(if on { t.wash(0.05) } else { Color::TRANSPARENT })
+                .hover(t.wash(0.04))
+                .on_press(move |s: &mut State| s.rest.onboard_permission = i)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .child(label(name, 14.0, 500.0, t.text))
+                        .child(label(desc, 12.5, 400.0, t.dim(0.55)).wrap()),
+                )
+                .child(if on {
+                    icon(&CHECK, 16.0).color(t.text)
+                } else {
+                    el().size(16.0, 16.0)
+                }),
+        );
+    }
+    onboard_scene(
+        "Make it yours",
+        "Appearance and defaults. You can change these anytime in Settings.",
+        card,
+        "Start building",
+        t,
+        |s: &mut State| {
+            s.permission = s.rest.onboard_permission;
+            s.rest.intent("onboarding.completed = true".to_owned());
+            s.rest.onboard = None;
+            s.new_chat = true;
+        },
+    )
+}
+
+/// Machines page (v1 `settings/Machines.tsx` copy/geometry
+/// adapted to a card page like Settings).
+pub fn machines_view(s: &State, t: Tokens) -> El {
+    let mut column = col()
+        .key("page-machines")
+        .w(680.0)
+        .pt(26.0)
+        .px(34.0)
+        .pb(40.0)
+        .gap(6.0)
+        .child(label("Machines", 28.0, 600.0, t.text))
+        .child(
+            label(
+                "Your network: the machines you code on, and which ones can run agents for you.",
+                14.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .wrap(),
+        )
+        .child(el().h(18.0))
+        .child(
+            col()
+                .padding(18.0)
+                .gap(4.0)
+                .radius(12.0)
+                .fill(t.card)
+                .border(1.0, t.wash(0.10))
+                .child(label(
+                    "Use all your computers from one window",
+                    15.0,
+                    600.0,
+                    t.text,
+                ))
+                .child(
+                    label(
+                        "Turn on the Koko network to find your other computers.",
+                        13.5,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                )
+                .child(el().h(8.0))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(primary(
+                            "machines-network",
+                            "Turn on Koko network",
+                            t,
+                            |s: &mut State| {
+                                s.rest.intent("machines.network.enable".to_owned());
+                            },
+                        ))
+                        .child(button(
+                            "machines-add",
+                            "Add a machine",
+                            t,
+                            |s: &mut State| {
+                                s.rest.dialog = Some(Dialog::AddMachine);
+                            },
+                        )),
+                ),
+        )
+        .child(el().h(18.0));
+    for (i, machine) in s.rest.machines.iter().enumerate() {
+        let renaming = s.rest.renaming_machine == Some(i);
+        let mut card = col()
+            .key(format!("machine-card-{i}"))
+            .padding(18.0)
+            .gap(10.0)
+            .radius(12.0)
+            .fill(t.card)
+            .border(1.0, t.wash(0.10))
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .child(
+                        el().size(36.0, 36.0)
+                            .radius(10.0)
+                            .center()
+                            .fill(t.wash(0.05))
+                            .child(icon(if machine.local { &LAPTOP } else { &SERVER }, 18.0).color(hue(0x002E_8B8B))),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(8.0)
+                                    .child(label(&machine.name, 15.0, 600.0, t.text).truncate())
+                                    .child(
+                                        el().size(7.0, 7.0)
+                                            .radius(3.5)
+                                            .fill(if machine.online { t.green } else { t.dim(0.35) }),
+                                    )
+                                    .child(label(
+                                        if machine.online { "Online" } else { "Offline" },
+                                        12.0,
+                                        400.0,
+                                        t.dim(0.55),
+                                    )),
+                            )
+                            .child(label(&machine.detail, 13.0, 400.0, t.dim(0.6)).truncate()),
+                    )
+                    .child(if machine.local {
+                        el().size(0.0, 0.0)
+                    } else {
+                        row()
+                            .gap(6.0)
+                            .child(button(&format!("machine-rename-{i}"), "Rename", t, move |s: &mut State| {
+                                let name = s.rest.machines.get(i).map_or_else(String::new, |m| m.name.clone());
+                                s.rest.renaming_machine = Some(i);
+                                s.rest.machine_name = TextEdit::new(&name);
+                            }))
+                            .child(button(&format!("machine-remove-{i}"), "Remove", t, move |s: &mut State| {
+                                let name = s.rest.machines.get(i).map_or_else(String::new, |m| m.name.clone());
+                                s.rest.dialog = Some(Dialog::Confirm {
+                                    title: format!("Remove {name}?"),
+                                    desc: "Every machine then drops the keys and device tokens it gave it.".to_owned(),
+                                    action: "Remove".to_owned(),
+                                    intent: "machines.remove { machine_id }".to_owned(),
+                                    drop_task: None,
+                                    drop_machine: Some(i),
+                                });
+                            }))
+                    }),
+            );
+        if renaming {
+            card = card.child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .h(34.0)
+                            .grow(1.0)
+                            .items_center()
+                            .px(10.0)
+                            .radius(8.0)
+                            .fill(t.popover_field)
+                            .border(1.0, t.wash(0.08))
+                            .child(
+                                text_input(&s.rest.machine_name, font(14.0, 400.0))
+                                    .single_line()
+                                    .key("machine-name-input")
+                                    .label("Machine name")
+                                    .color(t.text)
+                                    .placeholder("Machine name", t.dim(0.4))
+                                    .on_edit(|s: &mut State| &mut s.rest.machine_name)
+                                    .grow(1.0)
+                                    .shrink(),
+                            ),
+                    )
+                    .child(primary(
+                        "machine-name-save",
+                        "Rename",
+                        t,
+                        move |s: &mut State| {
+                            let name = s.rest.machine_name.text.trim().to_owned();
+                            if !name.is_empty() {
+                                if let Some(m) = s.rest.machines.get_mut(i) {
+                                    m.name = name;
+                                }
+                                s.rest
+                                    .intent("machines.rename { machine_id, name }".to_owned());
+                            }
+                            s.rest.renaming_machine = None;
+                        },
+                    ))
+                    .child(ghost(
+                        "machine-name-cancel",
+                        "Cancel",
+                        t,
+                        |s: &mut State| {
+                            s.rest.renaming_machine = None;
+                        },
+                    )),
+            );
+        }
+        column = column.child(card).child(el().h(12.0));
+    }
+    column = column.child(
+        label(
+            "Saved on this device, not in your network.",
+            12.5,
+            400.0,
+            t.dim(0.5),
+        )
+        .pl(2.0),
+    );
+    col()
+        .key("machines-scroll")
+        .grow(1.0)
+        .h_full()
+        .items_center()
+        .fill(t.content)
+        .corners([12.0, 12.0, 12.0, 12.0])
+        .border(0.6, t.card_edge)
+        .child(column.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+}
+
+/// Sidebar machine filter menu (v1 `MachineFilter.tsx`).
+fn machine_menu(s: &State, t: Tokens) -> El {
+    let item =
+        |key: &str, glyph: &'static Icon, name: &str, meta: &str, on_press: fn(&mut State)| {
+            row()
+                .key(key.to_owned())
+                .role("button")
+                .label(name.to_owned())
+                .h(30.0)
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .on_press(on_press)
+                .child(icon(glyph, 15.0).color(t.dim(0.8)))
+                .child(label(name, 14.0, 400.0, t.text).grow(1.0).truncate())
+                .child(label(meta, 12.0, 400.0, t.dim(0.5)))
+        };
+    let mut menu = col()
+        .key("machine-menu")
+        .w(248.0)
+        .padding(4.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .child(item(
+            "machine-this",
+            &LAPTOP,
+            "This computer",
+            "Connected",
+            |s: &mut State| {
+                s.rest.machine_menu_open = false;
+            },
+        ))
+        .child(item(
+            "machine-all",
+            &SERVER,
+            "All machines",
+            "",
+            |s: &mut State| {
+                s.rest.machine_menu_open = false;
+                s.rest
+                    .intent("machines.filter { machine_id: null }".to_owned());
+            },
+        ))
+        .child(el().h(1.0).mx(8.0).my(4.0).fill(t.wash(0.09)))
+        .child(item(
+            "machine-manage",
+            &GEAR,
+            "Manage machines…",
+            "",
+            |s: &mut State| {
+                s.rest.machine_menu_open = false;
+                s.rest.page = Page::Machines;
+            },
+        ))
+        .child(item(
+            "machine-add-menu",
+            &PLUS,
+            "Add a machine…",
+            "",
+            |s: &mut State| {
+                s.rest.machine_menu_open = false;
+                s.rest.dialog = Some(Dialog::AddMachine);
+            },
+        ))
+        .child(item(
+            "machine-reconnect",
+            &HISTORY,
+            "Reconnect",
+            "",
+            |s: &mut State| {
+                s.rest.machine_menu_open = false;
+                reconnect(s);
+            },
+        ));
+    let _ = s;
+    menu = menu.absolute(58.0, 92.0);
+    menu
+}
+
+/// Terminal dock pane (v1 `terminal/Terminal.tsx`): tab strip
+/// 36, mono 12/16.2 lines, input records `terminals.input`
+/// intent — no shell output is faked live.
+pub fn terminal_view(s: &State, t: Tokens) -> El {
+    let mut strip = row()
+        .key("terminal-tabs")
+        .min_h(36.0)
+        .items_center()
+        .gap(4.0)
+        .px(6.0)
+        .py(4.0);
+    for (i, name) in s.rest.term_tabs.iter().enumerate() {
+        let on = i == s.rest.term_active;
+        strip = strip.child(
+            row()
+                .key(format!("terminal-tab-{i}"))
+                .role("button")
+                .label(name.clone())
+                .a11y_selected(on)
+                .h(26.0)
+                .items_center()
+                .gap(6.0)
+                .px(9.0)
+                .radius(7.0)
+                .fill(if on { t.wash(0.07) } else { Color::TRANSPARENT })
+                .hover(t.wash(0.045))
+                .on_press(move |s: &mut State| s.rest.term_active = i)
+                .child(icon(&TERM, 13.0).color(hue(0x002E_8B8B)))
+                .child(label(
+                    name,
+                    12.5,
+                    500.0,
+                    if on { t.text } else { t.dim(0.65) },
+                )),
+        );
+    }
+    strip = strip
+        .child(icon_btn(
+            "terminal-new",
+            &PLUS,
+            "New terminal",
+            t,
+            |s: &mut State| {
+                let n = s.rest.term_tabs.len() + 1;
+                s.rest.term_tabs.push(format!("Terminal {n}"));
+                s.rest.term_active = s.rest.term_tabs.len() - 1;
+                s.rest
+                    .intent("terminals.create { thread_id, cols, rows: 24 }".to_owned());
+            },
+        ))
+        .child(el().grow(1.0))
+        .child(icon_btn(
+            "terminal-history",
+            &HISTORY,
+            "Command history",
+            t,
+            |s: &mut State| {
+                s.rest.term_history_open = !s.rest.term_history_open;
+                s.rest
+                    .intent("terminals.history.list { thread_id, limit: 100 }".to_owned());
+            },
+        ))
+        .child(icon_btn(
+            "terminal-close-pane",
+            &X,
+            "Close terminal",
+            t,
+            |s: &mut State| {
+                if s.rest.term_tabs.len() > 1 {
+                    let at = s.rest.term_active.min(s.rest.term_tabs.len() - 1);
+                    s.rest.term_tabs.remove(at);
+                    s.rest.term_active = at.saturating_sub(1);
+                    s.rest.intent("terminals.close { terminal_id }".to_owned());
+                } else {
+                    s.rest.terminal_open = false;
+                }
+            },
+        ));
+    let mut screen = col()
+        .key("terminal-screen")
+        .grow(1.0)
+        .min_h(0.0)
+        .pl(24.0)
+        .pr(12.0)
+        .pt(10.0);
+    if s.rest.term_lines.is_empty() {
+        screen = screen.child(
+            label(
+                "Terminal session starts when the daemon answers terminals.create.",
+                12.0,
+                400.0,
+                t.dim(0.5),
+            )
+            .font(font(12.0, 400.0).mono().lh(16.2)),
+        );
+    }
+    for (i, line) in s.rest.term_lines.iter().enumerate() {
+        let prompt = line.contains(" % ");
+        screen = screen.child(
+            label(line, 12.0, 400.0, if prompt { t.text } else { t.dim(0.78) })
+                .key(format!("terminal-line-{i}"))
+                .font(font(12.0, 400.0).mono().lh(16.2))
+                .truncate(),
+        );
+    }
+    let mut pane = col()
+        .key("dock-terminal")
+        .w(538.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.content)
+        .corners([0.0, 12.0, 12.0, 0.0])
+        .border_sides([0.0, 0.0, 0.0, 0.6], t.dim(0.08))
+        .clip_rounded(12.0)
+        .child(strip)
+        .child(el().h(1.0).fill(t.wash(0.08)));
+    if s.rest.term_history_open {
+        pane = pane.child(
+            col()
+                .key("terminal-history-panel")
+                .gap(6.0)
+                .px(8.0)
+                .py(6.0)
+                .child(label(
+                    "No commands recorded yet. Commands you run in Koko terminals appear here.",
+                    11.0,
+                    400.0,
+                    t.dim(0.6),
+                ).wrap())
+                .child(label(
+                    "Enter inserts without running · Shift+Enter or Run runs it",
+                    10.0,
+                    400.0,
+                    t.dim(0.45),
+                )),
+        )
+        .child(el().h(1.0).fill(t.wash(0.08)));
+    }
+    pane.child(screen.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+        .child(
+            row()
+                .h(38.0)
+                .items_center()
+                .gap(8.0)
+                .pl(24.0)
+                .pr(10.0)
+                .child(label("%", 12.0, 500.0, t.dim(0.55)).font(font(12.0, 500.0).mono()))
+                .child(
+                    text_input(&s.rest.term_input, font(12.0, 400.0).mono())
+                        .single_line()
+                        .key("terminal-input")
+                        .label("Terminal input")
+                        .color(t.text)
+                        .placeholder("Type a command", t.dim(0.4))
+                        .on_edit(|s: &mut State| &mut s.rest.term_input)
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(button("terminal-run", "Run", t, |s: &mut State| {
+                    let cmd = s.rest.term_input.text.trim().to_owned();
+                    if !cmd.is_empty() {
+                        s.rest.term_lines.push(format!("% {cmd}"));
+                        s.rest
+                            .intent(format!("terminals.input {{ data: {cmd:?} }}"));
+                        s.rest.term_input = TextEdit::default();
+                    }
+                })),
+        )
+}
+
+/// Status glyph (v1 `tasks/Glyphs.tsx` shapes, mono tints).
+fn status_glyph(status: TaskStatus, t: Tokens) -> El {
+    let (glyph, color) = match status {
+        TaskStatus::Inbox => (&CIRCLE, t.dim(0.45)),
+        TaskStatus::Todo => (&CIRCLE, hue(0x003B_82F6)),
+        TaskStatus::Running => (&HALF, hue(0x00E8_8A2B)),
+        TaskStatus::NeedsReview => (&EYE, hue(0x008E_7CC3)),
+        TaskStatus::Done => (&CHECK, t.green),
+        TaskStatus::Canceled => (&X, t.dim(0.4)),
+    };
+    icon(glyph, 15.0).color(color)
+}
+
+fn visible_tasks(s: &State) -> Vec<usize> {
+    let q = s.rest.task_query.text.trim().to_lowercase();
+    s.rest
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, task)| {
+            s.rest.task_filter.matches(task)
+                && (q.is_empty() || task.title.to_lowercase().contains(&q))
+                && (s.rest.task_show_done || task.status != TaskStatus::Done)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Tasks page (v1 `tasks/TasksPage.tsx` + sidebar/header).
+pub fn tasks_view(s: &State, t: Tokens) -> El {
+    row()
+        .key("page-tasks")
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .child(tasks_sidebar(s, t))
+        .child(tasks_content(s, t))
+}
+
+fn tasks_sidebar(s: &State, t: Tokens) -> El {
+    let count = |filter: TaskFilter| {
+        s.rest
+            .tasks
+            .iter()
+            .filter(|task| filter.matches(task))
+            .count()
+    };
+    let mut side = col()
+        .key("tasks-sidebar")
+        .w(256.0)
+        .h_full()
+        .fill(t.sidebar)
+        .corners([12.0, 0.0, 0.0, 12.0])
+        .border_sides([0.6, 0.0, 0.6, 0.6], t.card_edge)
+        .child(
+            row()
+                .h(48.0)
+                .items_center()
+                .gap(8.0)
+                .pl(16.0)
+                .pr(10.0)
+                .child(label("Tasks", 15.0, 600.0, t.text).grow(1.0))
+                .child(icon_btn(
+                    "task-new",
+                    &PLUS,
+                    "New task",
+                    t,
+                    |s: &mut State| {
+                        s.rest.task_quick_open = true;
+                        s.rest.task_open = None;
+                    },
+                )),
+        )
+        .child(
+            col().px(10.0).pb(10.0).child(
+                row()
+                    .h(30.0)
+                    .items_center()
+                    .gap(6.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .fill(t.wash(0.045))
+                    .child(icon(&SEARCH, 14.0).color(t.dim(0.55)))
+                    .child(
+                        text_input(&s.rest.task_query, font(13.0, 400.0))
+                            .single_line()
+                            .key("task-search")
+                            .label("Search tasks")
+                            .color(t.text)
+                            .placeholder("Search", t.dim(0.4))
+                            .on_edit(|s: &mut State| &mut s.rest.task_query)
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            ),
+        );
+    for filter in [
+        TaskFilter::All,
+        TaskFilter::Inbox,
+        TaskFilter::Running,
+        TaskFilter::NeedsReview,
+        TaskFilter::Done,
+        TaskFilter::Global,
+    ] {
+        let on = s.rest.task_filter == filter;
+        let glyph = match filter {
+            TaskFilter::All => icon(&TASKS, 16.0).color(t.dim(0.65)),
+            TaskFilter::Global => el().size(8.0, 8.0).radius(4.0).fill(hue(0x009A_B8D0)),
+            TaskFilter::Inbox => status_glyph(TaskStatus::Inbox, t),
+            TaskFilter::Running => status_glyph(TaskStatus::Running, t),
+            TaskFilter::NeedsReview => status_glyph(TaskStatus::NeedsReview, t),
+            TaskFilter::Done => status_glyph(TaskStatus::Done, t),
+        };
+        side = side.child(
+            col()
+                .px(8.0)
+                .pt(if filter == TaskFilter::Global {
+                    8.0
+                } else {
+                    0.0
+                })
+                .child(
+                    row()
+                        .key(format!("task-filter-{}", filter.label()))
+                        .role("button")
+                        .label(filter.label().to_owned())
+                        .a11y_selected(on)
+                        .h(30.0)
+                        .items_center()
+                        .gap(9.0)
+                        .px(8.0)
+                        .radius(7.0)
+                        .fill(if on {
+                            t.wash(0.075)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover(t.wash(0.04))
+                        .on_press(move |s: &mut State| {
+                            s.rest.task_filter = filter;
+                            s.rest.task_open = None;
+                        })
+                        .child(el().w(16.0).center().child(glyph))
+                        .child(
+                            label(filter.label(), 13.0, 400.0, t.text)
+                                .grow(1.0)
+                                .truncate(),
+                        )
+                        .child(label(&count(filter).to_string(), 12.0, 400.0, t.dim(0.45))),
+                ),
+        );
+    }
+    side = side.child(
+        row()
+            .h(42.0)
+            .items_end()
+            .gap(4.0)
+            .pl(16.0)
+            .pr(10.0)
+            .pb(6.0)
+            .child(label("Projects", 12.0, 500.0, t.dim(0.5)))
+            .child(icon(&CHEV_D, 12.0).color(t.dim(0.5)))
+            .child(el().grow(1.0)),
+    );
+    for p in &s.projects {
+        let n = s
+            .rest
+            .tasks
+            .iter()
+            .filter(|task| task.project == p.name)
+            .count();
+        side = side.child(
+            col().px(8.0).child(
+                row()
+                    .h(30.0)
+                    .items_center()
+                    .gap(9.0)
+                    .px(8.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.04))
+                    .child(
+                        el().w(16.0)
+                            .center()
+                            .child(el().size(8.0, 8.0).radius(4.0).fill(hue(0x00D9_9A2B))),
+                    )
+                    .child(label(&p.name, 13.0, 400.0, t.text).grow(1.0).truncate())
+                    .child(label(&n.to_string(), 12.0, 400.0, t.dim(0.45))),
+            ),
+        );
+    }
+    let running = count(TaskFilter::Running);
+    let review = count(TaskFilter::NeedsReview);
+    side.child(el().grow(1.0))
+        .child(if running > 0 || review > 0 {
+            row()
+                .gap(10.0)
+                .padding(16.0)
+                .items_center()
+                .child(status_glyph(
+                    if running > 0 {
+                        TaskStatus::Running
+                    } else {
+                        TaskStatus::NeedsReview
+                    },
+                    t,
+                ))
+                .child(label(
+                    &if running > 0 {
+                        format!(
+                            "{running} {} running",
+                            if running == 1 { "agent" } else { "agents" }
+                        )
+                    } else {
+                        format!("{review} waiting for review")
+                    },
+                    13.0,
+                    400.0,
+                    t.dim(0.65),
+                ))
+        } else {
+            el().size(0.0, 0.0)
+        })
+}
+
+fn task_row(s: &State, i: usize, t: Tokens) -> El {
+    let task = &s.rest.tasks[i];
+    row()
+        .key(format!("task-row-{i}"))
+        .role("button")
+        .label(task.title.clone())
+        .h(40.0)
+        .items_center()
+        .pl(8.0)
+        .pr(20.0)
+        .hover(t.wash(0.035))
+        .press_fill(t.wash(0.06))
+        .on_press(move |s: &mut State| s.rest.task_open = Some(i))
+        .child(
+            label(&task.key, 12.0, 400.0, t.dim(0.45))
+                .w(56.0)
+                .truncate(),
+        )
+        .child(
+            el().w(26.0)
+                .h(30.0)
+                .items_center()
+                .child(status_glyph(task.status, t)),
+        )
+        .child(
+            label(
+                &task.title,
+                13.0,
+                400.0,
+                if matches!(task.status, TaskStatus::Done | TaskStatus::Canceled) {
+                    t.dim(0.55)
+                } else {
+                    t.text
+                },
+            )
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+        )
+        .child(if task.priority == 1 {
+            label("Urgent", 11.0, 500.0, t.red).pr(10.0)
+        } else if task.priority == 2 {
+            label("High", 11.0, 500.0, hue(0x00E8_8A2B)).pr(10.0)
+        } else {
+            el().size(0.0, 0.0)
+        })
+        .child(
+            row()
+                .w(132.0)
+                .items_center()
+                .gap(8.0)
+                .pl(12.0)
+                .child(
+                    label(&task.project, 12.0, 400.0, t.dim(0.6))
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(label(&task.when, 12.0, 400.0, t.dim(0.45))),
+        )
+}
+
+fn tasks_content(s: &State, t: Tokens) -> El {
+    if let Some(i) = s.rest.task_open.filter(|i| *i < s.rest.tasks.len()) {
+        return task_detail(s, i, t);
+    }
+    let visible = visible_tasks(s);
+    let header = row()
+        .h(48.0)
+        .items_center()
+        .gap(8.0)
+        .pl(20.0)
+        .pr(12.0)
+        .child(label(
+            if s.rest.task_query.text.trim().is_empty() {
+                s.rest.task_filter.label()
+            } else {
+                "Search"
+            },
+            13.0,
+            500.0,
+            t.text,
+        ))
+        .child(el().grow(1.0))
+        .child(segmented(
+            "task-view",
+            &["List", "Board"],
+            usize::from(s.rest.task_view == TaskView::Board),
+            t,
+            |s: &mut State, i: usize| {
+                s.rest.task_view = if i == 1 {
+                    TaskView::Board
+                } else {
+                    TaskView::List
+                };
+            },
+        ))
+        .child(button("task-display", "Display", t, |s: &mut State| {
+            s.rest.task_display_open = !s.rest.task_display_open;
+        }));
+    let mut body = col()
+        .key("tasks-content")
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.content)
+        .corners([0.0, 12.0, 12.0, 0.0])
+        .border(0.6, t.card_edge)
+        .child(header)
+        .child(el().h(1.0).fill(t.wash(0.07)));
+    if s.rest.task_display_open {
+        body = body.child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .px(20.0)
+                .py(8.0)
+                .child(label("Group by Status", 12.5, 400.0, t.dim(0.65)))
+                .child(el().grow(1.0))
+                .child(button(
+                    "task-show-done",
+                    if s.rest.task_show_done {
+                        "Hide done"
+                    } else {
+                        "Show done"
+                    },
+                    t,
+                    |s: &mut State| s.rest.task_show_done = !s.rest.task_show_done,
+                )),
+        );
+    }
+    if s.rest.task_quick_open {
+        body = body.child(
+            row()
+                .key("task-quick-add")
+                .h(48.0)
+                .items_center()
+                .gap(8.0)
+                .pl(20.0)
+                .pr(12.0)
+                .child(icon(&CIRCLE, 15.0).color(t.dim(0.45)))
+                .child(
+                    text_input(&s.rest.task_quick, font(13.5, 400.0))
+                        .single_line()
+                        .key("task-quick-input")
+                        .label("New task title")
+                        .color(t.text)
+                        .placeholder("Task title", t.dim(0.4))
+                        .on_edit(|s: &mut State| &mut s.rest.task_quick)
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(primary(
+                    "task-quick-create",
+                    "Create task",
+                    t,
+                    |s: &mut State| {
+                        let title = s.rest.task_quick.text.trim().to_owned();
+                        if !title.is_empty() {
+                            let n = s.rest.tasks.len() + 1;
+                            s.rest.tasks.push(Task {
+                                key: format!("NEW-{n}"),
+                                title,
+                                status: TaskStatus::Inbox,
+                                priority: 0,
+                                project: "Global".to_owned(),
+                                when: "now".to_owned(),
+                                body: String::new(),
+                                criteria: Vec::new(),
+                            });
+                            s.rest.intent("tasks.create { title }".to_owned());
+                        }
+                        s.rest.task_quick = TextEdit::default();
+                        s.rest.task_quick_open = false;
+                    },
+                ))
+                .child(ghost("task-quick-cancel", "Cancel", t, |s: &mut State| {
+                    s.rest.task_quick_open = false;
+                })),
+        );
+    }
+    if visible.is_empty() && !s.rest.task_quick_open {
+        body = body.child(
+            col()
+                .grow(1.0)
+                .items_center()
+                .justify_center()
+                .gap(12.0)
+                .child(label(
+                    if s.rest.task_query.text.trim().is_empty() {
+                        "No tasks yet"
+                    } else {
+                        "No matching tasks"
+                    },
+                    17.0,
+                    400.0,
+                    t.text,
+                ))
+                .child(label(
+                    if s.rest.task_query.text.trim().is_empty() {
+                        "Create a task to keep track of work."
+                    } else {
+                        "Try another search."
+                    },
+                    13.0,
+                    400.0,
+                    t.dim(0.5),
+                ))
+                .child(primary("task-empty-new", "New task", t, |s: &mut State| {
+                    s.rest.task_quick_open = true;
+                })),
+        );
+    } else if s.rest.task_view == TaskView::Board {
+        body = body.child(task_board(s, &visible, t));
+    } else {
+        let mut list = col().key("task-list");
+        let mut first = true;
+        for status in TaskStatus::ORDER {
+            let rows: Vec<usize> = visible
+                .iter()
+                .copied()
+                .filter(|i| s.rest.tasks[*i].status == status)
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            list = list.child(
+                row()
+                    .h(if first { 40.0 } else { 50.0 })
+                    .items_center()
+                    .gap(10.0)
+                    .pl(30.0)
+                    .pr(20.0)
+                    .pt(if first { 4.0 } else { 14.0 })
+                    .child(status_glyph(status, t))
+                    .child(label(status.label(), 13.0, 500.0, t.text))
+                    .child(label(&rows.len().to_string(), 13.0, 400.0, t.dim(0.45))),
+            );
+            first = false;
+            for i in rows {
+                list = list.child(col().pl(22.0).child(task_row(s, i, t)));
+            }
+        }
+        body = body.child(
+            list.scroll(ScrollSpec::default())
+                .shrink()
+                .min_h(0.0)
+                .grow(1.0),
+        );
+    }
+    body.child(
+        row()
+            .h(36.0)
+            .items_center()
+            .gap(20.0)
+            .px(20.0)
+            .child(kbd(&["↑↓"], t))
+            .child(label("Move", 12.0, 400.0, t.dim(0.5)))
+            .child(kbd(&["↵"], t))
+            .child(label("Open", 12.0, 400.0, t.dim(0.5)))
+            .child(kbd(&["S"], t))
+            .child(label("Status", 12.0, 400.0, t.dim(0.5)))
+            .child(kbd(&["⌘", "↵"], t))
+            .child(label("Send to agent", 12.0, 400.0, t.dim(0.5)))
+            .child(el().grow(1.0))
+            .child(ghost(
+                "task-hide-hints",
+                "Hide hints",
+                t,
+                |s: &mut State| {
+                    s.rest.intent("tasks.prefs { showHints: false }".to_owned());
+                },
+            )),
+    )
+}
+
+fn task_board(s: &State, visible: &[usize], t: Tokens) -> El {
+    let mut board = row()
+        .key("task-board")
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .pt(8.0)
+        .px(16.0);
+    for status in [
+        TaskStatus::Inbox,
+        TaskStatus::Todo,
+        TaskStatus::Running,
+        TaskStatus::NeedsReview,
+        TaskStatus::Done,
+    ] {
+        let rows: Vec<usize> = visible
+            .iter()
+            .copied()
+            .filter(|i| s.rest.tasks[*i].status == status)
+            .collect();
+        let mut column = col().grow(1.0).shrink().min_w(0.0).gap(8.0).child(
+            row()
+                .h(34.0)
+                .items_center()
+                .gap(9.0)
+                .px(4.0)
+                .child(status_glyph(status, t))
+                .child(label(status.label(), 13.0, 500.0, t.text))
+                .child(label(&rows.len().to_string(), 13.0, 400.0, t.dim(0.45))),
+        );
+        for i in rows {
+            let task = &s.rest.tasks[i];
+            column = column.child(
+                col()
+                    .key(format!("task-card-{i}"))
+                    .role("button")
+                    .label(task.title.clone())
+                    .gap(8.0)
+                    .padding(12.0)
+                    .radius(10.0)
+                    .fill(t.card)
+                    .border(0.5, t.wash(0.10))
+                    .shadow(1.0, 2.0, Color::BLACK.alpha(0.05))
+                    .hover(t.wash(0.02))
+                    .on_press(move |s: &mut State| s.rest.task_open = Some(i))
+                    .child(label(&task.key, 12.0, 400.0, t.dim(0.45)))
+                    .child(label(&task.title, 13.0, 400.0, t.text).wrap())
+                    .child(label(&task.project, 12.0, 400.0, t.dim(0.55)).truncate()),
+            );
+        }
+        board = board.child(column.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+    }
+    board
+}
+
+fn task_detail(s: &State, i: usize, t: Tokens) -> El {
+    let task = &s.rest.tasks[i];
+    let mut column = col()
+        .w(680.0)
+        .pt(26.0)
+        .px(34.0)
+        .pb(40.0)
+        .gap(8.0)
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(ghost("task-back", "Tasks", t, |s: &mut State| {
+                    s.rest.task_open = None;
+                }))
+                .child(label("/", 13.0, 400.0, t.dim(0.3)))
+                .child(label(&task.key, 13.0, 500.0, t.text))
+                .child(el().grow(1.0))
+                .child(button("task-delete", "Delete", t, move |s: &mut State| {
+                    let title = s
+                        .rest
+                        .tasks
+                        .get(i)
+                        .map_or_else(String::new, |x| x.title.clone());
+                    s.rest.dialog = Some(Dialog::Confirm {
+                        title: "Delete this task?".to_owned(),
+                        desc: format!("“{title}” is deleted for everyone on this machine."),
+                        action: "Delete".to_owned(),
+                        intent: "tasks.delete { task_id }".to_owned(),
+                        drop_task: Some(i),
+                        drop_machine: None,
+                    });
+                })),
+        )
+        .child(el().h(10.0))
+        .child(label(&task.title, 24.0, 600.0, t.text).wrap())
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(button(
+                    "task-status",
+                    task.status.label(),
+                    t,
+                    move |s: &mut State| {
+                        if let Some(task) = s.rest.tasks.get_mut(i) {
+                            task.status = task.status.next_user();
+                        }
+                        s.rest.intent("tasks.update { task_id, status }".to_owned());
+                    },
+                ))
+                .child(button(
+                    "task-priority",
+                    ["No priority", "Urgent", "High", "Medium", "Low"][task.priority.min(4)],
+                    t,
+                    move |s: &mut State| {
+                        if let Some(task) = s.rest.tasks.get_mut(i) {
+                            task.priority = (task.priority + 1) % 5;
+                        }
+                        s.rest
+                            .intent("tasks.update { task_id, priority }".to_owned());
+                    },
+                ))
+                .child(label(&task.project, 12.5, 400.0, t.dim(0.55)))
+                .child(el().grow(1.0))
+                .child(primary("task-run", "Send to agent", t, |s: &mut State| {
+                    s.rest.intent("tasks.run { task_id }".to_owned());
+                })),
+        );
+    if !task.body.is_empty() {
+        column = column
+            .child(el().h(8.0))
+            .child(label(&task.body, 14.0, 400.0, t.dim(0.85)).wrap());
+    }
+    if !task.criteria.is_empty() {
+        column =
+            column
+                .child(el().h(14.0))
+                .child(label("Acceptance criteria", 13.0, 600.0, t.text));
+        for (ci, (text, done)) in task.criteria.iter().enumerate() {
+            let done = *done;
+            column = column.child(
+                row()
+                    .key(format!("task-criterion-{ci}"))
+                    .role("button")
+                    .label(text.clone())
+                    .a11y_selected(done)
+                    .min_h(32.0)
+                    .items_center()
+                    .gap(10.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .hover(t.wash(0.04))
+                    .on_press(move |s: &mut State| {
+                        if let Some((_, flag)) =
+                            s.rest.tasks.get_mut(i).and_then(|x| x.criteria.get_mut(ci))
+                        {
+                            *flag = !*flag;
+                        }
+                        s.rest
+                            .intent("tasks.update { task_id, criteria }".to_owned());
+                    })
+                    .child(
+                        el().size(18.0, 18.0)
+                            .radius(5.0)
+                            .center()
+                            .fill(if done { t.text } else { Color::TRANSPARENT })
+                            .border(1.0, t.wash(0.18))
+                            .child(if done {
+                                icon(&CHECK, 12.0).color(t.composer)
+                            } else {
+                                el().size(12.0, 12.0)
+                            }),
+                    )
+                    .child(
+                        label(text, 13.5, 400.0, if done { t.dim(0.55) } else { t.text })
+                            .grow(1.0)
+                            .wrap(),
+                    ),
+            );
+        }
+    }
+    col()
+        .key("task-detail")
+        .grow(1.0)
+        .h_full()
+        .items_center()
+        .fill(t.content)
+        .corners([0.0, 12.0, 12.0, 0.0])
+        .border(0.6, t.card_edge)
+        .child(column.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+}
+
+/// Alert dialog shell (v1 `kit/AlertDialog.tsx`): 512 card,
+/// radius 22, scrim 0.6, header 16/16/8, footer right.
+fn dialog_shell(title: &str, desc: &str, body: El, footer: El, t: Tokens) -> El {
+    let panel = col()
+        .key("alert-dialog")
+        .w(512.0)
+        .radius(22.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
+        .clip_rounded(22.0)
+        .child(
+            col()
+                .gap(6.0)
+                .px(16.0)
+                .pt(16.0)
+                .pb(8.0)
+                .child(label(title, 18.0, 600.0, t.text).wrap())
+                .child(label(desc, 14.0, 400.0, t.dim(0.68)).wrap()),
+        )
+        .child(body)
+        .child(
+            row()
+                .justify_end()
+                .items_center()
+                .gap(8.0)
+                .px(16.0)
+                .py(12.0)
+                .child(footer),
+        );
+    col()
+        .key("dialog-scrim")
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.6))
+        .child(panel)
+        .absolute(0.0, 0.0)
+}
+
+/// Large footer button (v1 AlertDialogClose, size lg).
+fn dialog_button(
+    key: &str,
+    text: &str,
+    kind: DialogButton,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let (fill, ink) = match kind {
+        DialogButton::Primary => (t.text, t.composer),
+        DialogButton::Destructive => (t.red, Color::WHITE),
+        DialogButton::Secondary => (t.wash(0.06), t.text),
+    };
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(36.0)
+        .items_center()
+        .px(16.0)
+        .radius(9.0)
+        .fill(fill)
+        .hover(t.wash(0.10))
+        .press_fill(t.wash(0.14))
+        .on_press(on_press)
+        .child(label(text, 14.0, 500.0, ink))
+}
+
+#[derive(Clone, Copy)]
+enum DialogButton {
+    Primary,
+    Destructive,
+    Secondary,
+}
+
+fn dialog_view(s: &State, t: Tokens) -> El {
+    match &s.rest.dialog {
+        Some(Dialog::Confirm {
+            title,
+            desc,
+            action,
+            intent,
+            drop_task,
+            drop_machine,
+        }) => {
+            let intent = intent.clone();
+            let drop_task = *drop_task;
+            let drop_machine = *drop_machine;
+            let destructive = action == "Delete" || action == "Remove";
+            dialog_shell(
+                title,
+                desc,
+                el().size(0.0, 0.0),
+                row()
+                    .gap(8.0)
+                    .child(dialog_button(
+                        "dialog-cancel",
+                        "Cancel",
+                        DialogButton::Secondary,
+                        t,
+                        |s: &mut State| s.rest.dialog = None,
+                    ))
+                    .child(dialog_button(
+                        "dialog-confirm",
+                        action,
+                        if destructive {
+                            DialogButton::Destructive
+                        } else {
+                            DialogButton::Primary
+                        },
+                        t,
+                        move |s: &mut State| {
+                            s.rest.intent(intent.clone());
+                            if let Some(i) = drop_task {
+                                if i < s.rest.tasks.len() {
+                                    s.rest.tasks.remove(i);
+                                }
+                                s.rest.task_open = None;
+                            }
+                            if let Some(i) = drop_machine
+                                && i < s.rest.machines.len()
+                            {
+                                s.rest.machines.remove(i);
+                            }
+                            s.rest.dialog = None;
+                        },
+                    )),
+                t,
+            )
+        }
+        Some(Dialog::AddMachine) => dialog_shell(
+            "Add a machine",
+            "On the other computer, open Machines and choose “Show a code”, then enter it here.",
+            col().px(16.0).pb(4.0).child(
+                row()
+                    .h(38.0)
+                    .items_center()
+                    .px(12.0)
+                    .radius(9.0)
+                    .fill(t.popover_field)
+                    .border(1.0, t.wash(0.08))
+                    .child(
+                        text_input(&s.rest.dialog_input, font(15.0, 500.0).mono())
+                            .single_line()
+                            .key("add-machine-code")
+                            .label("Pairing code")
+                            .color(t.text)
+                            .placeholder("KOKO-0000", t.dim(0.4))
+                            .on_edit(|s: &mut State| &mut s.rest.dialog_input)
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            ),
+            row()
+                .gap(8.0)
+                .child(dialog_button(
+                    "dialog-cancel",
+                    "Cancel",
+                    DialogButton::Secondary,
+                    t,
+                    |s: &mut State| s.rest.dialog = None,
+                ))
+                .child(dialog_button(
+                    "dialog-confirm",
+                    "Add",
+                    DialogButton::Primary,
+                    t,
+                    |s: &mut State| {
+                        let code = s.rest.dialog_input.text.trim().to_owned();
+                        if !code.is_empty() {
+                            s.rest.intent(format!("machines.pair {{ code: {code:?} }}"));
+                        }
+                        s.rest.dialog_input = TextEdit::default();
+                        s.rest.dialog = None;
+                    },
+                )),
+            t,
+        ),
+        Some(Dialog::Snooze) => {
+            let mut options = col().px(8.0).pb(4.0);
+            for (i, name) in [
+                "Later today",
+                "Tomorrow",
+                "Next week",
+                "When the agent finishes",
+            ]
+            .iter()
+            .enumerate()
+            {
+                options = options.child(
+                    row()
+                        .key(format!("snooze-{i}"))
+                        .role("button")
+                        .label((*name).to_owned())
+                        .h(36.0)
+                        .items_center()
+                        .gap(10.0)
+                        .px(10.0)
+                        .radius(9.0)
+                        .hover(t.wash(0.05))
+                        .on_press(move |s: &mut State| {
+                            s.rest
+                                .intent(format!("threads.snooze {{ thread_id, until: {i} }}"));
+                            s.rest.dialog = None;
+                        })
+                        .child(icon(&CLOCK, 15.0).color(t.dim(0.7)))
+                        .child(label(name, 14.0, 400.0, t.text)),
+                );
+            }
+            dialog_shell(
+                "Snooze thread",
+                "It comes back to the top of the list when the snooze ends.",
+                options,
+                dialog_button(
+                    "dialog-cancel",
+                    "Cancel",
+                    DialogButton::Secondary,
+                    t,
+                    |s: &mut State| s.rest.dialog = None,
+                ),
+                t,
+            )
+        }
+        None => el().size(0.0, 0.0),
+    }
+}
+
+/// Root overlay: onboarding > dialog > palette > find >
+/// machine menu. Pages (tasks/machines/terminal) are laid out
+/// by `view` in main.rs, not here.
+pub fn overlay(s: &State, t: Tokens) -> Option<El> {
+    if s.rest.onboard.is_some() {
+        let layer = onboarding(s, t);
+        // Dialogs mount over the welcome in v1.
+        if s.rest.dialog.is_some() {
+            return Some(
+                col()
+                    .w_full()
+                    .h_full()
+                    .child(layer)
+                    .child(dialog_view(s, t))
+                    .absolute(0.0, 0.0),
+            );
+        }
+        return Some(layer);
+    }
+    if s.rest.dialog.is_some() {
+        return Some(dialog_view(s, t));
+    }
+    if s.rest.palette_open {
+        return Some(palette(s, t));
+    }
+    if s.rest.find_open {
+        return Some(find_bar(s, t));
+    }
+    if s.rest.machine_menu_open {
+        return Some(machine_menu(s, t));
+    }
+    None
+}
+
+/// Commit the inline thread rename (v1 row rename): local
+/// title updates, daemon-shaped intent recorded.
+pub fn commit_rename(s: &mut State) {
+    let Some(idx) = s.rest.rename_thread.take() else {
+        return;
+    };
+    let name = s.rest.rename_input.text.trim().to_owned();
+    if name.is_empty() {
+        return;
+    }
+    let mut at = 0;
+    for p in &mut s.projects {
+        for th in &mut p.threads {
+            if at == idx {
+                th.title = name.clone();
+            }
+            at += 1;
+        }
+    }
+    for th in &mut s.recents {
+        if at == idx {
+            th.title = name.clone();
+        }
+        at += 1;
+    }
+    s.rest
+        .intent(format!("threads.rename {{ thread_id, title: {name:?} }}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeded_tasks_cover_v1_status_order() {
+        let mut rest = Rest::default();
+        assert!(rest.tasks.is_empty(), "live starts empty");
+        rest.seed_scene();
+        for status in [
+            TaskStatus::Running,
+            TaskStatus::NeedsReview,
+            TaskStatus::Todo,
+            TaskStatus::Inbox,
+            TaskStatus::Done,
+        ] {
+            assert!(rest.tasks.iter().any(|t| t.status == status), "{status:?}");
+        }
+        assert_eq!(rest.machines.len(), 2);
+        assert!(!rest.term_lines.is_empty());
+    }
+
+    #[test]
+    fn status_cycle_stays_user_settable() {
+        assert_eq!(TaskStatus::Inbox.next_user(), TaskStatus::Todo);
+        assert_eq!(TaskStatus::Todo.next_user(), TaskStatus::Done);
+        assert_eq!(TaskStatus::Running.next_user(), TaskStatus::Inbox);
+    }
+
+    #[test]
+    fn filter_matches_v1_labels() {
+        assert_eq!(TaskFilter::Done.label(), "Recently done");
+        assert_eq!(TaskFilter::All.label(), "All tasks");
+    }
+}
