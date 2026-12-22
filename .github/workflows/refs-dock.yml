@@ -1,0 +1,57 @@
+name: refs-dock
+# Capture v1 R3 dock reference snaps (changes, history, files,
+# editor, pulls, previews, notes) at efrizalde/koko b482d8f
+# (docs/refs-dock-b482d8f.md). Manual + on harness changes on
+# the r3-dock branch only; PNGs land in the repo from a
+# reviewed artifact download, not straight from CI.
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/r3-dock]
+    paths:
+      - scripts/refs/**
+      - .github/workflows/refs-dock.yml
+jobs:
+  capture:
+    # ubuntu-22.04 is v1's proven Xvfb + lavapipe capture image
+    # (koko .github/workflows/gpuix-platforms.yml).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI system packages, Xvfb, lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ clang pkg-config \
+            libfontconfig-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
+            libssl-dev libzstd-dev libvulkan1 \
+            mesa-vulkan-drivers vulkan-tools xvfb xauth \
+            x11-utils imagemagick fonts-dejavu-core dbus \
+            fonts-noto-color-emoji fonts-noto-cjk
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.97.1" }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: "1.4.3" }
+      - uses: pnpm/action-setup@v4
+        with: { version: "11.25.0" }
+      - name: Cache v1 checkout + fork addon build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
+          key: refs-addon-b482d8f-v1
+      - name: Capture seeded dock refs (light + dark)
+        run: bash scripts/refs/capture-v1-dock.sh "$GITHUB_WORKSPACE/refs-out"
+      # actions/cache's post-save is skipped on job failure;
+      # save the built addon explicitly so a failed capture
+      # still leaves the next run a warm cache.
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
+          key: refs-addon-b482d8f-v1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dock-refs-b482d8f
+          path: refs-out/

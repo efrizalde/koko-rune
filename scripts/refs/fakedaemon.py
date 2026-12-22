@@ -269,6 +269,240 @@ def accounts():
         for k in AGENT_KINDS]}
 
 
+# --- R3 dock seed (docs/refs-dock-b482d8f.md) ------------------
+# One coherent Alpha workspace behind the transcript fixture
+# thread tid(13): the same files appear in Changes, Explorer,
+# the editor tab and commit history, so every dock scene is a
+# view of one seeded repo, not seven unrelated fixtures.
+
+DOCK_FILES = [
+    {"path": "src/payments/webhook.rs", "status": "modified",
+     "additions": 42, "deletions": 18, "binary": False},
+    {"path": "src/payments/retry.rs", "status": "added",
+     "additions": 87, "deletions": 0, "binary": False},
+    {"path": "tests/webhook_retry.rs", "status": "modified",
+     "additions": 64, "deletions": 6, "binary": False},
+    {"path": "Cargo.lock", "status": "modified",
+     "additions": 12, "deletions": 12, "binary": False,
+     "generated": True},
+]
+
+WEBHOOK_RS = """//! Payment webhook handler: verify, deduplicate, apply.
+
+use crate::payments::retry::{backoff, RetryPolicy};
+use crate::store::Orders;
+
+pub struct Webhook {
+    orders: Orders,
+    policy: RetryPolicy,
+}
+
+impl Webhook {
+    pub fn new(orders: Orders) -> Self {
+        Self { orders, policy: RetryPolicy::default() }
+    }
+
+    /// Applies one delivery. A lost compare-and-swap means the
+    /// order is already terminal, so the caller answers 200.
+    pub async fn handle(&self, event: Event) -> Result<Ack, Error> {
+        let order = self.orders.get(event.order_id).await?;
+        if order.state.is_terminal() {
+            return Ok(Ack::AlreadyApplied);
+        }
+        match self.orders.apply(event.id, event.kind).await {
+            Ok(()) => Ok(Ack::Applied),
+            Err(Error::Conflict) => Ok(Ack::AlreadyApplied),
+            Err(err) if err.is_transient() => {
+                let delay = backoff(self.policy, event.attempt);
+                Err(Error::RetryAfter(delay))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+"""
+
+
+def dock_diff(params):
+    source = params.get("source") or {}
+    kind = source.get("kind", "thread") if isinstance(source, dict) \
+        else "thread"
+    if params.get("thread_id") != tid(13):
+        return {"from": "", "to": "", "files": [], "patch": ""}
+    if kind == "commit":
+        files = DOCK_FILES[:2]
+    elif kind in ("staged",):
+        files = DOCK_FILES[:1]
+    else:
+        files = DOCK_FILES
+    return {"from": "9f31c2a", "to": "working tree",
+            "files": files, "patch": ""}
+
+
+def dock_git_status(params):
+    if params.get("thread_id") != tid(13):
+        return {"is_git": False, "dirty_files": 0,
+                "ahead": 0, "behind": 0, "files": []}
+    return {"is_git": True, "branch": "main", "dirty_files": 3,
+            "staged_files": 1, "unstaged_files": 2,
+            "conflicted_files": 0, "remote": "origin",
+            "ahead": 1, "behind": 0, "upstream": "origin/main",
+            "remote_url":
+                "https://github.com/efrizalde/alpha-service",
+            "pull_request": None,
+            "files": [
+                {"path": "src/payments/webhook.rs",
+                 "staged": True, "unstaged": True},
+                {"path": "src/payments/retry.rs",
+                 "untracked": True},
+                {"path": "tests/webhook_retry.rs",
+                 "unstaged": True},
+            ]}
+
+
+def dock_git_log(params):
+    rows = [
+        ("a41f9c2e8b7d6c5a4f3e2d1c0b9a8f7e6d5c4b3a",
+         "Add retry backoff to the payment webhook handler",
+         "2026-12-09T08:42:00Z", ["main", "origin/main"], True),
+        ("9f31c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4",
+         "Make order apply a compare-and-swap",
+         "2026-12-08T16:05:00Z", [], False),
+        ("77b0d19c2e3f4a5b6c7d8e9f0a1b2c3d4e5f6071",
+         "Add orders_cas_conflict_total counter",
+         "2026-12-08T11:31:00Z", [], False),
+        ("51e8a04f3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e",
+         "Nullable rollout column for payments",
+         "2026-12-07T15:54:00Z", [], False),
+        ("3c6d92b81a0f9e8d7c6b5a4938271605f4e3d2c1",
+         "Cover the flaky checkout test with a regression case",
+         "2026-12-07T09:12:00Z", [], False),
+        ("18aa47d5c6b7a8091a2b3c4d5e6f708192a3b4c5",
+         "Initial Alpha Service scaffold",
+         "2026-12-05T10:00:00Z", [], False),
+    ]
+    commits = []
+    for i, (hash_, subject, date, refs, head) in enumerate(rows):
+        commits.append({
+            "hash": hash_, "author": "Grope", "date": date,
+            "subject": subject, "refs": refs, "is_head": head,
+            "parents": [rows[i + 1][0]] if i + 1 < len(rows)
+                       else [],
+            "lane": 0, "lane_count": 1,
+            "incoming": [] if i == 0 else [0],
+            "through": [],
+            "outgoing": [0] if i + 1 < len(rows) else [],
+        })
+    return {"commits": commits, "branch": "main",
+            "has_more": False}
+
+
+def _entry(name, path, kind):
+    return {"name": name, "path": path, "kind": kind,
+            "size": None}
+
+
+DOCK_TREE = {
+    "": [_entry("docs", "docs", "directory"),
+         _entry("src", "src", "directory"),
+         _entry("tests", "tests", "directory"),
+         _entry("Cargo.lock", "Cargo.lock", "file"),
+         _entry("Cargo.toml", "Cargo.toml", "file"),
+         _entry("README.md", "README.md", "file")],
+    "src": [_entry("payments", "src/payments", "directory"),
+            _entry("lib.rs", "src/lib.rs", "file"),
+            _entry("main.rs", "src/main.rs", "file"),
+            _entry("orders.rs", "src/orders.rs", "file")],
+    "src/payments": [
+        _entry("mod.rs", "src/payments/mod.rs", "file"),
+        _entry("retry.rs", "src/payments/retry.rs", "file"),
+        _entry("webhook.rs", "src/payments/webhook.rs", "file")],
+    "tests": [_entry("webhook_retry.rs",
+                     "tests/webhook_retry.rs", "file")],
+    "docs": [_entry("rollout.md", "docs/rollout.md", "file")],
+}
+
+
+def dock_notes():
+    def note(nid, title, preview, updated, pinned=False,
+             scope="project", project="alpha", checklist=(0, 0)):
+        return {"id": nid, "scope": scope, "project_id": project,
+                "thread_id": None, "title": title,
+                "preview": preview,
+                "checklist": {"done": checklist[0],
+                              "total": checklist[1]},
+                "pinned": pinned, "revision": 1,
+                "created_at": "2026-12-05T10:00:00Z",
+                "updated_at": updated}
+    return {"notes": [
+        note("note-rollout", "Rollout order",
+             "Nullable column first, then the compare-and-swap, "
+             "then the backfill.",
+             "2026-12-09T09:20:00Z", pinned=True),
+        note("note-webhook", "Webhook retry budget",
+             "Five attempts over two minutes; a lost CAS is a "
+             "200, not a retry.",
+             "2026-12-09T08:55:00Z", checklist=(2, 3)),
+        note("note-backfill", "Backfill timings",
+             "11 minutes for 2.1M rows at 500 per batch with "
+             "the 50 ms pause.",
+             "2026-12-08T17:40:00Z"),
+        note("note-metrics", "Conflict counter watch",
+             "orders_cas_conflict_total should stay near zero "
+             "after rollout.",
+             "2026-12-08T12:15:00Z"),
+    ]}
+
+
+def dock_pulls():
+    def pr(number, title, head, additions, deletions, **kw):
+        row = {"number": number, "title": title,
+               "url": "https://github.com/efrizalde/"
+                      "alpha-service/pull/%d" % number,
+               "state": "OPEN", "head": head, "base": "main",
+               "is_draft": False, "author": "efrizalde",
+               "updated_at": "2026-12-09T09:05:00Z",
+               "created_at": "2026-12-08T14:00:00Z",
+               "additions": additions, "deletions": deletions}
+        row.update(kw)
+        return row
+    return {"pull_requests": [
+        pr(128, "Add retry backoff to the payment webhook "
+                "handler", "webhook-retry", 193, 24,
+           review_decision="REVIEW_REQUIRED",
+           merge_state_status="BLOCKED"),
+        pr(127, "Nullable rollout column for payments",
+           "rollout-column", 86, 12,
+           review_decision="APPROVED",
+           merge_state_status="CLEAN"),
+        pr(126, "Spike: on-device summarization for order "
+                "notes", "summarize-spike", 412, 30,
+           is_draft=True),
+        pr(124, "Fix the flaky checkout test",
+           "checkout-flake", 58, 41,
+           checks_summary={"passed": 9, "failed": 2,
+                           "pending": 0}),
+    ]}
+
+
+def dock_artifacts():
+    def artifact(seq, title, path, output):
+        return {"seq": seq, "at": "2026-12-09T09:10:00Z",
+                "call": {"id": "art-%d" % seq, "name": "Artifact",
+                         "input": {"title": title,
+                                   "file_path": path}},
+                "output": output, "is_error": False}
+    return {"artifacts": [
+        artifact(41, "Webhook retry dashboard",
+                 "artifacts/retry-dashboard.html",
+                 {"url": "https://claude.ai/artifacts/"
+                         "webhook-retry-dashboard"}),
+        artifact(38, "Rollout checklist",
+                 "artifacts/rollout-checklist.html",
+                 {"status": "completed"}),
+    ], "next_before_seq": None}
+
+
 def result(method, params, profile="full"):
     if not isinstance(params, dict):
         params = {}
@@ -314,7 +548,7 @@ def result(method, params, profile="full"):
     if method == "schedules.list":
         return {"schedules": []}
     if method == "notes.list":
-        return {"notes": []}
+        return dock_notes()
     if method == "tasks.items.list":
         return {"items": []}
     if method == "sessions.scan_projects":
@@ -370,9 +604,36 @@ def result(method, params, profile="full"):
                 "account_override": False,
                 "effective_permission_mode": "supervised"}
     if method == "threads.diff":
-        # Per-turn diff hydration on the transcript fixture;
-        # generic {} has no files list for the footer to read.
-        return {"from": "", "to": "", "files": [], "patch": ""}
+        # R3 dock Changes (and per-turn footer hydration):
+        # the seeded Alpha workspace diff for tid(13).
+        return dock_diff(params)
+    if method == "threads.checkpoints":
+        return {"checkpoints": [
+            {"thread_id": tid(13), "turn_id": "t3",
+             "before": "9f31c2a", "after": "a41f9c2",
+             "created_at": "2026-12-09T09:15:00Z"},
+            {"thread_id": tid(13), "turn_id": "t4",
+             "before": "a41f9c2", "after": "a41f9c2",
+             "created_at": "2026-12-09T09:16:00Z"},
+        ]}
+    if method == "git.status":
+        return dock_git_status(params)
+    if method == "git.log":
+        return dock_git_log(params)
+    if method == "files.list":
+        path = params.get("path") or ""
+        return {"entries": DOCK_TREE.get(path, [])}
+    if method in ("files.read", "threads.files.read"):
+        content = WEBHOOK_RS
+        return {"content": content, "truncated": False,
+                "binary": False, "size": len(content.encode()),
+                "version": "seed-1"}
+    if method == "github.pr.list":
+        return dock_pulls()
+    if method == "github.issue.list":
+        return {"issues": [], "has_more": False}
+    if method == "threads.artifacts.list":
+        return dock_artifacts()
     if method == "git.branches":
         # New-chat scope resolves to Alpha first, so the draft
         # tray loads branches before Free chat is picked;
