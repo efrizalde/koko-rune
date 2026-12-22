@@ -47,8 +47,9 @@
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 
 use crate::{
-    AGENT_KINDS, AGENTS, BELL, CALENDAR, CHEV_D, FOLDER, GEAR, KEYBOARD, Mode, PERMISSION_MODES,
-    PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State, Tokens, font, glyph, hue, label,
+    AGENT_KINDS, AGENTS, BELL, CALENDAR, CHEV_D, CHEV_R, FOLDER, GEAR, KEYBOARD, Mode,
+    PERMISSION_MODES, PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State, Tokens, font, glyph, hue,
+    label,
 };
 
 static SUN: Icon = glyph(
@@ -891,10 +892,14 @@ fn section_trailing(title: &str, trailing: Option<El>, rows: Vec<El>, t: Tokens)
         .clip_rounded(12.0);
     for (i, row_el) in rows.into_iter().enumerate() {
         if i > 0 {
-            card = card.child(el().h(1.0).mx(18.0).fill(t.wash(0.07)));
+            // v1 draws the card per row: the divider is the
+            // next row's full-width top border, not an inset rule.
+            card = card.child(el().h(1.0).fill(t.wash(0.09)));
         }
         card = card.child(row_el);
     }
+    // v1 Section header: min-height 24 + margin-bottom 12
+    // (Rune `h` is the border box, padding included).
     let mut header = row()
         .h(36.0)
         .pb(12.0)
@@ -1011,6 +1016,19 @@ fn value_row(title: &str, desc: &str, value: &str, t: Tokens) -> El {
     setting_row(title, desc, label(value, 14.0, 400.0, t.dim(0.62)), t)
 }
 
+/// Nav glyph hues: v1's icon-pack glyphs paint in colour
+/// (the ref nav is not monochrome); nearest hue per tab.
+fn tab_hue(id: &str, t: Tokens) -> Color {
+    match id {
+        "appearance" | "notifications" => hue(0x00E8_8A2B),
+        "keyboard" => hue(0x0022_9E6B),
+        "plugins" => hue(0x00D6_4A8A),
+        "projects" => hue(0x00D9_9A2B),
+        "tools" | "skills" => t.dim(0.75),
+        _ => hue(0x003B_82F6),
+    }
+}
+
 /// Settings nav column (256, panel fill).
 fn nav(s: &State, t: Tokens) -> El {
     let st = &s.settings;
@@ -1099,7 +1117,7 @@ fn nav(s: &State, t: Tokens) -> El {
                     s.settings.tab = i;
                     s.settings.query = TextEdit::default();
                 })
-                .child(icon(tab.glyph, 16.0).color(t.text))
+                .child(icon(tab.glyph, 16.0).color(tab_hue(tab.id, t)))
                 .child(label(tab.label, 14.0, 400.0, t.text).truncate()),
         );
     }
@@ -1340,48 +1358,72 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                 .child(label(note, 12.5, 400.0, t.dim(0.58))),
         );
     }
-    // Theme preview cards (v1 Appearance.tsx): Light / Dark /
-    // System window skeletons, selected accent border.
-    let preview = |dark: bool| {
-        let bg = if dark { hue(0x001C_1C1E) } else { Color::WHITE };
-        let bar = if dark {
-            Color::WHITE.alpha(0.35)
+    // Theme preview cards (v1 Appearance.tsx): 112 high,
+    // radius 10, pad 10; sidebar skeleton 28% with divider,
+    // content bars 48%/76%, composer box, bottom bar.
+    // Frame #f7f7f8/#202023, ink #27272a/#ededf0, System
+    // ink #929299 over a split frame (v1 diagonal gradient;
+    // Rune has no gradient fill, so the split is vertical
+    // under one continuous skeleton).
+    let preview = |i: usize| {
+        let frame = if i == 1 {
+            hue(0x0020_2023)
         } else {
-            Color::BLACK.alpha(0.18)
+            hue(0x00F7_F7F8)
         };
-        col()
+        let ink = match i {
+            1 => hue(0x00ED_EDF0),
+            2 => hue(0x0092_9299),
+            _ => hue(0x0027_272A),
+        };
+        let bar = |w: f32, a: f32| el().w(w).h(4.0).radius(2.0).fill(ink.alpha(a));
+        let mut card = row()
             .grow(1.0)
             .h(112.0)
-            .padding(14.0)
-            .gap(9.0)
-            .fill(bg)
-            .child(el().w(52.0).h(6.0).radius(3.0).fill(bar))
-            .child(el().w(38.0).h(6.0).radius(3.0).fill(bar))
-            .child(el().w(46.0).h(6.0).radius(3.0).fill(bar))
-            .child(el().h(6.0))
-            .child(el().h(26.0).radius(6.0).border(1.0, bar.alpha(0.7)))
+            .radius(10.0)
+            .clip_rounded(10.0)
+            .fill(frame)
+            .padding(10.0);
+        if i == 2 {
+            card = card.child(
+                el().w(109.0)
+                    .h(112.0)
+                    .fill(hue(0x0020_2023))
+                    .absolute(108.0, 0.0),
+            );
+        }
+        card.child(
+            col()
+                .w(55.0)
+                .pt(14.0)
+                .pr(7.0)
+                .gap(9.0)
+                .child(bar(48.0, 0.25))
+                .child(bar(48.0, 0.25))
+                .child(bar(48.0, 0.25)),
+        )
+        .child(el().w(1.0).fill(ink.alpha(0.25)))
+        .child(
+            col()
+                .grow(1.0)
+                .pt(16.0)
+                .pl(12.0)
+                .child(bar(62.0, 0.6).mb(7.0))
+                .child(bar(98.0, 0.25).mb(7.0))
+                .child(
+                    el().h(24.0)
+                        .radius(4.0)
+                        .border(1.0, ink.alpha(0.15))
+                        .mt(5.0)
+                        .mb(12.0),
+                )
+                .child(bar(98.0, 0.25)),
+        )
     };
-    let mut theme_cards = row().gap(12.0);
+    let mut theme_cards = row().gap(14.0);
     for (i, name) in ["Light", "Dark", "System"].iter().enumerate() {
         let on = i == st.theme;
-        let card = if i == 2 {
-            row()
-                .grow(1.0)
-                .h(112.0)
-                .radius(12.0)
-                .clip_rounded(12.0)
-                .border(1.0, if on { accent(t) } else { t.wash(0.10) })
-                .child(preview(false))
-                .child(preview(true))
-        } else {
-            row()
-                .grow(1.0)
-                .h(112.0)
-                .radius(12.0)
-                .clip_rounded(12.0)
-                .border(1.0, if on { accent(t) } else { t.wash(0.10) })
-                .child(preview(i == 1))
-        };
+        let card = preview(i).border(1.0, if on { accent(t) } else { t.wash(0.10) });
         theme_cards = theme_cards.child(
             col()
                 .key(format!("settings-theme-{i}"))
@@ -1389,7 +1431,6 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                 .label((*name).to_owned())
                 .a11y_selected(on)
                 .grow(1.0)
-                .gap(10.0)
                 .on_press(move |s: &mut State| {
                     s.settings.theme = i;
                     s.mode = if i == 1 { Mode::Dark } else { Mode::Light };
@@ -1400,15 +1441,12 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                 .child(
                     row()
                         .items_center()
-                        .gap(6.0)
-                        .child(icon(&SUN, 14.0).color(if on {
-                            accent(t)
-                        } else {
-                            hue(0x00E8_8A2B)
-                        }))
+                        .gap(7.0)
+                        .pt(13.0)
+                        .child(icon(&SUN, 16.0).color(if on { accent(t) } else { t.text }))
                         .child(label(
                             name,
-                            13.5,
+                            13.0,
                             if on { 600.0 } else { 400.0 },
                             if on { accent(t) } else { t.text },
                         )),
@@ -1422,11 +1460,12 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
         .child(
             label(
                 "System follows your device’s light and dark appearance.",
-                13.0,
+                12.0,
                 400.0,
                 t.dim(0.62),
             )
-            .pt(12.0),
+            .font(font(12.0, 400.0).lh(19.2))
+            .pt(22.0),
         );
     let window_rows = |t: Tokens| {
         vec![
@@ -1450,7 +1489,7 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                 .gap(8.0)
                 .px(18.0)
                 .py(14.0)
-                .child(icon(&CHEV_D, 12.0).color(t.dim(0.5)))
+                .child(icon(&CHEV_R, 12.0).color(accent(t)))
                 .child(label("Advanced", 14.0, 500.0, t.text).grow(1.0))
                 .child(label("Contrast 0%", 13.0, 400.0, t.dim(0.62))),
         ]
@@ -1804,6 +1843,12 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
         ("Antigravity", "Not signed in", "Not signed in", false),
     ];
     let sel = st.account_sel.min(3);
+    // Provider mark hues (v1 brand marks paint in colour).
+    let mark = |i: usize| match i {
+        1 => hue(0x00D9_7757),
+        3 => hue(0x003B_82F6),
+        _ => t.text,
+    };
     let mut left = col().w(248.0).padding(12.0).gap(2.0);
     for (i, (provider, name, plan, _)) in groups.iter().enumerate() {
         let on = i == sel;
@@ -1813,9 +1858,9 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                     .items_center()
                     .gap(6.0)
                     .px(8.0)
-                    .pt(if i == 0 { 2.0 } else { 14.0 })
+                    .pt(if i == 0 { 2.0 } else { 23.0 })
                     .pb(6.0)
-                    .child(icon(&GEAR, 13.0).color(t.dim(0.62)))
+                    .child(icon(&GEAR, 13.0).color(mark(i)))
                     .child(label(provider, 13.0, 600.0, t.dim(0.62))),
             )
             .child(
@@ -1843,7 +1888,7 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                             .radius(8.0)
                             .center()
                             .fill(t.wash(0.06))
-                            .child(icon(&GEAR, 16.0).color(t.dim(0.62))),
+                            .child(icon(&GEAR, 16.0).color(mark(i))),
                     )
                     .child(
                         col()

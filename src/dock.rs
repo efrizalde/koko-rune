@@ -1824,11 +1824,12 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
     for tab in &dock.tabs {
         strip = strip.child(tab_el(*tab, dock, t));
     }
+    // v1 strip: tabs left, add + collapse at the right edge.
     strip = strip
+        .child(el().grow(1.0))
         .child(icon_btn("dock-add", &PLUS, t, t.dim(0.68), |s| {
             s.dock.add_open = !s.dock.add_open;
         }))
-        .child(el().grow(1.0))
         .child(icon_btn("dock-collapse", &PANEL_R, t, t.dim(0.68), |s| {
             s.dock.open = false;
             s.dock.add_open = false;
@@ -1871,7 +1872,7 @@ fn add_menu(dock: &Dock, t: Tokens) -> El {
                 }),
         );
     }
-    menu.absolute(40.0, 50.0)
+    menu.absolute(352.0, 50.0)
 }
 
 /// NoPanels empty state (kit Empty + panel quick actions).
@@ -3106,7 +3107,7 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
         )))
         .child(
             rich(line.to_owned(), highlight(line))
-                .font(font(12.5, 400.0).mono().lh(20.0))
+                .font(font(12.0, 400.0).mono().lh(20.0))
                 .color(t.text)
                 .truncate(),
         )
