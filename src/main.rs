@@ -23,6 +23,11 @@
 //! answers), send is `threads.create`/`threads.send` with
 //! busy/error settle, and attachments upload via
 //! `POST /assets` before they can send.
+//! R3 projects (src/projects.rs, docs/projects-r3.md): org
+//! controls (view/filter/hide-empty), collapse, Activity
+//! grouping, palette search, create dialog recording the
+//! daemon-shaped `projects.add`; scenes `projects{,-dark}`
+//! seed the add menu over the resting list.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -30,6 +35,7 @@
 mod bundle;
 mod daemon;
 mod dock;
+mod projects;
 mod transcript;
 
 use rune::{
@@ -230,6 +236,10 @@ struct Project {
     name: String,
     threads: Vec<Thread>,
     archived: bool,
+    /// Disclosure state (v1 project card collapse).
+    collapsed: bool,
+    /// Group of repositories (v1 group project).
+    group: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -742,6 +752,8 @@ struct State {
     sent: Vec<String>,
     /// R3 right dock (src/dock.rs).
     dock: dock::Dock,
+    /// R3 projects org/create/search state (src/projects.rs).
+    projects_ui: projects::Ui,
 }
 
 impl Default for State {
@@ -756,6 +768,8 @@ impl Default for State {
                     name: p.name.to_owned(),
                     threads: p.threads.iter().map(Thread::from).collect(),
                     archived: p.archived,
+                    collapsed: false,
+                    group: false,
                 })
                 .collect(),
             recents: SEED_RECENTS.iter().map(Thread::from).collect(),
@@ -793,6 +807,7 @@ impl Default for State {
             new_chat: false,
             sent: Vec::new(),
             dock: dock::Dock::default(),
+            projects_ui: projects::Ui::default(),
         }
     }
 }
@@ -925,6 +940,8 @@ impl State {
                     .map(row)
                     .collect(),
                 archived: lists.archived_projects.contains(&p.id),
+                collapsed: false,
+                group: false,
             })
             .collect();
         self.recents = lists
@@ -995,6 +1012,20 @@ fn icon_button(key: &str, glyph: &'static Icon, t: Tokens, color: Color) -> El {
         .center()
         .hover(t.wash(0.037))
         .child(icon(glyph, 15.0).color(color))
+}
+
+/// Icon button with a press handler (projects org controls).
+fn press_button(
+    key: &str,
+    glyph: &'static Icon,
+    t: Tokens,
+    color: Color,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    icon_button(key, glyph, t, color)
+        .role("button")
+        .label(key.to_owned())
+        .on_press(on_press)
 }
 
 /// 28px titlebar chrome button, glyph 16 (v1 ChromeIcon).
@@ -1208,6 +1239,9 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
 }
 
 fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens) -> El {
+    // Whole header is the disclosure press (v1 card header);
+    // a chevron-only nested button did not receive the press
+    // in the CI interaction test.
     let header = row()
         .key(format!("project-{pi}"))
         .role("button")
@@ -1218,14 +1252,21 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         .gap(4.0)
         .pl(9.0)
         .pr(3.0)
-        .corners([8.0, 8.0, 0.0, 0.0])
+        .corners(if p.collapsed && !s.projects_ui.filtering() {
+            [8.0, 8.0, 8.0, 8.0]
+        } else {
+            [8.0, 8.0, 0.0, 0.0]
+        })
         .fill(t.wash(0.04))
         .hover(t.wash(0.075))
-        .child(
-            el().size(16.0, 16.0)
-                .center()
-                .child(icon(&FOLDER, 16.0).color(hue(0x00D9_9A2B))),
-        )
+        .on_press(move |s: &mut State| {
+            if let Some(p) = s.projects.get_mut(pi) {
+                p.collapsed = !p.collapsed;
+            }
+        })
+        .child(el().size(16.0, 16.0).center().child(
+            icon(if p.group { &projects::FOLDERS } else { &FOLDER }, 16.0).color(hue(0x00D9_9A2B)),
+        ))
         .child(
             label(&p.name, 14.0, 600.0, t.text)
                 .grow(1.0)
@@ -1253,17 +1294,37 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
     let mut block = col()
         .key(format!("project-block-{pi}"))
         .mx(6.0)
-        .pb(2.0)
+        .pb(if p.collapsed && !s.projects_ui.filtering() {
+            0.0
+        } else {
+            2.0
+        })
         .corners([8.0, 8.0, 12.0, 12.0])
         .border(1.0, t.wash(0.12))
-        .child(header)
-        .child(el().h(3.0));
+        .child(header);
+    if p.collapsed && !s.projects_ui.filtering() {
+        return block;
+    }
+    block = block.child(el().h(3.0));
+    if p.threads.is_empty() {
+        block = block.child(
+            row()
+                .key(format!("project-{pi}-empty"))
+                .h(28.0)
+                .items_center()
+                .pl(30.0)
+                .child(label("No threads yet", 14.0, 400.0, t.dim(0.52))),
+        );
+    }
     for (i, th) in p.threads.iter().enumerate() {
+        if !projects::thread_visible(th.status, s.projects_ui.filter) {
+            continue;
+        }
         block = block
             .child(thread_row(first_idx + i, th, 1.0, s, t))
             .child(el().h(2.0));
     }
-    if p.archived {
+    if p.archived && !s.projects_ui.filtering() {
         block = block.child(
             row()
                 .key(format!("archived-{pi}"))
@@ -1381,7 +1442,16 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .pt(10.0)
         .pb(5.0)
         .child(machine)
-        .child(icon_button("search", &SEARCH, t, hue(0x00B4_7A2B)))
+        .child(press_button(
+            "search",
+            &SEARCH,
+            t,
+            hue(0x00B4_7A2B),
+            |s: &mut State| {
+                s.projects_ui.search_open = !s.projects_ui.search_open;
+                s.projects_ui.menu = projects::Menu::None;
+            },
+        ))
         .child(bell);
     let actions = col()
         .key("actions")
@@ -1398,7 +1468,12 @@ fn sidebar(s: &State, t: Tokens) -> El {
             t,
             0x00E5_6B9A,
         ));
-    let section = row()
+    let ui = &s.projects_ui;
+    let view_name = match ui.view {
+        projects::View::Projects => "Projects",
+        projects::View::Activity => "Activity",
+    };
+    let mut section = row()
         .key("section")
         .h(28.0)
         .mx(6.0)
@@ -1406,46 +1481,139 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .mb(4.0)
         .items_center()
         .gap(4.0)
-        .pl(10.0)
+        .pl(8.0)
         .pr(2.0)
-        .child(label("Projects", 14.0, 500.0, t.dim(0.78)))
-        .child(icon(&CHEV_D, 12.0).color(hue(0x003B_82F6)))
-        .child(el().grow(1.0))
+        .child(
+            row()
+                .key("sidebar-view")
+                .role("button")
+                .label("Sidebar view")
+                .h(26.0)
+                .items_center()
+                .gap(4.0)
+                .px(2.0)
+                .radius(5.0)
+                .fill(if ui.menu == projects::Menu::View {
+                    t.wash(0.037)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.037))
+                .on_press(|s: &mut State| {
+                    s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::View {
+                        projects::Menu::None
+                    } else {
+                        projects::Menu::View
+                    };
+                })
+                .child(label(view_name, 14.0, 500.0, t.dim(0.78)))
+                .child(icon(&CHEV_D, 12.0).color(hue(0x003B_82F6))),
+        );
+    if let Some(summary) = ui.summary() {
+        section = section
+            .child(label("·", 14.0, 400.0, t.dim(0.58)))
+            .child(label(summary, 14.0, 400.0, t.dim(0.7)).truncate());
+    }
+    let mut section = section.child(el().grow(1.0));
+    if ui.view == projects::View::Activity {
+        section = section.child(press_button(
+            "activity-new-thread",
+            &EDIT,
+            t,
+            hue(0x00E5_6B9A),
+            |s: &mut State| {
+                s.new_chat = true;
+                s.transcript.clear();
+            },
+        ));
+    }
+    let section = section
         .child(icon_button("mark-all-read", &CHECKS, t, hue(0x0022_9E6B)))
-        .child(icon_button("filter", &FILTER, t, hue(0x003B_82F6)))
-        .child(icon_button("add-project", &FOLDER, t, hue(0x00D9_9A2B)));
+        .child(
+            press_button("filter", &FILTER, t, hue(0x003B_82F6), |s: &mut State| {
+                s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Filter {
+                    projects::Menu::None
+                } else {
+                    projects::Menu::Filter
+                };
+            })
+            .fill(if ui.filtering() || ui.hide_empty {
+                t.wash(0.06)
+            } else {
+                Color::TRANSPARENT
+            }),
+        )
+        .child(press_button(
+            "add-project",
+            &FOLDER,
+            t,
+            hue(0x00D9_9A2B),
+            |s: &mut State| {
+                s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Add {
+                    projects::Menu::None
+                } else {
+                    projects::Menu::Add
+                };
+            },
+        ));
 
-    let mut list = col().key("row-list").w_full();
-    let mut idx = 0;
-    for (pi, p) in s.projects.iter().enumerate() {
-        if pi > 0 {
-            list = list.child(el().h(12.0));
+    let list = if ui.view == projects::View::Activity {
+        projects::activity_list(s, t)
+    } else {
+        let mut list = col().key("row-list").w_full();
+        let mut idx = 0;
+        let mut shown = 0;
+        for (pi, p) in s.projects.iter().enumerate() {
+            if projects::project_visible(p, ui) {
+                if shown > 0 {
+                    list = list.child(el().h(12.0).key(format!("project-gap-{pi}")));
+                }
+                list = list.child(project_block(pi, p, idx, s, t));
+                shown += 1;
+            }
+            idx += p.threads.len();
         }
-        list = list.child(project_block(pi, p, idx, s, t));
-        idx += p.threads.len();
-    }
-    let recents_header = row()
-        .key("recents")
-        .role("button")
-        .label("Recents")
-        .h(28.0)
-        .mx(6.0)
-        .mt(13.0)
-        .items_center()
-        .gap(4.0)
-        .pl(10.0)
-        .radius(8.0)
-        .hover(t.wash(0.037))
-        .child(label("Recents", 14.0, 400.0, t.dim(0.52)))
-        .child(icon(&CHEV_R, 12.0).color(hue(0x003B_82F6)));
-    list = list.child(recents_header);
-    for th in &s.recents {
-        list = list
-            .child(el().h(2.0))
-            .child(col().px(6.0).child(thread_row(idx, th, 0.0, s, t)));
-        idx += 1;
-    }
-    list = list.child(el().h(6.0));
+        if let Some(empty) = projects::empty_message(s, t) {
+            list = list.child(empty);
+        }
+        let recents: Vec<&Thread> = s
+            .recents
+            .iter()
+            .filter(|th| projects::thread_visible(th.status, ui.filter))
+            .collect();
+        if !recents.is_empty() {
+            list = list.child(
+                row()
+                    .key("recents")
+                    .role("button")
+                    .label("Recents")
+                    .h(28.0)
+                    .mx(6.0)
+                    .mt(13.0)
+                    .items_center()
+                    .gap(4.0)
+                    .pl(10.0)
+                    .radius(8.0)
+                    .hover(t.wash(0.037))
+                    .child(label("Recents", 14.0, 400.0, t.dim(0.52)))
+                    .child(icon(&CHEV_R, 12.0).color(hue(0x003B_82F6))),
+            );
+            for th in &s.recents {
+                if projects::thread_visible(th.status, ui.filter) {
+                    list = list
+                        .child(el().h(2.0).key(format!("recent-gap-{idx}")))
+                        .child(
+                            col()
+                                .key(format!("recent-{idx}"))
+                                .px(6.0)
+                                .child(thread_row(idx, th, 0.0, s, t)),
+                        );
+                }
+                idx += 1;
+            }
+        }
+        list.child(el().h(6.0).key("row-list-end"))
+    };
 
     col()
         .key("sidebar")
@@ -2397,6 +2565,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if s.perm_open {
         root = root.child(permission_menu(s, t));
     }
+    if let Some(overlay) = projects::overlay(s, t) {
+        root = root.child(overlay);
+    }
     root
 }
 
@@ -2605,6 +2776,29 @@ fn seed_dock(s: &mut State, mode: Mode, scene: &'static str) {
     s.dock = dock::Dock::seeded(scene);
 }
 
+/// Seeded R3 scenes: 0 filter menu (Pinned), 1 Activity view,
+/// 2 search palette, 3 create dialog with a typed folder path.
+fn seed_projects(s: &mut State, mode: Mode, which: u8) {
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    match which {
+        0 => {
+            s.projects_ui.filter = projects::Filter::Pinned;
+            s.projects_ui.menu = projects::Menu::Filter;
+        }
+        1 => s.projects_ui.view = projects::View::Activity,
+        2 => s.projects_ui.search_open = true,
+        _ => {
+            s.projects_ui.create = Some(projects::Create {
+                group: false,
+                path: TextEdit::new("/home/grope/delta-api"),
+                name: TextEdit::default(),
+            });
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--check-bundle") {
@@ -2736,6 +2930,42 @@ fn main() {
             }),
             ("dock-notes-dark", |s: &mut State| {
                 seed_dock(s, Mode::Dark, "notes")
+            }),
+            ("projects", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.selected = SELECTED;
+                s.conn = daemon::Conn::Connected;
+                s.projects_ui.menu = projects::Menu::Add;
+            }),
+            ("projects-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.selected = SELECTED;
+                s.conn = daemon::Conn::Connected;
+                s.projects_ui.menu = projects::Menu::Add;
+            }),
+            ("projects-filter", |s: &mut State| {
+                seed_projects(s, Mode::Light, 0)
+            }),
+            ("projects-filter-dark", |s: &mut State| {
+                seed_projects(s, Mode::Dark, 0)
+            }),
+            ("projects-activity", |s: &mut State| {
+                seed_projects(s, Mode::Light, 1)
+            }),
+            ("projects-activity-dark", |s: &mut State| {
+                seed_projects(s, Mode::Dark, 1)
+            }),
+            ("projects-search", |s: &mut State| {
+                seed_projects(s, Mode::Light, 2)
+            }),
+            ("projects-search-dark", |s: &mut State| {
+                seed_projects(s, Mode::Dark, 2)
+            }),
+            ("projects-create", |s: &mut State| {
+                seed_projects(s, Mode::Light, 3)
+            }),
+            ("projects-create-dark", |s: &mut State| {
+                seed_projects(s, Mode::Dark, 3)
             }),
         ],
         setup: Some(setup),
@@ -3080,5 +3310,90 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("conn-unavailable").is_some());
         assert!(rt.find("reconnect").is_some());
+    }
+
+    #[test]
+    fn projects_org_create_and_search_interactions() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        let mut tick = 0.0;
+        let mut click = |rt: &mut Runtime<State>, key: &str| {
+            tick += 0.5;
+            let (x, y) = rt.find(key).expect("click target present");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(tick);
+        };
+        rt.frame(0.0);
+        // Filter menu: Pinned keeps only the pinned thread row.
+        click(&mut rt, "filter");
+        assert!(rt.find("projects-filter-menu").is_some());
+        click(&mut rt, "filter-pinned");
+        assert_eq!(rt.state.projects_ui.filter, projects::Filter::Pinned);
+        assert!(rt.find("thread-0").is_some(), "pinned row stays");
+        assert!(rt.find("thread-1").is_none(), "unpinned row filtered");
+        assert!(rt.find("project-block-1").is_none(), "empty group hidden");
+        // Working paints the v1 empty message; its action clears.
+        click(&mut rt, "filter");
+        click(&mut rt, "filter-working");
+        assert!(rt.find("projects-empty").is_some());
+        click(&mut rt, "projects-empty-action");
+        assert_eq!(rt.state.projects_ui.filter, projects::Filter::All);
+        assert!(rt.find("thread-1").is_some());
+        // Collapse Gamma, then expand it again.
+        click(&mut rt, "thread-6");
+        assert_eq!(rt.state.selected, 6, "Gamma thread press lands");
+        click(&mut rt, "project-0");
+        assert!(rt.state.projects[0].collapsed, "Alpha header press lands");
+        click(&mut rt, "project-0");
+        assert!(!rt.state.projects[0].collapsed);
+        click(&mut rt, "project-2");
+        assert!(rt.state.projects[2].collapsed, "Gamma header press lands");
+        assert!(rt.find("thread-6").is_none(), "collapsed rows hide");
+        click(&mut rt, "project-2");
+        assert!(rt.find("thread-6").is_some());
+        // View menu: Activity groups Pinned/Active.
+        click(&mut rt, "sidebar-view");
+        click(&mut rt, "view-activity");
+        assert!(rt.find("activity-pinned").is_some());
+        assert!(rt.find("activity-active").is_some());
+        click(&mut rt, "sidebar-view");
+        click(&mut rt, "view-projects");
+        // Add menu -> create dialog -> local append + recorded add.
+        click(&mut rt, "add-project");
+        assert!(rt.find("projects-add-menu").is_some());
+        click(&mut rt, "add-repository");
+        assert!(rt.find("create-project-dialog").is_some());
+        if let Some(create) = &mut rt.state.projects_ui.create {
+            create.path = TextEdit::new("/home/grope/delta-api");
+        }
+        rt.frame(50.0);
+        click(&mut rt, "create-submit");
+        assert_eq!(rt.state.projects.len(), 4);
+        assert_eq!(rt.state.projects[3].name, "delta-api");
+        assert_eq!(rt.state.projects_ui.pending_adds.len(), 1);
+        assert_eq!(
+            rt.state.projects_ui.pending_adds[0].path,
+            "/home/grope/delta-api"
+        );
+        assert!(rt.find("project-block-3").is_some(), "new card paints");
+        // Search palette: query narrows, thread result selects.
+        click(&mut rt, "search");
+        assert!(rt.find("projects-search").is_some());
+        click(&mut rt, "search-input");
+        rt.paste("offline");
+        rt.frame(60.0);
+        assert!(rt.find("search-thread-4").is_some());
+        assert!(rt.find("search-project-0").is_none(), "Alpha filtered out");
+        click(&mut rt, "search-thread-4");
+        assert_eq!(rt.state.selected, 4);
+        assert!(!rt.state.projects_ui.search_open);
     }
 }
