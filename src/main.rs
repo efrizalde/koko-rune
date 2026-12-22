@@ -15,7 +15,12 @@ struct State {
     selected: usize,
 }
 
-const THREADS: &[&str] = &["New chat", "koko-v2 migration", "parity pass", "release notes"];
+const THREADS: &[&str] = &[
+    "New chat",
+    "koko-v2 migration",
+    "parity pass",
+    "release notes",
+];
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = tok::theme(s.dark);
@@ -42,17 +47,18 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .size(1020.0, 820.0)
         .gap(16.0)
         .fill(t.bg)
-        .child(
-            text(THREADS[s.selected])
-                .font(type_::TITLE)
-                .color(t.text),
-        )
+        .child(text(THREADS[s.selected]).font(type_::TITLE).color(t.text))
         .child(
             text("Ask anything, @ to mention, / for commands")
                 .font(type_::BODY)
                 .color(t.text),
         );
-    row().w_full().h_full().fill(t.bg).child(sidebar).child(content)
+    row()
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .child(sidebar)
+        .child(content)
 }
 
 fn main() {
@@ -83,7 +89,10 @@ mod tests {
 
     #[test]
     fn shell_renders_and_thread_selects() {
-        let env = Env { system_dark: false, scale: 1.0 };
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
         let mut rt = Runtime::new(State::default(), view, (1280.0, 820.0), env);
         rt.frame(0.0);
         let (x, y) = rt.find("thread-2").expect("thread row present");
