@@ -1,3 +1,6 @@
 /target
 *.png
 .ohmyrust/
+
+# v1 reference snaps are committed parity evidence, not build output
+!parity/**/reference-b482d8f/*.png

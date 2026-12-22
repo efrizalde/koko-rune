@@ -1,0 +1,48 @@
+name: refs-b482d8f
+# Re-capture v1 sidebar reference snaps at efrizalde/koko
+# b482d8f (docs/refs-b482d8f.md). Manual + on harness changes
+# on the refs branch only; the PNGs land in the repo from a
+# reviewed artifact download, not straight from CI.
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/refs-b482d8f]
+    paths:
+      - scripts/refs/**
+      - .github/workflows/refs-b482d8f.yml
+jobs:
+  capture:
+    # ubuntu-22.04 is v1's proven Xvfb + lavapipe capture image
+    # (koko .github/workflows/gpuix-platforms.yml).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI system packages, Xvfb, lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ clang pkg-config \
+            libfontconfig-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
+            libssl-dev libzstd-dev libvulkan1 \
+            mesa-vulkan-drivers vulkan-tools xvfb xauth \
+            x11-utils imagemagick fonts-dejavu-core dbus \
+            fonts-noto-color-emoji fonts-noto-cjk
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.97.1" }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: "1.4.3" }
+      - uses: pnpm/action-setup@v4
+        with: { version: "11.25.0" }
+      - name: Cache v1 checkout + fork addon build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
+          key: refs-addon-b482d8f-${{ hashFiles('scripts/refs/capture-v1-sidebar.sh') }}
+      - name: Capture seeded sidebar refs (light + dark)
+        run: bash scripts/refs/capture-v1-sidebar.sh "$GITHUB_WORKSPACE/refs-out"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sidebar-refs-b482d8f
+          path: refs-out/
