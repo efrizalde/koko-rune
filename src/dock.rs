@@ -984,7 +984,11 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
                 .pl(4.0)
                 .pr(8.0)
                 .radius(6.0)
-                .fill(Color::TRANSPARENT)
+                .fill(if selected {
+                    t.wash(0.045)
+                } else {
+                    Color::TRANSPARENT
+                })
                 .hover(t.wash(0.08))
                 .on_press(move |s: &mut State| s.dock.commit = i)
                 .child(lane)
@@ -1066,7 +1070,7 @@ fn changes_pane(dock: &Dock, project: &str, t: Tokens) -> El {
     let env = col()
         .key("dock-environment")
         .w_full()
-        .gap(1.0)
+        .gap(2.0)
         .padding(6.0)
         .child(section_label("Environment", 14.0, t))
         .child(env_row("env-project", &LAPTOP, project, Some("Local"), t))
