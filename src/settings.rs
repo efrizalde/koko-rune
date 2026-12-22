@@ -1,8 +1,8 @@
-//! R4 settings + requests, first slice. Recorded from v1
-//! `b482d8f` source (rust-anything judge; no v1 reference PNG
-//! exists for these surfaces yet, so geometry/tokens/copy are
-//! transcribed from `apps/gpuix/src/settings/*` and
-//! `requests/*`, and the seeded snaps are judged visually):
+//! R4 settings + requests + schedules. Recorded from v1
+//! `b482d8f` (rust-anything judge): reference snaps in
+//! `parity/r4/reference-b482d8f/` (docs/refs-r4-b482d8f.md),
+//! geometry/tokens/copy from `apps/gpuix/src/settings/*`,
+//! `requests/*`, `schedules/*`:
 //!
 //! - Settings page replaces sidebar+content inside the card:
 //!   256 nav (`fills.panel`, pad 6/8/12) + content pane
@@ -21,26 +21,34 @@
 //! - Switch: 32x20 track radius 10, on `#0169cc`/`#3386d6`,
 //!   off `#d4d4d4`/`#4a4a4a`, white 16 thumb travelling 12
 //!   (kit/Switch.tsx, kit/controls.ts).
-//! - Requests: cards that pause a turn (requests/README):
-//!   header glyph tile 24 r7 + title + chip + `1 of N` badge,
-//!   content well radius 9, numbered choice rows min-height
-//!   32 radius 10 (digits follow visible order, Decline
-//!   last), titles/rows from requests/model.ts ("Run this
-//!   command?", "Run once", "Decline and tell …").
-//! - Schedules is a rail page in v1, not a settings tab; the
-//!   first slice is the list pane with enable switches.
+//! - Requests: only the front pending approval paints, over
+//!   the composer, with queue slivers + `1 of N` badge when
+//!   more wait (transcript/Requests.tsx): header glyph tile
+//!   24 r7 + title + badge + folder chip, content well
+//!   radius 9, numbered rows min-height 32 radius 10 bled 8
+//!   into the gutter (digits follow visible order, Decline
+//!   last), hint line + Cancel turn. Titles/rows from
+//!   requests/model.ts ("Run this command?", "Run once",
+//!   "Decline and tell …").
+//! - Schedules is a rail page: list in the sidebar's place
+//!   (44 rows, project dot, timing line, Suggested templates)
+//!   + choose-a-schedule empty page with starter templates.
 //!
-//! Values are daemon-shaped: every control records the v1
-//! `updateSettings({ key: value })` patch it would send in
-//! `patches` (local until the settings RPC slice; no daemon
-//! write is claimed). Request answers record the v1 decision
-//! kind (`allow_once`, …) the same way.
+//! Daemon wiring (src/daemon.rs): `settings.get` document
+//! applied on connect; control changes record the patch and
+//! queue a whole-document `settings.update` (v1 store.ts
+//! shape, with `base`); `schedules.list` rows replace the
+//! seed, enable toggles send `schedules.set_enabled`;
+//! `threads.get` pending approvals become the request queue
+//! and answers send `approvals.respond`. Without a daemon
+//! document (seeded snaps) patches/answers record locally
+//! in `patches`/`answered` and nothing is claimed sent.
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 
 use crate::{
-    AGENTS, BELL, CALENDAR, CHEV_D, FOLDER, GEAR, KEYBOARD, Mode, PERMISSION_MODES, PLUS, SEARCH,
-    SHIELD, State, Tokens, font, glyph, hue, label,
+    AGENT_KINDS, AGENTS, BELL, CALENDAR, CHEV_D, FOLDER, GEAR, KEYBOARD, Mode, PERMISSION_MODES,
+    PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State, Tokens, font, glyph, hue, label,
 };
 
 static SUN: Icon = glyph(
@@ -260,9 +268,12 @@ const TABS: &[Tab] = &[
 /// One queued request card (v1 approval/question shapes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
+    /// Daemon approval id (`approvals.respond` key); seeded
+    /// rows carry the seed ids.
+    pub id: String,
     pub title: String,
-    /// Thread the request pauses (chip).
-    pub thread: String,
+    /// Folder chip (thread cwd tail, v1 folderLabel).
+    pub chip: String,
     /// Content-well body (command / path / question detail).
     pub well: String,
     pub mono_well: bool,
@@ -275,14 +286,15 @@ pub struct Request {
 pub fn seed_requests() -> Vec<Request> {
     vec![
         Request {
+            id: "r4-approval-1".to_owned(),
             title: "Run this command?".to_owned(),
-            thread: "Fix the flaky checkout test".to_owned(),
+            chip: "/seed".to_owned(),
             well: "cargo test --test checkout -- --nocapture".to_owned(),
             mono_well: true,
             options: vec![
                 ("Run once".to_owned(), "allow_once".to_owned()),
                 (
-                    "Allow cargo test for this session".to_owned(),
+                    "Allow `cargo test` commands for this session".to_owned(),
                     "allow_always".to_owned(),
                 ),
                 (
@@ -292,12 +304,13 @@ pub fn seed_requests() -> Vec<Request> {
             ],
         },
         Request {
+            id: "r4-approval-2".to_owned(),
             title: "Apply this edit?".to_owned(),
-            thread: "Fix the flaky checkout test".to_owned(),
-            well: "src/checkout.rs · +12 −4".to_owned(),
+            chip: "/seed".to_owned(),
+            well: "src/checkout.rs".to_owned(),
             mono_well: true,
             options: vec![
-                ("Allow once".to_owned(), "allow_once".to_owned()),
+                ("Apply edit".to_owned(), "allow_once".to_owned()),
                 (
                     "Allow edits for this session".to_owned(),
                     "allow_always".to_owned(),
@@ -309,19 +322,14 @@ pub fn seed_requests() -> Vec<Request> {
             ],
         },
         Request {
+            id: "r4-approval-3".to_owned(),
             title: "Which retry budget should the webhook use?".to_owned(),
-            thread: "Add retry backoff to the payment webhook handler".to_owned(),
-            well: "The handler currently retries three times with a fixed delay.".to_owned(),
+            chip: "/seed".to_owned(),
+            well: "Three retries · Five retries".to_owned(),
             mono_well: false,
             options: vec![
-                (
-                    "Three attempts, exponential backoff".to_owned(),
-                    "answer:0".to_owned(),
-                ),
-                (
-                    "Five attempts, exponential backoff".to_owned(),
-                    "answer:1".to_owned(),
-                ),
+                ("Three retries".to_owned(), "allow_once".to_owned()),
+                ("Five retries".to_owned(), "allow_always".to_owned()),
                 (
                     "Decline and tell Claude what to do instead".to_owned(),
                     "decline".to_owned(),
@@ -329,6 +337,160 @@ pub fn seed_requests() -> Vec<Request> {
             ],
         },
     ]
+}
+
+/// One schedules-list row (v1 `Schedule` subset the list
+/// paints: name, timing/project line, enabled).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRow {
+    /// Schedule id (`schedules.set_enabled` key).
+    pub id: String,
+    pub name: String,
+    /// Second line (listLine: timing · project, or Paused).
+    pub line: String,
+    pub enabled: bool,
+    /// Owning project id; the line names it once lists land.
+    pub project_id: String,
+}
+
+/// Seeded schedules, same rows the r4 fakedaemon serves.
+pub fn seed_schedules() -> Vec<ScheduleRow> {
+    vec![
+        ScheduleRow {
+            id: "morning-triage".to_owned(),
+            name: "Morning triage".to_owned(),
+            line: "Weekdays at 9:00 AM · Alpha Service".to_owned(),
+            enabled: true,
+            project_id: "alpha".to_owned(),
+        },
+        ScheduleRow {
+            id: "dependency-sweep".to_owned(),
+            name: "Dependency sweep".to_owned(),
+            line: "Mondays at 10:00 AM · Alpha Service".to_owned(),
+            enabled: true,
+            project_id: "alpha".to_owned(),
+        },
+        ScheduleRow {
+            id: "release-notes-draft".to_owned(),
+            name: "Release notes draft".to_owned(),
+            line: "Paused".to_owned(),
+            enabled: false,
+            project_id: "alpha".to_owned(),
+        },
+    ]
+}
+
+/// Maps one daemon `ApprovalRequest` to a request card
+/// (requests/model.ts subset: command, edit, question,
+/// generic). `chip` is the thread cwd folder label.
+pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
+    let get = |k: &str| v.get(k).and_then(serde_json::Value::as_str).unwrap_or("");
+    let tool = get("tool_name");
+    let input = v.get("input").cloned().unwrap_or(serde_json::Value::Null);
+    let decline = (
+        "Decline and tell Claude what to do instead".to_owned(),
+        "decline".to_owned(),
+    );
+    let (title, well, mono, options) = if tool == "Bash" || tool == "bash" || tool == "shell" {
+        let command = input
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut options = vec![("Run once".to_owned(), "allow_once".to_owned())];
+        // Session rule suggestion names the allowed prefix.
+        if let Some(rule) = v
+            .pointer("/suggestions/0/rules/0/ruleContent")
+            .and_then(serde_json::Value::as_str)
+        {
+            let prefix = rule.trim_end_matches(":*");
+            options.push((
+                format!("Allow `{prefix}` commands for this session"),
+                "allow_always".to_owned(),
+            ));
+        }
+        options.push(decline);
+        ("Run this command?".to_owned(), command, true, options)
+    } else if tool == "Edit" || tool == "Write" || tool == "apply_patch" || tool == "edit" {
+        let path = input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let title = if tool == "Write" {
+            "Create this file?"
+        } else {
+            "Apply this edit?"
+        };
+        (
+            title.to_owned(),
+            path,
+            true,
+            vec![
+                ("Apply edit".to_owned(), "allow_once".to_owned()),
+                (
+                    "Allow edits for this session".to_owned(),
+                    "allow_always".to_owned(),
+                ),
+                decline,
+            ],
+        )
+    } else if tool == "AskUserQuestion" {
+        let q = input.pointer("/questions/0");
+        let title = q
+            .and_then(|q| q.get("question"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("A question is waiting")
+            .to_owned();
+        let labels: Vec<String> = q
+            .and_then(|q| q.get("options"))
+            .and_then(serde_json::Value::as_array)
+            .map(|opts| {
+                opts.iter()
+                    .filter_map(|o| o.get("label").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut options: Vec<(String, String)> = labels
+            .iter()
+            .map(|l| (l.clone(), "allow_once".to_owned()))
+            .collect();
+        options.push(decline);
+        (title, labels.join(" · "), false, options)
+    } else {
+        (
+            if get("summary").is_empty() {
+                format!("Allow {tool}?")
+            } else {
+                get("summary").to_owned()
+            },
+            tool.to_owned(),
+            true,
+            vec![("Allow once".to_owned(), "allow_once".to_owned()), decline],
+        )
+    };
+    Request {
+        id: get("id").to_owned(),
+        title,
+        chip: chip.to_owned(),
+        well,
+        mono_well: mono,
+        options,
+    }
+}
+
+/// A daemon write a control queued; `poll` drains these into
+/// daemon commands (no client = recorded only, never faked).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Out {
+    /// Whole-document `settings.update` from the stored doc.
+    SettingsDoc,
+    /// `approvals.respond` for one answered request.
+    Respond { id: String, decision: String },
+    /// `schedules.set_enabled` for one toggled schedule.
+    ScheduleEnabled { id: String, enabled: bool },
 }
 
 /// Settings + requests + schedules state. Field names track
@@ -373,7 +535,16 @@ pub struct Settings {
     pub keep_awake_while_working: bool,
     /// Generic switch rows on the remaining panes, by table index.
     pub extra: Vec<bool>,
-    pub schedule_enabled: Vec<bool>,
+    pub schedules: Vec<ScheduleRow>,
+    pub open_schedule: Option<usize>,
+    pub account_sel: usize,
+    /// Last daemon `settings.get`/`settings.update` document;
+    /// `None` in seeded scenes (patches record locally only).
+    pub doc: Option<serde_json::Value>,
+    /// Document the held doc was edited from (`base`).
+    pub base_doc: Option<serde_json::Value>,
+    /// Queued daemon writes for `poll` to drain.
+    pub outbox: Vec<Out>,
     /// Daemon-shaped patch log: `key=value` per control change.
     pub patches: Vec<String>,
     pub requests: Vec<Request>,
@@ -415,8 +586,13 @@ impl Default for Settings {
             share_opencode: false,
             save_power_on_battery: false,
             keep_awake_while_working: true,
-            extra: vec![true; 24],
-            schedule_enabled: vec![true, true, false],
+            extra: (0..24).map(|i| i != 9).collect(), // 9: daemon auto-update off
+            schedules: seed_schedules(),
+            open_schedule: None,
+            account_sel: 0,
+            doc: None,
+            base_doc: None,
+            outbox: Vec::new(),
             patches: Vec::new(),
             requests: Vec::new(),
             answered: Vec::new(),
@@ -431,6 +607,54 @@ impl Settings {
 
     fn patch(&mut self, key: &str, value: &str) {
         self.patches.push(format!("{key}={value}"));
+        if let Some(doc) = &mut self.doc {
+            apply_patch_to_doc(doc, key, value);
+            self.outbox.push(Out::SettingsDoc);
+        }
+    }
+
+    /// Adopts a daemon settings document: known fields land
+    /// in the pane controls, the document itself is kept as
+    /// the `settings.update` base for later writes.
+    pub fn apply_doc(&mut self, doc: serde_json::Value) {
+        let get_bool = |key: &str| doc.get(key).and_then(serde_json::Value::as_bool);
+        if let Some(v) = get_bool("worktrees_default") {
+            self.worktrees_default = v;
+        }
+        if let Some(v) = get_bool("generate_titles") {
+            self.generate_titles = v;
+        }
+        if let Some(v) = get_bool("tell_agents_about_koko") {
+            self.tell_agents_about_koko = v;
+        }
+        if let Some(v) = get_bool("notifications") {
+            self.notifications = v;
+        }
+        if let Some(v) = get_bool("auto_update_harnesses") {
+            self.auto_update_harnesses = v;
+        }
+        if let Some(kind) = doc
+            .get("default_provider")
+            .and_then(serde_json::Value::as_str)
+            && let Some(i) = AGENT_KINDS.iter().position(|k| *k == kind)
+        {
+            self.default_provider = i;
+        }
+        if let Some(mode) = doc
+            .get("default_permission_mode")
+            .and_then(serde_json::Value::as_str)
+            && let Some(i) = PERMISSION_WIRE.iter().position(|m| *m == mode)
+        {
+            self.default_permission = i;
+        }
+        if let Some(n) = doc
+            .pointer("/orchestration/max_active_children")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.max_active_children = usize::try_from(n).unwrap_or(4).clamp(1, 16);
+        }
+        self.base_doc = Some(doc.clone());
+        self.doc = Some(doc);
     }
 
     /// Answer the front request with option `i`; the queue
@@ -445,6 +669,14 @@ impl Settings {
             .get(i)
             .map_or("decline", |(_, kind)| kind.as_str())
             .to_owned();
+        self.outbox.push(Out::Respond {
+            id: front.id,
+            decision: if kind == "decline" {
+                "deny".to_owned()
+            } else {
+                kind.clone()
+            },
+        });
         self.answered.push(kind);
         if self.requests.is_empty() {
             self.requests_open = false;
@@ -466,6 +698,66 @@ impl Settings {
             .map(|(i, _)| i)
             .collect()
     }
+}
+
+/// Writes one recorded patch into the settings document at
+/// its v1 field. Keys with no daemon field (appearance,
+/// icon pack, local rows) stay local records only.
+fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
+    let Some(obj) = doc.as_object_mut() else {
+        return;
+    };
+    let boolean = |v: &str| serde_json::Value::Bool(v == "true");
+    match key {
+        "worktrees_default"
+        | "generate_titles"
+        | "tell_agents_about_koko"
+        | "notifications"
+        | "auto_update_harnesses" => {
+            obj.insert(key.to_owned(), boolean(value));
+        }
+        "default_provider" => {
+            if let Some(i) = AGENTS.iter().position(|a| *a == value) {
+                obj.insert(
+                    key.to_owned(),
+                    serde_json::Value::String(AGENT_KINDS[i].to_owned()),
+                );
+            }
+        }
+        "default_permission_mode" => {
+            if let Some(i) = PERMISSION_LABELS.iter().position(|m| *m == value) {
+                obj.insert(
+                    key.to_owned(),
+                    serde_json::Value::String(PERMISSION_WIRE[i].to_owned()),
+                );
+            }
+        }
+        "max_active_children" => {
+            if let Ok(n) = value.parse::<u64>()
+                && let Some(orch) = obj
+                    .get_mut("orchestration")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                orch.insert(key.to_owned(), serde_json::Value::from(n));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// v1 PERMISSION_LABEL / PERMISSION_HINT (shared/lib/format).
+const PERMISSION_LABELS: [&str; 4] = ["Supervised", "Accept edits", "Auto", "Full access"];
+const PERMISSION_HINTS: [&str; 4] = [
+    "Asks before every edit, command, and network call.",
+    "Edits files freely. Asks before commands and network calls.",
+    "The agent decides and only asks when unsure.",
+    "Never asks. Use in a sandbox or a worktree.",
+];
+
+/// v1 settings card fill: ink wash over content (measured
+/// 235,234,228 light), not the white popover card.
+fn card_fill(t: Tokens) -> Color {
+    if t.dark { t.card } else { hue(0x00EB_EAE4) }
 }
 
 fn accent(t: Tokens) -> Color {
@@ -561,11 +853,16 @@ fn button(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'sta
 fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
     let mut text_col = col().grow(1.0).shrink().gap(4.0);
     if !title.is_empty() {
-        text_col = text_col.child(label(title, 14.0, 500.0, t.text).wrap());
+        text_col = text_col.child(
+            label(title, 14.0, 500.0, t.text)
+                .font(font(14.0, 500.0).lh(21.0))
+                .wrap(),
+        );
     }
     if !desc.is_empty() {
         text_col = text_col.child(
             label(desc, 14.0, 400.0, t.dim(0.62))
+                .font(font(14.0, 400.0).lh(21.7))
                 .wrap()
                 .w(451.0)
                 .shrink(),
@@ -583,9 +880,13 @@ fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
 /// Titled card of rows; divider between rows (v1 draws the
 /// card per row, same paint).
 fn section(title: &str, rows: Vec<El>, t: Tokens) -> El {
+    section_trailing(title, None, rows, t)
+}
+
+fn section_trailing(title: &str, trailing: Option<El>, rows: Vec<El>, t: Tokens) -> El {
     let mut card = col()
         .radius(12.0)
-        .fill(t.card)
+        .fill(card_fill(t))
         .border(1.0, t.wash(0.09))
         .clip_rounded(12.0);
     for (i, row_el) in rows.into_iter().enumerate() {
@@ -594,10 +895,15 @@ fn section(title: &str, rows: Vec<El>, t: Tokens) -> El {
         }
         card = card.child(row_el);
     }
-    col()
-        .pb(30.0)
-        .child(label(title, 14.0, 600.0, t.text).pl(2.0).pb(12.0).h(36.0))
-        .child(card)
+    let mut header = row()
+        .h(36.0)
+        .pb(12.0)
+        .items_center()
+        .child(label(title, 14.0, 600.0, t.text).pl(2.0).grow(1.0));
+    if let Some(trailing) = trailing {
+        header = header.child(trailing);
+    }
+    col().pb(30.0).child(header).child(card)
 }
 
 /// Switch row bound to a named boolean field via a setter
@@ -847,15 +1153,15 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                 ),
                 setting_row(
                     "Default permissions",
-                    PERMISSION_MODES[st.default_permission].2,
+                    PERMISSION_HINTS[st.default_permission],
                     select(
                         "settings-permissions",
-                        PERMISSION_MODES[st.default_permission].1,
+                        PERMISSION_LABELS[st.default_permission],
                         t,
                         |s: &mut State| {
                             s.settings.default_permission =
                                 (s.settings.default_permission + 1) % PERMISSION_MODES.len();
-                            let name = PERMISSION_MODES[s.settings.default_permission].1;
+                            let name = PERMISSION_LABELS[s.settings.default_permission];
                             s.settings.patch("default_permission_mode", name);
                         },
                     ),
@@ -1034,28 +1340,181 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                 .child(label(note, 12.5, 400.0, t.dim(0.58))),
         );
     }
-    vec![
-        section(
-            "Theme",
-            vec![setting_row(
-                "Appearance",
-                "Light, dark, or follow your system.",
+    // Theme preview cards (v1 Appearance.tsx): Light / Dark /
+    // System window skeletons, selected accent border.
+    let preview = |dark: bool| {
+        let bg = if dark { hue(0x001C_1C1E) } else { Color::WHITE };
+        let bar = if dark {
+            Color::WHITE.alpha(0.35)
+        } else {
+            Color::BLACK.alpha(0.18)
+        };
+        col()
+            .grow(1.0)
+            .h(112.0)
+            .padding(14.0)
+            .gap(9.0)
+            .fill(bg)
+            .child(el().w(52.0).h(6.0).radius(3.0).fill(bar))
+            .child(el().w(38.0).h(6.0).radius(3.0).fill(bar))
+            .child(el().w(46.0).h(6.0).radius(3.0).fill(bar))
+            .child(el().h(6.0))
+            .child(el().h(26.0).radius(6.0).border(1.0, bar.alpha(0.7)))
+    };
+    let mut theme_cards = row().gap(12.0);
+    for (i, name) in ["Light", "Dark", "System"].iter().enumerate() {
+        let on = i == st.theme;
+        let card = if i == 2 {
+            row()
+                .grow(1.0)
+                .h(112.0)
+                .radius(12.0)
+                .clip_rounded(12.0)
+                .border(1.0, if on { accent(t) } else { t.wash(0.10) })
+                .child(preview(false))
+                .child(preview(true))
+        } else {
+            row()
+                .grow(1.0)
+                .h(112.0)
+                .radius(12.0)
+                .clip_rounded(12.0)
+                .border(1.0, if on { accent(t) } else { t.wash(0.10) })
+                .child(preview(i == 1))
+        };
+        theme_cards = theme_cards.child(
+            col()
+                .key(format!("settings-theme-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .a11y_selected(on)
+                .grow(1.0)
+                .gap(10.0)
+                .on_press(move |s: &mut State| {
+                    s.settings.theme = i;
+                    s.mode = if i == 1 { Mode::Dark } else { Mode::Light };
+                    s.settings
+                        .patch("appearance", ["light", "dark", "system"][i]);
+                })
+                .child(card)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(icon(&SUN, 14.0).color(if on {
+                            accent(t)
+                        } else {
+                            hue(0x00E8_8A2B)
+                        }))
+                        .child(label(
+                            name,
+                            13.5,
+                            if on { 600.0 } else { 400.0 },
+                            if on { accent(t) } else { t.text },
+                        )),
+                ),
+        );
+    }
+    let theme_section = col()
+        .pb(30.0)
+        .child(label("Theme", 14.0, 600.0, t.text).pl(2.0).pb(12.0).h(36.0))
+        .child(theme_cards)
+        .child(
+            label(
+                "System follows your device’s light and dark appearance.",
+                13.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .pt(12.0),
+        );
+    let window_rows = |t: Tokens| {
+        vec![
+            setting_row(
+                "Window",
+                "Translucent turns the sidebar, menus and composer to glass. On this system the window itself stays solid.",
                 segmented(
-                    "settings-theme",
-                    &["Light", "Dark", "System"],
-                    st.theme,
+                    "settings-window-material",
+                    &["Solid", "Translucent"],
+                    0,
                     t,
                     |s, i| {
-                        s.settings.theme = i;
-                        s.mode = if i == 1 { Mode::Dark } else { Mode::Light };
                         s.settings
-                            .patch("appearance", ["light", "dark", "system"][i]);
+                            .patch("window_material", ["solid", "translucent"][i]);
                     },
                 ),
                 t,
-            )],
+            ),
+            row()
+                .items_center()
+                .gap(8.0)
+                .px(18.0)
+                .py(14.0)
+                .child(icon(&CHEV_D, 12.0).color(t.dim(0.5)))
+                .child(label("Advanced", 14.0, 500.0, t.text).grow(1.0))
+                .child(label("Contrast 0%", 13.0, 400.0, t.dim(0.62))),
+        ]
+    };
+    let in_use = |t: Tokens| label("In use now", 13.0, 400.0, t.dim(0.62));
+    let use_button = |name: &'static str, t: Tokens| {
+        button(
+            &format!("settings-use-{name}"),
+            &format!("Use {name} theme"),
             t,
-        ),
+            move |s: &mut State| {
+                s.mode = if name == "dark" {
+                    Mode::Dark
+                } else {
+                    Mode::Light
+                };
+                s.settings.patch("appearance", name);
+            },
+        )
+    };
+    let light_trailing = if t.dark {
+        row()
+            .items_center()
+            .gap(10.0)
+            .child(label(
+                "Used when your system switches to light",
+                13.0,
+                400.0,
+                t.dim(0.62),
+            ))
+            .child(use_button("light", t))
+    } else {
+        row().child(in_use(t))
+    };
+    let dark_trailing = if t.dark {
+        row().child(in_use(t))
+    } else {
+        row()
+            .items_center()
+            .gap(10.0)
+            .child(label(
+                "Used when your system switches to dark",
+                13.0,
+                400.0,
+                t.dim(0.62),
+            ))
+            .child(use_button("dark", t))
+    };
+    // In-use theme section first (v1 orders by current mode).
+    let (first, second) = if t.dark {
+        (
+            section_trailing("Dark theme", Some(dark_trailing), window_rows(t), t),
+            section_trailing("Light theme", Some(light_trailing), window_rows(t), t),
+        )
+    } else {
+        (
+            section_trailing("Light theme", Some(light_trailing), window_rows(t), t),
+            section_trailing("Dark theme", Some(dark_trailing), window_rows(t), t),
+        )
+    };
+    vec![
+        theme_section,
+        first,
+        second,
         section("Icons", vec![pack_row], t),
         section(
             "Privacy",
@@ -1249,7 +1708,54 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
                     st,
                     t,
                 ),
+                setting_row(
+                    "",
+                    "Uses each CLI's updater or its existing Homebrew package. Custom binaries and version-managed installations stay under your control.",
+                    el().size(0.0, 0.0),
+                    t,
+                ),
+                extra_row(
+                    9,
+                    "Update the daemon automatically",
+                    "Check the release feed daily on this machine. Install and restart when nothing is running.",
+                    st,
+                    t,
+                ),
+                setting_row(
+                    "kokod",
+                    "parity · linux x86_64",
+                    row()
+                        .items_center()
+                        .gap(14.0)
+                        .child(label("0.3.2", 13.0, 400.0, t.dim(0.62)))
+                        .child(button(
+                            "daemon-check",
+                            "Check for updates",
+                            t,
+                            |s: &mut State| {
+                                s.settings.patch("daemon_check", "run");
+                            },
+                        )),
+                    t,
+                ),
             ],
+            t,
+        ),
+        section(
+            "OMP profiles",
+            vec![setting_row(
+                "Default profile",
+                "For new chats.",
+                select(
+                    "settings-omp-profile",
+                    "Use environment",
+                    t,
+                    |s: &mut State| {
+                        s.settings.patch("omp_profile", "default");
+                    },
+                ),
+                t,
+            )],
             t,
         ),
         section("Installed agents", installed, t),
@@ -1287,93 +1793,159 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
 }
 
 fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
+    // Master-detail (v1 Accounts.tsx): provider groups left,
+    // selected account right. Seed: Codex Plus + Claude Max
+    // terminal logins signed in, Cursor/Antigravity not.
     let st = &s.settings;
-    let account =
-        |name: &'static str, detail: &'static str, badge: Option<&'static str>, color: u32| {
-            let mut title_row = row().items_center().gap(8.0).child(
-                el().size(28.0, 28.0)
+    let groups: [(&str, &str, &str, bool); 4] = [
+        ("Codex", "Terminal login", "Plus", true),
+        ("Claude Code", "Terminal login", "Max", true),
+        ("Cursor", "Not signed in", "Not signed in", false),
+        ("Antigravity", "Not signed in", "Not signed in", false),
+    ];
+    let sel = st.account_sel.min(3);
+    let mut left = col().w(248.0).padding(12.0).gap(2.0);
+    for (i, (provider, name, plan, _)) in groups.iter().enumerate() {
+        let on = i == sel;
+        left = left
+            .child(
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .px(8.0)
+                    .pt(if i == 0 { 2.0 } else { 14.0 })
+                    .pb(6.0)
+                    .child(icon(&GEAR, 13.0).color(t.dim(0.62)))
+                    .child(label(provider, 13.0, 600.0, t.dim(0.62))),
+            )
+            .child(
+                row()
+                    .key(format!("account-row-{i}"))
+                    .role("button")
+                    .label((*name).to_owned())
+                    .a11y_selected(on)
+                    .items_center()
+                    .gap(10.0)
+                    .px(8.0)
+                    .py(8.0)
                     .radius(8.0)
-                    .center()
-                    .fill(hue(color).alpha(0.14))
-                    .child(icon(&USERS, 15.0).color(hue(color))),
+                    .fill(if on {
+                        accent(t).alpha(0.14)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(t.wash(0.04))
+                    .on_press(move |s: &mut State| {
+                        s.settings.account_sel = i;
+                    })
+                    .child(
+                        el().size(32.0, 32.0)
+                            .radius(8.0)
+                            .center()
+                            .fill(t.wash(0.06))
+                            .child(icon(&GEAR, 16.0).color(t.dim(0.62))),
+                    )
+                    .child(
+                        col()
+                            .gap(1.0)
+                            .child(label(name, 14.0, 500.0, t.text))
+                            .child(label(plan, 12.5, 400.0, t.dim(0.62))),
+                    ),
             );
-            title_row = title_row.child(
+    }
+    let (provider, name, plan, signed_in) = groups[sel];
+    let mut right = col().grow(1.0).padding(24.0).gap(20.0);
+    right = right.child(
+        row()
+            .items_center()
+            .gap(12.0)
+            .child(
+                el().size(40.0, 40.0)
+                    .radius(10.0)
+                    .center()
+                    .fill(t.wash(0.06))
+                    .child(icon(&GEAR, 20.0).color(t.dim(0.62))),
+            )
+            .child(
                 col()
                     .gap(1.0)
-                    .child(label(name, 14.0, 500.0, t.text))
-                    .child(label(detail, 12.5, 400.0, t.dim(0.58))),
+                    .child(label(name, 17.0, 600.0, t.text))
+                    .child(label(plan, 13.0, 400.0, t.dim(0.62))),
+            ),
+    );
+    if signed_in {
+        right = right
+            .child(
+                col()
+                    .gap(10.0)
+                    .child(label("Machines", 13.0, 600.0, t.dim(0.62)))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .px(14.0)
+                            .py(12.0)
+                            .radius(10.0)
+                            .border(1.0, t.wash(0.09))
+                            .child(label("This computer", 13.5, 500.0, t.text))
+                            .child(label("This computer", 13.0, 400.0, t.dim(0.45)).grow(1.0))
+                            .child(el().size(7.0, 7.0).radius(4.0).fill(hue(0x0022_C55E)))
+                            .child(label("Signed in", 13.0, 400.0, t.dim(0.62)))
+                            .child(icon(&GEAR, 14.0).color(accent(t))),
+                    ),
+            )
+            .child(
+                col()
+                    .radius(12.0)
+                    .border(1.0, t.wash(0.09))
+                    .clip_rounded(12.0)
+                    .child(setting_row(
+                        &format!("Default for {provider}"),
+                        "",
+                        switch("account-default", On::Yes, t, |s: &mut State| {
+                            s.settings.patch("account_default", "toggle");
+                        }),
+                        t,
+                    ))
+                    .child(el().h(1.0).mx(18.0).fill(t.wash(0.07)))
+                    .child(setting_row(
+                        "Projects",
+                        "",
+                        button("account-projects", "Choose…", t, |s: &mut State| {
+                            s.settings.patch("account_projects", "choose");
+                        }),
+                        t,
+                    ))
+                    .child(el().h(1.0).mx(18.0).fill(t.wash(0.07)))
+                    .child(setting_row(
+                        "Compact idle threads",
+                        "",
+                        select("account-compact", "Use default", t, |s: &mut State| {
+                            s.settings.patch("account_compact", "default");
+                        }),
+                        t,
+                    )),
             );
-            if let Some(badge) = badge {
-                title_row = title_row.child(
-                    row()
-                        .h(20.0)
-                        .items_center()
-                        .px(8.0)
-                        .radius(10.0)
-                        .fill(accent(t).alpha(if t.dark { 0.24 } else { 0.11 }))
-                        .child(label(badge, 11.5, 600.0, accent(t))),
-                );
-            }
-            row()
-                .items_center()
-                .gap(12.0)
-                .px(18.0)
-                .py(14.0)
-                .child(title_row.grow(1.0))
-                .child(button(
-                    &format!("account-manage-{name}"),
-                    "Manage",
-                    t,
-                    |s: &mut State| s.settings.patch("account_manage", "open"),
-                ))
-        };
+    } else {
+        right = right.child(label(
+            "Sign in to use this agent on this machine.",
+            14.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
     vec![
-        section(
-            "Signed in",
-            vec![
-                account(
-                    "Claude Code",
-                    "Max plan · This computer",
-                    Some("Default"),
-                    0x00D9_7757,
-                ),
-                account("Codex", "Plus plan · This computer", None, 0x0022_9E6B),
-                setting_row(
-                    "Add account",
-                    "Sign in to another agent account on this machine.",
-                    button("account-add", "Add account", t, |s: &mut State| {
-                        s.settings.patch("account_add", "open");
-                    }),
-                    t,
-                ),
-            ],
-            t,
-        ),
-        section(
-            "Shared sign-ins",
-            vec![
-                switch_row(
-                    "Share Codex sign-in",
-                    "A machine without its own sign-in uses the one you choose. Claude Code is never shared: sign in to it on each machine.",
-                    "share_codex",
-                    st,
-                    t,
-                ),
-                switch_row(
-                    "Share OpenCode sign-in",
-                    "Offer this machine's OpenCode sign-in to your other machines.",
-                    "share_opencode",
-                    st,
-                    t,
-                ),
-            ],
-            t,
-        ),
+        row()
+            .radius(12.0)
+            .fill(card_fill(t))
+            .border(1.0, t.wash(0.09))
+            .clip_rounded(12.0)
+            .child(left)
+            .child(el().w(1.0).fill(t.wash(0.09)))
+            .child(right),
     ]
 }
 
-/// Remaining panes from v1 section titles (sections.ts) with
-/// their first rows; deep editors are later slices.
 fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
     let st = &s.settings;
     match id {
@@ -1667,10 +2239,15 @@ fn pane(s: &State, t: Tokens) -> Vec<El> {
 pub fn view(s: &State, t: Tokens) -> El {
     let tab = &TABS[s.settings.tab.min(TABS.len() - 1)];
     let mut column = col().w(680.0).pt(26.0);
-    let mut heading = col()
-        .gap(9.0)
-        .pb(34.0)
-        .child(label(tab.label, 28.0, 600.0, t.text));
+    let mut title_row = row()
+        .items_center()
+        .child(label(tab.label, 28.0, 600.0, t.text).grow(1.0));
+    if tab.id == "accounts" {
+        title_row = title_row.child(button("accounts-add", "Add account", t, |s: &mut State| {
+            s.settings.patch("account_add", "open");
+        }));
+    }
+    let mut heading = col().gap(9.0).pb(34.0).child(title_row);
     if !tab.desc.is_empty() {
         heading = heading.child(label(tab.desc, 14.0, 400.0, t.dim(0.62)).wrap());
     }
@@ -1696,348 +2273,581 @@ pub fn view(s: &State, t: Tokens) -> El {
         .child(content)
 }
 
-/// Requests queue surface: the front card over the composer
-/// column (v1 tray arrangement), queue badge `1 of N`.
-/// Answering advances the queue; empty queue closes the tray.
+/// Requests surface: queue slivers + the front card over the
+/// composer column (v1 StackedPanel + ApprovalCard). Only
+/// the front request paints; answering advances the queue.
 pub fn requests_view(s: &State, t: Tokens) -> El {
     let st = &s.settings;
-    let mut column = col().key("requests-column").w(735.0).gap(10.0);
-    if let Some(front) = st.requests.first() {
-        let mut card = col()
-            .key("request-card")
-            .radius(14.0)
-            .fill(t.card)
-            .border(1.0, t.wash(0.10))
-            .shadow(2.0, 12.0, Color::BLACK.alpha(0.10))
-            .px(16.0)
-            .pt(14.0)
-            .pb(12.0)
-            .child(
-                row()
-                    .items_center()
-                    .gap(10.0)
-                    .child(
-                        el().size(24.0, 24.0)
-                            .radius(7.0)
-                            .center()
-                            .fill(t.wash(0.06))
-                            .child(
-                                icon(
-                                    if front.title.contains("edit") {
-                                        &PENCIL
-                                    } else if front.mono_well {
-                                        &TERM
-                                    } else {
-                                        &EYE
-                                    },
-                                    14.0,
-                                )
-                                .color(hue(0x00E8_8A2B)),
-                            ),
-                    )
-                    .child(
-                        label(&front.title, 15.0, 600.0, t.text)
-                            .grow(1.0)
-                            .shrink()
-                            .truncate(),
-                    )
-                    .child(
-                        row()
-                            .h(22.0)
-                            .items_center()
-                            .px(9.0)
-                            .radius(11.0)
-                            .fill(t.wash(0.05))
-                            .child(label(&front.thread, 12.0, 500.0, t.dim(0.68)).truncate()),
-                    )
-                    .child(
-                        row()
-                            .h(20.0)
-                            .items_center()
-                            .px(7.0)
-                            .radius(10.0)
-                            .fill(accent(t).alpha(if t.dark { 0.20 } else { 0.10 }))
-                            .child(label(
-                                &format!("1 of {}", st.requests.len()),
-                                11.5,
-                                600.0,
-                                accent(t),
-                            )),
-                    ),
-            )
-            .child(
-                row()
-                    .key("request-well")
-                    .mt(10.0)
-                    .px(12.0)
-                    .py(9.0)
-                    .radius(9.0)
-                    .fill(t.code_bg)
-                    .child(
-                        label(&front.well, 13.0, 400.0, t.dim(0.88))
-                            .font(if front.mono_well {
-                                font(13.0, 400.0).mono()
-                            } else {
-                                font(13.0, 400.0)
-                            })
-                            .wrap()
-                            .grow(1.0)
-                            .shrink(),
-                    ),
-            );
-        for (i, (name, _kind)) in front.options.iter().enumerate() {
-            let decline = i + 1 == front.options.len();
-            card = card.child(
-                row()
-                    .key(format!("request-option-{i}"))
-                    .role("button")
-                    .label(name.clone())
-                    .min_h(32.0)
-                    .mt(4.0)
-                    .items_center()
-                    .gap(10.0)
-                    .px(8.0)
-                    .py(7.0)
-                    .radius(10.0)
-                    .fill(if i == 0 {
-                        accent(t).alpha(if t.dark { 0.16 } else { 0.09 })
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover(t.wash(0.045))
-                    .on_press(move |s: &mut State| s.settings.answer(i))
-                    .child(
-                        el().size(18.0, 18.0)
-                            .radius(5.0)
-                            .center()
-                            .border(1.0, t.wash(0.14))
-                            .child(label(
-                                &format!("{}", i + 1),
-                                11.0,
-                                600.0,
-                                if i == 0 { accent(t) } else { t.dim(0.55) },
-                            )),
-                    )
-                    .child(
-                        label(
-                            name,
-                            13.5,
-                            if i == 0 { 500.0 } else { 400.0 },
-                            if decline { t.dim(0.68) } else { t.text },
-                        )
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                    )
-                    .child(if i == 0 {
-                        label("↵", 13.0, 400.0, accent(t))
-                    } else {
-                        el().size(13.0, 13.0)
-                    }),
-            );
-        }
-        card = card.child(
-            label(
-                "Press a number to choose · Esc cancels the turn",
-                12.0,
-                400.0,
-                t.dim(0.45),
-            )
-            .pt(8.0)
-            .pl(8.0),
-        );
-        column = column.child(card);
-        // Queued behind the front card, collapsed to one line each.
-        for (i, queued) in st.requests.iter().skip(1).enumerate() {
-            column = column.child(
-                row()
-                    .key(format!("request-queued-{i}"))
-                    .h(36.0)
-                    .items_center()
-                    .gap(10.0)
-                    .px(16.0)
-                    .radius(12.0)
-                    .fill(t.card)
-                    .border(1.0, t.wash(0.08))
-                    .child(
-                        icon(
-                            if queued.title.contains("edit") {
-                                &PENCIL
-                            } else if queued.mono_well {
-                                &TERM
-                            } else {
-                                &EYE
-                            },
-                            14.0,
-                        )
-                        .color(t.dim(0.5)),
-                    )
-                    .child(
-                        label(&queued.title, 13.5, 500.0, t.dim(0.75))
-                            .grow(1.0)
-                            .shrink()
-                            .truncate(),
-                    )
-                    .child(label(&queued.thread, 12.0, 400.0, t.dim(0.45)).truncate()),
-            );
-        }
+    let mut column = col().key("requests-column").w(735.0).items_center();
+    let Some(front) = st.requests.first() else {
+        return column;
+    };
+    // Sheets peeking above the card while more wait (max 2).
+    let sliver = |width: f32, alpha: f32| {
+        el().w(width)
+            .h(5.0)
+            .mb(-1.0)
+            .corners([10.0, 10.0, 0.0, 0.0])
+            .fill(t.popover.alpha(alpha))
+            .border(1.0, t.wash(0.076))
+    };
+    if st.requests.len() > 2 {
+        column = column.child(sliver(735.0 * 0.84, 0.45));
     }
-    column
-}
-
-/// Schedules rail page, first slice: list pane in the
-/// settings frame (nav list + detail column of schedule rows
-/// with enable switches).
-pub fn schedules_view(s: &State, t: Tokens) -> El {
-    let st = &s.settings;
-    let schedules: [(&str, &str, &str); 3] = [
-        (
-            "Morning triage",
-            "Weekdays · 9:00 AM",
-            "Next run tomorrow 9:00 AM",
-        ),
-        (
-            "Dependency sweep",
-            "Mondays · 10:00 AM",
-            "Next run Monday 10:00 AM",
-        ),
-        ("Release notes draft", "Fridays · 4:00 PM", "Paused"),
-    ];
-    let nav_col = col()
-        .key("schedules-nav")
-        .w(256.0)
-        .h_full()
-        .px(6.0)
-        .pt(8.0)
-        .pb(12.0)
-        .fill(t.sidebar)
-        .corners([12.0, 0.0, 0.0, 12.0])
+    if st.requests.len() > 1 {
+        column = column.child(sliver(735.0 * 0.887, 0.7));
+    }
+    let mut card = col()
+        .key("request-card")
+        .w(735.0)
+        .radius(13.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.076))
         .child(
-            row()
-                .key("schedules-back")
-                .role("button")
-                .label("Back to workspace")
-                .h(28.0)
-                .items_center()
-                .gap(8.0)
-                .pl(8.0)
-                .radius(8.0)
-                .hover(t.wash(0.037))
-                .on_press(|s: &mut State| s.settings.schedules_open = false)
-                .child(icon(&ARROW_L, 16.0).color(t.dim(0.62)))
-                .child(label("Back to workspace", 14.0, 400.0, t.text)),
-        )
-        .child(
-            label("Schedules", 14.0, 500.0, t.dim(0.62))
-                .pl(8.0)
-                .pt(16.0)
-                .h(33.0),
-        )
-        .child(
-            row()
-                .key("schedules-all")
-                .h(28.0)
-                .items_center()
-                .gap(8.0)
-                .px(8.0)
-                .radius(6.0)
-                .fill(t.wash(if t.dark { 0.10 } else { 0.07 }))
-                .child(icon(&CALENDAR, 16.0).color(hue(0x00E5_6B9A)))
-                .child(label("All schedules", 14.0, 400.0, t.text)),
-        )
-        .child(el().grow(1.0))
-        .child(
-            row()
-                .key("schedules-new")
-                .role("button")
-                .label("New schedule")
-                .h(32.0)
-                .items_center()
-                .gap(8.0)
-                .px(10.0)
-                .radius(8.0)
-                .fill(t.wash(0.05))
-                .hover(t.wash(0.08))
-                .on_press(|s: &mut State| s.settings.patch("schedule_new", "open"))
-                .child(icon(&PLUS, 14.0).color(accent(t)))
-                .child(label("New schedule", 13.5, 500.0, t.text)),
+            row().mt(4.0).mb(-2.0).mx(6.0).child(el().grow(1.0)).child(
+                row()
+                    .key("request-hide")
+                    .role("button")
+                    .label("Hide this request while reading")
+                    .h(22.0)
+                    .items_center()
+                    .px(8.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.045))
+                    .on_press(|s: &mut State| {
+                        s.settings.requests_open = false;
+                    })
+                    .child(label("Hide while I read", 12.0, 500.0, t.dim(0.45))),
+            ),
         );
-    let mut rows = Vec::new();
-    for (i, (name, cadence, next)) in schedules.iter().enumerate() {
-        let on = st.schedule_enabled.get(i).copied().unwrap_or(false);
-        rows.push(
+    let mut body = col().px(16.0).pt(14.0).pb(12.0);
+    // Header: glyph tile, title, queue badge, folder chip.
+    let mut header = row()
+        .items_center()
+        .gap(10.0)
+        .min_h(24.0)
+        .child(
+            el().size(24.0, 24.0)
+                .radius(7.0)
+                .center()
+                .fill(t.wash(0.06))
+                .child(
+                    icon(
+                        if front.title.contains("edit") {
+                            &PENCIL
+                        } else if front.mono_well {
+                            &TERM
+                        } else {
+                            &EYE
+                        },
+                        14.0,
+                    )
+                    .color(t.dim(0.62)),
+                ),
+        )
+        .child(
+            label(&front.title, 14.0, 600.0, t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    if st.requests.len() > 1 {
+        header = header.child(
             row()
+                .h(20.0)
                 .items_center()
-                .gap(14.0)
-                .px(18.0)
-                .py(16.0)
-                .child(
-                    el().size(32.0, 32.0)
-                        .radius(9.0)
-                        .center()
-                        .fill(hue(0x00E5_6B9A).alpha(0.12))
-                        .child(icon(&CALENDAR, 16.0).color(hue(0x00E5_6B9A))),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(2.0)
-                        .child(label(name, 14.0, 500.0, t.text))
-                        .child(label(
-                            &format!("{cadence} · {next}"),
-                            13.0,
-                            400.0,
-                            t.dim(0.58),
-                        )),
-                )
-                .child(switch(
-                    &format!("schedule-{i}"),
-                    on.into(),
-                    t,
-                    move |s: &mut State| {
-                        if let Some(slot) = s.settings.schedule_enabled.get_mut(i) {
-                            let value = flip(slot);
-                            s.settings.patch(&format!("schedule_{i}_enabled"), value);
-                        }
+                .px(7.0)
+                .radius(10.0)
+                .fill(accent(t).alpha(if t.dark { 0.20 } else { 0.10 }))
+                .child(label(
+                    &format!("1 of {}", st.requests.len()),
+                    11.5,
+                    600.0,
+                    if t.dark {
+                        hue(0x008C_C1F4)
+                    } else {
+                        hue(0x0001_60BD)
                     },
                 )),
         );
     }
-    let column = col()
-        .w(680.0)
-        .pt(26.0)
-        .child(
-            col()
-                .gap(9.0)
-                .pb(34.0)
-                .child(label("Schedules", 28.0, 600.0, t.text))
-                .child(
-                    label(
-                        "Threads Koko starts on a cadence, on the machine you choose.",
-                        14.0,
-                        400.0,
-                        t.dim(0.62),
-                    )
-                    .wrap(),
-                ),
+    header = header.child(
+        row()
+            .h(22.0)
+            .items_center()
+            .gap(5.0)
+            .pl(7.0)
+            .pr(9.0)
+            .radius(11.0)
+            .fill(t.wash(0.06))
+            .child(icon(&FOLDER, 12.0).color(t.dim(0.45)))
+            .child(label(&front.chip, 12.0, 500.0, t.dim(0.68)).truncate()),
+    );
+    body = body.child(header);
+    // Content well: command mono with $ gutter, else plain.
+    let well_text = if front.mono_well {
+        row()
+            .gap(10.0)
+            .child(label("$", 12.0, 400.0, t.dim(0.45)).font(font(12.0, 400.0).mono()))
+            .child(
+                label(&front.well, 12.0, 400.0, t.dim(0.88))
+                    .font(font(12.0, 400.0).mono())
+                    .wrap()
+                    .grow(1.0)
+                    .shrink(),
+            )
+    } else {
+        row().child(
+            label(&front.well, 13.0, 400.0, t.dim(0.88))
+                .wrap()
+                .grow(1.0)
+                .shrink(),
         )
-        .child(section("Your schedules", rows, t));
-    let content = col()
-        .key("schedules-content")
+    };
+    body = body.child(
+        col()
+            .key("request-well")
+            .mt(10.0)
+            .pl(10.0)
+            .pr(12.0)
+            .py(9.0)
+            .radius(9.0)
+            .fill(t.wash(if t.dark { 0.24 } else { 0.04 }))
+            .border(1.0, t.wash(0.06))
+            .child(well_text),
+    );
+    // Numbered rows, bled 8 into the gutter, gap 2.
+    let mut rows = col().mt(10.0).mx(-8.0).gap(2.0);
+    for (i, (name, _kind)) in front.options.iter().enumerate() {
+        let highlighted = i == 0;
+        let fg = if highlighted {
+            if t.dark {
+                hue(0x008C_C1F4)
+            } else {
+                hue(0x0001_60BD)
+            }
+        } else {
+            t.text
+        };
+        rows = rows.child(
+            row()
+                .key(format!("request-option-{i}"))
+                .role("button")
+                .label(name.clone())
+                .min_h(32.0)
+                .items_center()
+                .gap(10.0)
+                .px(8.0)
+                .py(7.0)
+                .radius(10.0)
+                .fill(if highlighted {
+                    accent(t).alpha(if t.dark { 0.17 } else { 0.09 })
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.045))
+                .on_press(move |s: &mut State| s.settings.answer(i))
+                .child(
+                    el().w(24.0).h(18.0).center().child(
+                        el().size(18.0, 18.0)
+                            .radius(5.0)
+                            .center()
+                            .border(
+                                1.0,
+                                if highlighted {
+                                    accent(t).alpha(0.6)
+                                } else {
+                                    t.wash(0.12)
+                                },
+                            )
+                            .child(label(
+                                &format!("{}", i + 1),
+                                11.0,
+                                600.0,
+                                if highlighted { fg } else { t.dim(0.62) },
+                            )),
+                    ),
+                )
+                .child(
+                    option_label(name, fg, if highlighted { 600.0 } else { 500.0 }, t)
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(if highlighted {
+                    label("↵", 13.0, 400.0, fg)
+                } else {
+                    el().size(13.0, 13.0)
+                }),
+        );
+    }
+    body = body.child(rows);
+    // Hint line + Cancel turn.
+    let kbd = |keys: &str| {
+        row()
+            .h(18.0)
+            .items_center()
+            .px(5.0)
+            .radius(5.0)
+            .fill(t.wash(0.06))
+            .border(1.0, t.wash(0.10))
+            .child(label(keys, 11.0, 500.0, t.dim(0.62)))
+    };
+    let hint = |text: &str| label(text, 12.0, 400.0, t.dim(0.45));
+    body = body.child(
+        row()
+            .mt(8.0)
+            .min_h(22.0)
+            .items_center()
+            .gap(5.0)
+            .child(kbd("↑ ↓"))
+            .child(hint("to move"))
+            .child(hint("·"))
+            .child(kbd("1"))
+            .child(hint("–"))
+            .child(kbd(&front.options.len().to_string()))
+            .child(hint("or"))
+            .child(kbd("↵"))
+            .child(hint("to choose"))
+            .child(el().grow(1.0))
+            .child(
+                row()
+                    .key("request-cancel")
+                    .role("button")
+                    .label("Cancel turn")
+                    .h(22.0)
+                    .items_center()
+                    .gap(6.0)
+                    .pl(8.0)
+                    .pr(6.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.06))
+                    .on_press(|s: &mut State| {
+                        s.settings.patch("request_cancel", "turn");
+                    })
+                    .child(label("Cancel turn", 12.0, 500.0, t.dim(0.62)))
+                    .child(kbd("esc")),
+            ),
+    );
+    card = card.child(body);
+    column.child(card)
+}
+
+/// Option label with `code` parts as mono chips (RowLabel).
+fn option_label(name: &str, fg: Color, weight: f32, t: Tokens) -> El {
+    if !name.contains('`') {
+        return label(name, 13.0, weight, fg).truncate();
+    }
+    let mut row_el = row().items_center().gap(4.0);
+    for (i, part) in name.split('`').enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if i % 2 == 1 {
+            row_el = row_el.child(
+                row()
+                    .h(20.0)
+                    .items_center()
+                    .px(5.0)
+                    .radius(5.0)
+                    .fill(if weight > 500.0 {
+                        accent(t).alpha(0.2)
+                    } else {
+                        t.wash(0.06)
+                    })
+                    .child(label(part, 11.5, 400.0, fg).font(font(11.5, 400.0).mono())),
+            );
+        } else {
+            row_el = row_el.child(label(part.trim(), 13.0, weight, fg));
+        }
+    }
+    row_el
+}
+
+/// Starter templates (v1 SCHEDULE_TEMPLATES): name, blurb,
+/// timing line, glyph.
+const TEMPLATES: [(&str, &str, &str); 3] = [
+    (
+        "Nightly test self-healing",
+        "Run the tests overnight, fix what broke",
+        "Every day at 2:00 AM",
+    ),
+    (
+        "PR gatekeeper",
+        "Watch open pull requests for blockers",
+        "Weekdays at 9:00 AM",
+    ),
+    (
+        "Dependency watch",
+        "Outdated and vulnerable dependencies, weekly",
+        "Mondays at 7:30 AM",
+    ),
+];
+
+/// Schedules rail page: list in the sidebar's place +
+/// choose-a-schedule empty page with starter templates.
+/// Opening a schedule (editor) is a later slice; rows record
+/// the open intent, enable state is the daemon's.
+pub fn schedules_view(s: &State, t: Tokens) -> El {
+    let st = &s.settings;
+    let mut list = col()
+        .key("schedules-sidebar")
+        .w(256.0)
+        .h_full()
+        .fill(t.sidebar)
+        .corners([12.0, 0.0, 0.0, 12.0])
+        .child(
+            row()
+                .h(48.0)
+                .items_center()
+                .pl(16.0)
+                .pr(10.0)
+                .gap(8.0)
+                .child(label("Schedules", 15.0, 600.0, t.text).grow(1.0))
+                .child(
+                    el().key("schedule-new")
+                        .role("button")
+                        .label("New schedule")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.045))
+                        .on_press(|s: &mut State| {
+                            s.settings.patch("schedule_new", "open");
+                        })
+                        .child(icon(&PLUS, 16.0).color(t.dim(0.62))),
+                ),
+        );
+    let mut rows = col().grow(1.0).min_h(0.0);
+    for (i, sched) in st.schedules.iter().enumerate() {
+        rows = rows.child(
+            col().px(8.0).child(
+                row()
+                    .key(format!("schedule-row-{}", sched.id))
+                    .role("button")
+                    .label(sched.name.clone())
+                    .h(44.0)
+                    .items_center()
+                    .gap(9.0)
+                    .px(8.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.04))
+                    .on_press(move |s: &mut State| {
+                        s.settings.open_schedule = Some(i);
+                    })
+                    .child(
+                        el().w(16.0)
+                            .center()
+                            .child(el().size(7.0, 7.0).radius(4.0).fill(hue(0x009A_86CF))),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(1.0)
+                            .child(
+                                label(
+                                    &sched.name,
+                                    13.0,
+                                    400.0,
+                                    if sched.enabled { t.text } else { t.dim(0.62) },
+                                )
+                                .truncate(),
+                            )
+                            .child(label(&sched.line, 12.0, 400.0, t.dim(0.45)).truncate()),
+                    ),
+            ),
+        );
+    }
+    list = list.child(rows.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+    // Suggested automations under the list.
+    let mut suggested = col().key("schedules-suggested").px(8.0).pb(10.0);
+    suggested = suggested.child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .pl(8.0)
+            .pr(2.0)
+            .pt(10.0)
+            .pb(4.0)
+            .child(label("Suggested", 12.0, 600.0, t.dim(0.62)).grow(1.0))
+            .child(
+                row()
+                    .key("schedules-suggested-not-now")
+                    .role("button")
+                    .label("Not now")
+                    .h(24.0)
+                    .items_center()
+                    .px(8.0)
+                    .radius(6.0)
+                    .hover(t.wash(0.045))
+                    .on_press(|s: &mut State| {
+                        s.settings.patch("schedules_suggestions", "hidden");
+                    })
+                    .child(label("Not now", 12.0, 500.0, t.dim(0.62))),
+            ),
+    );
+    for (name, blurb, _timing) in TEMPLATES {
+        suggested = suggested.child(
+            row()
+                .min_h(44.0)
+                .items_center()
+                .gap(9.0)
+                .pl(8.0)
+                .pr(2.0)
+                .radius(7.0)
+                .hover(t.wash(0.04))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(1.0)
+                        .child(label(name, 13.0, 400.0, t.text).truncate())
+                        .child(label(blurb, 12.0, 400.0, t.dim(0.45)).truncate()),
+                ),
+        );
+    }
+    list = list.child(suggested);
+    // Empty page: media card, title, description, primary
+    // button, starter template cards.
+    let mut cards = row().gap(8.0).w(560.0);
+    for (name, blurb, timing) in TEMPLATES {
+        cards = cards.child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .padding(11.0)
+                .radius(12.0)
+                .fill(card_fill(t))
+                .border(1.0, t.wash(0.09))
+                .hover(t.wash(0.03))
+                .child(
+                    el().size(26.0, 26.0)
+                        .mb(8.0)
+                        .radius(8.0)
+                        .center()
+                        .fill(t.wash(0.06))
+                        .child(icon(&CALENDAR, 14.0).color(t.dim(0.62))),
+                )
+                .child(label(name, 13.0, 600.0, t.text).wrap())
+                .child(label(blurb, 12.0, 400.0, t.dim(0.62)).wrap())
+                .child(label(timing, 12.0, 400.0, t.dim(0.45)).truncate()),
+        );
+    }
+    if let Some(open) = st.open_schedule.filter(|i| *i < st.schedules.len()) {
+        let sched = &st.schedules[open];
+        let detail = col()
+            .key("schedule-detail")
+            .grow(1.0)
+            .h_full()
+            .min_h(0.0)
+            .padding(32.0)
+            .gap(16.0)
+            .fill(t.content)
+            .corners([0.0, 12.0, 12.0, 0.0])
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .child(label(&sched.name, 20.0, 600.0, t.text).grow(1.0))
+                    .child(button(
+                        "schedule-toggle",
+                        if sched.enabled { "Pause" } else { "Resume" },
+                        t,
+                        move |s: &mut State| {
+                            if let Some(row) = s.settings.schedules.get_mut(open) {
+                                row.enabled = !row.enabled;
+                                let (id, enabled) = (row.id.clone(), row.enabled);
+                                s.settings.outbox.push(Out::ScheduleEnabled { id, enabled });
+                            }
+                        },
+                    )),
+            )
+            .child(label(&sched.line, 14.0, 400.0, t.dim(0.62)))
+            .child(label(
+                "The schedule editor lands in a later slice; pause/resume is wired to the daemon.",
+                13.0,
+                400.0,
+                t.dim(0.45),
+            ));
+        return row()
+            .grow(1.0)
+            .h_full()
+            .min_h(0.0)
+            .child(list)
+            .child(detail);
+    }
+    let page = col()
+        .key("schedules-empty")
         .grow(1.0)
         .h_full()
         .min_h(0.0)
         .items_center()
+        .justify_center()
+        .gap(24.0)
+        .padding(48.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
-        .child(column.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+        .child(
+            col()
+                .items_center()
+                .child(
+                    el().size(36.0, 36.0)
+                        .mb(24.0)
+                        .radius(8.0)
+                        .center()
+                        .fill(t.card)
+                        .border(1.0, t.wash(0.10))
+                        .shadow(1.0, 3.0, Color::BLACK.alpha(0.05))
+                        .child(icon(&CALENDAR, 18.0).color(hue(0x00E5_6B9A))),
+                )
+                .child(label("Choose a schedule", 20.0, 600.0, t.text))
+                .child(
+                    label(
+                        "An agent runs your prompt at the times you pick.",
+                        14.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .mt(4.0),
+                ),
+        )
+        .child(
+            col()
+                .items_center()
+                .gap(16.0)
+                .child(
+                    row()
+                        .key("schedules-create")
+                        .role("button")
+                        .label("New schedule")
+                        .h(32.0)
+                        .items_center()
+                        .gap(6.0)
+                        .px(14.0)
+                        .radius(8.0)
+                        .fill(accent(t).alpha(0.14))
+                        .hover(accent(t).alpha(0.20))
+                        .on_press(|s: &mut State| {
+                            s.settings.patch("schedule_new", "open");
+                        })
+                        .child(icon(&PLUS, 14.0).color(accent(t)))
+                        .child(label("New schedule", 13.5, 500.0, accent(t))),
+                )
+                .child(
+                    col()
+                        .items_center()
+                        .gap(8.0)
+                        .pt(28.0)
+                        .child(label("Start from a template", 12.0, 400.0, t.dim(0.62)))
+                        .child(cards),
+                ),
+        );
     row()
         .key("page-schedules")
         .grow(1.0)
         .h_full()
-        .child(nav_col)
-        .child(content)
+        .child(list)
+        .child(page)
 }
 
 #[cfg(test)]
@@ -2079,6 +2889,70 @@ mod tests {
                 "fetch_base_branch=false".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn doc_apply_and_patch_queue_daemon_write() {
+        let mut st = Settings::default();
+        // No doc: patch records locally, nothing queued.
+        apply_toggle(&mut st, "worktrees_default");
+        assert!(st.outbox.is_empty());
+        st.apply_doc(serde_json::json!({
+            "default_provider": "codex",
+            "default_permission_mode": "auto",
+            "worktrees_default": true,
+            "generate_titles": false,
+            "orchestration": {"max_active_children": 8},
+        }));
+        assert_eq!(st.default_provider, 0);
+        assert_eq!(st.default_permission, 2);
+        assert!(st.worktrees_default);
+        assert!(!st.generate_titles);
+        assert_eq!(st.max_active_children, 8);
+        apply_toggle(&mut st, "generate_titles");
+        assert_eq!(st.outbox, vec![Out::SettingsDoc]);
+        assert_eq!(
+            st.doc.as_ref().unwrap()["generate_titles"],
+            serde_json::json!(true)
+        );
+        // Answer queues approvals.respond with deny for decline.
+        st.requests = seed_requests();
+        st.requests_open = true;
+        st.answer(2);
+        assert_eq!(
+            st.outbox.last(),
+            Some(&Out::Respond {
+                id: "r4-approval-1".to_owned(),
+                decision: "deny".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn approval_mapping_command_edit_question() {
+        let cmd = request_from_approval(
+            &serde_json::json!({
+                "id": "a1", "tool_name": "Bash",
+                "input": {"command": "cargo test"},
+                "suggestions": [{"rules": [{"ruleContent": "cargo test:*"}]}],
+            }),
+            "/seed",
+        );
+        assert_eq!(cmd.title, "Run this command?");
+        assert_eq!(
+            cmd.options[1].0,
+            "Allow `cargo test` commands for this session"
+        );
+        assert_eq!(cmd.options.last().unwrap().1, "decline");
+        let edit = request_from_approval(
+            &serde_json::json!({
+                "id": "a2", "tool_name": "Edit",
+                "input": {"file_path": "src/x.rs"}, "suggestions": [],
+            }),
+            "/seed",
+        );
+        assert_eq!(edit.title, "Apply this edit?");
+        assert_eq!(edit.well, "src/x.rs");
     }
 
     #[test]

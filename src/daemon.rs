@@ -285,13 +285,20 @@ pub enum Event {
     },
     /// Project/thread lists loaded or refreshed.
     Lists(Box<Lists>),
-    /// Open thread's transcript folded from `threads.get`.
+    /// Open thread's transcript folded from `threads.get`,
+    /// with its pending approvals as request cards.
     Transcript {
         /// Thread the turns belong to.
         thread_id: String,
         /// Folded turns, daemon order.
         turns: Vec<crate::transcript::Turn>,
+        /// Pending approvals, daemon order (front paints).
+        requests: Vec<crate::settings::Request>,
     },
+    /// `settings.get`/`settings.update` document.
+    SettingsDoc(Value),
+    /// `schedules.list` rows, daemon order.
+    Schedules(Vec<crate::settings::ScheduleRow>),
     /// One daemon event arrived; lists refresh separately when
     /// its kind changes them.
     DaemonSeq {
@@ -378,6 +385,27 @@ pub enum Command {
     },
     /// Run one dock fetch/write (`crate::dock_rpc`).
     Dock(Box<DockFetch>),
+    /// Whole-document `settings.update` with its base.
+    UpdateSettings {
+        /// Edited settings document.
+        settings: Value,
+        /// Document it was edited from.
+        base: Value,
+    },
+    /// `approvals.respond` for one answered request.
+    RespondApproval {
+        /// Approval id.
+        id: String,
+        /// Decision word (`allow_once`/`allow_always`/`deny`).
+        decision: String,
+    },
+    /// `schedules.set_enabled` for one schedule.
+    SetScheduleEnabled {
+        /// Schedule id.
+        id: String,
+        /// New enabled state.
+        enabled: bool,
+    },
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -1151,6 +1179,8 @@ struct Client<'a> {
     last_refresh: Instant,
     open_thread: Option<String>,
     transcript_dirty: bool,
+    /// settings.changed / schedules.changed arrived.
+    r4_dirty: bool,
 }
 
 impl Client<'_> {
@@ -1248,6 +1278,9 @@ impl Client<'_> {
                 self.call_or_end("events.subscribe", json!({ "after_seq": after }))?;
                 self.lists_dirty = true;
             }
+            "settings.changed" | "schedules.changed" => {
+                self.r4_dirty = true;
+            }
             _ => {}
         }
         Ok(())
@@ -1306,9 +1339,24 @@ impl Client<'_> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let chip = result
+            .pointer("/thread/cwd")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let requests = result
+            .get("pending_approvals")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| crate::settings::request_from_approval(row, &chip))
+                    .collect()
+            })
+            .unwrap_or_default();
         self.post(Event::Transcript {
             thread_id,
             turns: crate::transcript::fold_entries(&entries),
+            requests,
         })
     }
 
@@ -1372,6 +1420,19 @@ impl Client<'_> {
                 self.post(Event::ProvidersFailed(reason))
             }
         }
+    }
+
+    /// `settings.get` + `schedules.list`: best-effort R4
+    /// surfaces; failure keeps the seeded/local state and
+    /// never ends the session.
+    fn fetch_r4(&mut self) -> Result<(), End> {
+        if let Ok(doc) = self.call_rpc("settings.get", json!({}))? {
+            self.post(Event::SettingsDoc(doc))?;
+        }
+        if let Ok(result) = self.call_rpc("schedules.list", json!({}))? {
+            self.post(Event::Schedules(parse_schedules(&result)))?;
+        }
+        Ok(())
     }
 
     /// Runs one queued UI command, settling its outcome.
@@ -1455,6 +1516,34 @@ impl Client<'_> {
                 })
             }
             Command::Dock(fetch) => self.run_dock(*fetch),
+            Command::UpdateSettings { settings, base } => {
+                // Saved document replaces the held one; an RPC
+                // error keeps local state (named in the log
+                // surface via patches, never faked saved).
+                if let Ok(saved) = self.call_rpc(
+                    "settings.update",
+                    json!({"settings": settings, "base": base}),
+                )? {
+                    self.post(Event::SettingsDoc(saved))?;
+                }
+                Ok(())
+            }
+            Command::RespondApproval { id, decision } => {
+                drop(self.call_rpc(
+                    "approvals.respond",
+                    json!({"approval_id": id, "decision": decision}),
+                )?);
+                self.transcript_dirty = true;
+                Ok(())
+            }
+            Command::SetScheduleEnabled { id, enabled } => {
+                drop(self.call_rpc(
+                    "schedules.set_enabled",
+                    json!({"id": id, "enabled": enabled}),
+                )?);
+                self.r4_dirty = true;
+                Ok(())
+            }
             // Handled in poll_command; never queued.
             Command::Reconnect | Command::OpenThread(_) => Ok(()),
         }
@@ -1792,6 +1881,98 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// `schedules.list` rows: name, listLine timing (project
+/// named by the UI once lists land), enabled, project id.
+fn parse_schedules(result: &Value) -> Vec<crate::settings::ScheduleRow> {
+    let Some(rows) = result.get("schedules").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .map(|row| {
+            let enabled = row.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            crate::settings::ScheduleRow {
+                id: str_field(row, "id").to_owned(),
+                name: str_field(row, "name").to_owned(),
+                line: if enabled {
+                    timing_line(row.get("timing"))
+                } else {
+                    "Paused".to_owned()
+                },
+                enabled,
+                project_id: str_field(row, "project_id").to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// timingShort subset (schedules/format.ts): weekly/daily/
+/// every-hours/once words for the list's second line.
+fn timing_line(timing: Option<&Value>) -> String {
+    let Some(timing) = timing else {
+        return String::new();
+    };
+    let clock = |time: &str| {
+        let mut parts = time.split(':');
+        let hour: u32 = parts.next().and_then(|h| h.parse().ok()).unwrap_or(0);
+        let minute = parts.next().unwrap_or("00");
+        let suffix = if hour >= 12 { "PM" } else { "AM" };
+        let hour12 = if hour.is_multiple_of(12) {
+            12
+        } else {
+            hour % 12
+        };
+        format!("{hour12}:{minute} {suffix}")
+    };
+    match str_field(timing, "kind") {
+        "daily" => format!("Every day at {}", clock(str_field(timing, "time"))),
+        "weekly" => {
+            let days: Vec<u64> = timing
+                .get("days")
+                .and_then(Value::as_array)
+                .map(|d| d.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
+            let at = clock(str_field(timing, "time"));
+            const NAMES: [&str; 7] = [
+                "Sunday",
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+            ];
+            if days.len() == 7 {
+                format!("Every day at {at}")
+            } else if days == [1, 2, 3, 4, 5] {
+                format!("Weekdays at {at}")
+            } else if days == [0, 6] {
+                format!("Weekends at {at}")
+            } else if days.len() == 1 {
+                format!(
+                    "{}s at {at}",
+                    NAMES[usize::try_from(days[0]).unwrap_or(0) % 7]
+                )
+            } else {
+                let short: Vec<&str> = days
+                    .iter()
+                    .map(|d| &NAMES[usize::try_from(*d).unwrap_or(0) % 7][..3])
+                    .collect();
+                format!("{} at {at}", short.join(", "))
+            }
+        }
+        "every_hours" => {
+            let hours = timing.get("hours").and_then(Value::as_u64).unwrap_or(1);
+            if hours == 1 {
+                "Every hour".to_owned()
+            } else {
+                format!("Every {hours} hours")
+            }
+        }
+        "once" => "Once".to_owned(),
+        _ => "Custom timing".to_owned(),
+    }
+}
+
 fn session(
     events: &Sender<Event>,
     commands: &Receiver<Command>,
@@ -1860,6 +2041,7 @@ fn session(
         last_refresh: Instant::now(),
         open_thread: open_thread.clone(),
         transcript_dirty: open_thread.is_some(),
+        r4_dirty: false,
     };
     let end = serve_session(&mut client, ever_connected);
     // The busy-waited RPC never answered: it may or may not
@@ -1931,6 +2113,7 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
     // Live picker catalog; failure keeps the seeded catalog
     // and never ends the session.
     client.fetch_providers(Refresh::Cached)?;
+    client.fetch_r4()?;
 
     let mut heartbeat_at = Instant::now() + HEARTBEAT;
     loop {
@@ -1949,12 +2132,19 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
         if client.providers_at.is_some_and(|at| Instant::now() >= at) {
             client.providers_at = None;
             client.fetch_providers(Refresh::Cached)?;
+            client.fetch_r4()?;
             continue;
         }
         if client.transcript_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
             client.transcript_dirty = false;
             client.last_refresh = Instant::now();
             client.fetch_transcript()?;
+            continue;
+        }
+        if client.r4_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
+            client.r4_dirty = false;
+            client.last_refresh = Instant::now();
+            client.fetch_r4()?;
             continue;
         }
         if client.lists_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
@@ -2450,6 +2640,8 @@ mod tests {
                         );
                         json!({"id": "n2", "revision": 1, "body": "remember this"})
                     }
+                    "settings.get" => json!({}),
+                    "schedules.list" => json!({"schedules": []}),
                     "git.commit" => {
                         assert_eq!(params, &json!({"thread_id": "t1"}));
                         json!({"commit": "b2c3d4e", "message": "Add retry", "ahead": 2})
@@ -2516,7 +2708,11 @@ mod tests {
             loop {
                 match next(handle) {
                     Event::Dock { result, .. } => return result,
-                    Event::Providers(_) | Event::DaemonSeq { .. } | Event::Lists(_) => {}
+                    Event::Providers(_)
+                    | Event::DaemonSeq { .. }
+                    | Event::Lists(_)
+                    | Event::SettingsDoc(_)
+                    | Event::Schedules(_) => {}
                     other => unreachable!("expected dock settle, got {other:?}"),
                 }
             }
@@ -2767,9 +2963,38 @@ mod tests {
                         json!({"id": "t1", "title": "Hi",
                                "permission_mode": "full-access"})
                     }
+                    "settings.get" => json!({"default_provider": "codex",
+                        "worktrees_default": true}),
+                    "settings.update" => {
+                        assert_eq!(req["params"]["settings"]["worktrees_default"], true);
+                        assert!(req["params"].get("base").is_some());
+                        req["params"]["settings"].clone()
+                    }
+                    "schedules.list" => json!({"schedules": [{
+                        "id": "s1", "name": "Morning triage",
+                        "project_id": "p1", "enabled": true,
+                        "timing": {"kind": "weekly", "days": [1,2,3,4,5], "time": "09:00"},
+                    }]}),
+                    "schedules.set_enabled" => {
+                        assert_eq!(req["params"], json!({"id": "s1", "enabled": false}));
+                        json!({"id": "s1"})
+                    }
+                    "approvals.respond" => {
+                        assert_eq!(
+                            req["params"],
+                            json!({"approval_id": "a1", "decision": "allow_once"})
+                        );
+                        json!({})
+                    }
                     "threads.get" => {
                         assert_eq!(req["params"]["thread_id"], "t1");
-                        json!({"thread": {"id": "t1"}, "transcript": [
+                        json!({"thread": {"id": "t1", "cwd": "/seed"},
+                          "pending_approvals": [{
+                            "id": "a1", "tool_name": "Bash",
+                            "input": {"command": "cargo test"},
+                            "summary": "bash", "suggestions": [],
+                          }],
+                          "transcript": [
                             {"role": "user", "at": "2026-12-09T09:15:00Z",
                              "message": {"parts": [{"type": "text", "text": "hi"}]}},
                             {"role": "assistant", "at": "2026-12-09T09:16:00Z",
@@ -2829,10 +3054,46 @@ mod tests {
         assert_eq!(rows[0].kind, "codex");
         assert_eq!(rows[0].models[0].id, "gpt-x");
         assert_eq!(rows[0].models[0].default_effort.as_deref(), Some("high"));
+        // R4 bootstrap: settings document + schedules rows.
+        let Event::SettingsDoc(doc) = next(&handle) else {
+            unreachable!("expected settings doc");
+        };
+        assert_eq!(doc["default_provider"], "codex");
+        let Event::Schedules(schedules) = next(&handle) else {
+            unreachable!("expected schedules");
+        };
+        assert_eq!(schedules.len(), 1);
+        assert_eq!(schedules[0].line, "Weekdays at 9:00 AM");
         assert!(
             matches!(next(&handle), Event::Lists(_)),
             "refresh after event"
         );
+        // R4 writes round-trip through the fake daemon.
+        handle
+            .commands
+            .send(Command::UpdateSettings {
+                settings: json!({"worktrees_default": true}),
+                base: json!({"worktrees_default": false}),
+            })
+            .unwrap();
+        assert!(matches!(next(&handle), Event::SettingsDoc(_)));
+        handle
+            .commands
+            .send(Command::RespondApproval {
+                id: "a1".to_owned(),
+                decision: "allow_once".to_owned(),
+            })
+            .unwrap();
+        handle
+            .commands
+            .send(Command::SetScheduleEnabled {
+                id: "s1".to_owned(),
+                enabled: false,
+            })
+            .unwrap();
+        // set_enabled marks r4 dirty: settings + schedules re-read.
+        assert!(matches!(next(&handle), Event::SettingsDoc(_)));
+        assert!(matches!(next(&handle), Event::Schedules(_)));
         // Create-with-message, then a busy threads.send whose
         // RPC error settles without dropping the session.
         handle
@@ -2907,7 +3168,12 @@ mod tests {
             Some("auto"),
             "pending mode rides the state"
         );
-        let Event::Transcript { thread_id, turns } = next(&handle) else {
+        let Event::Transcript {
+            thread_id,
+            turns,
+            requests,
+        } = next(&handle)
+        else {
             assert!(
                 matches!(next(&handle), Event::Transcript { .. }),
                 "expected transcript"
@@ -2965,6 +3231,9 @@ mod tests {
         };
         assert_eq!(thread_id, "t1");
         assert!(result.is_ok());
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].title, "Run this command?");
+        assert_eq!(requests[0].chip, "/seed");
         // Transport dies mid-send: the settle names the loss
         // (busy never sticks, success never faked), then the
         // reconnecting surface, not unavailable.
@@ -3022,6 +3291,8 @@ mod tests {
                     "threads.list" => json!({"threads": [], "head_seq": 0}),
                     "events.subscribe" => json!({"subscription_id": "s1", "head_seq": 0}),
                     "providers.list" => json!({"providers": []}),
+                    "settings.get" => json!({}),
+                    "schedules.list" => json!({"schedules": []}),
                     // No answer: the socket just dies.
                     "threads.target.set" => return,
                     other => {
@@ -3047,9 +3318,10 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("client event within 10s")
         };
-        // Drain bootstrap to Connected + catalog.
+        // Drain bootstrap to Connected + catalog + R4 docs
+        // (schedules settles last).
         loop {
-            if matches!(next(&handle), Event::Providers(_)) {
+            if matches!(next(&handle), Event::Schedules(_)) {
                 break;
             }
         }

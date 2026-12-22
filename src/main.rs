@@ -1087,12 +1087,35 @@ impl State {
             daemon::Event::Conn(conn) => self.conn = conn,
             daemon::Event::Info { hostname } => self.hostname = hostname,
             daemon::Event::Lists(lists) => self.apply_lists(&lists),
-            daemon::Event::Transcript { thread_id, turns } => {
+            daemon::Event::Transcript {
+                thread_id,
+                turns,
+                requests,
+            } => {
                 if thread_id == self.open_thread {
                     self.transcript = turns;
                     self.slice = transcript::Slice::Live;
                     self.hover_turn = None;
+                    self.settings.requests_open = !requests.is_empty();
+                    self.settings.requests = requests;
                 }
+            }
+            daemon::Event::SettingsDoc(doc) => self.settings.apply_doc(doc),
+            daemon::Event::Schedules(rows) => {
+                // Name the project in each line once lists
+                // know it (listLine: timing · project).
+                self.settings.schedules = rows
+                    .into_iter()
+                    .map(|mut row| {
+                        if row.enabled
+                            && let Some(project) =
+                                self.projects.iter().find(|p| p.id == row.project_id)
+                        {
+                            row.line = format!("{} · {}", row.line, project.name);
+                        }
+                        row
+                    })
+                    .collect();
             }
             daemon::Event::DaemonSeq { seq } => {
                 self.last_seq = self.last_seq.max(seq);
@@ -2268,7 +2291,14 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .key("composer-editor")
             .label("Message")
             .color(t.text)
-            .placeholder("Type / for commands", t.dim(0.36))
+            .placeholder(
+                if s.settings.requests_open && !s.settings.requests.is_empty() {
+                    "Resolve this approval request to continue"
+                } else {
+                    "Type / for commands"
+                },
+                t.dim(0.36),
+            )
             .caret(t.text, hue(0x003B_82F6).alpha(0.28))
             .on_edit(|s: &mut State| &mut s.draft)
             .on_input_paste(|s: &mut State, content, _| paste_into_composer(s, content))
@@ -3074,6 +3104,42 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     for event in events {
         s.apply(event);
     }
+    // R4 daemon writes queued by controls (settings doc,
+    // approval answers, schedule toggles).
+    if !s.settings.outbox.is_empty() {
+        let outbox = std::mem::take(&mut s.settings.outbox);
+        for out in outbox {
+            let command = match out {
+                settings::Out::SettingsDoc => match (&s.settings.doc, &s.settings.base_doc) {
+                    (Some(doc), Some(base)) => Some(daemon::Command::UpdateSettings {
+                        settings: doc.clone(),
+                        base: base.clone(),
+                    }),
+                    _ => None,
+                },
+                settings::Out::Respond { id, decision } => {
+                    Some(daemon::Command::RespondApproval { id, decision })
+                }
+                settings::Out::ScheduleEnabled { id, enabled } => {
+                    Some(daemon::Command::SetScheduleEnabled { id, enabled })
+                }
+            };
+            if let Some(command) = command
+                && let Some(client) = &s.client
+                && client.commands.send(command).is_err()
+            {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                changed = true;
+                break;
+            }
+        }
+        if s.settings.doc.is_some() {
+            s.settings.base_doc = s.settings.doc.clone();
+        }
+    }
     if s.pending_catalog_refresh {
         s.pending_catalog_refresh = false;
         if let Some(client) = &s.client
@@ -3277,13 +3343,26 @@ fn seed_projects(s: &mut State, mode: Mode, which: u8) {
     }
 }
 
-/// Seeded settings scene: General pane, connected seed.
+/// Seeded settings scene: one pane, connected seed.
 fn seed_settings(s: &mut State, mode: Mode) {
+    seed_settings_tab(s, mode, 0);
+}
+
+fn seed_settings_tab(s: &mut State, mode: Mode, tab: usize) {
     s.mode = mode;
     s.selected = SELECTED;
     s.conn = daemon::Conn::Connected;
     s.settings.open = true;
-    s.settings.theme = if mode == Mode::Dark { 1 } else { 0 };
+    s.settings.tab = tab;
+    s.settings.theme = 2; // System, v1 default
+}
+
+/// Seeded schedules scene: rail page, seeded list.
+fn seed_schedules(s: &mut State, mode: Mode) {
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    s.settings.schedules_open = true;
 }
 
 /// Seeded requests scene: three-card queue over the composer.
@@ -3470,6 +3549,34 @@ fn main() {
             ("requests", |s: &mut State| seed_requests(s, Mode::Light)),
             ("requests-dark", |s: &mut State| {
                 seed_requests(s, Mode::Dark);
+            }),
+            ("settings-general", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, 0)
+            }),
+            ("settings-general-dark", |s: &mut State| {
+                seed_settings_tab(s, Mode::Dark, 0);
+            }),
+            ("settings-appearance", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, 1)
+            }),
+            ("settings-appearance-dark", |s: &mut State| {
+                seed_settings_tab(s, Mode::Dark, 1);
+            }),
+            ("settings-agents", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, 4)
+            }),
+            ("settings-agents-dark", |s: &mut State| {
+                seed_settings_tab(s, Mode::Dark, 4);
+            }),
+            ("settings-accounts", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, 5)
+            }),
+            ("settings-accounts-dark", |s: &mut State| {
+                seed_settings_tab(s, Mode::Dark, 5);
+            }),
+            ("schedules", |s: &mut State| seed_schedules(s, Mode::Light)),
+            ("schedules-dark", |s: &mut State| {
+                seed_schedules(s, Mode::Dark);
             }),
         ],
         setup: Some(setup),
@@ -4107,13 +4214,14 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.settings.tab_label(), "Appearance");
-        // Icon pack pick records the daemon-shaped patch.
-        let (x, y) = rt.find("icon-pack-1").expect("kubai pack card");
+        // Theme card pick records the daemon-shaped patch
+        // (icon packs sit below the fold now).
+        let (x, y) = rt.find("settings-theme-1").expect("dark theme card");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(2.0 / 60.0);
-        assert_eq!(rt.state.settings.icon_pack, 1);
-        assert_eq!(rt.state.settings.patches, vec!["icon_set=kubai"]);
+        assert_eq!(rt.state.settings.theme, 1);
+        assert_eq!(rt.state.settings.patches, vec!["appearance=dark"]);
         // Back returns to the workspace.
         let (x, y) = rt.find("settings-back").expect("back row");
         rt.pointer_down(x, y);

@@ -68,6 +68,16 @@ jobs:
           cargo run -- --snap settings-dark.png --scene settings-dark --scale 1
           cargo run -- --snap requests.png --scene requests --scale 1
           cargo run -- --snap requests-dark.png --scene requests-dark --scale 1
+          cargo run -- --snap settings-general.png --scene settings-general --scale 1
+          cargo run -- --snap settings-general-dark.png --scene settings-general-dark --scale 1
+          cargo run -- --snap settings-appearance.png --scene settings-appearance --scale 1
+          cargo run -- --snap settings-appearance-dark.png --scene settings-appearance-dark --scale 1
+          cargo run -- --snap settings-agents.png --scene settings-agents --scale 1
+          cargo run -- --snap settings-agents-dark.png --scene settings-agents-dark --scale 1
+          cargo run -- --snap settings-accounts.png --scene settings-accounts --scale 1
+          cargo run -- --snap settings-accounts-dark.png --scene settings-accounts-dark --scale 1
+          cargo run -- --snap schedules.png --scene schedules --scale 1
+          cargo run -- --snap schedules-dark.png --scene schedules-dark --scale 1
           ls -la *.png
       - uses: actions/upload-artifact@v4
         with: { name: snaps, path: "*.png" }

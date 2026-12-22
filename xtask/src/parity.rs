@@ -421,6 +421,43 @@ pub fn manifest_dock(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
+pub fn manifest_r4(args: &[String]) -> Result<(), Error> {
+    if args.len() != 2 {
+        return Err("usage: xtask manifest-r4 OUT_ROOT V1_REV".into());
+    }
+    let dir = PathBuf::from(&args[0]).join("r4").join("reference-b482d8f");
+    let mut files = Map::new();
+    let mut names = Vec::new();
+    for scene in [
+        "settings-general",
+        "settings-appearance",
+        "settings-agents",
+        "settings-accounts",
+        "requests",
+        "schedules",
+    ] {
+        for theme in ["light", "dark"] {
+            let name = format!("{scene}-{theme}-1280x820.png");
+            manifest_entry(&dir, &name, &mut files)?;
+            names.push(name);
+        }
+    }
+    write_manifest(
+        &dir,
+        &json!({
+            "v1_repo": "efrizalde/koko",
+            "v1_rev": args[1],
+            "surface": "r4",
+            "size": [1280, 820],
+            "seed": "fakedaemon r4 profile, Fix the flaky checkout test thread",
+            "material": "solid",
+            "files": files,
+        }),
+    )?;
+    println!("refs: verified r4 {}", names.join(", "));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
