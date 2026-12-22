@@ -536,6 +536,7 @@ pub struct Settings {
     /// Generic switch rows on the remaining panes, by table index.
     pub extra: Vec<bool>,
     pub schedules: Vec<ScheduleRow>,
+    pub open_schedule: Option<usize>,
     /// Last daemon `settings.get`/`settings.update` document;
     /// `None` in seeded scenes (patches record locally only).
     pub doc: Option<serde_json::Value>,
@@ -586,6 +587,7 @@ impl Default for Settings {
             keep_awake_while_working: true,
             extra: (0..24).map(|i| i != 9).collect(), // 9: daemon auto-update off
             schedules: seed_schedules(),
+            open_schedule: None,
             doc: None,
             base_doc: None,
             outbox: Vec::new(),
@@ -666,7 +668,7 @@ impl Settings {
             .map_or("decline", |(_, kind)| kind.as_str())
             .to_owned();
         self.outbox.push(Out::Respond {
-            id: front.id.clone(),
+            id: front.id,
             decision: if kind == "decline" {
                 "deny".to_owned()
             } else {
@@ -749,6 +751,12 @@ const PERMISSION_HINTS: [&str; 4] = [
     "The agent decides and only asks when unsure.",
     "Never asks. Use in a sandbox or a worktree.",
 ];
+
+/// v1 settings card fill: ink wash over content (measured
+/// 235,234,228 light), not the white popover card.
+fn card_fill(t: Tokens) -> Color {
+    if t.dark { t.card } else { hue(0x00EB_EAE4) }
+}
 
 fn accent(t: Tokens) -> Color {
     if t.dark {
@@ -871,7 +879,7 @@ fn section(title: &str, rows: Vec<El>, t: Tokens) -> El {
 fn section_trailing(title: &str, trailing: Option<El>, rows: Vec<El>, t: Tokens) -> El {
     let mut card = col()
         .radius(12.0)
-        .fill(t.card)
+        .fill(card_fill(t))
         .border(1.0, t.wash(0.09))
         .clip_rounded(12.0);
     for (i, row_el) in rows.into_iter().enumerate() {
@@ -2370,7 +2378,11 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                             )),
                     ),
                 )
-                .child(option_label(name, fg, highlighted, t).grow(1.0).shrink())
+                .child(
+                    option_label(name, fg, if highlighted { 600.0 } else { 500.0 }, t)
+                        .grow(1.0)
+                        .shrink(),
+                )
                 .child(if highlighted {
                     label("↵", 13.0, 400.0, fg)
                 } else {
@@ -2431,9 +2443,9 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
 }
 
 /// Option label with `code` parts as mono chips (RowLabel).
-fn option_label(name: &str, fg: Color, highlighted: bool, t: Tokens) -> El {
+fn option_label(name: &str, fg: Color, weight: f32, t: Tokens) -> El {
     if !name.contains('`') {
-        return label(name, 13.0, if highlighted { 600.0 } else { 500.0 }, fg).truncate();
+        return label(name, 13.0, weight, fg).truncate();
     }
     let mut row_el = row().items_center().gap(4.0);
     for (i, part) in name.split('`').enumerate() {
@@ -2447,7 +2459,7 @@ fn option_label(name: &str, fg: Color, highlighted: bool, t: Tokens) -> El {
                     .items_center()
                     .px(5.0)
                     .radius(5.0)
-                    .fill(if highlighted {
+                    .fill(if weight > 500.0 {
                         accent(t).alpha(0.2)
                     } else {
                         t.wash(0.06)
@@ -2455,12 +2467,7 @@ fn option_label(name: &str, fg: Color, highlighted: bool, t: Tokens) -> El {
                     .child(label(part, 11.5, 400.0, fg).font(font(11.5, 400.0).mono())),
             );
         } else {
-            row_el = row_el.child(label(
-                part.trim(),
-                13.0,
-                if highlighted { 600.0 } else { 500.0 },
-                fg,
-            ));
+            row_el = row_el.child(label(part.trim(), 13.0, weight, fg));
         }
     }
     row_el
@@ -2535,13 +2542,12 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                     .radius(7.0)
                     .hover(t.wash(0.04))
                     .on_press(move |s: &mut State| {
-                        let id = s.settings.schedules[i].id.clone();
-                        s.settings.patch("schedule_open", &id);
+                        s.settings.open_schedule = Some(i);
                     })
                     .child(
                         el().w(16.0)
                             .center()
-                            .child(el().size(7.0, 7.0).radius(4.0).fill(hue(0x00D9_9A2B))),
+                            .child(el().size(7.0, 7.0).radius(4.0).fill(hue(0x009A_86CF))),
                     )
                     .child(
                         col()
@@ -2621,7 +2627,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                 .gap(2.0)
                 .padding(11.0)
                 .radius(12.0)
-                .fill(t.card)
+                .fill(card_fill(t))
                 .border(1.0, t.wash(0.09))
                 .hover(t.wash(0.03))
                 .child(
@@ -2636,6 +2642,49 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                 .child(label(blurb, 12.0, 400.0, t.dim(0.62)).wrap())
                 .child(label(timing, 12.0, 400.0, t.dim(0.45)).truncate()),
         );
+    }
+    if let Some(open) = st.open_schedule.filter(|i| *i < st.schedules.len()) {
+        let sched = &st.schedules[open];
+        let detail = col()
+            .key("schedule-detail")
+            .grow(1.0)
+            .h_full()
+            .min_h(0.0)
+            .padding(32.0)
+            .gap(16.0)
+            .fill(t.content)
+            .corners([0.0, 12.0, 12.0, 0.0])
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .child(label(&sched.name, 20.0, 600.0, t.text).grow(1.0))
+                    .child(button(
+                        "schedule-toggle",
+                        if sched.enabled { "Pause" } else { "Resume" },
+                        t,
+                        move |s: &mut State| {
+                            if let Some(row) = s.settings.schedules.get_mut(open) {
+                                row.enabled = !row.enabled;
+                                let (id, enabled) = (row.id.clone(), row.enabled);
+                                s.settings.outbox.push(Out::ScheduleEnabled { id, enabled });
+                            }
+                        },
+                    )),
+            )
+            .child(label(&sched.line, 14.0, 400.0, t.dim(0.62)))
+            .child(label(
+                "The schedule editor lands in a later slice; pause/resume is wired to the daemon.",
+                13.0,
+                400.0,
+                t.dim(0.45),
+            ));
+        return row()
+            .grow(1.0)
+            .h_full()
+            .min_h(0.0)
+            .child(list)
+            .child(detail);
     }
     let page = col()
         .key("schedules-empty")
@@ -2686,13 +2735,13 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         .gap(6.0)
                         .px(14.0)
                         .radius(8.0)
-                        .fill(accent(t))
-                        .hover(accent(t))
+                        .fill(accent(t).alpha(0.14))
+                        .hover(accent(t).alpha(0.20))
                         .on_press(|s: &mut State| {
                             s.settings.patch("schedule_new", "open");
                         })
-                        .child(icon(&PLUS, 14.0).color(Color::WHITE))
-                        .child(label("New schedule", 13.5, 500.0, Color::WHITE)),
+                        .child(icon(&PLUS, 14.0).color(accent(t)))
+                        .child(label("New schedule", 13.5, 500.0, accent(t))),
                 )
                 .child(
                     col()

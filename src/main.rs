@@ -3637,13 +3637,14 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.settings.tab_label(), "Appearance");
-        // Icon pack pick records the daemon-shaped patch.
-        let (x, y) = rt.find("icon-pack-1").expect("kubai pack card");
+        // Theme card pick records the daemon-shaped patch
+        // (icon packs sit below the fold now).
+        let (x, y) = rt.find("settings-theme-1").expect("dark theme card");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(2.0 / 60.0);
-        assert_eq!(rt.state.settings.icon_pack, 1);
-        assert_eq!(rt.state.settings.patches, vec!["icon_set=kubai"]);
+        assert_eq!(rt.state.settings.theme, 1);
+        assert_eq!(rt.state.settings.patches, vec!["appearance=dark"]);
         // Back returns to the workspace.
         let (x, y) = rt.find("settings-back").expect("back row");
         rt.pointer_down(x, y);

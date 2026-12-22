@@ -1504,7 +1504,11 @@ fn timing_line(timing: Option<&Value>) -> String {
         let hour: u32 = parts.next().and_then(|h| h.parse().ok()).unwrap_or(0);
         let minute = parts.next().unwrap_or("00");
         let suffix = if hour >= 12 { "PM" } else { "AM" };
-        let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+        let hour12 = if hour.is_multiple_of(12) {
+            12
+        } else {
+            hour % 12
+        };
         format!("{hour12}:{minute} {suffix}")
     };
     match str_field(timing, "kind") {
