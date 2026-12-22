@@ -140,10 +140,17 @@ async function captureTranscript(theme: 'light' | 'dark') {
     // wait for the fixture tail to paint before framing it.
     await app.getByTestId(`thread-${TRANSCRIPT_ID}`).click()
     await cleanFrame(app, theme)
-    await until(app, theme, 'transcript-tail', async () =>
-      (await app.getByTestId('transcript').count()) > 0 &&
-      (await app.getByText('What about metrics?').count()) > 0 &&
-      (await app.getByText('orders_cas_conflict_total').count()) > 0)
+    // Testids, not text: prose/inline-code text nodes split, and
+    // getByText matched nothing on a correctly painted tail
+    // (second R2 CI run, debug shot was the exact scene).
+    // turn-row:u4 is the last seeded user turn ("What about
+    // metrics?"), so its presence frames the tail.
+    await until(app, theme, 'transcript-tail', async () => {
+      const surface = await app.getByTestId('transcript-surface').count()
+      const tail = await app.getByTestId('turn-row:u4').count()
+      console.log(`[refs] ${group} ${theme}: surface=${surface} tail=${tail}`)
+      return surface > 0 && tail > 0
+    })
     await cleanFrame(app, theme)
     // Park on the empty titlebar centre: over transcript content the
     // pointer would paint a turn hover footer into the reference.
@@ -168,12 +175,14 @@ async function captureComposer(theme: 'light' | 'dark') {
     await app.getByTestId('new-chat').click()
     await cleanFrame(app, theme)
     // Draft scene: Free-chat headline + seeded Codex model chip.
-    await until(app, theme, 'draft', async () =>
-      (await app.getByTestId('draft').count()) > 0 &&
-      (await app.getByTestId('composer').count()) > 0 &&
-      (await app.getByTestId('model-picker').count()) > 0 &&
-      (await app.getByText('Free chat').count()) > 0 &&
-      (await app.getByText('GPT-6.1-Sol').count()) > 0)
+    await until(app, theme, 'draft', async () => {
+      const draft = await app.getByTestId('draft').count()
+      const composer = await app.getByTestId('composer').count()
+      const label = await app.getByTestId('model-label')
+        .textContent().catch(() => '')
+      console.log(`[refs] ${group} ${theme}: draft=${draft} composer=${composer} model=${JSON.stringify(label)}`)
+      return draft > 0 && composer > 0 && label.includes('GPT-6.1-Sol')
+    })
     await cleanFrame(app, theme)
     await app.mouse.move({ x: 1200, y: 700 })
     await sleep(1500)
@@ -199,7 +208,7 @@ async function captureComposer(theme: 'light' | 'dark') {
       (await app.getByTestId('model-picker-panel').count()) > 0 &&
       (await app.getByTestId('model-search').count()) > 0 &&
       (await app.getByTestId('model-row-gpt-6.1-sol').count()) > 0 &&
-      (await app.getByText('Claude Code').count()) > 0)
+      (await app.getByTestId('model-tab-claude-code:default').count()) > 0)
     await cleanFrame(app, theme)
     // Park below the composer, outside the panel: no hover paint on
     // a model row, and a move (not a press) never dismisses it.
