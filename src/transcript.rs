@@ -733,7 +733,8 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens) -> El {
 /// Edited-files card (v1 turn diff card): header + one row per
 /// file in the seeded thread diff. `rows` selects a slice for
 /// the scrolled-off previous card in the dock framing.
-fn edited_card(t: Tokens, header: bool, rows: std::ops::Range<usize>) -> El {
+fn edited_card(t: Tokens, rows: std::ops::Range<usize>) -> El {
+    let header = rows.start == 0;
     const FILES: [(&str, &str, &str); 4] = [
         ("src/pa…", "+42", "−18"),
         ("src/pay…", "+87", "−0"),
@@ -882,7 +883,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     }
     col_el = col_el.child(body);
     if turn.edited_card {
-        col_el = col_el.child(el().h(14.0)).child(edited_card(t, true, 0..4));
+        col_el = col_el.child(el().h(14.0)).child(edited_card(t, 0..4));
     }
     if !turn.at.is_empty() {
         col_el = col_el
@@ -942,7 +943,7 @@ pub fn view(s: &State, t: Tokens) -> El {
             // footer, then the last turn whole.
             column = column
                 .child(el().h(16.0))
-                .child(edited_card(t, false, 2..4))
+                .child(edited_card(t, 2..4))
                 .child(el().h(2.0))
                 .child(footer("9:15 AM", t, "footer-dock-prev"))
                 .child(el().h(20.0));
