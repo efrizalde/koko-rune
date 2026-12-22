@@ -57,6 +57,9 @@ async function launchSeeded(
       KOKO_OPAQUE: '1',
       KOKO_WINDOW_MATERIAL: 'solid',
       KOKO_REDUCED_MOTION: '1',
+      // Group projects gate on daemon >= 0.15.0; the seed
+      // reports the v1 app version, so force the menu on.
+      KOKO_GROUPS: '1',
       KOKO_WINDOW_SIZE: '1280x820',
       TZ: 'UTC',
       KOKO_GPUIX_THREAD: THREAD_TITLE,

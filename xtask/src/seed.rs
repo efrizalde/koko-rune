@@ -450,6 +450,15 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
             "machine_id": "127.0.0.1",
         }),
         "projects.list" => projects(),
+        "projects.browse" => json!({
+            "path": "/seed", "parent": "/",
+            "directories": [
+                {"name": "alpha", "path": "/seed/alpha"},
+                {"name": "beta", "path": "/seed/beta"},
+                {"name": "gamma", "path": "/seed/gamma"},
+            ],
+            "has_more": false,
+        }),
         "threads.list" => threads(profile),
         "events.subscribe" => json!({"subscription_id": "sub-1", "head_seq": 100}),
         "threads.get" => {
