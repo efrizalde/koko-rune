@@ -68,6 +68,7 @@ def thread(n, proj, title, status, seq, pinned, updated="12:00"):
     return {"id": tid(n), "project_id": proj, "title": title,
             "provider": {"kind": "claude-code", "instance": "default"},
             "status": status, "pinned": pinned,
+            "permission_mode": "supervised", "cwd": "/seed",
             "created_at": "2026-12-09T00:00:00Z",
             "updated_at": "2026-12-09T%s:00Z" % updated,
             "last_seq": seq}
