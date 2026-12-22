@@ -110,6 +110,9 @@ async function capture(theme: 'light' | 'dark') {
       console.log(`[refs] ${theme}: intro=${intro} toast=${toast}`)
       if (intro === 0 && toast === 0) break
       if (Date.now() > cleanDeadline) {
+        // Expand the error card so the debug shot names the crash.
+        await app.getByText('Show details').click().catch(() => {})
+        await sleep(500)
         await app
           .screenshot({ path: path.join(out, `debug-${theme}.png`) })
           .catch(() => {})

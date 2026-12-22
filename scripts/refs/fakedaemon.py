@@ -334,10 +334,22 @@ def result(method, params, profile="full"):
         return {"updates": []}
     if method == "ports.list":
         return {"forwards": []}
+    # Thread-page RPCs: wrong list keys crash the content page
+    # ("Something went wrong in this page") while the sidebar
+    # paints fine.
+    if method == "queue.list":
+        return {"messages": []}
+    if method == "tasks.list":
+        return {"tasks": []}
+    if method == "threads.messages.list":
+        return {"messages": []}
+    if method == "threads.target.get":
+        return {"target": {"provider": {"kind": "claude-code",
+                                         "instance": "default"}},
+                "account_override": False,
+                "effective_permission_mode": "supervised"}
     if method == "threads.search":
         return {"hits": []}
-    if method == "queue.list":
-        return {"items": []}
     if method == "skills.list":
         return {"skills": []}
     if method == "files.search":
