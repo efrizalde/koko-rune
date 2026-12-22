@@ -25,6 +25,10 @@ jobs:
           cargo run -- --snap composer-typed-dark.png --scene composer-typed-dark --scale 1
           cargo run -- --snap picker-open.png --scene picker-open --scale 1
           cargo run -- --snap picker-open-dark.png --scene picker-open-dark --scale 1
+          cargo run -- --snap settings.png --scene settings --scale 1
+          cargo run -- --snap settings-dark.png --scene settings-dark --scale 1
+          cargo run -- --snap requests.png --scene requests --scale 1
+          cargo run -- --snap requests-dark.png --scene requests-dark --scale 1
           ls -la *.png
       - uses: actions/upload-artifact@v4
         with: { name: snaps, path: "*.png" }

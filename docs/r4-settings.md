@@ -1,0 +1,79 @@
+# R4 settings + requests — first slice record
+
+rust-anything recording from v1 `b482d8f` source (no v1
+reference PNG exists for these surfaces yet; capture harness
+for settings/requests is owed, so no Δ8 number is claimed —
+snaps are judged visually against the transcribed geometry).
+
+## Recorded from v1
+
+- `settings/SettingsScreen.tsx`: 17 tabs in 3 groups
+  (Personal: General, Appearance, Notifications, Keyboard;
+  Coding: Agent providers, Accounts, Integrations, Tools,
+  Skills, Plugins, Projects, Computer use; System: Machines,
+  Paired devices, Background activity, Storage, About) with
+  v1 labels/descriptions. Nav 256, pad 6/8/12, panel fill;
+  "Back to workspace" 28; search field; group header 33,
+  14/500 secondary; tab row 28+2, radius 6, glyph 16, label
+  14/21, selected pill `--sidebar-accent-active`; footer
+  machine dot + name. Content: heading 28/600 + description
+  14/22.4 secondary, centred column max-width 680, pad
+  26/34/40, bottom spacer 64. Breadcrumb `Settings  /  Tab`
+  12 secondary at x328 in the titlebar
+  (`settings/Breadcrumb.tsx`).
+- `settings/controls.tsx`: Section title 14/600 pad-left 2
+  margin-bottom 12; card radius 12, 1px border,
+  `--app-settings-card-surface`; Row pad 18/16, gap 20,
+  title 14/21/500, description 14/21.7 secondary max-width
+  451; 30 pad under each section card.
+- `kit/Switch.tsx` + `kit/controls.ts`: switch 32x20 r10,
+  on `#0169cc`/`#3386d6`, off `#d4d4d4`/`#4a4a4a`, white 16
+  thumb, travel 12. Accent same pair; primary/segmented
+  thumb accent 0.12/0.26.
+- Pane copy transcribed: General (`primary.tsx` New
+  threads/Worktrees/Threads/Files), Appearance (Theme,
+  Icons packs Anime-default/Kubai/downloadable, Privacy
+  mask-sensitive, Reading math, Composer style, Editor
+  autosave), Notifications, Agents (Updates, Installed
+  agents, Delegation, Questions), Accounts (signed-in cards,
+  Shared sign-ins; Claude Code never shared). Remaining
+  panes carry their v1 section titles + first rows
+  (`sections.ts`).
+- `requests/README.md` + `Card.tsx` + `model.ts`: cards
+  pause a turn; header glyph tile 24 r7, title, chip,
+  `1 of N` badge; well radius 9; numbered choice rows
+  min-height 32 r10, digits follow visible order, Decline
+  last ("Decline and tell Claude what to do instead");
+  titles "Run this command?" / "Apply this edit?" with
+  "Run once" / "Allow … for this session" rows; decisions
+  `allow_once` / `allow_always` / `decline`.
+- Schedules is a rail page in v1, not a settings tab.
+
+## Landed (feat/r4-settings)
+
+- `src/settings.rs`: nav + search filter + all 17 panes,
+  switch/select/segmented/button controls, requests queue
+  card stack, schedules list page. Every control records
+  the daemon-shaped `key=value` patch locally
+  (`Settings.patches`); request answers record decision
+  kinds. No daemon write is claimed.
+- Main wiring: rail gear opens settings, rail calendar
+  opens schedules, rail home closes both, Back closes,
+  titlebar breadcrumb, scenes `settings{,-dark}` +
+  `requests{,-dark}` (1280x820), snaps in `parity/`.
+- Theme segmented actually switches light/dark.
+
+## Owed
+
+- v1 reference captures for settings/requests (CI harness
+  like refs-r2) before any Δ8 claim.
+- Daemon wiring: settings read/write RPC, providers.list
+  for Accounts/Agents, requests queue from daemon events +
+  answer RPC, schedules CRUD.
+- Select picker-menu popovers (first slice cycles), settings
+  search section/control ranking + landing, keyboard
+  shortcut recording, deep pane editors (machines pairing,
+  tools server editor, icon-pack downloads, storage meters
+  with real numbers, keyboard registry exact chords).
+- Rest of R4: search palette, find, onboarding, machines,
+  terminal, tasks, usage, skills/plugins depth, dialogs.
