@@ -77,3 +77,50 @@ snaps are judged visually against the transcribed geometry).
   with real numbers, keyboard registry exact chords).
 - Rest of R4: search palette, find, onboarding, machines,
   terminal, tasks, usage, skills/plugins depth, dialogs.
+
+## Refs + parity (feat/r4-refs, 2026-12-23)
+
+v1 `b482d8f` refs captured in CI (run 51130215739,
+artifact `r4-refs-b482d8f`), filed at
+`parity/r4/reference-b482d8f/` (12 PNG + manifest).
+Harness: `tools/refs/capture-r4.ts` +
+`capture-v1-r4.sh`, workflow `refs-r4.yml` manual /
+feat-branch only; fakedaemon profile `r4`
+(`xtask/src/seed_r4.rs`). Whole-frame Δ8/255 vs seeded
+Rune scenes, judged visually side-by-side:
+
+| surface | light | dark |
+| --- | ---: | ---: |
+| settings-general | 91.33 | 88.42 |
+| settings-appearance | 90.50 | 86.32 |
+| settings-agents | 91.46 | 88.07 |
+| settings-accounts | 93.39 | 89.91 |
+| requests | 92.13 | 88.36 |
+| schedules | 95.91 | 95.31 |
+
+Mean 90.9. Visual: all six read as the v1 surface
+(same nav/cards/copy/geometry); remaining diff is
+brand glyphs (generic gear/asterisk marks), icon
+colour, text antialiasing, theme-preview skeleton
+detail. Dark scores lower because card/content differ
+by 11 (> Δ8) so any geometry residue counts, while
+light card/content differ by 6.
+
+Daemon wiring landed (protocol read from v1 types):
+`settings.get` document applied to controls;
+whole-document `settings.update {settings, base}` on
+known-key patches (seeded scenes keep the local record
+only); `schedules.list` + `schedules.set_enabled`
+(Pause/Resume on the open schedule); pending approvals
+from `threads.get` painted as the front card, answers
+via `approvals.respond` (`allow_once` / `allow_always`
+/ `deny`); `settings.changed` / `schedules.changed`
+refetch. Accounts seed now carries the full
+`AccountSummary` shape — the pane crashed without
+`projects`/`managed`/`can_sign_out`.
+
+Still owed: schedule editor (detail is Pause/Resume
+only), select menus, decline note field, question-card
+depth, deep panes, brand glyphs, rest of R4 (search
+palette/find/onboarding/machines/terminal/tasks/usage/
+dialogs). Not release-ready: device test zero, unsigned.

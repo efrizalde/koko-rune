@@ -537,6 +537,7 @@ pub struct Settings {
     pub extra: Vec<bool>,
     pub schedules: Vec<ScheduleRow>,
     pub open_schedule: Option<usize>,
+    pub account_sel: usize,
     /// Last daemon `settings.get`/`settings.update` document;
     /// `None` in seeded scenes (patches record locally only).
     pub doc: Option<serde_json::Value>,
@@ -588,6 +589,7 @@ impl Default for Settings {
             extra: (0..24).map(|i| i != 9).collect(), // 9: daemon auto-update off
             schedules: seed_schedules(),
             open_schedule: None,
+            account_sel: 0,
             doc: None,
             base_doc: None,
             outbox: Vec::new(),
@@ -851,11 +853,16 @@ fn button(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'sta
 fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
     let mut text_col = col().grow(1.0).shrink().gap(4.0);
     if !title.is_empty() {
-        text_col = text_col.child(label(title, 14.0, 500.0, t.text).wrap());
+        text_col = text_col.child(
+            label(title, 14.0, 500.0, t.text)
+                .font(font(14.0, 500.0).lh(21.0))
+                .wrap(),
+        );
     }
     if !desc.is_empty() {
         text_col = text_col.child(
             label(desc, 14.0, 400.0, t.dim(0.62))
+                .font(font(14.0, 400.0).lh(21.7))
                 .wrap()
                 .w(451.0)
                 .shrink(),
@@ -1492,10 +1499,22 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
             ))
             .child(use_button("dark", t))
     };
+    // In-use theme section first (v1 orders by current mode).
+    let (first, second) = if t.dark {
+        (
+            section_trailing("Dark theme", Some(dark_trailing), window_rows(t), t),
+            section_trailing("Light theme", Some(light_trailing), window_rows(t), t),
+        )
+    } else {
+        (
+            section_trailing("Light theme", Some(light_trailing), window_rows(t), t),
+            section_trailing("Dark theme", Some(dark_trailing), window_rows(t), t),
+        )
+    };
     vec![
         theme_section,
-        section_trailing("Light theme", Some(light_trailing), window_rows(t), t),
-        section_trailing("Dark theme", Some(dark_trailing), window_rows(t), t),
+        first,
+        second,
         section("Icons", vec![pack_row], t),
         section(
             "Privacy",
@@ -1774,93 +1793,159 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
 }
 
 fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
+    // Master-detail (v1 Accounts.tsx): provider groups left,
+    // selected account right. Seed: Codex Plus + Claude Max
+    // terminal logins signed in, Cursor/Antigravity not.
     let st = &s.settings;
-    let account =
-        |name: &'static str, detail: &'static str, badge: Option<&'static str>, color: u32| {
-            let mut title_row = row().items_center().gap(8.0).child(
-                el().size(28.0, 28.0)
+    let groups: [(&str, &str, &str, bool); 4] = [
+        ("Codex", "Terminal login", "Plus", true),
+        ("Claude Code", "Terminal login", "Max", true),
+        ("Cursor", "Not signed in", "Not signed in", false),
+        ("Antigravity", "Not signed in", "Not signed in", false),
+    ];
+    let sel = st.account_sel.min(3);
+    let mut left = col().w(248.0).padding(12.0).gap(2.0);
+    for (i, (provider, name, plan, _)) in groups.iter().enumerate() {
+        let on = i == sel;
+        left = left
+            .child(
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .px(8.0)
+                    .pt(if i == 0 { 2.0 } else { 14.0 })
+                    .pb(6.0)
+                    .child(icon(&GEAR, 13.0).color(t.dim(0.62)))
+                    .child(label(provider, 13.0, 600.0, t.dim(0.62))),
+            )
+            .child(
+                row()
+                    .key(format!("account-row-{i}"))
+                    .role("button")
+                    .label((*name).to_owned())
+                    .a11y_selected(on)
+                    .items_center()
+                    .gap(10.0)
+                    .px(8.0)
+                    .py(8.0)
                     .radius(8.0)
-                    .center()
-                    .fill(hue(color).alpha(0.14))
-                    .child(icon(&USERS, 15.0).color(hue(color))),
+                    .fill(if on {
+                        accent(t).alpha(0.14)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(t.wash(0.04))
+                    .on_press(move |s: &mut State| {
+                        s.settings.account_sel = i;
+                    })
+                    .child(
+                        el().size(32.0, 32.0)
+                            .radius(8.0)
+                            .center()
+                            .fill(t.wash(0.06))
+                            .child(icon(&GEAR, 16.0).color(t.dim(0.62))),
+                    )
+                    .child(
+                        col()
+                            .gap(1.0)
+                            .child(label(name, 14.0, 500.0, t.text))
+                            .child(label(plan, 12.5, 400.0, t.dim(0.62))),
+                    ),
             );
-            title_row = title_row.child(
+    }
+    let (provider, name, plan, signed_in) = groups[sel];
+    let mut right = col().grow(1.0).padding(24.0).gap(20.0);
+    right = right.child(
+        row()
+            .items_center()
+            .gap(12.0)
+            .child(
+                el().size(40.0, 40.0)
+                    .radius(10.0)
+                    .center()
+                    .fill(t.wash(0.06))
+                    .child(icon(&GEAR, 20.0).color(t.dim(0.62))),
+            )
+            .child(
                 col()
                     .gap(1.0)
-                    .child(label(name, 14.0, 500.0, t.text))
-                    .child(label(detail, 12.5, 400.0, t.dim(0.58))),
+                    .child(label(name, 17.0, 600.0, t.text))
+                    .child(label(plan, 13.0, 400.0, t.dim(0.62))),
+            ),
+    );
+    if signed_in {
+        right = right
+            .child(
+                col()
+                    .gap(10.0)
+                    .child(label("Machines", 13.0, 600.0, t.dim(0.62)))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .px(14.0)
+                            .py(12.0)
+                            .radius(10.0)
+                            .border(1.0, t.wash(0.09))
+                            .child(label("This computer", 13.5, 500.0, t.text))
+                            .child(label("This computer", 13.0, 400.0, t.dim(0.45)).grow(1.0))
+                            .child(el().size(7.0, 7.0).radius(4.0).fill(hue(0x0022_C55E)))
+                            .child(label("Signed in", 13.0, 400.0, t.dim(0.62)))
+                            .child(icon(&GEAR, 14.0).color(accent(t))),
+                    ),
+            )
+            .child(
+                col()
+                    .radius(12.0)
+                    .border(1.0, t.wash(0.09))
+                    .clip_rounded(12.0)
+                    .child(setting_row(
+                        &format!("Default for {provider}"),
+                        "",
+                        switch("account-default", On::Yes, t, |s: &mut State| {
+                            s.settings.patch("account_default", "toggle");
+                        }),
+                        t,
+                    ))
+                    .child(el().h(1.0).mx(18.0).fill(t.wash(0.07)))
+                    .child(setting_row(
+                        "Projects",
+                        "",
+                        button("account-projects", "Choose…", t, |s: &mut State| {
+                            s.settings.patch("account_projects", "choose");
+                        }),
+                        t,
+                    ))
+                    .child(el().h(1.0).mx(18.0).fill(t.wash(0.07)))
+                    .child(setting_row(
+                        "Compact idle threads",
+                        "",
+                        select("account-compact", "Use default", t, |s: &mut State| {
+                            s.settings.patch("account_compact", "default");
+                        }),
+                        t,
+                    )),
             );
-            if let Some(badge) = badge {
-                title_row = title_row.child(
-                    row()
-                        .h(20.0)
-                        .items_center()
-                        .px(8.0)
-                        .radius(10.0)
-                        .fill(accent(t).alpha(if t.dark { 0.24 } else { 0.11 }))
-                        .child(label(badge, 11.5, 600.0, accent(t))),
-                );
-            }
-            row()
-                .items_center()
-                .gap(12.0)
-                .px(18.0)
-                .py(14.0)
-                .child(title_row.grow(1.0))
-                .child(button(
-                    &format!("account-manage-{name}"),
-                    "Manage",
-                    t,
-                    |s: &mut State| s.settings.patch("account_manage", "open"),
-                ))
-        };
+    } else {
+        right = right.child(label(
+            "Sign in to use this agent on this machine.",
+            14.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
     vec![
-        section(
-            "Signed in",
-            vec![
-                account(
-                    "Claude Code",
-                    "Max plan · This computer",
-                    Some("Default"),
-                    0x00D9_7757,
-                ),
-                account("Codex", "Plus plan · This computer", None, 0x0022_9E6B),
-                setting_row(
-                    "Add account",
-                    "Sign in to another agent account on this machine.",
-                    button("account-add", "Add account", t, |s: &mut State| {
-                        s.settings.patch("account_add", "open");
-                    }),
-                    t,
-                ),
-            ],
-            t,
-        ),
-        section(
-            "Shared sign-ins",
-            vec![
-                switch_row(
-                    "Share Codex sign-in",
-                    "A machine without its own sign-in uses the one you choose. Claude Code is never shared: sign in to it on each machine.",
-                    "share_codex",
-                    st,
-                    t,
-                ),
-                switch_row(
-                    "Share OpenCode sign-in",
-                    "Offer this machine's OpenCode sign-in to your other machines.",
-                    "share_opencode",
-                    st,
-                    t,
-                ),
-            ],
-            t,
-        ),
+        row()
+            .radius(12.0)
+            .fill(card_fill(t))
+            .border(1.0, t.wash(0.09))
+            .clip_rounded(12.0)
+            .child(left)
+            .child(el().w(1.0).fill(t.wash(0.09)))
+            .child(right),
     ]
 }
 
-/// Remaining panes from v1 section titles (sections.ts) with
-/// their first rows; deep editors are later slices.
 fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
     let st = &s.settings;
     match id {
@@ -2154,10 +2239,15 @@ fn pane(s: &State, t: Tokens) -> Vec<El> {
 pub fn view(s: &State, t: Tokens) -> El {
     let tab = &TABS[s.settings.tab.min(TABS.len() - 1)];
     let mut column = col().w(680.0).pt(26.0);
-    let mut heading = col()
-        .gap(9.0)
-        .pb(34.0)
-        .child(label(tab.label, 28.0, 600.0, t.text));
+    let mut title_row = row()
+        .items_center()
+        .child(label(tab.label, 28.0, 600.0, t.text).grow(1.0));
+    if tab.id == "accounts" {
+        title_row = title_row.child(button("accounts-add", "Add account", t, |s: &mut State| {
+            s.settings.patch("account_add", "open");
+        }));
+    }
+    let mut heading = col().gap(9.0).pb(34.0).child(title_row);
     if !tab.desc.is_empty() {
         heading = heading.child(label(tab.desc, 14.0, 400.0, t.dim(0.62)).wrap());
     }
