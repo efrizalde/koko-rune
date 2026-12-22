@@ -191,7 +191,6 @@ async function capture(theme: 'light' | 'dark') {
       (await count(app, 'dock-empty-terminal')) > 0, 20_000)
     await app.getByTestId('dock-empty-terminal').click()
     await until(app, theme, 'terminal', async () =>
-      (await count(app, 'dock-terminal')) > 0 &&
       (await count(app, 'terminal-screen')) > 0, 20_000)
     await sleep(2000)
     await shot(app, theme, 'terminal')
