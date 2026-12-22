@@ -2,15 +2,18 @@
 //! v1 record: docs/projects-r3.md (b482d8f `sidebar/rows.tsx`
 //! SectionLabel/AddProjectButton, `sidebar/model.ts` filter,
 //! `sidebar/activity.ts` sections, `groups/add.ts` create).
-//! Create appends locally and records the daemon-shaped
-//! `projects.add { path, name }` request; delivery rides the
-//! daemon-command slice, like composer send. Menus, the
+//! Create appends an optimistic card and queues the
+//! `projects.add { path, name }` request; the daemon client
+//! delivers it and [`settle_add`] adopts the daemon id or
+//! removes the card naming the failure. Group creates stay
+//! recorded only: v1 needs `projects.scan_repos` members
+//! from the repo checklist, not ported yet. Menus, the
 //! create dialog, and the search palette live in `overlay`.
 
 mod overlay;
 
-pub(crate) use overlay::FOLDERS;
 pub use overlay::overlay;
+pub(crate) use overlay::{FOLDER_FILLED, FOLDERS_FILLED, folder_color};
 
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
@@ -64,8 +67,13 @@ pub struct Ui {
     pub search_open: bool,
     pub query: TextEdit,
     pub create: Option<Create>,
-    /// Recorded `projects.add` requests awaiting daemon wiring.
+    /// Queued `projects.add` requests; poll drains the
+    /// repository ones to the daemon client when one exists
+    /// (group ones stay recorded, checklist owed).
     pub pending_adds: Vec<AddRequest>,
+    /// Last failed add, painted under the section header
+    /// until the next create attempt.
+    pub add_error: Option<String>,
 }
 
 impl Ui {
@@ -141,8 +149,9 @@ pub fn submit_create(s: &mut State) {
         return;
     }
     let group = create.group;
+    s.projects_ui.add_error = None;
     s.projects.push(crate::Project {
-        // No daemon id until projects.add is wired live.
+        // Optimistic card; settle_add adopts the daemon id.
         id: String::new(),
         name: name.clone(),
         threads: Vec::new(),
@@ -156,6 +165,32 @@ pub fn submit_create(s: &mut State) {
     s.projects_ui.create = None;
     s.projects_ui.view = View::Projects;
     s.projects_ui.hide_empty = false;
+}
+
+/// Folds a settled `projects.add`: success adopts the
+/// daemon id into the optimistic card (the lists refresh
+/// then owns it); failure removes that card and names the
+/// error — a project the daemon refused never lingers as
+/// if added.
+pub fn settle_add(s: &mut State, request: &AddRequest, result: Result<String, String>) {
+    match result {
+        Ok(id) => {
+            if let Some(p) = s
+                .projects
+                .iter_mut()
+                .find(|p| p.id.is_empty() && p.name == request.name && p.group == request.group)
+            {
+                p.id = id;
+            }
+            s.projects_ui.add_error = None;
+        }
+        Err(reason) => {
+            s.projects.retain(|p| {
+                !(p.id.is_empty() && p.name == request.name && p.group == request.group)
+            });
+            s.projects_ui.add_error = Some(format!("Add project failed: {reason}"));
+        }
+    }
 }
 
 /// Activity row: 46px two-line form, title over project name
@@ -391,6 +426,26 @@ mod tests {
             }]
         );
         assert!(s.projects_ui.create.is_none());
+        // Settle success adopts the daemon id.
+        let req = s.projects_ui.pending_adds[0].clone();
+        settle_add(&mut s, &req, Ok("p-repos".to_owned()));
+        assert_eq!(s.projects[3].id, "p-repos");
+        assert!(s.projects_ui.add_error.is_none());
+        // Settle failure removes the optimistic card, named.
+        s.projects_ui.create = Some(Create {
+            group: false,
+            path: TextEdit::new("/nope/missing"),
+            name: TextEdit::default(),
+        });
+        submit_create(&mut s);
+        assert_eq!(s.projects.len(), 5);
+        let req = s.projects_ui.pending_adds[1].clone();
+        settle_add(&mut s, &req, Err("path does not exist".to_owned()));
+        assert_eq!(s.projects.len(), 4);
+        assert_eq!(
+            s.projects_ui.add_error.as_deref(),
+            Some("Add project failed: path does not exist")
+        );
         // Empty path never creates.
         s.projects_ui.create = Some(Create::default());
         submit_create(&mut s);

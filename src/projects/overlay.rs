@@ -5,7 +5,7 @@
 use rune::{Color, El, Icon, TextEdit, col, el, icon, row, text_input};
 
 use super::{Create, Filter, Menu, View, derive_name, submit_create};
-use crate::{CHECK, FOLDER, MARK, SEARCH, State, Tokens, font, glyph, hue, label};
+use crate::{CHECK, MARK, SEARCH, State, Tokens, font, glyph, hue, label};
 
 static ACTIVITY: Icon = glyph(
     "activity",
@@ -15,6 +15,25 @@ pub static FOLDERS: Icon = glyph(
     "folders",
     r#"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
 );
+/// v1 folder mark is filled, not outline (b482d8f refs:
+/// yellow front, orange back tab, thin dark outline).
+/// Front paints `currentColor` so callers pick the theme
+/// yellow via [`folder_color`].
+pub static FOLDER_FILLED: Icon = glyph(
+    "folder-filled",
+    r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="#fea467"/><path d="M3 10.5h18V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#41375a" stroke-width="0.9" stroke-linejoin="round"/>"##,
+);
+pub static FOLDERS_FILLED: Icon = glyph(
+    "folders-filled",
+    r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="#fea467"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="#fea467"/><path d="M3 12h14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#41375a" stroke-width="0.9" stroke-linejoin="round"/>"##,
+);
+
+/// Theme yellow for the filled folder front (refs:
+/// #fecb53 light, #e8b63e dark).
+pub fn folder_color(t: Tokens) -> rune::Color {
+    hue(if t.dark { 0x00E8_B63E } else { 0x00FE_CB53 })
+}
+
 static FOLDER_PLUS: Icon = glyph(
     "folder-plus",
     r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 11v5M9.5 13.5h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
@@ -183,7 +202,7 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
                 ..Create::default()
             });
         })
-        .child(icon(glyph, 16.0).color(hue(0x00D9_9A2B)).mt(2.0))
+        .child(icon(glyph, 16.0).color(folder_color(t)).mt(2.0))
         .child(
             col()
                 .grow(1.0)
@@ -198,7 +217,7 @@ fn add_menu(t: Tokens) -> El {
     menu_panel("projects-add-menu", 288.0, t)
         .child(add_item(
             "add-repository",
-            &FOLDER,
+            &FOLDER_FILLED,
             "Repository...",
             "One folder, usually one git repository.",
             Kind::Repository,
@@ -206,7 +225,7 @@ fn add_menu(t: Tokens) -> El {
         ))
         .child(add_item(
             "add-group",
-            &FOLDERS,
+            &FOLDERS_FILLED,
             "Group of repositories...",
             "A parent folder with several git repositories inside. Agents see all of them.",
             Kind::Group,
@@ -435,8 +454,15 @@ fn search_palette(s: &State, t: Tokens) -> El {
                         }
                     })
                     .child(
-                        icon(if p.group { &FOLDERS } else { &FOLDER }, 15.0)
-                            .color(hue(0x00D9_9A2B)),
+                        icon(
+                            if p.group {
+                                &FOLDERS_FILLED
+                            } else {
+                                &FOLDER_FILLED
+                            },
+                            15.0,
+                        )
+                        .color(folder_color(t)),
                     )
                     .child(
                         label(&p.name, 14.0, 400.0, t.text)

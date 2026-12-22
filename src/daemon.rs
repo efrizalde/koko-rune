@@ -396,6 +396,15 @@ pub enum Event {
         /// Parsed status/code, or the daemon's error line.
         result: Result<MachineOutcome, String>,
     },
+    /// A `projects.add` settled; `request` echoes the create
+    /// so the optimistic card adopts the daemon id, or is
+    /// removed naming the failure (never faked added).
+    ProjectAdded {
+        /// The create that settled.
+        request: Box<crate::projects::AddRequest>,
+        /// Daemon project id, or the failure line.
+        result: Result<String, String>,
+    },
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -457,6 +466,8 @@ pub enum Command {
     Tasks(Box<TaskCall>),
     /// Run one machines/network call (`crate::machines_rpc`).
     Machines(Box<MachineAction>),
+    /// Add one repository project (`projects.add`).
+    AddProject(Box<crate::projects::AddRequest>),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -1246,6 +1257,9 @@ struct Client<'a> {
     /// its settle is posted as a connection-lost error instead
     /// of leaving the page/dialog busy forever.
     machines_in_flight: Option<MachineAction>,
+    /// A `projects.add` is out; session end settles it
+    /// connection-lost (optimistic card removed, named).
+    project_in_flight: Option<crate::projects::AddRequest>,
     next_id: i64,
     events: &'a Sender<Event>,
     commands: &'a Receiver<Command>,
@@ -1740,6 +1754,52 @@ impl Client<'_> {
                 Ok(())
             }
             Command::Tasks(call) => self.run_tasks(*call),
+            Command::AddProject(req) => {
+                // Group adds need `projects.scan_repos`
+                // members (checklist not ported yet); the UI
+                // keeps those recorded, so one arriving here
+                // settles named instead of sending a shape
+                // the daemon would reject or half-apply.
+                if req.group {
+                    return self.post(Event::ProjectAdded {
+                        request: req,
+                        result: Err(
+                            "group add needs the repo checklist (not ported yet)".to_owned()
+                        ),
+                    });
+                }
+                self.project_in_flight = Some((*req).clone());
+                let answered = self.call_rpc(
+                    "projects.add",
+                    json!({ "path": req.path, "name": req.name }),
+                );
+                self.project_in_flight = None;
+                let result = answered?.and_then(|value| {
+                    let id = str_field(&value, "id");
+                    let id = if id.is_empty() {
+                        value
+                            .get("project")
+                            .map(|p| str_field(p, "id"))
+                            .unwrap_or_default()
+                    } else {
+                        id
+                    };
+                    if id.is_empty() {
+                        Err("projects.add answered without a project id".to_owned())
+                    } else {
+                        Ok(id.to_owned())
+                    }
+                });
+                if result.is_ok() {
+                    // The new card joins the lists; the
+                    // project_created event also refreshes.
+                    self.lists_dirty = true;
+                }
+                self.post(Event::ProjectAdded {
+                    request: req,
+                    result,
+                })
+            }
             // Handled in poll_command; never queued.
             Command::Reconnect | Command::OpenThread(_) => Ok(()),
         }
@@ -2392,6 +2452,7 @@ fn session(
         search_in_flight: None,
         term_in_flight: None,
         machines_in_flight: None,
+        project_in_flight: None,
         next_id: 1,
         events,
         commands,
@@ -2445,6 +2506,19 @@ fn session(
     }
     if let Some(out) = client.term_in_flight.take() {
         let _ = emit(events, waker, Event::Terminal(out.lost()));
+    }
+    if let Some(request) = client.project_in_flight.take() {
+        let _ = emit(
+            events,
+            waker,
+            Event::ProjectAdded {
+                request: Box::new(request),
+                result: Err(
+                    "connection lost while adding the project \u{2014} it may not have been added"
+                        .to_owned(),
+                ),
+            },
+        );
     }
     if let Some(action) = client.machines_in_flight.take() {
         let _ = emit(
