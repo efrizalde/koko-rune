@@ -101,15 +101,15 @@ jobs:
             Write-Host "--- $Label (exit $($p.ExitCode)) ---"
             Write-Host $text
             if ($p.ExitCode -ne 0) { Get-Content $err | Write-Host; throw "$Label check-bundle exit $($p.ExitCode)" }
-            if ($text -notmatch 'check-bundle ok') { throw "$Label: no ok line" }
-            if ($text -notmatch 'payload_bytes=([1-9][0-9]*)') { throw "$Label: empty embedded payload" }
-            if ($text -notmatch 'protocol_version=1') { throw "$Label: protocol mismatch" }
+            if ($text -notmatch 'check-bundle ok') { throw "${Label}: no ok line" }
+            if ($text -notmatch 'payload_bytes=([1-9][0-9]*)') { throw "${Label}: empty embedded payload" }
+            if ($text -notmatch 'protocol_version=1') { throw "${Label}: protocol mismatch" }
             $ports = [regex]::Matches($text, '(?m)^port=([0-9]+)$') | ForEach-Object { [int]$_.Groups[1].Value }
-            if (-not $ports) { throw "$Label: no port reported" }
+            if (-not $ports) { throw "${Label}: no port reported" }
             foreach ($port in $ports) {
-              if ($port -eq 4173) { throw "$Label: daemon on v1 default port 4173" }
+              if ($port -eq 4173) { throw "${Label}: daemon on v1 default port 4173" }
             }
-            if ($text -notmatch [regex]::Escape("data_dir=$HomeDir\data")) { throw "$Label: data dir is not the own KokoRune dir" }
+            if ($text -notmatch [regex]::Escape("data_dir=$HomeDir\data")) { throw "${Label}: data dir is not the own KokoRune dir" }
             return $text
           }
           # 1. Single exe alone in an empty dir: payload must
