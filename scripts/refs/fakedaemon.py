@@ -320,7 +320,27 @@ def result(method, params, profile="full"):
     if method == "sessions.scan_projects":
         return {"projects": []}
     if method == "settings.get":
-        return {}
+        # Required Settings fields at b482d8f; {} crashes the
+        # composer on settings.providers[kind].
+        return {"default_provider": "claude-code",
+                "default_permission_mode": "supervised",
+                "worktrees_default": False, "generate_titles": True,
+                "providers": {}, "notifications": True,
+                "auto_update_harnesses": False,
+                "auto_update_daemon": False,
+                "background": {"session_idle_minutes": 30,
+                               "max_idle_sessions": 4,
+                               "terminal_idle_minutes": 30,
+                               "daemon_idle_exit_minutes": 0,
+                               "save_power_on_battery": False,
+                               "keep_awake_while_working": False},
+                "access": {"tailscale": False},
+                "computer_use": {"enabled": False,
+                                 "foreground": "ask"},
+                "orchestration": {"max_active_children": 4,
+                                  "lead_max_children": 8,
+                                  "max_depth": 2},
+                "tell_agents_about_koko": True}
     # b482d8f boot RPCs the reference-era seed predates. Generic
     # {} crashes the client (usage.limits -> machine.globalLimits
     # .find on undefined, seen in CI debug shot); answer the
