@@ -320,6 +320,20 @@ def result(method, params, profile="full"):
         return {"projects": []}
     if method == "settings.get":
         return {}
+    # b482d8f boot RPCs the reference-era seed predates. Generic
+    # {} crashes the client (usage.limits -> machine.globalLimits
+    # .find on undefined, seen in CI debug shot); answer the
+    # empty shapes from packages/koko-client types at b482d8f.
+    if method == "usage.limits":
+        return {"providers": [], "accounts": []}
+    if method == "threads.unread.list":
+        return []
+    if method == "requests.progress":
+        return {"items": []}
+    if method == "harness_updates.list":
+        return {"updates": []}
+    if method == "ports.list":
+        return {"forwards": []}
     if method == "threads.search":
         return {"hits": []}
     if method == "queue.list":
