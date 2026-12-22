@@ -9,6 +9,8 @@ Roadmap and parity gates: [docs/rune-port.md](docs/rune-port.md).
 Framework pin: [docs/framework-pin.md](docs/framework-pin.md).
 
 Status: R1 shell+sidebar seeded scene + daemon client (discovery,
-WS lists/events, reconnect backoff, v1 connection surfaces).
+WS lists/events, reconnect backoff, v1 connection surfaces);
+R2 composer+picker (real editor, attachments, chips, model
+picker popover) on feat/r2-composer.
 Not release-ready; no device test yet. Windows build is unsigned (SmartScreen may warn: More info → Run anyway)
 and needs `kokod` running for data (or `KOKO_URL` + `KOKO_TOKEN`).

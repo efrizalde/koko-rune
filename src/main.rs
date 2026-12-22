@@ -12,13 +12,25 @@
 //! `sidebar-connecting` / `sidebar-unavailable` paint the
 //! connection states. Reference PNGs are the b482d8f re-capture
 //! in parity/sidebar/reference-b482d8f/.
+//! R2 composer: v1 b482d8f default "attached" shape — editor pill
+//! (real `TextEdit`, attachments row, add, send) over a 36px
+//! footer strip whose right tab carries permission / effort /
+//! model chips; the model chip opens the 482x404 agent+model+
+//! effort picker popover (rail 152 + pane 328, v1 ModelPicker).
+//! Scenes `composer-typed{,-dark}` / `picker-open{,-dark}` seed
+//! that surface. Catalog is the seeded v1 reference catalog;
+//! daemon providers.list wiring is a later slice, and send
+//! records locally until the thread-send RPC slice lands.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod daemon;
 
-use rune::{AppSpec, Color, Cx, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{
+    AppSpec, Color, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx, auto_grow, col, el, icon,
+    row, text, text_input,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Mode {
@@ -40,6 +52,12 @@ struct Tokens {
     card_edge: Color,
     red: Color,
     green: Color,
+    /// Popover fill (picker panel), measured off the v1 refs.
+    popover: Color,
+    /// Recessed field fill inside a popover (search, default row).
+    popover_field: Color,
+    /// Selected rail-row fill in the picker.
+    rail_selected: Color,
 }
 
 impl Tokens {
@@ -55,6 +73,9 @@ impl Tokens {
                 card_edge: Color::BLACK.alpha(26.0 / 255.0),
                 red: Color::srgb(0x00BA_2623),
                 green: Color::srgb(0x0000_BC7D),
+                popover: Color::srgb(0x00F2_F1EC),
+                popover_field: Color::srgb(0x00EA_E9E4),
+                rail_selected: Color::srgb(0x00D7_E3E8),
             },
             Mode::Dark => Self {
                 frame: Color::srgb(0x002A_2A2A),
@@ -66,6 +87,9 @@ impl Tokens {
                 card_edge: Color::WHITE.alpha(20.0 / 255.0),
                 red: Color::srgb(0x00FA_423E),
                 green: Color::srgb(0x0000_BC7D),
+                popover: Color::srgb(0x002E_2E2E),
+                popover_field: Color::srgb(0x0034_3433),
+                rail_selected: Color::srgb(0x002F_4356),
             },
         }
     }
@@ -150,12 +174,23 @@ glyphs! {
     CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
     FLAG = r#"<path d="M5 21V4m0 1h11l-2.5 3.5L16 12H5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
     KEYBOARD = r#"<rect x="2.5" y="6" width="19" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    SPARKLE = r#"<path d="M12 3l1.9 6.1L20 11l-6.1 1.9L12 19l-1.9-6.1L4 11l6.1-1.9Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
     SHIELD = r#"<path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m9 11.5 2.2 2.2L15.5 9.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_L = r#"<path d="M20 12H4.5M10 5.5 3.5 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_R = r#"<path d="M4 12h15.5M14 5.5l6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
     PANEL_R = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M14.5 4v16" stroke="currentColor" stroke-width="1.7"/>"#;
     WINDOW = r#"<rect x="3" y="5" width="18" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 9.5h18" stroke="currentColor" stroke-width="1.7"/><circle cx="6.2" cy="7.2" r=".9" fill="currentColor"/><circle cx="9.2" cy="7.2" r=".9" fill="currentColor"/>"#;
+    STAR = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
+    REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    X = r#"<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
+    FILE = r#"<path d="M6 2.5h8L19 7.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V4A1.5 1.5 0 0 1 6.5 2.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M13.5 2.5v5.5H19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
+    IMAGE = r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="9" cy="10" r="1.8" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m4 18 5.5-5.5 3 3L17 11l3 3.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
+    BARS = r#"<path d="M5 20v-4M10 20v-8M15 20V8M20 20V4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#;
+    HAND = r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.8-3.2L3 13.6a1.6 1.6 0 0 1 2.7-1.7L8 14.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    CHECK = r#"<path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    LOCK_OPEN = r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8 10.5V7a4 4 0 0 1 7.8-1.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
+    CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
+    TRIANGLE = r#"<path d="M12 4 21 20H3Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
+    SQUARE = r#"<rect x="5" y="5" width="14" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/>"#;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,7 +280,89 @@ const SEED_RECENTS: &[SeedThread] = &[
 /// Flat thread index of the seeded selection.
 const SELECTED: usize = 2;
 
-#[derive(Debug)]
+/// Picker rail agents, v1 reference order (Favorites sits above).
+const AGENTS: [&str; 8] = [
+    "Codex",
+    "Claude Code",
+    "OpenCode",
+    "pi",
+    "Oh My Pi",
+    "Cursor",
+    "Antigravity",
+    "Grok Build",
+];
+
+/// Seeded Codex catalog from the v1 model-picker reference.
+/// Other agents show Agent default until providers.list wiring.
+const CODEX_MODELS: [(&str, &str); 6] = [
+    ("GPT-6.1-Sol", "Latest workhorse model for coding"),
+    ("GPT-6-Astra", "Frontier intelligence for the hardest tasks"),
+    ("GPT-6-Sol", "Previous generation workhorse model"),
+    ("GPT-6-Luna", "Fast and affordable model for everyday tasks"),
+    ("GPT-5.6-Sol", "Older generation workhorse model"),
+    (
+        "GPT-5.6-Terra",
+        "Older balanced model for straightforward tasks",
+    ),
+];
+
+/// Effort slider steps (6 dots in the v1 reference).
+const EFFORTS: [&str; 6] = ["Low", "Medium", "High", "XHigh", "Ultra", "Max"];
+
+/// Permission modes: chip label, menu label, menu description
+/// (v1 PermissionPicker MODES).
+const PERMISSION_MODES: [(&str, &str, &str); 4] = [
+    (
+        "Ask",
+        "Ask for approval",
+        "Always ask before editing files or running commands",
+    ),
+    (
+        "Approve edits",
+        "Approve edits",
+        "Edit files freely, ask before running commands",
+    ),
+    (
+        "Approve for me",
+        "Approve for me",
+        "Only ask for actions detected as potentially unsafe",
+    ),
+    (
+        "Full access",
+        "Full access",
+        "Unrestricted access to the internet and any file on your computer",
+    ),
+];
+
+fn models_for(agent: usize) -> &'static [(&'static str, &'static str)] {
+    if agent == 0 { &CODEX_MODELS } else { &[] }
+}
+
+/// Send gate: non-empty draft or at least one attachment.
+fn can_send(s: &State) -> bool {
+    !s.draft.text.trim().is_empty() || !s.attachments.is_empty()
+}
+
+/// Records the send locally and clears the draft, like v1's
+/// composer clearing on submit. Daemon delivery is not claimed.
+fn send(s: &mut State) {
+    if !can_send(s) {
+        return;
+    }
+    let text = std::mem::take(&mut s.draft.text);
+    s.draft = TextEdit::default();
+    s.attachments.clear();
+    s.sent.push(text);
+}
+
+/// One composer attachment chip (seeded / added locally until
+/// the upload slice wires daemon assets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Attachment {
+    name: String,
+    image: bool,
+}
+
 struct State {
     mode: Mode,
     selected: usize,
@@ -260,6 +377,24 @@ struct State {
     spinner_angle: f32,
     connecting_since: Option<f64>,
     client: Option<daemon::Handle>,
+    // R2 composer.
+    draft: TextEdit,
+    attachments: Vec<Attachment>,
+    /// Index into AGENTS; v1 fresh-install default is Claude Code.
+    agent: usize,
+    /// Picked model display name; None = agent default.
+    model: Option<String>,
+    /// Picked effort step; None = model default (chip hidden).
+    effort: Option<&'static str>,
+    /// Index into PERMISSION_MODES.
+    permission: usize,
+    picker_open: bool,
+    /// Agent whose catalog the picker pane shows.
+    picker_agent: usize,
+    picker_search: TextEdit,
+    perm_open: bool,
+    /// Locally recorded sends (daemon thread-send is a later slice).
+    sent: Vec<String>,
 }
 
 impl Default for State {
@@ -284,6 +419,17 @@ impl Default for State {
             spinner_angle: 0.0,
             connecting_since: None,
             client: None,
+            draft: TextEdit::default(),
+            attachments: Vec::new(),
+            agent: 1,
+            model: None,
+            effort: None,
+            permission: 0,
+            picker_open: false,
+            picker_agent: 1,
+            picker_search: TextEdit::default(),
+            perm_open: false,
+            sent: Vec::new(),
         }
     }
 }
@@ -642,7 +788,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                         .center()
                         .child(icon(&ARCHIVE, 12.0).color(hue(0x005B_8DEF))),
                 )
-                .child(label("Archived", 14.0, 400.0, t.dim(0.58))),
+                .child(label("Archived", 14.0, 400.0, t.dim(0.52))),
         );
     }
     block
@@ -781,7 +927,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .pl(10.0)
         .radius(8.0)
         .hover(t.wash(0.037))
-        .child(label("Recents", 14.0, 400.0, t.dim(0.58)))
+        .child(label("Recents", 14.0, 400.0, t.dim(0.52)))
         .child(icon(&CHEV_R, 12.0).color(hue(0x003B_82F6)));
     list = list.child(recents_header);
     for th in &s.recents {
@@ -937,14 +1083,584 @@ fn unavailable(t: Tokens, reason: &str) -> El {
             400.0,
             t.dim(0.78),
         ))
-        .child(label(reason, 12.5, 400.0, t.dim(0.58)))
+        .child(label(reason, 12.5, 400.0, t.dim(0.52)))
         .child(el().h(6.0))
         .child(reconnect_button(t))
 }
 
-/// Static empty-thread content + composer placeholder (R2 surface);
-/// painted so the seeded frame is whole, not a working editor.
-/// Connection phases replace/overlay it per the v1 shell.
+/// Footer chip: glyph + 13.5px label + chevron, v1 PickerChip.
+fn chip(
+    key: &str,
+    glyph: &'static Icon,
+    glyph_color: Color,
+    text: &str,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .gap(5.0)
+        .px(6.0)
+        .radius(7.0)
+        .hover(t.wash(0.05))
+        .press_fill(t.wash(0.08))
+        .on_press(on_press)
+        .child(icon(glyph, 14.0).color(glyph_color))
+        .child(label(text, 14.0, 400.0, t.dim(0.9)).shrink().truncate())
+        .child(icon(&CHEV_D, 11.0).color(hue(0x003B_82F6)))
+}
+
+fn agent_mark(agent: usize, t: Tokens) -> El {
+    match agent {
+        1 => icon(&MARK, 13.0).color(CLAUDE),
+        0 => icon(&CUBE, 14.0).color(t.dim(0.75)),
+        2 => icon(&SQUARE, 13.0).color(t.dim(0.65)),
+        4 => icon(&TRIANGLE, 13.0).color(hue(0x008E_7CC3)),
+        6 => icon(&TRIANGLE, 13.0).color(hue(0x005B_8DEF)),
+        _ => icon(&CUBE, 13.0).color(t.dim(0.6)),
+    }
+}
+
+/// Attachments row inside the editor pill: 28px chips with a
+/// remove button, v1 compact attachment chips.
+fn attachments_row(s: &State, t: Tokens) -> El {
+    let mut row_ = row()
+        .key("attachments")
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .pb(6.0);
+    for (i, att) in s.attachments.iter().enumerate() {
+        row_ = row_.child(
+            row()
+                .key(format!("attachment-{i}"))
+                .h(28.0)
+                .items_center()
+                .gap(6.0)
+                .pl(8.0)
+                .pr(4.0)
+                .radius(8.0)
+                .fill(t.wash(0.05))
+                .border(1.0, t.wash(0.07))
+                .child(icon(if att.image { &IMAGE } else { &FILE }, 14.0).color(hue(0x005B_8DEF)))
+                .child(
+                    label(&att.name, 13.0, 400.0, t.dim(0.9))
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    el().key(format!("attachment-{i}-remove"))
+                        .role("button")
+                        .label(format!("Remove {}", att.name))
+                        .size(20.0, 20.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.wash(0.07))
+                        .on_press(move |s: &mut State| {
+                            if i < s.attachments.len() {
+                                s.attachments.remove(i);
+                            }
+                        })
+                        .child(icon(&X, 11.0).color(t.dim(0.6))),
+                ),
+        );
+    }
+    row_
+}
+
+/// The real composer: v1 b482d8f attached shape. Editor pill
+/// (add, TextEdit editor, send) over the footer strip; the
+/// right tab carries permission / effort / model chips.
+fn composer(s: &State, t: Tokens) -> El {
+    let editor = auto_grow(
+        text_input(&s.draft, font(14.0, 400.0).lh(19.6))
+            .key("composer-editor")
+            .label("Message")
+            .color(t.text)
+            .placeholder("Type / for commands", t.dim(0.36))
+            .caret(t.text, hue(0x003B_82F6).alpha(0.28))
+            .on_edit(|s: &mut State| &mut s.draft)
+            .on_submit(|s: &mut State, _: &mut Tx| send(s)),
+        1,
+        6,
+    )
+    .grow(1.0)
+    .shrink()
+    .mb(5.0);
+    let ready = can_send(s);
+    let mut pill = col()
+        .key("composer-pill")
+        .w_full()
+        .padding(7.0)
+        .radius(14.0)
+        .fill(t.composer)
+        .border(1.0, t.wash(0.08))
+        .shadow(1.0, 6.0, Color::BLACK.alpha(0.03));
+    if !s.attachments.is_empty() {
+        pill = pill.child(attachments_row(s, t));
+    }
+    let pill = pill.child(
+        row()
+            .key("composer-editor-row")
+            .w_full()
+            .items_end()
+            .gap(6.0)
+            .child(
+                el().key("composer-add")
+                    .role("button")
+                    .label("Add attachment")
+                    .size(30.0, 30.0)
+                    .radius(15.0)
+                    .center()
+                    .hover(t.wash(0.05))
+                    .press_fill(t.wash(0.08))
+                    .on_press(|s: &mut State| {
+                        let n = s.attachments.len() + 1;
+                        s.attachments.push(Attachment {
+                            name: format!("attachment-{n}.png"),
+                            image: true,
+                        });
+                    })
+                    .child(icon(&PLUS, 16.0).color(hue(0x005B_8DEF))),
+            )
+            .child(editor)
+            .child(
+                el().key("send")
+                    .role("button")
+                    .label("Send")
+                    .size(30.0, 30.0)
+                    .radius(15.0)
+                    .center()
+                    .fill(if ready { t.text } else { t.wash(0.037) })
+                    .hover(if ready { t.dim(0.85) } else { t.wash(0.06) })
+                    .on_press(send)
+                    .child(icon(&ARROW_UP, 16.0).color(if ready {
+                        t.composer
+                    } else {
+                        t.dim(0.55)
+                    })),
+            ),
+    );
+    let mut tab = row()
+        .key("composer-modes")
+        .h(35.0)
+        .items_center()
+        .gap(2.0)
+        .pl(12.0)
+        .pr(8.0)
+        .corners([0.0, 0.0, 14.0, 14.0])
+        .fill(t.composer)
+        .border(1.0, t.wash(0.08))
+        .child(el().size(13.0, 13.0).radius(6.5).border(1.5, t.dim(0.25)))
+        .child(el().w(4.0))
+        .child(chip(
+            "permission-chip",
+            &SHIELD,
+            hue(0x0022_9E6B),
+            PERMISSION_MODES[s.permission].0,
+            t,
+            |s: &mut State| {
+                s.perm_open = !s.perm_open;
+                s.picker_open = false;
+            },
+        ));
+    if let Some(effort) = s.effort {
+        tab = tab.child(chip(
+            "effort-chip",
+            &BARS,
+            hue(0x003B_82F6),
+            effort,
+            t,
+            |s: &mut State| {
+                s.picker_agent = s.agent;
+                s.picker_open = !s.picker_open;
+                s.perm_open = false;
+            },
+        ));
+    }
+    let model_label = s.model.as_deref().unwrap_or(AGENTS[s.agent]);
+    tab = tab.child(
+        row()
+            .key("model-chip")
+            .role("button")
+            .label(model_label.to_owned())
+            .h(28.0)
+            .items_center()
+            .gap(5.0)
+            .px(6.0)
+            .radius(7.0)
+            .hover(t.wash(0.05))
+            .press_fill(t.wash(0.08))
+            .on_press(|s: &mut State| {
+                s.picker_agent = s.agent;
+                s.picker_open = !s.picker_open;
+                s.perm_open = false;
+            })
+            .child(agent_mark(s.agent, t))
+            .child(
+                label(model_label, 14.0, 400.0, t.dim(0.9))
+                    .shrink()
+                    .truncate(),
+            )
+            .child(icon(&CHEV_D, 11.0).color(hue(0x003B_82F6))),
+    );
+    col().key("composer").w_full().child(pill).child(
+        row()
+            .key("composer-strip")
+            .h(35.0)
+            .items_center()
+            .gap(14.0)
+            .pl(14.0)
+            .child(icon(&FLAG, 15.0).color(hue(0x00E5_6B9A)))
+            .child(icon(&KEYBOARD, 16.0).color(t.dim(0.55)))
+            .child(el().grow(1.0))
+            .child(tab),
+    )
+}
+
+fn kbd(text: &str, t: Tokens) -> El {
+    row()
+        .h(18.0)
+        .items_center()
+        .px(4.0)
+        .radius(4.0)
+        .border(1.0, t.wash(0.14))
+        .child(label(text, 11.0, 400.0, t.dim(0.65)))
+}
+
+/// Model picker popover: v1 geometry 482x404 (rail 152 + pane
+/// 328 + border), anchored end above the footer tab.
+fn model_picker(s: &State, t: Tokens) -> El {
+    let favorites = s.picker_agent >= AGENTS.len();
+    let viewed = if favorites { s.agent } else { s.picker_agent };
+    let mut rail = col()
+        .key("picker-rail")
+        .w(152.0)
+        .h_full()
+        .padding(6.0)
+        .gap(2.0)
+        .border_sides([0.0, 1.0, 0.0, 0.0], t.wash(0.07))
+        .child(
+            row()
+                .key("picker-favorites")
+                .role("button")
+                .label("Favorites")
+                .h(30.0)
+                .items_center()
+                .gap(8.0)
+                .pl(8.0)
+                .radius(6.0)
+                .fill(if favorites {
+                    t.rail_selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.05))
+                .on_press(|s: &mut State| s.picker_agent = AGENTS.len())
+                .child(icon(&STAR, 14.0).color(t.dim(0.65)))
+                .child(label("Favorites", 13.0, 500.0, t.dim(0.55))),
+        )
+        .child(el().h(1.0).mx(6.0).fill(t.wash(0.07)));
+    for (i, name) in AGENTS.iter().enumerate() {
+        let selected = !favorites && i == s.picker_agent;
+        rail = rail.child(
+            row()
+                .key(format!("picker-agent-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .h(30.0)
+                .items_center()
+                .gap(8.0)
+                .pl(8.0)
+                .radius(6.0)
+                .fill(if selected {
+                    t.rail_selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| s.picker_agent = i)
+                .child(agent_mark(i, t))
+                .child(label(
+                    name,
+                    13.0,
+                    500.0,
+                    if selected {
+                        hue(0x002B_6CB0)
+                    } else {
+                        t.dim(0.52)
+                    },
+                )),
+        );
+    }
+    let query = s.picker_search.text.to_lowercase();
+    let mut list = col()
+        .key("picker-models")
+        .w_full()
+        .padding(4.0)
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0);
+    if favorites {
+        let note = match &s.model {
+            Some(model) => format!("{model} · {}", AGENTS[s.agent]),
+            None => "No favorites yet".to_owned(),
+        };
+        list = list.child(
+            label(&note, 13.5, 400.0, t.dim(0.65))
+                .key("picker-favorites-note")
+                .pl(8.0)
+                .pt(6.0),
+        );
+    } else {
+        list = list.child(
+            row()
+                .key("picker-model-default")
+                .role("button")
+                .label("Agent default")
+                .h(28.0)
+                .items_center()
+                .pl(8.0)
+                .radius(6.0)
+                .fill(t.popover_field)
+                .hover(t.wash(0.06))
+                .on_press(move |s: &mut State| {
+                    s.agent = viewed;
+                    s.model = None;
+                    s.picker_open = false;
+                })
+                .child(label("Agent default", 13.5, 400.0, t.dim(0.9))),
+        );
+        let mut shown = 0;
+        for (i, (name, desc)) in models_for(viewed).iter().enumerate() {
+            if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                continue;
+            }
+            shown += 1;
+            list = list.child(
+                row()
+                    .key(format!("picker-model-{i}"))
+                    .role("button")
+                    .label((*name).to_owned())
+                    .h(43.0)
+                    .items_center()
+                    .gap(8.0)
+                    .pl(8.0)
+                    .pr(6.0)
+                    .radius(6.0)
+                    .fill(Color::TRANSPARENT)
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State| {
+                        s.agent = viewed;
+                        s.model = Some((*name).to_owned());
+                        if s.effort.is_none() {
+                            s.effort = Some(EFFORTS[0]);
+                        }
+                        s.picker_open = false;
+                    })
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .child(label(name, 13.5, 400.0, t.text).truncate())
+                            .child(label(desc, 12.5, 400.0, t.dim(0.45)).truncate()),
+                    )
+                    .child(kbd("Ctrl", t))
+                    .child(kbd(&format!("{}", i + 1), t)),
+            );
+        }
+        if shown == 0 && !query.is_empty() {
+            list = list.child(
+                label("No models match", 13.5, 400.0, t.dim(0.6))
+                    .key("picker-no-match")
+                    .pl(8.0)
+                    .pt(6.0),
+            );
+        }
+    }
+    let effort_idx = s
+        .effort
+        .and_then(|e| EFFORTS.iter().position(|x| *x == e))
+        .unwrap_or(0);
+    let mut slider = row()
+        .key("effort-slider")
+        .w_full()
+        .h(32.0)
+        .items_center()
+        .radius(16.0)
+        .fill(t.wash(0.08));
+    for (i, step) in EFFORTS.iter().enumerate() {
+        let thumb = i == effort_idx;
+        slider = slider.child(
+            el().key(format!("effort-step-{i}"))
+                .role("button")
+                .label((*step).to_owned())
+                .size(32.0, 32.0)
+                .center()
+                .absolute([0.0, 54.4, 108.8, 163.2, 217.6, 272.0][i], 0.0)
+                .on_press(move |s: &mut State| s.effort = Some(EFFORTS[i]))
+                .child(if thumb {
+                    el().size(26.0, 26.0)
+                        .radius(13.0)
+                        .fill(Color::WHITE)
+                        .border(1.0, t.wash(0.12))
+                        .shadow(1.0, 4.0, Color::BLACK.alpha(0.15))
+                } else {
+                    el().size(4.0, 4.0).radius(2.0).fill(t.dim(0.35))
+                }),
+        );
+    }
+    let pane = col()
+        .key("picker-pane")
+        .w(328.0)
+        .h_full()
+        .child(
+            row()
+                .key("picker-search-row")
+                .items_center()
+                .gap(4.0)
+                .px(8.0)
+                .pt(4.0)
+                .pb(4.0)
+                .child(
+                    row()
+                        .key("picker-search")
+                        .grow(1.0)
+                        .shrink()
+                        .h(28.0)
+                        .items_center()
+                        .gap(6.0)
+                        .pl(8.0)
+                        .radius(8.0)
+                        .fill(t.popover_field)
+                        .child(icon(&SEARCH, 14.0).color(t.dim(0.55)))
+                        .child(
+                            text_input(&s.picker_search, font(13.5, 400.0))
+                                .key("picker-search-input")
+                                .label("Search models")
+                                .color(t.text)
+                                .placeholder(
+                                    if favorites {
+                                        "Search favorites".to_owned()
+                                    } else {
+                                        format!("Search {} models", AGENTS[viewed])
+                                    },
+                                    t.dim(0.5),
+                                )
+                                .on_edit(|s: &mut State| &mut s.picker_search)
+                                .grow(1.0)
+                                .shrink(),
+                        ),
+                )
+                .child(
+                    el().key("picker-refresh")
+                        .role("button")
+                        .label("Refresh model catalog")
+                        .size(28.0, 28.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.wash(0.05))
+                        .on_press(|s: &mut State| {
+                            s.picker_search = TextEdit::default();
+                        })
+                        .child(icon(&REFRESH, 14.0).color(t.dim(0.6))),
+                ),
+        )
+        .child(el().h(1.0).mx(12.0).fill(t.wash(0.07)))
+        .child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+        .child(el().h(1.0).mx(12.0).fill(t.wash(0.07)))
+        .child(
+            col()
+                .key("picker-effort")
+                .px(12.0)
+                .pt(8.0)
+                .pb(12.0)
+                .gap(6.0)
+                .items_center()
+                .child(label(
+                    s.effort.unwrap_or("Default"),
+                    13.0,
+                    500.0,
+                    hue(0x003B_82F6),
+                ))
+                .child(slider),
+        );
+    row()
+        .key("model-picker")
+        .w(482.0)
+        .h(404.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .clip_rounded(12.0)
+        .child(rail)
+        .child(pane)
+        .absolute(368.0, 303.0)
+}
+
+/// Permission menu: v1 416px wide, 44px two-line rows.
+fn permission_menu(s: &State, t: Tokens) -> El {
+    let mut menu = col()
+        .key("permission-menu")
+        .w(416.0)
+        .padding(6.0)
+        .gap(4.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (i, (_, name, desc)) in PERMISSION_MODES.iter().enumerate() {
+        let glyph = match i {
+            0 => &HAND,
+            1 => &CHECK,
+            2 => &SHIELD,
+            _ => &LOCK_OPEN,
+        };
+        menu = menu.child(
+            row()
+                .key(format!("permission-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .h(44.0)
+                .items_center()
+                .gap(12.0)
+                .px(10.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.permission = i;
+                    s.perm_open = false;
+                })
+                .child(icon(glyph, 18.0).color(if i == 3 {
+                    hue(0x00E8_8A2B)
+                } else {
+                    t.dim(0.85)
+                }))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(label(name, 14.0, 500.0, t.text).truncate())
+                        .child(label(desc, 12.5, 400.0, t.dim(0.6)).truncate()),
+                )
+                .child(if i == s.permission {
+                    icon(&CHECK, 15.0).color(t.dim(0.85))
+                } else {
+                    el().size(15.0, 15.0)
+                }),
+        );
+    }
+    menu.absolute(434.0, 507.0)
+}
+
+/// Empty-thread content + composer. Connection phases
+/// replace/overlay it per the v1 shell.
 fn content(s: &State, t: Tokens) -> El {
     match &s.conn {
         daemon::Conn::Connecting => {
@@ -979,74 +1695,12 @@ fn content(s: &State, t: Tokens) -> El {
         }
         daemon::Conn::Connected | daemon::Conn::Reconnecting { .. } => {}
     }
-    // b482d8f empty-thread composer: single-line pill
-    // ("Type / for commands") over a strip with flag/keyboard
-    // left and the Ask / Claude Code pill right.
-    let composer = col()
-        .key("composer")
-        .w_full()
-        .child(
-            row()
-                .key("composer-pill")
-                .h(44.0)
-                .items_center()
-                .gap(10.0)
-                .pl(14.0)
-                .pr(8.0)
-                .radius(14.0)
-                .fill(t.composer)
-                .border(1.0, t.wash(0.08))
-                .shadow(1.0, 6.0, Color::BLACK.alpha(0.03))
-                .child(icon(&SPARKLE, 15.0).color(hue(0x005B_8DEF)))
-                .child(label("Type / for commands", 14.0, 400.0, t.dim(0.34)))
-                .child(el().grow(1.0))
-                .child(
-                    el().key("send")
-                        .size(32.0, 32.0)
-                        .radius(16.0)
-                        .center()
-                        .fill(t.wash(0.037))
-                        .child(icon(&ARROW_UP, 16.0).color(t.dim(0.55))),
-                ),
-        )
-        .child(
-            row()
-                .key("composer-strip")
-                .h(35.0)
-                .items_center()
-                .gap(14.0)
-                .pl(14.0)
-                .child(icon(&FLAG, 15.0).color(hue(0x00E5_6B9A)))
-                .child(icon(&KEYBOARD, 16.0).color(t.dim(0.55)))
-                .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("composer-modes")
-                        .h(35.0)
-                        .items_center()
-                        .gap(7.0)
-                        .pl(14.0)
-                        .pr(14.0)
-                        .corners([0.0, 0.0, 14.0, 14.0])
-                        .fill(t.composer)
-                        .border(1.0, t.wash(0.08))
-                        .child(el().size(13.0, 13.0).radius(6.5).border(1.5, t.dim(0.25)))
-                        .child(el().w(3.0))
-                        .child(icon(&SHIELD, 14.0).color(hue(0x0022_9E6B)))
-                        .child(label("Ask", 14.0, 400.0, t.dim(0.9)))
-                        .child(icon(&CHEV_D, 12.0).color(hue(0x003B_82F6)))
-                        .child(el().w(6.0))
-                        .child(icon(&MARK, 13.0).color(CLAUDE))
-                        .child(label("Claude Code", 14.0, 400.0, t.dim(0.9)))
-                        .child(icon(&CHEV_D, 12.0).color(hue(0x003B_82F6))),
-                ),
-        );
-    let body = col()
+    let mut body = col()
         .key("content")
         .grow(1.0)
         .h_full()
         .items_center()
-        .px(118.0)
+        .px(114.0)
         .pb(18.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
@@ -1061,7 +1715,13 @@ fn content(s: &State, t: Tokens) -> El {
             .mt(18.0),
         )
         .child(el().grow(1.0))
-        .child(composer);
+        .child(composer(s, t));
+    if s.picker_open {
+        body = body.child(model_picker(s, t));
+    }
+    if s.perm_open {
+        body = body.child(permission_menu(s, t));
+    }
     match banner(s, t) {
         Some(pill) => body.child(pill),
         None => body,
@@ -1134,6 +1794,40 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Seeded composer scene: typed draft, two attachment chips,
+/// Codex model + Low effort chips (v1 reference defaults).
+fn seed_composer(s: &mut State, mode: Mode) {
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    s.draft = TextEdit::new("Fix the flaky checkout test and add a regression case");
+    s.attachments = vec![
+        Attachment {
+            name: "checkout.png".to_owned(),
+            image: true,
+        },
+        Attachment {
+            name: "notes.md".to_owned(),
+            image: false,
+        },
+    ];
+    s.agent = 0;
+    s.model = Some("GPT-6.1-Sol".to_owned());
+    s.effort = Some("Low");
+}
+
+/// Seeded picker scene: same defaults, popover open on Codex.
+fn seed_picker(s: &mut State, mode: Mode) {
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    s.agent = 0;
+    s.model = Some("GPT-6.1-Sol".to_owned());
+    s.effort = Some("Low");
+    s.picker_agent = 0;
+    s.picker_open = true;
+}
+
 fn main() {
     rune::run(AppSpec::<State> {
         scenes: &[
@@ -1171,6 +1865,16 @@ fn main() {
                     reason: "no daemon.token in ~/.koko (is kokod running?)".to_owned(),
                 };
             }),
+            ("composer-typed", |s: &mut State| {
+                seed_composer(s, Mode::Light)
+            }),
+            ("composer-typed-dark", |s: &mut State| {
+                seed_composer(s, Mode::Dark);
+            }),
+            ("picker-open", |s: &mut State| seed_picker(s, Mode::Light)),
+            ("picker-open-dark", |s: &mut State| {
+                seed_picker(s, Mode::Dark)
+            }),
         ],
         setup: Some(setup),
         poll: Some(poll),
@@ -1200,6 +1904,80 @@ mod tests {
         assert_eq!(s.projects.len(), 3);
         assert_eq!(s.thread_count(), 10);
         assert_eq!(selected_title(&s), "Fix the flaky checkout test");
+    }
+
+    #[test]
+    fn composer_send_gate_and_clear() {
+        let mut s = State::default();
+        assert!(!can_send(&s), "empty draft cannot send");
+        send(&mut s);
+        assert!(s.sent.is_empty());
+        s.draft = TextEdit::new("hello");
+        assert!(can_send(&s));
+        s.attachments.push(Attachment {
+            name: "a.png".to_owned(),
+            image: true,
+        });
+        send(&mut s);
+        assert_eq!(s.sent, vec!["hello".to_owned()]);
+        assert!(s.draft.text.is_empty());
+        assert!(s.attachments.is_empty());
+    }
+
+    #[test]
+    fn composer_picker_and_permission_interactions() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        seed_picker(&mut state, Mode::Light);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (px, py) = rt.find("model-picker").expect("picker panel present");
+        assert!((px - 917.0).abs() < 4.0, "panel centre x: {px}");
+        assert!((py - 551.0).abs() < 4.0, "panel centre y: {py}");
+        assert!(rt.find("composer-editor").is_some(), "real editor present");
+        assert!(rt.find("effort-chip").is_some(), "effort chip present");
+        // Pick the second model: agent/model/effort commit, panel closes.
+        let (mx, my) = rt.find("picker-model-1").expect("model row present");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.agent, 0);
+        assert_eq!(rt.state.model.as_deref(), Some("GPT-6-Astra"));
+        assert_eq!(rt.state.effort, Some("Low"));
+        assert!(!rt.state.picker_open);
+        // Permission chip opens its menu; picking Full access commits.
+        let (cx, cy) = rt.find("permission-chip").expect("permission chip");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.perm_open);
+        let (fx, fy) = rt.find("permission-3").expect("full access row");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(3.0 / 60.0);
+        assert_eq!(rt.state.permission, 3);
+        assert!(!rt.state.perm_open);
+        // Add attachment, then send clears draft + attachments.
+        rt.state.draft = TextEdit::new("ship it");
+        rt.frame(4.0 / 60.0);
+        let (ax, ay) = rt.find("composer-add").expect("add button");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(5.0 / 60.0);
+        assert_eq!(rt.state.attachments.len(), 1);
+        assert!(rt.find("attachments").is_some(), "attachments row paints");
+        let (sx, sy) = rt.find("send").expect("send button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(6.0 / 60.0);
+        assert_eq!(rt.state.sent, vec!["ship it".to_owned()]);
+        assert!(rt.state.attachments.is_empty());
     }
 
     #[test]
