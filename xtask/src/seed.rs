@@ -515,7 +515,22 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
             provider_status(params["provider"]["kind"].as_str().unwrap_or(""))
         }
         "spaces.list" => json!({"spaces": []}),
-        "network.status" => json!({"enabled": false, "machines": []}),
+        "network.status" => json!({
+            "enabled": false,
+            "self_machine": {
+                "machine_id": "127.0.0.1", "name": "This computer",
+                "os": "linux", "status": "online", "is_self": true,
+                "version": "0.3.2",
+            },
+            "members": [{
+                "machine_id": "127.0.0.1", "name": "This computer",
+                "os": "linux", "status": "online", "is_self": true,
+                "version": "0.3.2",
+            }],
+            "found": [],
+            "outbox": {"queued": 0, "failed": 0},
+            "tailscale": {"installed": false, "running": false},
+        }),
         "schedules.list" => {
             if profile == Profile::R4 {
                 schedules()
