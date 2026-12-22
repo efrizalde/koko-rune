@@ -17,21 +17,30 @@ use rune::{Color, El, Icon, ScrollSpec, Span, col, el, icon, rich, row, text};
 
 use crate::{State, Tokens, font, glyph, hue, label};
 
+// Footer glyphs are filled/chunky in v1 (rich-bottom refs:
+// solid blue retry/copy, pink bookmark/pin at 11px ink), not
+// thin outlines.
 static COPY: Icon = glyph(
     "copy",
-    r#"<rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M5 15V6a2 2 0 0 1 2-2h9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    r#"<path fill="currentColor" fill-rule="evenodd" d="M8 3h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm0 4v7h7V7H8Z"/><path d="M4 16V6a2 2 0 0 1 2-2" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#,
 );
 static FORK: Icon = glyph(
     "fork",
-    r#"<circle cx="6" cy="5" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="18" cy="5" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="19" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M6 7.4v3.1a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7.4M12 12.5v4.1" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+    r#"<circle cx="6" cy="5" r="3" fill="currentColor"/><circle cx="18" cy="5" r="3" fill="currentColor"/><circle cx="12" cy="19" r="3" fill="currentColor"/><path d="M6 7.6v2.9a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7.6M12 12.5v3.9" fill="none" stroke="currentColor" stroke-width="2.4"/>"#,
 );
 static RETRY: Icon = glyph(
     "retry",
-    r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4.4h-4.4" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+// Last-turn-only regenerate (rich-bottom footer 4 carries a
+// sixth icon; earlier footers carry five).
+static REGEN: Icon = glyph(
+    "regen",
+    r#"<path d="M20.5 12a8.5 8.5 0 0 1-14.9 5.7M3.5 12a8.5 8.5 0 0 1 14.9-5.7M18.6 2.8v3.9h-3.9M5.4 21.2v-3.9h3.9" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static BOOKMARK: Icon = glyph(
     "bookmark",
-    r#"<path d="M6 3.5h12V21l-6-4.2L6 21Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
+    r#"<path d="M6 3h12v18l-6-4.4L6 21Z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
 );
 static WRENCH: Icon = glyph(
     "wrench",
@@ -622,14 +631,26 @@ fn block_el(block: &Block, t: Tokens) -> El {
 
 // ------------------------------------------------------------ turns
 
-fn footer(at: &str, t: Tokens, key: &str) -> El {
-    row()
+/// Whether a footer is the last turn's (extra regenerate
+/// icon in v1) or an earlier turn's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FooterKind {
+    Earlier,
+    Last,
+}
+
+fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
+    let mut row = row()
         .key(key.to_owned())
         .h(20.0)
+        .pt(1.0)
         .items_center()
         .gap(18.0)
-        .child(icon(&RETRY, 13.0).color(hue(0x003B_82F6)))
-        .child(icon(&COPY, 13.0).color(hue(0x005B_8DEF)))
+        .child(icon(&RETRY, 13.0).color(hue(0x002E_7CD6)));
+    if kind == FooterKind::Last {
+        row = row.child(icon(&REGEN, 13.0).color(hue(0x002E_7CD6)));
+    }
+    row.child(icon(&COPY, 13.0).color(hue(0x002E_7CD6)))
         .child(icon(&FORK, 13.0).color(hue(0x00E5_6B9A)))
         .child(icon(&BOOKMARK, 13.0).color(hue(0x00E5_6B9A)))
         .child(icon(&crate::PIN, 13.0).color(hue(0x00E5_6B9A)))
@@ -923,6 +944,11 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     let blocks = parse_blocks(&turn.assistant);
     // Slice framing: palette/find/projects refs sit the last
     // turn 3 lower, dock column 4 lower, than rich-bottom.
+    // Rich-bottom geometry (b482d8f): bubble top 162/325/488,
+    // assistant ink aligned — inter-turn gap 14 + body pt 44
+    // (was 20 + 38, bubbles 6 low at the same 163 pitch).
+    // Dock/palette framing was tuned separately (bubble only
+    // 2 low in dock refs), so their pt/spacers stay.
     let body_pt = if turn.user.is_empty() {
         16.0
     } else if s.slice == Slice::Palette {
@@ -930,7 +956,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     } else if s.slice == Slice::Dock {
         42.0
     } else {
-        38.0
+        44.0
     };
     let mut body = col().key(format!("assistant-{idx}")).gap(14.0).pt(body_pt);
     for block in &blocks {
@@ -945,7 +971,16 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     if !turn.at.is_empty() {
         col_el = col_el
             .child(el().h(if s.slice == Slice::Palette { 6.0 } else { 2.0 }))
-            .child(footer(&turn.at, t, &format!("footer-{idx}")));
+            .child(footer(
+                &turn.at,
+                t,
+                &format!("footer-{idx}"),
+                if idx + 1 == s.transcript.len() {
+                    FooterKind::Last
+                } else {
+                    FooterKind::Earlier
+                },
+            ));
     }
     col_el
 }
@@ -983,7 +1018,7 @@ pub fn view(s: &State, t: Tokens) -> El {
             column = column.child(el().h(18.0));
             for (i, turn) in s.transcript.iter().enumerate().skip(1) {
                 if i > 1 {
-                    column = column.child(el().h(20.0));
+                    column = column.child(el().h(14.0));
                 }
                 // First tail turn: user bubble scrolled off.
                 let framed;
@@ -1006,7 +1041,12 @@ pub fn view(s: &State, t: Tokens) -> El {
                 .child(el().h(16.0))
                 .child(edited_card(t, 2..4, Slice::Dock))
                 .child(el().h(2.0))
-                .child(footer("9:15 AM", t, "footer-dock-prev"))
+                .child(footer(
+                    "9:15 AM",
+                    t,
+                    "footer-dock-prev",
+                    FooterKind::Earlier,
+                ))
                 .child(el().h(20.0));
             if let Some(turn) = s.transcript.last() {
                 column = column.child(turn_el(turn, 4, s, t));
@@ -1019,7 +1059,12 @@ pub fn view(s: &State, t: Tokens) -> El {
                 .child(el().h(14.0))
                 .child(edited_card(t, 1..4, Slice::Palette))
                 .child(el().h(8.0))
-                .child(footer("9:15 AM", t, "footer-palette-prev"))
+                .child(footer(
+                    "9:15 AM",
+                    t,
+                    "footer-palette-prev",
+                    FooterKind::Earlier,
+                ))
                 .child(el().h(14.0));
             if let Some(turn) = s.transcript.last() {
                 column = column.child(turn_el(turn, 4, s, t));
@@ -1031,7 +1076,7 @@ pub fn view(s: &State, t: Tokens) -> El {
             }
             for (i, turn) in s.transcript.iter().enumerate() {
                 if i > 0 {
-                    column = column.child(el().h(20.0));
+                    column = column.child(el().h(14.0));
                 }
                 column = column.child(turn_el(turn, i, s, t));
             }
