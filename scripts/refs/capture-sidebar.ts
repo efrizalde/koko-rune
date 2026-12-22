@@ -48,6 +48,10 @@ async function capture(theme: 'light' | 'dark') {
       KOKO_REDUCED_MOTION: '1',
       KOKO_WINDOW_SIZE: '1280x820',
       KOKO_GPUIX_THREAD: SELECTED_TITLE,
+      // A configured KOKO_URL otherwise labels the machine
+      // "Configured environment"; the reference scene is the
+      // single local machine, "This computer" (audit §7.2).
+      KOKO_ENVIRONMENT_NAME: 'This computer',
       KOKO_URL: process.env.KOKO_URL ?? 'http://127.0.0.1:44173',
       KOKO_TOKEN: process.env.KOKO_TOKEN ?? 'parity',
       KOKO_DATA_DIR: path.join(dir, 'data'),
@@ -91,7 +95,30 @@ async function capture(theme: 'light' | 'dark') {
     // the pointer over content so no hover paint is captured.
     await app.getByTestId(`thread-${SELECTED_ID}`).click()
     await app.mouse.move({ x: 1200, y: 700 })
-    await sleep(2000)
+    await sleep(1000)
+    // Fresh config opens the "New · Machines" intro dialog over
+    // a scrim; a reference frame must not contain it (or any
+    // error toast). Dismiss via "Not now", then wait clean.
+    if ((await app.getByTestId('network-intro').count()) > 0) {
+      await app.getByTestId('network-intro-later').click()
+      await sleep(1000)
+    }
+    const cleanDeadline = Date.now() + 20_000
+    for (;;) {
+      const intro = await app.getByTestId('network-intro').count()
+      const toast = await app.getByText('Something went wrong').count()
+      console.log(`[refs] ${theme}: intro=${intro} toast=${toast}`)
+      if (intro === 0 && toast === 0) break
+      if (Date.now() > cleanDeadline) {
+        await app
+          .screenshot({ path: path.join(out, `debug-${theme}.png`) })
+          .catch(() => {})
+        throw new Error(`${theme}: frame not clean intro=${intro} toast=${toast}`)
+      }
+      await sleep(1000)
+    }
+    await app.mouse.move({ x: 1200, y: 700 })
+    await sleep(1000)
     const recents = await app.getByText('Recents').count()
     const selected = await app.getByTestId(`thread-${SELECTED_ID}`).count()
     console.log(`[refs] ${theme}: recents=${recents} selected=${selected}`)

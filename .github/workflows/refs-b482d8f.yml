@@ -41,6 +41,14 @@ jobs:
           key: refs-addon-b482d8f-${{ hashFiles('scripts/refs/capture-v1-sidebar.sh') }}
       - name: Capture seeded sidebar refs (light + dark)
         run: bash scripts/refs/capture-v1-sidebar.sh "$GITHUB_WORKSPACE/refs-out"
+      # actions/cache's post-save is skipped on job failure;
+      # save the built addon explicitly so a failed capture
+      # still leaves the next run a warm cache.
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
+          key: refs-addon-b482d8f-${{ hashFiles('scripts/refs/capture-v1-sidebar.sh') }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
