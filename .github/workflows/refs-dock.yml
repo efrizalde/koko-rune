@@ -2,12 +2,12 @@ name: refs-dock
 # Capture v1 R3 dock reference snaps (changes, history, files,
 # editor, pulls, previews, notes) at efrizalde/koko b482d8f
 # (docs/refs-dock-b482d8f.md). Manual + on harness changes on
-# main only; PNGs land in the repo from a
+# the r3-dock branch only; PNGs land in the repo from a
 # reviewed artifact download, not straight from CI.
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [feat/r3-dock]
     paths:
       - tools/refs/**
       - xtask/**
