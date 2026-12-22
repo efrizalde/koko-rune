@@ -293,7 +293,7 @@ def result(method, params, profile="full"):
                    {"id": want, "title": "", "project_id": "alpha"})
         entries = transcript() if want == tid(13) else []
         return {"thread": row, "transcript": entries, "as_of_seq": 100,
-                "notes": None}
+                "pending_approvals": [], "notes": None}
     if method == "providers.list":
         return providers()
     if method == "providers.accounts.list":
