@@ -125,3 +125,23 @@ Row X geometry: row inset 6 (rows paint x 58–302 inside the
 panel), label inset 28 from row padding edge (mark slot 16
 + gap 4 + indent 8), project header padding-left 7 (border
 compensation), trailing 24px tools at right 2.
+
+## Visual judging bar
+
+The gate is visual first, percentage second: Rune must look
+like v1 side by side. A reference snap is only filed if, by
+eye at native 1280×820: the full frame paints (titlebar,
+rail, sidebar, content — not black, not onboarding, not a
+connecting spinner); the seeded state is exact (3 projects,
+selected "Fix the flaky checkout test", Archived under
+Alpha, failed Beta glyph, red bell dot, Recents with 2
+rows, no Create-coordinator rows, Projects/Activity header
+with mark-all-read slot); no hover/menu/tooltip paint; text
+is Geist, crisp, untruncated except the Gamma project name
+and the long Alpha thread title; light and dark both Solid
+material. Compose the judging sheet with
+`scripts/refs/side-by-side.py` (ref left, Rune right, light
+over dark) and record the visual verdict beside any Δ8/255
+number — a high % with visibly wrong layout/type/icons is
+not a pass, and neither is a good-looking snap of the wrong
+state.

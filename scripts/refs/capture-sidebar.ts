@@ -59,14 +59,32 @@ async function capture(theme: 'light' | 'dark') {
     await app.getByTestId('app-ready').waitFor({ timeoutMs: 90_000 })
     // Seeded state must actually be on screen; a connecting or
     // onboarding frame is a failed capture, never a reference.
+    // Testids, not text: row labels truncate/marquee.
+    const counts = async () => ({
+      panel: await app.getByTestId('sidebar-panel').count(),
+      search: await app.getByTestId('sidebar-search').count(),
+      thread: await app.getByTestId(`thread-${SELECTED_ID}`).count(),
+      alpha: await app.getByText('Alpha Service').count(),
+    })
     const deadline = Date.now() + 60_000
+    let toggled = false
     for (;;) {
-      const seen = await app.getByText('Alpha Service').count()
-      if (seen > 0) break
-      if (Date.now() > deadline) {
-        throw new Error(`${theme}: seeded projects never appeared`)
+      const seen = await counts()
+      console.log(`[refs] ${theme}: ${JSON.stringify(seen)}`)
+      if (seen.thread > 0) break
+      if (seen.panel === 0 && !toggled) {
+        toggled = true
+        await app.getByTestId('sidebar-toggle').click().catch(() => {})
       }
-      await sleep(500)
+      if (Date.now() > deadline) {
+        await app
+          .screenshot({ path: path.join(out, `debug-${theme}.png`) })
+          .catch(() => {})
+        throw new Error(
+          `${theme}: seeded thread row never appeared ${JSON.stringify(seen)}`,
+        )
+      }
+      await sleep(1000)
     }
     // Select by row (KOKO_GPUIX_THREAD already asked; the click
     // makes selection independent of restore timing), then park
@@ -75,7 +93,7 @@ async function capture(theme: 'light' | 'dark') {
     await app.mouse.move({ x: 1200, y: 700 })
     await sleep(2000)
     const recents = await app.getByText('Recents').count()
-    const selected = await app.getByText(SELECTED_TITLE).count()
+    const selected = await app.getByTestId(`thread-${SELECTED_ID}`).count()
     console.log(`[refs] ${theme}: recents=${recents} selected=${selected}`)
     if (selected === 0) throw new Error(`${theme}: selected thread not on screen`)
     const file = path.join(out, `selected-${theme}-1280x820.png`)
