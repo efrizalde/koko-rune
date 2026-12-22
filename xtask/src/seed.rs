@@ -12,6 +12,8 @@
 //!   (Streaming second), same thread set as `full`.
 //! - `r4`: sidebar thread set (no fixtures) + pending
 //!   approvals on tid(1) + seeded schedules (seed_r4.rs).
+//! - `r5`: full thread set + seeded tasks/find hits/terminal
+//!   for the rest+projects refs (seed_r5.rs).
 
 use serde_json::{Value, json};
 
@@ -20,6 +22,7 @@ use crate::seed_dock::{
     dock_tree,
 };
 use crate::seed_r4::{pending_approvals, schedules};
+use crate::seed_r5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -27,6 +30,7 @@ pub enum Profile {
     Sidebar,
     Composer,
     R4,
+    R5,
 }
 
 impl Profile {
@@ -36,6 +40,7 @@ impl Profile {
             "sidebar" => Some(Self::Sidebar),
             "composer" => Some(Self::Composer),
             "r4" => Some(Self::R4),
+            "r5" => Some(Self::R5),
             _ => None,
         }
     }
@@ -46,6 +51,7 @@ impl Profile {
             Self::Sidebar => "sidebar",
             Self::Composer => "composer",
             Self::R4 => "r4",
+            Self::R5 => "r5",
         }
     }
 }
@@ -509,7 +515,34 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
             }
         }
         "notes.list" => dock_notes(),
-        "tasks.items.list" => json!({"items": []}),
+        "tasks.items.list" => {
+            if profile == Profile::R5 {
+                seed_r5::tasks()
+            } else {
+                json!({"tasks": []})
+            }
+        }
+        "threads.find" => {
+            if profile == Profile::R5 {
+                seed_r5::find_hits()
+            } else {
+                json!({"hits": [], "total": 0, "through_seq": 100})
+            }
+        }
+        "terminals.list" => {
+            if profile == Profile::R5 {
+                json!({"terminals": [seed_r5::terminal()]})
+            } else {
+                json!({"terminals": []})
+            }
+        }
+        "terminals.create" => seed_r5::terminal(),
+        "terminals.subscribe"
+        | "terminals.unsubscribe"
+        | "terminals.resize"
+        | "terminals.input"
+        | "terminals.close" => json!({}),
+        "terminals.history.list" => json!({"entries": []}),
         "sessions.scan_projects" => json!({"projects": []}),
         // Required Settings fields at b482d8f; {} crashes the
         // composer on settings.providers[kind].

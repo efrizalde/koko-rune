@@ -14,6 +14,7 @@ use sha1::{Digest as _, Sha1};
 
 use crate::parity::Error;
 use crate::seed::{self, Profile};
+use crate::seed_r5;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_PAYLOAD: u64 = 16 * 1024 * 1024;
@@ -49,7 +50,7 @@ pub fn fakedaemon(args: &[String]) -> Result<(), Error> {
         .ok_or_else(|| format!("bad port {port_text:?} (want 1-65535)"))?;
     let profile_name = args.get(1).map_or("full", String::as_str);
     let profile = Profile::parse(profile_name).ok_or_else(|| {
-        format!("unknown profile {profile_name:?} (want one of full, sidebar, composer)")
+        format!("unknown profile {profile_name:?} (want one of full, sidebar, composer, r4, r5)")
     })?;
     let server = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?;
@@ -192,8 +193,11 @@ enum WsFlow {
     Close,
 }
 
-/// One RPC text message -> optional reply frame.
-fn rpc_reply(text: &[u8], profile: Profile) -> Vec<u8> {
+/// One RPC text message -> reply frames (the reply, plus a
+/// `terminal.output` replay after `terminals.subscribe` on
+/// the r5 profile: v1 paints the terminal from that
+/// notification, never from the subscribe result).
+fn rpc_reply(text: &[u8], profile: Profile) -> Vec<Vec<u8>> {
     let parsed = std::str::from_utf8(text)
         .map_err(|e| e.to_string())
         .and_then(|s| {
@@ -207,10 +211,12 @@ fn rpc_reply(text: &[u8], profile: Profile) -> Vec<u8> {
         Ok(req) => req,
         Err(e) => {
             log(&format!("rpc parse error: {e}"));
-            return json!({"jsonrpc": "2.0", "id": null,
+            return vec![
+                json!({"jsonrpc": "2.0", "id": null,
                           "error": {"code": -32700, "message": "parse error"}})
-            .to_string()
-            .into_bytes();
+                .to_string()
+                .into_bytes(),
+            ];
         }
     };
     let valid = req.is_object()
@@ -218,19 +224,29 @@ fn rpc_reply(text: &[u8], profile: Profile) -> Vec<u8> {
         && req.get("params").is_none_or(Value::is_object);
     if !valid {
         log(&format!("rpc invalid request: {req}"));
-        return json!({"jsonrpc": "2.0", "id": req.get("id").cloned().unwrap_or(Value::Null),
+        return vec![
+            json!({"jsonrpc": "2.0", "id": req.get("id").cloned().unwrap_or(Value::Null),
                       "error": {"code": -32600, "message": "invalid request"}})
-        .to_string()
-        .into_bytes();
+            .to_string()
+            .into_bytes(),
+        ];
     }
     let method = req["method"].as_str().unwrap_or_default();
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
     log(&format!("rpc {method} params={params}"));
     match req.get("id") {
-        Some(id) => json!({"jsonrpc": "2.0", "id": id,
+        Some(id) => {
+            let mut frames = vec![
+                json!({"jsonrpc": "2.0", "id": id,
                            "result": seed::result(method, &params, profile)})
-        .to_string()
-        .into_bytes(),
+                .to_string()
+                .into_bytes(),
+            ];
+            if profile == Profile::R5 && method == "terminals.subscribe" {
+                frames.push(seed_r5::terminal_output_frame());
+            }
+            frames
+        }
         None => Vec::new(),
     }
 }
@@ -318,9 +334,8 @@ fn handle_ws(conn: &mut TcpStream, mut buf: Vec<u8>, profile: Profile) {
                     }
                     if fin {
                         let text = fragments.take().unwrap_or_default();
-                        let reply = rpc_reply(&text, profile);
-                        if !reply.is_empty() {
-                            ws_send(conn, 0x1, &reply).map_err(|e| format!("ended: {e}"))?;
+                        for frame in rpc_reply(&text, profile) {
+                            ws_send(conn, 0x1, &frame).map_err(|e| format!("ended: {e}"))?;
                         }
                     }
                     WsFlow::Continue
@@ -488,17 +503,19 @@ mod tests {
 
     #[test]
     fn rpc_reply_shapes() {
-        let ok: Value = serde_json::from_slice(&rpc_reply(
-            br#"{"jsonrpc":"2.0","id":7,"method":"threads.list","params":{}}"#,
-            Profile::Sidebar,
-        ))
+        let ok: Value = serde_json::from_slice(
+            &rpc_reply(
+                br#"{"jsonrpc":"2.0","id":7,"method":"threads.list","params":{}}"#,
+                Profile::Sidebar,
+            )[0],
+        )
         .unwrap();
         assert_eq!(ok["id"], 7);
         assert_eq!(ok["result"]["threads"].as_array().unwrap().len(), 10);
-        let parse: Value = serde_json::from_slice(&rpc_reply(b"{nope", Profile::Full)).unwrap();
+        let parse: Value = serde_json::from_slice(&rpc_reply(b"{nope", Profile::Full)[0]).unwrap();
         assert_eq!(parse["error"]["code"], -32700);
         let invalid: Value =
-            serde_json::from_slice(&rpc_reply(br#"{"id":1}"#, Profile::Full)).unwrap();
+            serde_json::from_slice(&rpc_reply(br#"{"id":1}"#, Profile::Full)[0]).unwrap();
         assert_eq!(invalid["error"]["code"], -32600);
         // Notification: no reply owed.
         assert!(rpc_reply(br#"{"method":"threads.list"}"#, Profile::Full).is_empty());

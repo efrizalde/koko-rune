@@ -14,11 +14,12 @@ screenshot it at 1280×820 have to be TS run by bun inside
 that tree:
 
 - `capture-sidebar.ts` / `capture-r2.ts` / `capture-dock.ts` /
-  `capture-r4.ts`
+  `capture-r4.ts` / `capture-r5.ts`
   — automation
   drivers, copied into the v1 checkout by the shell scripts.
 - `capture-v1-sidebar.sh` / `capture-v1-r2.sh` /
-  `capture-v1-dock.sh` / `capture-v1-r4.sh` — clone v1 at
+  `capture-v1-dock.sh` / `capture-v1-r4.sh` /
+  `capture-v1-r5.sh` — clone v1 at
   the pinned rev, build its fork addon, start the seeded
   daemon, capture under Xvfb, verify + write manifests.
 
@@ -31,11 +32,11 @@ dev-only, also never shipped):
   — Δ8/255 parity score.
 - `cargo run -p xtask -- side-by-side REF_L REF_D NEW_L NEW_D OUT.png`
   — visual judging sheet.
-- `cargo run -p xtask -- manifest-sidebar|manifest-r2|manifest-dock|manifest-r4 ...` —
+- `cargo run -p xtask -- manifest-sidebar|manifest-r2|manifest-dock|manifest-r4|manifest-r5 ...` —
   PNG verification + `manifest.json` for a capture.
 
 Method, seeds and judging bars: `docs/refs-b482d8f.md`,
-`docs/refs-r2-b482d8f.md`, `docs/refs-dock-b482d8f.md`, `docs/refs-r4-b482d8f.md`. CI enforces the boundary: no
+`docs/refs-r2-b482d8f.md`, `docs/refs-dock-b482d8f.md`, `docs/refs-r4-b482d8f.md`, `docs/refs-r5-b482d8f.md`. CI enforces the boundary: no
 JS/TS outside this directory, no Python anywhere, and the
 shipped Windows zips contain only `koko-rune.exe` /
 `koko-rune-setup.exe`.
