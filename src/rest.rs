@@ -32,12 +32,13 @@
 //! start" at bottom 28; progress "Agents · 1 of 3" + three
 //! 28x4 segments top-right; scenes hero/agents/projects/
 //! prefs in that order.
-//! Machines (`settings/Machines.tsx`,
-//! `sidebar/MachineFilter.tsx`): "Use all your computers
-//! from one window", "Turn on the Koko network to find your
-//! other computers.", machine cards with status, Rename /
-//! Remove / Add a machine; sidebar machine row opens the
-//! filter menu (This computer / All machines).
+//! Machines is the Settings > Machines pane
+//! (`settings/Machines.tsx`, r5 ref): "Your network" card
+//! with the couldn't-find-Tailscale row + Get Tailscale pill
+//! and the T/W/L turn-on row; live member cards with status,
+//! Rename / Pause / Remove / Add a machine extend below it.
+//! Sidebar machine row opens the filter menu (This
+//! computer / All machines); Manage machines opens the pane.
 //! Terminal (`terminal/Terminal.tsx`): dock pane, tab strip
 //! min-height 36 pad 6/4, new/history/agent-CLI/close
 //! trailing; mono 12, row 16.2 (1.35), text starts 24 from
@@ -127,6 +128,18 @@ static SERVER: Icon = glyph(
     "server",
     r#"<rect x="3.5" y="4" width="17" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="3.5" y="13" width="17" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="7" cy="7.5" r="1" fill="currentColor"/><circle cx="7" cy="16.5" r="1" fill="currentColor"/>"#,
 );
+static TAILSCALE_DOTS: Icon = glyph(
+    "tailscale-dots",
+    r#"<circle cx="5" cy="5" r="2" fill="currentColor" fill-opacity="0.4"/><circle cx="12" cy="5" r="2" fill="currentColor" fill-opacity="0.4"/><circle cx="19" cy="5" r="2" fill="currentColor" fill-opacity="0.4"/><circle cx="5" cy="12" r="2" fill="currentColor"/><circle cx="12" cy="12" r="2" fill="currentColor"/><circle cx="19" cy="12" r="2" fill="currentColor" fill-opacity="0.4"/><circle cx="5" cy="19" r="2" fill="currentColor" fill-opacity="0.4"/><circle cx="12" cy="19" r="2" fill="currentColor"/><circle cx="19" cy="19" r="2" fill="currentColor" fill-opacity="0.4"/>"#,
+);
+static WIFI: Icon = glyph(
+    "wifi",
+    r#"<path d="M3 9.5a13 13 0 0 1 18 0M5.8 13a8.5 8.5 0 0 1 12.4 0M8.6 16.4a4.2 4.2 0 0 1 6.8 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="19.4" r="1.4" fill="currentColor"/>"#,
+);
+static EXT_LINK: Icon = glyph(
+    "external-link",
+    r#"<path d="M10 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4M14 4h6v6M20 4 11 13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static CIRCLE: Icon = glyph(
     "circle",
     r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
@@ -170,7 +183,6 @@ pub enum Page {
     #[default]
     Home,
     Tasks,
-    Machines,
 }
 
 /// Palette status tab (v1 `PALETTE_STATUS_TABS`).
@@ -484,6 +496,9 @@ pub struct Rest {
     pub found_machines: Vec<FoundRow>,
     /// Why nothing can be found (Tailscale missing/stopped).
     pub tailscale_note: Option<String>,
+    /// Tailscale is not installed: the pane paints v1's
+    /// couldn't-find-Tailscale card row (seeded scene state).
+    pub tailscale_missing: bool,
     /// Shown pairing code for this machine + its endpoints.
     pub machine_code: Option<String>,
     pub machine_code_endpoints: Vec<String>,
@@ -584,6 +599,7 @@ impl Default for Rest {
             machines_problem: None,
             found_machines: Vec::new(),
             tailscale_note: None,
+            tailscale_missing: false,
             machine_code: None,
             machine_code_endpoints: Vec::new(),
             machines_busy: false,
@@ -998,6 +1014,7 @@ impl Rest {
                     .collect();
                 self.found_machines = status.found;
                 self.tailscale_note = status.tailscale_note;
+                self.tailscale_missing = status.tailscale_missing;
                 self.network_enabled = status.enabled;
                 self.machines_loaded = true;
                 self.machines_live = true;
@@ -3126,12 +3143,15 @@ fn onboard_prefs(s: &State, t: Tokens) -> El {
     )
 }
 
-/// Opens the machines page and re-reads `network.status`
-/// (v1 machines-tab fetch; connect already fetched once).
+/// Opens Settings on the Machines tab and re-reads
+/// `network.status` (v1 machines-tab fetch; connect already
+/// fetched once). The machines surface is the settings pane
+/// (v1 `settings/Machines.tsx`), not a standalone page.
 pub fn open_machines(s: &mut State) {
-    s.rest.page = Page::Machines;
-    s.settings.open = false;
+    s.rest.page = Page::Home;
+    s.settings.open = true;
     s.settings.schedules_open = false;
+    s.settings.tab = crate::settings::MACHINES_TAB;
     s.rest.queue_machine(MachineAction::Refresh);
 }
 
@@ -3141,53 +3161,184 @@ pub fn open_add_machine(s: &mut State) {
     s.rest.dialog = Some(Dialog::AddMachine);
 }
 
-/// Machines page (v1 `settings/Machines.tsx` copy/geometry
-/// adapted to a card page like Settings).
-pub fn machines_view(s: &State, t: Tokens) -> El {
+/// Blue pill (v1 machines card actions): tinted fill, blue
+/// 13/600 label, 24 tall. Fill/text measured off the
+/// b482d8f machines refs, light and dark.
+fn blue_pill(
+    key: &str,
+    text: &str,
+    glyph: Option<&'static Icon>,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let ink = if t.dark {
+        hue(0x0065_B6F4)
+    } else {
+        hue(0x0001_60BD)
+    };
+    let mut pill = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(24.0)
+        .items_center()
+        .gap(6.0)
+        .px(10.0)
+        .radius(7.0)
+        .fill(if t.dark {
+            hue(0x0024_384B)
+        } else {
+            hue(0x00D1_DCE1)
+        })
+        .hover(t.wash(0.05))
+        .on_press(on_press)
+        .child(label(text, 13.0, 600.0, ink));
+    if let Some(glyph) = glyph {
+        pill = pill.child(icon(glyph, 13.0).color(ink));
+    }
+    pill
+}
+
+/// One OS tile in the turn-on row cluster (T/W/L, 20px,
+/// radius 5; fills/letters measured off the refs).
+fn os_tile(letter: &str, fill: u32, ink: u32) -> El {
+    el().size(20.0, 20.0)
+        .radius(5.0)
+        .center()
+        .fill(hue(fill))
+        .child(label(letter, 12.0, 600.0, hue(ink)))
+}
+
+/// Machines settings pane (v1 `settings/Machines.tsx`): the
+/// "Your network" card — couldn't-find-Tailscale row when
+/// Tailscale is missing, then the turn-on row (enabled swaps
+/// in Show-a-code/Add/Turn-off) — with the live member list,
+/// found-on-tailnet rows and loading/problem lines below it.
+/// Seeded scene state is missing+off, painting the ref card
+/// exactly; live states extend the same pane, nothing is
+/// deleted to match the snap.
+pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
     let rest = &s.rest;
-    // Network card: seeded/off paints the turn-on card exactly
-    // as R4; live-enabled swaps copy + Show-a-code controls.
-    let mut network = col()
-        .padding(18.0)
-        .gap(4.0)
+    let card_fill = if t.dark { t.card } else { hue(0x00EB_EAE4) };
+    let mut card = col()
+        .key("page-machines")
         .radius(12.0)
-        .fill(t.card)
-        .border(1.0, t.wash(0.10))
-        .child(label(
+        .fill(card_fill)
+        .border(1.0, t.wash(0.09))
+        .clip_rounded(12.0);
+    if rest.tailscale_missing {
+        card = card
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .px(18.0)
+                    .pt(16.0)
+                    .pb(13.0)
+                    .child(icon(&TAILSCALE_DOTS, 20.0).color(t.dim(0.75)))
+                    .child(
+                        col()
+                            .gap(4.0)
+                            .child(
+                                label("Koko couldn’t find Tailscale", 14.0, 500.0, t.text)
+                                    .font(font(14.0, 500.0).lh(21.0)),
+                            )
+                            .child(
+                                label(
+                                    "Download and install Tailscale on this computer. Open it and sign in to create a private connection between your computers.",
+                                    14.0,
+                                    400.0,
+                                    t.dim(0.62),
+                                )
+                                .font(font(14.0, 400.0).lh(24.0))
+                                .wrap()
+                                .w(451.0)
+                                .shrink(),
+                            ),
+                    )
+                    .child(el().grow(1.0))
+                    .child(blue_pill(
+                        "machines-get-tailscale",
+                        "Get Tailscale",
+                        Some(&EXT_LINK),
+                        t,
+                        |s: &mut State| {
+                            s.rest.intent("tailscale.download".to_owned());
+                        },
+                    ))
+                    .child(icon(&WIFI, 16.0).color(if t.dark {
+                        hue(0x0041_88C3)
+                    } else {
+                        hue(0x006F_B6F1)
+                    })),
+            )
+            .child(el().h(1.0).fill(t.wash(0.09)));
+    }
+    // Turn-on row: seeded/off paints the ref row; live-enabled
+    // swaps copy + Show-a-code controls in the same row.
+    let tiles = row()
+        .gap(2.0)
+        .child(col().child(el().h(18.0)).child(os_tile(
+            "T",
+            if t.dark { 0x0058_2D42 } else { 0x00FF_D8E9 },
+            if t.dark { 0x00E8_AAD5 } else { 0x0098_2B56 },
+        )))
+        .child(
+            col()
+                .gap(2.0)
+                .child(os_tile(
+                    "W",
+                    if t.dark { 0x0000_4653 } else { 0x00BF_EFF9 },
+                    if t.dark { 0x007F_E3F2 } else { 0x0000_7A8A },
+                ))
+                .child(os_tile(
+                    "L",
+                    if t.dark { 0x0046_335A } else { 0x00ED_DDFF },
+                    if t.dark { 0x00BA_B0FF } else { 0x008E_4080 },
+                )),
+        );
+    let mut network = col().gap(4.0).child(
+        label(
             if rest.network_enabled {
                 "Your machines can find each other"
             } else {
                 "Use all your computers from one window"
             },
-            15.0,
-            600.0,
+            14.0,
+            500.0,
             t.text,
-        ))
-        .child(
-            label(
-                if rest.network_enabled {
-                    "Machines signed in to the same Tailscale account join without a code."
-                } else {
-                    "Turn on the Koko network to find your other computers."
-                },
-                13.5,
-                400.0,
-                t.dim(0.62),
-            )
-            .wrap(),
         )
-        .child(el().h(8.0));
+        .font(font(14.0, 500.0).lh(21.0)),
+    );
+    network = network.child(
+        label(
+            if rest.network_enabled {
+                "Machines signed in to the same Tailscale account join without a code."
+            } else {
+                "Turn on the Koko network to use agents, terminals and previews on your other computers from this sidebar."
+            },
+            14.0,
+            400.0,
+            t.dim(0.62),
+        )
+        .font(font(14.0, 400.0).lh(24.0))
+        .wrap()
+        .w(451.0)
+        .shrink(),
+    );
     if rest.network_enabled {
-        network = network.child(
+        network = network.child(el().h(8.0)).child(
             row()
+                .items_center()
                 .gap(8.0)
-                .child(primary(
+                .child(blue_pill(
                     "machines-show-code",
                     if rest.machines_busy {
                         "Working…"
                     } else {
                         "Show a code"
                     },
+                    None,
                     t,
                     |s: &mut State| {
                         s.rest.queue_machine(MachineAction::ShowCode);
@@ -3222,146 +3373,171 @@ pub fn machines_view(s: &State, t: Tokens) -> El {
                         .font(font(20.0, 600.0).mono()),
                 )
                 .child(label(&address, 13.0, 400.0, t.dim(0.62)).wrap())
-                .child(label(
-                    "Another machine of yours enters it to add this one. The code works for ten minutes.",
-                    12.5,
-                    400.0,
-                    t.dim(0.5),
-                ).wrap());
+                .child(
+                    label(
+                        "Another machine of yours enters it to add this one. The code works for ten minutes.",
+                        12.5,
+                        400.0,
+                        t.dim(0.5),
+                    )
+                    .wrap(),
+                );
         }
     } else {
-        network = network.child(
-            row()
-                .gap(8.0)
-                .child(primary(
-                    "machines-network",
-                    if rest.machines_busy {
-                        "Turning on…"
-                    } else {
-                        "Turn on Koko network"
-                    },
-                    t,
-                    |s: &mut State| {
-                        s.rest.queue_machine(MachineAction::SetEnabled(true));
-                    },
-                ))
-                .child(button(
-                    "machines-add",
-                    "Add a machine",
-                    t,
-                    |s: &mut State| open_add_machine(s),
-                )),
-        );
-    }
-    let mut column = col()
-        .key("page-machines")
-        .w(680.0)
-        .pt(26.0)
-        .px(34.0)
-        .pb(40.0)
-        .gap(6.0)
-        .child(label("Machines", 28.0, 600.0, t.text))
-        .child(
-            label(
-                "Your network: the machines you code on, and which ones can run agents for you.",
-                14.0,
-                400.0,
-                t.dim(0.62),
-            )
-            .wrap(),
-        )
-        .child(el().h(18.0))
-        .child(network)
-        .child(el().h(18.0));
-    // v1 states over the cached list: loading until the first
-    // status, problem named without wiping rows. Seeded rows
-    // are loaded with no problem, so the snap is unchanged.
-    if !rest.machines_loaded && rest.machines_problem.is_none() {
-        column = column
+        let mut actions = row()
+            .items_center()
+            .gap(18.0)
+            .child(blue_pill(
+                "machines-network",
+                if rest.machines_busy {
+                    "Turning on…"
+                } else {
+                    "Turn on Koko network"
+                },
+                None,
+                t,
+                |s: &mut State| {
+                    s.rest.queue_machine(MachineAction::SetEnabled(true));
+                },
+            ))
             .child(
-                label("Looking for machines…", 13.5, 400.0, t.dim(0.62))
-                    .key("machines-loading")
-                    .pl(2.0),
+                label("What is this?", 13.0, 400.0, t.dim(0.8))
+                    .key("machines-what")
+                    .role("button")
+                    .label("What is this?".to_owned())
+                    .on_press(|s: &mut State| {
+                        s.rest.intent("machines.what_is_this".to_owned());
+                    }),
+            );
+        if !rest.tailscale_missing {
+            // Add-by-code stays reachable whenever the ref
+            // card is not the whole story (Tailscale present).
+            actions = actions.child(button(
+                "machines-add",
+                "Add a machine",
+                t,
+                |s: &mut State| open_add_machine(s),
+            ));
+        }
+        network = network.child(el().h(4.0)).child(actions);
+    }
+    card = card.child(
+        row()
+            .items_start()
+            .gap(18.0)
+            .px(18.0)
+            .pt(18.0)
+            .pb(22.0)
+            .child(tiles)
+            .child(network.grow(1.0).shrink()),
+    );
+    // Section header like the other settings panes: 14/600,
+    // min-height 24 + margin-bottom 12, title pad-left 2.
+    let mut sections = vec![
+        col()
+            .mt(4.0)
+            .pb(30.0)
+            .child(
+                row()
+                    .h(36.0)
+                    .pb(12.0)
+                    .items_center()
+                    .child(label("Your network", 14.0, 600.0, t.text).pl(2.0).grow(1.0)),
             )
-            .child(el().h(12.0));
+            .child(card),
+    ];
+    // Live states below the card: loading until the first
+    // status, problem named without wiping rows. The member
+    // list paints once the network is on, or whenever
+    // Tailscale is present; missing+off is the ref card only.
+    let mut below = col().gap(12.0);
+    let mut has_below = false;
+    if !rest.machines_loaded && rest.machines_problem.is_none() {
+        below = below.child(
+            label("Looking for machines…", 13.5, 400.0, t.dim(0.62))
+                .key("machines-loading")
+                .pl(2.0),
+        );
+        has_below = true;
     }
     if let Some(problem) = &rest.machines_problem {
-        column = column
-            .child(
-                label(problem, 13.5, 400.0, t.red)
-                    .key("machines-problem")
-                    .pl(2.0)
-                    .wrap(),
-            )
-            .child(el().h(12.0));
+        below = below.child(
+            label(problem, 13.5, 400.0, t.red)
+                .key("machines-problem")
+                .pl(2.0)
+                .wrap(),
+        );
+        has_below = true;
     }
-    for (i, machine) in rest.machines.iter().enumerate() {
-        let renaming = rest.renaming_machine == Some(i);
-        let live = rest.machines_live;
-        let paused = machine.paused;
-        let mut actions = row().gap(6.0);
-        if !machine.local || live {
-            actions = actions.child(button(
-                &format!("machine-rename-{i}"),
-                "Rename",
-                t,
-                move |s: &mut State| {
-                    let name = s
-                        .rest
-                        .machines
-                        .get(i)
-                        .map_or_else(String::new, |m| m.name.clone());
-                    s.rest.renaming_machine = Some(i);
-                    s.rest.machine_name = TextEdit::new(&name);
-                },
-            ));
-        }
-        if !machine.local && live {
-            actions = actions.child(button(
-                &format!("machine-pause-{i}"),
-                if paused { "Resume" } else { "Pause" },
-                t,
-                move |s: &mut State| {
-                    if let Some(id) = s.rest.machines.get(i).map(|m| m.id.clone()) {
-                        s.rest.queue_machine(MachineAction::Pause {
-                            machine_id: id,
-                            paused: !paused,
+    let show_list = rest.network_enabled || !rest.tailscale_missing;
+    if show_list {
+        for (i, machine) in rest.machines.iter().enumerate() {
+            has_below = true;
+            let renaming = rest.renaming_machine == Some(i);
+            let live = rest.machines_live;
+            let paused = machine.paused;
+            let mut actions = row().gap(6.0);
+            if !machine.local || live {
+                actions = actions.child(button(
+                    &format!("machine-rename-{i}"),
+                    "Rename",
+                    t,
+                    move |s: &mut State| {
+                        let name = s
+                            .rest
+                            .machines
+                            .get(i)
+                            .map_or_else(String::new, |m| m.name.clone());
+                        s.rest.renaming_machine = Some(i);
+                        s.rest.machine_name = TextEdit::new(&name);
+                    },
+                ));
+            }
+            if !machine.local && live {
+                actions = actions.child(button(
+                    &format!("machine-pause-{i}"),
+                    if paused { "Resume" } else { "Pause" },
+                    t,
+                    move |s: &mut State| {
+                        if let Some(id) = s.rest.machines.get(i).map(|m| m.id.clone()) {
+                            s.rest.queue_machine(MachineAction::Pause {
+                                machine_id: id,
+                                paused: !paused,
+                            });
+                        }
+                    },
+                ));
+            }
+            if !machine.local {
+                actions = actions.child(button(
+                    &format!("machine-remove-{i}"),
+                    "Remove",
+                    t,
+                    move |s: &mut State| {
+                        let name = s
+                            .rest
+                            .machines
+                            .get(i)
+                            .map_or_else(String::new, |m| m.name.clone());
+                        s.rest.dialog = Some(Dialog::Confirm {
+                            title: format!("Remove {name}?"),
+                            desc: "Every machine then drops the keys and device tokens it gave it."
+                                .to_owned(),
+                            action: "Remove".to_owned(),
+                            intent: "network.remove".to_owned(),
+                            drop_task: None,
+                            drop_machine: Some(i),
                         });
-                    }
-                },
-            ));
-        }
-        if !machine.local {
-            actions = actions.child(button(
-                &format!("machine-remove-{i}"),
-                "Remove",
-                t,
-                move |s: &mut State| {
-                    let name = s
-                        .rest
-                        .machines
-                        .get(i)
-                        .map_or_else(String::new, |m| m.name.clone());
-                    s.rest.dialog = Some(Dialog::Confirm {
-                        title: format!("Remove {name}?"),
-                        desc: "Every machine then drops the keys and device tokens it gave it."
-                            .to_owned(),
-                        action: "Remove".to_owned(),
-                        intent: "network.remove".to_owned(),
-                        drop_task: None,
-                        drop_machine: Some(i),
-                    });
-                },
-            ));
-        }
-        let mut card =
-            col()
+                    },
+                ));
+            }
+            let mut machine_card = col()
                 .key(format!("machine-card-{i}"))
                 .padding(18.0)
                 .gap(10.0)
                 .radius(12.0)
-                .fill(t.card)
-                .border(1.0, t.wash(0.10))
+                .fill(card_fill)
+                .border(1.0, t.wash(0.09))
                 .child(
                     row()
                         .items_center()
@@ -3398,71 +3574,72 @@ pub fn machines_view(s: &State, t: Tokens) -> El {
                             actions
                         }),
                 );
-        if renaming {
-            card = card.child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        row()
-                            .h(34.0)
-                            .grow(1.0)
-                            .items_center()
-                            .px(10.0)
-                            .radius(8.0)
-                            .fill(t.popover_field)
-                            .border(1.0, t.wash(0.08))
-                            .child(
-                                text_input(&rest.machine_name, font(14.0, 400.0))
-                                    .single_line()
-                                    .key("machine-name-input")
-                                    .label("Machine name")
-                                    .color(t.text)
-                                    .placeholder("Machine name", t.dim(0.4))
-                                    .on_edit(|s: &mut State| &mut s.rest.machine_name)
-                                    .grow(1.0)
-                                    .shrink(),
-                            ),
-                    )
-                    .child(primary(
-                        "machine-name-save",
-                        "Rename",
-                        t,
-                        move |s: &mut State| {
-                            let name = s.rest.machine_name.text.trim().to_owned();
-                            if !name.is_empty() {
-                                let id = s.rest.machines.get(i).map(|m| m.id.clone());
-                                // Live: the status answer renames
-                                // the card; offline/seeded keeps
-                                // the local edit (snap + tests).
-                                if !s.rest.machines_live
-                                    && let Some(m) = s.rest.machines.get_mut(i)
-                                {
-                                    m.name.clone_from(&name);
+            if renaming {
+                machine_card = machine_card.child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .h(34.0)
+                                .grow(1.0)
+                                .items_center()
+                                .px(10.0)
+                                .radius(8.0)
+                                .fill(t.popover_field)
+                                .border(1.0, t.wash(0.08))
+                                .child(
+                                    text_input(&rest.machine_name, font(14.0, 400.0))
+                                        .single_line()
+                                        .key("machine-name-input")
+                                        .label("Machine name")
+                                        .color(t.text)
+                                        .placeholder("Machine name", t.dim(0.4))
+                                        .on_edit(|s: &mut State| &mut s.rest.machine_name)
+                                        .grow(1.0)
+                                        .shrink(),
+                                ),
+                        )
+                        .child(primary(
+                            "machine-name-save",
+                            "Rename",
+                            t,
+                            move |s: &mut State| {
+                                let name = s.rest.machine_name.text.trim().to_owned();
+                                if !name.is_empty() {
+                                    let id = s.rest.machines.get(i).map(|m| m.id.clone());
+                                    // Live: the status answer renames
+                                    // the card; offline/seeded keeps
+                                    // the local edit (snap + tests).
+                                    if !s.rest.machines_live
+                                        && let Some(m) = s.rest.machines.get_mut(i)
+                                    {
+                                        m.name.clone_from(&name);
+                                    }
+                                    if let Some(machine_id) = id {
+                                        s.rest.queue_machine(MachineAction::Rename {
+                                            machine_id,
+                                            name,
+                                        });
+                                    }
                                 }
-                                if let Some(machine_id) = id {
-                                    s.rest
-                                        .queue_machine(MachineAction::Rename { machine_id, name });
-                                }
-                            }
-                            s.rest.renaming_machine = None;
-                        },
-                    ))
-                    .child(ghost(
-                        "machine-name-cancel",
-                        "Cancel",
-                        t,
-                        |s: &mut State| {
-                            s.rest.renaming_machine = None;
-                        },
-                    )),
-            );
+                                s.rest.renaming_machine = None;
+                            },
+                        ))
+                        .child(ghost(
+                            "machine-name-cancel",
+                            "Cancel",
+                            t,
+                            |s: &mut State| {
+                                s.rest.renaming_machine = None;
+                            },
+                        )),
+                );
+            }
+            below = below.child(machine_card);
         }
-        column = column.child(card).child(el().h(12.0));
-    }
-    if rest.machines_live && rest.machines_loaded && rest.machines.len() <= 1 {
-        column = column
-            .child(
+        if rest.machines_live && rest.machines_loaded && rest.machines.len() <= 1 {
+            below = below.child(
                 label(
                     "This is your only machine. Machines on your Tailscale network show up below, and you can add one with a code.",
                     13.0,
@@ -3472,13 +3649,22 @@ pub fn machines_view(s: &State, t: Tokens) -> El {
                 .key("machines-single")
                 .pl(2.0)
                 .wrap(),
-            )
-            .child(el().h(12.0));
+            );
+            has_below = true;
+        }
     }
-    if !rest.found_machines.is_empty() || rest.tailscale_note.is_some() {
-        column = column.child(label("Found on your tailnet", 15.0, 600.0, t.text).pl(2.0));
-        if let Some(note) = &rest.tailscale_note {
-            column = column.child(
+    // Found on the tailnet; the missing-Tailscale note is
+    // the card row above, so only the stopped note paints.
+    let note = if rest.tailscale_missing {
+        None
+    } else {
+        rest.tailscale_note.as_ref()
+    };
+    if !rest.found_machines.is_empty() || note.is_some() {
+        has_below = true;
+        below = below.child(label("Found on your tailnet", 15.0, 600.0, t.text).pl(2.0));
+        if let Some(note) = note {
+            below = below.child(
                 label(note, 13.0, 400.0, t.dim(0.62))
                     .key("found-tailscale-note")
                     .pl(2.0)
@@ -3488,61 +3674,45 @@ pub fn machines_view(s: &State, t: Tokens) -> El {
         for entry in &rest.found_machines {
             let id = entry.id.clone();
             let mergeable = entry.mergeable;
-            column = column
-                .child(
-                    row()
-                        .key(format!("found-{id}"))
-                        .items_center()
-                        .gap(12.0)
-                        .padding(14.0)
-                        .radius(12.0)
-                        .fill(t.card)
-                        .border(1.0, t.wash(0.10))
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .shrink()
-                                .child(label(&entry.name, 15.0, 600.0, t.text).truncate())
-                                .child(label(&entry.detail, 13.0, 400.0, t.dim(0.6)).truncate()),
-                        )
-                        .child(button(
-                            &format!("found-add-{id}"),
-                            if mergeable { "Merge" } else { "Add" },
-                            t,
-                            move |s: &mut State| {
-                                s.rest.queue_machine(if mergeable {
-                                    MachineAction::MergeFound {
-                                        found_id: id.clone(),
-                                    }
-                                } else {
-                                    MachineAction::AddFound {
-                                        found_id: id.clone(),
-                                    }
-                                });
-                            },
-                        )),
-                )
-                .child(el().h(12.0));
+            below = below.child(
+                row()
+                    .key(format!("found-{id}"))
+                    .items_center()
+                    .gap(12.0)
+                    .padding(14.0)
+                    .radius(12.0)
+                    .fill(card_fill)
+                    .border(1.0, t.wash(0.09))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .child(label(&entry.name, 15.0, 600.0, t.text).truncate())
+                            .child(label(&entry.detail, 13.0, 400.0, t.dim(0.6)).truncate()),
+                    )
+                    .child(button(
+                        &format!("found-add-{id}"),
+                        if mergeable { "Merge" } else { "Add" },
+                        t,
+                        move |s: &mut State| {
+                            s.rest.queue_machine(if mergeable {
+                                MachineAction::MergeFound {
+                                    found_id: id.clone(),
+                                }
+                            } else {
+                                MachineAction::AddFound {
+                                    found_id: id.clone(),
+                                }
+                            });
+                        },
+                    )),
+            );
         }
     }
-    column = column.child(
-        label(
-            "Saved on this device, not in your network.",
-            12.5,
-            400.0,
-            t.dim(0.5),
-        )
-        .pl(2.0),
-    );
-    col()
-        .key("machines-scroll")
-        .grow(1.0)
-        .h_full()
-        .items_center()
-        .fill(t.content)
-        .corners([12.0, 12.0, 12.0, 12.0])
-        .border(0.6, t.card_edge)
-        .child(column.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+    if has_below {
+        sections.push(below.pb(30.0));
+    }
+    sections
 }
 
 /// Sidebar machine filter menu (v1 `MachineFilter.tsx`).
@@ -5526,6 +5696,7 @@ mod tests {
                 }],
                 found: Vec::new(),
                 tailscale_note: None,
+                tailscale_missing: false,
             }))),
         );
         assert!(rest.dialog.is_none() && rest.dialog_error.is_none());

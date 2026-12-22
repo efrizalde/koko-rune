@@ -266,6 +266,10 @@ const TABS: &[Tab] = &[
     },
 ];
 
+/// Index of the Machines tab in `TABS` (v1 order); the
+/// machines surface is this settings pane, not a page.
+pub const MACHINES_TAB: usize = 12;
+
 /// One queued request card (v1 approval/question shapes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -1116,6 +1120,11 @@ fn nav(s: &State, t: Tokens) -> El {
                 .on_press(move |s: &mut State| {
                     s.settings.tab = i;
                     s.settings.query = TextEdit::default();
+                    if i == MACHINES_TAB {
+                        // v1 machines-tab fetch on entry.
+                        s.rest
+                            .queue_machine(crate::machines_rpc::MachineAction::Refresh);
+                    }
                 })
                 .child(icon(tab.glyph, 16.0).color(tab_hue(tab.id, t)))
                 .child(label(tab.label, 14.0, 400.0, t.text).truncate()),
@@ -2134,34 +2143,6 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
                 t,
             ),
         ],
-        "machines" => vec![
-            section(
-                "Your network",
-                vec![
-                    value_row("This computer", "Runs agents for you.", "Online", t),
-                    extra_row(
-                        7,
-                        "Find each other on Tailscale",
-                        "Keep network data in sync over your tailnet.",
-                        st,
-                        t,
-                    ),
-                ],
-                t,
-            ),
-            section(
-                "Connect your other machines",
-                vec![setting_row(
-                    "Add by code",
-                    "Pair a machine with a code, an SSH address, or a shown code.",
-                    button("machines-add", "Add machine", t, |s: &mut State| {
-                        crate::rest::open_add_machine(s)
-                    }),
-                    t,
-                )],
-                t,
-            ),
-        ],
         "devices" => vec![section(
             "Paired devices",
             vec![
@@ -2276,6 +2257,7 @@ fn pane(s: &State, t: Tokens) -> Vec<El> {
         "keyboard" => keyboard_pane(s, t),
         "agents" => agents_pane(s, t),
         "accounts" => accounts_pane(s, t),
+        "machines" => crate::rest::machines_pane(s, t),
         id => generic_pane(s, t, id),
     }
 }
@@ -2998,6 +2980,12 @@ mod tests {
         );
         assert_eq!(edit.title, "Apply this edit?");
         assert_eq!(edit.well, "src/x.rs");
+    }
+
+    #[test]
+    fn machines_tab_index_points_at_machines() {
+        assert_eq!(TABS[MACHINES_TAB].id, "machines");
+        assert_eq!(TABS[MACHINES_TAB].group, "System");
     }
 
     #[test]

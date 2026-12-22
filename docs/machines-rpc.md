@@ -45,7 +45,7 @@ duplicate ids are dropped, never fired back verbatim.
   action so only its own guard settles; RPC errors settle
   named with the session standing; transport loss mid-
   mutation settles connection-lost, never faked applied.
-- `src/rest.rs`: machines page live — loading
+- `src/rest.rs`: machines pane live — loading
   ("Looking for machines…"), problem over the cached list,
   single-machine note, found-on-tailnet Add/Merge +
   Tailscale notes, enabled card with Show a code (code +
@@ -55,11 +55,27 @@ duplicate ids are dropped, never fired back verbatim.
   failure named inside the dialog, success closes it.
   Mutations single-flight; offline presses drop unsent and
   settle named (no wedged busy guard). Pairing codes never
-  enter the intent log. Settings → Machines "Add machine"
-  opens the same dialog.
-- Seeded `--snap` scenes unchanged: seeded rows are loaded,
-  not live, network off, no problem/found/code sections —
-  the machines/machines-dark snaps paint as R4.
+  enter the intent log.
+- Settings > Machines pane (feat/machines-parity): the
+  machines surface is the settings tab (nav under System,
+  breadcrumb Settings / Machines), not a standalone page;
+  `open_machines` (palette, sidebar Manage machines) and
+  clicking the tab open it and re-read `network.status`.
+  The "Your network" card paints v1's couldn't-find-
+  Tailscale row (Get Tailscale pill + wifi glyph) when the
+  status says Tailscale is not installed
+  (`tailscale_missing`, parsed beside the note), then the
+  T/W/L turn-on row with What is this?; enabled swaps in
+  Show a code / Add a machine / Turn off in the same row,
+  and member cards (rename/pause/remove), single-machine
+  line, found-on-tailnet Add/Merge and loading/problem
+  lines extend below the card. Missing+off paints the
+  card only, as the ref. Seeded machines scenes are that
+  missing+off state: Δ8 95.15 light / 94.46 dark vs
+  parity/r5/reference-b482d8f/machines-{light,dark}
+  (was 64.5/64.8 as a standalone page), judged visually
+  side-by-side; remaining delta is mostly the shared
+  titlebar/rail/nav glyph set, not the pane.
 - Fake-daemon tests: bootstrap status, enable/join/
   show-code/rename/pause/add params + settles, remove RPC
   error settling with the session standing; parser and
@@ -67,10 +83,11 @@ duplicate ids are dropped, never fired back verbatim.
 
 ## Owed, honestly
 
-- Settings Machines pane depth (switches for keep-reachable/
-  follow-updates/clipboard, doctor, outbox, update-all,
-  SSH add) — the page is the wired surface; the settings
-  tab still shows generic rows plus the live dialog entry.
+- Settings Machines pane depth beyond the network card
+  (switches for keep-reachable/follow-updates/clipboard,
+  doctor, outbox, update-all, SSH add); Get Tailscale and
+  What is this? record intents only (no URL opener /
+  explainer surface in the app yet).
 - Remove "stolen" variant, machine filter actually
   filtering threads (menu still records the filter intent),
   sidebar machine row name from members (hostname stands).
