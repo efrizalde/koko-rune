@@ -13,8 +13,8 @@ jobs:
       - run: cargo test
       - name: Headless snap parity capture
         run: |
-          cargo run --release -- --snap seeded.png --scene seeded
-          cargo run --release -- --snap seeded-dark.png --scene seeded-dark
+          cargo run -- --snap seeded.png --scene seeded
+          cargo run -- --snap seeded-dark.png --scene seeded-dark
           ls -la *.png
       - uses: actions/upload-artifact@v4
         with: { name: snaps, path: "*.png" }
