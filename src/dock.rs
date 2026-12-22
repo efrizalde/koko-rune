@@ -7,20 +7,60 @@
 //! Other v1 panels (Lineage, Activity, Tasks, Devices, Review,
 //! side chat, browser/terminal documents) are not claimed.
 //!
-//! Seeded data mirrors the fakedaemon R3 dock seed
+//! Seeded scenes mirror the fakedaemon R3 dock seed
 //! (xtask/src/seed_dock.rs, docs/refs-dock-b482d8f.md):
-//! one Alpha workspace behind the transcript fixture thread.
-//! Daemon wiring for dock RPCs (git.status, threads.diff,
-//! files.list, ...) is a later slice; tab switching, source
-//! switching, tree expansion and editors are real local state.
+//! one Alpha workspace behind the transcript fixture thread,
+//! painted from the consts below and never fetched, so parity
+//! snaps stay byte-stable. Live panes read the real kokod
+//! through the daemon client (`crate::dock_rpc` records the
+//! v1 `b482d8f` calls): honest loading skeletons, v1 empty
+//! copy, and error lines with retry — never seeded data
+//! standing in for a live answer.
+
+use std::collections::HashMap;
 
 use rune::{Color, El, Icon, ScrollSpec, Span, TextEdit, col, el, icon, rich, row, text_input};
 
+use crate::dock_rpc::{
+    ArtifactRow, ChangesData, CommitRow, DiffSource, DockData, DockFetch, EntryRow, FileData,
+    GitAction, GitRow, LinksData, LinksKind, NoteRow, ReasonTone, TurnRow, commit_date,
+    relative_time, repo_label,
+};
 use crate::{State, Tokens, font, glyph, hue, label};
 
 /// Dock width at the 1280x820 parity size (v1 default 538,
 /// geometry clamp in `dockGeometry`).
 pub const WIDTH: f32 = 538.0;
+
+/// Row flag (clippy: no raw bool params in this crate, same
+/// shape as settings' switch `On`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum On {
+    Yes,
+    No,
+}
+
+impl From<bool> for On {
+    fn from(on: bool) -> Self {
+        if on { Self::Yes } else { Self::No }
+    }
+}
+
+/// Fetch freshness: serve the painted answer, or re-read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Cached,
+    Force,
+}
+
+/// Daemon link state for `set_context`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// Connected: panes may read.
+    Online,
+    /// Not connected: PRs shows v1's offline empty state.
+    Offline,
+}
 
 macro_rules! glyphs {
     ($($name:ident = $body:literal;)*) => {$(
@@ -68,14 +108,20 @@ pub enum Tab {
 }
 
 impl Tab {
-    fn label(self) -> &'static str {
+    fn label(self, dock: &Dock) -> String {
         match self {
-            Self::Changes => "Changes",
-            Self::Explorer => "Explorer",
-            Self::File => "webhook.rs",
-            Self::Links => "PRs & issues",
-            Self::Artifacts => "Artifacts",
-            Self::Notes => "Notes",
+            Self::Changes => "Changes".into(),
+            Self::Explorer => "Explorer".into(),
+            Self::File => dock
+                .file_path
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("File")
+                .to_owned(),
+            Self::Links => "PRs & issues".into(),
+            Self::Artifacts => "Artifacts".into(),
+            Self::Notes => "Notes".into(),
         }
     }
 
@@ -124,18 +170,125 @@ pub enum Source {
 }
 
 impl Source {
-    fn label(self) -> &'static str {
+    /// Source strip caption (v1 `sourceLabel`); seeded scenes
+    /// keep the reference wording (Turn 2, branch main).
+    fn label(self, dock: &Dock) -> String {
         match self {
-            Self::Thread => "Thread changes — everything since this thread started",
-            Self::Turn => "Turn 2 — only what that turn changed",
-            Self::Uncommitted => {
-                "Uncommitted — working tree against HEAD, untracked files included"
+            Self::Thread => "Thread changes \u{2014} everything since this thread started".into(),
+            Self::Turn => {
+                if dock.seeded {
+                    "Turn 2 \u{2014} only what that turn changed".into()
+                } else if let Some(index) = dock.turn_index() {
+                    format!("Turn {} \u{2014} only what that turn changed", index + 1)
+                } else {
+                    "No turns yet".into()
+                }
             }
-            Self::Staged => "Staged — the index against HEAD, unstaged and untracked excluded",
-            Self::Branch => "Branch against main — merge-base to working tree",
-            Self::Commit => "One commit against its parent",
+            Self::Uncommitted => {
+                "Uncommitted \u{2014} working tree against HEAD, untracked files included".into()
+            }
+            Self::Staged => {
+                "Staged \u{2014} the index against HEAD, unstaged and untracked excluded".into()
+            }
+            Self::Branch => {
+                let base = if dock.seeded {
+                    "main".to_owned()
+                } else {
+                    dock.changes
+                        .data()
+                        .and_then(|data| data.base.clone())
+                        .unwrap_or_else(|| "the base branch".into())
+                };
+                format!("Branch against {base} \u{2014} merge-base to working tree")
+            }
+            Self::Commit => "One commit against its parent".into(),
         }
     }
+
+    /// Wire source once its picker data exists; `None` while a
+    /// Turn/Commit source still waits for checkpoints/history
+    /// (v1 waits instead of diffing the wrong thing).
+    fn diff_source(self, dock: &Dock) -> Option<DiffSource> {
+        match self {
+            Self::Thread => Some(DiffSource::Thread),
+            Self::Turn => dock
+                .turn_id
+                .clone()
+                .map(|turn_id| DiffSource::Turn { turn_id }),
+            Self::Uncommitted => Some(DiffSource::Uncommitted),
+            Self::Staged => Some(DiffSource::Staged),
+            Self::Branch => Some(DiffSource::Branch { base: None }),
+            Self::Commit => dock
+                .commit_hash
+                .clone()
+                .map(|commit| DiffSource::Commit { commit }),
+        }
+    }
+}
+
+/// One pane's daemon load: previous data rides through a
+/// refresh/failure so rows never blank under the reader (v1
+/// keeps the last diff/list while refetching).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum Load<T> {
+    #[default]
+    Idle,
+    Loading(Option<T>),
+    Ready(T),
+    Failed(String, Option<T>),
+}
+
+impl<T> Load<T> {
+    fn data(&self) -> Option<&T> {
+        match self {
+            Self::Idle => None,
+            Self::Loading(data) | Self::Failed(_, data) => data.as_ref(),
+            Self::Ready(data) => Some(data),
+        }
+    }
+
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed(reason, _) => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn loading(&self) -> bool {
+        matches!(self, Self::Loading(_))
+    }
+
+    /// Starts a (re)fetch, keeping any current data painted.
+    fn begin(&mut self) {
+        let data = match std::mem::replace(self, Self::Idle) {
+            Self::Ready(data) => Some(data),
+            Self::Loading(data) | Self::Failed(_, data) => data,
+            Self::Idle => None,
+        };
+        *self = Self::Loading(data);
+    }
+
+    fn fail(&mut self, reason: String) {
+        let data = match std::mem::replace(self, Self::Idle) {
+            Self::Ready(data) => Some(data),
+            Self::Loading(data) | Self::Failed(_, data) => data,
+            Self::Idle => None,
+        };
+        *self = Self::Failed(reason, data);
+    }
+}
+
+/// Which pane an error line's Try again refetches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    Changes,
+    History,
+    Tree,
+    Search,
+    File,
+    Links,
+    Artifacts,
+    Notes,
 }
 
 pub struct Dock {
@@ -144,9 +297,10 @@ pub struct Dock {
     active: Option<Tab>,
     add_open: bool,
     source: Source,
+    /// Seeded history selection index (parity scenes).
     commit: usize,
-    expanded: Vec<&'static str>,
-    tree_selected: &'static str,
+    expanded: Vec<String>,
+    tree_selected: String,
     file_search: TextEdit,
     history_search: TextEdit,
     links_search: TextEdit,
@@ -154,6 +308,52 @@ pub struct Dock {
     links_state: usize,
     artifact_path: TextEdit,
     note: TextEdit,
+    /// Parity scene: paint the seeded consts, never fetch.
+    seeded: bool,
+    /// Project name painted in panes (seeded: Alpha Service).
+    project_name: String,
+    // Live context + daemon state (unused when seeded).
+    thread_id: String,
+    project_id: String,
+    connected: bool,
+    pending: Vec<DockFetch>,
+    turns: Vec<TurnRow>,
+    turn_id: Option<String>,
+    commit_hash: Option<String>,
+    changes: Load<ChangesData>,
+    changes_key: Option<(String, DiffSource)>,
+    history: Load<Vec<CommitRow>>,
+    history_has_more: bool,
+    history_all: bool,
+    history_key: Option<(String, String, bool)>,
+    listings: HashMap<String, Load<Vec<EntryRow>>>,
+    search: Load<Vec<String>>,
+    search_key: Option<String>,
+    file_path: String,
+    file: Load<FileData>,
+    links: Load<LinksData>,
+    links_key: Option<(String, LinksKind, String)>,
+    links_sort: usize,
+    artifacts: Load<Vec<ArtifactRow>>,
+    artifacts_next: Option<i64>,
+    artifacts_busy: bool,
+    artifacts_notice: Option<String>,
+    artifacts_error: Option<String>,
+    publish_busy: bool,
+    notes: Load<Vec<NoteRow>>,
+    note_saved: Option<String>,
+    note_saving: bool,
+    note_error: Option<String>,
+    busy: Option<GitAction>,
+    notice: Option<String>,
+    action_error: Option<String>,
+    // Debounce bookkeeping for tick() (frame-clock seconds).
+    seen_history_query: String,
+    history_query_at: f64,
+    seen_file_query: String,
+    file_query_at: f64,
+    seen_note: String,
+    note_at: f64,
 }
 
 impl Default for Dock {
@@ -166,7 +366,7 @@ impl Default for Dock {
             source: Source::Thread,
             commit: 0,
             expanded: Vec::new(),
-            tree_selected: "",
+            tree_selected: String::new(),
             file_search: TextEdit::default(),
             history_search: TextEdit::default(),
             links_search: TextEdit::default(),
@@ -174,6 +374,48 @@ impl Default for Dock {
             links_state: 0,
             artifact_path: TextEdit::default(),
             note: TextEdit::default(),
+            seeded: false,
+            project_name: String::new(),
+            thread_id: String::new(),
+            project_id: String::new(),
+            connected: false,
+            pending: Vec::new(),
+            turns: Vec::new(),
+            turn_id: None,
+            commit_hash: None,
+            changes: Load::Idle,
+            changes_key: None,
+            history: Load::Idle,
+            history_has_more: false,
+            history_all: false,
+            history_key: None,
+            listings: HashMap::new(),
+            search: Load::Idle,
+            search_key: None,
+            file_path: String::new(),
+            file: Load::Idle,
+            links: Load::Idle,
+            links_key: None,
+            links_sort: 0,
+            artifacts: Load::Idle,
+            artifacts_next: None,
+            artifacts_busy: false,
+            artifacts_notice: None,
+            artifacts_error: None,
+            publish_busy: false,
+            notes: Load::Idle,
+            note_saved: None,
+            note_saving: false,
+            note_error: None,
+            busy: None,
+            notice: None,
+            action_error: None,
+            seen_history_query: String::new(),
+            history_query_at: 0.0,
+            seen_file_query: String::new(),
+            file_query_at: 0.0,
+            seen_note: String::new(),
+            note_at: 0.0,
         }
     }
 }
@@ -184,6 +426,11 @@ impl Dock {
     pub fn toggle(&mut self) {
         self.open = !self.open;
         self.add_open = false;
+        if self.open
+            && let Some(tab) = self.active
+        {
+            self.fetch_pane(tab, Refresh::Cached);
+        }
     }
 
     fn choose(&mut self, tab: Tab) {
@@ -193,6 +440,7 @@ impl Dock {
         self.active = Some(tab);
         self.open = true;
         self.add_open = false;
+        self.fetch_pane(tab, Refresh::Cached);
     }
 
     fn close(&mut self, tab: Tab) {
@@ -214,6 +462,9 @@ impl Dock {
     pub fn seeded(scene: &str) -> Self {
         let mut dock = Self {
             open: true,
+            seeded: true,
+            project_name: "Alpha Service".into(),
+            file_path: "src/payments/webhook.rs".into(),
             ..Self::default()
         };
         match scene {
@@ -224,13 +475,13 @@ impl Dock {
             }
             "files" => {
                 dock.choose(Tab::Explorer);
-                dock.expanded = vec!["src", "src/payments"];
-                dock.tree_selected = "src/payments";
+                dock.expanded = vec!["src".into(), "src/payments".into()];
+                dock.tree_selected = "src/payments".into();
             }
             "editor" => {
                 dock.choose(Tab::Explorer);
-                dock.expanded = vec!["src", "src/payments"];
-                dock.tree_selected = "src/payments/webhook.rs";
+                dock.expanded = vec!["src".into(), "src/payments".into()];
+                dock.tree_selected = "src/payments/webhook.rs".into();
                 dock.choose(Tab::File);
             }
             "pulls" => dock.choose(Tab::Links),
@@ -239,6 +490,774 @@ impl Dock {
             _ => {}
         }
         dock
+    }
+
+    fn turn_index(&self) -> Option<usize> {
+        let turn_id = self.turn_id.as_deref()?;
+        self.turns.iter().position(|turn| turn.turn_id == turn_id)
+    }
+
+    /// Fetches the main poll drains into daemon commands.
+    pub fn take_pending(&mut self) -> Vec<DockFetch> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn queue(&mut self, fetch: DockFetch) {
+        if !self.seeded && !self.pending.contains(&fetch) {
+            self.pending.push(fetch);
+        }
+    }
+
+    /// Points the dock at the selected thread/project (called
+    /// every poll). A context switch drops the old thread's
+    /// data and refetches open tabs; a reconnect refetches in
+    /// place. Returns whether anything changed.
+    pub fn set_context(
+        &mut self,
+        thread_id: &str,
+        project_id: &str,
+        project_name: &str,
+        connected: Link,
+    ) -> bool {
+        let connected = connected == Link::Online;
+        if self.seeded {
+            return false;
+        }
+        let mut changed = false;
+        if thread_id != self.thread_id || project_id != self.project_id {
+            self.reset_live();
+            self.thread_id = thread_id.to_owned();
+            self.project_id = project_id.to_owned();
+            changed = true;
+            for tab in self.tabs.clone() {
+                self.fetch_pane(tab, Refresh::Force);
+            }
+        }
+        if project_name != self.project_name {
+            self.project_name = project_name.to_owned();
+            changed = true;
+        }
+        if connected && !self.connected {
+            // Back from a drop: answers may be stale (or the
+            // panes settled connection-lost), read them again.
+            for tab in self.tabs.clone() {
+                self.fetch_pane(tab, Refresh::Force);
+            }
+            changed = true;
+        }
+        self.connected = connected;
+        changed
+    }
+
+    fn reset_live(&mut self) {
+        self.pending.clear();
+        self.turns.clear();
+        self.turn_id = None;
+        self.commit_hash = None;
+        self.changes = Load::Idle;
+        self.changes_key = None;
+        self.history = Load::Idle;
+        self.history_has_more = false;
+        self.history_key = None;
+        self.listings.clear();
+        self.expanded.clear();
+        self.tree_selected.clear();
+        self.search = Load::Idle;
+        self.search_key = None;
+        self.file_path.clear();
+        self.file = Load::Idle;
+        self.close(Tab::File);
+        self.links = Load::Idle;
+        self.links_key = None;
+        self.artifacts = Load::Idle;
+        self.artifacts_next = None;
+        self.artifacts_busy = false;
+        self.artifacts_notice = None;
+        self.artifacts_error = None;
+        self.publish_busy = false;
+        self.notes = Load::Idle;
+        self.note = TextEdit::default();
+        self.note_saved = None;
+        self.note_saving = false;
+        self.note_error = None;
+        self.seen_note.clear();
+        self.busy = None;
+        self.notice = None;
+        self.action_error = None;
+    }
+
+    /// Queues the fetch a pane needs when it opens (or
+    /// `force`: refresh/reconnect/context switch).
+    fn fetch_pane(&mut self, tab: Tab, refresh: Refresh) {
+        if self.seeded {
+            return;
+        }
+        match tab {
+            Tab::Changes => {
+                self.queue_changes(refresh);
+                if self.source == Source::Commit {
+                    self.queue_history(0, refresh);
+                }
+            }
+            Tab::Explorer => {
+                self.queue_tree("", refresh);
+                for dir in self.expanded.clone() {
+                    self.queue_tree(&dir, refresh);
+                }
+            }
+            Tab::File => {
+                if !self.file_path.is_empty() {
+                    self.queue_file(refresh);
+                }
+            }
+            Tab::Links => self.queue_links(refresh),
+            Tab::Artifacts => self.queue_artifacts(refresh),
+            Tab::Notes => self.queue_notes(refresh),
+        }
+    }
+
+    fn queue_changes(&mut self, refresh: Refresh) {
+        let force = refresh == Refresh::Force;
+        if self.thread_id.is_empty() {
+            return;
+        }
+        let Some(source) = self.source.diff_source(self) else {
+            // Turn/Commit with nothing picked yet: learn the
+            // checkpoints (Turn) or history (Commit) first;
+            // apply() then picks and queues the real diff.
+            if self.source == Source::Commit {
+                self.queue_history(0, refresh);
+            } else if self.changes_key.as_ref().map(|(_, s)| s) != Some(&DiffSource::Thread)
+                || force
+            {
+                self.changes.begin();
+                self.changes_key = Some((self.thread_id.clone(), DiffSource::Thread));
+                self.queue(DockFetch::Changes {
+                    thread_id: self.thread_id.clone(),
+                    source: DiffSource::Thread,
+                });
+            }
+            return;
+        };
+        let key = (self.thread_id.clone(), source.clone());
+        if !force && self.changes_key.as_ref() == Some(&key) && self.changes.error().is_none() {
+            return;
+        }
+        if !force && self.changes.loading() && self.changes_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.changes.begin();
+        self.changes_key = Some(key);
+        self.queue(DockFetch::Changes {
+            thread_id: self.thread_id.clone(),
+            source,
+        });
+    }
+
+    fn queue_history(&mut self, offset: u64, refresh: Refresh) {
+        let force = refresh == Refresh::Force;
+        if self.thread_id.is_empty() {
+            return;
+        }
+        let query = self.history_search.text.trim().to_owned();
+        let key = (self.thread_id.clone(), query.clone(), self.history_all);
+        if offset == 0 {
+            if !force && self.history_key.as_ref() == Some(&key) && self.history.error().is_none() {
+                return;
+            }
+            if !force && self.history.loading() && self.history_key.as_ref() == Some(&key) {
+                return;
+            }
+            self.history.begin();
+            self.history_key = Some(key);
+        } else if self.history.loading() {
+            return;
+        } else {
+            self.history.begin();
+        }
+        self.queue(DockFetch::History {
+            thread_id: self.thread_id.clone(),
+            query,
+            all_branches: self.history_all,
+            offset,
+        });
+    }
+
+    fn queue_tree(&mut self, path: &str, refresh: Refresh) {
+        let force = refresh == Refresh::Force;
+        if self.project_id.is_empty() {
+            return;
+        }
+        let load = self.listings.entry(path.to_owned()).or_default();
+        if (!force && load.loading()) || (!force && load.data().is_some() && load.error().is_none())
+        {
+            return;
+        }
+        load.begin();
+        self.queue(DockFetch::Tree {
+            project_id: self.project_id.clone(),
+            path: path.to_owned(),
+        });
+    }
+
+    fn queue_search(&mut self, query: &str) {
+        if self.project_id.is_empty() || query.is_empty() {
+            return;
+        }
+        if self.search.loading() && self.search_key.as_deref() == Some(query) {
+            return;
+        }
+        self.search.begin();
+        self.search_key = Some(query.to_owned());
+        self.queue(DockFetch::Search {
+            project_id: self.project_id.clone(),
+            query: query.to_owned(),
+        });
+    }
+
+    fn queue_file(&mut self, refresh: Refresh) {
+        let force = refresh == Refresh::Force;
+        if self.project_id.is_empty() || self.file_path.is_empty() {
+            return;
+        }
+        if (!force && self.file.loading())
+            || (!force && self.file.data().is_some() && self.file.error().is_none())
+        {
+            return;
+        }
+        self.file.begin();
+        self.queue(DockFetch::File {
+            project_id: self.project_id.clone(),
+            path: self.file_path.clone(),
+        });
+    }
+
+    fn links_kind_state(&self) -> (LinksKind, &'static str) {
+        let kind = if self.links_kind == 1 {
+            LinksKind::Issues
+        } else {
+            LinksKind::Pulls
+        };
+        let state = ["open", "closed", "all"][self.links_state.min(2)];
+        (kind, state)
+    }
+
+    fn queue_links(&mut self, refresh: Refresh) {
+        let force = refresh == Refresh::Force;
+        if self.project_id.is_empty() {
+            return;
+        }
+        let (kind, state) = self.links_kind_state();
+        let key = (self.project_id.clone(), kind, state.to_owned());
+        if !force && self.links_key.as_ref() == Some(&key) && self.links.error().is_none() {
+            return;
+        }
+        if !force && self.links.loading() && self.links_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.links.begin();
+        self.links_key = Some(key);
+        self.queue(DockFetch::Links {
+            project_id: self.project_id.clone(),
+            kind,
+            state: state.to_owned(),
+        });
+    }
+
+    fn queue_artifacts(&mut self, refresh: Refresh) {
+        let force = refresh == Refresh::Force;
+        if self.thread_id.is_empty() || self.artifacts_busy {
+            return;
+        }
+        if !force && self.artifacts.data().is_some() && self.artifacts.error().is_none() {
+            return;
+        }
+        if !force && self.artifacts.loading() {
+            return;
+        }
+        self.artifacts.begin();
+        self.artifacts_error = None;
+        self.queue(DockFetch::Artifacts {
+            thread_id: self.thread_id.clone(),
+            before_seq: None,
+        });
+    }
+
+    fn queue_notes(&mut self, refresh: Refresh) {
+        let force = refresh == Refresh::Force;
+        if !force && self.notes.data().is_some() && self.notes.error().is_none() {
+            return;
+        }
+        if !force && self.notes.loading() {
+            return;
+        }
+        self.notes.begin();
+        self.queue(DockFetch::Notes);
+    }
+
+    /// A turn settled / workspace reverted under this thread
+    /// (v1 Diff + Artifacts refresh; Explorer re-lists).
+    pub fn refresh_workspace(&mut self, thread_id: &str) {
+        if self.seeded || thread_id != self.thread_id {
+            return;
+        }
+        for tab in self.tabs.clone() {
+            match tab {
+                Tab::Changes | Tab::Artifacts | Tab::Explorer | Tab::File => {
+                    self.fetch_pane(tab, Refresh::Force);
+                }
+                Tab::Links | Tab::Notes => {}
+            }
+        }
+    }
+
+    /// `notes.changed`: re-read when the pane has loaded once.
+    pub fn refresh_notes(&mut self) {
+        if !self.seeded && self.tabs.contains(&Tab::Notes) {
+            self.queue_notes(Refresh::Force);
+        }
+    }
+
+    /// Debounced live inputs (v1 timers): history search
+    /// 250ms, explorer search 200ms, thread-note autosave
+    /// 500ms. `now` is the frame clock in seconds.
+    pub fn tick(&mut self, now: f64) -> bool {
+        if self.seeded {
+            return false;
+        }
+        let before = self.pending.len();
+        if self.history_search.text != self.seen_history_query {
+            self.seen_history_query = self.history_search.text.clone();
+            self.history_query_at = now;
+        } else if self.source == Source::Commit
+            && now - self.history_query_at >= 0.25
+            && self.history_key.as_ref().map(|(_, q, _)| q.as_str())
+                != Some(self.seen_history_query.trim())
+        {
+            self.queue_history(0, Refresh::Force);
+        }
+        if self.file_search.text != self.seen_file_query {
+            self.seen_file_query = self.file_search.text.clone();
+            self.file_query_at = now;
+        } else if now - self.file_query_at >= 0.2 {
+            let query = self.seen_file_query.trim().to_owned();
+            if query.is_empty() {
+                self.search_key = None;
+            } else if self.search_key.as_deref() != Some(query.as_str()) {
+                self.queue_search(&query);
+            }
+        }
+        if self.note.text != self.seen_note {
+            self.seen_note = self.note.text.clone();
+            self.note_at = now;
+        } else if now - self.note_at >= 0.5
+            && !self.note.text.trim().is_empty()
+            && self.note_saved.is_none()
+            && !self.note_saving
+            && !self.thread_id.is_empty()
+        {
+            self.note_saving = true;
+            self.note_error = None;
+            self.queue(DockFetch::NoteSave {
+                thread_id: self.thread_id.clone(),
+                body: self.note.text.clone(),
+            });
+        }
+        self.pending.len() != before
+    }
+
+    /// A debounce (search/note autosave) is still pending:
+    /// poll must keep ticking until it fires.
+    pub fn needs_tick(&self) -> bool {
+        !self.seeded
+            && self.open
+            && ((self.source == Source::Commit
+                && self.history_key.as_ref().map(|(_, q, _)| q.as_str())
+                    != Some(self.history_search.text.trim()))
+                || (!self.file_search.text.trim().is_empty()
+                    && self.search_key.as_deref() != Some(self.file_search.text.trim()))
+                || (!self.note.text.trim().is_empty()
+                    && self.note_saved.is_none()
+                    && !self.note_saving
+                    && !self.thread_id.is_empty()))
+    }
+
+    /// Folds one settled dock fetch into pane state. Stale
+    /// answers (context/source/query moved on) are dropped.
+    pub fn apply(&mut self, fetch: &DockFetch, result: Result<DockData, String>) {
+        if self.seeded {
+            return;
+        }
+        match (fetch, result) {
+            (DockFetch::Changes { thread_id, source }, Ok(DockData::Changes(data)))
+                if self.changes_key.as_ref() == Some(&(thread_id.clone(), source.clone())) =>
+            {
+                self.turns = data.turns.clone();
+                self.changes = Load::Ready(*data);
+                if self.source == Source::Turn && self.turn_id.is_none() {
+                    // First checkpoint read: land on the newest
+                    // turn and diff it (v1 picker default).
+                    self.turn_id = self.turns.last().map(|turn| turn.turn_id.clone());
+                    if self.turn_id.is_some() {
+                        self.queue_changes(Refresh::Force);
+                    }
+                }
+            }
+            (DockFetch::Changes { thread_id, source }, Err(reason))
+                if self.changes_key.as_ref() == Some(&(thread_id.clone(), source.clone())) =>
+            {
+                self.changes.fail(reason);
+            }
+            (
+                DockFetch::History {
+                    thread_id,
+                    query,
+                    all_branches,
+                    offset,
+                },
+                Ok(DockData::History { commits, has_more }),
+            ) if self.history_key.as_ref()
+                == Some(&(thread_id.clone(), query.clone(), *all_branches)) =>
+            {
+                self.history_has_more = has_more;
+                let merged = if *offset == 0 {
+                    commits
+                } else {
+                    let mut rows = self.history.data().cloned().unwrap_or_default();
+                    for commit in commits {
+                        if !rows.iter().any(|row| row.hash == commit.hash) {
+                            rows.push(commit);
+                        }
+                    }
+                    rows
+                };
+                // First open lands on the newest commit; a
+                // selected commit rewritten away lands there
+                // too (v1 CommitHistory).
+                if query.is_empty()
+                    && let Some(first) = merged.first()
+                    && (self.commit_hash.is_none()
+                        || !merged
+                            .iter()
+                            .any(|row| Some(&row.hash) == self.commit_hash.as_ref()))
+                {
+                    self.commit_hash = Some(first.hash.clone());
+                    if self.source == Source::Commit {
+                        self.history = Load::Ready(merged);
+                        self.queue_changes(Refresh::Force);
+                        return;
+                    }
+                }
+                self.history = Load::Ready(merged);
+            }
+            (
+                DockFetch::History {
+                    thread_id,
+                    query,
+                    all_branches,
+                    ..
+                },
+                Err(reason),
+            ) if self.history_key.as_ref()
+                == Some(&(thread_id.clone(), query.clone(), *all_branches)) =>
+            {
+                self.history.fail(reason);
+            }
+            (DockFetch::Tree { project_id, path }, Ok(DockData::Tree(entries)))
+                if *project_id == self.project_id =>
+            {
+                self.listings.insert(path.clone(), Load::Ready(entries));
+            }
+            (DockFetch::Tree { project_id, path }, Err(reason))
+                if *project_id == self.project_id =>
+            {
+                self.listings.entry(path.clone()).or_default().fail(reason);
+            }
+            (DockFetch::Search { project_id, query }, Ok(DockData::Search(paths)))
+                if *project_id == self.project_id
+                    && self.search_key.as_deref() == Some(query.as_str()) =>
+            {
+                self.search = Load::Ready(paths);
+            }
+            (DockFetch::Search { project_id, query }, Err(reason))
+                if *project_id == self.project_id
+                    && self.search_key.as_deref() == Some(query.as_str()) =>
+            {
+                self.search.fail(reason);
+            }
+            (DockFetch::File { project_id, path }, Ok(DockData::File(data)))
+                if *project_id == self.project_id && *path == self.file_path =>
+            {
+                self.file = Load::Ready(data);
+            }
+            (DockFetch::File { project_id, path }, Err(reason))
+                if *project_id == self.project_id && *path == self.file_path =>
+            {
+                self.file.fail(reason);
+            }
+            (
+                DockFetch::Links {
+                    project_id,
+                    kind,
+                    state,
+                },
+                Ok(DockData::Links(data)),
+            ) if self.links_key.as_ref() == Some(&(project_id.clone(), *kind, state.clone())) => {
+                self.links = Load::Ready(data);
+            }
+            (
+                DockFetch::Links {
+                    project_id,
+                    kind,
+                    state,
+                },
+                Err(reason),
+            ) if self.links_key.as_ref() == Some(&(project_id.clone(), *kind, state.clone())) => {
+                self.links.fail(reason);
+            }
+            (
+                DockFetch::Artifacts {
+                    thread_id,
+                    before_seq,
+                },
+                Ok(DockData::Artifacts {
+                    items,
+                    next_before_seq,
+                }),
+            ) if *thread_id == self.thread_id => {
+                self.artifacts_busy = false;
+                self.artifacts_error = None;
+                self.artifacts_next = next_before_seq;
+                let merged = if before_seq.is_none() {
+                    items
+                } else {
+                    let mut rows = self.artifacts.data().cloned().unwrap_or_default();
+                    for item in items {
+                        if !rows.iter().any(|row| row.seq == item.seq) {
+                            rows.push(item);
+                        }
+                    }
+                    rows
+                };
+                self.artifacts = Load::Ready(merged);
+            }
+            (DockFetch::Artifacts { thread_id, .. }, Err(reason))
+                if *thread_id == self.thread_id =>
+            {
+                self.artifacts_busy = false;
+                if self.artifacts.data().is_none() {
+                    self.artifacts.fail(reason);
+                } else {
+                    self.artifacts_error = Some(reason);
+                }
+            }
+            (DockFetch::Notes, Ok(DockData::Notes(rows))) => {
+                if let Some(own) = rows
+                    .iter()
+                    .find(|note| note.thread_id.as_deref() == Some(self.thread_id.as_str()))
+                {
+                    self.note_saved = Some(own.id.clone());
+                }
+                self.notes = Load::Ready(rows);
+            }
+            (DockFetch::Notes, Err(reason)) => self.notes.fail(reason),
+            (DockFetch::NoteSave { thread_id, .. }, Ok(DockData::NoteSaved { id, .. }))
+                if *thread_id == self.thread_id =>
+            {
+                self.note_saving = false;
+                self.note_saved = Some(id);
+                self.queue_notes(Refresh::Force);
+            }
+            (DockFetch::NoteSave { thread_id, .. }, Err(reason))
+                if *thread_id == self.thread_id =>
+            {
+                self.note_saving = false;
+                self.note_error = Some(reason);
+            }
+            (DockFetch::NoteCreate { .. }, Ok(DockData::NoteSaved { .. })) => {
+                self.queue_notes(Refresh::Force);
+            }
+            (DockFetch::NoteCreate { .. }, Err(reason)) => {
+                self.note_error = Some(reason);
+            }
+            (DockFetch::Git { thread_id, .. }, Ok(DockData::Notice(text)))
+                if *thread_id == self.thread_id =>
+            {
+                self.busy = None;
+                self.notice = Some(text);
+                self.action_error = None;
+                self.queue_changes(Refresh::Force);
+                if self.source == Source::Commit {
+                    self.queue_history(0, Refresh::Force);
+                }
+            }
+            (DockFetch::Git { thread_id, .. }, Err(reason)) if *thread_id == self.thread_id => {
+                self.busy = None;
+                self.action_error = Some(reason);
+            }
+            (DockFetch::Publish { thread_id, .. }, Ok(DockData::Notice(text)))
+                if *thread_id == self.thread_id =>
+            {
+                self.publish_busy = false;
+                self.artifacts_notice = Some(text);
+                self.artifacts_error = None;
+            }
+            (DockFetch::Publish { thread_id, .. }, Err(reason)) if *thread_id == self.thread_id => {
+                self.publish_busy = false;
+                self.artifacts_error = Some(reason);
+            }
+            _ => {}
+        }
+    }
+
+    // --- pane actions (press handlers) -------------------------
+
+    fn pick_source(&mut self, source: Source) {
+        self.source = source;
+        if self.seeded {
+            return;
+        }
+        self.notice = None;
+        self.queue_changes(Refresh::Force);
+        if source == Source::Commit {
+            self.queue_history(0, Refresh::Cached);
+        }
+    }
+
+    fn cycle_turn(&mut self) {
+        if self.turns.is_empty() {
+            return;
+        }
+        let next = self
+            .turn_index()
+            .map_or(0, |index| (index + 1) % self.turns.len());
+        self.turn_id = Some(self.turns[next].turn_id.clone());
+        self.queue_changes(Refresh::Force);
+    }
+
+    fn pick_commit(&mut self, hash: String) {
+        self.commit_hash = Some(hash);
+        self.queue_changes(Refresh::Force);
+    }
+
+    fn git_action(&mut self, action: GitAction) {
+        if self.seeded || self.busy.is_some() || self.thread_id.is_empty() {
+            return;
+        }
+        // v1 disables Commit with a clean tree.
+        if action == GitAction::Commit
+            && self
+                .changes
+                .data()
+                .and_then(|data| data.git.as_ref().ok())
+                .is_some_and(|git| git.dirty_files == 0)
+        {
+            return;
+        }
+        self.busy = Some(action);
+        self.notice = None;
+        self.action_error = None;
+        self.queue(DockFetch::Git {
+            thread_id: self.thread_id.clone(),
+            action,
+        });
+    }
+
+    fn open_file(&mut self, path: String) {
+        if path != self.file_path {
+            self.file_path = path;
+            self.file = Load::Idle;
+        }
+        self.choose(Tab::File);
+    }
+
+    fn tree_press(&mut self, path: String, is_dir: On) {
+        let is_dir = is_dir == On::Yes;
+        self.tree_selected = path.clone();
+        if is_dir {
+            if let Some(index) = self.expanded.iter().position(|dir| *dir == path) {
+                self.expanded.remove(index);
+            } else {
+                self.expanded.push(path.clone());
+                self.queue_tree(&path, Refresh::Cached);
+            }
+        } else if self.seeded {
+            if path == "src/payments/webhook.rs" {
+                self.choose(Tab::File);
+            }
+        } else {
+            self.open_file(path);
+        }
+    }
+
+    fn links_pick(&mut self, kind: Option<usize>, state: Option<usize>) {
+        if let Some(kind) = kind {
+            self.links_kind = kind;
+        }
+        if let Some(state) = state {
+            self.links_state = state;
+        }
+        self.queue_links(Refresh::Force);
+    }
+
+    fn artifacts_older(&mut self) {
+        let Some(before) = self.artifacts_next else {
+            return;
+        };
+        if self.artifacts_busy || self.thread_id.is_empty() {
+            return;
+        }
+        self.artifacts_busy = true;
+        self.queue(DockFetch::Artifacts {
+            thread_id: self.thread_id.clone(),
+            before_seq: Some(before),
+        });
+    }
+
+    fn artifact_publish(&mut self, path: String, url: Option<String>) {
+        if self.seeded || self.publish_busy || self.thread_id.is_empty() || path.trim().is_empty() {
+            return;
+        }
+        self.publish_busy = true;
+        self.artifacts_notice = None;
+        self.artifacts_error = None;
+        self.queue(DockFetch::Publish {
+            thread_id: self.thread_id.clone(),
+            path: path.trim().to_owned(),
+            url,
+            running: false,
+        });
+    }
+
+    fn note_new(&mut self) {
+        if self.seeded {
+            return;
+        }
+        self.note_error = None;
+        self.queue(DockFetch::NoteCreate {
+            project_id: (!self.project_id.is_empty()).then(|| self.project_id.clone()),
+        });
+    }
+
+    fn retry(&mut self, retry: Retry) {
+        match retry {
+            Retry::Changes => self.queue_changes(Refresh::Force),
+            Retry::History => self.queue_history(0, Refresh::Force),
+            Retry::Tree => {
+                self.queue_tree("", Refresh::Force);
+                for dir in self.expanded.clone() {
+                    self.queue_tree(&dir, Refresh::Force);
+                }
+            }
+            Retry::Search => {
+                let query = self.file_search.text.trim().to_owned();
+                self.queue_search(&query);
+            }
+            Retry::File => self.queue_file(Refresh::Force),
+            Retry::Links => self.queue_links(Refresh::Force),
+            Retry::Artifacts => self.queue_artifacts(Refresh::Force),
+            Retry::Notes => self.queue_notes(Refresh::Force),
+        }
     }
 }
 
@@ -651,6 +1670,58 @@ fn divider(t: Tokens) -> El {
     el().h(1.0).mx(6.0).fill(t.dim(0.08))
 }
 
+/// Skeleton lines while a pane reads (v1 `LoadingLines`:
+/// 12px bars, same width rhythm).
+fn loading_lines(key: &str, t: Tokens) -> El {
+    let mut lines = col().key(key.to_owned()).padding(12.0).gap(10.0);
+    for width in [62.0_f32, 88.0, 74.0, 93.0, 48.0, 81.0] {
+        lines = lines.child(
+            row()
+                .child(el().h(12.0).radius(6.0).fill(t.wash(0.06)).grow(width))
+                .child(el().grow(100.0 - width)),
+        );
+    }
+    lines
+}
+
+/// Pane failure line (v1 `ErrorLine`/`ProblemLine` shape):
+/// what could not be done, the daemon's words, Try again.
+fn error_line(key: &str, action: &str, message: &str, retry: Retry, t: Tokens) -> El {
+    col()
+        .key(key.to_owned())
+        .padding(8.0)
+        .gap(6.0)
+        .child(label(
+            &format!("Couldn\u{2019}t {action}."),
+            13.0,
+            500.0,
+            t.text,
+        ))
+        .child(label(message, 12.0, 400.0, t.dim(0.62)).wrap())
+        .child(row().child(button(
+            &format!("{key}-retry"),
+            "Try again",
+            t,
+            ButtonKind::Ghost,
+            move |s: &mut State| s.dock.retry(retry),
+        )))
+}
+
+/// Centred empty state (v1 `DockEmpty`).
+fn dock_empty(key: &str, glyph: &'static Icon, title: &str, body: &str, t: Tokens) -> El {
+    col()
+        .key(key.to_owned())
+        .grow(1.0)
+        .w_full()
+        .items_center()
+        .center()
+        .gap(8.0)
+        .px(32.0)
+        .child(icon(glyph, 20.0).color(t.dim(0.5)))
+        .child(label(title, 13.0, 500.0, t.text))
+        .child(label(body, 12.0, 400.0, t.dim(0.65)).wrap().center())
+}
+
 // --- tab strip -------------------------------------------------
 
 fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
@@ -658,7 +1729,7 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
     let mut content = row()
         .key(format!("dock-tab-{}", tab.key()))
         .role("button")
-        .label(tab.label())
+        .label(tab.label(dock))
         .a11y_selected(active)
         .h(28.0)
         .items_center()
@@ -670,22 +1741,40 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
         .on_press(move |s: &mut State| s.dock.choose(tab))
         .child(icon(tab.icon(), 14.0).color(if active { t.text } else { t.dim(0.62) }))
         .child(label(
-            tab.label(),
+            &tab.label(dock),
             13.0,
             500.0,
             if active { t.text } else { t.dim(0.62) },
         ));
     if tab == Tab::Changes {
-        let adds: u32 = CHANGES.iter().map(|c| c.additions).sum();
-        let dels: u32 = CHANGES.iter().map(|c| c.deletions).sum();
-        content = content
-            .child(label(&format!("+{adds}"), 10.0, 400.0, t.green))
-            .child(label(&format!("−{dels}"), 10.0, 400.0, t.red));
+        // Tab stats paint once a diff answered (v1 onStats);
+        // seeded scenes carry the reference totals.
+        let stats = if dock.seeded {
+            Some((
+                u64::from(CHANGES.iter().map(|c| c.additions).sum::<u32>()),
+                u64::from(CHANGES.iter().map(|c| c.deletions).sum::<u32>()),
+            ))
+        } else {
+            dock.changes
+                .data()
+                .and_then(|data| data.files.as_ref().ok())
+                .map(|files| {
+                    (
+                        files.iter().map(|f| f.additions).sum::<u64>(),
+                        files.iter().map(|f| f.deletions).sum::<u64>(),
+                    )
+                })
+        };
+        if let Some((adds, dels)) = stats {
+            content = content
+                .child(label(&format!("+{adds}"), 10.0, 400.0, t.green))
+                .child(label(&format!("\u{2212}{dels}"), 10.0, 400.0, t.red));
+        }
     }
     content = content.child(
         el().key(format!("dock-tab-close-{}", tab.key()))
             .role("button")
-            .label(format!("Close {}", tab.label()))
+            .label(format!("Close {}", tab.label(dock)))
             .size(16.0, 16.0)
             .radius(5.0)
             .center()
@@ -764,7 +1853,7 @@ fn add_menu(dock: &Dock, t: Tokens) -> El {
             row()
                 .key(format!("dock-add-{}", panel.key()))
                 .role("button")
-                .label(panel.label())
+                .label(panel.label(dock))
                 .h(28.0)
                 .items_center()
                 .gap(8.0)
@@ -774,7 +1863,7 @@ fn add_menu(dock: &Dock, t: Tokens) -> El {
                 .hover(t.wash(0.05))
                 .on_press(move |s: &mut State| s.dock.choose(panel))
                 .child(icon(panel.icon(), 14.0).color(t.dim(0.68)))
-                .child(label(panel.label(), 13.0, 400.0, t.text).grow(1.0))
+                .child(label(&panel.label(dock), 13.0, 400.0, t.text).grow(1.0))
                 .child(if open {
                     label("Open", 12.0, 400.0, t.dim(0.45))
                 } else {
@@ -786,7 +1875,7 @@ fn add_menu(dock: &Dock, t: Tokens) -> El {
 }
 
 /// NoPanels empty state (kit Empty + panel quick actions).
-fn empty_pane(t: Tokens) -> El {
+fn empty_pane(dock: &Dock, t: Tokens) -> El {
     let mut chips = row()
         .key("dock-empty-chips")
         .w_full()
@@ -798,7 +1887,7 @@ fn empty_pane(t: Tokens) -> El {
             row()
                 .key(format!("dock-empty-{}", panel.key()))
                 .role("button")
-                .label(panel.label())
+                .label(panel.label(dock))
                 .h(28.0)
                 .items_center()
                 .gap(6.0)
@@ -808,7 +1897,7 @@ fn empty_pane(t: Tokens) -> El {
                 .hover(t.wash(0.075))
                 .on_press(move |s: &mut State| s.dock.choose(panel))
                 .child(icon(panel.icon(), 14.0).color(t.dim(0.68)))
-                .child(label(panel.label(), 13.0, 400.0, t.dim(0.9))),
+                .child(label(&panel.label(dock), 13.0, 400.0, t.dim(0.9))),
         );
     }
     col()
@@ -837,7 +1926,14 @@ fn empty_pane(t: Tokens) -> El {
 
 // --- Changes (+ commit history) --------------------------------
 
-fn env_row(key: &str, glyph: &'static Icon, text: &str, trailing: Option<&str>, t: Tokens) -> El {
+fn env_row(
+    key: &str,
+    glyph: &'static Icon,
+    text: &str,
+    trailing: Option<&str>,
+    t: Tokens,
+    action: Option<GitAction>,
+) -> El {
     let mut row_ = row()
         .key(key.to_owned())
         .h(34.0)
@@ -853,8 +1949,14 @@ fn env_row(key: &str, glyph: &'static Icon, text: &str, trailing: Option<&str>, 
                 .shrink()
                 .truncate(),
         );
-    if let Some(trailing) = trailing {
+    if let Some(trailing) = trailing.filter(|text| !text.is_empty()) {
         row_ = row_.child(label(trailing, 14.0, 400.0, t.dim(0.62)));
+    }
+    if let Some(action) = action {
+        row_ = row_
+            .role("button")
+            .label(text.to_owned())
+            .on_press(move |s: &mut State| s.dock.git_action(action));
     }
     row_
 }
@@ -866,15 +1968,156 @@ fn section_label(text: &str, size: f32, t: Tokens) -> El {
         .pb(2.0)
 }
 
-fn change_row(change: &Change, t: Tokens) -> El {
-    let (name, folder) = match change.path.rsplit_once('/') {
-        Some((folder, name)) => (name, folder),
-        None => (change.path, ""),
+/// Environment section rows below the project row, folded
+/// from `git.status` (live) or the reference seed.
+struct EnvView {
+    branch: String,
+    branch_trailing: String,
+    dirty: Option<u64>,
+    push_trailing: Option<String>,
+    repo: Option<String>,
+    pull_request: Option<String>,
+}
+
+fn seeded_env() -> EnvView {
+    EnvView {
+        branch: "main".into(),
+        branch_trailing: "\u{2191}1".into(),
+        dirty: Some(3),
+        push_trailing: Some("\u{2191}1".into()),
+        repo: Some("efrizalde/alpha-service".into()),
+        pull_request: None,
+    }
+}
+
+fn live_env(git: &GitRow) -> Option<EnvView> {
+    if !git.is_git {
+        return None;
+    }
+    let mut trailing = String::new();
+    if git.ahead > 0 {
+        trailing.push_str(&format!("\u{2191}{}", git.ahead));
+    }
+    if git.behind > 0 {
+        if !trailing.is_empty() {
+            trailing.push(' ');
+        }
+        trailing.push_str(&format!("\u{2193}{}", git.behind));
+    }
+    Some(EnvView {
+        branch: git.branch.clone().unwrap_or_else(|| "detached".into()),
+        branch_trailing: trailing,
+        dirty: (git.dirty_files > 0).then_some(git.dirty_files),
+        push_trailing: git.remote.as_ref().map(|_| {
+            if git.ahead > 0 {
+                format!("\u{2191}{}", git.ahead)
+            } else {
+                String::new()
+            }
+        }),
+        repo: git.remote_url.as_deref().map(repo_label),
+        pull_request: git
+            .pull_request
+            .as_ref()
+            .map(|(number, title, _)| format!("#{number} {title}")),
+    })
+}
+
+fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
+    let project = if dock.project_name.is_empty() {
+        "Local"
+    } else {
+        &dock.project_name
     };
+    let mut section = col()
+        .key("dock-environment")
+        .w_full()
+        .gap(2.0)
+        .padding(6.0)
+        .child(section_label("Environment", 14.0, t))
+        .child(env_row(
+            "env-project",
+            &LAPTOP,
+            project,
+            Some("Local"),
+            t,
+            None,
+        ));
+    if let Some(env) = env {
+        let live = !dock.seeded;
+        let busy_label = |action: GitAction, idle: &str, busy: &str| {
+            if dock.busy == Some(action) {
+                busy.to_owned()
+            } else {
+                idle.to_owned()
+            }
+        };
+        section = section
+            .child(env_row(
+                "env-branch",
+                &BRANCH,
+                &env.branch,
+                Some(&env.branch_trailing),
+                t,
+                None,
+            ))
+            .child(env_row(
+                "dock-commit",
+                &COMMIT,
+                &busy_label(GitAction::Commit, "Commit", "Committing\u{2026}"),
+                env.dirty.map(|dirty| dirty.to_string()).as_deref(),
+                t,
+                live.then_some(GitAction::Commit),
+            ));
+        if let Some(push_trailing) = &env.push_trailing {
+            section = section.child(env_row(
+                "dock-push",
+                &ARROW_UP,
+                &busy_label(GitAction::Push, "Push", "Pushing\u{2026}"),
+                Some(push_trailing),
+                t,
+                live.then_some(GitAction::Push),
+            ));
+        }
+        if let Some(repo) = &env.repo {
+            section = section
+                .child(el().h(1.0).my(4.0).fill(t.dim(0.08)))
+                .child(section_label("Repository", 13.0, t))
+                .child(env_row("env-repo", &BRANCH, repo, None, t, None));
+        }
+        section = section
+            .child(el().h(1.0).my(4.0).fill(t.dim(0.08)))
+            .child(section_label("Pull request", 13.0, t));
+        section = match &env.pull_request {
+            Some(pr) => section.child(env_row("dock-pr", &PR, pr, None, t, None)),
+            None => section.child(env_row(
+                "dock-create-pr",
+                &PR,
+                &busy_label(
+                    GitAction::CreatePr,
+                    "Create pull request",
+                    "Creating\u{2026}",
+                ),
+                None,
+                t,
+                live.then_some(GitAction::CreatePr),
+            )),
+        };
+    }
+    section
+}
+
+fn change_row(path: &str, additions: u64, deletions: u64, generated: On, t: Tokens) -> El {
+    let generated = generated == On::Yes;
+    let (name, folder) = match path.rsplit_once('/') {
+        Some((folder, name)) => (name, folder),
+        None => (path, ""),
+    };
+    let owned = path.to_owned();
     let mut row_ = row()
-        .key(format!("dock-change-{}", change.path))
+        .key(format!("dock-change-{path}"))
         .role("button")
-        .label(change.path)
+        .label(path.to_owned())
         .h(30.0)
         .items_center()
         .gap(8.0)
@@ -882,13 +2125,19 @@ fn change_row(change: &Change, t: Tokens) -> El {
         .px(8.0)
         .radius(6.0)
         .hover(t.wash(0.08))
-        .on_press(|s: &mut State| s.dock.choose(Tab::File))
+        .on_press(move |s: &mut State| {
+            if s.dock.seeded {
+                s.dock.choose(Tab::File);
+            } else {
+                s.dock.open_file(owned.clone());
+            }
+        })
         .child(icon(&RUST, 15.0).color(hue(0x00C9_6A45)))
         .child(label(name, 13.0, 400.0, t.text).shrink().truncate());
     if !folder.is_empty() {
         row_ = row_.child(label(folder, 12.0, 400.0, t.dim(0.45)).shrink().truncate());
     }
-    if change.generated {
+    if generated {
         row_ = row_.child(
             row()
                 .h(16.0)
@@ -900,160 +2149,354 @@ fn change_row(change: &Change, t: Tokens) -> El {
         );
     }
     row_ = row_.child(el().grow(1.0));
-    if change.additions > 0 {
-        row_ = row_.child(label(
-            &format!("+{}", change.additions),
-            11.0,
-            400.0,
-            t.green,
-        ));
+    if additions > 0 {
+        row_ = row_.child(label(&format!("+{additions}"), 11.0, 400.0, t.green));
     }
-    if change.deletions > 0 {
-        row_ = row_.child(label(&format!("−{}", change.deletions), 11.0, 400.0, t.red));
+    if deletions > 0 {
+        row_ = row_.child(label(&format!("\u{2212}{deletions}"), 11.0, 400.0, t.red));
     }
     row_
 }
 
+fn files_header(
+    count: usize,
+    additions: u64,
+    deletions: u64,
+    first: Option<String>,
+    t: Tokens,
+) -> El {
+    row()
+        .h(38.0)
+        .items_center()
+        .gap(6.0)
+        .pl(14.0)
+        .pr(6.0)
+        .child(icon(&PENCIL, 14.0).color(t.text))
+        .child(
+            label(
+                &format!(
+                    "{} {} changed",
+                    count,
+                    if count == 1 { "file" } else { "files" }
+                ),
+                14.0,
+                400.0,
+                t.text,
+            )
+            .grow(1.0),
+        )
+        .child(label(&format!("+{additions}"), 11.0, 400.0, t.green))
+        .child(label(&format!("\u{2212}{deletions}"), 11.0, 400.0, t.red))
+        .child(button(
+            "dock-diff-open-all",
+            "Open all",
+            t,
+            ButtonKind::Ghost,
+            move |s: &mut State| {
+                if s.dock.seeded {
+                    s.dock.choose(Tab::File);
+                } else if let Some(path) = &first {
+                    s.dock.open_file(path.clone());
+                }
+            },
+        ))
+}
+
+/// One commit-history row (seeded + live share geometry).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row paint inputs; a params struct would only rename them"
+)]
+fn commit_row(
+    hash: &str,
+    subject: &str,
+    meta: &str,
+    refs: &[String],
+    head: On,
+    selected: On,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let (head, selected) = (head == On::Yes, selected == On::Yes);
+    let subject = if subject.is_empty() {
+        "(no message)"
+    } else {
+        subject
+    };
+    let mut title = row().items_center().gap(5.0).child(
+        label(subject, 13.0, if selected { 500.0 } else { 400.0 }, t.text)
+            .shrink()
+            .truncate(),
+    );
+    if head {
+        title = title.child(
+            row()
+                .h(16.0)
+                .items_center()
+                .px(6.0)
+                .radius(8.0)
+                .fill(t.wash(0.06))
+                .child(label("HEAD", 10.0, 600.0, t.green)),
+        );
+    }
+    for reference in refs.iter().take(2) {
+        title = title.child(
+            row()
+                .h(16.0)
+                .items_center()
+                .px(6.0)
+                .radius(8.0)
+                .fill(t.wash(0.06))
+                .child(label(reference, 10.0, 400.0, t.dim(0.62))),
+        );
+    }
+    if refs.len() > 2 {
+        title = title.child(label(
+            &format!("+{}", refs.len() - 2),
+            10.0,
+            400.0,
+            t.dim(0.45),
+        ));
+    }
+    // Graph lane: line through, node at centre (HEAD filled).
+    let node_color = if head { t.green } else { t.dim(0.45) };
+    let lane = col()
+        .w(14.0)
+        .h(44.0)
+        .items_center()
+        .child(el().w(1.4).h(17.0).fill(node_color.alpha(0.7)))
+        .child(
+            el().size(7.0, 7.0)
+                .radius(3.5)
+                .fill(if head { node_color } else { Color::TRANSPARENT })
+                .border(1.6, node_color),
+        )
+        .child(el().w(1.4).h(20.0).fill(node_color.alpha(0.7)));
+    row()
+        .key(format!("history-commit-{}", &hash[..hash.len().min(7)]))
+        .role("button")
+        .label(subject.to_owned())
+        .a11y_selected(selected)
+        .h(44.0)
+        .items_center()
+        .gap(6.0)
+        .pl(4.0)
+        .pr(8.0)
+        .radius(6.0)
+        .fill(if selected {
+            t.wash(0.045)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.wash(0.08))
+        .on_press(on_press)
+        .child(lane)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(1.0)
+                .child(title)
+                .child(label(meta, 11.0, 400.0, t.dim(0.45)).truncate()),
+        )
+}
+
+fn today_days() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs() / 86_400).unwrap_or(0)
+        })
+}
+
 fn history_pane(dock: &Dock, t: Tokens) -> El {
+    let header = row()
+        .items_center()
+        .gap(6.0)
+        .child(search(
+            "history-search",
+            &dock.history_search,
+            "Message, author, or hash",
+            24.0,
+            t,
+            |s: &mut State| &mut s.dock.history_search,
+        ))
+        .child(segmented(
+            "history-scope",
+            &["Current", "All"],
+            usize::from(dock.history_all),
+            7.0,
+            Tone::Accent,
+            t,
+            |s: &mut State, i: usize| {
+                if !s.dock.seeded {
+                    s.dock.history_all = i == 1;
+                    s.dock.queue_history(0, Refresh::Force);
+                }
+            },
+        ));
+    let mut pane = col()
+        .key("commit-history")
+        .px(8.0)
+        .pt(4.0)
+        .gap(4.0)
+        .child(header);
+    if dock.seeded {
+        let mut list = col()
+            .key("history-list")
+            .w_full()
+            .h(220.0)
+            .scroll(ScrollSpec::default());
+        for (i, commit) in COMMITS.iter().enumerate() {
+            let refs: Vec<String> = commit.refs.iter().map(|r| (*r).to_owned()).collect();
+            list = list.child(commit_row(
+                commit.hash,
+                commit.subject,
+                &format!("Grope \u{b7} {} \u{b7} {}", commit.date, &commit.hash[..7]),
+                &refs,
+                commit.head.into(),
+                (i == dock.commit).into(),
+                t,
+                move |s: &mut State| s.dock.commit = i,
+            ));
+        }
+        let selected = &COMMITS[dock.commit.min(COMMITS.len() - 1)];
+        let detail = match selected.parent {
+            Some(parent) => {
+                let mut text = format!("Parent {parent}");
+                for reference in selected.refs {
+                    text.push_str(" \u{b7} ");
+                    text.push_str(reference);
+                }
+                text
+            }
+            None => "Root commit".to_owned(),
+        };
+        return pane.child(list).child(
+            label(&detail, 11.0, 400.0, t.dim(0.45))
+                .key("history-detail")
+                .px(8.0)
+                .truncate(),
+        );
+    }
+    // Live history: error / empty / list, v1 CommitHistory copy.
+    if let Some(reason) = dock.history.error() {
+        return pane.child(
+            row()
+                .key("history-error")
+                .h(220.0)
+                .center()
+                .gap(6.0)
+                .child(label(reason, 12.0, 400.0, t.dim(0.62)).wrap())
+                .child(button(
+                    "history-retry",
+                    "Retry",
+                    t,
+                    ButtonKind::Ghost,
+                    |s: &mut State| s.dock.retry(Retry::History),
+                )),
+        );
+    }
+    let commits = dock.history.data().map_or(&[][..], Vec::as_slice);
+    if commits.is_empty() {
+        let query = dock.history_search.text.trim();
+        let text = if dock.history.loading() {
+            "Loading history\u{2026}".to_owned()
+        } else if !query.is_empty() {
+            format!("No commits match \u{201c}{query}\u{201d}.")
+        } else {
+            "No commits yet.".to_owned()
+        };
+        return pane.child(row().key("history-empty").h(220.0).center().child(label(
+            &text,
+            12.0,
+            400.0,
+            t.dim(0.62),
+        )));
+    }
+    let days = today_days();
     let mut list = col()
         .key("history-list")
         .w_full()
         .h(220.0)
         .scroll(ScrollSpec::default());
-    for (i, commit) in COMMITS.iter().enumerate() {
-        let selected = i == dock.commit;
-        let mut title = row().items_center().gap(5.0).child(
-            label(
-                commit.subject,
-                13.0,
-                if selected { 500.0 } else { 400.0 },
-                t.text,
-            )
-            .shrink()
-            .truncate(),
-        );
-        if commit.head {
-            title = title.child(
-                row()
-                    .h(16.0)
-                    .items_center()
-                    .px(6.0)
-                    .radius(8.0)
-                    .fill(t.wash(0.06))
-                    .child(label("HEAD", 10.0, 600.0, t.green)),
-            );
+    for commit in commits {
+        let hash = commit.hash.clone();
+        let meta = [
+            commit.author.clone(),
+            commit_date(&commit.date, days),
+            commit.hash[..commit.hash.len().min(7)].to_owned(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ");
+        list = list.child(commit_row(
+            &commit.hash,
+            &commit.subject,
+            &meta,
+            &commit.refs,
+            commit.is_head.into(),
+            (dock.commit_hash.as_deref() == Some(commit.hash.as_str())).into(),
+            t,
+            move |s: &mut State| s.dock.pick_commit(hash.clone()),
+        ));
+    }
+    if dock.history_has_more {
+        list = list.child(row().key("history-more").h(28.0).center().child(button(
+            "history-older",
+            if dock.history.loading() {
+                "Loading\u{2026}"
+            } else {
+                "Load older commits"
+            },
+            t,
+            ButtonKind::Ghost,
+            |s: &mut State| {
+                let offset = s.dock.history.data().map_or(0, Vec::len);
+                s.dock
+                    .queue_history(u64::try_from(offset).unwrap_or(0), Refresh::Cached);
+            },
+        )));
+    }
+    pane = pane.child(list);
+    if let Some(selected) = commits
+        .iter()
+        .find(|commit| dock.commit_hash.as_deref() == Some(commit.hash.as_str()))
+    {
+        let parents: Vec<String> = selected
+            .parents
+            .iter()
+            .map(|parent| parent[..parent.len().min(7)].to_owned())
+            .collect();
+        let mut parts = vec![if parents.is_empty() {
+            "Root commit".to_owned()
+        } else if parents.len() == 1 {
+            format!("Parent {}", parents[0])
+        } else {
+            format!("Parents {}", parents.join(" "))
+        }];
+        parts.extend(selected.refs.iter().cloned());
+        let body = selected
+            .message
+            .trim()
+            .strip_prefix(selected.subject.trim())
+            .map(str::trim)
+            .filter(|body| !body.is_empty())
+            .and_then(|body| body.lines().next())
+            .map(str::to_owned);
+        let mut detail = col().key("history-detail").px(8.0).gap(1.0);
+        if let Some(body) = body {
+            detail = detail.child(label(&body, 11.0, 400.0, t.dim(0.62)).truncate());
         }
-        for reference in commit.refs {
-            title = title.child(
-                row()
-                    .h(16.0)
-                    .items_center()
-                    .px(6.0)
-                    .radius(8.0)
-                    .fill(t.wash(0.06))
-                    .child(label(reference, 10.0, 400.0, t.dim(0.62))),
-            );
-        }
-        // Graph lane: line through, node at centre (HEAD filled).
-        let node_color = if commit.head { t.green } else { t.dim(0.45) };
-        let lane = col()
-            .w(14.0)
-            .h(44.0)
-            .items_center()
-            .child(el().w(1.4).h(17.0).fill(node_color.alpha(0.7)))
-            .child(
-                el().size(7.0, 7.0)
-                    .radius(3.5)
-                    .fill(if commit.head {
-                        node_color
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .border(1.6, node_color),
-            )
-            .child(el().w(1.4).h(20.0).fill(node_color.alpha(0.7)));
-        list = list.child(
-            row()
-                .key(format!("history-commit-{}", &commit.hash[..7]))
-                .role("button")
-                .label(commit.subject)
-                .a11y_selected(selected)
-                .h(44.0)
-                .items_center()
-                .gap(6.0)
-                .pl(4.0)
-                .pr(8.0)
-                .radius(6.0)
-                .fill(if selected {
-                    t.wash(0.045)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(t.wash(0.08))
-                .on_press(move |s: &mut State| s.dock.commit = i)
-                .child(lane)
-                .child(
-                    col().grow(1.0).shrink().gap(1.0).child(title).child(
-                        label(
-                            &format!("Grope · {} · {}", commit.date, &commit.hash[..7]),
-                            11.0,
-                            400.0,
-                            t.dim(0.45),
-                        )
-                        .truncate(),
-                    ),
-                ),
+        pane = pane.child(
+            detail.child(label(&parts.join(" \u{b7} "), 11.0, 400.0, t.dim(0.45)).truncate()),
         );
     }
-    let selected = &COMMITS[dock.commit.min(COMMITS.len() - 1)];
-    let detail = match selected.parent {
-        Some(parent) => {
-            let mut text = format!("Parent {parent}");
-            for reference in selected.refs {
-                text.push_str(" · ");
-                text.push_str(reference);
-            }
-            text
-        }
-        None => "Root commit".to_owned(),
-    };
-    col()
-        .key("commit-history")
-        .px(8.0)
-        .pt(4.0)
-        .gap(4.0)
-        .child(
-            row()
-                .items_center()
-                .gap(6.0)
-                .child(search(
-                    "history-search",
-                    &dock.history_search,
-                    "Message, author, or hash",
-                    24.0,
-                    t,
-                    |s: &mut State| &mut s.dock.history_search,
-                ))
-                .child(segmented(
-                    "history-scope",
-                    &["Current", "All"],
-                    0,
-                    7.0,
-                    Tone::Accent,
-                    t,
-                    |_, _| {},
-                )),
-        )
-        .child(list)
-        .child(
-            label(&detail, 11.0, 400.0, t.dim(0.45))
-                .key("history-detail")
-                .px(8.0)
-                .truncate(),
-        )
+    pane
 }
 
-fn changes_pane(dock: &Dock, project: &str, t: Tokens) -> El {
+fn changes_pane(dock: &Dock, t: Tokens) -> El {
     let sources = [
         Source::Thread,
         Source::Turn,
@@ -1063,119 +2506,200 @@ fn changes_pane(dock: &Dock, project: &str, t: Tokens) -> El {
         Source::Commit,
     ];
     let selected = sources.iter().position(|s| *s == dock.source).unwrap_or(0);
-    let files = changes_for(dock.source);
-    let adds: u32 = files.iter().map(|c| c.additions).sum();
-    let dels: u32 = files.iter().map(|c| c.deletions).sum();
-
-    let env = col()
-        .key("dock-environment")
-        .w_full()
-        .gap(2.0)
-        .padding(6.0)
-        .child(section_label("Environment", 14.0, t))
-        .child(env_row("env-project", &LAPTOP, project, Some("Local"), t))
-        .child(env_row("env-branch", &BRANCH, "main", Some("↑1"), t))
-        .child(env_row("dock-commit", &COMMIT, "Commit", Some("3"), t))
-        .child(env_row("dock-push", &ARROW_UP, "Push", Some("↑1"), t))
-        .child(el().h(1.0).my(4.0).fill(t.dim(0.08)))
-        .child(section_label("Repository", 13.0, t))
-        .child(env_row(
-            "env-repo",
-            &BRANCH,
-            "efrizalde/alpha-service",
-            None,
+    if !dock.seeded && dock.thread_id.is_empty() {
+        return dock_empty(
+            "dock-changes-empty",
+            &DIFF,
+            "No thread yet",
+            "Open a thread to see its changes.",
             t,
-        ))
-        .child(el().h(1.0).my(4.0).fill(t.dim(0.08)))
-        .child(section_label("Pull request", 13.0, t))
-        .child(env_row(
-            "dock-create-pr",
-            &PR,
-            "Create pull request",
-            None,
-            t,
-        ));
-
+        );
+    }
+    let env = if dock.seeded {
+        Some(seeded_env())
+    } else {
+        dock.changes
+            .data()
+            .and_then(|data| data.git.as_ref().ok())
+            .and_then(live_env)
+    };
     let mut pane = col()
         .key("dock-changes")
         .grow(1.0)
         .w_full()
         .min_h(0.0)
-        .child(env)
-        .child(divider(t))
-        .child(
-            col()
-                .px(8.0)
-                .pt(4.0)
-                .gap(4.0)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(6.0)
-                        .child(segmented(
-                            "diff-source",
-                            &[
-                                "Thread",
-                                "Turn",
-                                "Uncommitted",
-                                "Staged",
-                                "Branch",
-                                "Commit",
-                            ],
-                            selected,
-                            7.0,
-                            Tone::Accent,
-                            t,
-                            move |s: &mut State, i: usize| {
-                                s.dock.source = sources[i];
-                            },
-                        ))
-                        .child(el().grow(1.0))
-                        .child(icon_btn("diff-display", &SLIDERS, t, t.dim(0.68), |_| {})),
-                )
-                .child(label(dock.source.label(), 11.0, 400.0, t.dim(0.45)).truncate()),
-        );
+        .child(env_section(dock, env, t))
+        .child(divider(t));
+    if !dock.seeded {
+        // Error/notice lines sit between environment and the
+        // source strip (v1 Diff order).
+        if let Some(reason) = &dock.action_error {
+            pane = pane.child(error_line(
+                "dock-action-problem",
+                "finish that",
+                reason,
+                Retry::Changes,
+                t,
+            ));
+        }
+        if let Some(reason) = dock.changes.error() {
+            pane = pane.child(error_line(
+                "dock-diff-problem",
+                "load the changes",
+                reason,
+                Retry::Changes,
+                t,
+            ));
+        } else if let Some(data) = dock.changes.data() {
+            if let Err(reason) = &data.git {
+                pane = pane.child(error_line(
+                    "dock-git-problem",
+                    "load the changes",
+                    reason,
+                    Retry::Changes,
+                    t,
+                ));
+            }
+            if let Err(reason) = &data.files
+                && !reason.to_lowercase().contains("no checkpoints yet")
+            {
+                pane = pane.child(error_line(
+                    "dock-diff-problem",
+                    "load the changes",
+                    reason,
+                    Retry::Changes,
+                    t,
+                ));
+            }
+        }
+        if let Some(notice) = &dock.notice {
+            pane = pane.child(
+                label(notice, 11.0, 400.0, t.dim(0.62))
+                    .key("dock-notice")
+                    .padding(12.0)
+                    .wrap(),
+            );
+        }
+    }
+    let mut source_row = row()
+        .items_center()
+        .gap(6.0)
+        .child(segmented(
+            "diff-source",
+            &[
+                "Thread",
+                "Turn",
+                "Uncommitted",
+                "Staged",
+                "Branch",
+                "Commit",
+            ],
+            selected,
+            7.0,
+            Tone::Accent,
+            t,
+            move |s: &mut State, i: usize| s.dock.pick_source(sources[i]),
+        ))
+        .child(el().grow(1.0))
+        .child(icon_btn("diff-display", &SLIDERS, t, t.dim(0.68), |_| {}));
+    let _ = &mut source_row;
+    let mut caption = row().items_center().gap(6.0).child(
+        label(&dock.source.label(dock), 11.0, 400.0, t.dim(0.45))
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+    );
+    if !dock.seeded && dock.source == Source::Turn && !dock.turns.is_empty() {
+        caption = caption.child(button(
+            "diff-turn-menu",
+            "Choose turn",
+            t,
+            ButtonKind::Ghost,
+            |s: &mut State| s.dock.cycle_turn(),
+        ));
+    }
+    pane = pane.child(
+        col()
+            .px(8.0)
+            .pt(4.0)
+            .gap(4.0)
+            .child(source_row)
+            .child(caption),
+    );
     if dock.source == Source::Commit {
         pane = pane.child(history_pane(dock, t));
     }
-    let mut list = col().key("dock-diff-list").w_full();
-    for change in files {
-        list = list.child(change_row(change, t));
-    }
-    pane.child(
-        row()
-            .h(38.0)
-            .items_center()
-            .gap(6.0)
-            .pl(14.0)
-            .pr(6.0)
-            .child(icon(&PENCIL, 14.0).color(t.text))
-            .child(
-                label(
-                    &format!(
-                        "{} {} changed",
-                        files.len(),
-                        if files.len() == 1 { "file" } else { "files" }
-                    ),
-                    14.0,
-                    400.0,
-                    t.text,
-                )
-                .grow(1.0),
-            )
-            .child(label(&format!("+{adds}"), 11.0, 400.0, t.green))
-            .child(label(&format!("−{dels}"), 11.0, 400.0, t.red))
-            .child(button(
-                "dock-diff-open-all",
-                "Open all",
+    if dock.seeded {
+        let files = changes_for(dock.source);
+        let adds: u64 = files.iter().map(|c| u64::from(c.additions)).sum();
+        let dels: u64 = files.iter().map(|c| u64::from(c.deletions)).sum();
+        let mut list = col().key("dock-diff-list").w_full();
+        for change in files {
+            list = list.child(change_row(
+                change.path,
+                u64::from(change.additions),
+                u64::from(change.deletions),
+                change.generated.into(),
                 t,
-                ButtonKind::Ghost,
-                |s| {
-                    s.dock.choose(Tab::File);
-                },
-            )),
-    )
-    .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+            ));
+        }
+        return pane
+            .child(files_header(files.len(), adds, dels, None, t))
+            .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+    }
+    match dock
+        .changes
+        .data()
+        .and_then(|data| data.files.as_ref().ok())
+    {
+        Some(files) if !files.is_empty() => {
+            let adds: u64 = files.iter().map(|f| f.additions).sum();
+            let dels: u64 = files.iter().map(|f| f.deletions).sum();
+            let mut list = col().key("dock-diff-list").w_full();
+            for change in files {
+                list = list.child(change_row(
+                    &change.path,
+                    change.additions,
+                    change.deletions,
+                    change.generated.into(),
+                    t,
+                ));
+            }
+            pane.child(files_header(
+                files.len(),
+                adds,
+                dels,
+                files.first().map(|f| f.path.clone()),
+                t,
+            ))
+            .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        }
+        Some(_) => {
+            let text = if dock.source == Source::Thread {
+                "No changes yet. Files the agent edits in this thread show up here with their diff."
+                    .to_owned()
+            } else {
+                format!("No changes in this source. {}.", dock.source.label(dock))
+            };
+            pane.child(
+                col()
+                    .key("dock-diff-empty")
+                    .grow(1.0)
+                    .center()
+                    .px(20.0)
+                    .child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap().center()),
+            )
+        }
+        None => {
+            if dock.changes.error().is_some()
+                || dock.changes.data().is_some_and(|data| data.files.is_err())
+            {
+                pane.child(el().grow(1.0))
+            } else {
+                pane.child(loading_lines("dock-diff-loading", t).grow(1.0))
+            }
+        }
+    }
 }
 
 // --- Explorer + editor ------------------------------------------
@@ -1187,7 +2711,7 @@ fn tree_visible(dock: &Dock, path: &str, depth: usize) -> bool {
         let Some((parent, _)) = rest.rsplit_once('/') else {
             return false;
         };
-        if !dock.expanded.contains(&parent) {
+        if !dock.expanded.iter().any(|dir| dir == parent) {
             return false;
         }
         rest = parent;
@@ -1195,81 +2719,220 @@ fn tree_visible(dock: &Dock, path: &str, depth: usize) -> bool {
     true
 }
 
-fn explorer_pane(dock: &Dock, t: Tokens) -> El {
-    let query = dock.file_search.text.to_lowercase();
-    let mut tree = col().key("dock-file-tree").w_full();
-    for (path, name, depth, is_dir) in TREE {
-        if !query.is_empty() && !path.to_lowercase().contains(&query) {
-            continue;
-        }
-        if query.is_empty() && !tree_visible(dock, path, depth) {
-            continue;
-        }
-        let selected = path == dock.tree_selected;
-        let (glyph, glyph_color) = if is_dir {
-            (&FOLDER_FILL, hue(0x00E3_B95C))
-        } else if name.ends_with(".md") {
-            (&MD, hue(0x005B_8DEF))
+/// One Explorer tree row (seeded + live share geometry).
+fn tree_row(path: &str, name: &str, depth: usize, is_dir: On, selected: On, t: Tokens) -> El {
+    let (is_dir, selected) = (is_dir == On::Yes, selected == On::Yes);
+    let (glyph, glyph_color) = if is_dir {
+        (&FOLDER_FILL, hue(0x00E3_B95C))
+    } else if name.ends_with(".md") {
+        (&MD, hue(0x005B_8DEF))
+    } else {
+        (&RUST, hue(0x00C9_6A45))
+    };
+    let owned = path.to_owned();
+    row()
+        .key(format!("dock-file-{path}"))
+        .role("button")
+        .label(name.to_owned())
+        .a11y_selected(selected)
+        .h(32.0)
+        .items_center()
+        .gap(6.0)
+        .mx(6.0)
+        .pl(match depth {
+            0 => 6.0,
+            1 => 20.0,
+            _ => 34.0 + 14.0 * f32::from(u8::try_from(depth - 2).unwrap_or(0)),
+        })
+        .pr(8.0)
+        .radius(6.0)
+        .fill(if selected {
+            t.wash(0.06)
         } else {
-            (&RUST, hue(0x00C9_6A45))
-        };
-        tree = tree.child(
-            row()
-                .key(format!("dock-file-{path}"))
-                .role("button")
-                .label(name)
-                .a11y_selected(selected)
-                .h(32.0)
-                .items_center()
-                .gap(6.0)
-                .mx(6.0)
-                .pl(match depth {
-                    0 => 6.0,
-                    1 => 20.0,
-                    _ => 34.0,
-                })
-                .pr(8.0)
-                .radius(6.0)
-                .fill(if selected {
-                    t.wash(0.06)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(t.wash(0.08))
-                .on_press(move |s: &mut State| {
-                    s.dock.tree_selected = path;
-                    if is_dir {
-                        if let Some(i) = s.dock.expanded.iter().position(|p| *p == path) {
-                            s.dock.expanded.remove(i);
-                        } else {
-                            s.dock.expanded.push(path);
-                        }
-                    } else if path == "src/payments/webhook.rs" {
-                        s.dock.choose(Tab::File);
-                    }
-                })
-                .child(el().size(16.0, 16.0).center().child(if is_dir {
-                    icon(&CHEV_R, 14.0).color(hue(0x005B_8DEF).alpha(0.85))
-                } else {
-                    el().size(14.0, 14.0)
-                }))
-                .child(
-                    el().size(16.0, 16.0)
-                        .center()
-                        .child(icon(glyph, 16.0).color(glyph_color)),
-                )
-                .child(
-                    label(
-                        if query.is_empty() { name } else { path },
-                        12.0,
-                        400.0,
-                        if selected { t.text } else { t.dim(0.85) },
-                    )
-                    .grow(1.0)
-                    .shrink()
-                    .truncate(),
-                ),
-        );
+            Color::TRANSPARENT
+        })
+        .hover(t.wash(0.08))
+        .on_press(move |s: &mut State| s.dock.tree_press(owned.clone(), is_dir.into()))
+        .child(el().size(16.0, 16.0).center().child(if is_dir {
+            icon(&CHEV_R, 14.0).color(hue(0x005B_8DEF).alpha(0.85))
+        } else {
+            el().size(14.0, 14.0)
+        }))
+        .child(
+            el().size(16.0, 16.0)
+                .center()
+                .child(icon(glyph, 16.0).color(glyph_color)),
+        )
+        .child(
+            label(
+                name,
+                12.0,
+                400.0,
+                if selected { t.text } else { t.dim(0.85) },
+            )
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+        )
+}
+
+/// A tree state row: Loading… / Couldn't read / Empty folder
+/// (v1 Explorer row kinds).
+fn tree_state_row(dir: &str, depth: usize, text: &str, retry: On, t: Tokens) -> El {
+    let retry = retry == On::Yes;
+    let owned = dir.to_owned();
+    let mut row_ = row()
+        .key(format!("dock-file-state-{dir}"))
+        .h(32.0)
+        .items_center()
+        .gap(6.0)
+        .mx(6.0)
+        .pl(match depth {
+            0 => 6.0,
+            1 => 20.0,
+            _ => 34.0,
+        })
+        .pr(8.0)
+        .radius(6.0)
+        .child(el().size(16.0, 16.0))
+        .child(el().size(16.0, 16.0))
+        .child(label(text, 12.0, 400.0, t.dim(0.62)).truncate());
+    if retry {
+        row_ = row_
+            .role("button")
+            .label(text.to_owned())
+            .hover(t.wash(0.08))
+            .on_press(move |s: &mut State| {
+                s.dock.queue_tree(&owned, Refresh::Force);
+            });
+    }
+    row_
+}
+
+/// Live tree rows: listings unfold under expanded dirs.
+fn live_tree_rows(dock: &Dock, dir: &str, depth: usize, t: Tokens, out: &mut Vec<El>) {
+    let Some(load) = dock.listings.get(dir) else {
+        out.push(tree_state_row(dir, depth, "Loading\u{2026}", On::No, t));
+        return;
+    };
+    if load.error().is_some() && load.data().is_none() {
+        out.push(tree_state_row(
+            dir,
+            depth,
+            "Couldn\u{2019}t read this folder \u{b7} Retry",
+            On::Yes,
+            t,
+        ));
+        return;
+    }
+    let Some(entries) = load.data() else {
+        out.push(tree_state_row(dir, depth, "Loading\u{2026}", On::No, t));
+        return;
+    };
+    if entries.is_empty() {
+        out.push(tree_state_row(dir, depth, "Empty folder", On::No, t));
+        return;
+    }
+    for entry in entries {
+        out.push(tree_row(
+            &entry.path,
+            &entry.name,
+            depth,
+            entry.is_dir.into(),
+            (entry.path == dock.tree_selected).into(),
+            t,
+        ));
+        if entry.is_dir && dock.expanded.contains(&entry.path) {
+            live_tree_rows(dock, &entry.path, depth + 1, t, out);
+        }
+    }
+}
+
+fn explorer_pane(dock: &Dock, t: Tokens) -> El {
+    let query = dock.file_search.text.trim().to_owned();
+    let mut tree = col().key("dock-file-tree").w_full();
+    if dock.seeded {
+        let query = query.to_lowercase();
+        for (path, name, depth, is_dir) in TREE {
+            if !query.is_empty() && !path.to_lowercase().contains(&query) {
+                continue;
+            }
+            if query.is_empty() && !tree_visible(dock, path, depth) {
+                continue;
+            }
+            tree = tree.child(tree_row(
+                path,
+                if query.is_empty() { name } else { path },
+                depth,
+                is_dir.into(),
+                (path == dock.tree_selected).into(),
+                t,
+            ));
+        }
+    } else if dock.project_id.is_empty() {
+        tree = tree.child(dock_empty(
+            "dock-explorer-empty",
+            &FOLDER,
+            "No project",
+            "Open a thread in a project to browse its files.",
+            t,
+        ));
+    } else if !query.is_empty() {
+        // Live search: daemon hits, or its loading/error state.
+        if let Some(reason) = dock.search.error() {
+            tree = tree.child(error_line(
+                "dock-file-search-problem",
+                "search the project files",
+                reason,
+                Retry::Search,
+                t,
+            ));
+        }
+        match dock.search.data() {
+            Some(paths) if !paths.is_empty() => {
+                for path in paths {
+                    tree = tree.child(tree_row(
+                        path,
+                        path,
+                        0,
+                        On::No,
+                        (*path == dock.tree_selected).into(),
+                        t,
+                    ));
+                }
+            }
+            Some(_) => {
+                tree = tree.child(tree_state_row("", 0, "No matching files", On::No, t));
+            }
+            None => {
+                if dock.search.error().is_none() {
+                    tree = tree.child(loading_lines("dock-file-search-loading", t));
+                }
+            }
+        }
+    } else {
+        if let Some(reason) = dock
+            .listings
+            .get("")
+            .and_then(|load| load.error().map(str::to_owned))
+            && dock
+                .listings
+                .get("")
+                .is_some_and(|load| load.data().is_none())
+        {
+            tree = tree.child(error_line(
+                "dock-explorer-problem",
+                "read the project files",
+                &reason,
+                Retry::Tree,
+                t,
+            ));
+        }
+        let mut rows = Vec::new();
+        live_tree_rows(dock, "", 0, t, &mut rows);
+        for row_ in rows {
+            tree = tree.child(row_);
+        }
     }
     col()
         .key("dock-explorer")
@@ -1279,7 +2942,7 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
         .child(row().h(44.0).items_center().padding(8.0).child(search(
             "dock-file-search",
             &dock.file_search,
-            "Search files…",
+            "Search files\u{2026}",
             28.0,
             t,
             |s: &mut State| &mut s.dock.file_search,
@@ -1345,28 +3008,9 @@ fn highlight(line: &str) -> Vec<Span> {
     spans
 }
 
-fn editor_pane(t: Tokens) -> El {
-    let mut code = col().key("dock-file-content").w_full().pt(6.0);
-    for (i, line) in WEBHOOK_RS.lines().chain([""]).enumerate() {
-        code = code.child(
-            row()
-                .h(20.0)
-                .items_center()
-                .child(row().w(38.0).pr(10.0).justify_end().child(label(
-                    &format!("{}", i + 1),
-                    11.0,
-                    400.0,
-                    t.dim(0.35),
-                )))
-                .child(
-                    rich(line.to_owned(), highlight(line))
-                        .font(font(12.5, 400.0).mono().lh(20.0))
-                        .color(t.text)
-                        .truncate(),
-                ),
-        );
-    }
-    col()
+fn editor_pane(dock: &Dock, t: Tokens) -> El {
+    let breadcrumb = dock.file_path.replace('/', " \u{203a} ");
+    let mut pane = col()
         .key("dock-editor")
         .grow(1.0)
         .w_full()
@@ -1380,109 +3024,429 @@ fn editor_pane(t: Tokens) -> El {
                 .pr(4.0)
                 .border_sides([0.0, 0.0, 0.6, 0.0], t.dim(0.08))
                 .child(
-                    label("src › payments › webhook.rs", 11.0, 400.0, t.dim(0.62))
+                    label(&breadcrumb, 11.0, 400.0, t.dim(0.62))
                         .grow(1.0)
                         .shrink()
                         .truncate(),
                 )
                 .child(icon_btn("dock-file-actions", &DOTS, t, t.dim(0.68), |_| {})),
+        );
+    if dock.seeded {
+        let mut code = col().key("dock-file-content").w_full().pt(6.0);
+        for (i, line) in WEBHOOK_RS.lines().chain([""]).enumerate() {
+            code = code.child(code_line(i, line, t));
+        }
+        return pane.child(code.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+    }
+    if let Some(reason) = dock.file.error() {
+        pane = pane.child(error_line(
+            "dock-file-problem",
+            "open the file",
+            reason,
+            Retry::File,
+            t,
+        ));
+    }
+    match dock.file.data() {
+        Some(data) if data.binary => pane.child(
+            col()
+                .key("dock-file-binary")
+                .grow(1.0)
+                .center()
+                .px(20.0)
+                .child(label("Binary file", 12.0, 400.0, t.dim(0.62))),
+        ),
+        Some(data) => {
+            // Paint cap: the read is capped at 2MiB, rows are
+            // not virtualized here yet.
+            const MAX_LINES: usize = 1000;
+            let mut code = col().key("dock-file-content").w_full().pt(6.0);
+            let mut count = 0;
+            for (i, line) in data.content.lines().enumerate() {
+                if i >= MAX_LINES {
+                    break;
+                }
+                count = i + 1;
+                code = code.child(code_line(i, line, t));
+            }
+            if data.truncated || data.content.lines().count() > count {
+                code = code.child(
+                    label(
+                        &format!("Showing the first {count} lines of {} bytes.", data.size),
+                        11.0,
+                        400.0,
+                        t.dim(0.45),
+                    )
+                    .px(10.0)
+                    .pt(6.0)
+                    .pb(6.0),
+                );
+            }
+            pane.child(code.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        }
+        None => {
+            if dock.file.error().is_some() {
+                pane.child(el().grow(1.0))
+            } else {
+                pane.child(loading_lines("dock-file-loading", t).grow(1.0))
+            }
+        }
+    }
+}
+
+fn code_line(index: usize, line: &str, t: Tokens) -> El {
+    row()
+        .h(20.0)
+        .items_center()
+        .child(row().w(38.0).pr(10.0).justify_end().child(label(
+            &format!("{}", index + 1),
+            11.0,
+            400.0,
+            t.dim(0.35),
+        )))
+        .child(
+            rich(line.to_owned(), highlight(line))
+                .font(font(12.5, 400.0).mono().lh(20.0))
+                .color(t.text)
+                .truncate(),
         )
-        .child(code.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 // --- PRs & issues ------------------------------------------------
 
-fn reason_style(reason: &str, t: Tokens) -> (&'static Icon, Color) {
-    match reason {
-        "Ready" | "Approved" => (&CHECK_CIRCLE, t.green),
-        "2 failing" => (&X_CIRCLE, t.red),
-        "Draft" => (&PENCIL, t.dim(0.45)),
-        "Needs review" => (&CLOCK, t.dim(0.45)),
-        _ => (&WARN, hue(0x00D9_7A2B)),
+fn reason_style(reason: &str, tone: ReasonTone, t: Tokens) -> (&'static Icon, Color) {
+    match tone {
+        ReasonTone::Success => (&CHECK_CIRCLE, t.green),
+        ReasonTone::Danger => {
+            if reason.ends_with("failing") {
+                (&X_CIRCLE, t.red)
+            } else {
+                (&WARN, hue(0x00D9_7A2B))
+            }
+        }
+        ReasonTone::Warning => (&WARN, hue(0x00D9_7A2B)),
+        ReasonTone::Info => (&CLOCK, accent_fg(t)),
+        ReasonTone::Neutral => {
+            if reason == "Draft" {
+                (&PENCIL, t.dim(0.45))
+            } else {
+                (&CLOCK, t.dim(0.45))
+            }
+        }
     }
 }
 
-fn links_pane(dock: &Dock, project: &str, t: Tokens) -> El {
-    let query = dock.links_search.text.to_lowercase();
-    let mut list = col().key("dock-links-list").w_full();
-    if dock.links_kind == 1 {
-        list = list.child(col().px(20.0).pt(20.0).gap(8.0).child(label(
-            "No open issues",
-            14.0,
-            500.0,
-            t.text,
-        )));
+/// Seeded pull reason tones (reference rows).
+fn seeded_tone(reason: &str) -> ReasonTone {
+    match reason {
+        "Ready" => ReasonTone::Success,
+        "2 failing" => ReasonTone::Danger,
+        _ => ReasonTone::Neutral,
     }
-    for pull in PULLS {
-        if dock.links_kind != 0
-            || (!query.is_empty() && !pull.title.to_lowercase().contains(&query))
-        {
-            continue;
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row paint inputs; a params struct would only rename them"
+)]
+fn pull_row(
+    number: u64,
+    title: &str,
+    reason: &str,
+    tone: ReasonTone,
+    additions: Option<u64>,
+    deletions: Option<u64>,
+    project: &str,
+    t: Tokens,
+) -> El {
+    let (glyph, color) = reason_style(reason, tone, t);
+    let mut stats =
+        col()
+            .items_end()
+            .gap(5.0)
+            .child(label(&format!("#{number}"), 12.0, 400.0, t.dim(0.45)));
+    if additions.is_some() || deletions.is_some() {
+        let mut diff = row().gap(6.0);
+        if let Some(additions) = additions {
+            diff = diff.child(label(&format!("+{additions}"), 11.5, 400.0, t.green));
         }
-        let (glyph, color) = reason_style(pull.reason, t);
-        list = list.child(
-            row()
-                .key(format!("pr-row-{}", pull.number))
-                .role("button")
-                .label(pull.title)
-                .mx(8.0)
-                .px(10.0)
-                .pt(8.0)
-                .pb(9.0)
-                .gap(8.0)
-                .radius(9.0)
-                .hover(t.wash(0.05))
+        if let Some(deletions) = deletions {
+            diff = diff.child(label(&format!("\u{2212}{deletions}"), 11.5, 400.0, t.red));
+        }
+        stats = stats.child(diff);
+    }
+    row()
+        .key(format!("pr-row-{number}"))
+        .role("button")
+        .label(title.to_owned())
+        .mx(8.0)
+        .px(10.0)
+        .pt(8.0)
+        .pb(9.0)
+        .gap(8.0)
+        .radius(9.0)
+        .hover(t.wash(0.05))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(5.0)
+                .child(label(title, 13.0, 500.0, t.text).truncate())
                 .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(5.0)
-                        .child(label(pull.title, 13.0, 500.0, t.text).truncate())
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .h(18.0)
+                                .items_center()
+                                .gap(5.0)
+                                .pl(5.0)
+                                .pr(6.0)
+                                .radius(5.0)
+                                .fill(t.wash(0.06))
+                                .child(el().size(6.0, 6.0).radius(3.0).fill(hue(0x005B_8DEF)))
+                                .child(label(project, 11.5, 500.0, t.dim(0.62))),
+                        )
                         .child(
                             row()
                                 .items_center()
-                                .gap(6.0)
-                                .child(
-                                    row()
-                                        .h(18.0)
-                                        .items_center()
-                                        .gap(5.0)
-                                        .pl(5.0)
-                                        .pr(6.0)
-                                        .radius(5.0)
-                                        .fill(t.wash(0.06))
-                                        .child(
-                                            el().size(6.0, 6.0).radius(3.0).fill(hue(0x005B_8DEF)),
-                                        )
-                                        .child(label(project, 11.5, 500.0, t.dim(0.62))),
-                                )
-                                .child(
-                                    row()
-                                        .items_center()
-                                        .gap(4.0)
-                                        .child(icon(glyph, 12.0).color(color))
-                                        .child(label(pull.reason, 11.5, 400.0, color)),
-                                ),
-                        ),
-                )
-                .child(
-                    col()
-                        .items_end()
-                        .gap(5.0)
-                        .child(label(
-                            &format!("#{}", pull.number),
-                            12.0,
-                            400.0,
-                            t.dim(0.45),
-                        ))
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .child(label(&format!("+{}", pull.additions), 11.5, 400.0, t.green))
-                                .child(label(&format!("−{}", pull.deletions), 11.5, 400.0, t.red)),
+                                .gap(4.0)
+                                .child(icon(glyph, 12.0).color(color))
+                                .child(label(reason, 11.5, 400.0, color)),
                         ),
                 ),
+        )
+        .child(stats)
+}
+
+fn issue_row(
+    number: u64,
+    title: &str,
+    labels: &[String],
+    linked: &[u64],
+    project: &str,
+    t: Tokens,
+) -> El {
+    let mut meta = row().items_center().gap(6.0).child(
+        row()
+            .h(18.0)
+            .items_center()
+            .gap(5.0)
+            .pl(5.0)
+            .pr(6.0)
+            .radius(5.0)
+            .fill(t.wash(0.06))
+            .child(el().size(6.0, 6.0).radius(3.0).fill(hue(0x005B_8DEF)))
+            .child(label(project, 11.5, 500.0, t.dim(0.62))),
+    );
+    for name in labels.iter().take(2) {
+        meta = meta.child(label(name, 11.5, 400.0, t.dim(0.62)).truncate());
+    }
+    if labels.len() > 2 {
+        meta = meta.child(label(
+            &format!("+{}", labels.len() - 2),
+            11.5,
+            400.0,
+            t.dim(0.45),
+        ));
+    }
+    if let Some(first) = linked.first() {
+        let text = if linked.len() > 1 {
+            format!("#{first} +{}", linked.len() - 1)
+        } else {
+            format!("#{first}")
+        };
+        meta = meta.child(
+            row()
+                .items_center()
+                .gap(3.0)
+                .child(icon(&PR, 12.0).color(t.green))
+                .child(label(&text, 11.5, 400.0, t.dim(0.62))),
         );
+    }
+    row()
+        .key(format!("issue-row-{number}"))
+        .role("button")
+        .label(title.to_owned())
+        .mx(8.0)
+        .px(10.0)
+        .pt(8.0)
+        .pb(9.0)
+        .gap(8.0)
+        .radius(9.0)
+        .hover(t.wash(0.05))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(5.0)
+                .child(label(title, 13.0, 500.0, t.text).truncate())
+                .child(meta),
+        )
+        .child(label(&format!("#{number}"), 12.0, 400.0, t.dim(0.45)))
+}
+
+fn links_pane(dock: &Dock, t: Tokens) -> El {
+    let project = &dock.project_name;
+    let noun = if dock.links_kind == 0 {
+        "pull requests"
+    } else {
+        "issues"
+    };
+    let query = dock.links_search.text.trim().to_lowercase();
+    let mut list = col().key("dock-links-list").w_full();
+    if dock.seeded {
+        if dock.links_kind == 1 {
+            list = list.child(col().px(20.0).pt(20.0).gap(8.0).child(label(
+                "No open issues",
+                14.0,
+                500.0,
+                t.text,
+            )));
+        }
+        for pull in PULLS {
+            if dock.links_kind != 0
+                || (!query.is_empty() && !pull.title.to_lowercase().contains(&query))
+            {
+                continue;
+            }
+            list = list.child(pull_row(
+                u64::from(pull.number),
+                pull.title,
+                pull.reason,
+                seeded_tone(pull.reason),
+                Some(u64::from(pull.additions)),
+                Some(u64::from(pull.deletions)),
+                project,
+                t,
+            ));
+        }
+    } else if dock.project_id.is_empty() {
+        return dock_empty(
+            "dock-links-empty",
+            &PR,
+            "No Git repository",
+            "Open a thread in a Git project to see its pull requests and issues.",
+            t,
+        );
+    } else if !dock.connected && dock.links.data().is_none() {
+        return dock_empty(
+            "dock-links-offline",
+            &PR,
+            "Machine offline",
+            "Pull requests and issues will load when this machine reconnects.",
+            t,
+        );
+    } else {
+        if let Some(reason) = dock.links.error() {
+            list = list.child(error_line(
+                "dock-links-problem",
+                &format!("load the {noun}"),
+                reason,
+                Retry::Links,
+                t,
+            ));
+        }
+        match dock.links.data() {
+            Some(data) => {
+                for failure in &data.failures {
+                    list = list.child(
+                        label(failure, 13.0, 400.0, t.dim(0.62))
+                            .px(16.0)
+                            .pt(8.0)
+                            .wrap(),
+                    );
+                }
+                let mut pulls: Vec<_> = data
+                    .pulls
+                    .iter()
+                    .filter(|pull| query.is_empty() || pull.title.to_lowercase().contains(&query))
+                    .collect();
+                match dock.links_sort {
+                    1 => pulls.sort_by_key(|pull| std::cmp::Reverse(pull.number)),
+                    2 => pulls.sort_by_key(|pull| pull.title.to_lowercase()),
+                    _ => {}
+                }
+                let issues: Vec<_> = data
+                    .issues
+                    .iter()
+                    .filter(|issue| query.is_empty() || issue.title.to_lowercase().contains(&query))
+                    .collect();
+                let empty = if dock.links_kind == 0 {
+                    pulls.is_empty()
+                } else {
+                    issues.is_empty()
+                };
+                if empty && dock.links.error().is_none() {
+                    let state = ["open ", "closed ", ""][dock.links_state.min(2)];
+                    let title = if query.is_empty() {
+                        format!("No {state}{noun}")
+                    } else {
+                        format!("No matching {noun}")
+                    };
+                    let mut empty_col = col()
+                        .key("dock-links-empty")
+                        .px(20.0)
+                        .pt(20.0)
+                        .gap(8.0)
+                        .child(label(&title, 14.0, 500.0, t.text));
+                    if !query.is_empty() {
+                        empty_col = empty_col.child(row().child(button(
+                            "dock-links-clear",
+                            "Clear search",
+                            t,
+                            ButtonKind::Secondary,
+                            |s: &mut State| {
+                                s.dock.links_search = TextEdit::default();
+                            },
+                        )));
+                    }
+                    list = list.child(empty_col);
+                }
+                if dock.links_kind == 0 {
+                    for pull in pulls {
+                        list = list.child(pull_row(
+                            pull.number,
+                            &pull.title,
+                            &pull.reason,
+                            pull.tone,
+                            pull.additions,
+                            pull.deletions,
+                            project,
+                            t,
+                        ));
+                    }
+                } else {
+                    for issue in issues {
+                        list = list.child(issue_row(
+                            issue.number,
+                            &issue.title,
+                            &issue.labels,
+                            &issue.linked,
+                            project,
+                            t,
+                        ));
+                    }
+                }
+            }
+            None => {
+                if dock.links.error().is_none() {
+                    list = list.child(
+                        col()
+                            .padding(20.0)
+                            .gap(8.0)
+                            .child(label(
+                                &format!("Loading {noun}\u{2026}"),
+                                12.0,
+                                400.0,
+                                t.dim(0.62),
+                            ))
+                            .child(loading_lines("dock-links-loading", t)),
+                    );
+                }
+            }
+        }
     }
     col()
         .key("dock-links")
@@ -1504,7 +3468,7 @@ fn links_pane(dock: &Dock, project: &str, t: Tokens) -> El {
                             9.0,
                             Tone::Neutral,
                             t,
-                            |s: &mut State, i: usize| s.dock.links_kind = i,
+                            |s: &mut State, i: usize| s.dock.links_pick(Some(i), None),
                         ))
                         .child(
                             label(project, 12.0, 400.0, t.dim(0.62))
@@ -1517,7 +3481,7 @@ fn links_pane(dock: &Dock, project: &str, t: Tokens) -> El {
                             &REFRESH,
                             t,
                             t.dim(0.68),
-                            |_| {},
+                            |s: &mut State| s.dock.queue_links(Refresh::Force),
                         )),
                 )
                 .child(
@@ -1531,14 +3495,16 @@ fn links_pane(dock: &Dock, project: &str, t: Tokens) -> El {
                             9.0,
                             Tone::Neutral,
                             t,
-                            |s: &mut State, i: usize| s.dock.links_state = i,
+                            |s: &mut State, i: usize| s.dock.links_pick(None, Some(i)),
                         ))
                         .child(button(
                             "dock-links-sort",
                             "Sort",
                             t,
                             ButtonKind::Secondary,
-                            |_| {},
+                            |s: &mut State| {
+                                s.dock.links_sort = (s.dock.links_sort + 1) % 3;
+                            },
                         ))
                         .child(search(
                             "dock-links-search",
@@ -1566,52 +3532,77 @@ struct Artifact {
     published: bool,
 }
 
-fn artifact_card(artifact: &Artifact, t: Tokens) -> El {
-    let (key, title, status, published) = (
-        artifact.key,
-        artifact.title,
-        artifact.status,
-        artifact.published,
-    );
+fn artifact_card(
+    key: &str,
+    title: &str,
+    status: &str,
+    published: On,
+    path: Option<String>,
+    url: Option<String>,
+    t: Tokens,
+) -> El {
+    let published = published == On::Yes;
+    let preview_path = path.clone();
     let mut actions = row().gap(8.0).mt(12.0).child(button(
         &format!("{key}-preview"),
         "Preview",
         t,
         ButtonKind::Secondary,
-        |_| {},
+        move |s: &mut State| {
+            if !s.dock.seeded
+                && let Some(path) = &preview_path
+            {
+                s.dock.open_file(path.clone());
+            }
+        },
     ));
     if published {
+        let open_url = url.clone();
+        let share_url = url.clone();
         actions = actions
             .child(button(
                 &format!("{key}-open"),
                 "Open in Claude",
                 t,
                 ButtonKind::Secondary,
-                |_| {},
+                move |s: &mut State| {
+                    if !s.dock.seeded
+                        && let Some(url) = &open_url
+                    {
+                        s.dock.artifacts_notice = Some(url.clone());
+                    }
+                },
             ))
             .child(button(
                 &format!("{key}-share"),
                 "Share and versions",
                 t,
                 ButtonKind::Ghost,
-                |_| {},
-            ))
-            .child(button(
-                &format!("{key}-update"),
-                "Ask to update publication",
-                t,
-                ButtonKind::Ghost,
-                |_| {},
+                move |s: &mut State| {
+                    if !s.dock.seeded
+                        && let Some(url) = &share_url
+                    {
+                        s.dock.artifacts_notice = Some(url.clone());
+                    }
+                },
             ));
-    } else {
-        actions = actions.child(button(
-            &format!("{key}-publish"),
-            "Check publishing options",
-            t,
-            ButtonKind::Ghost,
-            |_| {},
-        ));
     }
+    let publish_path = path;
+    actions = actions.child(button(
+        &format!("{key}-{}", if published { "update" } else { "publish" }),
+        if published {
+            "Ask to update publication"
+        } else {
+            "Check publishing options"
+        },
+        t,
+        ButtonKind::Ghost,
+        move |s: &mut State| {
+            if let Some(path) = &publish_path {
+                s.dock.artifact_publish(path.clone(), url.clone());
+            }
+        },
+    ));
     col()
         .key(key.to_owned())
         .mx(12.0)
@@ -1626,7 +3617,7 @@ fn artifact_card(artifact: &Artifact, t: Tokens) -> El {
 }
 
 fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
-    col()
+    let mut pane = col()
         .key("dock-artifacts")
         .grow(1.0)
         .w_full()
@@ -1644,101 +3635,192 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
                     "Refresh",
                     t,
                     ButtonKind::Ghost,
-                    |_| {},
+                    |s: &mut State| s.dock.queue_artifacts(Refresh::Force),
                 )),
-        )
-        .child(
-            col()
-                .px(12.0)
-                .pb(16.0)
-                .gap(8.0)
-                .child(
-                    row()
-                        .h(28.0)
-                        .items_center()
-                        .px(8.0)
-                        .radius(9.0)
-                        .fill(t.wash(0.04))
-                        .child(
-                            text_input(&dock.artifact_path, font(13.0, 400.0))
-                                .key("artifact-path")
-                                .label("Artifact file path")
-                                .color(t.text)
-                                .placeholder("artifacts/dashboard.html", t.dim(0.45))
-                                .on_edit(|s: &mut State| &mut s.dock.artifact_path)
-                                .grow(1.0)
-                                .shrink(),
-                        ),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(button(
-                            "artifact-preview",
-                            "Preview file",
-                            t,
-                            ButtonKind::Secondary,
-                            |_| {},
-                        ))
-                        .child(button(
-                            "artifact-publish",
-                            "Check publishing options",
-                            t,
-                            ButtonKind::Secondary,
-                            |_| {},
-                        )),
-                ),
-        )
-        .child(
-            col()
-                .key("artifacts-list")
-                .w_full()
-                .scroll(ScrollSpec::default())
-                .grow(1.0)
-                .min_h(0.0)
-                .child(artifact_card(
-                    &Artifact {
-                        key: "artifact-41",
-                        title: "Webhook retry dashboard",
-                        status: "Published on Claude",
-                        published: true,
-                    },
-                    t,
-                ))
-                .child(artifact_card(
-                    &Artifact {
-                        key: "artifact-38",
-                        title: "Rollout checklist",
-                        status: "Check Claude’s publication result",
-                        published: false,
-                    },
-                    t,
-                )),
-        )
+        );
+    if !dock.seeded {
+        if let Some(reason) = dock
+            .artifacts
+            .error()
+            .map(str::to_owned)
+            .or_else(|| dock.artifacts_error.clone())
+        {
+            pane = pane.child(error_line(
+                "dock-artifacts-problem",
+                "load the artifacts",
+                &reason,
+                Retry::Artifacts,
+                t,
+            ));
+        }
+        if let Some(notice) = &dock.artifacts_notice {
+            pane = pane.child(
+                label(notice, 12.0, 400.0, t.dim(0.62))
+                    .key("artifacts-notice")
+                    .px(12.0)
+                    .pb(8.0)
+                    .wrap(),
+            );
+        }
+    }
+    pane = pane.child(
+        col()
+            .px(12.0)
+            .pb(16.0)
+            .gap(8.0)
+            .child(
+                row()
+                    .h(28.0)
+                    .items_center()
+                    .px(8.0)
+                    .radius(9.0)
+                    .fill(t.wash(0.04))
+                    .child(
+                        text_input(&dock.artifact_path, font(13.0, 400.0))
+                            .key("artifact-path")
+                            .label("Artifact file path")
+                            .color(t.text)
+                            .placeholder("artifacts/dashboard.html", t.dim(0.45))
+                            .on_edit(|s: &mut State| &mut s.dock.artifact_path)
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(button(
+                        "artifact-preview",
+                        "Preview file",
+                        t,
+                        ButtonKind::Secondary,
+                        |s: &mut State| {
+                            let path = s.dock.artifact_path.text.trim().to_owned();
+                            if !s.dock.seeded && !path.is_empty() {
+                                s.dock.open_file(path);
+                            }
+                        },
+                    ))
+                    .child(button(
+                        "artifact-publish",
+                        "Check publishing options",
+                        t,
+                        ButtonKind::Secondary,
+                        |s: &mut State| {
+                            let path = s.dock.artifact_path.text.clone();
+                            s.dock.artifact_publish(path, None);
+                        },
+                    )),
+            ),
+    );
+    let mut list = col().key("artifacts-list").w_full();
+    if dock.seeded {
+        for artifact in [
+            Artifact {
+                key: "artifact-41",
+                title: "Webhook retry dashboard",
+                status: "Published on Claude",
+                published: true,
+            },
+            Artifact {
+                key: "artifact-38",
+                title: "Rollout checklist",
+                status: "Check Claude\u{2019}s publication result",
+                published: false,
+            },
+        ] {
+            list = list.child(artifact_card(
+                artifact.key,
+                artifact.title,
+                artifact.status,
+                artifact.published.into(),
+                None,
+                None,
+                t,
+            ));
+        }
+    } else if dock.thread_id.is_empty() {
+        list = list.child(
+            label(
+                "Open a thread to see its artifacts.",
+                12.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .px(12.0)
+            .wrap(),
+        );
+    } else {
+        match dock.artifacts.data() {
+            Some(items) if !items.is_empty() => {
+                for item in items {
+                    list = list.child(artifact_card(
+                        &format!("artifact-{}", item.seq),
+                        &item.title,
+                        item.status.label(),
+                        item.url.is_some().into(),
+                        item.path.clone(),
+                        item.url.clone(),
+                        t,
+                    ));
+                }
+                if dock.artifacts_next.is_some() {
+                    list = list.child(row().px(12.0).pt(4.0).pb(12.0).child(button(
+                        "artifacts-older",
+                        if dock.artifacts_busy {
+                            "Loading\u{2026}"
+                        } else {
+                            "Load earlier artifacts"
+                        },
+                        t,
+                        ButtonKind::Ghost,
+                        |s: &mut State| s.dock.artifacts_older(),
+                    )));
+                }
+            }
+            _ => {
+                if dock.artifacts.error().is_none() {
+                    let text = if dock.artifacts.loading() {
+                        "Loading artifacts\u{2026}"
+                    } else {
+                        "Preview a local file or check whether Claude has a publishing tool available."
+                    };
+                    list = list.child(
+                        label(text, 12.0, 400.0, t.dim(0.62))
+                            .key("artifacts-empty")
+                            .px(12.0)
+                            .wrap(),
+                    );
+                }
+            }
+        }
+    }
+    pane.child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 // --- Notes ---------------------------------------------------------
 
-fn note_row(note: &Note, t: Tokens) -> El {
-    let mut title = row().items_center().gap(8.0).child(
-        label(note.title, 14.0, 400.0, t.text)
+fn note_row(id: &str, title: &str, preview: &str, when: &str, checklist: On, t: Tokens) -> El {
+    let checklist = checklist == On::Yes;
+    let mut title_row = row().items_center().gap(8.0).child(
+        label(title, 14.0, 400.0, t.text)
             .grow(1.0)
             .shrink()
             .truncate(),
     );
-    if note.checklist.is_some() {
-        title = title.child(
+    if checklist {
+        title_row = title_row.child(
             row()
                 .items_center()
                 .gap(4.0)
                 .child(el().size(12.0, 12.0).radius(6.0).border(1.5, t.dim(0.45))),
         );
     }
-    title = title.child(label(note.when, 13.0, 400.0, t.dim(0.55)));
+    title_row = title_row.child(label(when, 13.0, 400.0, t.dim(0.55)));
     col()
-        .key(format!("dock-note-{}", note.title))
+        .key(format!("dock-note-{id}"))
         .role("button")
-        .label(note.title)
+        .label(title.to_owned())
         .h(54.0)
         .justify_center()
         .gap(2.0)
@@ -1746,8 +3828,8 @@ fn note_row(note: &Note, t: Tokens) -> El {
         .px(8.0)
         .radius(6.0)
         .hover(t.wash(0.05))
-        .child(title)
-        .child(label(note.preview, 13.0, 400.0, t.dim(0.6)).truncate())
+        .child(title_row)
+        .child(label(preview, 13.0, 400.0, t.dim(0.6)).truncate())
 }
 
 fn notes_section(text: &str, top_pad: f32, t: Tokens) -> El {
@@ -1760,15 +3842,112 @@ fn notes_section(text: &str, top_pad: f32, t: Tokens) -> El {
         .child(label(text, 13.0, 400.0, t.dim(0.58)))
 }
 
-fn notes_pane(dock: &Dock, project: &str, t: Tokens) -> El {
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0))
+}
+
+fn notes_pane(dock: &Dock, t: Tokens) -> El {
+    let project = &dock.project_name;
     let mut list = col().key("dock-notes-list").w_full();
-    list = list.child(notes_section("Pinned", 0.0, t));
-    for note in &PINNED_NOTES {
-        list = list.child(note_row(note, t));
-    }
-    list = list.child(notes_section("Recent", 8.0, t));
-    for note in &RECENT_NOTES {
-        list = list.child(note_row(note, t));
+    if dock.seeded {
+        list = list.child(notes_section("Pinned", 0.0, t));
+        for note in &PINNED_NOTES {
+            list = list.child(note_row(
+                note.title,
+                note.title,
+                note.preview,
+                note.when,
+                note.checklist.is_some().into(),
+                t,
+            ));
+        }
+        list = list.child(notes_section("Recent", 8.0, t));
+        for note in &RECENT_NOTES {
+            list = list.child(note_row(
+                note.title,
+                note.title,
+                note.preview,
+                note.when,
+                note.checklist.is_some().into(),
+                t,
+            ));
+        }
+    } else {
+        match dock.notes.data() {
+            Some(rows) => {
+                let now = now_secs();
+                let own_id = dock.note_saved.as_deref();
+                let in_scope = |note: &NoteRow| {
+                    if dock.project_id.is_empty() {
+                        note.scope == "global"
+                    } else {
+                        note.scope != "global"
+                            && note.project_id.as_deref() == Some(dock.project_id.as_str())
+                    }
+                };
+                let mut pinned: Vec<_> = rows
+                    .iter()
+                    .filter(|note| {
+                        !note.deleted
+                            && Some(note.id.as_str()) != own_id
+                            && note.pinned
+                            && (in_scope(note) || note.scope == "global")
+                    })
+                    .collect();
+                let mut recent: Vec<_> = rows
+                    .iter()
+                    .filter(|note| {
+                        !note.deleted
+                            && Some(note.id.as_str()) != own_id
+                            && !note.pinned
+                            && in_scope(note)
+                    })
+                    .collect();
+                pinned.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                recent.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                pinned.truncate(8);
+                recent.truncate(50usize.saturating_sub(pinned.len()));
+                let row_el = |note: &NoteRow| {
+                    let title = if note.title.trim().is_empty() {
+                        "Untitled note"
+                    } else {
+                        &note.title
+                    };
+                    note_row(
+                        &note.id,
+                        title,
+                        &note.preview,
+                        &relative_time(&note.updated_at, now),
+                        (note.checklist.1 > 0).into(),
+                        t,
+                    )
+                };
+                if !pinned.is_empty() {
+                    list = list.child(notes_section("Pinned", 0.0, t));
+                    for note in pinned {
+                        list = list.child(row_el(note));
+                    }
+                }
+                if !recent.is_empty() {
+                    list = list.child(notes_section("Recent", 8.0, t));
+                    for note in recent {
+                        list = list.child(row_el(note));
+                    }
+                }
+            }
+            None => {
+                if dock.notes.error().is_none() {
+                    list = list.child(
+                        label("Loading notes\u{2026}", 11.0, 400.0, t.dim(0.6))
+                            .key("dock-notes-loading")
+                            .pl(14.0)
+                            .pt(8.0),
+                    );
+                }
+            }
+        }
     }
     list = list.child(row().h(40.0).items_center().justify_center().child(button(
         "dock-all-notes",
@@ -1777,7 +3956,7 @@ fn notes_pane(dock: &Dock, project: &str, t: Tokens) -> El {
         ButtonKind::Ghost,
         |_| {},
     )));
-    col()
+    let mut pane = col()
         .key("dock-notes")
         .grow(1.0)
         .w_full()
@@ -1800,10 +3979,35 @@ fn notes_pane(dock: &Dock, project: &str, t: Tokens) -> El {
                         .shrink()
                         .truncate(),
                 )
-                .child(icon_btn("dock-new-note", &PLUS, t, t.dim(0.68), |_| {})),
+                .child(icon_btn("dock-new-note", &PLUS, t, t.dim(0.68), |s| {
+                    s.dock.note_new();
+                })),
         )
-        .child(notes_section("This thread", 0.0, t))
-        .child(
+        .child(notes_section("This thread", 0.0, t));
+    // A saved thread note paints its preview (v1 swaps in the
+    // note editor); otherwise the autosaving field.
+    let own = if dock.seeded {
+        None
+    } else {
+        dock.notes.data().and_then(|rows| {
+            rows.iter()
+                .find(|note| note.thread_id.as_deref() == Some(dock.thread_id.as_str()))
+        })
+    };
+    pane = match own {
+        Some(note) => pane.child(col().px(8.0).pb(16.0).child(note_row(
+            &note.id,
+            if note.title.trim().is_empty() {
+                "Thread note"
+            } else {
+                &note.title
+            },
+            &note.preview,
+            &relative_time(&note.updated_at, now_secs()),
+            (note.checklist.1 > 0).into(),
+            t,
+        ))),
+        None => pane.child(
             col().px(8.0).pb(16.0).child(
                 col()
                     .h(96.0)
@@ -1823,23 +4027,52 @@ fn notes_pane(dock: &Dock, project: &str, t: Tokens) -> El {
                             .grow(1.0),
                     ),
             ),
-        )
-        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        ),
+    };
+    if !dock.seeded {
+        if dock.note_saving {
+            pane = pane.child(
+                label("Saving\u{2026}", 11.0, 400.0, t.dim(0.45))
+                    .key("dock-note-saving")
+                    .pl(14.0)
+                    .pb(4.0),
+            );
+        }
+        if let Some(reason) = &dock.note_error {
+            pane = pane.child(error_line(
+                "dock-note-problem",
+                "save the note",
+                reason,
+                Retry::Notes,
+                t,
+            ));
+        }
+        if let Some(reason) = dock.notes.error() {
+            pane = pane.child(error_line(
+                "dock-notes-problem",
+                "load the notes",
+                reason,
+                Retry::Notes,
+                t,
+            ));
+        }
+    }
+    pane.child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 // --- dock shell ----------------------------------------------------
 
 /// The dock column: tab strip + active pane, 538 wide, content
 /// fill, left hairline, right card radius (v1 DockShell).
-pub fn view(dock: &Dock, project: &str, t: Tokens) -> El {
+pub fn view(dock: &Dock, t: Tokens) -> El {
     let pane = match dock.active {
-        None => empty_pane(t),
-        Some(Tab::Changes) => changes_pane(dock, project, t),
+        None => empty_pane(dock, t),
+        Some(Tab::Changes) => changes_pane(dock, t),
         Some(Tab::Explorer) => explorer_pane(dock, t),
-        Some(Tab::File) => editor_pane(t),
-        Some(Tab::Links) => links_pane(dock, project, t),
+        Some(Tab::File) => editor_pane(dock, t),
+        Some(Tab::Links) => links_pane(dock, t),
         Some(Tab::Artifacts) => artifacts_pane(dock, t),
-        Some(Tab::Notes) => notes_pane(dock, project, t),
+        Some(Tab::Notes) => notes_pane(dock, t),
     };
     let mut shell = col()
         .key("right-dock")
@@ -1896,8 +4129,190 @@ mod tests {
     fn tree_rows_need_expanded_ancestors() {
         let mut dock = Dock::seeded("files");
         assert!(tree_visible(&dock, "src/payments/webhook.rs", 2));
-        dock.expanded.retain(|p| *p != "src");
+        dock.expanded.retain(|p| p != "src");
         assert!(!tree_visible(&dock, "src/payments/webhook.rs", 2));
         assert!(tree_visible(&dock, "Cargo.toml", 0));
+    }
+
+    fn live_dock() -> Dock {
+        let mut dock = Dock::default();
+        dock.set_context("t1", "p1", "Live", Link::Online);
+        dock.toggle();
+        dock
+    }
+
+    #[test]
+    fn live_panes_queue_fetches_once_and_drop_stale() {
+        use crate::dock_rpc::{ChangesData, DockData, DockFetch, GitRow};
+
+        let mut dock = live_dock();
+        dock.choose(Tab::Changes);
+        dock.choose(Tab::Explorer);
+        dock.choose(Tab::Changes);
+        let pending = dock.take_pending();
+        assert_eq!(
+            pending,
+            vec![
+                DockFetch::Changes {
+                    thread_id: "t1".into(),
+                    source: DiffSource::Thread,
+                },
+                DockFetch::Tree {
+                    project_id: "p1".into(),
+                    path: String::new(),
+                },
+            ],
+            "one fetch per pane, deduped on re-choose"
+        );
+        // A settle for another thread is stale and dropped.
+        let stale = DockFetch::Changes {
+            thread_id: "other".into(),
+            source: DiffSource::Thread,
+        };
+        dock.apply(
+            &stale,
+            Ok(DockData::Changes(Box::new(ChangesData {
+                git: Ok(GitRow::default()),
+                files: Ok(Vec::new()),
+                base: None,
+                turns: Vec::new(),
+            }))),
+        );
+        assert!(dock.changes.data().is_none(), "stale settle dropped");
+        // The real settle lands; an error settle keeps data.
+        let fetch = DockFetch::Changes {
+            thread_id: "t1".into(),
+            source: DiffSource::Thread,
+        };
+        dock.apply(
+            &fetch,
+            Ok(DockData::Changes(Box::new(ChangesData {
+                git: Ok(GitRow {
+                    is_git: true,
+                    branch: Some("main".into()),
+                    dirty_files: 2,
+                    ..GitRow::default()
+                }),
+                files: Ok(Vec::new()),
+                base: None,
+                turns: Vec::new(),
+            }))),
+        );
+        assert!(dock.changes.data().is_some());
+        dock.queue_changes(Refresh::Force);
+        assert_eq!(dock.take_pending().len(), 1, "refresh refetches");
+        dock.apply(&fetch, Err("daemon exploded".into()));
+        assert_eq!(dock.changes.error(), Some("daemon exploded"));
+        assert!(dock.changes.data().is_some(), "old rows stay painted");
+    }
+
+    #[test]
+    fn context_switch_resets_and_refetches_open_tabs() {
+        let mut dock = live_dock();
+        dock.choose(Tab::Notes);
+        assert_eq!(dock.take_pending(), vec![DockFetch::Notes]);
+        dock.set_context("t2", "p2", "Other", Link::Online);
+        assert_eq!(dock.thread_id, "t2");
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::Notes],
+            "open tab refetched for the new thread"
+        );
+        // Reconnect refetches; a steady context does not.
+        dock.set_context("t2", "p2", "Other", Link::Offline);
+        assert!(dock.take_pending().is_empty());
+        dock.set_context("t2", "p2", "Other", Link::Online);
+        assert_eq!(dock.take_pending(), vec![DockFetch::Notes]);
+        dock.set_context("t2", "p2", "Other", Link::Online);
+        assert!(dock.take_pending().is_empty());
+    }
+
+    #[test]
+    fn commit_source_waits_for_history_then_diffs_head() {
+        use crate::dock_rpc::{CommitRow, DockData};
+
+        let mut dock = live_dock();
+        dock.choose(Tab::Changes);
+        dock.take_pending();
+        dock.pick_source(Source::Commit);
+        let pending = dock.take_pending();
+        assert_eq!(pending.len(), 1, "history first, no blind diff");
+        assert!(matches!(pending[0], DockFetch::History { .. }));
+        let fetch = pending[0].clone();
+        dock.apply(
+            &fetch,
+            Ok(DockData::History {
+                commits: vec![CommitRow {
+                    hash: "a41f9c2e".into(),
+                    author: "Grope".into(),
+                    date: "2026-12-09T08:42:00Z".into(),
+                    subject: "Retry".into(),
+                    parents: vec!["9f31c2a".into()],
+                    refs: vec!["main".into()],
+                    is_head: true,
+                    message: String::new(),
+                }],
+                has_more: false,
+            }),
+        );
+        assert_eq!(dock.commit_hash.as_deref(), Some("a41f9c2e"));
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::Changes {
+                thread_id: "t1".into(),
+                source: DiffSource::Commit {
+                    commit: "a41f9c2e".into(),
+                },
+            }],
+            "newest commit diffed once history lands"
+        );
+    }
+
+    #[test]
+    fn note_autosave_debounces_and_tree_expand_fetches() {
+        let mut dock = live_dock();
+        dock.choose(Tab::Notes);
+        dock.take_pending();
+        dock.note = TextEdit::new("remember this");
+        assert!(!dock.tick(10.0), "typing starts the debounce");
+        assert!(!dock.tick(10.4), "still inside 500ms");
+        assert!(dock.tick(10.6), "autosave fires after the pause");
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::NoteSave {
+                thread_id: "t1".into(),
+                body: "remember this".into(),
+            }]
+        );
+        assert!(dock.note_saving);
+        dock.tree_press("src".into(), On::Yes);
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::Tree {
+                project_id: "p1".into(),
+                path: "src".into(),
+            }],
+            "expanding a folder lists it"
+        );
+        dock.tree_press("src/lib.rs".into(), On::No);
+        assert_eq!(dock.active, Some(Tab::File));
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::File {
+                project_id: "p1".into(),
+                path: "src/lib.rs".into(),
+            }],
+            "opening a file reads it"
+        );
+    }
+
+    #[test]
+    fn seeded_dock_never_fetches() {
+        let mut dock = Dock::seeded("changes");
+        dock.set_context("t1", "p1", "Live", Link::Online);
+        dock.choose(Tab::Notes);
+        dock.tick(100.0);
+        assert!(dock.take_pending().is_empty());
+        assert_eq!(dock.project_name, "Alpha Service");
     }
 }

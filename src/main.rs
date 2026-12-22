@@ -40,6 +40,7 @@
 mod bundle;
 mod daemon;
 mod dock;
+mod dock_rpc;
 mod projects;
 mod settings;
 mod transcript;
@@ -1214,6 +1215,15 @@ impl State {
                     // the running turn settles, v1).
                     self.send_error = None;
                 }
+            }
+            daemon::Event::Dock { fetch, result } => {
+                self.dock.apply(&fetch, result);
+            }
+            daemon::Event::WorkspaceChanged { thread_id } => {
+                self.dock.refresh_workspace(&thread_id);
+            }
+            daemon::Event::NotesChanged => {
+                self.dock.refresh_notes();
             }
             daemon::Event::UploadSettled { key, result } => {
                 if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
@@ -2954,7 +2964,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     } else {
         card = card.child(sidebar(s, t)).child(content(s, t));
         if s.dock.open {
-            card = card.child(dock::view(&s.dock, "Alpha Service", t));
+            card = card.child(dock::view(&s.dock, t));
         }
     }
     // Popovers overlay the whole window (picker covers the
@@ -2989,16 +2999,78 @@ fn setup(s: &mut State, waker: rune::Waker) {
 /// Drains daemon-client events into state before each frame;
 /// drives the 400ms spinner delay + rotation while a connect
 /// or reconnect attempt is in flight.
+/// Dock context from the selection: (thread, project, name).
+/// Free chats and the new-chat surface have no project: the
+/// Notes pane reads Global, project panes show their empty
+/// state, thread panes still read by thread id.
+fn dock_context(s: &State) -> (String, String, String) {
+    if s.new_chat {
+        return (String::new(), String::new(), "Global".into());
+    }
+    let mut index = 0;
+    for project in &s.projects {
+        for thread in &project.threads {
+            if index == s.selected {
+                return (thread.id.clone(), project.id.clone(), project.name.clone());
+            }
+            index += 1;
+        }
+    }
+    for thread in &s.recents {
+        if index == s.selected {
+            return (thread.id.clone(), String::new(), "Global".into());
+        }
+        index += 1;
+    }
+    (String::new(), String::new(), "Global".into())
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "spinner angle in [0, TAU); f32 paint precision is enough"
 )]
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    // Dock first: context switches and debounced inputs queue
+    // fetches even before the client exists (seeded scenes
+    // no-op inside the dock).
+    let (thread_id, project_id, project_name) = dock_context(s);
+    let connected = if matches!(s.conn, daemon::Conn::Connected) {
+        dock::Link::Online
+    } else {
+        dock::Link::Offline
+    };
+    let mut changed = s
+        .dock
+        .set_context(&thread_id, &project_id, &project_name, connected);
+    changed |= s.dock.tick(now);
+    if s.dock.needs_tick() {
+        tx.request_poll();
+    }
+    if s.client.is_some() {
+        for fetch in s.dock.take_pending() {
+            let sent = s.client.as_ref().is_some_and(|client| {
+                client
+                    .commands
+                    .send(daemon::Command::Dock(Box::new(fetch.clone())))
+                    .is_ok()
+            });
+            if !sent {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                s.dock
+                    .apply(&fetch, Err("daemon client stopped".to_owned()));
+                changed = true;
+                break;
+            }
+        }
+    }
     let events: Vec<daemon::Event> = match &s.client {
         Some(client) => std::iter::from_fn(|| client.events.try_recv().ok()).collect(),
-        None => return false,
+        None => return changed,
     };
-    let mut changed = !events.is_empty();
+    changed |= !events.is_empty();
     for event in events {
         s.apply(event);
     }
