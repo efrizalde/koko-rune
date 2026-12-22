@@ -1160,6 +1160,45 @@ impl Rest {
         ]);
     }
 
+    /// Seeded find page for the find scene: the two
+    /// `threads.find` hits the r5 fakedaemon seed serves
+    /// v1 for `compare-and-swap` (xtask `seed_r5`), so the
+    /// scene paints the ref rows instead of folding the
+    /// seeded transcript (three local matches, no dates).
+    /// Scene-only, like `seed_scene`; editing the query
+    /// drops back to the local fold.
+    pub fn seed_find(&mut self) {
+        let hit = |seq: i64, snippet: &str, at: &str| FindHit {
+            seq,
+            part: "message".to_owned(),
+            snippet: snippet.to_owned(),
+            role: Some("assistant".to_owned()),
+            at: Some(at.to_owned()),
+        };
+        self.find = Load::Ready(FindPage {
+            hits: vec![
+                hit(
+                    41,
+                    "Make order apply a compare-and-swap on the row version",
+                    "2026-12-09T09:14:00Z",
+                ),
+                hit(
+                    43,
+                    "the compare-and-swap is what makes the retry safe",
+                    "2026-12-09T09:15:00Z",
+                ),
+            ],
+            truncated: false,
+            total: Some(2),
+        });
+        self.find_key = Some((
+            self.find_thread.clone(),
+            "compare-and-swap".to_owned(),
+            String::new(),
+            String::new(),
+        ));
+    }
+
     /// Queues a list re-read (Try again / problem retry),
     /// deduped while one is already queued or out. A failed
     /// first load keeps its error until the answer lands, so
@@ -1499,9 +1538,12 @@ fn icon_btn(
     glyph: &'static Icon,
     name: &str,
     t: Tokens,
+    color: Color,
+    disc: Option<Color>,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    el().key(key.to_owned())
+    let btn = el()
+        .key(key.to_owned())
         .role("button")
         .label(name.to_owned())
         .size(24.0, 24.0)
@@ -1509,8 +1551,18 @@ fn icon_btn(
         .center()
         .hover(t.wash(0.05))
         .press_fill(t.wash(0.08))
-        .on_press(on_press)
-        .child(icon(glyph, 15.0).color(t.dim(0.75)))
+        .on_press(on_press);
+    match disc {
+        // v1 find close: white glyph on a pink disc.
+        Some(fill) => btn.child(
+            el().size(19.0, 19.0)
+                .radius(9.5)
+                .center()
+                .fill(fill)
+                .child(icon(glyph, 11.0).color(color)),
+        ),
+        None => btn.child(icon(glyph, 15.0).color(color)),
+    }
 }
 
 /// Keyboard cap (v1 kit Kbd): 18 tall, radius 5, 11px.
@@ -2465,7 +2517,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
                 to.clone(),
             ))
     });
-    let page = if live && searched_current {
+    // A settled page for the current criteria paints live
+    // or seeded (the find scene seeds the r5 page); stale
+    // criteria never paint it.
+    let page = if searched_current {
         s.rest.find.data()
     } else {
         None
@@ -2529,7 +2584,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
             let invalid = !edit.text.is_empty() && find_day(&edit.text).is_none();
             row()
                 .key(key.to_owned())
-                .w(104.0)
+                .w(112.0)
                 .h(26.0)
                 .items_center()
                 .px(8.0)
@@ -2552,8 +2607,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
         .key("thread-find-bar")
         .w(440.0)
         .gap(4.0)
-        .pt(4.0)
-        .pb(4.0)
+        .pt(6.0)
+        .pb(6.0)
         .pl(6.0)
         .pr(4.0)
         .radius(12.0)
@@ -2574,7 +2629,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         .px(8.0)
                         .radius(8.0)
                         .fill(t.popover_field)
-                        .child(icon(&SEARCH, 14.0).color(t.dim(0.55)))
+                        .child(icon(&SEARCH, 14.0).color(hue(0x00E8_8A2B)))
                         .child(
                             text_input(&s.rest.find_query, font(13.5, 400.0))
                                 .single_line()
@@ -2589,7 +2644,23 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 })
                                 .grow(1.0)
                                 .shrink(),
-                        ),
+                        )
+                        .child(if s.rest.find_query.text.is_empty() {
+                            el().size(0.0, 0.0)
+                        } else {
+                            el().key("thread-find-clear")
+                                .role("button")
+                                .label("Clear find query")
+                                .size(16.0, 16.0)
+                                .radius(8.0)
+                                .center()
+                                .fill(hue(0x00FF_5D78))
+                                .on_press(|s: &mut State| {
+                                    s.rest.find_query = TextEdit::default();
+                                    s.rest.find_index = 0;
+                                })
+                                .child(icon(&X, 9.0).color(Color::WHITE))
+                        }),
                 )
                 .child(
                     label(&count, 12.0, 400.0, if failed { t.red } else { t.dim(0.6) })
@@ -2603,6 +2674,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     &CHEV_U,
                     "Previous match",
                     t,
+                    hue(0x0070_B8F3),
+                    None,
                     |s: &mut State| {
                         let local = find_hits(s).len();
                         s.rest.step_find(Step::Prev, local);
@@ -2613,6 +2686,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     &CHEV_D,
                     "Next match",
                     t,
+                    hue(0x0070_B8F3),
+                    None,
                     |s: &mut State| {
                         let local = find_hits(s).len();
                         s.rest.step_find(Step::Next, local);
@@ -2623,6 +2698,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     &X,
                     "Close find",
                     t,
+                    Color::WHITE,
+                    Some(hue(0x00FC_7E92)),
                     |s: &mut State| s.rest.close_find(),
                 )),
         )
@@ -2665,12 +2742,12 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     .key(format!("thread-find-result-{i}"))
                     .role("button")
                     .label(format!("{}: {}", hit.role, hit.snippet))
-                    .gap(1.0)
-                    .py(5.0)
+                    .gap(2.0)
+                    .py(7.0)
                     .px(8.0)
                     .radius(8.0)
                     .fill(if active {
-                        t.wash(0.07)
+                        t.wash(0.035)
                     } else {
                         Color::TRANSPARENT
                     })
@@ -2681,10 +2758,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     .child(
                         row()
                             .gap(6.0)
-                            .child(label(&hit.role, 11.0, 500.0, t.dim(0.65)))
-                            .child(label(&hit.when, 11.0, 400.0, t.dim(0.45))),
+                            .child(label(&hit.role, 11.5, 500.0, t.dim(0.65)))
+                            .child(label(&hit.when, 11.5, 400.0, t.dim(0.45))),
                     )
-                    .child(label(&hit.snippet, 12.0, 400.0, t.text).truncate()),
+                    .child(label(&hit.snippet, 12.5, 400.0, t.text).truncate()),
             );
         }
         if more_shown || more_loaded {
@@ -3857,6 +3934,8 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             &PLUS,
             "New terminal",
             t,
+            t.dim(0.75),
+            None,
             |s: &mut State| s.rest.term.create(),
         ))
         .child(el().grow(1.0))
@@ -3865,6 +3944,8 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             &HISTORY,
             "Command history",
             t,
+            t.dim(0.75),
+            None,
             |s: &mut State| {
                 s.rest.term_history_open = !s.rest.term_history_open;
                 if s.rest.term_history_open {
@@ -3877,6 +3958,8 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             &X,
             "Close terminal",
             t,
+            t.dim(0.75),
+            None,
             |s: &mut State| {
                 if !s.rest.term.close_active() {
                     s.rest.terminal_open = false;
@@ -4071,6 +4154,8 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
                     &PLUS,
                     "New task",
                     t,
+                    t.dim(0.75),
+                    None,
                     |s: &mut State| {
                         s.rest.task_quick_open = true;
                         s.rest.task_open = None;
@@ -4086,7 +4171,7 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
                     .px(8.0)
                     .radius(8.0)
                     .fill(t.wash(0.045))
-                    .child(icon(&SEARCH, 14.0).color(t.dim(0.55)))
+                    .child(icon(&SEARCH, 14.0).color(hue(0x00E8_8A2B)))
                     .child(
                         text_input(&s.rest.task_query, font(13.0, 400.0))
                             .single_line()
@@ -5284,6 +5369,26 @@ pub fn commit_rename(s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_find_page_matches_r5_ref_rows() {
+        let mut rest = Rest {
+            find_query: TextEdit::new("compare-and-swap"),
+            ..Rest::default()
+        };
+        rest.seed_find();
+        let page = rest.find.data().expect("seeded page settled");
+        assert_eq!(page.total, Some(2));
+        assert_eq!(page.hits.len(), 2);
+        assert_eq!(page.hits[0].when_label(), "Dec 9, 2026");
+        assert!(page.hits[1].snippet.contains("retry safe"));
+        // Keyed to the seeded criteria, so the bar paints it;
+        // an edited query no longer matches the key.
+        assert_eq!(
+            rest.find_key.as_ref().map(|key| key.1.as_str()),
+            Some("compare-and-swap")
+        );
+    }
 
     #[test]
     fn seeded_tasks_cover_v1_status_order() {

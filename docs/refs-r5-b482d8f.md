@@ -83,9 +83,9 @@ network.status shape), reviewed by eye, filed in
 
 | Scene | light | dark |
 | --- | ---: | ---: |
-| projects | 88.98 | 86.76 |
-| palette | 91.85 | 92.92 |
-| find | 87.59 | 87.57 |
+| projects | 91.52 | 91.53 |
+| palette | 92.04 | 93.15 |
+| find | 91.21 | 91.38 |
 | onboarding | 92.85 | 92.88 |
 | machines | 64.48 | 64.75 |
 | terminal | 91.91 | 91.98 |
@@ -103,5 +103,22 @@ glyphs vs v1's multicolour ones are the main tell).
 Machines is structurally mismatched: v1 is Settings >
 Machines network-off (Tailscale-missing card + turn-on),
 the Rune scene paints its own machines page. Find/projects
-sit in the high 80s with the seeded transcript/sidebar
-differences. Machines is the top rest cause.
+sat in the high 80s at capture; the find/projects parity
+lane (feat/find-projects-parity) closed them to
+91.21/91.38 and 91.52/91.53 — both scenes now seed the
+Transcript-fixture background (Palette slice framing:
+previous edited-card rows 1..4, then the last turn), the
+add-project menu anchors at the sidebar button (276,202)
+with the open-state button fill, and the find scene seeds
+the same two `threads.find` hits the r5 fakedaemon serves
+v1 (dated Dec 9, 2026) instead of folding the transcript
+(three undated local matches); find bar gains the v1
+clear-query disc, blue chevrons, pink close disc, wider
+date fields and taller result rows. Judged v1-like side
+by side; remaining tells are single-colour glyphs and
+text AA in the sidebar/transcript, which cap both
+surfaces near 91.5. The shared edited-card geometry
+(45px rows, 54 header, ring file glyph) also lifted
+palette to 92.04/93.15 and dock-changes 89.75 -> 89.86,
+transcript rich-bottom unchanged at 91.56. Machines is
+the top rest cause.

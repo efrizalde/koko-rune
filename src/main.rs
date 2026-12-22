@@ -2103,19 +2103,26 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 Color::TRANSPARENT
             }),
         )
-        .child(press_button(
-            "add-project",
-            &FOLDER,
-            t,
-            hue(0x00D9_9A2B),
-            |s: &mut State| {
-                s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Add {
-                    projects::Menu::None
-                } else {
-                    projects::Menu::Add
-                };
-            },
-        ));
+        .child(
+            press_button(
+                "add-project",
+                &FOLDER,
+                t,
+                hue(0x00D9_9A2B),
+                |s: &mut State| {
+                    s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Add {
+                        projects::Menu::None
+                    } else {
+                        projects::Menu::Add
+                    };
+                },
+            )
+            .fill(if ui.menu == projects::Menu::Add {
+                t.wash(0.06)
+            } else {
+                Color::TRANSPARENT
+            }),
+        );
 
     let list = if ui.view == projects::View::Activity {
         projects::activity_list(s, t)
@@ -3592,6 +3599,18 @@ fn seed_dock(s: &mut State, mode: Mode, scene: &'static str) {
     s.dock = dock::Dock::seeded(scene);
 }
 
+/// Seeded add-project menu scene: the two-row menu over
+/// the Transcript parity fixture background (r5 ref:
+/// bottom-anchored tail, previous card rows 1..4).
+fn seed_add_menu(s: &mut State, mode: Mode) {
+    seed_transcript(s, mode, transcript::Slice::Tail);
+    s.slice = transcript::Slice::Palette;
+    if let Some(last) = s.transcript.last_mut() {
+        last.edited_card = true;
+    }
+    s.projects_ui.menu = projects::Menu::Add;
+}
+
 /// Seeded R3 scenes: 0 filter menu (Pinned), 1 Activity view,
 /// 2 search palette, 3 create dialog with a typed folder path.
 fn seed_projects(s: &mut State, mode: Mode, which: u8) {
@@ -3661,10 +3680,18 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
             s.rest.palette_open = true;
         }
         1 => {
+            // Find ref background: same bottom-anchored
+            // tail as the palette/projects refs (previous
+            // card rows 1..4, then the last turn whole).
             seed_transcript(s, mode, transcript::Slice::Tail);
             s.rest.seed_scene();
+            s.slice = transcript::Slice::Palette;
+            if let Some(last) = s.transcript.last_mut() {
+                last.edited_card = true;
+            }
             s.rest.find_open = true;
             s.rest.find_query = TextEdit::new("compare-and-swap");
+            s.rest.seed_find();
         }
         2 => s.rest.onboard = Some(0),
         3 => s.rest.onboard = Some(1),
@@ -3844,17 +3871,9 @@ fn main() {
             ("dock-notes-dark", |s: &mut State| {
                 seed_dock(s, Mode::Dark, "notes")
             }),
-            ("projects", |s: &mut State| {
-                s.mode = Mode::Light;
-                s.selected = SELECTED;
-                s.conn = daemon::Conn::Connected;
-                s.projects_ui.menu = projects::Menu::Add;
-            }),
+            ("projects", |s: &mut State| seed_add_menu(s, Mode::Light)),
             ("projects-dark", |s: &mut State| {
-                s.mode = Mode::Dark;
-                s.selected = SELECTED;
-                s.conn = daemon::Conn::Connected;
-                s.projects_ui.menu = projects::Menu::Add;
+                seed_add_menu(s, Mode::Dark)
             }),
             ("projects-filter", |s: &mut State| {
                 seed_projects(s, Mode::Light, 0)

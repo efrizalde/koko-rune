@@ -762,7 +762,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
     if header {
         card = card.child(
             row()
-                .h(52.0)
+                .h(54.0)
                 .items_center()
                 .gap(8.0)
                 .pl(14.0)
@@ -795,7 +795,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
     }
     for (wide_name, narrow_name, adds, dels, generated) in &FILES[rows] {
         let mut row_ = row()
-            .h(44.0)
+            .h(45.0)
             .items_center()
             .gap(8.0)
             .pl(12.0)
@@ -805,7 +805,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             .child(
                 el().size(16.0, 16.0)
                     .radius(8.0)
-                    .fill(hue(0x00C9_6A45).alpha(0.35))
+                    .fill(hue(0x00C9_6A45).alpha(0.0))
                     .border(1.4, hue(0x00C9_6A45).alpha(0.8)),
             );
         if wide {
@@ -905,7 +905,16 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
         col_el = col_el.child(el().h(14.0)).child(work_fold(turn, idx, t));
     }
     let blocks = parse_blocks(&turn.assistant);
-    let body_pt = if !turn.user.is_empty() { 38.0 } else { 16.0 };
+    // Palette-slice framing (find/projects/palette refs):
+    // the last turn sits 3 lower than the rich-bottom tail
+    // pitch; other slices keep the tuned 38.
+    let body_pt = if turn.user.is_empty() {
+        16.0
+    } else if s.slice == Slice::Palette {
+        41.0
+    } else {
+        38.0
+    };
     let mut body = col().key(format!("assistant-{idx}")).gap(14.0).pt(body_pt);
     for block in &blocks {
         body = body.child(block_el(block, t));
@@ -918,7 +927,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     }
     if !turn.at.is_empty() {
         col_el = col_el
-            .child(el().h(2.0))
+            .child(el().h(if s.slice == Slice::Palette { 6.0 } else { 2.0 }))
             .child(footer(&turn.at, t, &format!("footer-{idx}")));
     }
     col_el
@@ -990,11 +999,11 @@ pub fn view(s: &State, t: Tokens) -> El {
             // Palette ref: previous card rows 1..4 at the
             // top, its footer, then the last turn whole.
             column = column
-                .child(el().h(19.0))
+                .child(el().h(14.0))
                 .child(edited_card(t, 1..4, Slice::Palette))
-                .child(el().h(2.0))
+                .child(el().h(8.0))
                 .child(footer("9:15 AM", t, "footer-palette-prev"))
-                .child(el().h(20.0));
+                .child(el().h(14.0));
             if let Some(turn) = s.transcript.last() {
                 column = column.child(turn_el(turn, 4, s, t));
             }

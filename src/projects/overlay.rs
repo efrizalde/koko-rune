@@ -167,7 +167,7 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
         .key(key.to_owned())
         .role("button")
         .label(name.to_owned())
-        .min_h(52.0)
+        .min_h(48.0)
         .items_start()
         .gap(8.0)
         .px(8.0)
@@ -183,14 +183,14 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
                 ..Create::default()
             });
         })
-        .child(icon(glyph, 16.0).color(t.dim(0.8)).mt(2.0))
+        .child(icon(glyph, 16.0).color(hue(0x00D9_9A2B)).mt(2.0))
         .child(
             col()
                 .grow(1.0)
                 .shrink()
                 .gap(1.0)
                 .child(label(name, 14.0, 400.0, t.text).truncate())
-                .child(label(desc, 12.0, 400.0, t.dim(0.6)).wrap()),
+                .child(label(desc, 12.0, 400.0, t.dim(0.5)).wrap()),
         )
 }
 
@@ -199,7 +199,7 @@ fn add_menu(t: Tokens) -> El {
         .child(add_item(
             "add-repository",
             &FOLDER,
-            "Repository…",
+            "Repository...",
             "One folder, usually one git repository.",
             Kind::Repository,
             t,
@@ -207,12 +207,12 @@ fn add_menu(t: Tokens) -> El {
         .child(add_item(
             "add-group",
             &FOLDERS,
-            "Group of repositories…",
+            "Group of repositories...",
             "A parent folder with several git repositories inside. Agents see all of them.",
             Kind::Group,
             t,
         ))
-        .absolute(12.0, 201.0)
+        .absolute(276.0, 202.0)
 }
 
 fn field(
