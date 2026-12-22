@@ -29,3 +29,11 @@
   placeholder/kindergarten UI shipped as progress. Parity snaps
   judged visually side-by-side vs v1 refs, not just %; if it
   looks off, it is off. Look at the snap image before claiming.
+- Language boundary: app (`src/`) and parity tooling
+  (`xtask/`, dev-only) are Rust; no Python anywhere. The
+  only JS/TS in the repo is `tools/refs/` — the v1 capture
+  harness that drives v1's gpuix automation API to record
+  reference snaps; never app code, never shipped (CI gates
+  JS/TS outside `tools/refs/` and script files in the
+  Windows zips). Parity: `cargo run -p xtask -- compare|
+  side-by-side|fakedaemon|manifest-*`.

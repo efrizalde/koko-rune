@@ -1,0 +1,38 @@
+# tools/refs — v1 reference capture harness (not app code)
+
+The only JS/TS in this repo lives here, on purpose and in
+isolation. It is **not** part of the koko-rune app, is never
+built into or shipped with the Windows exe/installer (CI
+gates both), and exists for one reason: recording the v1
+judge.
+
+koko v1 (`efrizalde/koko` b482d8f) is a TypeScript/gpuix
+app. Its automation API (`@gpuix/react/automation`) is
+TypeScript and only resolves inside the v1 checkout, so the
+drivers that launch v1, seed it, click through a scene and
+screenshot it at 1280×820 have to be TS run by bun inside
+that tree:
+
+- `capture-sidebar.ts` / `capture-r2.ts` — automation
+  drivers, copied into the v1 checkout by the shell scripts.
+- `capture-v1-sidebar.sh` / `capture-v1-r2.sh` — clone v1 at
+  the pinned rev, build its fork addon, start the seeded
+  daemon, capture under Xvfb, verify + write manifests.
+
+Everything else in the parity loop is Rust (`xtask/`,
+dev-only, also never shipped):
+
+- `cargo run -p xtask -- fakedaemon [port] [profile]` —
+  seeded fake kokod the captures run against.
+- `cargo run -p xtask -- compare REF NEW [--region=X0,Y0,X1,Y1]`
+  — Δ8/255 parity score.
+- `cargo run -p xtask -- side-by-side REF_L REF_D NEW_L NEW_D OUT.png`
+  — visual judging sheet.
+- `cargo run -p xtask -- manifest-sidebar|manifest-r2 ...` —
+  PNG verification + `manifest.json` for a capture.
+
+Method, seeds and judging bars: `docs/refs-b482d8f.md`,
+`docs/refs-r2-b482d8f.md`. CI enforces the boundary: no
+JS/TS outside this directory, no Python anywhere, and the
+shipped Windows zips contain only `koko.exe` /
+`koko-setup.exe`.

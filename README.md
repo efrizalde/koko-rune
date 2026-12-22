@@ -14,3 +14,8 @@ R2 transcript + composer + model picker merged, parity-gated
 against the v1 b482d8f reference snaps (docs/port-map.md).
 Not release-ready; no device test yet. Windows build is unsigned (SmartScreen may warn: More info → Run anyway)
 and needs `kokod` running for data (or `KOKO_URL` + `KOKO_TOKEN`).
+
+The app and all parity tooling (`xtask/`) are Rust. The
+only JS/TS in the repo is `tools/refs/`, the isolated
+harness that drives v1 (a TypeScript/gpuix app) to record
+reference snaps — never shipped; see `tools/refs/README.md`.

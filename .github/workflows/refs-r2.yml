@@ -9,7 +9,8 @@ on:
   push:
     branches: [feat/refs-r2]
     paths:
-      - scripts/refs/**
+      - tools/refs/**
+      - xtask/**
       - .github/workflows/refs-r2.yml
 jobs:
   capture:
@@ -41,7 +42,7 @@ jobs:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
           key: refs-addon-b482d8f-v1
       - name: Capture seeded R2 refs (light + dark)
-        run: bash scripts/refs/capture-v1-r2.sh "$GITHUB_WORKSPACE/refs-out"
+        run: bash tools/refs/capture-v1-r2.sh "$GITHUB_WORKSPACE/refs-out"
       # actions/cache's post-save is skipped on job failure;
       # save the built addon explicitly so a failed capture
       # still leaves the next run a warm cache.

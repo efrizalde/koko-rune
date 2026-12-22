@@ -1,0 +1,20 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Parity tooling for koko-rune (compare, side-by-side, seeded fakedaemon, ref manifests). Dev-only, never shipped."
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+png = "0.18"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha1 = "0.10"
+
+[lints]
+workspace = true
