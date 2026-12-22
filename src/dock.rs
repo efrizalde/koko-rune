@@ -984,11 +984,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
                 .pl(4.0)
                 .pr(8.0)
                 .radius(6.0)
-                .fill(if selected {
-                    t.wash(0.045)
-                } else {
-                    Color::TRANSPARENT
-                })
+                .fill(Color::TRANSPARENT)
                 .hover(t.wash(0.08))
                 .on_press(move |s: &mut State| s.dock.commit = i)
                 .child(lane)
@@ -1070,7 +1066,7 @@ fn changes_pane(dock: &Dock, project: &str, t: Tokens) -> El {
     let env = col()
         .key("dock-environment")
         .w_full()
-        .gap(2.0)
+        .gap(1.0)
         .padding(6.0)
         .child(section_label("Environment", 14.0, t))
         .child(env_row("env-project", &LAPTOP, project, Some("Local"), t))
@@ -1316,7 +1312,9 @@ fn highlight(line: &str) -> Vec<Span> {
             };
             let word = &line[pos..end];
             let next = line[end..].trim_start();
-            if KEYWORDS.contains(&word) {
+            if word == "self" || word == "Self" {
+                spans.push(Span::new(pos, end).color(hue(0x00E3_6235)));
+            } else if KEYWORDS.contains(&word) {
                 spans.push(Span::new(pos, end).color(hue(0x00D7_3A49)));
             } else if next.starts_with('(') {
                 spans.push(Span::new(pos, end).color(hue(0x006F_42C1)));
