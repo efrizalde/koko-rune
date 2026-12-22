@@ -43,6 +43,7 @@ mod dock;
 mod dock_rpc;
 mod projects;
 mod rest;
+mod search_rpc;
 mod settings;
 mod transcript;
 
@@ -1246,6 +1247,9 @@ impl State {
             daemon::Event::Dock { fetch, result } => {
                 self.dock.apply(&fetch, result);
             }
+            daemon::Event::Search { fetch, result } => {
+                self.rest.apply(&fetch, result);
+            }
             daemon::Event::WorkspaceChanged { thread_id } => {
                 self.dock.refresh_workspace(&thread_id);
             }
@@ -1978,7 +1982,11 @@ fn sidebar(s: &State, t: Tokens) -> El {
             hue(0x00B4_7A2B),
             |s: &mut State| {
                 // v1 sidebar search opens the command palette.
-                s.rest.palette_open = !s.rest.palette_open;
+                if s.rest.palette_open {
+                    s.rest.close_palette();
+                } else {
+                    s.rest.open_palette();
+                }
                 s.projects_ui.menu = projects::Menu::None;
             },
         ))
@@ -3127,6 +3135,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(t.frame)
+        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, _| rest::key(s, ev))
         .child(titlebar(s, t))
         .child(row().grow(1.0).w_full().child(rail(s, t)).child(card));
     if s.picker_open {
@@ -3202,6 +3211,38 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= s.dock.tick(now);
     if s.dock.needs_tick() {
         tx.request_poll();
+    }
+    // Search surfaces: debounced palette/find fetches queue
+    // only with a client (seeded scenes never fetch).
+    let live = if s.client.is_some() {
+        dock::Link::Online
+    } else {
+        dock::Link::Offline
+    };
+    let find_thread = current_thread_id(s);
+    changed |= s.rest.tick(now, live, &find_thread);
+    if s.rest.needs_tick(live) {
+        tx.request_poll();
+    }
+    if s.client.is_some() {
+        for fetch in s.rest.take_pending() {
+            let sent = s.client.as_ref().is_some_and(|client| {
+                client
+                    .commands
+                    .send(daemon::Command::Search(Box::new(fetch.clone())))
+                    .is_ok()
+            });
+            if !sent {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                s.rest
+                    .apply(&fetch, Err("daemon client stopped".to_owned()));
+                changed = true;
+                break;
+            }
+        }
     }
     if s.client.is_some() {
         for fetch in s.dock.take_pending() {

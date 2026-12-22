@@ -96,16 +96,17 @@ geometry in `src/rest.rs`'s header).
 - v1 reference captures for these surfaces (tools/refs
   harness like refs-dock: palette/find/onboarding/tasks/
   terminal/dialog testids exist in v1) before any Δ8.
-- Daemon wiring: palette archived/message search
-  (`threads.search`), find whole-history, tasks CRUD +
-  run, terminals PTY subscribe/input, machines network/
-  pairing, onboarding gate (empty env + completed
-  marker) and project discovery scan, settings Machines
-  pane depth (this page is the surface; the settings tab
-  still shows generic rows).
-- Keyboard entry: ⌘K palette, ⌘F/⌘G find, F2 rename,
-  palette ↑↓/Enter, tasks j/k/c/s/p — Rune key handling
-  is not wired in this app yet.
+- Daemon wiring: tasks CRUD + run, terminals PTY
+  subscribe/input, machines network/pairing, onboarding
+  gate (empty env + completed marker) and project
+  discovery scan, settings Machines pane depth (this
+  page is the surface; the settings tab still shows
+  generic rows). Palette `threads.search` + find
+  `threads.find` landed feat/r5-search
+  (docs/search-r5.md).
+- Keyboard entry: F2 rename, tasks j/k/c/s/p. ⌘K
+  palette, ⌘F/⌘G find, palette ↑↓/Enter/Ctrl+Tab landed
+  feat/r5-search.
 - Notes group in the palette, drag/selection batch bar
   in tasks, terminal VT emulation + agent-CLI menu,
   remaining dialog kinds (account, export, fork, secret,

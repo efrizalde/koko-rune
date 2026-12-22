@@ -35,6 +35,7 @@ use crate::dock_rpc::{
     parse_issues, parse_notes, parse_pulls, parse_search, parse_tree, parse_turns, publish_prompt,
 };
 use crate::rest::{Task, TaskCall, TaskStatus, relative_when, split_criteria};
+use crate::search_rpc::{SearchData, SearchFetch, parse_archived, parse_find};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
@@ -376,6 +377,14 @@ pub enum Event {
         /// Deleted task id, when the event carries one.
         deleted_id: Option<String>,
     },
+    /// A search fetch settled; `fetch` echoes the request
+    /// so the surface can drop stale answers.
+    Search {
+        /// The fetch that settled.
+        fetch: Box<SearchFetch>,
+        /// Parsed payload, or the daemon's error line.
+        result: Result<SearchData, String>,
+    },
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -421,6 +430,8 @@ pub enum Command {
         /// Decision word (`allow_once`/`allow_always`/`deny`).
         decision: String,
     },
+    /// Run one search fetch (`crate::search_rpc`).
+    Search(Box<SearchFetch>),
     /// `schedules.set_enabled` for one schedule.
     SetScheduleEnabled {
         /// Schedule id.
@@ -1130,7 +1141,7 @@ fn run_loop(
                 match commands.recv() {
                     Ok(Command::Reconnect) => backoff.reset(),
                     Ok(Command::OpenThread(id)) => open_thread = Some(id),
-                    Ok(other) => pending.push_back(other),
+                    Ok(other) => push_pending(&mut pending, other),
                     Err(_) => return,
                 }
             }
@@ -1151,7 +1162,7 @@ fn run_loop(
                 match commands.recv_timeout(delay) {
                     Ok(Command::Reconnect) => backoff.reset(),
                     Ok(Command::OpenThread(id)) => open_thread = Some(id),
-                    Ok(other) => pending.push_back(other),
+                    Ok(other) => push_pending(&mut pending, other),
                     Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {}
                 }
@@ -1161,6 +1172,16 @@ fn run_loop(
 }
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+
+/// Queue a command for the next session. A search fetch
+/// supersedes a queued one of the same surface: the older
+/// query could only settle stale.
+fn push_pending(pending: &mut VecDeque<Command>, command: Command) {
+    if let Command::Search(fetch) = &command {
+        pending.retain(|queued| !matches!(queued, Command::Search(old) if old.same_kind(fetch)));
+    }
+    pending.push_back(command);
+}
 
 /// Whether a `providers.list` read bypasses the daemon's
 /// catalog cache (`force_refresh`, v1 picker refresh).
@@ -1199,6 +1220,10 @@ struct Client<'a> {
     /// settle is posted as a connection-lost error instead
     /// of leaving quick-add busy / the page loading forever.
     tasks_in_flight: Option<TaskCall>,
+    /// A search fetch is out; if the session ends first,
+    /// its settle is posted as a connection-lost error
+    /// instead of leaving the surface searching forever.
+    search_in_flight: Option<SearchFetch>,
     next_id: i64,
     events: &'a Sender<Event>,
     commands: &'a Receiver<Command>,
@@ -1235,7 +1260,7 @@ impl Client<'_> {
                     self.open_thread = Some(id);
                     self.transcript_dirty = true;
                 }
-                Ok(other) => self.pending.push_back(other),
+                Ok(other) => push_pending(&mut self.pending, other),
                 Err(TryRecvError::Disconnected) => return Err(End::Shutdown),
                 Err(TryRecvError::Empty) => return Ok(()),
             }
@@ -1596,6 +1621,7 @@ impl Client<'_> {
                 })
             }
             Command::Dock(fetch) => self.run_dock(*fetch),
+            Command::Search(fetch) => self.run_search(*fetch),
             Command::UpdateSettings { settings, base } => {
                 // Saved document replaces the held one; an RPC
                 // error keeps local state (named in the log
@@ -1640,6 +1666,28 @@ impl Client<'_> {
         self.dock_in_flight = None;
         let result = result?;
         self.post(Event::Dock {
+            fetch: Box::new(fetch),
+            result,
+        })
+    }
+
+    /// Runs one search fetch, settling into
+    /// [`Event::Search`]. RPC errors settle as errors (the
+    /// session stands); transport loss ends the session and
+    /// `session` posts the connection-lost settle. A find
+    /// whose days form no range fails as v1's "Check the
+    /// dates" without a call.
+    fn run_search(&mut self, fetch: SearchFetch) -> Result<(), End> {
+        self.search_in_flight = Some(fetch.clone());
+        let result = match fetch.call() {
+            Some((method, params)) => self.call_rpc(method, params)?.map(|value| match &fetch {
+                SearchFetch::Archived { .. } => SearchData::Archived(parse_archived(&value)),
+                SearchFetch::Find { .. } => SearchData::Find(parse_find(&value)),
+            }),
+            None => Err("Check the dates".to_owned()),
+        };
+        self.search_in_flight = None;
+        self.post(Event::Search {
             fetch: Box::new(fetch),
             result,
         })
@@ -2208,6 +2256,7 @@ fn session(
         target_dirty: open_thread.is_some(),
         dock_in_flight: None,
         tasks_in_flight: None,
+        search_in_flight: None,
         next_id: 1,
         events,
         commands,
@@ -2266,6 +2315,16 @@ fn session(
             Event::Dock {
                 fetch: Box::new(fetch),
                 result: Err("connection lost while loading".to_owned()),
+            },
+        );
+    }
+    if let Some(fetch) = client.search_in_flight.take() {
+        let _ = emit(
+            events,
+            waker,
+            Event::Search {
+                fetch: Box::new(fetch),
+                result: Err("connection lost while searching".to_owned()),
             },
         );
     }
@@ -3791,5 +3850,198 @@ mod tests {
         assert_eq!(method, "tasks.items.create");
         assert_eq!(params["scope"], "global");
         assert_eq!(params["project_id"], Value::Null);
+    }
+
+    /// Search fetches against the fake daemon: v1 params
+    /// asserted server-side, archived merge + find page
+    /// parsed, an RPC error settles named with the session
+    /// standing, and a drop mid-find settles
+    /// connection-lost.
+    #[test]
+    fn search_against_fake_daemon() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            loop {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    return;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let params = &req["params"];
+                let result = match req["method"].as_str().unwrap() {
+                    "daemon.info" => json!({"protocol_version": 1, "hostname": "fake"}),
+                    "projects.list" => json!({"projects": []}),
+                    "threads.list" => json!({"threads": [], "head_seq": 0}),
+                    "events.subscribe" => json!({"subscription_id": "s1", "head_seq": 0}),
+                    "providers.list" => json!({"providers": []}),
+                    "settings.get" => json!({}),
+                    "schedules.list" => json!({"schedules": []}),
+                    "threads.search" => {
+                        assert_eq!(
+                            params,
+                            &json!({"all_projects": true, "query": "webhook",
+                                    "include_archived": true,
+                                    "archived_only": true, "limit": 40})
+                        );
+                        json!({"threads": [
+                            {"thread": {"id": "t-old", "project_id": "p1",
+                                        "title": "Webhook retries",
+                                        "status": "archived",
+                                        "updated_at": "2026-12-08T00:00:00Z"},
+                             "snippet": "webhook", "matched_seq": 41,
+                             "matched_item_id": "m1"},
+                            {"thread": {"id": "t-live", "project_id": "p1",
+                                        "title": "Live", "status": "idle",
+                                        "updated_at": "2026-12-09T00:00:00Z"}},
+                        ]})
+                    }
+                    "threads.find" => {
+                        if params["query"] == "drop" {
+                            // Transport dies mid-find, no answer.
+                            return;
+                        }
+                        if params["query"] == "boom" {
+                            let frame = json!({"id": id, "error": {
+                                "code": -32000, "message": "thread not found"}})
+                            .to_string();
+                            ws.send(Message::Text(frame.into())).unwrap();
+                            continue;
+                        }
+                        assert_eq!(
+                            params,
+                            &json!({"thread_id": "t1", "query": "swap",
+                                    "limit": 500,
+                                    "from_at": "2026-12-01T00:00:00.000Z",
+                                    "to_at": "2026-12-10T00:00:00.000Z"})
+                        );
+                        json!({"hits": [
+                                   {"seq": 3, "part": "message",
+                                    "item_id": "m1", "offset": 2,
+                                    "length": 4, "snippet": "a swap b",
+                                    "role": "user",
+                                    "at": "2026-12-09T09:15:00Z"}],
+                               "truncated": true, "total": 41,
+                               "through_seq": 99})
+                    }
+                    other => {
+                        assert_eq!(other, "<known method>", "unexpected method");
+                        json!(null)
+                    }
+                };
+                let frame = json!({"id": id, "result": result}).to_string();
+                ws.send(Message::Text(frame.into())).unwrap();
+            }
+        });
+        let waker: rune::Waker = Arc::new(|| {});
+        let handle = start_at(
+            waker,
+            Some(Endpoint {
+                ws_url: format!("ws://{addr}/ws"),
+                token: "test-token".to_owned(),
+            }),
+        );
+        let next = |handle: &Handle| {
+            handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+        };
+        loop {
+            if matches!(next(&handle), Event::Schedules(_)) {
+                break;
+            }
+        }
+        let search = |handle: &Handle, fetch: SearchFetch| {
+            handle
+                .commands
+                .send(Command::Search(Box::new(fetch)))
+                .unwrap();
+            let Event::Search { result, .. } = next(handle) else {
+                unreachable!("expected search settle");
+            };
+            result
+        };
+        let archived = search(
+            &handle,
+            SearchFetch::Archived {
+                query: "webhook".into(),
+            },
+        )
+        .unwrap();
+        let SearchData::Archived(rows) = archived else {
+            unreachable!("expected archived rows");
+        };
+        assert_eq!(rows.len(), 1, "archived only");
+        assert_eq!(rows[0].id, "t-old");
+        assert_eq!(rows[0].matched_seq, Some(41));
+        let find = search(
+            &handle,
+            SearchFetch::Find {
+                thread_id: "t1".into(),
+                query: "swap".into(),
+                from: "2026-12-01".into(),
+                to: "2026-12-09".into(),
+                offset: 0,
+            },
+        )
+        .unwrap();
+        let SearchData::Find(page) = find else {
+            unreachable!("expected find page");
+        };
+        assert_eq!(page.total, Some(41));
+        assert_eq!(page.hits[0].role_label(), "You");
+        // RPC error settles named; the session stands.
+        let boom = search(
+            &handle,
+            SearchFetch::Find {
+                thread_id: "t1".into(),
+                query: "boom".into(),
+                from: String::new(),
+                to: String::new(),
+                offset: 0,
+            },
+        );
+        assert_eq!(boom.unwrap_err(), "thread not found");
+        // Backwards days fail locally, no daemon call.
+        let dates = search(
+            &handle,
+            SearchFetch::Find {
+                thread_id: "t1".into(),
+                query: "swap".into(),
+                from: "2026-12-09".into(),
+                to: "2026-12-01".into(),
+                offset: 0,
+            },
+        );
+        assert_eq!(dates.unwrap_err(), "Check the dates");
+        // Transport dies mid-find: named loss, then
+        // reconnecting (busy never sticks, success never
+        // faked).
+        let lost = search(
+            &handle,
+            SearchFetch::Find {
+                thread_id: "t1".into(),
+                query: "drop".into(),
+                from: String::new(),
+                to: String::new(),
+                offset: 0,
+            },
+        );
+        assert!(
+            lost.unwrap_err().contains("connection lost"),
+            "mid-find drop settles as lost"
+        );
+        assert!(
+            matches!(next(&handle), Event::Conn(Conn::Reconnecting { .. })),
+            "expected reconnecting after drop"
+        );
+        drop(handle);
+        server.join().unwrap();
     }
 }
