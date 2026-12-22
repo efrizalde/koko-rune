@@ -218,6 +218,42 @@ pub struct UploadRequest {
     pub bytes: Vec<u8>,
 }
 
+/// A model/effort switch inside an existing thread
+/// (`threads.target.set`): the next-message target. Permission
+/// is not part of the target; it rides `threads.update`
+/// ([`Command::SetPermission`]), as in v1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetRequest {
+    /// Existing thread whose target changes.
+    pub thread_id: String,
+    /// Harness kind.
+    pub provider_kind: String,
+    /// Account instance (`default` = CLI account).
+    pub provider_instance: String,
+    /// Model selector; `None` = agent default (omitted).
+    pub model: Option<String>,
+    /// Effort value; `None` = model default (omitted).
+    pub effort: Option<String>,
+}
+
+/// Resolved next-message target (`threads.target.get` /
+/// `threads.target.set` result, `ThreadTargetState` subset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetState {
+    /// Harness kind the thread resolves to.
+    pub provider_kind: String,
+    /// Account instance it resolves to.
+    pub provider_instance: String,
+    /// Model selector, when set.
+    pub model: Option<String>,
+    /// Effort value, when set.
+    pub effort: Option<String>,
+    /// Permission mode wire word currently in force.
+    pub effective_permission_mode: Option<String>,
+    /// Mode change waiting for the running turn to settle.
+    pub pending_permission_mode: Option<String>,
+}
+
 /// `POST /assets` response (`AssetInfo` subset).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetRow {
@@ -270,6 +306,25 @@ pub enum Event {
         /// Asset, or the failure line.
         result: Result<AssetRow, String>,
     },
+    /// A thread's resolved target: `threads.target.get` on
+    /// open (`from_set` false) or the `threads.target.set`
+    /// settle (`from_set` true), or the failure line.
+    TargetState {
+        /// Thread the target belongs to.
+        thread_id: String,
+        /// True when this settles a switch the UI sent.
+        from_set: bool,
+        /// Resolved target, or the failure line.
+        result: Result<TargetState, String>,
+    },
+    /// A permission switch (`threads.update`) settled.
+    PermissionSettled {
+        /// Thread whose mode was set.
+        thread_id: String,
+        /// Applied (or pending the running turn), or the
+        /// failure line.
+        result: Result<(), String>,
+    },
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -288,6 +343,17 @@ pub enum Command {
     Send(Box<SendRequest>),
     /// Upload one attachment (`POST /assets`).
     Upload(Box<UploadRequest>),
+    /// Switch model/effort inside an existing thread
+    /// (`threads.target.set`).
+    SetTarget(Box<TargetRequest>),
+    /// Switch permission mode inside an existing thread
+    /// (`threads.update`; pends while a turn runs).
+    SetPermission {
+        /// Thread whose mode changes.
+        thread_id: String,
+        /// Permission mode wire word.
+        mode: String,
+    },
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -875,6 +941,49 @@ fn send_call(req: &SendRequest) -> (&'static str, Value) {
     ("threads.create", params)
 }
 
+/// `threads.target.set` params (`ThreadTargetParams` subset):
+/// blank model/effort words name nothing and are omitted,
+/// never sent as empty selectors (v1 canonicalisation).
+fn target_params(req: &TargetRequest) -> Value {
+    let mut target = json!({
+        "provider": {
+            "kind": req.provider_kind.trim(),
+            "instance": req.provider_instance.trim(),
+        },
+    });
+    if let Some(object) = target.as_object_mut() {
+        for (key, word) in [("model", &req.model), ("effort", &req.effort)] {
+            if let Some(word) = word.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+                object.insert(key.into(), json!(word));
+            }
+        }
+    }
+    json!({ "thread_id": req.thread_id, "target": target })
+}
+
+/// Decodes a `ThreadTargetState` result; blank words are
+/// absent, not empty selectors to adopt or send back.
+fn parse_target_state(result: &Value) -> TargetState {
+    let target = result.get("target").unwrap_or(&Value::Null);
+    let provider = target.get("provider").unwrap_or(&Value::Null);
+    let word = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+    };
+    TargetState {
+        provider_kind: word(provider, "kind").unwrap_or_default(),
+        provider_instance: word(provider, "instance").unwrap_or_else(|| "default".to_owned()),
+        model: word(target, "model"),
+        effort: word(target, "effort"),
+        effective_permission_mode: word(result, "effective_permission_mode"),
+        pending_permission_mode: word(result, "pending_permission_mode"),
+    }
+}
+
 // -------------------------------------------------------------------- loop
 
 /// How a session ended.
@@ -984,16 +1093,27 @@ enum Refresh {
     Force,
 }
 
+/// Busy-waited RPC in flight (see [`Client::in_flight`]).
+enum InFlight {
+    Send,
+    Target(String),
+    Permission(String),
+}
+
 struct Client<'a> {
     ws: Socket,
     endpoint: Endpoint,
     pending: VecDeque<Command>,
     providers_at: Option<Instant>,
     providers_rereads: u32,
-    /// A send RPC is out; if the session ends first, its
-    /// settle is posted as a connection-lost error instead
-    /// of leaving the composer busy forever.
-    send_in_flight: bool,
+    /// An RPC whose settle the UI is busy-waiting on; if the
+    /// session ends first, its settle is posted as a
+    /// connection-lost error instead of leaving the composer
+    /// busy forever (and success is never faked).
+    in_flight: Option<InFlight>,
+    /// The open thread changed; its target is owed a
+    /// `threads.target.get` before queued picks run.
+    target_dirty: bool,
     next_id: i64,
     events: &'a Sender<Event>,
     commands: &'a Receiver<Command>,
@@ -1022,6 +1142,9 @@ impl Client<'_> {
             match self.commands.try_recv() {
                 Ok(Command::Reconnect) => return Err(End::Reconnect),
                 Ok(Command::OpenThread(id)) => {
+                    if self.open_thread.as_deref() != Some(id.as_str()) {
+                        self.target_dirty = true;
+                    }
                     self.open_thread = Some(id);
                     self.transcript_dirty = true;
                 }
@@ -1149,6 +1272,24 @@ impl Client<'_> {
         })
     }
 
+    /// `threads.target.get` for the open thread: the picker
+    /// adopts the thread's resolved model/effort/permission,
+    /// so an effort-only switch never targets local defaults.
+    /// An RPC error settles named; the session stands.
+    fn fetch_target(&mut self) -> Result<(), End> {
+        let Some(thread_id) = self.open_thread.clone() else {
+            return Ok(());
+        };
+        let result = self
+            .call_rpc("threads.target.get", json!({ "thread_id": thread_id }))?
+            .map(|value| parse_target_state(&value));
+        self.post(Event::TargetState {
+            thread_id,
+            from_set: false,
+            result,
+        })
+    }
+
     fn fetch_lists(&mut self) -> Result<Lists, End> {
         let projects = self.call_or_end("projects.list", json!({}))?;
         let threads = self.call_or_end("threads.list", json!({}))?;
@@ -1205,9 +1346,9 @@ impl Client<'_> {
             }
             Command::Send(req) => {
                 let (method, params) = send_call(&req);
-                self.send_in_flight = true;
+                self.in_flight = Some(InFlight::Send);
                 let answered = self.call_rpc(method, params)?;
-                self.send_in_flight = false;
+                self.in_flight = None;
                 let result = match answered {
                     Ok(value) => {
                         let thread_id = match &req.thread_id {
@@ -1250,6 +1391,28 @@ impl Client<'_> {
                     let _ = emit(&events, &waker, Event::UploadSettled { key, result });
                 });
                 Ok(())
+            }
+            Command::SetTarget(req) => {
+                self.in_flight = Some(InFlight::Target(req.thread_id.clone()));
+                let answered = self.call_rpc("threads.target.set", target_params(&req))?;
+                self.in_flight = None;
+                self.post(Event::TargetState {
+                    thread_id: req.thread_id.clone(),
+                    from_set: true,
+                    result: answered.map(|value| parse_target_state(&value)),
+                })
+            }
+            Command::SetPermission { thread_id, mode } => {
+                self.in_flight = Some(InFlight::Permission(thread_id.clone()));
+                let answered = self.call_rpc(
+                    "threads.update",
+                    json!({ "thread_id": thread_id, "permission_mode": mode }),
+                )?;
+                self.in_flight = None;
+                self.post(Event::PermissionSettled {
+                    thread_id,
+                    result: answered.map(|_| ()),
+                })
             }
             // Handled in poll_command; never queued.
             Command::Reconnect | Command::OpenThread(_) => Ok(()),
@@ -1436,7 +1599,8 @@ fn session(
         pending: std::mem::take(pending),
         providers_at: None,
         providers_rereads: 0,
-        send_in_flight: false,
+        in_flight: None,
+        target_dirty: open_thread.is_some(),
         next_id: 1,
         events,
         commands,
@@ -1448,17 +1612,32 @@ fn session(
         transcript_dirty: open_thread.is_some(),
     };
     let end = serve_session(&mut client, ever_connected);
-    if client.send_in_flight {
-        // The send RPC never answered: it may or may not
-        // have landed, so the settle says exactly that and
-        // the draft stays for the user to decide.
-        let _ = emit(
-            events,
-            waker,
-            Event::SendSettled(Err(
-                "connection lost while sending \u{2014} message may not have been sent".to_owned(),
-            )),
-        );
+    // The busy-waited RPC never answered: it may or may not
+    // have landed, so the settle says exactly that and the
+    // draft/pick stays for the user to decide.
+    let lost = match client.in_flight.take() {
+        Some(InFlight::Send) => Some(Event::SendSettled(Err(
+            "connection lost while sending \u{2014} message may not have been sent".to_owned(),
+        ))),
+        Some(InFlight::Target(thread_id)) => Some(Event::TargetState {
+            thread_id,
+            from_set: true,
+            result: Err(
+                "connection lost while switching model \u{2014} switch may not have applied"
+                    .to_owned(),
+            ),
+        }),
+        Some(InFlight::Permission(thread_id)) => Some(Event::PermissionSettled {
+            thread_id,
+            result: Err(
+                "connection lost while switching permission \u{2014} switch may not have applied"
+                    .to_owned(),
+            ),
+        }),
+        None => None,
+    };
+    if let Some(event) = lost {
+        let _ = emit(events, waker, event);
     }
     *open_thread = client.open_thread.clone();
     *pending = std::mem::take(&mut client.pending);
@@ -1496,6 +1675,13 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
     let mut heartbeat_at = Instant::now() + HEARTBEAT;
     loop {
         client.poll_command()?;
+        if client.target_dirty {
+            // Before queued picks, so the get settles first
+            // and a switch never races the adopt.
+            client.target_dirty = false;
+            client.fetch_target()?;
+            continue;
+        }
         if let Some(command) = client.pending.pop_front() {
             client.run_command(command)?;
             continue;
@@ -1775,6 +1961,34 @@ mod tests {
     }
 
     #[test]
+    fn target_params_and_state_canonicalise_blanks() {
+        let params = target_params(&TargetRequest {
+            thread_id: "t1".to_owned(),
+            provider_kind: " codex ".to_owned(),
+            provider_instance: " default ".to_owned(),
+            model: Some(" gpt-x ".to_owned()),
+            effort: Some(" ".to_owned()),
+        });
+        assert_eq!(params["thread_id"], "t1");
+        assert_eq!(params["target"]["provider"]["kind"], "codex");
+        assert_eq!(params["target"]["model"], "gpt-x");
+        assert!(
+            params["target"].get("effort").is_none(),
+            "blank effort omitted, never an empty selector"
+        );
+        let state = parse_target_state(&json!({
+            "target": {"provider": {"kind": "codex", "instance": " "},
+                       "model": " ", "effort": "high"},
+            "effective_permission_mode": "auto",
+        }));
+        assert_eq!(state.provider_instance, "default");
+        assert_eq!(state.model, None);
+        assert_eq!(state.effort.as_deref(), Some("high"));
+        assert_eq!(state.effective_permission_mode.as_deref(), Some("auto"));
+        assert_eq!(state.pending_permission_mode, None);
+    }
+
+    #[test]
     fn upload_posts_assets_with_v1_headers() {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1953,6 +2167,45 @@ mod tests {
                         ws.send(Message::Text(frame.into())).unwrap();
                         continue;
                     }
+                    "threads.target.get" => {
+                        assert_eq!(req["params"]["thread_id"], "t1");
+                        json!({
+                            "target": {"provider": {"kind": "codex", "instance": "work"},
+                                       "model": "gpt-x", "effort": "high"},
+                            "effective_permission_mode": "supervised",
+                            "pending_permission_mode": "auto",
+                        })
+                    }
+                    "threads.target.set" => {
+                        assert_eq!(req["params"]["thread_id"], "t1");
+                        if req["params"]["target"]["model"] == "boom" {
+                            // Busy thread: RPC error settles,
+                            // session stands.
+                            let frame = json!({"id": id, "error": {
+                                "code": -32000, "message": "thread is busy"}})
+                            .to_string();
+                            ws.send(Message::Text(frame.into())).unwrap();
+                            continue;
+                        }
+                        assert_eq!(
+                            req["params"]["target"],
+                            json!({"provider": {"kind": "claude-code", "instance": "default"},
+                                   "model": "opus", "effort": "low"})
+                        );
+                        json!({
+                            "target": {"provider": {"kind": "claude-code", "instance": "default"},
+                                       "model": "opus", "effort": "low"},
+                            "effective_permission_mode": "supervised",
+                        })
+                    }
+                    "threads.update" => {
+                        assert_eq!(
+                            req["params"],
+                            json!({"thread_id": "t1", "permission_mode": "full-access"})
+                        );
+                        json!({"id": "t1", "title": "Hi",
+                               "permission_mode": "full-access"})
+                    }
                     "threads.get" => {
                         assert_eq!(req["params"]["thread_id"], "t1");
                         json!({"thread": {"id": "t1"}, "transcript": [
@@ -2071,6 +2324,28 @@ mod tests {
             .commands
             .send(Command::OpenThread("t1".to_owned()))
             .unwrap();
+        // Opening fetches the resolved target first, so the
+        // picker adopts the thread's model/effort/permission.
+        let Event::TargetState {
+            thread_id,
+            from_set,
+            result,
+        } = next(&handle)
+        else {
+            unreachable!("expected target.get state");
+        };
+        assert_eq!(thread_id, "t1");
+        assert!(!from_set);
+        let target = result.unwrap();
+        assert_eq!(target.provider_kind, "codex");
+        assert_eq!(target.provider_instance, "work");
+        assert_eq!(target.model.as_deref(), Some("gpt-x"));
+        assert_eq!(target.effort.as_deref(), Some("high"));
+        assert_eq!(
+            target.pending_permission_mode.as_deref(),
+            Some("auto"),
+            "pending mode rides the state"
+        );
         let Event::Transcript { thread_id, turns } = next(&handle) else {
             assert!(
                 matches!(next(&handle), Event::Transcript { .. }),
@@ -2081,6 +2356,54 @@ mod tests {
         assert_eq!(thread_id, "t1");
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].assistant, "hello");
+        // Model/effort switch inside the thread settles with
+        // the resolved target; a busy error settles named
+        // without dropping the session; permission rides
+        // threads.update.
+        handle
+            .commands
+            .send(Command::SetTarget(Box::new(TargetRequest {
+                thread_id: "t1".to_owned(),
+                provider_kind: "claude-code".to_owned(),
+                provider_instance: "default".to_owned(),
+                model: Some("opus".to_owned()),
+                effort: Some("low".to_owned()),
+            })))
+            .unwrap();
+        let Event::TargetState {
+            from_set, result, ..
+        } = next(&handle)
+        else {
+            unreachable!("expected target.set settle");
+        };
+        assert!(from_set);
+        assert_eq!(result.unwrap().model.as_deref(), Some("opus"));
+        handle
+            .commands
+            .send(Command::SetTarget(Box::new(TargetRequest {
+                thread_id: "t1".to_owned(),
+                provider_kind: "codex".to_owned(),
+                provider_instance: "default".to_owned(),
+                model: Some("boom".to_owned()),
+                effort: None,
+            })))
+            .unwrap();
+        let Event::TargetState { result, .. } = next(&handle) else {
+            unreachable!("expected busy target settle");
+        };
+        assert_eq!(result.unwrap_err(), "thread is busy");
+        handle
+            .commands
+            .send(Command::SetPermission {
+                thread_id: "t1".to_owned(),
+                mode: "full-access".to_owned(),
+            })
+            .unwrap();
+        let Event::PermissionSettled { thread_id, result } = next(&handle) else {
+            unreachable!("expected permission settle");
+        };
+        assert_eq!(thread_id, "t1");
+        assert!(result.is_ok());
         // Transport dies mid-send: the settle names the loss
         // (busy never sticks, success never faked), then the
         // reconnecting surface, not unavailable.
@@ -2104,6 +2427,94 @@ mod tests {
         assert!(
             lost.unwrap_err().contains("connection lost"),
             "mid-send drop settles as lost"
+        );
+        assert!(
+            matches!(next(&handle), Event::Conn(Conn::Reconnecting { .. })),
+            "expected reconnecting after drop"
+        );
+        drop(handle);
+        server.join().unwrap();
+    }
+
+    /// Transport dies mid-`threads.target.set`: the settle
+    /// names the loss (busy never sticks, switch never
+    /// faked applied), then the reconnecting surface.
+    #[test]
+    fn target_set_drop_settles_connection_lost() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            loop {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    return;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "daemon.info" => json!({"protocol_version": 1, "hostname": "fake"}),
+                    "projects.list" => json!({"projects": []}),
+                    "threads.list" => json!({"threads": [], "head_seq": 0}),
+                    "events.subscribe" => json!({"subscription_id": "s1", "head_seq": 0}),
+                    "providers.list" => json!({"providers": []}),
+                    // No answer: the socket just dies.
+                    "threads.target.set" => return,
+                    other => {
+                        assert_eq!(other, "<known method>", "unexpected method");
+                        json!(null)
+                    }
+                };
+                let frame = json!({"id": id, "result": result}).to_string();
+                ws.send(Message::Text(frame.into())).unwrap();
+            }
+        });
+        let waker: rune::Waker = Arc::new(|| {});
+        let handle = start_at(
+            waker,
+            Some(Endpoint {
+                ws_url: format!("ws://{addr}/ws"),
+                token: "test-token".to_owned(),
+            }),
+        );
+        let next = |handle: &Handle| {
+            handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+        };
+        // Drain bootstrap to Connected + catalog.
+        loop {
+            if matches!(next(&handle), Event::Providers(_)) {
+                break;
+            }
+        }
+        handle
+            .commands
+            .send(Command::SetTarget(Box::new(TargetRequest {
+                thread_id: "t1".to_owned(),
+                provider_kind: "codex".to_owned(),
+                provider_instance: "default".to_owned(),
+                model: Some("gpt-x".to_owned()),
+                effort: None,
+            })))
+            .unwrap();
+        let Event::TargetState {
+            thread_id,
+            from_set,
+            result,
+        } = next(&handle)
+        else {
+            unreachable!("expected connection-lost target settle");
+        };
+        assert_eq!(thread_id, "t1");
+        assert!(from_set);
+        assert!(
+            result.unwrap_err().contains("connection lost"),
+            "mid-switch drop settles as lost"
         );
         assert!(
             matches!(next(&handle), Event::Conn(Conn::Reconnecting { .. })),

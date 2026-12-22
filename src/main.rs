@@ -22,7 +22,12 @@
 //! `providers.list` (seeded reference catalog until it
 //! answers), send is `threads.create`/`threads.send` with
 //! busy/error settle, and attachments upload via
-//! `POST /assets` before they can send.
+//! `POST /assets` before they can send. Paste attaches
+//! copied files / clipboard images / large text (v1);
+//! inside a live thread the picker switches model/effort
+//! via `threads.target.set` and permission via
+//! `threads.update`, busy until the settle adopts or
+//! rolls back (`threads.target.get` on open).
 //! R3 projects (src/projects.rs, docs/projects-r3.md): org
 //! controls (view/filter/hide-empty), collapse, Activity
 //! grouping, palette search, create dialog recording the
@@ -40,8 +45,8 @@ mod settings;
 mod transcript;
 
 use rune::{
-    AppSpec, Color, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx, auto_grow, col, el, icon,
-    row, text, text_input,
+    AppSpec, ClipboardContent, Color, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx, auto_grow,
+    col, el, icon, row, text, text_input,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -486,10 +491,13 @@ fn effort_label(wire: &str) -> String {
     }
 }
 
-/// Send gate: not busy, every attachment uploaded, and a
-/// non-empty draft or at least one ready attachment.
+/// Send gate: not busy (send or model/permission switch —
+/// a send racing a switch could land on the old target),
+/// every attachment uploaded, and a non-empty draft or at
+/// least one ready attachment.
 fn can_send(s: &State) -> bool {
     !s.send_busy
+        && !s.target_busy
         && s.attachments
             .iter()
             .all(|a| matches!(a.state, AttachState::Ready { .. }))
@@ -511,22 +519,32 @@ fn selected_thread_id(s: &State) -> String {
 /// surface). Busy until the daemon settles it; the draft and
 /// chips clear only on success, an error keeps both and
 /// names itself. No client = not sent, said plainly.
-fn send(s: &mut State) {
-    if !can_send(s) {
-        return;
-    }
-    let thread_id = if s.new_chat {
+/// Thread the composer acts on: empty on the new-chat
+/// surface and for seeded rows (no daemon id), else the
+/// open/selected live thread.
+fn current_thread_id(s: &State) -> String {
+    if s.new_chat {
         String::new()
     } else if s.open_thread.is_empty() {
         selected_thread_id(s)
     } else {
         s.open_thread.clone()
-    };
+    }
+}
+
+fn send(s: &mut State) {
+    if !can_send(s) {
+        return;
+    }
+    let thread_id = current_thread_id(s);
     let req = daemon::SendRequest {
         thread_id: (!thread_id.is_empty()).then_some(thread_id),
         project_id: None,
         provider_kind: agent_kind(s, s.agent).to_owned(),
-        provider_instance: agent_instance(s, s.agent),
+        provider_instance: s
+            .instance
+            .clone()
+            .unwrap_or_else(|| agent_instance(s, s.agent)),
         model: s.model_id.clone(),
         effort: s.effort.clone(),
         permission_mode: Some(PERMISSION_WIRE[s.permission].to_owned()),
@@ -659,12 +677,22 @@ fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
 }
 
 /// Attaches file bytes: chip appears uploading, bytes go to
-/// `POST /assets` through the daemon client.
+/// `POST /assets` through the daemon client. Over the v1
+/// size cap the chip lands failed, named, never uploaded.
 fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
     let media_type = media_type_for(&name).to_owned();
     let key = s.next_attach_key;
     s.next_attach_key += 1;
     let image = media_type.starts_with("image/");
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_ATTACHMENT_BYTES {
+        s.attachments.push(Attachment {
+            key,
+            name,
+            image,
+            state: AttachState::Failed("File is larger than 25 MB.".to_owned()),
+        });
+        return;
+    }
     let Some(client) = &s.client else {
         s.attachments.push(Attachment {
             key,
@@ -694,6 +722,216 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             AttachState::Failed("Daemon client stopped.".to_owned())
         },
     });
+}
+
+/// Text pastes at or above this size become attachments
+/// (v1 `LARGE_PASTE_BYTES`).
+const LARGE_PASTE_BYTES: usize = 32 * 1024;
+
+/// Composer paste (v1): copied files attach as files, a
+/// clipboard image attaches as `pasted-image.png`, a large
+/// text paste attaches as `pasted-text.txt` — each chip
+/// uploading via `POST /assets`. Anything else returns
+/// false and the editor pastes plain text as usual. Rune
+/// at the pin reads all three forms (`Forms::All` for a
+/// field with `on_input_paste`, incl. Windows CF_HDROP /
+/// DIB-to-PNG), so no upstream blocker.
+fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
+    if !content.files().is_empty() {
+        attach_paths(s, content.files());
+        return true;
+    }
+    if let Some(image) = content.image() {
+        attach_bytes(s, "pasted-image.png".to_owned(), image.png().to_vec());
+        return true;
+    }
+    if content.text().len() >= LARGE_PASTE_BYTES {
+        attach_bytes(
+            s,
+            "pasted-text.txt".to_owned(),
+            content.text().as_bytes().to_vec(),
+        );
+        return true;
+    }
+    false
+}
+
+/// Chip title: pasted content is named for how it arrived
+/// (v1 `Pasted image` / `Pasted text`), files by name.
+fn chip_title(att: &Attachment) -> &str {
+    if att.name == "pasted-image.png" && att.image {
+        "Pasted image"
+    } else if att.name == "pasted-text.txt" {
+        "Pasted text"
+    } else {
+        &att.name
+    }
+}
+
+/// Composer target pick snapshot, for switch rollback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pick {
+    agent: usize,
+    instance: Option<String>,
+    model: Option<String>,
+    model_id: Option<String>,
+    effort: Option<String>,
+    permission: usize,
+}
+
+fn snapshot(s: &State) -> Pick {
+    Pick {
+        agent: s.agent,
+        instance: s.instance.clone(),
+        model: s.model.clone(),
+        model_id: s.model_id.clone(),
+        effort: s.effort.clone(),
+        permission: s.permission,
+    }
+}
+
+fn restore(s: &mut State, pick: Pick) {
+    s.agent = pick.agent;
+    s.instance = pick.instance;
+    s.model = pick.model;
+    s.model_id = pick.model_id;
+    s.effort = pick.effort;
+    s.permission = pick.permission;
+}
+
+/// Commits an already-applied pick. New chat / seeded rows
+/// keep it local (`threads.create` carries it). Inside a
+/// live thread it goes to the daemon — `threads.target.set`
+/// for model/effort, `threads.update` for permission — busy
+/// until the settle adopts the resolved target or rolls
+/// back to `prev` naming the failure. Returns false when
+/// the pick did not take (busy, or no client to switch
+/// with), so menus stay open on a refused pick.
+enum PickKind {
+    Target,
+    Permission,
+}
+
+fn commit_pick(s: &mut State, prev: Pick, kind: PickKind) -> bool {
+    let thread_id = current_thread_id(s);
+    if thread_id.is_empty() {
+        return true;
+    }
+    let command = if matches!(kind, PickKind::Permission) {
+        daemon::Command::SetPermission {
+            thread_id: thread_id.clone(),
+            mode: PERMISSION_WIRE[s.permission].to_owned(),
+        }
+    } else {
+        daemon::Command::SetTarget(Box::new(daemon::TargetRequest {
+            thread_id: thread_id.clone(),
+            provider_kind: agent_kind(s, s.agent).to_owned(),
+            provider_instance: s
+                .instance
+                .clone()
+                .unwrap_or_else(|| agent_instance(s, s.agent)),
+            model: s.model_id.clone(),
+            effort: s.effort.clone(),
+        }))
+    };
+    let Some(client) = &s.client else {
+        restore(s, prev);
+        s.send_error = Some("Not connected to kokod \u{2014} switch not applied.".to_owned());
+        return false;
+    };
+    if client.commands.send(command).is_err() {
+        s.client = None;
+        s.conn = daemon::Conn::Unavailable {
+            reason: "daemon client stopped".to_owned(),
+        };
+        restore(s, prev);
+        s.send_error = Some("Daemon client stopped \u{2014} switch not applied.".to_owned());
+        return false;
+    }
+    s.target_busy = true;
+    s.target_prev = Some(prev);
+    s.target_thread = thread_id;
+    s.send_error = None;
+    true
+}
+
+/// Picker model row (or Agent default when `choice` is
+/// None): agent/model commit, effort defaults from the
+/// model when unset, then the in-thread switch if any.
+fn pick_model(s: &mut State, agent: usize, choice: Option<&ModelChoice>) -> bool {
+    if s.target_busy {
+        return false;
+    }
+    let prev = snapshot(s);
+    s.agent = agent;
+    s.instance = Some(agent_instance(s, agent));
+    match choice {
+        Some(choice) => {
+            s.model = Some(choice.name.clone());
+            s.model_id = Some(choice.id.clone());
+            if s.effort.is_none() {
+                s.effort = choice
+                    .default_effort
+                    .clone()
+                    .or_else(|| choice.efforts.first().cloned());
+            }
+        }
+        None => {
+            s.model = None;
+            s.model_id = None;
+        }
+    }
+    commit_pick(s, prev, PickKind::Target)
+}
+
+/// Effort slider step.
+fn pick_effort(s: &mut State, effort: &str) -> bool {
+    if s.target_busy {
+        return false;
+    }
+    let prev = snapshot(s);
+    s.effort = Some(effort.to_owned());
+    commit_pick(s, prev, PickKind::Target)
+}
+
+/// Permission menu row.
+fn pick_permission(s: &mut State, permission: usize) -> bool {
+    if s.target_busy {
+        return false;
+    }
+    let prev = snapshot(s);
+    s.permission = permission;
+    commit_pick(s, prev, PickKind::Permission)
+}
+
+/// Adopts a resolved target (`threads.target.get` on open,
+/// or the `threads.target.set` settle): agent by harness
+/// kind when the rail knows it, model display name from
+/// the catalog, pending permission over effective (the
+/// picked mode, applying when the running turn settles).
+fn adopt_target(s: &mut State, target: &daemon::TargetState) {
+    if let Some(agent) = (0..agent_count(s)).find(|&i| agent_kind(s, i) == target.provider_kind) {
+        s.agent = agent;
+    }
+    if !target.provider_instance.is_empty() {
+        s.instance = Some(target.provider_instance.clone());
+    }
+    s.model_id.clone_from(&target.model);
+    s.model = target.model.as_ref().map(|id| {
+        models_for(s, s.agent)
+            .iter()
+            .find(|c| &c.id == id)
+            .map_or_else(|| id.clone(), |c| c.name.clone())
+    });
+    s.effort.clone_from(&target.effort);
+    if let Some(mode) = target
+        .pending_permission_mode
+        .as_deref()
+        .or(target.effective_permission_mode.as_deref())
+        && let Some(index) = PERMISSION_WIRE.iter().position(|wire| *wire == mode)
+    {
+        s.permission = index;
+    }
 }
 
 struct State {
@@ -746,6 +984,19 @@ struct State {
     effort: Option<String>,
     /// Index into PERMISSION_MODES.
     permission: usize,
+    /// Picked/adopted account instance; None = the agent's
+    /// first configured (or `default`). Adopted from
+    /// `threads.target.get` so an effort-only switch never
+    /// resets an account-pinned thread.
+    instance: Option<String>,
+    /// A model/effort/permission switch inside the open
+    /// thread is in flight until its settle event; picks
+    /// and sends wait (single-flight, never raced).
+    target_busy: bool,
+    /// Pick before the in-flight switch, restored on error.
+    target_prev: Option<Pick>,
+    /// Thread the in-flight switch belongs to.
+    target_thread: String,
     picker_open: bool,
     /// Agent whose catalog the picker pane shows.
     picker_agent: usize,
@@ -807,6 +1058,10 @@ impl Default for State {
             model_id: None,
             effort: None,
             permission: 0,
+            instance: None,
+            target_busy: false,
+            target_prev: None,
+            target_thread: String::new(),
             picker_open: false,
             picker_agent: 1,
             picker_search: TextEdit::default(),
@@ -897,6 +1152,67 @@ impl State {
                     Err(reason) => {
                         self.send_error = Some(format!("Send failed: {reason}"));
                     }
+                }
+            }
+            daemon::Event::TargetState {
+                thread_id,
+                from_set,
+                result,
+            } => {
+                if from_set {
+                    // Settle the switch: adopt the resolved
+                    // target, or roll the pick back naming
+                    // the failure. A thread switch meanwhile
+                    // owns the picker now; its own get follows
+                    // in daemon order, so neither adopt nor
+                    // rollback may clobber it.
+                    self.target_busy = false;
+                    let prev = self.target_prev.take();
+                    let mine = thread_id == self.target_thread;
+                    self.target_thread.clear();
+                    match result {
+                        Ok(target) => {
+                            if mine && thread_id == current_thread_id(self) {
+                                adopt_target(self, &target);
+                                self.send_error = None;
+                            }
+                        }
+                        Err(reason) => {
+                            if mine
+                                && thread_id == current_thread_id(self)
+                                && let Some(prev) = prev
+                            {
+                                restore(self, prev);
+                            }
+                            self.send_error = Some(format!("Model switch failed: {reason}"));
+                        }
+                    }
+                } else if thread_id == current_thread_id(self) && !self.target_busy {
+                    match result {
+                        Ok(target) => adopt_target(self, &target),
+                        Err(reason) => {
+                            self.send_error = Some(format!("Model target failed: {reason}"));
+                        }
+                    }
+                }
+            }
+            daemon::Event::PermissionSettled { thread_id, result } => {
+                self.target_busy = false;
+                let prev = self.target_prev.take();
+                let mine = thread_id == self.target_thread;
+                self.target_thread.clear();
+                if let Err(reason) = result {
+                    if mine
+                        && thread_id == current_thread_id(self)
+                        && let Some(prev) = prev
+                    {
+                        restore(self, prev);
+                    }
+                    self.send_error = Some(format!("Permission switch failed: {reason}"));
+                } else if mine {
+                    // Picked mode stands (it may pend until
+                    // the running turn settles, v1).
+                    self.send_error = None;
                 }
             }
             daemon::Event::UploadSettled { key, result } => {
@@ -1898,9 +2214,9 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                 .child(
                     label(
                         &match &att.state {
-                            AttachState::Ready { .. } => att.name.clone(),
-                            AttachState::Uploading => format!("{} · uploading", att.name),
-                            AttachState::Failed(_) => format!("{} · failed", att.name),
+                            AttachState::Ready { .. } => chip_title(att).to_owned(),
+                            AttachState::Uploading => format!("{} · uploading", chip_title(att)),
+                            AttachState::Failed(_) => format!("{} · failed", chip_title(att)),
                         },
                         13.0,
                         400.0,
@@ -1945,6 +2261,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .placeholder("Type / for commands", t.dim(0.36))
             .caret(t.text, hue(0x003B_82F6).alpha(0.28))
             .on_edit(|s: &mut State| &mut s.draft)
+            .on_input_paste(|s: &mut State, content, _| paste_into_composer(s, content))
             .on_submit(|s: &mut State, _: &mut Tx| send(s)),
         1,
         6,
@@ -2070,6 +2387,11 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     if let Some(effort) = &s.effort {
         model_chip = model_chip
             .child(label(&effort_label(effort), 13.0, 500.0, hue(0x000E_7C86)).key("effort-chip"));
+    }
+    if s.target_busy {
+        // Switch in flight until its settle; picks/send wait.
+        model_chip =
+            model_chip.child(label("\u{2026}", 13.0, 500.0, t.dim(0.55)).key("target-busy"));
     }
     tab = tab.child(model_chip.child(if narrow {
         el().size(0.0, 0.0)
@@ -2228,10 +2550,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .fill(t.popover_field)
                 .hover(t.wash(0.06))
                 .on_press(move |s: &mut State| {
-                    s.agent = viewed;
-                    s.model = None;
-                    s.model_id = None;
-                    s.picker_open = false;
+                    if pick_model(s, viewed, None) {
+                        s.picker_open = false;
+                    }
                 })
                 .child(label("Agent default", 13.5, 400.0, t.dim(0.9))),
         );
@@ -2256,16 +2577,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     .fill(Color::TRANSPARENT)
                     .hover(t.wash(0.05))
                     .on_press(move |s: &mut State| {
-                        s.agent = viewed;
-                        s.model = Some(picked.name.clone());
-                        s.model_id = Some(picked.id.clone());
-                        if s.effort.is_none() {
-                            s.effort = picked
-                                .default_effort
-                                .clone()
-                                .or_else(|| picked.efforts.first().cloned());
+                        if pick_model(s, viewed, Some(&picked)) {
+                            s.picker_open = false;
                         }
-                        s.picker_open = false;
                     })
                     .child(
                         col()
@@ -2333,7 +2647,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     step_span * f32::from(u16::try_from(i).unwrap_or(u16::MAX)),
                     0.0,
                 )
-                .on_press(move |s: &mut State| s.effort = Some(step.clone()))
+                .on_press(move |s: &mut State| {
+                    pick_effort(s, &step);
+                })
                 .child(if thumb {
                     el().size(26.0, 26.0)
                         .radius(13.0)
@@ -2474,8 +2790,9 @@ fn permission_menu(s: &State, t: Tokens) -> El {
                 .radius(8.0)
                 .hover(t.wash(0.05))
                 .on_press(move |s: &mut State| {
-                    s.permission = i;
-                    s.perm_open = false;
+                    if pick_permission(s, i) {
+                        s.perm_open = false;
+                    }
                 })
                 .child(icon(glyph, 18.0).color(if i == 3 {
                     hue(0x00E8_8A2B)
@@ -3288,6 +3605,194 @@ mod tests {
         rt.frame(6.0 / 60.0);
         assert!(rt.state.sent.is_empty());
         assert_eq!(rt.state.draft.text, "ship it");
+    }
+
+    #[test]
+    fn composer_paste_attaches_image_files_and_large_text() {
+        let mut s = State::default();
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        // Small text is the editor's: not taken, no chip.
+        assert!(!paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("hello")
+        ));
+        assert!(s.attachments.is_empty());
+        // Clipboard image: pasted-image.png chip uploading
+        // via POST /assets, send gated until ready.
+        let image = rune::ClipboardImage::from_rgba(1, 1, &[255, 0, 0, 255]).unwrap();
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("").with_image(image)
+        ));
+        assert_eq!(s.attachments.len(), 1);
+        assert_eq!(chip_title(&s.attachments[0]), "Pasted image");
+        assert!(matches!(s.attachments[0].state, AttachState::Uploading));
+        assert!(!can_send(&s), "uploading pasted image blocks send");
+        let daemon::Command::Upload(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected upload command");
+        };
+        assert_eq!(req.name, "pasted-image.png");
+        assert_eq!(req.media_type, "image/png");
+        assert!(req.bytes.starts_with(b"\x89PNG"));
+        let key = s.attachments[0].key;
+        s.apply(daemon::Event::UploadSettled {
+            key,
+            result: Ok(daemon::AssetRow {
+                id: "asset-paste".to_owned(),
+                name: "pasted-image.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                size: req.bytes.len() as u64,
+            }),
+        });
+        assert!(can_send(&s), "ready pasted image sends alone");
+        // Copied file: attaches by name, bytes read + upload.
+        let path = std::env::temp_dir().join(format!("koko-rune-paste-{}.txt", std::process::id()));
+        std::fs::write(&path, b"copied").unwrap();
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("").with_files([path.clone()])
+        ));
+        drop(std::fs::remove_file(&path));
+        assert_eq!(s.attachments.len(), 2);
+        let daemon::Command::Upload(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected file upload command");
+        };
+        assert_eq!(req.bytes, b"copied");
+        // Missing copied file: failed chip, named, no upload.
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("").with_files([path])
+        ));
+        assert!(matches!(s.attachments[2].state, AttachState::Failed(_)));
+        assert!(commands_rx.try_recv().is_err());
+        // Large text paste: pasted-text.txt attachment.
+        let large = "x".repeat(LARGE_PASTE_BYTES);
+        assert!(paste_into_composer(&mut s, &ClipboardContent::new(large)));
+        assert_eq!(chip_title(s.attachments.last().unwrap()), "Pasted text");
+        let daemon::Command::Upload(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected large-text upload command");
+        };
+        assert_eq!(req.name, "pasted-text.txt");
+        assert_eq!(req.media_type, "text/plain");
+        assert_eq!(req.bytes.len(), LARGE_PASTE_BYTES);
+        // No client: chip lands failed, never faked ready.
+        s.client = None;
+        let image = rune::ClipboardImage::from_rgba(1, 1, &[0, 255, 0, 255]).unwrap();
+        assert!(paste_into_composer(
+            &mut s,
+            &ClipboardContent::new("").with_image(image)
+        ));
+        assert!(matches!(
+            s.attachments.last().unwrap().state,
+            AttachState::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn in_thread_pick_switches_via_daemon_and_settles() {
+        let mut s = State {
+            open_thread: "t1".to_owned(),
+            draft: TextEdit::new("hi"),
+            ..State::default()
+        };
+        // No client in a live thread: pick rolls back, named.
+        assert!(!pick_effort(&mut s, "high"));
+        assert_eq!(s.effort, None);
+        assert!(s.send_error.is_some());
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        // target.get on open adopts the thread's target.
+        s.apply(daemon::Event::TargetState {
+            thread_id: "t1".to_owned(),
+            from_set: false,
+            result: Ok(daemon::TargetState {
+                provider_kind: "codex".to_owned(),
+                provider_instance: "work".to_owned(),
+                model: Some("GPT-6-Sol".to_owned()),
+                effort: Some("high".to_owned()),
+                effective_permission_mode: Some("supervised".to_owned()),
+                pending_permission_mode: Some("auto".to_owned()),
+            }),
+        });
+        assert_eq!(s.agent, 0, "codex adopted by kind");
+        assert_eq!(s.instance.as_deref(), Some("work"));
+        assert_eq!(s.model.as_deref(), Some("GPT-6-Sol"));
+        assert_eq!(s.effort.as_deref(), Some("high"));
+        assert_eq!(s.permission, 2, "pending mode shown");
+        // Effort-only switch keeps provider/model/account.
+        assert!(pick_effort(&mut s, "low"));
+        assert!(s.target_busy);
+        assert!(!can_send(&s), "send waits for the switch");
+        assert!(!pick_effort(&mut s, "max"), "single-flight pick refused");
+        let daemon::Command::SetTarget(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected target.set command");
+        };
+        assert_eq!(req.thread_id, "t1");
+        assert_eq!(req.provider_kind, "codex");
+        assert_eq!(req.provider_instance, "work");
+        assert_eq!(req.model.as_deref(), Some("GPT-6-Sol"));
+        assert_eq!(req.effort.as_deref(), Some("low"));
+        // Error settle: rollback to the adopted pick, named.
+        s.apply(daemon::Event::TargetState {
+            thread_id: "t1".to_owned(),
+            from_set: true,
+            result: Err("thread is busy".to_owned()),
+        });
+        assert!(!s.target_busy);
+        assert_eq!(s.effort.as_deref(), Some("high"), "pick rolled back");
+        assert!(s.send_error.as_deref().unwrap().contains("thread is busy"));
+        assert!(can_send(&s));
+        // Model switch settles adopting the resolved target.
+        let choice = models_for(&s, 1).into_iter().next();
+        assert!(pick_model(&mut s, 1, choice.as_ref()));
+        let daemon::Command::SetTarget(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected target.set command");
+        };
+        assert_eq!(req.provider_kind, "claude-code");
+        s.apply(daemon::Event::TargetState {
+            thread_id: "t1".to_owned(),
+            from_set: true,
+            result: Ok(daemon::TargetState {
+                provider_kind: "claude-code".to_owned(),
+                provider_instance: "default".to_owned(),
+                model: None,
+                effort: Some("medium".to_owned()),
+                effective_permission_mode: Some("auto".to_owned()),
+                pending_permission_mode: None,
+            }),
+        });
+        assert_eq!(s.agent, 1);
+        assert_eq!(s.model, None);
+        assert_eq!(s.effort.as_deref(), Some("medium"));
+        assert_eq!(s.send_error, None);
+        // Permission switch rides threads.update; error rolls back.
+        assert!(pick_permission(&mut s, 3));
+        let daemon::Command::SetPermission { thread_id, mode } = commands_rx.try_recv().unwrap()
+        else {
+            unreachable!("expected permission command");
+        };
+        assert_eq!(thread_id, "t1");
+        assert_eq!(mode, "full-access");
+        s.apply(daemon::Event::PermissionSettled {
+            thread_id: "t1".to_owned(),
+            result: Err("nope".to_owned()),
+        });
+        assert_eq!(s.permission, 2, "permission rolled back");
+        assert!(!s.target_busy);
+        // New chat picks stay local: create carries them.
+        s.new_chat = true;
+        assert!(pick_effort(&mut s, "max"));
+        assert!(!s.target_busy);
+        assert!(commands_rx.try_recv().is_err());
     }
 
     #[test]
