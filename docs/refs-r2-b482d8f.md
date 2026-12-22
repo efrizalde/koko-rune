@@ -43,14 +43,14 @@ slider):
 
 ## Harness
 
-- `scripts/refs/capture-v1-r2.sh [out-root]` — sidebar harness
+- `tools/refs/capture-v1-r2.sh [out-root]` — sidebar harness
   pattern (`capture-v1-sidebar.sh`, docs/refs-b482d8f.md):
   v1 checkout at the pinned rev, `pnpm install
   --frozen-lockfile`, fork GPUIX addon build, seeded daemon,
   Xvfb capture, PNG IHDR + RPC verification, manifests. One
   fakedaemon per scene group (`full`, then `composer`), logs
   beside the parity layout in the out root.
-- `scripts/refs/capture-r2.ts` — automation driver, copied
+- `tools/refs/capture-r2.ts` — automation driver, copied
   into the v1 tree by the shell script. Pins match the sidebar
   driver (appearance, opaque, Solid, reduced motion,
   1280×820, `This computer`, fresh scratch dirs) plus `TZ=UTC`.
@@ -60,8 +60,8 @@ slider):
   behind its scrim nothing matches. Pointer parked off-content
   (titlebar centre for transcript, below the composer for
   draft/picker) so no hover paint is filed.
-- `scripts/refs/fakedaemon.py` — two shapes added for these
-  scenes: `threads.diff` (empty Diff, per-turn footer
+- `xtask` `fakedaemon` (Rust; was `fakedaemon.py`) — two
+  shapes added for these scenes: `threads.diff` (empty Diff, per-turn footer
   hydration) and `git.branches` (`main` only; the Alpha draft
   tray loads branches before Free chat is picked, and generic
   `{}` crashed the page).
@@ -81,5 +81,5 @@ overlap; draft reads Free chat with `GPT-6.1-Sol Low` chip and
 no tray/pick-up; picker shows Codex selected with all 6 models
 and the Low slider unclipped; no intro/toast/menu leftovers.
 Judge Rune snaps side by side with
-`scripts/refs/side-by-side.py`; a high Δ8/255 % with visibly
+`cargo run -p xtask -- side-by-side`; a high Δ8/255 % with visibly
 wrong layout/type/icons is not a pass.

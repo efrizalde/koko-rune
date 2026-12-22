@@ -15,7 +15,7 @@ R1 gate number; gate against these.
 
 ## Harness
 
-- `scripts/refs/capture-v1-sidebar.sh [out-dir]` — clones v1,
+- `tools/refs/capture-v1-sidebar.sh [out-dir]` — clones v1,
   checks out the pinned rev, `pnpm install --frozen-lockfile`,
   builds Koko's GPUIX **fork** addon (`apps/gpuix/native/
   update.sh`, `KOKO_NATIVE_CHECKS=0`; the npm
@@ -24,7 +24,7 @@ R1 gate number; gate against these.
   verifies seeded state was reached (`threads.list` +
   `threads.get` in the fakedaemon log, PNG IHDR = 1280×820),
   writes `manifest.json`.
-- `scripts/refs/capture-sidebar.ts` — automation driver,
+- `tools/refs/capture-sidebar.ts` — automation driver,
   copied into the v1 tree by the shell script (module
   resolution). Pins: `KOKO_APPEARANCE=light|dark`,
   `KOKO_OPAQUE=1`, `KOKO_WINDOW_MATERIAL=solid`,
@@ -36,8 +36,9 @@ R1 gate number; gate against these.
   (1200,700) so no hover paint is captured. Fails if the
   seeded projects/selection never appear — a connecting or
   onboarding frame is never filed as a reference.
-- `scripts/refs/fakedaemon.py` — seeded daemon, copied from
-  `koko-v2/scripts/parity/fakedaemon.py`, `sidebar` profile:
+- `xtask` `fakedaemon` (Rust, ported from the old
+  `fakedaemon.py`, itself copied from
+  `koko-v2/scripts/parity/fakedaemon.py`), `sidebar` profile:
   Alpha/Beta/Gamma, 8 project threads + 2 recents, archived
   `{alpha: 1}`, failed Beta thread (red bell dot), fixed ids,
   2026-12-09 timestamps (audit §7.2). Same seed the Rune
@@ -144,8 +145,8 @@ with mark-all-read slot); no hover/menu/tooltip paint; text
 is Geist, crisp, untruncated except the Gamma project name
 and the long Alpha thread title; light and dark both Solid
 material. Compose the judging sheet with
-`scripts/refs/side-by-side.py` (ref left, Rune right, light
-over dark) and record the visual verdict beside any Δ8/255
+`cargo run -p xtask -- side-by-side` (ref left, Rune
+right, light over dark) and record the visual verdict beside any Δ8/255
 number — a high % with visibly wrong layout/type/icons is
 not a pass, and neither is a good-looking snap of the wrong
 state.

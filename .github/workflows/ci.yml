@@ -9,8 +9,17 @@ jobs:
         with: { toolchain: "1.100.1", components: "rustfmt,clippy" }
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: No JS/TS outside tools/refs, no Python anywhere
+        # App (src/) and parity tooling (xtask/) are Rust.
+        # The only JS/TS in the repo is the v1 reference
+        # capture harness in tools/refs/ (drives v1's gpuix
+        # automation API; never shipped, tools/refs/README.md).
+        run: |
+          bad=$(find . -path ./.git -prune -o -path ./target -prune -o -path ./tools/refs -prune -o -type f \( -name '*.js' -o -name '*.jsx' -o -name '*.ts' -o -name '*.tsx' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.mts' -o -name '*.cts' -o -name '*.py' \) -print)
+          if [ -n "$bad" ]; then echo "JS/TS/Python outside tools/refs:"; echo "$bad"; exit 1; fi
+          echo "clean: JS/TS only in tools/refs/, no Python"
       - name: Headless snap parity capture
         run: |
           cargo run -- --snap sidebar-selected.png --scene sidebar-selected --scale 1
@@ -45,6 +54,17 @@ jobs:
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" scripts\koko.iss
           Compress-Archive dist/koko-setup.exe koko-windows-installer.zip
           Get-FileHash koko-windows-single.zip, koko-windows-installer.zip | Format-Table
+      - name: Shipped artifacts carry no JS/TS/Python
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $want = @{ 'koko-windows-single.zip' = 'koko.exe'; 'koko-windows-installer.zip' = 'koko-setup.exe' }
+          foreach ($zip in $want.Keys) {
+            $entries = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip)).Entries.FullName
+            if ($entries.Count -ne 1 -or $entries[0] -ne $want[$zip]) { throw "$zip contains: $entries" }
+            if ($entries -match '\.(js|jsx|ts|tsx|mjs|cjs|mts|cts|py)$') { throw "$zip carries script files: $entries" }
+          }
+          Write-Host "clean: shipped zips hold only the exe / installer"
       - name: Silent install/uninstall test
         shell: pwsh
         run: |

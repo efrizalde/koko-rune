@@ -5,7 +5,7 @@
 # (capture-v1-sidebar.sh, docs/refs-b482d8f.md); scene/seed
 # definitions: docs/refs-r2-b482d8f.md.
 #
-#   scripts/refs/capture-v1-r2.sh [out-root]
+#   tools/refs/capture-v1-r2.sh [out-root]
 #
 # Out root gets the repo parity layout (transcript/ + composer/
 # reference-b482d8f/ with PNGs + manifest.json) plus fakedaemon
@@ -24,11 +24,10 @@ out=$(cd "$out" && pwd)
 work=${REFS_WORK:-"$HOME/.cache/koko-rune-refs"}
 v1="$work/koko-v1"
 mkdir -p "$work"
-
 fail() { echo "refs: $*" >&2; exit 1; }
 
 # --- preflight -------------------------------------------------
-for tool in bun pnpm python3 xvfb-run git; do
+for tool in bun pnpm cargo xvfb-run git; do
   command -v "$tool" >/dev/null || fail "missing $tool"
 done
 rustc +1.97.1 --version >/dev/null 2>&1 \
@@ -40,6 +39,20 @@ if [ "$(uname)" = Linux ]; then
   ls /usr/share/vulkan/icd.d/*.json >/dev/null 2>&1 \
     || fail "no Vulkan ICD (headless needs Mesa lavapipe); install: sudo apt-get install -y $apt_line"
 fi
+
+repo=$(cd "$here/../.." && pwd)
+# Seeded fakedaemon + manifest verification are Rust xtask
+# (ported from the old Python); build once, reuse per group.
+# Prefer the v1 fork toolchain when installed (refs CI) so
+# the capture does not fetch the app's pinned toolchain.
+if rustup toolchain list 2>/dev/null | grep -q '^1\.97\.1'; then
+  RUSTUP_TOOLCHAIN=1.97.1 cargo build --release -p xtask \
+    --manifest-path "$repo/Cargo.toml" --target-dir "$work/xtask-target"
+else
+  cargo build --release -p xtask \
+    --manifest-path "$repo/Cargo.toml" --target-dir "$work/xtask-target"
+fi
+xtask="$work/xtask-target/release/xtask"
 
 # --- v1 checkout at the pinned rev ----------------------------
 if [ ! -d "$v1/.git" ]; then
@@ -81,7 +94,7 @@ rm -rf "$REFS_SCRATCH"
 
 capture_group() {
   group=$1 profile=$2
-  python3 "$here/fakedaemon.py" "$port" "$profile" \
+  "$xtask" fakedaemon "$port" "$profile" \
     >"$out/fakedaemon-$group.log" 2>&1 &
   fake_pid=$!
   # shellcheck disable=SC2064
@@ -108,34 +121,5 @@ grep -q "rpc providers.list" "$out/fakedaemon-composer.log" \
   || fail "composer never asked fakedaemon for providers.list"
 
 # --- verify PNGs + write per-surface manifests ----------------
-python3 - "$out" "$V1_REV" <<'PY'
-import json, struct, sys, pathlib
-out, rev = pathlib.Path(sys.argv[1]), sys.argv[2]
-surfaces = {
-    "transcript": ("rich-bottom", "fakedaemon full profile, "
-                   "Transcript parity fixture tail"),
-    "composer": (None, "fakedaemon composer profile, Free-chat draft, "
-                       "stored Codex/GPT-6.1-Sol/Low choices"),
-}
-for surface, (stem, seed) in surfaces.items():
-    ref = out / surface / "reference-b482d8f"
-    names = ([f"{stem}-{t}-1280x820.png" for t in ("light", "dark")]
-             if stem else
-             [f"{s}-{t}-1280x820.png"
-              for s in ("draft", "model-picker")
-              for t in ("light", "dark")])
-    manifest = {"v1_repo": "efrizalde/koko", "v1_rev": rev,
-                "surface": surface, "size": [1280, 820],
-                "seed": seed, "material": "solid", "files": {}}
-    for name in names:
-        data = (ref / name).read_bytes()
-        assert data[:8] == b"\x89PNG\r\n\x1a\n", f"{name}: not a PNG"
-        w, h = struct.unpack(">II", data[16:24])
-        assert (w, h) == (1280, 820), f"{name}: {w}x{h}, want 1280x820"
-        manifest["files"][name] = {"width": w, "height": h,
-                                   "bytes": len(data)}
-    (ref / "manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n")
-    print("refs: verified", surface, ", ".join(manifest["files"]))
-PY
+"$xtask" manifest-r2 "$out" "$V1_REV"
 echo "refs: done -> $out"

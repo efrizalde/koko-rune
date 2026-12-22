@@ -4,15 +4,17 @@
 # `sidebar-selected{,-dark}` scenes (docs/r1-sidebar-audit.md
 # §7.2). Method + local blocker: docs/refs-b482d8f.md.
 #
-#   scripts/refs/capture-v1-sidebar.sh [out-dir]
+#   tools/refs/capture-v1-sidebar.sh [out-dir]
 #
 # Env: REFS_WORK (scratch checkout root, default
 # ~/.cache/koko-rune-refs), V1_REPO (default
 # https://github.com/efrizalde/koko), SKIP_ADDON_BUILD=1 to
 # reuse an already-built fork addon in the checkout.
 #
-# Needs (Linux): bun, pnpm 11.25.0, python3, xvfb-run, Rust
-# 1.97.1 (GPUIX fork toolchain), and GPUI's system packages
+# Needs (Linux): bun, pnpm 11.25.0, xvfb-run, Rust
+# 1.97.1 (GPUIX fork toolchain) + cargo for xtask (seeded
+# fakedaemon + manifests, Rust; no python), and GPUI's
+# system packages
 # incl. a Vulkan ICD (Mesa lavapipe headless). Preflight
 # fails with the exact apt line instead of hanging in the app.
 set -euo pipefail
@@ -25,11 +27,10 @@ out=$(cd "$out" && pwd)
 work=${REFS_WORK:-"$HOME/.cache/koko-rune-refs"}
 v1="$work/koko-v1"
 mkdir -p "$work"
-
 fail() { echo "refs: $*" >&2; exit 1; }
 
 # --- preflight -------------------------------------------------
-for tool in bun pnpm python3 xvfb-run git; do
+for tool in bun pnpm cargo xvfb-run git; do
   command -v "$tool" >/dev/null || fail "missing $tool"
 done
 rustc +1.97.1 --version >/dev/null 2>&1 \
@@ -41,6 +42,20 @@ if [ "$(uname)" = Linux ]; then
   ls /usr/share/vulkan/icd.d/*.json >/dev/null 2>&1 \
     || fail "no Vulkan ICD (headless needs Mesa lavapipe); install: sudo apt-get install -y $apt_line"
 fi
+
+repo=$(cd "$here/../.." && pwd)
+# Seeded fakedaemon + manifest verification are Rust xtask
+# (ported from the old Python); build once, reuse per group.
+# Prefer the v1 fork toolchain when installed (refs CI) so
+# the capture does not fetch the app's pinned toolchain.
+if rustup toolchain list 2>/dev/null | grep -q '^1\.97\.1'; then
+  RUSTUP_TOOLCHAIN=1.97.1 cargo build --release -p xtask \
+    --manifest-path "$repo/Cargo.toml" --target-dir "$work/xtask-target"
+else
+  cargo build --release -p xtask \
+    --manifest-path "$repo/Cargo.toml" --target-dir "$work/xtask-target"
+fi
+xtask="$work/xtask-target/release/xtask"
 
 # --- v1 checkout at the pinned rev ----------------------------
 if [ ! -d "$v1/.git" ]; then
@@ -75,7 +90,7 @@ ls "$app"/native/build/gpuix-native.*.node >/dev/null 2>&1 \
 # --- seeded daemon + capture ----------------------------------
 cp "$here/capture-sidebar.ts" "$app/scripts/refs-capture-sidebar.ts"
 port=${REFS_PORT:-44173}
-python3 "$here/fakedaemon.py" "$port" sidebar >"$out/fakedaemon.log" 2>&1 &
+"$xtask" fakedaemon "$port" sidebar >"$out/fakedaemon.log" 2>&1 &
 fake_pid=$!
 trap 'kill $fake_pid 2>/dev/null || true' EXIT
 sleep 1
@@ -97,21 +112,5 @@ grep -q "rpc threads.list" "$out/fakedaemon.log" \
   || fail "app never asked fakedaemon for threads.list"
 grep -q "rpc threads.get" "$out/fakedaemon.log" \
   || fail "selected thread never opened (no threads.get)"
-python3 - "$out" "$V1_REV" <<'PY'
-import json, struct, sys, pathlib
-out, rev = pathlib.Path(sys.argv[1]), sys.argv[2]
-manifest = {"v1_repo": "efrizalde/koko", "v1_rev": rev,
-            "scene": "sidebar-selected", "size": [1280, 820],
-            "seed": "fakedaemon sidebar profile (audit 7.2)",
-            "material": "solid", "files": {}}
-for theme in ("light", "dark"):
-    name = f"selected-{theme}-1280x820.png"
-    data = (out / name).read_bytes()
-    assert data[:8] == b"\x89PNG\r\n\x1a\n", f"{name}: not a PNG"
-    w, h = struct.unpack(">II", data[16:24])
-    assert (w, h) == (1280, 820), f"{name}: {w}x{h}, want 1280x820"
-    manifest["files"][name] = {"width": w, "height": h, "bytes": len(data)}
-(out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-print("refs: verified", ", ".join(manifest["files"]))
-PY
+"$xtask" manifest-sidebar "$out" "$V1_REV"
 echo "refs: done -> $out"
