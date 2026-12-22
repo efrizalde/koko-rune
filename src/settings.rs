@@ -1465,7 +1465,7 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                 t.dim(0.62),
             )
             .font(font(12.0, 400.0).lh(19.2))
-            .pt(22.0),
+            .pt(12.0),
         );
     let window_rows = |t: Tokens| {
         vec![

@@ -35,8 +35,10 @@ carrying the scene's relative labels), two
 terminal whose `terminals.subscribe` replays the scene's
 six lines as a `terminal.output` notification (v1 paints
 the terminal from that notification, not the result).
-Machines reads the existing `network.status` seed
-(disabled, no machines).
+Machines reads the `network.status` seed (disabled, self
+member only, no Tailscale). Projects needs `KOKO_GROUPS=1`
+(group menu gates on daemon >= 0.15.0; the seed reports the
+v1 app version) and a seeded `projects.browse` listing.
 
 ## Harness
 
@@ -70,3 +72,36 @@ shows the hero headline + CTA with no lit-grid blob at the
 pointer. No intro/toast/hover leftovers. Judge Rune snaps
 side by side with `cargo run -p xtask -- side-by-side`;
 Δ8/255 alone is not a pass.
+
+## Capture + Δ8 (2026-12-22)
+
+Captured in CI run 51157856900 (after three probe/seed
+fixes: group-menu gate, terminal-screen probe,
+network.status shape), reviewed by eye, filed in
+`parity/r5/reference-b482d8f/` with manifest. Whole-frame
+Δ8/255 vs the Rune seeded scenes (`xtask compare`):
+
+| Scene | light | dark |
+| --- | ---: | ---: |
+| projects | 88.98 | 86.76 |
+| palette | 20.53 | 22.21 |
+| find | 87.59 | 87.57 |
+| onboarding | 92.85 | 92.88 |
+| machines | 64.48 | 64.75 |
+| terminal | 91.91 | 91.98 |
+| tasks | 94.84 | 94.76 |
+
+Visual judgement: tasks/terminal/onboarding are v1-like
+side by side. Palette is a real gap, not a metric artifact:
+v1 dims the whole app with a dark scrim, selects
+"Resume session" with a green outline, shows Ctrl key
+chips and no "All machines" pill; the Rune scene paints a
+pale backdrop, different Suggested rows and ⌘ chips.
+Machines is structurally mismatched: v1 is Settings >
+Machines network-off (Tailscale-missing card + turn-on),
+the Rune scene paints its own machines page. Find/projects
+sit in the high 80s with the seeded transcript/sidebar
+differences. Rest mean including palette/machines is
+~79.6; excluding those two structural gaps ~91.1. Neither
+is a pass; palette scrim/rows and machines surface are the
+top rest causes.
