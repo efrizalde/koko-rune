@@ -1,0 +1,1123 @@
+//! R2 transcript: v1 turns (user bubble, assistant markdown,
+//! work/tool fold, diffs, hover footer) over the seeded fixture
+//! and daemon `threads.get` entries.
+//!
+//! Geometry measured off the koko-v2 parity transcript refs
+//! (rich-top/mid/bottom, work-expanded, 1280x820): centred
+//! 735px column, user bubble h37 r14 right-aligned, assistant
+//! prose 14/23, turn pitch 135 for two-line answers, footer
+//! (copy/fork/time) under each assistant turn, user footer as
+//! a hover overlay at the bubble's lower right, composer box
+//! h106 r16. Markdown is parsed here (headings, lists, quote,
+//! table, fenced code/diff, inline code/bold/italic/strike/
+//! link runs) into Rune rich-text spans; no kit Markdown, so
+//! metrics stay v1's.
+
+use rune::{Color, El, Icon, ScrollSpec, Span, col, el, icon, rich, row, text};
+
+use crate::{CLAUDE, MARK, State, Tokens, font, glyph, hue, label};
+
+static COPY: Icon = glyph(
+    "copy",
+    r#"<rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M5 15V6a2 2 0 0 1 2-2h9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+);
+static FORK: Icon = glyph(
+    "fork",
+    r#"<circle cx="6" cy="5" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="18" cy="5" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="19" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M6 7.4v3.1a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7.4M12 12.5v4.1" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+);
+static WRENCH: Icon = glyph(
+    "wrench",
+    r#"<path d="M14.7 6.3a4.2 4.2 0 0 0-5.6 5L3 17.4V21h3.6l6.1-6.1a4.2 4.2 0 0 0 5-5.6l-2.9 2.9-2.4-.6-.6-2.4Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
+);
+static WRAP_ICON: Icon = glyph(
+    "wrap",
+    r#"<path d="M4 6h13M4 11h16M4 16h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="m17 13.5 3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static HAND: Icon = glyph(
+    "hand",
+    r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-6.5a1.5 1.5 0 0 1 3 0V12m0-4.5a1.5 1.5 0 0 1 3 0V15a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.9-3.2L3.6 15a1.6 1.6 0 0 1 2.6-1.8L8 15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static NOTE: Icon = glyph(
+    "note",
+    r#"<rect x="5" y="3.5" width="14" height="17" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9 8h6M9 12h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+);
+static BARS: Icon = glyph(
+    "bars",
+    r#"<path d="M5 20v-6M10 20V10M15 20V6M20 20v-9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+static FILE_ICON: Icon = glyph(
+    "file",
+    r#"<path d="M6 3h8l4 4v14H6Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14 3v4h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
+);
+static TERM: Icon = glyph(
+    "term",
+    r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m7 9 3 3-3 3M12.5 15.5H17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+/// One tool/work member inside a Worked fold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    /// Row label, e.g. "Edited src/orders.rs" / "Ran cargo test".
+    pub label: String,
+    /// True for command rows (terminal glyph), false for edits.
+    pub command: bool,
+    /// Unified-diff body for edit rows, when the daemon sent one.
+    pub diff: Option<String>,
+}
+
+/// One conversation turn: user bubble + assistant body.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Turn {
+    /// User prompt text (markdown-lite: plain).
+    pub user: String,
+    /// User footer clock, e.g. "9:15 AM" (hover overlay).
+    pub user_at: String,
+    /// Assistant markdown body.
+    pub assistant: String,
+    /// Assistant footer clock.
+    pub at: String,
+    /// Work fold label ("Worked for 18s"); empty = no fold.
+    pub worked: String,
+    /// Fold summary ("Edited 1 file · ran 1 command").
+    pub work_summary: String,
+    /// Tool members shown when the fold is open.
+    pub tools: Vec<ToolCall>,
+    /// Fold open state (seeded scenes / press toggles).
+    pub work_open: bool,
+    /// Date separator above the turn ("Yesterday · Tuesday, Dec 8, 2026").
+    pub date: String,
+    /// User attachment thumbnail label (seeded screenshot tile).
+    pub attachment: bool,
+}
+
+/// Which seeded slice a scene paints (scroll framing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Slice {
+    /// Rich tail (rich-bottom refs): previous footer + 4 turns.
+    #[default]
+    Tail,
+    /// Rich head (rich-top refs): date, worked fold, markdown.
+    Top,
+    /// Work-expanded refs: quote, attachment, open fold, code.
+    Work,
+    /// Live daemon thread: every turn, no seed framing.
+    Live,
+}
+
+fn turn(user: &str, assistant: &str, user_at: &str, at: &str) -> Turn {
+    Turn {
+        user: user.to_owned(),
+        assistant: assistant.to_owned(),
+        user_at: user_at.to_owned(),
+        at: at.to_owned(),
+        ..Turn::default()
+    }
+}
+
+/// The koko-v2 transcript seed (fakedaemon `transcript()`):
+/// five turns; the tail scene frames the last four plus the
+/// first turn's footer, exactly like rich-bottom.
+#[must_use]
+pub fn seed_tail() -> Vec<Turn> {
+    vec![
+        turn(
+            "What about the rollout order?",
+            "Start with the nullable column, then the compare-and-swap, and only then the backfill, so every step can be rolled back on its own if the numbers move.",
+            "9:11 AM",
+            "9:12 AM",
+        ),
+        turn(
+            "Can we ship the column without the code change?",
+            "Yes. The column is nullable and unused until the compare-and-swap lands, so the migration can go out first and bake for a day. That also gives the backfill time to finish on the large tenant tables.",
+            "9:12 AM",
+            "9:13 AM",
+        ),
+        turn(
+            "How long does the backfill take?",
+            "About 11 minutes for 2.1M rows at 500 rows per batch with the 50 ms pause. Without the pause it finishes in 3 minutes but holds row locks long enough to spike checkout latency, so keep the pause.",
+            "9:13 AM",
+            "9:14 AM",
+        ),
+        turn(
+            "Should the webhook return 200 on a lost CAS?",
+            "Yes — a lost compare-and-swap means the order is already in a terminal state, which is a successful delivery from the provider's perspective. Returning 5xx would trigger retries that can never succeed.",
+            "9:15 AM",
+            "9:15 AM",
+        ),
+        turn(
+            "What about metrics?",
+            "Added a counter `orders_cas_conflict_total` labelled by writer. If it stays near zero after rollout, the race is gone; a spike would mean a writer we missed.",
+            "9:15 AM",
+            "9:16 AM",
+        ),
+    ]
+}
+
+/// Rich head turn (rich-top refs): heading, inline runs, list,
+/// table, fenced code — the markdown surface in one turn.
+#[must_use]
+pub fn seed_top() -> Vec<Turn> {
+    let mut t = turn(
+        "Fix the flaky checkout test and explain the root cause.",
+        "## Root cause\n\nThe checkout test is **flaky** because `reserveStock` races the *payment webhook*: both write `order.status`, and the last writer wins. When the webhook lands first, the reservation overwrites `paid` with `reserved`, so the assertion on `paid` fails roughly one run in five.\n\nKey observations:\n\n- The race needs the webhook to arrive within ~40 ms of the reservation\n- `order.status` has no version column, so neither write can detect the conflict\n- Retries mask it in CI, which is why it only shows up locally\n\n| Writer | Field | Guard |\n| --- | --- | --- |\n| `reserveStock` | `status = reserved` | none |\n| webhook | `status = paid` | signature check |\n\nThe fix is a compare-and-swap on a new `version` column:\n\n```typescript\nexport async function reserveStock(orderId: string): Promise<boolean> {\n  const order = await orders.findById(orderId)\n  const updated = await orders.update(\n    { id: orderId, version: order.version },\n    { status: 'reserved', version: order.version + 1 },\n  )\n  return updated === 1\n}\n```",
+        "9:58 AM",
+        "10:00 AM",
+    );
+    t.date = "Yesterday · Tuesday, Dec 8, 2026".to_owned();
+    t.worked = "Worked for 18s".to_owned();
+    t.work_summary = "Edited 1 file · ran 1 command".to_owned();
+    t.tools = seed_tools();
+    vec![t]
+}
+
+fn seed_tools() -> Vec<ToolCall> {
+    vec![
+        ToolCall {
+            label: "Edited src/orders.ts".to_owned(),
+            command: false,
+            diff: Some(
+                "-  await orders.update({ id: orderId }, { status: 'reserved' })\n+  await orders.update(\n+    { id: orderId, version: order.version },\n+    { status: 'reserved', version: order.version + 1 },\n+  )"
+                    .to_owned(),
+            ),
+        },
+        ToolCall {
+            label: "Ran cargo test checkout".to_owned(),
+            command: true,
+            diff: None,
+        },
+    ]
+}
+
+/// Work-expanded slice (work-expanded / rich-mid refs): quote
+/// with link, user attachment tile, open work fold, code block.
+#[must_use]
+pub fn seed_work() -> Vec<Turn> {
+    let mut first = turn(
+        "",
+        "> Note: the webhook handler needs the same treatment, otherwise it can still clobber a reservation that landed first. See [the migration notes](https://example.invalid/migration) for the backfill plan.\n\nI also added a regression test that forces the interleaving with a barrier, so this stays fixed.",
+        "",
+        "10:00 AM",
+    );
+    first.user.clear();
+    let mut second = turn(
+        "Here is the failing screenshot from CI. Can you apply the fix?",
+        "Here is the longer version of the migration, with the backfill batched so it does not lock the table:\n\n```rust\npub async fn backfill_versions(pool: &PgPool) -> Result<u64, sqlx::Error> {\n    let mut total = 0u64;\n    loop {\n        let updated = sqlx::query(\n            \"UPDATE orders SET version = 1 WHERE id IN (SELECT id FROM orders WHERE version IS NULL LIMIT 500)\",\n        )\n        .execute(pool)\n        .await?;\n        total += updated.rows_affected();\n        if updated.rows_affected() == 0 {\n            break;\n        }\n    }\n    Ok(total)\n}\n```",
+        "10:01 AM",
+        "10:02 AM",
+    );
+    second.attachment = true;
+    second.worked = "Worked for 26s".to_owned();
+    second.work_summary = "Edited 1 file · ran 1 command".to_owned();
+    second.tools = seed_tools();
+    second.work_open = true;
+    vec![first, second]
+}
+
+// ------------------------------------------------------------ markdown
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Block {
+    Para(String),
+    Heading(String),
+    List(Vec<String>),
+    Quote(String),
+    Code { lang: String, body: String },
+    Table(Vec<Vec<String>>),
+    Rule,
+}
+
+/// Block-level markdown subset v1 transcripts use. Unknown
+/// lines stay prose; nothing is dropped.
+fn parse_blocks(md: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut para: Vec<&str> = Vec::new();
+    let flush = |para: &mut Vec<&str>, blocks: &mut Vec<Block>| {
+        if !para.is_empty() {
+            blocks.push(Block::Para(para.join(" ")));
+            para.clear();
+        }
+    };
+    let mut lines = md.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if let Some(lang) = trimmed.strip_prefix("```") {
+            flush(&mut para, &mut blocks);
+            let mut body = Vec::new();
+            for next in lines.by_ref() {
+                if next.trim_start().starts_with("```") {
+                    break;
+                }
+                body.push(next);
+            }
+            blocks.push(Block::Code {
+                lang: lang.trim().to_owned(),
+                body: body.join("\n"),
+            });
+        } else if trimmed.is_empty() {
+            flush(&mut para, &mut blocks);
+        } else if let Some(head) = trimmed.strip_prefix("## ").or(trimmed.strip_prefix("# ")) {
+            flush(&mut para, &mut blocks);
+            blocks.push(Block::Heading(head.trim().to_owned()));
+        } else if trimmed == "---" || trimmed == "***" {
+            flush(&mut para, &mut blocks);
+            blocks.push(Block::Rule);
+        } else if let Some(quote) = trimmed.strip_prefix("> ") {
+            flush(&mut para, &mut blocks);
+            let mut text = quote.to_owned();
+            while let Some(next) = lines.peek() {
+                match next.trim().strip_prefix("> ") {
+                    Some(more) => {
+                        text.push(' ');
+                        text.push_str(more);
+                        lines.next();
+                    }
+                    None => break,
+                }
+            }
+            blocks.push(Block::Quote(text));
+        } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+            flush(&mut para, &mut blocks);
+            let mut items = vec![trimmed[2..].trim().to_owned()];
+            while let Some(next) = lines.peek() {
+                let next = next.trim();
+                if next.starts_with("- ") || next.starts_with("* ") {
+                    items.push(next[2..].trim().to_owned());
+                    lines.next();
+                } else {
+                    break;
+                }
+            }
+            blocks.push(Block::List(items));
+        } else if trimmed.starts_with('|') {
+            flush(&mut para, &mut blocks);
+            let mut rows = vec![table_row(trimmed)];
+            while let Some(next) = lines.peek() {
+                let next = next.trim();
+                if next.starts_with('|') {
+                    if !next.contains("---") {
+                        rows.push(table_row(next));
+                    }
+                    lines.next();
+                } else {
+                    break;
+                }
+            }
+            blocks.push(Block::Table(rows));
+        } else {
+            para.push(trimmed);
+        }
+    }
+    flush(&mut para, &mut blocks);
+    blocks
+}
+
+fn table_row(line: &str) -> Vec<String> {
+    line.trim_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().to_owned())
+        .collect()
+}
+
+/// Inline runs: `code`, **bold**, *italic*, ~~strike~~,
+/// [label](url). Returns plain text + spans + strike ranges.
+fn parse_inline(src: &str, t: Tokens) -> (String, Vec<Span>, Vec<(usize, usize)>) {
+    let mut out = String::new();
+    let mut spans = Vec::new();
+    let mut strikes = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        let rest = &src[i..];
+        let (marker, kind) = if rest.starts_with("**") {
+            ("**", 0)
+        } else if rest.starts_with("~~") {
+            ("~~", 1)
+        } else if rest.starts_with('`') {
+            ("`", 2)
+        } else if rest.starts_with('*') || rest.starts_with('_') {
+            (&rest[..1], 3)
+        } else if rest.starts_with('[') {
+            ("[", 4)
+        } else {
+            ("", 9)
+        };
+        if kind == 9 {
+            let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+            out.push_str(&rest[..ch_len]);
+            i += ch_len;
+            continue;
+        }
+        if kind == 4 {
+            if let Some(close) = rest.find("](")
+                && let Some(end) = rest[close..].find(')')
+            {
+                let label_text = &rest[1..close];
+                let start = out.len();
+                out.push_str(label_text);
+                spans.push(
+                    Span::new(start, out.len())
+                        .weight(600.0)
+                        .underline(t.dim(0.45)),
+                );
+                i += close + end + 1;
+                continue;
+            }
+            out.push('[');
+            i += 1;
+            continue;
+        }
+        let after = i + marker.len();
+        if let Some(rel) = src[after..].find(marker) {
+            let inner = &src[after..after + rel];
+            if inner.is_empty() || (kind == 3 && (inner.starts_with(' ') || inner.ends_with(' '))) {
+                out.push_str(marker);
+                i = after;
+                continue;
+            }
+            let start = out.len();
+            out.push_str(inner);
+            let end = out.len();
+            match kind {
+                0 => spans.push(Span::new(start, end).weight(700.0)),
+                1 => strikes.push((start, end)),
+                2 => spans.push(Span::new(start, end).mono().size(13.0).bg(t.code_bg, 4.0)),
+                _ => spans.push(Span::new(start, end).italic()),
+            }
+            i = after + rel + marker.len();
+        } else {
+            out.push_str(marker);
+            i = after;
+            let _ = bytes;
+        }
+    }
+    (out, spans, strikes)
+}
+
+/// Rich prose element at v1 metrics (14/23, selectable).
+fn prose(src: &str, t: Tokens, size: f32, color: Color) -> El {
+    let (plain, spans, strikes) = parse_inline(src, t);
+    let mut el = rich(plain, spans)
+        .font(font(size, 400.0).lh(23.0))
+        .color(color)
+        .wrap()
+        .selectable(true);
+    for (start, end) in strikes {
+        el = el.strike(start, end, None);
+    }
+    el
+}
+
+fn code_block(lang: &str, body: &str, t: Tokens) -> El {
+    let header = row()
+        .key("code-header")
+        .h(30.0)
+        .items_center()
+        .pl(12.0)
+        .pr(8.0)
+        .child(label(lang, 12.5, 400.0, t.dim(0.58)).font(font(12.5, 400.0).mono()))
+        .child(el().grow(1.0))
+        .child(icon(&WRAP_ICON, 14.0).color(t.dim(0.58)))
+        .child(el().w(10.0))
+        .child(icon(&COPY, 14.0).color(t.dim(0.58)));
+    let lines: Vec<El> = body
+        .lines()
+        .map(|line| {
+            let (plain, spans) = highlight(line, t);
+            rich(plain, spans)
+                .font(font(13.0, 400.0).mono().lh(20.0))
+                .color(t.text)
+                .truncate()
+        })
+        .collect();
+    let mut body_el = col().key("code-body").px(12.0).pb(12.0);
+    for line in lines {
+        body_el = body_el.child(line);
+    }
+    col()
+        .key("code-block")
+        .w_full()
+        .radius(12.0)
+        .fill(t.code_bg)
+        .child(header)
+        .child(body_el)
+}
+
+/// Tiny syntax tint (keyword/string/number/fn-name), v1 hues.
+fn highlight(line: &str, t: Tokens) -> (String, Vec<Span>) {
+    const KEYWORDS: &[&str] = &[
+        "export", "async", "function", "const", "let", "mut", "return", "await", "pub", "fn",
+        "loop", "if", "break", "struct", "impl", "for", "in", "match", "new", "true", "false",
+    ];
+    let mut spans = Vec::new();
+    let mut i = 0;
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    while i < chars.len() {
+        let (pos, ch) = chars[i];
+        if ch == '\'' || ch == '"' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].1 != ch {
+                j += 1;
+            }
+            let end = if j < chars.len() {
+                chars[j].0 + 1
+            } else {
+                line.len()
+            };
+            spans.push(Span::new(pos, end).color(hue(0x0003_26A5)));
+            i = j + 1;
+        } else if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut j = i;
+            while j < chars.len() && (chars[j].1.is_ascii_alphanumeric() || chars[j].1 == '_') {
+                j += 1;
+            }
+            let end = if j < chars.len() {
+                chars[j].0
+            } else {
+                line.len()
+            };
+            let word = &line[pos..end];
+            let next = line[end..].trim_start();
+            if KEYWORDS.contains(&word) {
+                spans.push(Span::new(pos, end).color(hue(0x00D7_3A49)));
+            } else if next.starts_with('(') {
+                spans.push(Span::new(pos, end).color(hue(0x006F_42C1)));
+            } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                spans.push(Span::new(pos, end).color(hue(0x0000_5CC5)));
+            }
+            i = j;
+        } else if ch.is_ascii_digit() {
+            let mut j = i;
+            while j < chars.len() && (chars[j].1.is_ascii_alphanumeric() || chars[j].1 == '.') {
+                j += 1;
+            }
+            let end = if j < chars.len() {
+                chars[j].0
+            } else {
+                line.len()
+            };
+            spans.push(Span::new(pos, end).color(hue(0x0000_5CC5)));
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    let _ = t;
+    (line.to_owned(), spans)
+}
+
+/// Unified diff rows: + green wash, - red wash, mono 12.5/19.
+fn diff_block(diff: &str, t: Tokens) -> El {
+    let mut block = col()
+        .key("diff")
+        .w_full()
+        .radius(8.0)
+        .fill(t.code_bg)
+        .py(6.0);
+    for line in diff.lines() {
+        let (fill, color) = if line.starts_with('+') {
+            (hue(0x0000_BC7D).alpha(0.13), t.text)
+        } else if line.starts_with('-') {
+            (t.red.alpha(0.11), t.text)
+        } else {
+            (Color::TRANSPARENT, t.dim(0.78))
+        };
+        block = block.child(
+            row().h(19.0).items_center().px(10.0).fill(fill).child(
+                text(line.to_owned())
+                    .font(font(12.5, 400.0).mono().lh(19.0))
+                    .color(color)
+                    .truncate(),
+            ),
+        );
+    }
+    block
+}
+
+fn table(rows: &[Vec<String>], t: Tokens) -> El {
+    let mut block = col().key("table").w_full().border(1.0, t.wash(0.10));
+    for (ri, cells) in rows.iter().enumerate() {
+        let mut row_el = row().h(37.0).items_center();
+        if ri == 0 {
+            row_el = row_el.fill(t.code_bg);
+        }
+        for (ci, cell) in cells.iter().enumerate() {
+            let (plain, spans, _) = parse_inline(cell, t);
+            let mut cell_el = rich(plain, spans)
+                .font(font(14.0, if ri == 0 { 600.0 } else { 400.0 }).lh(23.0))
+                .color(t.text)
+                .truncate();
+            if ci + 1 < cells.len() {
+                cell_el = cell_el.grow(1.0).shrink();
+            }
+            row_el = row_el.child(
+                col()
+                    .grow(1.0)
+                    .h_full()
+                    .justify_center()
+                    .pl(12.0)
+                    .border_sides(
+                        [0.0, 0.0, 0.0, if ci == 0 { 0.0 } else { 1.0 }],
+                        t.wash(0.10),
+                    )
+                    .child(cell_el),
+            );
+        }
+        if ri > 0 {
+            row_el = row_el.border_sides([1.0, 0.0, 0.0, 0.0], t.wash(0.10));
+        }
+        block = block.child(row_el);
+    }
+    block
+}
+
+fn block_el(block: &Block, t: Tokens) -> El {
+    match block {
+        Block::Para(src) => prose(src, t, 14.0, t.text),
+        Block::Heading(src) => {
+            let (plain, spans, _) = parse_inline(src, t);
+            rich(plain, spans)
+                .font(font(22.0, 700.0).lh(28.0))
+                .color(t.text)
+                .wrap()
+        }
+        Block::List(items) => {
+            let mut list = col().gap(4.0);
+            for item in items {
+                list = list.child(
+                    row()
+                        .items_start()
+                        .child(label("•", 14.0, 400.0, t.text).w(18.0).pl(4.0))
+                        .child(prose(item, t, 14.0, t.text).grow(1.0).shrink()),
+                );
+            }
+            list
+        }
+        Block::Quote(src) => row()
+            .items_stretch()
+            .child(el().w(2.0).fill(t.wash(0.18)))
+            .child(el().w(14.0))
+            .child(prose(src, t, 14.0, t.dim(0.78)).grow(1.0).shrink()),
+        Block::Code { lang, body } => {
+            if lang == "diff" {
+                diff_block(body, t)
+            } else {
+                code_block(lang, body, t)
+            }
+        }
+        Block::Table(rows) => table(rows, t),
+        Block::Rule => el().h(1.0).w_full().fill(t.wash(0.10)),
+    }
+}
+
+// ------------------------------------------------------------ turns
+
+fn footer(at: &str, t: Tokens, key: &str) -> El {
+    row()
+        .key(key.to_owned())
+        .h(20.0)
+        .items_center()
+        .gap(14.0)
+        .child(icon(&COPY, 13.0).color(t.dim(0.58)))
+        .child(icon(&FORK, 13.0).color(t.dim(0.58)))
+        .child(label(at, 12.5, 400.0, t.dim(0.58)))
+}
+
+/// User hover footer: time + copy/fork, absolute overlay so
+/// it never shifts the turn pitch (v1 behaviour).
+fn user_footer(at: &str, t: Tokens) -> El {
+    row()
+        .key("user-footer")
+        .h(20.0)
+        .items_center()
+        .gap(10.0)
+        .child(label(at, 12.5, 400.0, t.dim(0.58)))
+        .child(icon(&COPY, 13.0).color(t.dim(0.58)))
+        .child(icon(&FORK, 13.0).color(t.dim(0.58)))
+}
+
+fn attachment_tile(t: Tokens) -> El {
+    // Seeded CI screenshot tile (64x64 cover in v1; the seed
+    // image is striped bars, drawn as bands, no asset needed).
+    let bands: [(u32, f32); 5] = [
+        (0x002B_2B3A, 10.0),
+        (0x00C8_E6A0, 8.0),
+        (0x003B_82F6, 8.0),
+        (0x00E5_3B3B, 8.0),
+        (0x002B_2B3A, 30.0),
+    ];
+    let mut tile = col()
+        .key("attachment")
+        .size(64.0, 64.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .border(1.0, t.wash(0.10));
+    for (color, h) in bands {
+        tile = tile.child(el().h(h).w_full().fill(hue(color)));
+    }
+    tile.child(
+        el().absolute(10.0, 42.0)
+            .size(30.0, 6.0)
+            .radius(3.0)
+            .fill(Color::WHITE),
+    )
+}
+
+fn work_fold(turn: &Turn, idx: usize, t: Tokens) -> El {
+    let chevron: &'static Icon = if turn.work_open {
+        &crate::CHEV_D
+    } else {
+        &crate::CHEV_R
+    };
+    let mut fold = col().key(format!("work-{idx}")).w_full().child(
+        row()
+            .key(format!("work-head-{idx}"))
+            .role("button")
+            .label(turn.worked.clone())
+            .h(28.0)
+            .items_center()
+            .gap(8.0)
+            .hover(t.wash(0.037))
+            .radius(6.0)
+            .on_press(move |s: &mut State| {
+                if let Some(turn) = s.transcript.get_mut(idx) {
+                    turn.work_open = !turn.work_open;
+                }
+            })
+            .child(icon(&WRENCH, 13.0).color(t.dim(0.58)))
+            .child(label(
+                &turn.worked,
+                14.0,
+                if turn.work_open { 600.0 } else { 400.0 },
+                if turn.work_open { t.text } else { t.dim(0.68) },
+            ))
+            .child(el().grow(1.0))
+            .child(icon(chevron, 12.0).color(t.dim(0.45))),
+    );
+    if turn.work_open {
+        let mut members = col().pl(6.0).gap(2.0).child(
+            row()
+                .h(24.0)
+                .items_center()
+                .gap(8.0)
+                .child(icon(&crate::CHEV_R, 11.0).color(t.dim(0.45)))
+                .child(label(&turn.work_summary, 13.5, 400.0, t.dim(0.68))),
+        );
+        for tool in &turn.tools {
+            members = members.child(
+                row()
+                    .h(24.0)
+                    .items_center()
+                    .gap(8.0)
+                    .pl(19.0)
+                    .child(
+                        icon(if tool.command { &TERM } else { &FILE_ICON }, 13.0)
+                            .color(t.dim(0.58)),
+                    )
+                    .child(label(&tool.label, 13.5, 400.0, t.dim(0.78))),
+            );
+            if let Some(diff) = &tool.diff {
+                members = members.child(col().pl(19.0).pb(4.0).child(diff_block(diff, t)));
+            }
+        }
+        fold = fold.child(members);
+    }
+    fold.child(el().h(1.0).w_full().fill(t.wash(0.08)).mt(6.0))
+}
+
+fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
+    let mut col_el = col().key(format!("turn-{idx}")).w_full();
+    if !turn.date.is_empty() {
+        col_el = col_el.child(
+            row()
+                .key("date-sep")
+                .h(28.0)
+                .items_center()
+                .gap(16.0)
+                .child(el().grow(1.0).h(1.0).fill(t.wash(0.08)))
+                .child(label(&turn.date, 12.5, 400.0, t.dim(0.45)))
+                .child(el().grow(1.0).h(1.0).fill(t.wash(0.08))),
+        );
+    }
+    if turn.attachment {
+        col_el = col_el.child(row().justify_end().pb(8.0).child(attachment_tile(t)));
+    }
+    if !turn.user.is_empty() {
+        let hovered = s.hover_turn == Some(idx);
+        let mut bubble_row = row()
+            .key(format!("user-{idx}"))
+            .justify_end()
+            .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                s.hover_turn = if hovered { Some(idx) } else { None };
+            })
+            .child(
+                row()
+                    .max_w(560.0)
+                    .min_h(37.0)
+                    .items_center()
+                    .px(14.0)
+                    .py(8.0)
+                    .radius(14.0)
+                    .fill(t.bubble)
+                    .child(
+                        text(turn.user.clone())
+                            .font(font(14.0, 400.0).lh(21.0))
+                            .color(t.text)
+                            .wrap(),
+                    ),
+            );
+        if hovered && !turn.user_at.is_empty() {
+            // Overlay below-right of the bubble, over the next
+            // turn's first line, like the rich-bottom ref.
+            bubble_row = bubble_row.child(user_footer(&turn.user_at, t).absolute(548.0, 40.0));
+        }
+        col_el = col_el.child(bubble_row);
+    }
+    if !turn.worked.is_empty() {
+        col_el = col_el.child(el().h(14.0)).child(work_fold(turn, idx, t));
+    }
+    let blocks = parse_blocks(&turn.assistant);
+    let mut body = col().key(format!("assistant-{idx}")).gap(14.0).pt(16.0);
+    for block in &blocks {
+        body = body.child(block_el(block, t));
+    }
+    col_el = col_el.child(body);
+    if !turn.at.is_empty() {
+        col_el = col_el
+            .child(el().h(2.0))
+            .child(footer(&turn.at, t, &format!("footer-{idx}")));
+    }
+    col_el
+}
+
+/// Prompt-rail ticks left of the column (v1 minimap dashes).
+fn prompt_rail(t: Tokens) -> El {
+    let mut rail = col().key("prompt-rail").gap(9.0);
+    for i in 0..9 {
+        rail = rail.child(
+            el().size(if i == 6 { 14.0 } else { 8.0 }, 2.0)
+                .radius(1.0)
+                .fill(t.dim(if i == 6 { 0.68 } else { 0.30 })),
+        );
+    }
+    rail.absolute(20.0, 252.0)
+}
+
+/// Transcript scroll column + composer, replacing the empty
+/// placeholder once a thread is open / seeded.
+pub fn view(s: &State, t: Tokens) -> El {
+    let mut column = col().key("transcript-column").w(735.0);
+    match s.slice {
+        Slice::Tail => {
+            // Previous turn's footer frames the top (rich-bottom).
+            if let Some(first) = s.transcript.first() {
+                column = column
+                    .child(el().h(7.0))
+                    .child(footer(&first.at, t, "footer-prev"))
+                    .child(el().h(10.0));
+            }
+            for (i, turn) in s.transcript.iter().enumerate().skip(1) {
+                if i > 1 {
+                    column = column.child(el().h(14.0));
+                }
+                column = column.child(turn_el(turn, i, s, t));
+            }
+        }
+        Slice::Top | Slice::Work | Slice::Live => {
+            if s.slice == Slice::Top {
+                column = column.child(el().h(24.0));
+            }
+            for (i, turn) in s.transcript.iter().enumerate() {
+                if i > 0 {
+                    column = column.child(el().h(14.0));
+                }
+                column = column.child(turn_el(turn, i, s, t));
+            }
+        }
+    }
+    column = column.child(el().h(24.0));
+    let scroll = row()
+        .key("transcript-scroll")
+        .grow(1.0)
+        .min_h(0.0)
+        .justify_center()
+        .child(column)
+        .scroll(ScrollSpec::default());
+    col()
+        .key("transcript")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(scroll)
+        .child(composer(t))
+        .child(prompt_rail(t))
+}
+
+/// Thread composer box (rich refs): placeholder + control row.
+/// Static surface; the editor is the composer lane (R2).
+fn composer(t: Tokens) -> El {
+    let box_el = col()
+        .key("thread-composer")
+        .w(735.0)
+        .h(106.0)
+        .radius(16.0)
+        .fill(t.composer)
+        .border(1.0, t.wash(0.08))
+        .shadow(1.0, 6.0, Color::BLACK.alpha(0.03))
+        .px(16.0)
+        .pt(16.0)
+        .pb(12.0)
+        .child(label(
+            "Ask anything, @ to mention, $ skills, or / commands",
+            14.0,
+            400.0,
+            t.dim(0.34),
+        ))
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .items_center()
+                .gap(14.0)
+                .child(icon(&crate::PLUS, 15.0).color(t.dim(0.68)))
+                .child(icon(&NOTE, 15.0).color(t.dim(0.68)))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(icon(&HAND, 15.0).color(t.dim(0.78)))
+                        .child(label("Ask for approval", 14.0, 400.0, t.dim(0.9)))
+                        .child(icon(&crate::CHEV_D, 12.0).color(t.dim(0.58))),
+                )
+                .child(el().grow(1.0))
+                .child(el().size(14.0, 14.0).radius(7.0).border(1.5, t.dim(0.25)))
+                .child(icon(&BARS, 14.0).color(t.dim(0.45)))
+                .child(label("Default", 14.0, 400.0, t.dim(0.58)))
+                .child(icon(&MARK, 13.0).color(CLAUDE))
+                .child(label("Claude Code", 14.0, 400.0, t.dim(0.9)))
+                .child(icon(&crate::CHEV_D, 12.0).color(t.dim(0.58)))
+                .child(
+                    el().key("thread-send")
+                        .size(32.0, 32.0)
+                        .radius(16.0)
+                        .center()
+                        .fill(t.wash(0.037))
+                        .child(icon(&crate::ARROW_UP, 16.0).color(t.dim(0.55))),
+                ),
+        );
+    row()
+        .key("thread-composer-row")
+        .justify_center()
+        .pb(18.0)
+        .child(box_el)
+}
+
+// ------------------------------------------------------------ daemon fold
+
+/// Folds `threads.get` transcript entries (fakedaemon/v1
+/// shapes: user message parts, assistant text/parts,
+/// turn_summary) into turns. Unknown roles/parts are skipped,
+/// never fatal; tool parts become work members.
+#[must_use]
+pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
+    let mut turns: Vec<Turn> = Vec::new();
+    for entry in entries {
+        let role = entry.get("role").and_then(serde_json::Value::as_str);
+        let at = clock(entry.get("at").and_then(serde_json::Value::as_str));
+        match role {
+            Some("user") => {
+                let mut text = String::new();
+                let mut attachment = false;
+                if let Some(parts) = entry
+                    .get("message")
+                    .and_then(|m| m.get("parts"))
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for part in parts {
+                        match part.get("type").and_then(serde_json::Value::as_str) {
+                            Some("text") => {
+                                if let Some(s) =
+                                    part.get("text").and_then(serde_json::Value::as_str)
+                                {
+                                    if !text.is_empty() {
+                                        text.push('\n');
+                                    }
+                                    text.push_str(s);
+                                }
+                            }
+                            Some("image") => attachment = true,
+                            _ => {}
+                        }
+                    }
+                }
+                turns.push(Turn {
+                    user: text,
+                    user_at: at,
+                    attachment,
+                    ..Turn::default()
+                });
+            }
+            Some("assistant") => {
+                if turns.last().is_none_or(|t| !t.assistant.is_empty()) {
+                    turns.push(Turn::default());
+                }
+                let Some(turn) = turns.last_mut() else {
+                    continue;
+                };
+                if let Some(text) = entry.get("text").and_then(serde_json::Value::as_str) {
+                    turn.assistant = text.to_owned();
+                }
+                if let Some(parts) = entry.get("parts").and_then(serde_json::Value::as_array) {
+                    for part in parts {
+                        match part.get("type").and_then(serde_json::Value::as_str) {
+                            Some("text") => {
+                                if let Some(s) =
+                                    part.get("text").and_then(serde_json::Value::as_str)
+                                {
+                                    if !turn.assistant.is_empty() {
+                                        turn.assistant.push_str("\n\n");
+                                    }
+                                    turn.assistant.push_str(s);
+                                }
+                            }
+                            Some("tool_call" | "tool") => {
+                                let name = part
+                                    .get("title")
+                                    .or_else(|| part.get("name"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("Tool call");
+                                turn.tools.push(ToolCall {
+                                    label: name.to_owned(),
+                                    command: part.get("kind").and_then(serde_json::Value::as_str)
+                                        == Some("command"),
+                                    diff: part
+                                        .get("diff")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                turn.at = at;
+            }
+            Some("turn_summary") => {
+                if let Some(turn) = turns.last_mut()
+                    && !turn.tools.is_empty()
+                {
+                    let secs = entry
+                        .get("duration_ms")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                        / 1000;
+                    turn.worked = format!("Worked for {secs}s");
+                    turn.work_summary = work_summary(&turn.tools);
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+fn work_summary(tools: &[ToolCall]) -> String {
+    let edits = tools.iter().filter(|t| !t.command).count();
+    let commands = tools.iter().filter(|t| t.command).count();
+    let mut parts = Vec::new();
+    if edits > 0 {
+        parts.push(format!(
+            "Edited {edits} file{}",
+            if edits == 1 { "" } else { "s" }
+        ));
+    }
+    if commands > 0 {
+        parts.push(format!(
+            "ran {commands} command{}",
+            if commands == 1 { "" } else { "s" }
+        ));
+    }
+    parts.join(" · ")
+}
+
+/// ISO timestamp -> footer clock. Seed stamps are UTC and the
+/// refs paint them as-is; live local offset is a later slice.
+fn clock(at: Option<&str>) -> String {
+    let Some(at) = at else {
+        return String::new();
+    };
+    let Some(time) = at.split('T').nth(1) else {
+        return String::new();
+    };
+    let mut parts = time.split(':');
+    let (Some(h), Some(m)) = (parts.next(), parts.next()) else {
+        return String::new();
+    };
+    let Ok(hour) = h.parse::<u32>() else {
+        return String::new();
+    };
+    let suffix = if hour < 12 { "AM" } else { "PM" };
+    let hour12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour12}:{m} {suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn inline_runs_parse_code_bold_italic_link_strike() {
+        let t = Tokens::of(crate::Mode::Light);
+        let (plain, spans, strikes) =
+            parse_inline("a `code` **bold** *it* ~~gone~~ [notes](https://x)", t);
+        assert_eq!(plain, "a code bold it gone notes");
+        assert_eq!(spans.len(), 4);
+        assert!(spans[0].mono);
+        assert_eq!(spans[1].weight, Some(700.0));
+        assert!(spans[2].italic);
+        assert!(spans[3].underline.is_some());
+        assert_eq!(strikes.len(), 1);
+    }
+
+    #[test]
+    fn blocks_parse_heading_list_table_code_quote() {
+        let blocks = parse_blocks(
+            "## Head\n\npara\n\n- one\n- two\n\n> quoted\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```",
+        );
+        assert_eq!(blocks.len(), 6);
+        assert!(matches!(blocks[0], Block::Heading(_)));
+        assert!(matches!(blocks[2], Block::List(ref items) if items.len() == 2));
+        assert!(matches!(blocks[4], Block::Table(ref rows) if rows.len() == 2));
+        assert!(matches!(blocks[5], Block::Code { ref lang, .. } if lang == "rust"));
+    }
+
+    #[test]
+    fn fold_entries_builds_turns_with_tools() {
+        let entries = vec![
+            json!({"role":"user","at":"2026-12-09T09:15:00Z",
+                   "message":{"parts":[{"type":"text","text":"hi"}]}}),
+            json!({"role":"assistant","at":"2026-12-09T09:16:00Z",
+                   "parts":[{"type":"tool_call","title":"Edited a.rs","diff":"-x\n+y"},
+                            {"type":"text","text":"done `x`"}]}),
+            json!({"role":"turn_summary","duration_ms":18000}),
+            json!({"role":"mystery"}),
+        ];
+        let turns = fold_entries(&entries);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].user, "hi");
+        assert_eq!(turns[0].user_at, "9:15 AM");
+        assert_eq!(turns[0].at, "9:16 AM");
+        assert_eq!(turns[0].worked, "Worked for 18s");
+        assert_eq!(turns[0].work_summary, "Edited 1 file");
+        assert_eq!(turns[0].tools.len(), 1);
+    }
+
+    #[test]
+    fn seed_tail_matches_fakedaemon_fixture() {
+        let seed = seed_tail();
+        assert_eq!(seed.len(), 5);
+        assert_eq!(seed[4].at, "9:16 AM");
+        assert!(seed[4].assistant.contains("`orders_cas_conflict_total`"));
+    }
+}

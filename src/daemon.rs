@@ -79,6 +79,8 @@ pub struct ProjectRow {
 /// One thread row from `threads.list` (sidebar subset).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadRow {
+    /// Thread id (transcript fetch key).
+    pub id: String,
     /// Owning project id ([`FREE_CHAT_PROJECT_ID`] for free chats).
     pub project_id: String,
     /// Thread title.
@@ -118,6 +120,13 @@ pub enum Event {
     },
     /// Project/thread lists loaded or refreshed.
     Lists(Box<Lists>),
+    /// Open thread's transcript folded from `threads.get`.
+    Transcript {
+        /// Thread the turns belong to.
+        thread_id: String,
+        /// Folded turns, daemon order.
+        turns: Vec<crate::transcript::Turn>,
+    },
     /// One daemon event arrived; lists refresh separately when
     /// its kind changes them.
     DaemonSeq {
@@ -128,10 +137,13 @@ pub enum Event {
 
 /// UI → client commands, checked between read ticks. Dropping
 /// the handle stops the client thread (channel disconnect).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Drop the socket / cut the backoff and retry now.
     Reconnect,
+    /// Open a thread: fetch + fold its transcript, refetch on
+    /// later events naming it.
+    OpenThread(String),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -548,6 +560,7 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
             rows.iter()
                 .filter(|row| !str_field(row, "id").is_empty())
                 .map(|row| ThreadRow {
+                    id: str_field(row, "id").to_owned(),
                     project_id: str_field(row, "project_id").to_owned(),
                     title: str_field(row, "title").to_owned(),
                     pinned: row.get("pinned").and_then(Value::as_bool).unwrap_or(false),
@@ -578,8 +591,8 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
     }
 }
 
-/// Event kinds that change the sidebar lists; anything else only
-/// advances the seq cursor (transcript fold is a later slice).
+/// Event kinds that change the sidebar lists; events naming
+/// the open thread also refetch its transcript (fold).
 fn refreshes_lists(kind: &str) -> bool {
     matches!(
         kind,
@@ -623,6 +636,7 @@ fn run_loop(
 ) {
     let mut backoff = Backoff::default();
     let mut ever_connected = false;
+    let mut open_thread: Option<String> = None;
     loop {
         if !emit(
             events,
@@ -638,7 +652,14 @@ fn run_loop(
         ) {
             return;
         }
-        match session(events, commands, waker, fixed, &mut ever_connected) {
+        match session(
+            events,
+            commands,
+            waker,
+            fixed,
+            &mut ever_connected,
+            &mut open_thread,
+        ) {
             End::Shutdown => return,
             End::Reconnect => backoff.reset(),
             End::Pairing => {
@@ -649,6 +670,7 @@ fn run_loop(
                 // reconnect (or shutdown) moves it on.
                 match commands.recv() {
                     Ok(Command::Reconnect) => backoff.reset(),
+                    Ok(Command::OpenThread(id)) => open_thread = Some(id),
                     Err(_) => return,
                 }
             }
@@ -668,6 +690,7 @@ fn run_loop(
                 }
                 match commands.recv_timeout(delay) {
                     Ok(Command::Reconnect) => backoff.reset(),
+                    Ok(Command::OpenThread(id)) => open_thread = Some(id),
                     Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {}
                 }
@@ -687,6 +710,8 @@ struct Client<'a> {
     last_seq: i64,
     lists_dirty: bool,
     last_refresh: Instant,
+    open_thread: Option<String>,
+    transcript_dirty: bool,
 }
 
 impl Client<'_> {
@@ -699,9 +724,14 @@ impl Client<'_> {
     }
 
     /// Non-blocking command check between read ticks.
-    fn poll_command(&self) -> Result<(), End> {
+    fn poll_command(&mut self) -> Result<(), End> {
         match self.commands.try_recv() {
             Ok(Command::Reconnect) => Err(End::Reconnect),
+            Ok(Command::OpenThread(id)) => {
+                self.open_thread = Some(id);
+                self.transcript_dirty = true;
+                Ok(())
+            }
             Err(TryRecvError::Disconnected) => Err(End::Shutdown),
             Err(TryRecvError::Empty) => Ok(()),
         }
@@ -740,6 +770,9 @@ impl Client<'_> {
                 }
                 if refreshes_lists(&kind) {
                     self.lists_dirty = true;
+                }
+                if self.open_thread.as_deref() == event.get("thread_id").and_then(Value::as_str) {
+                    self.transcript_dirty = true;
                 }
             }
             "events.ready" => {
@@ -801,6 +834,23 @@ impl Client<'_> {
         }
     }
 
+    /// `threads.get` for the open thread, folded to turns.
+    fn fetch_transcript(&mut self) -> Result<(), End> {
+        let Some(thread_id) = self.open_thread.clone() else {
+            return Ok(());
+        };
+        let result = self.call("threads.get", json!({ "thread_id": thread_id }))?;
+        let entries = result
+            .get("transcript")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        self.post(Event::Transcript {
+            thread_id,
+            turns: crate::transcript::fold_entries(&entries),
+        })
+    }
+
     fn fetch_lists(&mut self) -> Result<Lists, End> {
         let projects = self.call("projects.list", json!({}))?;
         let threads = self.call("threads.list", json!({}))?;
@@ -814,6 +864,7 @@ fn session(
     waker: &rune::Waker,
     fixed: Option<&Endpoint>,
     ever_connected: &mut bool,
+    open_thread: &mut Option<String>,
 ) -> End {
     let endpoint = match fixed {
         Some(endpoint) => endpoint.clone(),
@@ -865,8 +916,12 @@ fn session(
         last_seq: 0,
         lists_dirty: false,
         last_refresh: Instant::now(),
+        open_thread: open_thread.clone(),
+        transcript_dirty: open_thread.is_some(),
     };
-    match serve_session(&mut client, ever_connected) {
+    let end = serve_session(&mut client, ever_connected);
+    *open_thread = client.open_thread.clone();
+    match end {
         Ok(()) => End::Shutdown,
         Err(end) => end,
     }
@@ -897,6 +952,12 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
     let mut heartbeat_at = Instant::now() + HEARTBEAT;
     loop {
         client.poll_command()?;
+        if client.transcript_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
+            client.transcript_dirty = false;
+            client.last_refresh = Instant::now();
+            client.fetch_transcript()?;
+            continue;
+        }
         if client.lists_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
             client.lists_dirty = false;
             client.last_refresh = Instant::now();
@@ -1183,6 +1244,15 @@ mod tests {
                         assert_eq!(req["params"]["after_seq"], 7);
                         json!({"subscription_id": "s1", "head_seq": 7})
                     }
+                    "threads.get" => {
+                        assert_eq!(req["params"]["thread_id"], "t1");
+                        json!({"thread": {"id": "t1"}, "transcript": [
+                            {"role": "user", "at": "2026-12-09T09:15:00Z",
+                             "message": {"parts": [{"type": "text", "text": "hi"}]}},
+                            {"role": "assistant", "at": "2026-12-09T09:16:00Z",
+                             "text": "hello", "complete": true},
+                        ]})
+                    }
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
                         json!(null)
@@ -1200,10 +1270,11 @@ mod tests {
                     .to_string();
                     ws.send(Message::Text(event.into())).unwrap();
                 }
-                if lists_served == 2 && req["method"] == "threads.list" {
-                    // Refresh served; drop the socket.
+                if req["method"] == "threads.get" {
+                    // Transcript served; drop the socket.
                     return;
                 }
+                let _ = lists_served;
             }
         });
 
@@ -1235,6 +1306,20 @@ mod tests {
             matches!(next(&handle), Event::Lists(_)),
             "refresh after event"
         );
+        handle
+            .commands
+            .send(Command::OpenThread("t1".to_owned()))
+            .unwrap();
+        let Event::Transcript { thread_id, turns } = next(&handle) else {
+            assert!(
+                matches!(next(&handle), Event::Transcript { .. }),
+                "expected transcript"
+            );
+            return;
+        };
+        assert_eq!(thread_id, "t1");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].assistant, "hello");
         // Socket dropped after a live session: reconnecting,
         // not unavailable.
         assert!(
