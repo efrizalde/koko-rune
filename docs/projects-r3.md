@@ -53,8 +53,12 @@ the three menus above, collapse/expand per project card,
 Activity grouping (Pinned/Active from local statuses),
 palette-style search grouped Projects/Threads, and the
 create flow as a dialog (path + optional name, name derived
-from the folder) that appends locally and records the
-daemon-shaped `projects.add { path, name }` request.
+from the folder) that appends an optimistic card and queues
+`projects.add { path, name }`; poll drains repository
+creates to the daemon client and the settle adopts the
+daemon id or removes the card naming the failure
+(feat/parity-projects2; group creates stay recorded until
+the `projects.scan_repos` checklist lands).
 Activity rows paint the v1 46px two-line form (title over
 project name; Recents read "Free chat"); the Activity header
 gains the new-thread tool. Menus anchor to their triggers
@@ -74,9 +78,9 @@ b482d8f refs) and the section-row label geometry is
 unchanged from that capture. Snaps judged visually against
 the v1 sidebar ref + audit tokens (AGENTS visual bar).
 Not claimed: system folder panel, group repo checklist
-(`projects.scan_repos`), agent/tag filter sections,
-mark-all-read (no unread model yet), daemon delivery of
-`projects.add` (recorded only, like composer send),
+(`projects.scan_repos`, so group `projects.add` with
+members stays recorded only), agent/tag filter sections,
+mark-all-read (no unread model yet),
 Working/Snoozed/Settled activity sections + settle/reopen
 (no local running/snoozed/settled statuses yet), reorder
 drag, rename/remove context menus, sticky section header.

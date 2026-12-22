@@ -450,6 +450,13 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
             "machine_id": "127.0.0.1",
         }),
         "projects.list" => projects(),
+        // Idempotent per path in v1; the seed answers the
+        // created project row shape projects.add returns.
+        "projects.add" => json!({
+            "id": "added",
+            "name": params["name"].as_str().unwrap_or("added"),
+            "path": params["path"].as_str().unwrap_or(""),
+        }),
         "projects.browse" => json!({
             "path": "/seed", "parent": "/",
             "directories": [

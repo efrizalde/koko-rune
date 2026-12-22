@@ -1309,6 +1309,9 @@ impl State {
             daemon::Event::Machines { action, result } => {
                 self.rest.apply_machines(&action, result);
             }
+            daemon::Event::ProjectAdded { request, result } => {
+                projects::settle_add(self, &request, result);
+            }
             daemon::Event::UploadSettled { key, result } => {
                 if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
                     att.state = match result {
@@ -1932,7 +1935,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         .key(format!("project-{pi}"))
         .role("button")
         .label(p.name.clone())
-        .h(30.0)
+        .h(28.0)
         .w_full()
         .items_center()
         .gap(4.0)
@@ -1950,9 +1953,19 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 p.collapsed = !p.collapsed;
             }
         })
-        .child(el().size(16.0, 16.0).center().child(
-            icon(if p.group { &projects::FOLDERS } else { &FOLDER }, 16.0).color(hue(0x00D9_9A2B)),
-        ))
+        .child(
+            el().size(16.0, 16.0).center().child(
+                icon(
+                    if p.group {
+                        &projects::FOLDERS_FILLED
+                    } else {
+                        &projects::FOLDER_FILLED
+                    },
+                    16.0,
+                )
+                .color(projects::folder_color(t)),
+            ),
+        )
         .child(
             label(&p.name, 14.0, 600.0, t.text)
                 .grow(1.0)
@@ -1991,7 +2004,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
     if p.collapsed && !s.projects_ui.filtering() {
         return block;
     }
-    block = block.child(el().h(3.0));
+    block = block.child(el().h(5.0));
     if p.threads.is_empty() {
         block = block.child(
             row()
@@ -2239,9 +2252,9 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .child(
             press_button(
                 "add-project",
-                &FOLDER,
+                &projects::FOLDER_FILLED,
                 t,
-                hue(0x00D9_9A2B),
+                projects::folder_color(t),
                 |s: &mut State| {
                     s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Add {
                         projects::Menu::None
@@ -2251,7 +2264,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 },
             )
             .fill(if ui.menu == projects::Menu::Add {
-                t.wash(0.06)
+                hue(if t.dark { 0x0023_374A } else { 0x00CE_D9DE })
             } else {
                 Color::TRANSPARENT
             }),
@@ -2325,6 +2338,18 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .child(header)
         .child(actions)
         .child(section)
+        .child(match &ui.add_error {
+            Some(error) => row()
+                .key("projects-add-error")
+                .mx(6.0)
+                .mb(4.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(t.red.alpha(0.10))
+                .child(label(error, 12.5, 400.0, t.red).wrap()),
+            None => el().h(0.0),
+        })
         .child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0))
 }
 
@@ -3454,6 +3479,32 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 };
                 s.rest
                     .apply_task_failed(&call, "daemon client stopped".to_owned());
+                changed = true;
+            }
+        }
+    }
+    // Repository creates queued by the dialog; group ones
+    // stay recorded (repo checklist owed). No client yet:
+    // they wait, the optimistic card stands.
+    if s.client.is_some() && s.projects_ui.pending_adds.iter().any(|r| !r.group) {
+        let queued = std::mem::take(&mut s.projects_ui.pending_adds);
+        for req in queued {
+            if req.group {
+                s.projects_ui.pending_adds.push(req);
+                continue;
+            }
+            let sent = s.client.as_ref().is_some_and(|client| {
+                client
+                    .commands
+                    .send(daemon::Command::AddProject(Box::new(req.clone())))
+                    .is_ok()
+            });
+            if !sent {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                projects::settle_add(s, &req, Err("daemon client stopped".to_owned()));
                 changed = true;
             }
         }

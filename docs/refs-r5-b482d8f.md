@@ -83,7 +83,7 @@ network.status shape), reviewed by eye, filed in
 
 | Scene | light | dark |
 | --- | ---: | ---: |
-| projects | 91.52 | 91.53 |
+| projects | 91.81 | 92.05 |
 | palette | 92.04 | 93.15 |
 | find | 91.21 | 91.38 |
 | onboarding | 92.85 | 92.88 |
@@ -140,3 +140,13 @@ v1 light scrim is a gradient and a flat 0.67 crosses the
 fainter date placeholders). All four judged v1-like side
 by side; remaining tells are the shared sidebar/
 transcript glyphs and AA, owned by other lanes.
+
+The projects2 lane then painted the
+v1 filled folder mark (yellow front, orange back tab,
+dark outline) in the add menu, search rows, card headers
+and the add button, the blue open-state button fill
+(#ced9de/#23374a) and the 28px card header band, lifting
+projects to 91.81/92.05, v1-like side by side; sidebar-
+selected unchanged at 96.39. Remaining tells are the
+multicolour coordinator/new-thread glyphs and subpixel
+text AA vs Rune grayscale, which cap the surface.
