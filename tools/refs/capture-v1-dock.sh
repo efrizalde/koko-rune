@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Capture the v1 R3 dock reference snaps at efrizalde/koko
+# b482d8f (v0.3.2): changes, history, files, editor, pulls,
+# previews, notes, light + dark at 1280x820. Same harness as
+# the R2 refs (capture-v1-r2.sh); scene/seed definitions:
+# docs/refs-dock-b482d8f.md.
+#
+#   tools/refs/capture-v1-dock.sh [out-root]
+#
+# Out root gets the repo parity layout (dock/
+# reference-b482d8f/ with PNGs + manifest.json) plus the
+# fakedaemon log. Default out root is the repo parity/ dir.
+#
+# Env: REFS_WORK, V1_REPO, SKIP_ADDON_BUILD as in the sidebar
+# script. Needs the same Linux packages; preflight fails with
+# the exact apt line instead of hanging in the app.
+set -euo pipefail
+
+V1_REV=b482d8f493096d9081b78b3f6c6bad2edab4e5f8
+here=$(cd "$(dirname "$0")" && pwd)
+out=${1:-"$here/../../parity"}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+work=${REFS_WORK:-"$HOME/.cache/koko-rune-refs"}
+v1="$work/koko-v1"
+mkdir -p "$work"
+
+fail() { echo "refs: $*" >&2; exit 1; }
+
+# --- preflight -------------------------------------------------
+for tool in bun pnpm cargo xvfb-run git; do
+  command -v "$tool" >/dev/null || fail "missing $tool"
+done
+rustc +1.97.1 --version >/dev/null 2>&1 \
+  || fail "missing Rust 1.97.1 (rustup toolchain install 1.97.1 --profile minimal)"
+apt_line="gcc g++ clang pkg-config libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libssl-dev libzstd-dev libvulkan1 mesa-vulkan-drivers vulkan-tools xvfb xauth x11-utils imagemagick fonts-dejavu-core dbus fonts-noto-color-emoji fonts-noto-cjk"
+if [ "$(uname)" = Linux ]; then
+  ldconfig -p 2>/dev/null | grep -q 'libxkbcommon-x11\.so' \
+    || fail "libxkbcommon-x11 missing; install: sudo apt-get install -y $apt_line"
+  ls /usr/share/vulkan/icd.d/*.json >/dev/null 2>&1 \
+    || fail "no Vulkan ICD (headless needs Mesa lavapipe); install: sudo apt-get install -y $apt_line"
+fi
+
+repo=$(cd "$here/../.." && pwd)
+# Seeded fakedaemon + manifest verification are Rust xtask
+# (ported from the old Python); build once. Prefer the v1
+# fork toolchain when installed (refs CI).
+if rustup toolchain list 2>/dev/null | grep -q '^1\.97\.1'; then
+  RUSTUP_TOOLCHAIN=1.97.1 cargo build --release -p xtask \
+    --manifest-path "$repo/Cargo.toml" --target-dir "$work/xtask-target"
+else
+  cargo build --release -p xtask \
+    --manifest-path "$repo/Cargo.toml" --target-dir "$work/xtask-target"
+fi
+xtask="$work/xtask-target/release/xtask"
+
+# --- v1 checkout at the pinned rev ----------------------------
+if [ ! -d "$v1/.git" ]; then
+  if [ -d "$v1" ] && [ -n "$(ls -A "$v1")" ]; then
+    # CI cache restored native/build without the checkout.
+    git init -q "$v1"
+    git -C "$v1" remote add origin "${V1_REPO:-https://github.com/efrizalde/koko}"
+  else
+    git clone --filter=blob:none "${V1_REPO:-https://github.com/efrizalde/koko}" "$v1"
+  fi
+fi
+git -C "$v1" fetch -q origin "$V1_REV" || true
+git -C "$v1" checkout -q --detach "$V1_REV"
+[ "$(git -C "$v1" rev-parse HEAD)" = "$V1_REV" ] \
+  || fail "v1 checkout is not at $V1_REV"
+echo "refs: v1 at $(git -C "$v1" rev-parse --short HEAD)"
+
+app="$v1/apps/gpuix"
+(cd "$app" && pnpm install --frozen-lockfile)
+
+# --- fork native addon (the reference renderer, not npm) ------
+if [ "${SKIP_ADDON_BUILD:-0}" != 1 ] \
+   && ! ls "$app"/native/build/gpuix-native.*.node >/dev/null 2>&1; then
+  (cd "$app" && KOKO_NATIVE_CHECKS=0 ./native/update.sh)
+fi
+ls "$app"/native/build/gpuix-native.*.node >/dev/null 2>&1 \
+  || fail "fork addon missing after update.sh (native/build/gpuix-native.*.node)"
+
+# --- seeded daemon + capture ----------------------------------
+# One fakedaemon (`full` profile + R3 dock seed) serves both
+# themes; the driver launches the app once per theme.
+cp "$here/capture-dock.ts" "$app/scripts/refs-capture-dock.ts"
+port=${REFS_PORT:-44173}
+export KOKO_URL="http://127.0.0.1:$port" KOKO_TOKEN=parity
+export REFS_SCRATCH="$work/scratch-dock"
+rm -rf "$REFS_SCRATCH"
+
+"$xtask" fakedaemon "$port" full \
+  >"$out/fakedaemon-dock.log" 2>&1 &
+fake_pid=$!
+# shellcheck disable=SC2064
+trap "kill $fake_pid 2>/dev/null || true" EXIT
+sleep 1
+grep -q "profile=full" "$out/fakedaemon-dock.log" \
+  || fail "fakedaemon did not start; see $out/fakedaemon-dock.log"
+# -extension Composite: without it captures come out black
+# (see capture-v1-sidebar.sh).
+(cd "$app" && timeout 900 xvfb-run -a \
+  -s '-screen 0 1440x900x24 -extension Composite' \
+  bun scripts/refs-capture-dock.ts "$out")
+kill "$fake_pid" 2>/dev/null || true
+trap - EXIT
+for rpc in threads.list threads.diff git.status git.log \
+    files.list files.read github.pr.list \
+    threads.artifacts.list notes.list; do
+  grep -q "rpc $rpc" "$out/fakedaemon-dock.log" \
+    || fail "app never asked fakedaemon for $rpc"
+done
+
+# --- verify PNGs + write the manifest -------------------------
+"$xtask" manifest-dock "$out" "$V1_REV"
+echo "refs: done -> $out"

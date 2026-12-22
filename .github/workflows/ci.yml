@@ -40,6 +40,20 @@ jobs:
           cargo run -- --snap composer-typed-dark.png --scene composer-typed-dark --scale 1
           cargo run -- --snap picker-open.png --scene picker-open --scale 1
           cargo run -- --snap picker-open-dark.png --scene picker-open-dark --scale 1
+          cargo run -- --snap dock-changes.png --scene dock-changes --scale 1
+          cargo run -- --snap dock-changes-dark.png --scene dock-changes-dark --scale 1
+          cargo run -- --snap dock-history.png --scene dock-history --scale 1
+          cargo run -- --snap dock-history-dark.png --scene dock-history-dark --scale 1
+          cargo run -- --snap dock-files.png --scene dock-files --scale 1
+          cargo run -- --snap dock-files-dark.png --scene dock-files-dark --scale 1
+          cargo run -- --snap dock-editor.png --scene dock-editor --scale 1
+          cargo run -- --snap dock-editor-dark.png --scene dock-editor-dark --scale 1
+          cargo run -- --snap dock-pulls.png --scene dock-pulls --scale 1
+          cargo run -- --snap dock-pulls-dark.png --scene dock-pulls-dark --scale 1
+          cargo run -- --snap dock-previews.png --scene dock-previews --scale 1
+          cargo run -- --snap dock-previews-dark.png --scene dock-previews-dark --scale 1
+          cargo run -- --snap dock-notes.png --scene dock-notes --scale 1
+          cargo run -- --snap dock-notes-dark.png --scene dock-notes-dark --scale 1
           ls -la *.png
       - uses: actions/upload-artifact@v4
         with: { name: snaps, path: "*.png" }

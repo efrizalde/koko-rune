@@ -557,7 +557,7 @@ mod tests {
     }
 
     /// Spawn path against a fake kokod (shell wrapper around
-    /// the parity fakedaemon): publishes token/port in the
+    /// the xtask parity fakedaemon): publishes token/port in the
     /// data dir it is handed, answers `daemon.info`. Proves
     /// spawn args, health wait, reuse, and kill-on-drop
     /// without the real daemon; Windows CI proves the real
@@ -573,6 +573,17 @@ mod tests {
         drop(listener);
         let fake = scratch.0.join("fake-kokod.sh");
         let manifest = env!("CARGO_MANIFEST_DIR");
+        // Fake daemon is the Rust xtask (no Python in repo):
+        // prefer the workspace-built binary beside this test
+        // binary (target/<profile>/xtask), else cargo run it.
+        let xtask = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.ancestors().nth(2).map(|d| d.join("xtask")))
+            .filter(|path| path.exists())
+            .map_or_else(
+                || format!("cargo run --quiet --manifest-path {manifest}/Cargo.toml -p xtask --"),
+                |path| path.display().to_string(),
+            );
         std::fs::write(
             &fake,
             format!(
@@ -584,7 +595,7 @@ mod tests {
                  mkdir -p \"$data\"\n\
                  printf 'fake-token' > \"$data/daemon.token\"\n\
                  printf '{port}' > \"$data/daemon.port\"\n\
-                 exec python3 {manifest}/scripts/refs/fakedaemon.py {port}\n"
+                 exec {xtask} fakedaemon {port}\n"
             ),
         )
         .unwrap();

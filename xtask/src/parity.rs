@@ -387,6 +387,40 @@ pub fn manifest_r2(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
+pub fn manifest_dock(args: &[String]) -> Result<(), Error> {
+    if args.len() != 2 {
+        return Err("usage: xtask manifest-dock OUT_ROOT V1_REV".into());
+    }
+    let dir = PathBuf::from(&args[0])
+        .join("dock")
+        .join("reference-b482d8f");
+    let mut files = Map::new();
+    let mut names = Vec::new();
+    for scene in [
+        "changes", "history", "files", "editor", "pulls", "previews", "notes",
+    ] {
+        for theme in ["light", "dark"] {
+            let name = format!("{scene}-{theme}-1280x820.png");
+            manifest_entry(&dir, &name, &mut files)?;
+            names.push(name);
+        }
+    }
+    write_manifest(
+        &dir,
+        &json!({
+            "v1_repo": "efrizalde/koko",
+            "v1_rev": args[1],
+            "surface": "dock",
+            "size": [1280, 820],
+            "seed": "fakedaemon full profile + R3 dock seed, Transcript parity fixture thread",
+            "material": "solid",
+            "files": files,
+        }),
+    )?;
+    println!("refs: verified dock {}", names.join(", "));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
