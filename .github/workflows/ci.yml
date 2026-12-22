@@ -60,7 +60,8 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $want = @{ 'koko-windows-single.zip' = 'koko.exe'; 'koko-windows-installer.zip' = 'koko-setup.exe' }
           foreach ($zip in $want.Keys) {
-            $entries = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip)).Entries.FullName
+            # @() forces an array: a one-entry zip otherwise unwraps to a scalar string
+            $entries = @([System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip)).Entries.FullName)
             if ($entries.Count -ne 1 -or $entries[0] -ne $want[$zip]) { throw "$zip contains: $entries" }
             if ($entries -match '\.(js|jsx|ts|tsx|mjs|cjs|mts|cts|py)$') { throw "$zip carries script files: $entries" }
           }
