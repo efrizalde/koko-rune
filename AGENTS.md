@@ -24,3 +24,8 @@
   (protocol/client/core) use rust-anything record/diff/gate
   against v1 where applicable. Unit state lives in
   `docs/port-map.md`; claim a unit before starting it.
+- Visual bar (Grope, 2026-12-22): Exact UI judged unusable,
+  kindergarten-made. Rune must actually look like v1. No
+  placeholder/kindergarten UI shipped as progress. Parity snaps
+  judged visually side-by-side vs v1 refs, not just %; if it
+  looks off, it is off. Look at the snap image before claiming.
