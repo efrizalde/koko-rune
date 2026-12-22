@@ -1639,6 +1639,30 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     .child(chrome_button("tb-window", &WINDOW, t, hue(0x005B_8DEF))),
             );
     }
+    if s.rest.terminal_open && !s.dock.open {
+        // Terminal pane open (r5 ref): plain thread title,
+        // Hand off gives way to the window icon cluster.
+        let cluster = row()
+            .key("titlebar-right")
+            .items_center()
+            .gap(20.0)
+            .pr(48.0)
+            .child(chrome_button("tb-swap", &SWAP, t, hue(0x003B_82F6)))
+            .child(chrome_button("tb-term", &WINDOW, t, hue(0x00D9_9A2B)))
+            .child(chrome_button("tb-split", &PANEL_R, t, hue(0x0022_9E6B)))
+            .child(chrome_button("tb-window", &WINDOW, t, hue(0x005B_8DEF)));
+        return row()
+            .key("titlebar")
+            .h(46.0)
+            .w_full()
+            .items_center()
+            .fill(t.frame)
+            .child(left)
+            .child(divider)
+            .child(title)
+            .child(el().grow(1.0))
+            .child(cluster);
+    }
     if s.dock.open {
         // Dock open: thread becomes a tab pill, Hand off gives
         // way to the window icon cluster (dock refs).
@@ -3822,9 +3846,14 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
             s.rest.tailscale_missing = true;
         }
         5 => {
+            // Terminal ref background: dock framing with
+            // the edited-files card on the last turn.
             seed_transcript(s, mode, transcript::Slice::Tail);
             s.rest.seed_scene();
             s.slice = transcript::Slice::Dock;
+            if let Some(last) = s.transcript.last_mut() {
+                last.edited_card = true;
+            }
             s.rest.terminal_open = true;
         }
         6 => s.rest.page = rest::Page::Tasks,
