@@ -36,6 +36,7 @@ mod bundle;
 mod daemon;
 mod dock;
 mod projects;
+mod settings;
 mod transcript;
 
 use rune::{
@@ -74,6 +75,8 @@ pub(crate) struct Tokens {
     popover_field: Color,
     /// Selected rail-row fill in the picker.
     rail_selected: Color,
+    /// Settings card surface (`--app-settings-card-surface`).
+    card: Color,
 }
 
 impl Tokens {
@@ -95,6 +98,7 @@ impl Tokens {
                 popover: Color::srgb(0x00F2_F1EC),
                 popover_field: Color::srgb(0x00EA_E9E4),
                 rail_selected: Color::srgb(0x00D7_E3E8),
+                card: Color::srgb(0x00FA_FAF7),
             },
             Mode::Dark => Self {
                 dark: true,
@@ -112,6 +116,7 @@ impl Tokens {
                 popover: Color::srgb(0x002E_2E2E),
                 popover_field: Color::srgb(0x0034_3433),
                 rail_selected: Color::srgb(0x002F_4356),
+                card: Color::srgb(0x0020_201F),
             },
         }
     }
@@ -754,6 +759,8 @@ struct State {
     dock: dock::Dock,
     /// R3 projects org/create/search state (src/projects.rs).
     projects_ui: projects::Ui,
+    /// R4 settings/requests/schedules (src/settings.rs).
+    settings: settings::Settings,
 }
 
 impl Default for State {
@@ -808,6 +815,7 @@ impl Default for State {
             sent: Vec::new(),
             dock: dock::Dock::default(),
             projects_ui: projects::Ui::default(),
+            settings: settings::Settings::default(),
         }
     }
 }
@@ -1098,6 +1106,31 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .on_press(|s: &mut State| s.dock.toggle()),
         )
         .child(chrome_button("tb-window", &WINDOW, t, hue(0x005B_8DEF)));
+    if s.settings.open || s.settings.schedules_open {
+        let crumb = if s.settings.open {
+            format!("Settings  /  {}", s.settings.tab_label())
+        } else {
+            "Schedules".to_owned()
+        };
+        return row()
+            .key("titlebar")
+            .h(46.0)
+            .w_full()
+            .items_center()
+            .fill(t.frame)
+            .child(left)
+            .child(
+                label(&crumb, 12.0, 400.0, t.dim(0.62))
+                    .key("settings-breadcrumb")
+                    .pl(20.0),
+            )
+            .child(el().grow(1.0))
+            .child(
+                row()
+                    .pr(22.0)
+                    .child(chrome_button("tb-window", &WINDOW, t, hue(0x005B_8DEF))),
+            );
+    }
     if s.new_chat {
         return row()
             .key("titlebar")
@@ -1126,7 +1159,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .child(right)
 }
 
-fn rail(t: Tokens) -> El {
+fn rail(s: &State, t: Tokens) -> El {
     let destinations: [(&str, &'static Icon, u32); 6] = [
         ("home", &HOME, 0x003B_82F6),
         ("tasks", &TASKS, 0x0022_9E6B),
@@ -1144,20 +1177,38 @@ fn rail(t: Tokens) -> El {
         .gap(6.0)
         .fill(t.frame);
     for (i, (name, glyph, color)) in destinations.iter().enumerate() {
-        let active = i == 0;
-        col_ = col_.child(
-            el().key(format!("rail-{name}"))
-                .size(36.0, 36.0)
-                .radius(10.0)
-                .center()
-                .fill(if active {
-                    t.wash(0.105)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(t.wash(0.037))
-                .child(icon(glyph, 15.0).color(hue(*color))),
-        );
+        let active = match i {
+            0 => !s.settings.open && !s.settings.schedules_open,
+            3 => s.settings.schedules_open,
+            _ => false,
+        };
+        let mut dest = el()
+            .key(format!("rail-{name}"))
+            .role("button")
+            .label((*name).to_owned())
+            .a11y_selected(active)
+            .size(36.0, 36.0)
+            .radius(10.0)
+            .center()
+            .fill(if active {
+                t.wash(0.105)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.wash(0.037))
+            .child(icon(glyph, 15.0).color(hue(*color)));
+        dest = match i {
+            0 => dest.on_press(|s: &mut State| {
+                s.settings.open = false;
+                s.settings.schedules_open = false;
+            }),
+            3 => dest.on_press(|s: &mut State| {
+                s.settings.open = false;
+                s.settings.schedules_open = true;
+            }),
+            _ => dest,
+        };
+        col_ = col_.child(dest);
     }
     col_.child(el().h(12.0))
         .child(
@@ -1172,11 +1223,23 @@ fn rail(t: Tokens) -> El {
         .child(el().grow(1.0))
         .child(
             el().key("rail-settings")
+                .role("button")
+                .label("Settings")
+                .a11y_selected(s.settings.open)
                 .size(36.0, 36.0)
                 .radius(10.0)
                 .center()
                 .mb(12.0)
+                .fill(if s.settings.open {
+                    t.wash(0.105)
+                } else {
+                    Color::TRANSPARENT
+                })
                 .hover(t.wash(0.037))
+                .on_press(|s: &mut State| {
+                    s.settings.schedules_open = false;
+                    s.settings.open = true;
+                })
                 .child(icon(&GEAR, 15.0).color(hue(0x003B_82F6))),
         )
 }
@@ -2473,6 +2536,27 @@ fn content(s: &State, t: Tokens) -> El {
         }
         daemon::Conn::Connected | daemon::Conn::Reconnecting { .. } => {}
     }
+    if s.settings.requests_open && !s.settings.requests.is_empty() {
+        let body = col()
+            .key("content")
+            .grow(1.0)
+            .h_full()
+            .min_h(0.0)
+            .items_center()
+            .px(114.0)
+            .pb(18.0)
+            .fill(t.content)
+            .corners([0.0, 12.0, 12.0, 0.0])
+            .border(0.6, t.card_edge)
+            .child(el().grow(1.0))
+            .child(settings::requests_view(s, t))
+            .child(el().h(12.0))
+            .child(composer(s, t));
+        return match banner(s, t) {
+            Some(pill) => body.child(pill),
+            None => body,
+        };
+    }
     if !s.transcript.is_empty() {
         let body = col()
             .key("content")
@@ -2545,11 +2629,16 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .grow(1.0)
         .mr(8.0)
         .mb(8.0)
-        .clip_rounded(12.0)
-        .child(sidebar(s, t))
-        .child(content(s, t));
-    if s.dock.open {
-        card = card.child(dock::view(&s.dock, "Alpha Service", t));
+        .clip_rounded(12.0);
+    if s.settings.open {
+        card = card.child(settings::view(s, t));
+    } else if s.settings.schedules_open {
+        card = card.child(settings::schedules_view(s, t));
+    } else {
+        card = card.child(sidebar(s, t)).child(content(s, t));
+        if s.dock.open {
+            card = card.child(dock::view(&s.dock, "Alpha Service", t));
+        }
     }
     // Popovers overlay the whole window (picker covers the
     // titlebar in the b482d8f refs), so they sit at root.
@@ -2558,7 +2647,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.frame)
         .child(titlebar(s, t))
-        .child(row().grow(1.0).w_full().child(rail(t)).child(card));
+        .child(row().grow(1.0).w_full().child(rail(s, t)).child(card));
     if s.picker_open {
         root = root.child(model_picker(s, t));
     }
@@ -2799,6 +2888,24 @@ fn seed_projects(s: &mut State, mode: Mode, which: u8) {
     }
 }
 
+/// Seeded settings scene: General pane, connected seed.
+fn seed_settings(s: &mut State, mode: Mode) {
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    s.settings.open = true;
+    s.settings.theme = if mode == Mode::Dark { 1 } else { 0 };
+}
+
+/// Seeded requests scene: three-card queue over the composer.
+fn seed_requests(s: &mut State, mode: Mode) {
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    s.settings.requests = settings::seed_requests();
+    s.settings.requests_open = true;
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--check-bundle") {
@@ -2966,6 +3073,14 @@ fn main() {
             }),
             ("projects-create-dark", |s: &mut State| {
                 seed_projects(s, Mode::Dark, 3)
+            }),
+            ("settings", |s: &mut State| seed_settings(s, Mode::Light)),
+            ("settings-dark", |s: &mut State| {
+                seed_settings(s, Mode::Dark);
+            }),
+            ("requests", |s: &mut State| seed_requests(s, Mode::Light)),
+            ("requests-dark", |s: &mut State| {
+                seed_requests(s, Mode::Dark);
             }),
         ],
         setup: Some(setup),
@@ -3395,5 +3510,50 @@ mod tests {
         click(&mut rt, "search-thread-4");
         assert_eq!(rt.state.selected, 4);
         assert!(!rt.state.projects_ui.search_open);
+    }
+
+    #[test]
+    fn settings_nav_toggles_and_requests_queue() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_settings(&mut state, Mode::Light);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("page-settings").is_some());
+        assert!(rt.find("settings-breadcrumb").is_some());
+        // Nav switches pane.
+        let (x, y) = rt.find("settings-tab-appearance").expect("appearance tab");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.tab_label(), "Appearance");
+        // Icon pack pick records the daemon-shaped patch.
+        let (x, y) = rt.find("icon-pack-1").expect("kubai pack card");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.state.settings.icon_pack, 1);
+        assert_eq!(rt.state.settings.patches, vec!["icon_set=kubai"]);
+        // Back returns to the workspace.
+        let (x, y) = rt.find("settings-back").expect("back row");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(3.0 / 60.0);
+        assert!(!rt.state.settings.open);
+        // Requests queue answers front-first.
+        let mut state = State::default();
+        seed_requests(&mut state, Mode::Light);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("request-card").is_some());
+        let (x, y) = rt.find("request-option-0").expect("first option");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.answered, vec!["allow_once"]);
+        assert_eq!(rt.state.settings.requests.len(), 2);
     }
 }

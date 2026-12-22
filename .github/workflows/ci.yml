@@ -64,6 +64,10 @@ jobs:
           cargo run -- --snap projects-search-dark.png --scene projects-search-dark --scale 1
           cargo run -- --snap projects-create.png --scene projects-create --scale 1
           cargo run -- --snap projects-create-dark.png --scene projects-create-dark --scale 1
+          cargo run -- --snap settings.png --scene settings --scale 1
+          cargo run -- --snap settings-dark.png --scene settings-dark --scale 1
+          cargo run -- --snap requests.png --scene requests --scale 1
+          cargo run -- --snap requests-dark.png --scene requests-dark --scale 1
           ls -la *.png
       - uses: actions/upload-artifact@v4
         with: { name: snaps, path: "*.png" }
