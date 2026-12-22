@@ -15,7 +15,7 @@
 
 use rune::{Color, El, Icon, ScrollSpec, Span, col, el, icon, rich, row, text};
 
-use crate::{CLAUDE, MARK, State, Tokens, font, glyph, hue, label};
+use crate::{State, Tokens, font, glyph, hue, label};
 
 static COPY: Icon = glyph(
     "copy",
@@ -25,6 +25,14 @@ static FORK: Icon = glyph(
     "fork",
     r#"<circle cx="6" cy="5" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="18" cy="5" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="19" r="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M6 7.4v3.1a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7.4M12 12.5v4.1" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
 );
+static RETRY: Icon = glyph(
+    "retry",
+    r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static BOOKMARK: Icon = glyph(
+    "bookmark",
+    r#"<path d="M6 3.5h12V21l-6-4.2L6 21Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
+);
 static WRENCH: Icon = glyph(
     "wrench",
     r#"<path d="M14.7 6.3a4.2 4.2 0 0 0-5.6 5L3 17.4V21h3.6l6.1-6.1a4.2 4.2 0 0 0 5-5.6l-2.9 2.9-2.4-.6-.6-2.4Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
@@ -32,18 +40,6 @@ static WRENCH: Icon = glyph(
 static WRAP_ICON: Icon = glyph(
     "wrap",
     r#"<path d="M4 6h13M4 11h16M4 16h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="m17 13.5 3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
-);
-static HAND: Icon = glyph(
-    "hand",
-    r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-6.5a1.5 1.5 0 0 1 3 0V12m0-4.5a1.5 1.5 0 0 1 3 0V15a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.9-3.2L3.6 15a1.6 1.6 0 0 1 2.6-1.8L8 15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
-);
-static NOTE: Icon = glyph(
-    "note",
-    r#"<rect x="5" y="3.5" width="14" height="17" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9 8h6M9 12h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
-);
-static BARS: Icon = glyph(
-    "bars",
-    r#"<path d="M5 20v-6M10 20V10M15 20V6M20 20v-9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
 );
 static FILE_ICON: Icon = glyph(
     "file",
@@ -616,9 +612,12 @@ fn footer(at: &str, t: Tokens, key: &str) -> El {
         .key(key.to_owned())
         .h(20.0)
         .items_center()
-        .gap(14.0)
-        .child(icon(&COPY, 13.0).color(t.dim(0.58)))
-        .child(icon(&FORK, 13.0).color(t.dim(0.58)))
+        .gap(18.0)
+        .child(icon(&RETRY, 13.0).color(hue(0x003B_82F6)))
+        .child(icon(&COPY, 13.0).color(hue(0x005B_8DEF)))
+        .child(icon(&FORK, 13.0).color(hue(0x00E5_6B9A)))
+        .child(icon(&BOOKMARK, 13.0).color(hue(0x00E5_6B9A)))
+        .child(icon(&crate::PIN, 13.0).color(hue(0x00E5_6B9A)))
         .child(label(at, 12.5, 400.0, t.dim(0.58)))
 }
 
@@ -776,7 +775,8 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
         col_el = col_el.child(el().h(14.0)).child(work_fold(turn, idx, t));
     }
     let blocks = parse_blocks(&turn.assistant);
-    let mut body = col().key(format!("assistant-{idx}")).gap(14.0).pt(16.0);
+    let body_pt = if !turn.user.is_empty() { 38.0 } else { 16.0 };
+    let mut body = col().key(format!("assistant-{idx}")).gap(14.0).pt(body_pt);
     for block in &blocks {
         body = body.child(block_el(block, t));
     }
@@ -791,15 +791,15 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
 
 /// Prompt-rail ticks left of the column (v1 minimap dashes).
 fn prompt_rail(t: Tokens) -> El {
-    let mut rail = col().key("prompt-rail").gap(9.0);
-    for i in 0..9 {
+    let mut rail = col().key("prompt-rail").gap(12.0);
+    for i in 0..5 {
         rail = rail.child(
-            el().size(if i == 6 { 14.0 } else { 8.0 }, 2.0)
+            el().size(if i == 2 { 16.0 } else { 9.0 }, 2.0)
                 .radius(1.0)
-                .fill(t.dim(if i == 6 { 0.68 } else { 0.30 })),
+                .fill(t.dim(if i == 2 { 0.68 } else { 0.35 })),
         );
     }
-    rail.absolute(20.0, 252.0)
+    rail.absolute(21.0, 300.0)
 }
 
 /// Transcript scroll column + composer, replacing the empty
@@ -808,17 +808,25 @@ pub fn view(s: &State, t: Tokens) -> El {
     let mut column = col().key("transcript-column").w(735.0);
     match s.slice {
         Slice::Tail => {
-            // Previous turn's footer frames the top (rich-bottom).
-            if let Some(first) = s.transcript.first() {
-                column = column
-                    .child(el().h(7.0))
-                    .child(footer(&first.at, t, "footer-prev"))
-                    .child(el().h(10.0));
-            }
+            // b482d8f rich-bottom framing: the ship-column
+            // answer at the top (its user bubble scrolled off),
+            // then the last three turns whole.
+            column = column.child(el().h(18.0));
             for (i, turn) in s.transcript.iter().enumerate().skip(1) {
                 if i > 1 {
-                    column = column.child(el().h(14.0));
+                    column = column.child(el().h(20.0));
                 }
+                // First tail turn: user bubble scrolled off.
+                let framed;
+                let turn = if i == 1 {
+                    framed = Turn {
+                        user: String::new(),
+                        ..turn.clone()
+                    };
+                    &framed
+                } else {
+                    turn
+                };
                 column = column.child(turn_el(turn, i, s, t));
             }
         }
@@ -828,7 +836,7 @@ pub fn view(s: &State, t: Tokens) -> El {
             }
             for (i, turn) in s.transcript.iter().enumerate() {
                 if i > 0 {
-                    column = column.child(el().h(14.0));
+                    column = column.child(el().h(20.0));
                 }
                 column = column.child(turn_el(turn, i, s, t));
             }
@@ -847,66 +855,14 @@ pub fn view(s: &State, t: Tokens) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(scroll)
-        .child(composer(t))
-        .child(prompt_rail(t))
-}
-
-/// Thread composer box (rich refs): placeholder + control row.
-/// Static surface; the editor is the composer lane (R2).
-fn composer(t: Tokens) -> El {
-    let box_el = col()
-        .key("thread-composer")
-        .w(735.0)
-        .h(106.0)
-        .radius(16.0)
-        .fill(t.composer)
-        .border(1.0, t.wash(0.08))
-        .shadow(1.0, 6.0, Color::BLACK.alpha(0.03))
-        .px(16.0)
-        .pt(16.0)
-        .pb(12.0)
-        .child(label(
-            "Ask anything, @ to mention, $ skills, or / commands",
-            14.0,
-            400.0,
-            t.dim(0.34),
-        ))
-        .child(el().grow(1.0))
         .child(
             row()
-                .items_center()
-                .gap(14.0)
-                .child(icon(&crate::PLUS, 15.0).color(t.dim(0.68)))
-                .child(icon(&NOTE, 15.0).color(t.dim(0.68)))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(6.0)
-                        .child(icon(&HAND, 15.0).color(t.dim(0.78)))
-                        .child(label("Ask for approval", 14.0, 400.0, t.dim(0.9)))
-                        .child(icon(&crate::CHEV_D, 12.0).color(t.dim(0.58))),
-                )
-                .child(el().grow(1.0))
-                .child(el().size(14.0, 14.0).radius(7.0).border(1.5, t.dim(0.25)))
-                .child(icon(&BARS, 14.0).color(t.dim(0.45)))
-                .child(label("Default", 14.0, 400.0, t.dim(0.58)))
-                .child(icon(&MARK, 13.0).color(CLAUDE))
-                .child(label("Claude Code", 14.0, 400.0, t.dim(0.9)))
-                .child(icon(&crate::CHEV_D, 12.0).color(t.dim(0.58)))
-                .child(
-                    el().key("thread-send")
-                        .size(32.0, 32.0)
-                        .radius(16.0)
-                        .center()
-                        .fill(t.wash(0.037))
-                        .child(icon(&crate::ARROW_UP, 16.0).color(t.dim(0.55))),
-                ),
-        );
-    row()
-        .key("thread-composer-row")
-        .justify_center()
-        .pb(18.0)
-        .child(box_el)
+                .key("thread-composer-row")
+                .justify_center()
+                .pb(18.0)
+                .child(col().w(735.0).child(crate::composer(s, t))),
+        )
+        .child(prompt_rail(t))
 }
 
 // ------------------------------------------------------------ daemon fold
