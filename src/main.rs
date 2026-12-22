@@ -1484,7 +1484,20 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .h_full()
         .items_center()
         .pl(8.0)
-        .child(chrome_button("tb-panel", &PANEL, t, hue(0x005B_8DEF)))
+        .child(
+            el().key("tb-panel")
+                .size(28.0, 28.0)
+                .radius(7.0)
+                .center()
+                .hover(t.wash(0.037))
+                .child(
+                    el().size(19.0, 19.0)
+                        .radius(5.0)
+                        .center()
+                        .fill(hue(0x003B_82F6).alpha(0.85))
+                        .child(icon(&PANEL, 13.0).color(Color::WHITE)),
+                ),
+        )
         .child(
             row()
                 .key("app-menu")
@@ -1503,7 +1516,20 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .child(icon(&CHEV_D, 12.0).color(hue(0x003B_82F6))),
         )
         .child(chrome_button("tb-back", &ARROW_L, t, hue(0x005B_8DEF)))
-        .child(chrome_button("tb-forward", &ARROW_R, t, hue(0x009A_B8D0)));
+        .child(
+            el().key("tb-forward")
+                .size(28.0, 28.0)
+                .radius(7.0)
+                .center()
+                .hover(t.wash(0.037))
+                .child(
+                    el().size(17.0, 17.0)
+                        .radius(9.0)
+                        .center()
+                        .fill(t.wash(0.10))
+                        .child(el().size(5.0, 5.0).radius(3.0).fill(hue(0x005B_8DEF))),
+                ),
+        );
     let divider = el()
         .key("titlebar-divider")
         .size(1.0, 20.0)
@@ -1543,6 +1569,51 @@ fn titlebar(s: &State, t: Tokens) -> El {
         } else {
             "Tasks".to_owned()
         };
+        // Settings drops the chrome buttons (v1 refs: wordmark
+        // only, dim breadcrumb); rail pages keep them with a
+        // divider + 14/500 page title.
+        let (left, crumb_el) = if s.settings.open {
+            (
+                row()
+                    .key("titlebar-left")
+                    .w(307.0)
+                    .h_full()
+                    .items_center()
+                    .pl(44.0)
+                    .child(
+                        row()
+                            .key("app-menu")
+                            .role("button")
+                            .label("Koko")
+                            .w(88.0)
+                            .h(28.0)
+                            .items_center()
+                            .gap(4.0)
+                            .pl(4.0)
+                            .pr(4.0)
+                            .radius(7.0)
+                            .hover(t.wash(0.037))
+                            .child(icon(&LOGO, 16.0).color(t.text))
+                            .child(label("Koko", 17.0, 700.0, t.text))
+                            .child(icon(&CHEV_D, 12.0).color(hue(0x003B_82F6))),
+                    ),
+                label(&crumb, 12.0, 400.0, t.dim(0.62))
+                    .key("settings-breadcrumb")
+                    .pl(20.0),
+            )
+        } else {
+            (
+                left,
+                row()
+                    .items_center()
+                    .child(el().size(1.0, 20.0).fill(t.dim(0.10)))
+                    .child(
+                        label(&crumb, 14.0, 500.0, t.text)
+                            .key("settings-breadcrumb")
+                            .pl(20.0),
+                    ),
+            )
+        };
         return row()
             .key("titlebar")
             .h(46.0)
@@ -1550,17 +1621,8 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .items_center()
             .fill(t.frame)
             .child(left)
-            .child(
-                label(&crumb, 12.0, 400.0, t.dim(0.62))
-                    .key("settings-breadcrumb")
-                    .pl(20.0),
-            )
-            .child(el().grow(1.0))
-            .child(
-                row()
-                    .pr(22.0)
-                    .child(chrome_button("tb-window", &WINDOW, t, hue(0x005B_8DEF))),
-            );
+            .child(crumb_el)
+            .child(el().grow(1.0));
     }
     if s.new_chat {
         return row()
@@ -1576,6 +1638,53 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     .pr(22.0)
                     .child(chrome_button("tb-window", &WINDOW, t, hue(0x005B_8DEF))),
             );
+    }
+    if s.dock.open {
+        // Dock open: thread becomes a tab pill, Hand off gives
+        // way to the window icon cluster (dock refs).
+        let pill = row()
+            .key("titlebar-tab")
+            .h(30.0)
+            .items_center()
+            .gap(6.0)
+            .px(10.0)
+            .ml(20.0)
+            .radius(9.0)
+            .fill(t.wash(0.06))
+            .child(icon(&MARK, 12.0).color(CLAUDE))
+            .child(label(selected_title(s), 13.0, 500.0, t.text));
+        let cluster = row()
+            .key("titlebar-right")
+            .items_center()
+            .gap(20.0)
+            .pr(48.0)
+            .child(chrome_button("tb-swap", &SWAP, t, hue(0x003B_82F6)))
+            .child(chrome_button("tb-term", &WINDOW, t, hue(0x00D9_9A2B)))
+            .child(chrome_button("tb-split", &PANEL_R, t, hue(0x0022_9E6B)))
+            .child(
+                el().key("tb-dock")
+                    .role("button")
+                    .label("Toggle right sidebar")
+                    .size(30.0, 30.0)
+                    .radius(9.0)
+                    .center()
+                    .fill(hue(0x002F_4356))
+                    .hover(t.wash(0.08))
+                    .on_press(|s: &mut State| s.dock.toggle())
+                    .child(icon(&PANEL_R, 16.0).color(Color::WHITE)),
+            );
+        return row()
+            .key("titlebar")
+            .h(46.0)
+            .w_full()
+            .items_center()
+            .fill(t.frame)
+            .child(left)
+            .child(divider)
+            .child(pill)
+            .child(chrome_button("tb-new-tab", &PLUS, t, hue(0x003B_82F6)).ml(6.0))
+            .child(el().grow(1.0))
+            .child(cluster);
     }
     row()
         .key("titlebar")
@@ -2470,7 +2579,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         .on_drop_files(|s: &mut State, files, _| attach_paths(s, files))
         .w_full()
         .padding(7.0)
-        .radius(14.0)
+        .corners([14.0, 14.0, 0.0, 14.0])
         .fill(t.composer)
         .border(1.0, t.wash(0.08))
         .shadow(1.0, 6.0, Color::BLACK.alpha(0.03));
@@ -2534,7 +2643,8 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         .gap(2.0)
         .pl(12.0)
         .pr(8.0)
-        .corners([0.0, 0.0, 14.0, 14.0])
+        .mt(-1.0)
+        .corners([12.0, 0.0, 14.0, 14.0])
         .fill(t.composer)
         .border(1.0, t.wash(0.08))
         .child(el().size(13.0, 13.0).radius(6.5).border(1.5, t.dim(0.25)))
@@ -3060,9 +3170,18 @@ fn content(s: &State, t: Tokens) -> El {
             .fill(t.content)
             .corners([0.0, 12.0, 12.0, 0.0])
             .border(0.6, t.card_edge)
+            .child(
+                label(
+                    "Send a message to start the conversation.",
+                    14.0,
+                    400.0,
+                    t.dim(0.20),
+                )
+                .mt(18.0),
+            )
             .child(el().grow(1.0))
             .child(settings::requests_view(s, t))
-            .child(el().h(12.0))
+            .child(el().h(2.0))
             .child(composer(s, t));
         return match banner(s, t) {
             Some(pill) => body.child(pill),
