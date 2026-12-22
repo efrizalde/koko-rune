@@ -8,8 +8,10 @@
 //! `daemon.listen` over `daemon.port`;
 //! Bearer auth at the WS upgrade; `daemon.info` protocol-version
 //! probe, `projects.list` + `threads.list`, then
-//! `events.subscribe(after_seq = head_seq)`. There is no separate
-//! HTTP API: `http(s)://` spellings normalize to `ws(s)://`.
+//! `events.subscribe(after_seq = head_seq)`. `http(s)://`
+//! spellings normalize to `ws(s)://`; the one HTTP surface is
+//! attachment upload, `POST /assets` on the daemon origin
+//! (v1 `uploadAsset`), everything else is WS JSON-RPC.
 //!
 //! The serve thread owns the socket (blocking tungstenite, 250ms
 //! read ticks so commands/heartbeat stay responsive) and posts
@@ -17,7 +19,8 @@
 //! `poll` drains them into app state. Commands flow back over a
 //! second channel the loop checks between ticks.
 
-use std::io::ErrorKind;
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -43,6 +46,10 @@ const READ_TICK: Duration = Duration::from_millis(250);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const REFRESH_MIN_GAP: Duration = Duration::from_millis(500);
+/// Seeded `providers.list` re-reads (v1 `providerFollowUp`:
+/// 2s apart, at most 15, fresh answer resets the count).
+const PROVIDER_FOLLOW_UP: Duration = Duration::from_secs(2);
+const PROVIDER_FOLLOW_UP_MAX: u32 = 15;
 /// Frame cap matching the protocol's `MAX_FRAME_BYTES`.
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -112,6 +119,118 @@ pub struct Lists {
     pub head_seq: i64,
 }
 
+/// One model row from `providers.list` (`ProviderModel` subset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRow {
+    /// Model selector accepted by the provider.
+    pub id: String,
+    /// Picker display name (falls back to `id`).
+    pub display_name: String,
+    /// One-line description under the name.
+    pub description: String,
+    /// Effort values this model accepts, preferred order.
+    pub efforts: Vec<String>,
+    /// Default effort for this model.
+    pub default_effort: Option<String>,
+    /// The catalog's default model.
+    pub is_default: bool,
+}
+
+/// One provider row from `providers.list` (`ProviderStatus` subset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRow {
+    /// Harness kind (`claude-code`, `codex`, ...).
+    pub kind: String,
+    /// Picker display name (falls back to `kind`).
+    pub display_name: String,
+    /// The provider binary is usable on the daemon host.
+    pub available: bool,
+    /// Why the provider is unavailable, when reported.
+    pub unavailable_reason: Option<String>,
+    /// Fallback efforts when the catalog does not vary by model.
+    pub supported_efforts: Vec<String>,
+    /// Models the installed harness reports.
+    pub models: Vec<ModelRow>,
+    /// Configured account instance ids.
+    pub instances: Vec<String>,
+}
+
+/// One uploaded attachment part for a send (`ContentPart`
+/// `attachment`): the `POST /assets` result, named as picked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentPart {
+    /// Asset id from the upload response.
+    pub asset_id: String,
+    /// File name.
+    pub name: String,
+    /// MIME type.
+    pub media_type: String,
+    /// Size in bytes.
+    pub size: u64,
+}
+
+/// A composer send: `threads.send` when `thread_id` is set,
+/// else `threads.create` (free chat when `project_id` is
+/// `None`) carrying the message, as v1's composer does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendRequest {
+    /// Existing thread to send to; `None` creates one.
+    pub thread_id: Option<String>,
+    /// Owning project for a created thread; omit = free chat.
+    pub project_id: Option<String>,
+    /// Harness kind for a created thread.
+    pub provider_kind: String,
+    /// Account instance for a created thread (`default` = CLI).
+    pub provider_instance: String,
+    /// Model selector for a created thread, when picked.
+    pub model: Option<String>,
+    /// Effort value for a created thread, when picked.
+    pub effort: Option<String>,
+    /// Permission mode wire word for a created thread.
+    pub permission_mode: Option<String>,
+    /// Draft text (trimmed by the caller; may be empty when
+    /// attachments carry the message).
+    pub text: String,
+    /// Ready uploaded attachments, chip order.
+    pub attachments: Vec<AttachmentPart>,
+}
+
+/// A settled send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendOutcome {
+    /// Thread the message landed in (created id, or the target).
+    pub thread_id: String,
+    /// The message waits in the daemon queue instead of
+    /// starting a turn (`threads.send` result `queued`).
+    pub queued: bool,
+}
+
+/// One attachment upload (`POST /assets`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadRequest {
+    /// Caller chip key the settle event names.
+    pub key: u64,
+    /// File name (`x-koko-filename`; see `filename_header`).
+    pub name: String,
+    /// MIME type (`Content-Type`).
+    pub media_type: String,
+    /// File bytes (request body).
+    pub bytes: Vec<u8>,
+}
+
+/// `POST /assets` response (`AssetInfo` subset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetRow {
+    /// Asset id.
+    pub id: String,
+    /// Stored file name.
+    pub name: String,
+    /// MIME type.
+    pub media_type: String,
+    /// Size in bytes.
+    pub size: u64,
+}
+
 /// What the client posts into app state.
 #[derive(Debug)]
 pub enum Event {
@@ -137,6 +256,20 @@ pub enum Event {
         /// Per-daemon monotonic sequence number.
         seq: i64,
     },
+    /// `providers.list` answered: the live picker catalog,
+    /// replacing the seeded one.
+    Providers(Vec<ProviderRow>),
+    /// `providers.list` failed; the seeded catalog stands.
+    ProvidersFailed(String),
+    /// A send settled: delivered, or the daemon's error line.
+    SendSettled(Result<SendOutcome, String>),
+    /// An upload settled, naming its chip key.
+    UploadSettled {
+        /// Chip key from the request.
+        key: u64,
+        /// Asset, or the failure line.
+        result: Result<AssetRow, String>,
+    },
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -148,6 +281,13 @@ pub enum Command {
     /// Open a thread: fetch + fold its transcript, refetch on
     /// later events naming it.
     OpenThread(String),
+    /// Re-read `providers.list` bypassing the daemon cache
+    /// (picker refresh).
+    RefreshProviders,
+    /// Deliver a composer send (`threads.create`/`threads.send`).
+    Send(Box<SendRequest>),
+    /// Upload one attachment (`POST /assets`).
+    Upload(Box<UploadRequest>),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -596,6 +736,145 @@ fn refreshes_lists(kind: &str) -> bool {
     )
 }
 
+fn str_list(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn opt_str(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+/// Decodes a `providers.list` result, skipping rows without a
+/// kind (they name no harness a send could target).
+fn parse_providers(result: &Value) -> Vec<ProviderRow> {
+    result
+        .get("providers")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| !str_field(row, "kind").is_empty())
+                .map(|row| ProviderRow {
+                    kind: str_field(row, "kind").to_owned(),
+                    display_name: {
+                        let name = str_field(row, "display_name");
+                        if name.is_empty() {
+                            str_field(row, "kind").to_owned()
+                        } else {
+                            name.to_owned()
+                        }
+                    },
+                    available: row
+                        .get("available")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    unavailable_reason: opt_str(row, "unavailable_reason"),
+                    supported_efforts: str_list(row, "supported_efforts"),
+                    models: row
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map(|models| {
+                            models
+                                .iter()
+                                .filter(|m| !str_field(m, "id").is_empty())
+                                .map(|m| ModelRow {
+                                    id: str_field(m, "id").to_owned(),
+                                    display_name: {
+                                        let name = str_field(m, "display_name");
+                                        if name.is_empty() {
+                                            str_field(m, "id").to_owned()
+                                        } else {
+                                            name.to_owned()
+                                        }
+                                    },
+                                    description: str_field(m, "description").to_owned(),
+                                    efforts: str_list(m, "efforts"),
+                                    default_effort: opt_str(m, "default_effort"),
+                                    is_default: m
+                                        .get("is_default")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    instances: str_list(row, "instances"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `UserMessage` parts: attachments first (chip order), then
+/// the text part when there is text (v1 composer order).
+fn message_parts(req: &SendRequest) -> Value {
+    let mut parts: Vec<Value> = req
+        .attachments
+        .iter()
+        .map(|a| {
+            json!({
+                "type": "attachment",
+                "asset_id": a.asset_id,
+                "name": a.name,
+                "media_type": a.media_type,
+                "size": a.size,
+            })
+        })
+        .collect();
+    if !req.text.is_empty() {
+        parts.push(json!({ "type": "text", "text": req.text }));
+    }
+    json!({ "parts": parts })
+}
+
+/// The RPC a send becomes: method + params, v1 shapes
+/// (`ThreadsSendParams` / `ThreadsCreateParams` subsets;
+/// unset optionals are omitted, never null).
+fn send_call(req: &SendRequest) -> (&'static str, Value) {
+    let message = message_parts(req);
+    if let Some(thread_id) = &req.thread_id {
+        return (
+            "threads.send",
+            json!({ "thread_id": thread_id, "message": message }),
+        );
+    }
+    let mut params = json!({
+        "provider": {
+            "kind": req.provider_kind,
+            "instance": req.provider_instance,
+        },
+        "message": message,
+    });
+    if let Some(object) = params.as_object_mut() {
+        if let Some(project_id) = &req.project_id {
+            object.insert("project_id".into(), json!(project_id));
+        }
+        if let Some(model) = &req.model {
+            object.insert("model".into(), json!(model));
+        }
+        if let Some(effort) = &req.effort {
+            object.insert("effort".into(), json!(effort));
+        }
+        if let Some(mode) = &req.permission_mode {
+            object.insert("permission_mode".into(), json!(mode));
+        }
+    }
+    ("threads.create", params)
+}
+
 // -------------------------------------------------------------------- loop
 
 /// How a session ended.
@@ -627,6 +906,9 @@ fn run_loop(
     let mut backoff = Backoff::default();
     let mut ever_connected = false;
     let mut open_thread: Option<String> = None;
+    // Sends/uploads/refreshes queued while disconnected run
+    // on the next session instead of being dropped.
+    let mut pending: VecDeque<Command> = VecDeque::new();
     loop {
         if !emit(
             events,
@@ -649,6 +931,7 @@ fn run_loop(
             fixed,
             &mut ever_connected,
             &mut open_thread,
+            &mut pending,
         ) {
             End::Shutdown => return,
             End::Reconnect => backoff.reset(),
@@ -661,6 +944,7 @@ fn run_loop(
                 match commands.recv() {
                     Ok(Command::Reconnect) => backoff.reset(),
                     Ok(Command::OpenThread(id)) => open_thread = Some(id),
+                    Ok(other) => pending.push_back(other),
                     Err(_) => return,
                 }
             }
@@ -681,6 +965,7 @@ fn run_loop(
                 match commands.recv_timeout(delay) {
                     Ok(Command::Reconnect) => backoff.reset(),
                     Ok(Command::OpenThread(id)) => open_thread = Some(id),
+                    Ok(other) => pending.push_back(other),
                     Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {}
                 }
@@ -691,8 +976,24 @@ fn run_loop(
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
+/// Whether a `providers.list` read bypasses the daemon's
+/// catalog cache (`force_refresh`, v1 picker refresh).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Cached,
+    Force,
+}
+
 struct Client<'a> {
     ws: Socket,
+    endpoint: Endpoint,
+    pending: VecDeque<Command>,
+    providers_at: Option<Instant>,
+    providers_rereads: u32,
+    /// A send RPC is out; if the session ends first, its
+    /// settle is posted as a connection-lost error instead
+    /// of leaving the composer busy forever.
+    send_in_flight: bool,
     next_id: i64,
     events: &'a Sender<Event>,
     commands: &'a Receiver<Command>,
@@ -713,17 +1014,21 @@ impl Client<'_> {
         }
     }
 
-    /// Non-blocking command check between read ticks.
+    /// Non-blocking command check between read ticks. Sends,
+    /// uploads and catalog refreshes queue for the session
+    /// loop; they never interrupt an in-flight call.
     fn poll_command(&mut self) -> Result<(), End> {
-        match self.commands.try_recv() {
-            Ok(Command::Reconnect) => Err(End::Reconnect),
-            Ok(Command::OpenThread(id)) => {
-                self.open_thread = Some(id);
-                self.transcript_dirty = true;
-                Ok(())
+        loop {
+            match self.commands.try_recv() {
+                Ok(Command::Reconnect) => return Err(End::Reconnect),
+                Ok(Command::OpenThread(id)) => {
+                    self.open_thread = Some(id);
+                    self.transcript_dirty = true;
+                }
+                Ok(other) => self.pending.push_back(other),
+                Err(TryRecvError::Disconnected) => return Err(End::Shutdown),
+                Err(TryRecvError::Empty) => return Ok(()),
             }
-            Err(TryRecvError::Disconnected) => Err(End::Shutdown),
-            Err(TryRecvError::Empty) => Ok(()),
         }
     }
 
@@ -777,7 +1082,7 @@ impl Client<'_> {
                 // Fell behind: resubscribe from the last applied
                 // seq and refresh the lists to close the gap.
                 let after = self.last_seq;
-                self.call("events.subscribe", json!({ "after_seq": after }))?;
+                self.call_or_end("events.subscribe", json!({ "after_seq": after }))?;
                 self.lists_dirty = true;
             }
             _ => {}
@@ -786,8 +1091,11 @@ impl Client<'_> {
     }
 
     /// One RPC call; notifications arriving meanwhile are folded,
-    /// never mistaken for the response.
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, End> {
+    /// never mistaken for the response. An RPC error answer is
+    /// `Err(String)` — the session stands; transport failure
+    /// ends it. Bootstrap callers map the error onto `End`
+    /// via [`Client::call_or_end`].
+    fn call_rpc(&mut self, method: &str, params: Value) -> Result<Result<Value, String>, End> {
         let id = self.next_id;
         self.next_id += 1;
         let frame = json!({
@@ -814,7 +1122,7 @@ impl Client<'_> {
             };
             match parse_frame(&text) {
                 Frame::Response { id: got, result } if got == id => {
-                    return result.map_err(End::Retry);
+                    return Ok(result);
                 }
                 Frame::Notification { method, params } => {
                     self.on_notification(&method, &params)?;
@@ -829,7 +1137,7 @@ impl Client<'_> {
         let Some(thread_id) = self.open_thread.clone() else {
             return Ok(());
         };
-        let result = self.call("threads.get", json!({ "thread_id": thread_id }))?;
+        let result = self.call_or_end("threads.get", json!({ "thread_id": thread_id }))?;
         let entries = result
             .get("transcript")
             .and_then(Value::as_array)
@@ -842,9 +1150,233 @@ impl Client<'_> {
     }
 
     fn fetch_lists(&mut self) -> Result<Lists, End> {
-        let projects = self.call("projects.list", json!({}))?;
-        let threads = self.call("threads.list", json!({}))?;
+        let projects = self.call_or_end("projects.list", json!({}))?;
+        let threads = self.call_or_end("threads.list", json!({}))?;
         Ok(parse_lists(&projects, &threads))
+    }
+
+    /// Bootstrap/liveness call: an RPC error ends the session
+    /// (the pre-existing behaviour for info/lists/subscribe).
+    fn call_or_end(&mut self, method: &str, params: Value) -> Result<Value, End> {
+        self.call_rpc(method, params)?.map_err(End::Retry)
+    }
+
+    /// `providers.list`: settles into the picker catalog. A
+    /// `refreshing` answer is the daemon's seeded catalog
+    /// while its probe runs (v1 `providerFollowUp`): re-read
+    /// at most [`PROVIDER_FOLLOW_UP_MAX`] times so the fresh
+    /// catalog replaces the seed in place.
+    fn fetch_providers(&mut self, refresh: Refresh) -> Result<(), End> {
+        let params = match refresh {
+            Refresh::Force => json!({ "force_refresh": true }),
+            Refresh::Cached => json!({}),
+        };
+        match self.call_rpc("providers.list", params)? {
+            Ok(result) => {
+                let refreshing = result
+                    .get("refreshing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if refreshing && self.providers_rereads < PROVIDER_FOLLOW_UP_MAX {
+                    self.providers_rereads += 1;
+                    self.providers_at = Some(Instant::now() + PROVIDER_FOLLOW_UP);
+                } else {
+                    self.providers_rereads = 0;
+                    self.providers_at = None;
+                }
+                self.post(Event::Providers(parse_providers(&result)))
+            }
+            Err(reason) => {
+                self.providers_at = None;
+                self.post(Event::ProvidersFailed(reason))
+            }
+        }
+    }
+
+    /// Runs one queued UI command, settling its outcome.
+    /// RPC/HTTP failures settle as errors; transport loss
+    /// mid-send ends the session and `session` posts the
+    /// connection-lost settle (never faked done).
+    fn run_command(&mut self, command: Command) -> Result<(), End> {
+        match command {
+            Command::RefreshProviders => {
+                self.providers_rereads = 0;
+                self.fetch_providers(Refresh::Force)
+            }
+            Command::Send(req) => {
+                let (method, params) = send_call(&req);
+                self.send_in_flight = true;
+                let answered = self.call_rpc(method, params)?;
+                self.send_in_flight = false;
+                let result = match answered {
+                    Ok(value) => {
+                        let thread_id = match &req.thread_id {
+                            Some(id) => id.clone(),
+                            None => str_field(&value, "id").to_owned(),
+                        };
+                        if thread_id.is_empty() {
+                            Err(format!("{method} answered without a thread id"))
+                        } else {
+                            Ok(SendOutcome {
+                                thread_id,
+                                queued: value
+                                    .get("queued")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            })
+                        }
+                    }
+                    Err(reason) => Err(reason),
+                };
+                // A created/sent thread changes the lists and
+                // the open transcript.
+                if let Ok(outcome) = &result {
+                    self.lists_dirty = true;
+                    if self.open_thread.as_deref() == Some(outcome.thread_id.as_str()) {
+                        self.transcript_dirty = true;
+                    }
+                }
+                self.post(Event::SendSettled(result))
+            }
+            Command::Upload(req) => {
+                // HTTP upload on its own thread: a slow asset
+                // POST must not stall the WS event loop.
+                let endpoint = self.endpoint.clone();
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    let key = req.key;
+                    let result = upload_asset(&endpoint, &req);
+                    let _ = emit(&events, &waker, Event::UploadSettled { key, result });
+                });
+                Ok(())
+            }
+            // Handled in poll_command; never queued.
+            Command::Reconnect | Command::OpenThread(_) => Ok(()),
+        }
+    }
+}
+
+/// `x-koko-filename` header value. Desktop v1 sends the
+/// name raw and the daemon stores the header as-is (no
+/// percent-decoding), so printable ASCII goes raw; bytes
+/// a header cannot carry (control, non-ASCII) percent-encode
+/// as uppercase `%XX` of the UTF-8 bytes (mobile v1 shape).
+fn filename_header(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if (0x20..=0x7e).contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `POST /assets` on the daemon origin: exactly one trailing
+/// `/ws` segment drops (a mount prefix survives), Bearer
+/// auth, `Content-Type` + `x-koko-filename` headers, raw
+/// bytes body (v1 `uploadAsset`). Plain HTTP only: a `wss://`
+/// daemon needs a TLS HTTP client this build does not carry,
+/// and that failure is named, never faked.
+fn upload_asset(endpoint: &Endpoint, req: &UploadRequest) -> Result<AssetRow, String> {
+    let rest = endpoint.ws_url.strip_prefix("ws://").ok_or_else(|| {
+        "attachment upload needs a plain ws:// daemon (wss:// upload unsupported)".to_owned()
+    })?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    let prefix = path.strip_suffix("/ws").unwrap_or(&path);
+    let target = format!("{prefix}/assets");
+    let mut stream = TcpStream::connect(authority)
+        .map_err(|e| format!("upload: daemon unreachable at {authority}: {e}"))?;
+    let timeout = Some(Duration::from_secs(30));
+    drop(stream.set_read_timeout(timeout));
+    drop(stream.set_write_timeout(timeout));
+    let head = format!(
+        "POST {target} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Type: {}\r\nx-koko-filename: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        endpoint.token,
+        req.media_type,
+        filename_header(&req.name),
+        req.bytes.len(),
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(&req.bytes))
+        .map_err(|e| format!("upload: write failed: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("upload: read failed: {e}"))?;
+    parse_asset_response(&raw)
+}
+
+/// Parses the `POST /assets` HTTP response: any 2xx with an
+/// `AssetInfo` JSON body (blank id is no upload), anything
+/// else is the daemon's status line as the failure.
+fn parse_asset_response(raw: &[u8]) -> Result<AssetRow, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "upload: malformed daemon response".to_owned())?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| "upload: malformed daemon response".to_owned())?;
+    let mut body = &raw[split + 4..];
+    let chunked = head.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:") && line.contains("chunked")
+    });
+    let decoded;
+    if chunked {
+        decoded =
+            decode_chunked(body).ok_or_else(|| "upload: malformed chunked response".to_owned())?;
+        body = &decoded;
+    }
+    if !(200..300).contains(&status) {
+        let detail = String::from_utf8_lossy(body);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            format!("upload failed (HTTP {status})")
+        } else {
+            format!("upload failed (HTTP {status}): {detail}")
+        });
+    }
+    let value: Value =
+        serde_json::from_slice(body).map_err(|_| "upload: daemon answered non-JSON".to_owned())?;
+    let id = str_field(&value, "id").trim().to_owned();
+    if id.is_empty() {
+        return Err("upload: daemon answered without an asset id".to_owned());
+    }
+    Ok(AssetRow {
+        id,
+        name: str_field(&value, "name").to_owned(),
+        media_type: str_field(&value, "media_type").to_owned(),
+        size: value.get("size").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
+/// Minimal `Transfer-Encoding: chunked` body decoder.
+fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size =
+            usize::from_str_radix(std::str::from_utf8(&rest[..line_end]).ok()?.trim(), 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if rest.len() < size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
     }
 }
 
@@ -855,6 +1387,7 @@ fn session(
     fixed: Option<&Endpoint>,
     ever_connected: &mut bool,
     open_thread: &mut Option<String>,
+    pending: &mut VecDeque<Command>,
 ) -> End {
     let endpoint = match fixed {
         Some(endpoint) => endpoint.clone(),
@@ -899,6 +1432,11 @@ fn session(
 
     let mut client = Client {
         ws,
+        endpoint,
+        pending: std::mem::take(pending),
+        providers_at: None,
+        providers_rereads: 0,
+        send_in_flight: false,
         next_id: 1,
         events,
         commands,
@@ -910,7 +1448,20 @@ fn session(
         transcript_dirty: open_thread.is_some(),
     };
     let end = serve_session(&mut client, ever_connected);
+    if client.send_in_flight {
+        // The send RPC never answered: it may or may not
+        // have landed, so the settle says exactly that and
+        // the draft stays for the user to decide.
+        let _ = emit(
+            events,
+            waker,
+            Event::SendSettled(Err(
+                "connection lost while sending \u{2014} message may not have been sent".to_owned(),
+            )),
+        );
+    }
     *open_thread = client.open_thread.clone();
+    *pending = std::mem::take(&mut client.pending);
     match end {
         Ok(()) => End::Shutdown,
         Err(end) => end,
@@ -918,7 +1469,7 @@ fn session(
 }
 
 fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(), End> {
-    let info = client.call("daemon.info", json!({}))?;
+    let info = client.call_or_end("daemon.info", json!({}))?;
     let version = info
         .get("protocol_version")
         .and_then(Value::as_u64)
@@ -935,13 +1486,25 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
     client.last_seq = lists.head_seq;
     let head_seq = lists.head_seq;
     client.post(Event::Lists(Box::new(lists)))?;
-    client.call("events.subscribe", json!({ "after_seq": head_seq }))?;
+    client.call_or_end("events.subscribe", json!({ "after_seq": head_seq }))?;
     *ever_connected = true;
     client.post(Event::Conn(Conn::Connected))?;
+    // Live picker catalog; failure keeps the seeded catalog
+    // and never ends the session.
+    client.fetch_providers(Refresh::Cached)?;
 
     let mut heartbeat_at = Instant::now() + HEARTBEAT;
     loop {
         client.poll_command()?;
+        if let Some(command) = client.pending.pop_front() {
+            client.run_command(command)?;
+            continue;
+        }
+        if client.providers_at.is_some_and(|at| Instant::now() >= at) {
+            client.providers_at = None;
+            client.fetch_providers(Refresh::Cached)?;
+            continue;
+        }
         if client.transcript_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
             client.transcript_dirty = false;
             client.last_refresh = Instant::now();
@@ -958,7 +1521,7 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
         }
         if Instant::now() >= heartbeat_at {
             // The daemon sends no pings; liveness is ours.
-            client.call("daemon.info", json!({}))?;
+            client.call_or_end("daemon.info", json!({}))?;
             heartbeat_at = Instant::now() + HEARTBEAT;
             continue;
         }
@@ -1169,6 +1732,127 @@ mod tests {
         assert!(!refreshes_lists("message_delta"));
     }
 
+    #[test]
+    fn parse_providers_and_send_shapes() {
+        let rows = parse_providers(&json!({"providers": [
+            {"kind": "claude-code", "available": true, "models": [
+                {"id": "opus", "description": "deep"},
+                {"id": "", "display_name": "junk"},
+            ]},
+            {"display_name": "no kind"},
+        ]}));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].display_name, "claude-code",
+            "name falls back to kind"
+        );
+        assert_eq!(rows[0].models.len(), 1);
+        assert_eq!(rows[0].models[0].display_name, "opus");
+        let req = SendRequest {
+            thread_id: Some("t1".to_owned()),
+            project_id: None,
+            provider_kind: "codex".to_owned(),
+            provider_instance: "default".to_owned(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            text: String::new(),
+            attachments: vec![AttachmentPart {
+                asset_id: "a1".to_owned(),
+                name: "x.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                size: 3,
+            }],
+        };
+        let (method, params) = send_call(&req);
+        assert_eq!(method, "threads.send");
+        assert_eq!(
+            params["message"]["parts"],
+            json!([{"type": "attachment", "asset_id": "a1", "name": "x.png",
+                    "media_type": "image/png", "size": 3}]),
+            "attachment-only send has no empty text part"
+        );
+    }
+
+    #[test]
+    fn upload_posts_assets_with_v1_headers() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n")
+                    && raw.len() >= raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4 + 5
+                {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            assert!(text.starts_with("POST /assets HTTP/1.1"), "{text}");
+            assert!(text.contains("Authorization: Bearer test-token"), "{text}");
+            assert!(text.contains("Content-Type: image/png"), "{text}");
+            // Desktop v1 raw name; the daemon stores it as-is.
+            assert!(text.contains("x-koko-filename: my shot #1.png"), "{text}");
+            assert!(text.contains("Content-Length: 5"), "{text}");
+            assert!(raw.ends_with(b"PNG12"), "raw bytes body");
+            stream
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 74\r\nConnection: close\r\n\r\n{\"id\":\"asset-9\",\"name\":\"my shot #1.png\",\"media_type\":\"image/png\",\"size\":5}",
+                )
+                .unwrap();
+        });
+        let endpoint = Endpoint {
+            ws_url: format!("ws://{addr}/ws"),
+            token: "test-token".to_owned(),
+        };
+        let asset = upload_asset(
+            &endpoint,
+            &UploadRequest {
+                key: 1,
+                name: "my shot #1.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                bytes: b"PNG12".to_vec(),
+            },
+        )
+        .unwrap();
+        assert_eq!(asset.id, "asset-9");
+        assert_eq!(asset.size, 5);
+        server.join().unwrap();
+        // wss names its gap; error statuses and blank ids fail.
+        let secure = Endpoint {
+            ws_url: "wss://example.test/ws".to_owned(),
+            token: "t".to_owned(),
+        };
+        let err = upload_asset(
+            &secure,
+            &UploadRequest {
+                key: 2,
+                name: "x.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                bytes: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("wss://"), "{err}");
+        assert!(
+            parse_asset_response(b"HTTP/1.1 413 Too Large\r\n\r\nnope")
+                .unwrap_err()
+                .contains("413")
+        );
+        assert!(parse_asset_response(b"HTTP/1.1 200 OK\r\n\r\n{\"id\":\" \"}").is_err());
+        // Header-unsafe bytes encode; printable ASCII stays raw.
+        assert_eq!(filename_header("caf\u{e9}.png"), "caf%C3%A9.png");
+        assert_eq!(filename_header("a\r\nb.png"), "a%0D%0Ab.png");
+    }
+
     /// End-to-end over a real socket: auth at upgrade, info
     /// probe, lists, subscribe, live event, list refresh on a
     /// list-affecting kind, reconnect state after the drop.
@@ -1217,6 +1901,58 @@ mod tests {
                         assert_eq!(req["params"]["after_seq"], 7);
                         json!({"subscription_id": "s1", "head_seq": 7})
                     }
+                    "providers.list" => {
+                        assert_eq!(req["params"], json!({}));
+                        json!({"providers": [{
+                            "kind": "codex", "display_name": "Codex",
+                            "available": true, "supported_efforts": ["low"],
+                            "models": [{"id": "gpt-x", "display_name": "GPT-X",
+                                        "description": "live", "efforts": ["low", "high"],
+                                        "default_effort": "high", "is_default": true}],
+                            "instances": ["default"],
+                        }]})
+                    }
+                    "threads.create" => {
+                        assert_eq!(
+                            req["params"]["provider"],
+                            json!({"kind": "codex", "instance": "default"})
+                        );
+                        assert_eq!(req["params"]["model"], "gpt-x");
+                        assert_eq!(req["params"]["effort"], "high");
+                        assert_eq!(req["params"]["permission_mode"], "supervised");
+                        assert!(
+                            req["params"].get("project_id").is_none(),
+                            "free chat omits project_id"
+                        );
+                        assert_eq!(
+                            req["params"]["message"]["parts"],
+                            json!([
+                                {"type": "attachment", "asset_id": "a1", "name": "x.png",
+                                 "media_type": "image/png", "size": 3},
+                                {"type": "text", "text": "hi there"},
+                            ])
+                        );
+                        json!({"id": "t-new", "title": "hi there"})
+                    }
+                    "threads.send" => {
+                        assert_eq!(req["params"]["thread_id"], "t1");
+                        if req["params"]["message"]["parts"]
+                            == json!([{"type": "text", "text": "drop me"}])
+                        {
+                            // Transport dies mid-send, no answer.
+                            return;
+                        }
+                        assert_eq!(
+                            req["params"]["message"]["parts"],
+                            json!([{"type": "text", "text": "again"}])
+                        );
+                        // Busy thread: RPC error settles, session stands.
+                        let frame = json!({"id": id, "error": {
+                            "code": -32000, "message": "thread is busy"}})
+                        .to_string();
+                        ws.send(Message::Text(frame.into())).unwrap();
+                        continue;
+                    }
                     "threads.get" => {
                         assert_eq!(req["params"]["thread_id"], "t1");
                         json!({"thread": {"id": "t1"}, "transcript": [
@@ -1243,10 +1979,7 @@ mod tests {
                     .to_string();
                     ws.send(Message::Text(event.into())).unwrap();
                 }
-                if req["method"] == "threads.get" {
-                    // Transcript served; drop the socket.
-                    return;
-                }
+                let _ = req["method"].as_str();
                 let _ = lists_served;
             }
         });
@@ -1275,10 +2008,65 @@ mod tests {
         assert_eq!(lists.head_seq, 7);
         assert!(matches!(next(&handle), Event::Conn(Conn::Connected)));
         assert!(matches!(next(&handle), Event::DaemonSeq { seq: 8 }));
+        let Event::Providers(rows) = next(&handle) else {
+            unreachable!("expected providers catalog");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "codex");
+        assert_eq!(rows[0].models[0].id, "gpt-x");
+        assert_eq!(rows[0].models[0].default_effort.as_deref(), Some("high"));
         assert!(
             matches!(next(&handle), Event::Lists(_)),
             "refresh after event"
         );
+        // Create-with-message, then a busy threads.send whose
+        // RPC error settles without dropping the session.
+        handle
+            .commands
+            .send(Command::Send(Box::new(SendRequest {
+                thread_id: None,
+                project_id: None,
+                provider_kind: "codex".to_owned(),
+                provider_instance: "default".to_owned(),
+                model: Some("gpt-x".to_owned()),
+                effort: Some("high".to_owned()),
+                permission_mode: Some("supervised".to_owned()),
+                text: "hi there".to_owned(),
+                attachments: vec![AttachmentPart {
+                    asset_id: "a1".to_owned(),
+                    name: "x.png".to_owned(),
+                    media_type: "image/png".to_owned(),
+                    size: 3,
+                }],
+            })))
+            .unwrap();
+        let Event::SendSettled(created) = next(&handle) else {
+            unreachable!("expected create settle");
+        };
+        assert_eq!(created.unwrap().thread_id, "t-new");
+        // List refresh follows the create.
+        assert!(
+            matches!(next(&handle), Event::Lists(_)),
+            "refresh after create"
+        );
+        handle
+            .commands
+            .send(Command::Send(Box::new(SendRequest {
+                thread_id: Some("t1".to_owned()),
+                project_id: None,
+                provider_kind: "codex".to_owned(),
+                provider_instance: "default".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                text: "again".to_owned(),
+                attachments: Vec::new(),
+            })))
+            .unwrap();
+        let Event::SendSettled(busy) = next(&handle) else {
+            unreachable!("expected busy settle");
+        };
+        assert_eq!(busy.unwrap_err(), "thread is busy");
         handle
             .commands
             .send(Command::OpenThread("t1".to_owned()))
@@ -1293,8 +2081,30 @@ mod tests {
         assert_eq!(thread_id, "t1");
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].assistant, "hello");
-        // Socket dropped after a live session: reconnecting,
-        // not unavailable.
+        // Transport dies mid-send: the settle names the loss
+        // (busy never sticks, success never faked), then the
+        // reconnecting surface, not unavailable.
+        handle
+            .commands
+            .send(Command::Send(Box::new(SendRequest {
+                thread_id: Some("t1".to_owned()),
+                project_id: None,
+                provider_kind: "codex".to_owned(),
+                provider_instance: "default".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                text: "drop me".to_owned(),
+                attachments: Vec::new(),
+            })))
+            .unwrap();
+        let Event::SendSettled(lost) = next(&handle) else {
+            unreachable!("expected connection-lost settle");
+        };
+        assert!(
+            lost.unwrap_err().contains("connection lost"),
+            "mid-send drop settles as lost"
+        );
         assert!(
             matches!(next(&handle), Event::Conn(Conn::Reconnecting { .. })),
             "expected reconnecting after drop"
