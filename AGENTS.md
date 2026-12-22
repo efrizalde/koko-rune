@@ -16,3 +16,11 @@
   verified Windows exe + device test.
 - Windows deliverable: double-click single exe, no terminal/env;
   unsigned installer, SmartScreen stated; kokod required for data.
+- rust-anything (most important, Grope): v1 original is judge.
+  Record behaviour first, port piece by piece, diff/gate proof
+  before any unit is done. For UI units the recording is the
+  seeded v0.3.2 reference snap + scripted input; gate = parity %
+  at/above the Exact number + ohmyrust gate green. Logic units
+  (protocol/client/core) use rust-anything record/diff/gate
+  against v1 where applicable. Unit state lives in
+  `docs/port-map.md`; claim a unit before starting it.
