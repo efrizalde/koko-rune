@@ -44,6 +44,7 @@ mod dock_rpc;
 mod projects;
 mod rest;
 mod settings;
+mod terminal;
 mod transcript;
 
 use rune::{
@@ -1088,7 +1089,19 @@ impl State {
     /// Folds one daemon-client event into app state.
     fn apply(&mut self, event: daemon::Event) {
         match event {
-            daemon::Event::Conn(conn) => self.conn = conn,
+            daemon::Event::Conn(conn) => {
+                // Terminal subscriptions die with the socket:
+                // a fresh connection re-lists (replay) while
+                // the pane is open.
+                match &conn {
+                    daemon::Conn::Connected if self.rest.terminal_open => {
+                        self.rest.term.relist();
+                    }
+                    daemon::Conn::Connected => {}
+                    _ => self.rest.term.disconnected(),
+                }
+                self.conn = conn;
+            }
             daemon::Event::Info { hostname } => self.hostname = hostname,
             daemon::Event::Lists(lists) => self.apply_lists(&lists),
             daemon::Event::Transcript {
@@ -1245,6 +1258,13 @@ impl State {
             }
             daemon::Event::Dock { fetch, result } => {
                 self.dock.apply(&fetch, result);
+            }
+            daemon::Event::Terminal(incoming) => {
+                if let Some(line) = self.rest.term.apply(incoming)
+                    && self.rest.term_input.text.is_empty()
+                {
+                    self.rest.term_input = TextEdit::new(&line);
+                }
             }
             daemon::Event::WorkspaceChanged { thread_id } => {
                 self.dock.refresh_workspace(&thread_id);
@@ -3182,6 +3202,26 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= !events.is_empty();
     for event in events {
         s.apply(event);
+    }
+    // Terminal PTY requests queued by the pane (list/create/
+    // subscribe/input/resize/close/history).
+    if !s.rest.term.outbox.is_empty() {
+        let outbox = std::mem::take(&mut s.rest.term.outbox);
+        for out in outbox {
+            if let Some(client) = &s.client
+                && client
+                    .commands
+                    .send(daemon::Command::Terminal(Box::new(out)))
+                    .is_err()
+            {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                changed = true;
+                break;
+            }
+        }
     }
     // R4 daemon writes queued by controls (settings doc,
     // approval answers, schedule toggles).
