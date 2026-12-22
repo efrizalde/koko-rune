@@ -10,7 +10,7 @@
  *   bun scripts/refs-capture-dock.ts <out-root>
  *
  * One launch per theme on the transcript fixture thread
- * (fakedaemon `full` + the R3 dock seed in xtask/src/seed.rs).
+ * (fakedaemon `full` + the R3 dock seed in xtask/src/seed_dock.rs).
  * Scenes run in sequence; each panel tab is closed before the
  * next opens so every strip shows exactly the tabs that scene
  * owns (editor keeps Explorer + the file preview tab).

@@ -10,10 +10,13 @@ Koko Rune is a different app from v1, with its own data dir
 Roadmap and parity gates: [docs/rune-port.md](docs/rune-port.md).
 Framework pin: [docs/framework-pin.md](docs/framework-pin.md).
 
-Status: R1 shell+sidebar + daemon client (discovery, WS
-lists/events, reconnect backoff, v1 connection surfaces);
-R2 transcript + composer + model picker merged, parity-gated
-against the v1 b482d8f reference snaps (docs/port-map.md).
+Status: R1 shell+sidebar + daemon client; R2 transcript +
+composer + model picker + daemon RPC (providers.list,
+thread send, attachment upload); R3 dock + projects org
+controls; R4 settings/requests/schedules first slice —
+merged, parity-gated where v1 reference snaps exist
+(docs/port-map.md). Dock/projects/settings data is still
+seeded locally; daemon wiring for those surfaces is owed.
 Not release-ready; no device test yet. Windows build is
 unsigned (SmartScreen may warn: More info → Run anyway).
 Double-click `koko-rune.exe` and it auto-starts its bundled

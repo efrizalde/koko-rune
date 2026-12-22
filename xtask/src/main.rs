@@ -12,6 +12,7 @@
 
 mod parity;
 mod seed;
+mod seed_dock;
 mod server;
 
 use std::process::ExitCode;

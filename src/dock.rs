@@ -8,7 +8,7 @@
 //! side chat, browser/terminal documents) are not claimed.
 //!
 //! Seeded data mirrors the fakedaemon R3 dock seed
-//! (xtask/src/seed.rs, docs/refs-dock-b482d8f.md):
+//! (xtask/src/seed_dock.rs, docs/refs-dock-b482d8f.md):
 //! one Alpha workspace behind the transcript fixture thread.
 //! Daemon wiring for dock RPCs (git.status, threads.diff,
 //! files.list, ...) is a later slice; tab switching, source

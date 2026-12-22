@@ -35,7 +35,7 @@ underline), content card shrinks beside it.
 
 Fakedaemon `full` profile, "Transcript parity fixture"
 (`tid(13)`, Alpha Service) selected, tail framed. The R3 dock
-seed in `xtask/src/seed.rs` is one coherent Alpha
+seed in `xtask/src/seed_dock.rs` is one coherent Alpha
 workspace behind that thread, so every scene views the same
 repo: `git.status` (main, ahead 1, 3 dirty, GitHub remote, no
 PR), `threads.diff` (webhook.rs +42/−18, retry.rs +87,
