@@ -56,15 +56,24 @@
 //! edits the sidebar row in place, not a dialog.
 //!
 //! Honesty: seeded tasks/machines/terminal lines exist only
-//! in `--snap` scenes (`seed_scene`); live, tasks start empty
-//! (v1 empty state), machines list only this computer, and
-//! the terminal records `terminals.*` intents without faking
-//! shell output. Every action that would call the daemon
-//! records its daemon-shaped intent in `intents`; no daemon
-//! write is claimed. Keyboard entry (⌘K palette, ⌘F find,
-//! F2 rename) is owed — Rune key handling is not wired in
-//! this app yet, so entry points are the visible controls
-//! and palette commands.
+//! in `--snap` scenes (`seed_scene`, `tasks_seeded`); scenes
+//! never dial kokod and mutate locally, exactly as before.
+//! Live, the tasks page is wired to kokod (R5, docs/
+//! r5-tasks.md): `tasks.items.list` at connect + on retry,
+//! `tasks.items.changed` folds, quick-add creates, detail
+//! status/priority/criteria update, delete + Undo restore —
+//! all through `task_outbox`, settled by daemon events, no
+//! optimistic paint (v1 `tasks/store.ts` waits, then upserts).
+//! Loading ("Loading tasks…"), first-load failure (v1
+//! `LoadFailure`: "Couldn’t load tasks" + Try again), loaded
+//! refresh failure (problem line, rows stay), and the empty
+//! state are v1's. Send-to-agent (`tasks.items.send`) is not
+//! wired yet and still records an intent. Machines list only
+//! this computer live, and the terminal records `terminals.*`
+//! intents without faking shell output. Keyboard entry (⌘K
+//! palette, ⌘F find, F2 rename) is owed — Rune key handling
+//! is not wired in this app yet, so entry points are the
+//! visible controls and palette commands.
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 
@@ -170,21 +179,115 @@ impl TaskStatus {
             _ => Self::Inbox,
         }
     }
+
+    /// Wire word (v1 `TaskStatus`).
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Todo => "todo",
+            Self::Running => "running",
+            Self::NeedsReview => "needs_review",
+            Self::Done => "done",
+            Self::Canceled => "canceled",
+        }
+    }
+
+    /// Parses a wire word; a status this client predates is
+    /// `None` and its row is skipped, never painted wrong.
+    pub fn from_wire(word: &str) -> Option<Self> {
+        match word {
+            "inbox" => Some(Self::Inbox),
+            "todo" => Some(Self::Todo),
+            "running" => Some(Self::Running),
+            "needs_review" => Some(Self::NeedsReview),
+            "done" => Some(Self::Done),
+            "canceled" => Some(Self::Canceled),
+            _ => None,
+        }
+    }
 }
 
-/// One task row. Seeded in scenes; live list starts empty
-/// until the tasks RPC slice.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One task row (v1 `TaskItem` subset the page paints).
+/// Seeded in scenes (empty `id`); live rows carry the daemon
+/// id/project/revision/rank the CRUD calls name.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Task {
+    /// Daemon task id; empty for seeded scene rows.
+    pub id: String,
     pub key: String,
     pub title: String,
     pub status: TaskStatus,
     /// 0 none, 1 urgent, 2 high, 3 medium, 4 low (v1).
     pub priority: usize,
+    /// Owning project id; empty = global scope.
+    pub project_id: String,
+    /// Project display name ("Global" when global/unknown).
     pub project: String,
+    /// v1 `relativeTime(created_at)` at fold time; seeded
+    /// scenes carry their fixed strings.
     pub when: String,
+    /// Markdown body; acceptance criteria are its checklist
+    /// lines (v1), folded into `criteria` for paint.
     pub body: String,
     pub criteria: Vec<(String, bool)>,
+    /// Content revision; title/body updates guard on it.
+    pub revision: i64,
+    /// Board rank within its status column (ascending).
+    pub rank: f64,
+    /// RFC 3339 creation (the `when` source).
+    pub created_at: String,
+    /// RFC 3339 last update (upsert freshness tiebreak).
+    pub updated_at: String,
+}
+
+/// One live tasks call queued for the daemon client
+/// (`task_outbox`, drained in `poll` like the settings
+/// outbox). Each settles as a daemon event; nothing paints
+/// as done before its settle (v1 `tasks/store.ts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskCall {
+    /// `tasks.items.list {}` (retry / refresh).
+    List,
+    /// `tasks.items.create` from quick-add. Scope follows
+    /// the filter: a project filter creates in that project,
+    /// anything else is global (v1 `quickAdd` subset; the
+    /// scope chip menu is owed).
+    Create {
+        title: String,
+        project_id: Option<String>,
+    },
+    /// `tasks.items.update { id, status }` (user statuses).
+    SetStatus { id: String, status: TaskStatus },
+    /// `tasks.items.update { id, priority }`.
+    SetPriority { id: String, priority: usize },
+    /// `tasks.items.update { id, body, expected_revision }`
+    /// (criterion toggle rewrites the checklist line).
+    SetBody {
+        id: String,
+        body: String,
+        expected_revision: i64,
+    },
+    /// `tasks.items.delete { id }` (soft delete; Undo
+    /// restores within the notice's life).
+    Delete { id: String },
+    /// `tasks.items.restore { id }` (delete Undo).
+    Restore { id: String },
+}
+
+impl TaskCall {
+    /// v1 problem action phrase for a failed settle
+    /// ("Couldn't …"): store.ts toast actions.
+    const fn action(&self) -> &'static str {
+        match self {
+            Self::List => "load the tasks",
+            Self::Create { .. } => "add the task",
+            Self::SetStatus { .. } | Self::SetPriority { .. } | Self::SetBody { .. } => {
+                "save the task"
+            }
+            Self::Delete { .. } => "delete the task",
+            Self::Restore { .. } => "restore the task",
+        }
+    }
 }
 
 /// Tasks sidebar filter (v1 `TaskFilter` head rows).
@@ -290,6 +393,25 @@ pub struct Rest {
     pub term_input: TextEdit,
     pub term_history_open: bool,
     pub tasks: Vec<Task>,
+    /// Scene rows (`seed_scene`): mutate locally, never dial.
+    pub tasks_seeded: bool,
+    /// A `tasks.items.list` has answered (v1 `loaded`).
+    pub task_loaded: bool,
+    /// A list call is out (Try again paints busy, v1).
+    pub task_loading: bool,
+    /// Last list failure line; with `task_loaded` false the
+    /// page is v1's LoadFailure, else a problem line over
+    /// the rows that stay painted.
+    pub task_error: Option<String>,
+    /// Last mutation failure line (v1 toast, inline here:
+    /// no toast surface in this app yet).
+    pub task_problem: Option<String>,
+    /// Soft-deleted task id offering Undo (v1 toast action).
+    pub task_deleted: Option<String>,
+    /// Quick-add create in flight (v1 `busy`).
+    pub task_creating: bool,
+    /// Live calls queued for the daemon client.
+    pub task_outbox: Vec<TaskCall>,
     pub task_filter: TaskFilter,
     pub task_query: TextEdit,
     pub task_view: TaskView,
@@ -340,6 +462,14 @@ impl Default for Rest {
             term_input: TextEdit::default(),
             term_history_open: false,
             tasks: Vec::new(),
+            tasks_seeded: false,
+            task_loaded: false,
+            task_loading: false,
+            task_error: None,
+            task_problem: None,
+            task_deleted: None,
+            task_creating: false,
+            task_outbox: Vec::new(),
             task_filter: TaskFilter::All,
             task_query: TextEdit::default(),
             task_view: TaskView::List,
@@ -371,15 +501,22 @@ impl Rest {
                     priority: usize,
                     project: &str,
                     when: &str| Task {
+            id: String::new(),
             key: key.to_owned(),
             title: title.to_owned(),
             status,
             priority,
+            project_id: String::new(),
             project: project.to_owned(),
             when: when.to_owned(),
             body: String::new(),
             criteria: Vec::new(),
+            revision: 0,
+            rank: 0.0,
+            created_at: String::new(),
+            updated_at: String::new(),
         };
+        self.tasks_seeded = true;
         self.tasks = vec![
             task(
                 "ALP-14",
@@ -456,6 +593,290 @@ impl Rest {
             "test result: ok. 14 passed; 0 failed; finished in 1.82s".to_owned(),
         ];
     }
+
+    /// Queues a list re-read (Try again / problem retry),
+    /// deduped while one is already queued or out. A failed
+    /// first load keeps its error until the answer lands, so
+    /// Try again paints busy instead of flashing back to
+    /// "Loading tasks…" (v1 `refreshTasks`).
+    pub fn queue_task_list(&mut self) {
+        if self.tasks_seeded || self.task_loading {
+            return;
+        }
+        if self.task_loaded {
+            self.task_error = None;
+        }
+        self.task_loading = true;
+        self.task_outbox.push(TaskCall::List);
+    }
+
+    /// The open task's id, so a replace/upsert keeps the
+    /// detail on the same task across reordering.
+    fn open_task_id(&self) -> Option<String> {
+        self.task_open
+            .and_then(|i| self.tasks.get(i))
+            .map(|task| task.id.clone())
+            .filter(|id| !id.is_empty())
+    }
+
+    fn reopen(&mut self, id: Option<String>) {
+        if let Some(id) = id {
+            self.task_open = self.tasks.iter().position(|task| task.id == id);
+        }
+    }
+
+    /// `tasks.items.list` answered: replace (v1), rows in
+    /// daemon order — the list view groups by status and
+    /// rank order inside a group is the daemon's.
+    pub fn apply_task_list(&mut self, tasks: Vec<Task>) {
+        let open = self.open_task_id();
+        self.tasks = tasks;
+        self.task_loaded = true;
+        self.task_loading = false;
+        self.task_error = None;
+        self.reopen(open);
+    }
+
+    /// One task upsert (create/update/restore settle, v1
+    /// `upsert`): a stale answer never overwrites a fresher
+    /// row (revision, then `updated_at`).
+    pub fn apply_task(&mut self, task: Task) {
+        if let Some(old) = self.tasks.iter_mut().find(|row| row.id == task.id) {
+            if old.revision > task.revision
+                || (old.revision == task.revision && old.updated_at > task.updated_at)
+            {
+                return;
+            }
+            *old = task;
+        } else {
+            self.tasks.push(task);
+        }
+    }
+
+    /// `tasks.items.changed` fold (v1 `change`): upsert or
+    /// delete, same freshness guard (`>=` on the tiebreak,
+    /// as v1's notification fold).
+    pub fn apply_task_changed(&mut self, task: Option<Task>, deleted_id: Option<String>) {
+        if self.tasks_seeded {
+            return;
+        }
+        if let Some(id) = deleted_id {
+            let open = self.open_task_id();
+            self.tasks.retain(|row| row.id != id);
+            if open.as_deref() == Some(id.as_str()) {
+                self.task_open = None;
+            } else {
+                self.reopen(open);
+            }
+        }
+        if let Some(task) = task {
+            match self.tasks.iter_mut().find(|row| row.id == task.id) {
+                Some(old)
+                    if task.revision > old.revision
+                        || (task.revision == old.revision && task.updated_at >= old.updated_at) =>
+                {
+                    *old = task;
+                }
+                Some(_) => {}
+                None => self.tasks.push(task),
+            }
+        }
+    }
+
+    /// A queued call settled ok. Create clears+closes
+    /// quick-add (v1 submit); delete drops the row and
+    /// offers Undo; restore upserts via `apply_task` first.
+    pub fn apply_task_settled(&mut self, call: &TaskCall, task: Option<Task>) {
+        match call {
+            TaskCall::List => {
+                // Rows arrive via apply_task_list; a bare
+                // settle only clears the busy flag.
+                self.task_loading = false;
+            }
+            TaskCall::Create { .. } => {
+                self.task_creating = false;
+                if let Some(task) = task {
+                    self.apply_task(task);
+                }
+                self.task_quick = TextEdit::default();
+                self.task_quick_open = false;
+                self.task_problem = None;
+            }
+            TaskCall::SetStatus { .. }
+            | TaskCall::SetPriority { .. }
+            | TaskCall::SetBody { .. }
+            | TaskCall::Restore { .. } => {
+                if let Some(task) = task {
+                    self.apply_task(task);
+                }
+                self.task_problem = None;
+                if matches!(call, TaskCall::Restore { .. }) {
+                    self.task_deleted = None;
+                }
+            }
+            TaskCall::Delete { id } => {
+                let open = self.open_task_id();
+                self.tasks.retain(|row| row.id != *id);
+                if open.as_deref() == Some(id.as_str()) {
+                    self.task_open = None;
+                } else {
+                    self.reopen(open);
+                }
+                self.task_deleted = Some(id.clone());
+                self.task_problem = None;
+            }
+        }
+    }
+
+    /// A queued call failed: nothing painted as done. List
+    /// keeps prior rows (problem line) or the LoadFailure
+    /// state; create keeps the quick-add draft (v1 restores
+    /// the title); mutations name the failure inline.
+    pub fn apply_task_failed(&mut self, call: &TaskCall, reason: String) {
+        match call {
+            TaskCall::List => {
+                self.task_loading = false;
+                self.task_error = Some(reason);
+            }
+            TaskCall::Create { .. } => {
+                self.task_creating = false;
+                self.task_problem = Some(format!("Couldn’t {}: {reason}", call.action()));
+            }
+            _ => {
+                self.task_problem = Some(format!("Couldn’t {}: {reason}", call.action()));
+            }
+        }
+    }
+}
+
+/// One checklist line of a task body (v1 acceptance
+/// criteria): `- [ ] text` / `- [x] text`, indent allowed.
+fn criterion_line(line: &str) -> Option<(bool, &str)> {
+    let rest = line.trim_start().strip_prefix("- [")?;
+    let (done, rest) = match rest.strip_prefix(" ] ") {
+        Some(rest) => (false, rest),
+        None => (
+            true,
+            rest.strip_prefix("x] ")
+                .or_else(|| rest.strip_prefix("X] "))?,
+        ),
+    };
+    Some((done, rest.trim()))
+}
+
+/// Splits a live task body into prose + criteria for the
+/// detail paint (seeded rows carry them pre-split).
+pub fn split_criteria(body: &str) -> (String, Vec<(String, bool)>) {
+    let mut prose: Vec<&str> = Vec::new();
+    let mut criteria = Vec::new();
+    for line in body.lines() {
+        match criterion_line(line) {
+            Some((done, text)) => criteria.push((text.to_owned(), done)),
+            None => prose.push(line),
+        }
+    }
+    (prose.join("\n").trim().to_owned(), criteria)
+}
+
+/// Body with the `index`-th criterion flipped, for the
+/// revision-guarded update. `None` when it does not exist.
+pub fn toggle_criterion(body: &str, index: usize) -> Option<String> {
+    let mut seen = 0;
+    let mut out: Vec<String> = Vec::new();
+    for line in body.lines() {
+        match criterion_line(line) {
+            Some((done, text)) if seen == index => {
+                seen += 1;
+                out.push(format!("- [{}] {text}", if done { " " } else { "x" }));
+            }
+            Some(_) => {
+                seen += 1;
+                out.push(line.to_owned());
+            }
+            None => out.push(line.to_owned()),
+        }
+    }
+    (seen > index).then(|| out.join("\n"))
+}
+
+/// RFC 3339 to epoch seconds (the daemon's timestamps);
+/// `None` on anything else, never a guessed date.
+fn rfc3339_secs(iso: &str) -> Option<i64> {
+    let bytes = iso.as_bytes();
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
+        return None;
+    }
+    let num = |from: usize, len: usize| -> Option<i64> { iso.get(from..from + len)?.parse().ok() };
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hour, minute, second) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+        return None;
+    }
+    // Zone: `Z`, or `±HH:MM` after optional fractional secs.
+    let tail = &iso[19..];
+    let offset = if tail == "Z" || tail.starts_with(".") && tail.ends_with('Z') {
+        0
+    } else {
+        let zone = tail.rfind(['+', '-'])?;
+        let (sign, zone) = if tail.as_bytes()[zone] == b'-' {
+            (-1, &tail[zone + 1..])
+        } else {
+            (1, &tail[zone + 1..])
+        };
+        let (zh, zm) = zone.split_once(':')?;
+        sign * (zh.parse::<i64>().ok()? * 3600 + zm.parse::<i64>().ok()? * 60)
+    };
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// v1 `relativeTime(created_at)`: now / Nm / Nh / Nd / Nw,
+/// then a short date. Unparseable paints empty (v1).
+pub fn relative_when(created_at: &str, now_secs: i64) -> String {
+    let Some(at) = rfc3339_secs(created_at) else {
+        return String::new();
+    };
+    let secs = (now_secs - at).max(0);
+    if secs < 45 {
+        return "now".to_owned();
+    }
+    let minutes = (secs + 30) / 60;
+    if minutes < 60 {
+        return format!("{minutes}m");
+    }
+    let hours = (minutes + 30) / 60;
+    if hours < 24 {
+        return format!("{hours}h");
+    }
+    let days = (hours + 12) / 24;
+    if days < 7 {
+        return format!("{days}d");
+    }
+    let weeks = (days + 3) / 7;
+    if weeks < 5 {
+        return format!("{weeks}w");
+    }
+    // v1 falls back to a locale short date ("Dec 23"); the
+    // month/day are already in the wire string.
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month: usize = created_at
+        .get(5..7)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let day: u32 = created_at
+        .get(8..10)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    format!("{} {day}", MONTHS[(month - 1).min(11)])
 }
 
 /// Small secondary button (v1 kit Button sm).
@@ -2396,6 +2817,196 @@ fn task_row(s: &State, i: usize, t: Tokens) -> El {
         )
 }
 
+/// Project of the selected thread (v1 `quickAdd` home when
+/// the filter names none); free chats/recents are global.
+fn selected_project_id(s: &State) -> Option<String> {
+    let mut index = 0;
+    for project in &s.projects {
+        for _ in &project.threads {
+            if index == s.selected {
+                return (!project.id.is_empty()).then(|| project.id.clone());
+            }
+            index += 1;
+        }
+    }
+    None
+}
+
+/// Quick-add submit. Seeded scenes append locally (snap
+/// behaviour unchanged); live queues `tasks.items.create`
+/// and keeps the draft until the settle (v1 busy + restore
+/// on failure).
+fn submit_quick(s: &mut State) {
+    let title = s.rest.task_quick.text.trim().to_owned();
+    if title.is_empty() || s.rest.task_creating {
+        return;
+    }
+    if s.rest.tasks_seeded {
+        let n = s.rest.tasks.len() + 1;
+        s.rest.tasks.push(Task {
+            id: String::new(),
+            key: format!("NEW-{n}"),
+            title,
+            status: TaskStatus::Inbox,
+            priority: 0,
+            project_id: String::new(),
+            project: "Global".to_owned(),
+            when: "now".to_owned(),
+            body: String::new(),
+            criteria: Vec::new(),
+            revision: 0,
+            rank: 0.0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        s.rest.task_quick = TextEdit::default();
+        s.rest.task_quick_open = false;
+        return;
+    }
+    let project_id = if s.rest.task_filter == TaskFilter::Global {
+        None
+    } else {
+        selected_project_id(s)
+    };
+    s.rest.task_creating = true;
+    s.rest.task_problem = None;
+    s.rest
+        .task_outbox
+        .push(TaskCall::Create { title, project_id });
+}
+
+/// Detail status cycle: seeded mutates locally; live queues
+/// the user-status update and paints the settle, not the
+/// click (v1 `updateTask`).
+fn cycle_status(s: &mut State, i: usize) {
+    let Some(task) = s.rest.tasks.get(i) else {
+        return;
+    };
+    let next = task.status.next_user();
+    if s.rest.tasks_seeded || task.id.is_empty() {
+        if let Some(task) = s.rest.tasks.get_mut(i) {
+            task.status = next;
+        }
+        return;
+    }
+    let id = task.id.clone();
+    s.rest.task_problem = None;
+    s.rest
+        .task_outbox
+        .push(TaskCall::SetStatus { id, status: next });
+}
+
+/// Detail priority cycle, same settle discipline.
+fn cycle_priority(s: &mut State, i: usize) {
+    let Some(task) = s.rest.tasks.get(i) else {
+        return;
+    };
+    let next = (task.priority + 1) % 5;
+    if s.rest.tasks_seeded || task.id.is_empty() {
+        if let Some(task) = s.rest.tasks.get_mut(i) {
+            task.priority = next;
+        }
+        return;
+    }
+    let id = task.id.clone();
+    s.rest.task_problem = None;
+    s.rest
+        .task_outbox
+        .push(TaskCall::SetPriority { id, priority: next });
+}
+
+/// Criterion toggle: seeded flips locally; live rewrites
+/// the checklist line in the body under the revision guard
+/// (v1 autosave patch shape).
+fn toggle_criterion_at(s: &mut State, i: usize, ci: usize) {
+    let Some(task) = s.rest.tasks.get(i) else {
+        return;
+    };
+    if s.rest.tasks_seeded || task.id.is_empty() {
+        if let Some((_, flag)) = s.rest.tasks.get_mut(i).and_then(|x| x.criteria.get_mut(ci)) {
+            *flag = !*flag;
+        }
+        return;
+    }
+    let Some(body) = toggle_criterion(&task.body, ci) else {
+        return;
+    };
+    let call = TaskCall::SetBody {
+        id: task.id.clone(),
+        body,
+        expected_revision: task.revision,
+    };
+    s.rest.task_problem = None;
+    s.rest.task_outbox.push(call);
+}
+
+/// Problem / deleted-Undo notice row (v1 toast + ProblemLine
+/// copy, inline: this app has no toast surface yet). Paints
+/// nothing when there is nothing to say, so seeded scenes
+/// are unchanged.
+fn task_notice(s: &State, t: Tokens) -> El {
+    if let Some(problem) = &s.rest.task_problem {
+        return row()
+            .key("task-problem")
+            .items_center()
+            .gap(8.0)
+            .px(20.0)
+            .py(8.0)
+            .child(
+                label(problem, 12.5, 400.0, t.red)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(ghost(
+                "task-problem-dismiss",
+                "Dismiss",
+                t,
+                |s: &mut State| {
+                    s.rest.task_problem = None;
+                },
+            ));
+    }
+    if s.rest.task_deleted.is_some() {
+        return row()
+            .key("task-deleted")
+            .items_center()
+            .gap(8.0)
+            .px(20.0)
+            .py(8.0)
+            .child(label("Task deleted", 12.5, 400.0, t.dim(0.7)).grow(1.0))
+            .child(button("task-undo-delete", "Undo", t, |s: &mut State| {
+                if let Some(id) = s.rest.task_deleted.take() {
+                    s.rest.task_outbox.push(TaskCall::Restore { id });
+                }
+            }))
+            .child(ghost(
+                "task-deleted-dismiss",
+                "Dismiss",
+                t,
+                |s: &mut State| {
+                    s.rest.task_deleted = None;
+                },
+            ));
+    }
+    el().size(0.0, 0.0)
+}
+
+/// v1 `loadFailureCopy` subset: busy vs can't-reach vs
+/// generic. The daemon's structured `data.problem` is not
+/// parsed by this client yet (owed, docs/r5-tasks.md), so
+/// the message text is the only signal.
+fn load_failure_desc(error: &str) -> &'static str {
+    let lower = error.to_lowercase();
+    if lower.contains("busy") {
+        "Koko was busy with other requests. Try again in a moment."
+    } else if lower.contains("connection lost") || lower.contains("unreachable") {
+        "Koko can’t reach this computer. Check that it’s on and connected, then try again."
+    } else {
+        "Something went wrong. Try again in a moment."
+    }
+}
+
 fn tasks_content(s: &State, t: Tokens) -> El {
     if let Some(i) = s.rest.task_open.filter(|i| *i < s.rest.tasks.len()) {
         return task_detail(s, i, t);
@@ -2488,34 +3099,77 @@ fn tasks_content(s: &State, t: Tokens) -> El {
                 )
                 .child(primary(
                     "task-quick-create",
-                    "Create task",
-                    t,
-                    |s: &mut State| {
-                        let title = s.rest.task_quick.text.trim().to_owned();
-                        if !title.is_empty() {
-                            let n = s.rest.tasks.len() + 1;
-                            s.rest.tasks.push(Task {
-                                key: format!("NEW-{n}"),
-                                title,
-                                status: TaskStatus::Inbox,
-                                priority: 0,
-                                project: "Global".to_owned(),
-                                when: "now".to_owned(),
-                                body: String::new(),
-                                criteria: Vec::new(),
-                            });
-                            s.rest.intent("tasks.create { title }".to_owned());
-                        }
-                        s.rest.task_quick = TextEdit::default();
-                        s.rest.task_quick_open = false;
+                    if s.rest.task_creating {
+                        "Creating…"
+                    } else {
+                        "Create task"
                     },
+                    t,
+                    submit_quick,
                 ))
                 .child(ghost("task-quick-cancel", "Cancel", t, |s: &mut State| {
                     s.rest.task_quick_open = false;
                 })),
         );
     }
-    if visible.is_empty() && !s.rest.task_quick_open {
+    body = body.child(task_notice(s, t));
+    if !s.rest.tasks_seeded && s.rest.task_loaded && s.rest.task_error.is_some() {
+        // Loaded, then a refresh failed: v1 ProblemLine over
+        // the rows, which stay painted below.
+        body = body.child(
+            row()
+                .key("task-load-problem")
+                .items_center()
+                .gap(8.0)
+                .px(20.0)
+                .py(8.0)
+                .child(label("Couldn’t load the tasks.", 12.5, 400.0, t.red).grow(1.0))
+                .child(button(
+                    "task-load-retry-line",
+                    if s.rest.task_loading {
+                        "Trying…"
+                    } else {
+                        "Try again"
+                    },
+                    t,
+                    |s: &mut State| s.rest.queue_task_list(),
+                )),
+        );
+    }
+    if !s.rest.tasks_seeded && !s.rest.task_loaded {
+        // v1 first load: LoadFailure replaces the loading
+        // label; the two are never on the page together.
+        body = body.child(match &s.rest.task_error {
+            Some(error) => col()
+                .key("tasks-load-failure")
+                .grow(1.0)
+                .items_center()
+                .justify_center()
+                .gap(12.0)
+                .padding(32.0)
+                .child(label("Couldn’t load tasks", 17.0, 500.0, t.text))
+                .child(
+                    label(load_failure_desc(error), 13.0, 400.0, t.dim(0.5))
+                        .w(340.0)
+                        .wrap(),
+                )
+                .child(button(
+                    "task-load-retry",
+                    if s.rest.task_loading {
+                        "Trying…"
+                    } else {
+                        "Try again"
+                    },
+                    t,
+                    |s: &mut State| s.rest.queue_task_list(),
+                )),
+            None => col()
+                .key("tasks-loading")
+                .grow(1.0)
+                .padding(32.0)
+                .child(label("Loading tasks…", 13.0, 400.0, t.dim(0.65))),
+        });
+    } else if visible.is_empty() && !s.rest.task_quick_open {
         body = body.child(
             col()
                 .grow(1.0)
@@ -2693,7 +3347,7 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
                         title: "Delete this task?".to_owned(),
                         desc: format!("“{title}” is deleted for everyone on this machine."),
                         action: "Delete".to_owned(),
-                        intent: "tasks.delete { task_id }".to_owned(),
+                        intent: "tasks.items.delete { id }".to_owned(),
                         drop_task: Some(i),
                         drop_machine: None,
                     });
@@ -2709,35 +3363,32 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
                     "task-status",
                     task.status.label(),
                     t,
-                    move |s: &mut State| {
-                        if let Some(task) = s.rest.tasks.get_mut(i) {
-                            task.status = task.status.next_user();
-                        }
-                        s.rest.intent("tasks.update { task_id, status }".to_owned());
-                    },
+                    move |s: &mut State| cycle_status(s, i),
                 ))
                 .child(button(
                     "task-priority",
                     ["No priority", "Urgent", "High", "Medium", "Low"][task.priority.min(4)],
                     t,
-                    move |s: &mut State| {
-                        if let Some(task) = s.rest.tasks.get_mut(i) {
-                            task.priority = (task.priority + 1) % 5;
-                        }
-                        s.rest
-                            .intent("tasks.update { task_id, priority }".to_owned());
-                    },
+                    move |s: &mut State| cycle_priority(s, i),
                 ))
                 .child(label(&task.project, 12.5, 400.0, t.dim(0.55)))
                 .child(el().grow(1.0))
                 .child(primary("task-run", "Send to agent", t, |s: &mut State| {
-                    s.rest.intent("tasks.run { task_id }".to_owned());
+                    // Owed: tasks.items.send + run composer
+                    // (docs/r5-tasks.md); intent only, no fake run.
+                    s.rest.intent("tasks.items.send { id }".to_owned());
                 })),
         );
-    if !task.body.is_empty() {
+    // Live bodies carry criteria as checklist lines; the
+    // prose paints without them (they paint below).
+    let prose = split_criteria(&task.body).0;
+    if !prose.is_empty() {
         column = column
             .child(el().h(8.0))
-            .child(label(&task.body, 14.0, 400.0, t.dim(0.85)).wrap());
+            .child(label(&prose, 14.0, 400.0, t.dim(0.85)).wrap());
+    }
+    if s.rest.task_problem.is_some() || s.rest.task_deleted.is_some() {
+        column = column.child(task_notice(s, t));
     }
     if !task.criteria.is_empty() {
         column =
@@ -2758,15 +3409,7 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
                     .px(8.0)
                     .radius(8.0)
                     .hover(t.wash(0.04))
-                    .on_press(move |s: &mut State| {
-                        if let Some((_, flag)) =
-                            s.rest.tasks.get_mut(i).and_then(|x| x.criteria.get_mut(ci))
-                        {
-                            *flag = !*flag;
-                        }
-                        s.rest
-                            .intent("tasks.update { task_id, criteria }".to_owned());
-                    })
+                    .on_press(move |s: &mut State| toggle_criterion_at(s, i, ci))
                     .child(
                         el().size(18.0, 18.0)
                             .radius(5.0)
@@ -2910,12 +3553,32 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         },
                         t,
                         move |s: &mut State| {
-                            s.rest.intent(intent.clone());
                             if let Some(i) = drop_task {
-                                if i < s.rest.tasks.len() {
-                                    s.rest.tasks.remove(i);
+                                // Live row: queue the soft
+                                // delete; the row drops on its
+                                // settle, with Undo (v1). Seeded
+                                // rows drop locally as before.
+                                let live_id = s
+                                    .rest
+                                    .tasks
+                                    .get(i)
+                                    .map(|task| task.id.clone())
+                                    .filter(|id| !id.is_empty());
+                                match live_id {
+                                    Some(id) if !s.rest.tasks_seeded => {
+                                        s.rest.task_problem = None;
+                                        s.rest.task_outbox.push(TaskCall::Delete { id });
+                                    }
+                                    _ => {
+                                        s.rest.intent(intent.clone());
+                                        if i < s.rest.tasks.len() {
+                                            s.rest.tasks.remove(i);
+                                        }
+                                        s.rest.task_open = None;
+                                    }
                                 }
-                                s.rest.task_open = None;
+                            } else {
+                                s.rest.intent(intent.clone());
                             }
                             if let Some(i) = drop_machine
                                 && i < s.rest.machines.len()
@@ -3121,5 +3784,158 @@ mod tests {
     fn filter_matches_v1_labels() {
         assert_eq!(TaskFilter::Done.label(), "Recently done");
         assert_eq!(TaskFilter::All.label(), "All tasks");
+    }
+
+    fn live_task(id: &str, revision: i64, updated_at: &str) -> Task {
+        Task {
+            id: id.to_owned(),
+            key: "TSK-1".to_owned(),
+            title: "Loose".to_owned(),
+            status: TaskStatus::Inbox,
+            priority: 0,
+            project_id: String::new(),
+            project: "Global".to_owned(),
+            when: "now".to_owned(),
+            body: String::new(),
+            criteria: Vec::new(),
+            revision,
+            rank: 0.0,
+            created_at: "2026-12-09T09:00:00Z".to_owned(),
+            updated_at: updated_at.to_owned(),
+        }
+    }
+
+    #[test]
+    fn live_list_failure_and_retry_states() {
+        let mut rest = Rest::default();
+        assert!(!rest.task_loaded && rest.task_error.is_none(), "loading");
+        rest.apply_task_failed(&TaskCall::List, "busy".to_owned());
+        assert!(!rest.task_loaded, "first-load failure, not empty");
+        assert_eq!(
+            load_failure_desc(rest.task_error.as_deref().unwrap()),
+            "Koko was busy with other requests. Try again in a moment."
+        );
+        // Retry keeps the error (busy button), deduped.
+        rest.queue_task_list();
+        rest.queue_task_list();
+        assert_eq!(rest.task_outbox.len(), 1);
+        assert!(rest.task_loading && rest.task_error.is_some());
+        rest.apply_task_list(vec![live_task("k1", 1, "2026-12-09T10:00:00Z")]);
+        assert!(rest.task_loaded && rest.task_error.is_none());
+        // Refresh failure keeps rows + problem line state.
+        rest.queue_task_list();
+        assert!(rest.task_error.is_none(), "loaded retry clears first");
+        rest.apply_task_failed(&TaskCall::List, "boom".to_owned());
+        assert_eq!(rest.tasks.len(), 1, "rows stay painted");
+        assert!(rest.task_loaded && rest.task_error.is_some());
+    }
+
+    #[test]
+    fn upsert_and_changed_freshness_guards() {
+        let mut rest = Rest::default();
+        rest.apply_task_list(vec![live_task("k1", 3, "2026-12-09T10:00:00Z")]);
+        rest.task_open = Some(0);
+        // Stale settle never overwrites the fresher row.
+        let mut stale = live_task("k1", 2, "2026-12-09T11:00:00Z");
+        stale.title = "Stale".to_owned();
+        rest.apply_task(stale);
+        assert_eq!(rest.tasks[0].title, "Loose");
+        // Changed fold: equal revision, newer updated_at wins.
+        let mut fresh = live_task("k1", 3, "2026-12-09T12:00:00Z");
+        fresh.title = "Fresh".to_owned();
+        rest.apply_task_changed(Some(fresh), None);
+        assert_eq!(rest.tasks[0].title, "Fresh");
+        // Delete fold closes the open detail.
+        rest.apply_task_changed(None, Some("k1".to_owned()));
+        assert!(rest.tasks.is_empty() && rest.task_open.is_none());
+    }
+
+    #[test]
+    fn mutation_settles_and_failures() {
+        let mut rest = Rest::default();
+        rest.apply_task_list(Vec::new());
+        rest.task_quick_open = true;
+        rest.task_quick = TextEdit::new("Loose");
+        rest.task_creating = true;
+        // Create failure keeps the draft (v1 restores title).
+        rest.apply_task_failed(
+            &TaskCall::Create {
+                title: "Loose".to_owned(),
+                project_id: None,
+            },
+            "nope".to_owned(),
+        );
+        assert!(!rest.task_creating && rest.task_quick_open);
+        assert_eq!(rest.task_quick.text, "Loose");
+        assert!(
+            rest.task_problem
+                .as_deref()
+                .unwrap()
+                .contains("add the task")
+        );
+        // Create settle upserts, clears, closes.
+        rest.task_creating = true;
+        rest.apply_task_settled(
+            &TaskCall::Create {
+                title: "Loose".to_owned(),
+                project_id: None,
+            },
+            Some(live_task("k1", 1, "2026-12-09T10:00:00Z")),
+        );
+        assert_eq!(rest.tasks.len(), 1);
+        assert!(!rest.task_quick_open && rest.task_problem.is_none());
+        // Delete settle drops + offers Undo; restore clears it.
+        rest.apply_task_settled(
+            &TaskCall::Delete {
+                id: "k1".to_owned(),
+            },
+            None,
+        );
+        assert!(rest.tasks.is_empty());
+        assert_eq!(rest.task_deleted.as_deref(), Some("k1"));
+        rest.apply_task_settled(
+            &TaskCall::Restore {
+                id: "k1".to_owned(),
+            },
+            Some(live_task("k1", 2, "2026-12-09T11:00:00Z")),
+        );
+        assert_eq!(rest.tasks.len(), 1);
+        assert!(rest.task_deleted.is_none());
+    }
+
+    #[test]
+    fn criteria_split_and_toggle() {
+        let body = "Prose.\n\n- [ ] First\n- [x] Second\nTail.";
+        let (prose, criteria) = split_criteria(body);
+        assert_eq!(prose, "Prose.\n\nTail.");
+        assert_eq!(
+            criteria,
+            vec![("First".to_owned(), false), ("Second".to_owned(), true)]
+        );
+        assert_eq!(
+            toggle_criterion(body, 0).unwrap(),
+            "Prose.\n\n- [x] First\n- [x] Second\nTail."
+        );
+        assert!(toggle_criterion(body, 2).is_none());
+    }
+
+    #[test]
+    fn relative_when_matches_v1() {
+        // 2026-12-09T09:00:00Z epoch.
+        let at = rfc3339_secs("2026-12-09T09:00:00Z").unwrap();
+        assert_eq!(relative_when("2026-12-09T09:00:00Z", at + 10), "now");
+        assert_eq!(relative_when("2026-12-09T09:00:00Z", at + 12 * 60), "12m");
+        assert_eq!(relative_when("2026-12-09T09:00:00Z", at + 3 * 3600), "3h");
+        assert_eq!(relative_when("2026-12-09T09:00:00Z", at + 2 * 86_400), "2d");
+        assert_eq!(
+            relative_when("2026-12-09T09:00:00Z", at + 40 * 86_400),
+            "Dec 9"
+        );
+        assert_eq!(relative_when("junk", at), "");
+        // Zone offsets fold to the same instant.
+        assert_eq!(
+            rfc3339_secs("2026-12-09T16:00:00+07:00"),
+            rfc3339_secs("2026-12-09T09:00:00Z")
+        );
     }
 }

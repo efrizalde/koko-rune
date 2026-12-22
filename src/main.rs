@@ -1252,6 +1252,35 @@ impl State {
             daemon::Event::NotesChanged => {
                 self.dock.refresh_notes();
             }
+            daemon::Event::TasksList(result) => match result {
+                Ok(mut tasks) => {
+                    for task in &mut tasks {
+                        self.name_task(task);
+                    }
+                    self.rest.apply_task_list(tasks);
+                }
+                Err(reason) => {
+                    self.rest.apply_task_failed(&rest::TaskCall::List, reason);
+                }
+            },
+            daemon::Event::TaskSettled { call, result } => match result {
+                Ok(mut task) => {
+                    if let Some(task) = &mut task {
+                        self.name_task(task);
+                    }
+                    self.rest.apply_task_settled(&call, task);
+                }
+                Err(reason) => self.rest.apply_task_failed(&call, reason),
+            },
+            daemon::Event::TasksChanged {
+                mut task,
+                deleted_id,
+            } => {
+                if let Some(task) = &mut task {
+                    self.name_task(task);
+                }
+                self.rest.apply_task_changed(task, deleted_id);
+            }
             daemon::Event::UploadSettled { key, result } => {
                 if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
                     att.state = match result {
@@ -1268,6 +1297,18 @@ impl State {
                     };
                 }
             }
+        }
+    }
+
+    /// Names a live task's project from the lists (v1
+    /// `projectName`); global/unknown paints "Global".
+    fn name_task(&self, task: &mut rest::Task) {
+        if !task.project_id.is_empty() {
+            task.project = self
+                .projects
+                .iter()
+                .find(|p| p.id == task.project_id)
+                .map_or_else(|| "Global".to_owned(), |p| p.name.clone());
         }
     }
 
@@ -1311,6 +1352,13 @@ impl State {
             .filter(|t| visible(t) && t.project_id == daemon::FREE_CHAT_PROJECT_ID)
             .map(row)
             .collect();
+        // Task rows may have landed before the lists named
+        // their projects; rename from the fresh lists.
+        for i in 0..self.rest.tasks.len() {
+            let mut task = self.rest.tasks[i].clone();
+            self.name_task(&mut task);
+            self.rest.tasks[i].project = task.project;
+        }
         let count = self.thread_count();
         if count == 0 {
             self.selected = 0;
@@ -3172,6 +3220,30 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     .apply(&fetch, Err("daemon client stopped".to_owned()));
                 changed = true;
                 break;
+            }
+        }
+    }
+    // Tasks calls queued by the page (create/update/delete/
+    // restore/list retry), settled by daemon events.
+    if !s.rest.task_outbox.is_empty() {
+        let outbox = std::mem::take(&mut s.rest.task_outbox);
+        for call in outbox {
+            let sent = s.client.as_ref().is_some_and(|client| {
+                client
+                    .commands
+                    .send(daemon::Command::Tasks(Box::new(call.clone())))
+                    .is_ok()
+            });
+            if !sent {
+                // No client (or it stopped): settle named,
+                // never leave quick-add busy or a row faked.
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                s.rest
+                    .apply_task_failed(&call, "daemon client stopped".to_owned());
+                changed = true;
             }
         }
     }
