@@ -95,7 +95,8 @@ const count = (app: App, testId: string) => app.getByTestId(testId).count()
 async function cleanFrame(app: App, theme: string) {
   await sleep(1000)
   if ((await count(app, 'network-intro')) > 0) {
-    await app.getByTestId('network-intro-later').click()
+    // The intro can dismiss itself between count and click.
+    await app.getByTestId('network-intro-later').click().catch(() => {})
     await sleep(1000)
   }
   await until(app, theme, 'clean', async () =>
