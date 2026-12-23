@@ -3322,6 +3322,7 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
                 t,
                 |s: &mut State| {
                     s.settings.notify.quiet.enabled = !s.settings.notify.quiet.enabled;
+                    s.features.follow.quiet_changed();
                     save_notify(&mut s.settings);
                 },
             ),
@@ -3339,6 +3340,7 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
                 |s: &mut State| {
                     let q = &mut s.settings.notify.quiet;
                     q.start = (q.start + 1) % 24;
+                    s.features.follow.quiet_changed();
                     save_notify(&mut s.settings);
                 },
             ),
@@ -3354,6 +3356,7 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
                 |s: &mut State| {
                     let q = &mut s.settings.notify.quiet;
                     q.end = (q.end + 1) % 24;
+                    s.features.follow.quiet_changed();
                     save_notify(&mut s.settings);
                 },
             ),

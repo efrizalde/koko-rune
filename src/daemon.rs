@@ -2558,7 +2558,21 @@ impl Client<'_> {
             DockFetch::Git { thread_id, action } => {
                 let action: GitAction = *action;
                 self.call_rpc(action.method(), json!({ "thread_id": thread_id }))?
-                    .map(|result| DockData::Notice(git_notice(action, &result)))
+                    .map(|result| {
+                        if action == GitAction::CreatePr {
+                            DockData::PrCreated {
+                                number: result.get("number").and_then(Value::as_u64).unwrap_or(0),
+                                title: str_field(&result, "title").to_owned(),
+                                url: str_field(&result, "url").to_owned(),
+                                state: result
+                                    .get("state")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                            }
+                        } else {
+                            DockData::Notice(git_notice(action, &result))
+                        }
+                    })
             }
             DockFetch::Publish {
                 thread_id,
@@ -5622,6 +5636,12 @@ mod tests {
                         json!({"rows": [], "total": {"key": "", "turns": 0,
                                 "usage": {}, "cost_usd": 0.0}})
                     }
+                    "github.pr.detail" => {
+                        assert_eq!(params, &json!({"project_id": "p1", "number": 7}));
+                        json!({"pull_request": {"title": "T", "url": "u",
+                                "state": "OPEN", "is_draft": false},
+                            "head_sha": "abc", "checks": [], "comment_count": 0})
+                    }
                     "threads.create" => {
                         assert_eq!(params["project_id"], json!("p2"));
                         assert_eq!(params["message"]["parts"][0]["text"], json!("seed text"));
@@ -5725,6 +5745,18 @@ mod tests {
             },
         )
         .unwrap();
+        let detail = run(
+            &handle,
+            crate::features::Call::PullDetail {
+                target: crate::pull_follow::Target {
+                    project_id: "p1".into(),
+                    number: 7,
+                    repo: None,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(detail["pull_request"]["state"], json!("OPEN"));
         assert_eq!(migrated["thread_id"], json!("t2"));
         assert!(migrated.get("archive_error").is_none());
         drop(handle);

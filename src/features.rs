@@ -383,13 +383,6 @@ impl QuietHours {
     /// Whether `hour` (local) falls in the window. A window
     /// may run past midnight; equal start/end is no window,
     /// never a full day (v1 `inQuietHours`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by the pull-follow poller, owed; model + tests land with the prefs"
-        )
-    )]
     pub fn contains(&self, hour: u8) -> bool {
         if !self.enabled || self.start == self.end {
             return false;
@@ -413,6 +406,10 @@ pub struct NotifyPrefs {
     pub events: [bool; 7],
     /// Quiet-hours window.
     pub quiet: QuietHours,
+    /// Master `notifications` setting (daemon document,
+    /// not persisted here): gates follow announcements.
+    /// Callers fold the live value in before `apply`.
+    pub master: bool,
 }
 
 impl Default for NotifyPrefs {
@@ -421,6 +418,7 @@ impl Default for NotifyPrefs {
             auto_follow: true,
             events: [true; 7],
             quiet: QuietHours::default(),
+            master: false,
         }
     }
 }
@@ -446,6 +444,7 @@ impl NotifyPrefs {
         Self {
             auto_follow: value.get("auto_follow") != Some(&Value::Bool(false)),
             events,
+            master: false,
             quiet: QuietHours {
                 enabled: value.pointer("/quiet/enabled") == Some(&Value::Bool(true)),
                 start: hour("start", 22),
@@ -1506,6 +1505,12 @@ pub enum Call {
         /// Archive the original after creation.
         archive: bool,
     },
+    /// `github.pr.detail {project_id, number, repo?}` —
+    /// one pull-follow poller read (v1 `prCall`).
+    PullDetail {
+        /// Followed target the read settles.
+        target: crate::pull_follow::Target,
+    },
 }
 
 impl Call {
@@ -1569,6 +1574,16 @@ impl Call {
                 ("usage.limits", params)
             }
             Self::Migrate { .. } => ("threads.create", self.migrate_create_params()),
+            Self::PullDetail { target } => {
+                let mut params = json!({
+                    "project_id": target.project_id,
+                    "number": target.number,
+                });
+                if let (Some(repo), Some(obj)) = (&target.repo, params.as_object_mut()) {
+                    obj.insert("repo".into(), json!(repo));
+                }
+                ("github.pr.detail", params)
+            }
         }
     }
 
@@ -1668,6 +1683,8 @@ pub struct Features {
     pub migrate_busy: Option<String>,
     /// Migrate error line.
     pub migrate_error: Option<String>,
+    /// Pull-follow poller (records + schedule).
+    pub follow: crate::pull_follow::Follow,
     /// Queued calls for poll to drain.
     pub outbox: Vec<Call>,
 }
@@ -1701,6 +1718,7 @@ impl Default for Features {
             migrate_archive: true,
             migrate_busy: None,
             migrate_error: None,
+            follow: crate::pull_follow::Follow::default(),
             outbox: Vec::new(),
         }
     }
@@ -1745,8 +1763,15 @@ impl Features {
 
     /// Folds one settled call. Errors land named on their
     /// surface; a dismissed aside's late answer is dropped.
-    /// Returns a notice line when one should paint (migrate).
-    pub fn apply(&mut self, call: &Call, result: Result<Value, String>) -> Option<String> {
+    /// Returns a notice line when one should paint (migrate,
+    /// pull-follow). `prefs` (incl. master) gates followed
+    /// notices (per-event switches + master setting, v1).
+    pub fn apply(
+        &mut self,
+        call: &Call,
+        result: Result<Value, String>,
+        prefs: &NotifyPrefs,
+    ) -> Option<String> {
         match (call, result) {
             (Call::Aside { card, .. }, Ok(value)) => {
                 if let Some(aside) = self.asides.iter_mut().find(|a| a.id == *card) {
@@ -1870,6 +1895,14 @@ impl Features {
                 self.migrate_busy = None;
                 self.migrate_error = Some(format!("Couldn't migrate the thread. {reason}"));
                 None
+            }
+            (Call::PullDetail { target }, result) => {
+                let notice = self
+                    .follow
+                    .apply(prefs, target, result, crate::daemon::now_unix());
+                // Master gate (v1 announce): followed notices
+                // ride the same `notifications` setting.
+                notice.filter(|_| prefs.master)
             }
         }
     }
@@ -2006,6 +2039,7 @@ mod tests {
         f.apply(
             &call,
             Ok(json!({ "answer": "because", "through_seq": 9, "running": true })),
+            &NotifyPrefs::default(),
         );
         let last = f.asides_of("t1").pop().expect("card");
         assert!(matches!(

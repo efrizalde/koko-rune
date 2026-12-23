@@ -446,6 +446,85 @@ fn ensure_at(root: &Path, sidecar: Option<PathBuf>, launch: Launch) -> Result<Gu
     }
 }
 
+/// `koko://` OS protocol registration (prompt links):
+/// per-user `HKCU\Software\Classes\koko` pointing at this
+/// exe with `"%1"`, so a shared `koko://prompt?…` link
+/// opens here and argv prefill takes it (never sends).
+/// The installer writes the same keys (scripts/koko.iss);
+/// a shipped single exe self-registers on launch so the
+/// double-click zip works without installing, and a moved
+/// exe re-points the handler on its next launch. Dev builds
+/// (empty payload) never steal the handler. Windows only:
+/// macOS/Linux registration is owed (no packaged build
+/// there yet), named rather than faked.
+pub fn register_protocol() {
+    if PAYLOAD.is_empty() || !cfg!(windows) {
+        return;
+    }
+    drop(register_protocol_inner());
+}
+
+/// `--register-protocol` CLI: force registration and
+/// report it (CI verifies the shipped exe points the
+/// handler at itself). Exit code, like `--check-bundle`.
+pub fn register_protocol_cli() -> i32 {
+    match register_protocol_inner() {
+        Ok(exe) => {
+            println!("protocol=koko");
+            println!("handler={}", exe.display());
+            0
+        }
+        Err(reason) => {
+            eprintln!("register-protocol failed: {reason}");
+            1
+        }
+    }
+}
+
+fn register_protocol_inner() -> Result<PathBuf, String> {
+    if !cfg!(windows) {
+        return Err("koko:// registration is Windows-only in this build".to_owned());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_text = exe.display().to_string();
+    let command = format!("\"{exe_text}\" \"%1\"");
+    let icon = format!("{exe_text},0");
+    // reg.exe ships with Windows; no registry crate for
+    // four per-user values.
+    let writes: [(&str, Option<&str>, &str); 4] = [
+        ("HKCU\\Software\\Classes\\koko", None, "URL:Koko Protocol"),
+        ("HKCU\\Software\\Classes\\koko", Some("URL Protocol"), ""),
+        ("HKCU\\Software\\Classes\\koko\\DefaultIcon", None, &icon),
+        (
+            "HKCU\\Software\\Classes\\koko\\shell\\open\\command",
+            None,
+            &command,
+        ),
+    ];
+    for (key, value, data) in writes {
+        let mut cmd = Command::new("reg.exe");
+        cmd.args(["add", key]);
+        match value {
+            Some(name) => {
+                cmd.args(["/v", name]);
+            }
+            None => {
+                cmd.arg("/ve");
+            }
+        }
+        let status = cmd
+            .args(["/t", "REG_SZ", "/d", data, "/f"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("reg.exe add {key} failed ({status})"));
+        }
+    }
+    Ok(exe)
+}
+
 /// `--check-bundle` headless smoke: ensure + health, drop
 /// (kills a spawned daemon), ensure again (restart or reuse),
 /// print machine-readable proof lines. Exit code for `main`.
