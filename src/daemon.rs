@@ -356,8 +356,12 @@ pub enum Event {
     },
     /// `settings.get`/`settings.update` document.
     SettingsDoc(Value),
-    /// `schedules.list` rows, daemon order.
-    Schedules(Vec<crate::settings::ScheduleRow>),
+    /// `schedules.list` rows, daemon order, plus the home
+    /// daemon's time zone for new schedules.
+    Schedules {
+        rows: Vec<crate::settings::ScheduleRow>,
+        time_zone: String,
+    },
     /// One daemon event arrived; lists refresh separately when
     /// its kind changes them.
     DaemonSeq {
@@ -1971,7 +1975,10 @@ impl Client<'_> {
             self.post(Event::SettingsDoc(doc))?;
         }
         if let Ok(result) = self.call_rpc("schedules.list", json!({}))? {
-            self.post(Event::Schedules(parse_schedules(&result)))?;
+            self.post(Event::Schedules {
+                rows: parse_schedules(&result),
+                time_zone: str_field(&result, "time_zone").to_owned(),
+            })?;
         }
         Ok(())
     }
@@ -2961,6 +2968,9 @@ fn parse_schedules(result: &Value) -> Vec<crate::settings::ScheduleRow> {
                 },
                 enabled,
                 project_id: str_field(row, "project_id").to_owned(),
+                raw: row.to_string(),
+                last_run_key: crate::settings::last_run_key(row),
+                next_run_at: str_field(row, "next_run_at").to_owned(),
             }
         })
         .collect()
@@ -3933,7 +3943,7 @@ mod tests {
                     | Event::Lists(_)
                     | Event::SettingsDoc(_)
                     | Event::Machines { .. }
-                    | Event::Schedules(_)
+                    | Event::Schedules { .. }
                     | Event::TasksList(_) => {}
                     other => unreachable!("expected dock settle, got {other:?}"),
                 }
@@ -4636,7 +4646,10 @@ mod tests {
             unreachable!("expected settings doc");
         };
         assert_eq!(doc["default_provider"], "codex");
-        let Event::Schedules(schedules) = next(&handle) else {
+        let Event::Schedules {
+            rows: schedules, ..
+        } = next(&handle)
+        else {
             unreachable!("expected schedules");
         };
         assert_eq!(schedules.len(), 1);
@@ -4687,7 +4700,7 @@ mod tests {
             .unwrap();
         // set_enabled marks r4 dirty: settings + schedules re-read.
         assert!(matches!(next(&handle), Event::SettingsDoc(_)));
-        assert!(matches!(next(&handle), Event::Schedules(_)));
+        assert!(matches!(next(&handle), Event::Schedules { .. }));
         // Create-with-message, then a busy threads.send whose
         // RPC error settles without dropping the session.
         handle

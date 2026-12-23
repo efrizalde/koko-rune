@@ -703,6 +703,32 @@ pub struct ScheduleRow {
     pub enabled: bool,
     /// Owning project id; the line names it once lists land.
     pub project_id: String,
+    /// The whole daemon `Schedule` as JSON text: the editor
+    /// seeds its draft from it and an update sends the draft
+    /// fields back without dropping ones this build does not
+    /// paint (script, pre-run check, repo/proposal marks).
+    pub raw: String,
+    /// `last_run` identity (id|outcome|queued): the PastRuns
+    /// reload key (v1 ScheduleEditor.tsx effect deps).
+    pub last_run_key: String,
+    /// Next due stamp, empty when paused/finished.
+    pub next_run_at: String,
+}
+
+/// v1 PastRuns reload key: a run starting, finishing, or
+/// queueing changes one of these three.
+pub fn last_run_key(schedule: &serde_json::Value) -> String {
+    let run = schedule.get("last_run");
+    let text = |key: &str| {
+        run.and_then(|run| run.get(key))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    let queued = run
+        .and_then(|run| run.get("queued"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    format!("{}|{}|{queued}", text("id"), text("outcome"))
 }
 
 /// One past run of a schedule (v1 `ScheduleRun` subset the
@@ -871,6 +897,17 @@ pub fn full_when(iso: &str) -> String {
 
 /// Seeded schedules, same rows the r4 fakedaemon serves.
 pub fn seed_schedules() -> Vec<ScheduleRow> {
+    let raw = |name: &str, prompt: &str, timing: serde_json::Value, enabled: bool| {
+        serde_json::json!({
+            "name": name, "prompt": prompt, "project_id": "alpha",
+            "provider": {"kind": "claude-code", "instance": "default"},
+            "model": null, "effort": null, "permission_mode": "supervised",
+            "machine": {"kind": "home"}, "timing": timing, "time_zone": "",
+            "thread_policy": "new_each", "delivery": "queue",
+            "missed": "run_once", "enabled": enabled,
+        })
+        .to_string()
+    };
     vec![
         ScheduleRow {
             id: "morning-triage".to_owned(),
@@ -878,6 +915,14 @@ pub fn seed_schedules() -> Vec<ScheduleRow> {
             line: "Weekdays at 9:00 AM · Alpha Service".to_owned(),
             enabled: true,
             project_id: "alpha".to_owned(),
+            raw: raw(
+                "Morning triage",
+                "Triage overnight failures and summarise what needs a person.",
+                serde_json::json!({"kind": "weekly", "days": [1, 2, 3, 4, 5], "time": "09:00"}),
+                true,
+            ),
+            last_run_key: last_run_key(&serde_json::Value::Null),
+            next_run_at: String::new(),
         },
         ScheduleRow {
             id: "dependency-sweep".to_owned(),
@@ -885,6 +930,14 @@ pub fn seed_schedules() -> Vec<ScheduleRow> {
             line: "Mondays at 10:00 AM · Alpha Service".to_owned(),
             enabled: true,
             project_id: "alpha".to_owned(),
+            raw: raw(
+                "Dependency sweep",
+                "Check for outdated dependencies and open a pull request with safe updates.",
+                serde_json::json!({"kind": "weekly", "days": [1], "time": "10:00"}),
+                true,
+            ),
+            last_run_key: last_run_key(&serde_json::Value::Null),
+            next_run_at: String::new(),
         },
         ScheduleRow {
             id: "release-notes-draft".to_owned(),
@@ -892,6 +945,14 @@ pub fn seed_schedules() -> Vec<ScheduleRow> {
             line: "Paused".to_owned(),
             enabled: false,
             project_id: "alpha".to_owned(),
+            raw: raw(
+                "Release notes draft",
+                "Draft release notes from the merged pull requests.",
+                serde_json::json!({"kind": "weekly", "days": [5], "time": "16:00"}),
+                false,
+            ),
+            last_run_key: last_run_key(&serde_json::Value::Null),
+            next_run_at: String::new(),
         },
     ]
 }
@@ -1128,6 +1189,25 @@ pub enum Call {
     /// `schedules.get {id, run_limit: 50}`: past runs for
     /// the open schedule (v1 `loadRuns`).
     ScheduleRuns(String),
+    /// `schedules.create` with the editor draft (JSON text,
+    /// `Call` stays `Eq`); v1 `createSchedule`.
+    ScheduleCreate(String),
+    /// `schedules.update {id, draft}`; v1 `saveSchedule`.
+    ScheduleUpdate { id: String, draft: String },
+    /// `schedules.preview {timing, time_zone, count: 5}`:
+    /// next runs / timing error for the When card.
+    SchedulePreview { timing: String, time_zone: String },
+    /// `schedules.run {id}`: Run now (v1 `runScheduleNow`).
+    ScheduleRunNow(String),
+    /// `schedules.delete {id, sessions: "keep"}` (v1
+    /// delete dialog's preselected choice).
+    ScheduleDelete(String),
+    /// `schedules.approve {id, content_hash}`: let a
+    /// shared/proposed schedule run (v1 approveSchedule).
+    ScheduleApprove { id: String, content_hash: String },
+    /// `schedules.mark_seen {id}`: opening clears the
+    /// unseen-failed count (v1 markScheduleSeen).
+    ScheduleMarkSeen(String),
 }
 
 impl Call {
@@ -1192,6 +1272,36 @@ impl Call {
                 json!({ "server": name, "limit": 5 }),
             ),
             Self::ScheduleRuns(id) => ("schedules.get", json!({ "id": id, "run_limit": 50 })),
+            Self::ScheduleCreate(draft) => (
+                "schedules.create",
+                serde_json::from_str(draft).unwrap_or_else(|_| json!({})),
+            ),
+            Self::ScheduleUpdate { id, draft } => (
+                "schedules.update",
+                json!({
+                    "id": id,
+                    "draft": serde_json::from_str::<serde_json::Value>(draft)
+                        .unwrap_or_else(|_| json!({})),
+                }),
+            ),
+            Self::SchedulePreview { timing, time_zone } => (
+                "schedules.preview",
+                json!({
+                    "timing": serde_json::from_str::<serde_json::Value>(timing)
+                        .unwrap_or_else(|_| json!({})),
+                    "time_zone": time_zone,
+                    "count": 5,
+                }),
+            ),
+            Self::ScheduleRunNow(id) => ("schedules.run", json!({ "id": id })),
+            Self::ScheduleDelete(id) => {
+                ("schedules.delete", json!({ "id": id, "sessions": "keep" }))
+            }
+            Self::ScheduleApprove { id, content_hash } => (
+                "schedules.approve",
+                json!({ "id": id, "content_hash": content_hash }),
+            ),
+            Self::ScheduleMarkSeen(id) => ("schedules.mark_seen", json!({ "id": id })),
         }
     }
 
@@ -1207,6 +1317,7 @@ impl Call {
                 | Self::ToolsFound
                 | Self::ToolsOperations(_)
                 | Self::ScheduleRuns(_)
+                | Self::SchedulePreview { .. }
         )
     }
 }
@@ -1553,6 +1664,463 @@ fn reach_text(names: &[String]) -> String {
     }
 }
 
+/// The schedule editor (v1 ScheduleEditor.tsx): the draft
+/// being edited, the copy it was opened from (dirty check +
+/// outside-change adoption), and the When preview. Text
+/// fields live beside it in `Settings::schedule_edits`
+/// (0 name, 1 prompt, 2 timing primary, 3 timing secondary)
+/// so `text_input` can borrow them directly.
+pub struct ScheduleEditor {
+    /// Existing schedule id; `None` = creating.
+    pub id: Option<String>,
+    /// `ScheduleDraft` as JSON; structural picks edit it,
+    /// text fields fold in at `editor_draft`.
+    pub draft: serde_json::Value,
+    /// Draft as opened/last saved; `None` while creating
+    /// (always dirty, v1).
+    pub saved: Option<serde_json::Value>,
+    /// When choice: daily/weekdays/days/every_hours/
+    /// after_finish/once/cron (v1 `Preset`); weekly presets
+    /// stay what was picked.
+    pub preset: String,
+    pub more_open: bool,
+    pub saving: bool,
+    pub error: Option<String>,
+    /// `schedules.preview` answer: next times + timing
+    /// error; `None` until it lands (v1 paints no tiles).
+    pub preview: Option<(Vec<String>, Option<String>)>,
+    /// Delete confirm is showing (v1 delete dialog, keep
+    /// sessions preselected).
+    pub confirming_delete: bool,
+}
+
+/// Draft fields an update sends (v1 `draftOf`): everything
+/// else on the stored schedule stays the daemon's.
+const DRAFT_KEYS: [&str; 16] = [
+    "name",
+    "prompt",
+    "pre_run_check",
+    "script",
+    "project_id",
+    "provider",
+    "model",
+    "effort",
+    "permission_mode",
+    "machine",
+    "timing",
+    "time_zone",
+    "thread_policy",
+    "delivery",
+    "missed",
+    "enabled",
+];
+
+/// The editor draft of a stored schedule (v1 `draftOf`,
+/// minus the cross-machine project/machine translation —
+/// this build talks to the home daemon only).
+pub fn draft_of(schedule: &serde_json::Value) -> serde_json::Value {
+    let mut draft = serde_json::Map::new();
+    for key in DRAFT_KEYS {
+        if let Some(value) = schedule.get(key) {
+            draft.insert(key.to_owned(), value.clone());
+        }
+    }
+    draft
+        .entry("delivery".to_owned())
+        .or_insert_with(|| serde_json::json!("queue"));
+    serde_json::Value::Object(draft)
+}
+
+/// v1 `presetOf`: weekly Mon-Fri reads weekdays.
+pub fn preset_of(timing: &serde_json::Value) -> String {
+    let kind = timing
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("weekly");
+    if kind == "weekly" {
+        let mut days: Vec<u64> = timing
+            .get("days")
+            .and_then(serde_json::Value::as_array)
+            .map(|days| days.iter().filter_map(serde_json::Value::as_u64).collect())
+            .unwrap_or_default();
+        days.sort_unstable();
+        if days == [1, 2, 3, 4, 5] {
+            return "weekdays".to_owned();
+        }
+        return "days".to_owned();
+    }
+    kind.to_owned()
+}
+
+/// "09:00" -> "9:00 AM" (v1 `clockLabel`, 12-hour form).
+pub fn clock_label(time: &str) -> String {
+    let mut parts = time.split(':');
+    let hour: u32 = parts.next().and_then(|h| h.parse().ok()).unwrap_or(0);
+    let minute = parts.next().unwrap_or("00");
+    let suffix = if hour >= 12 { "PM" } else { "AM" };
+    let hour12 = if hour.is_multiple_of(12) {
+        12
+    } else {
+        hour % 12
+    };
+    format!("{hour12}:{minute} {suffix}")
+}
+
+const DAY_NAMES: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+fn timing_days(timing: &serde_json::Value) -> Vec<u64> {
+    match timing.get("kind").and_then(serde_json::Value::as_str) {
+        Some("daily") => (0..7).collect(),
+        _ => {
+            let mut days: Vec<u64> = timing
+                .get("days")
+                .and_then(serde_json::Value::as_array)
+                .map(|days| days.iter().filter_map(serde_json::Value::as_u64).collect())
+                .unwrap_or_default();
+            days.sort_unstable();
+            days.dedup();
+            days
+        }
+    }
+}
+
+/// v1 `timingShort`: the list's second line.
+pub fn timing_short(timing: &serde_json::Value) -> String {
+    let text = |key: &str| {
+        timing
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    match text("kind") {
+        "once" => format!("Once, {}", full_when(text("at"))),
+        "every_hours" => {
+            let hours = timing
+                .get("hours")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
+            if hours == 1 {
+                "Every hour".to_owned()
+            } else {
+                format!("Every {hours} hours")
+            }
+        }
+        "after_finish" => {
+            let minutes = timing
+                .get("minutes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
+            if minutes == 1 {
+                "1 min after it finishes".to_owned()
+            } else {
+                format!("{minutes} min after it finishes")
+            }
+        }
+        "daily" => format!("Every day at {}", clock_label(text("time"))),
+        "weekly" => {
+            let days = timing_days(timing);
+            let at = clock_label(text("time"));
+            if days.len() == 7 {
+                format!("Every day at {at}")
+            } else if days == [1, 2, 3, 4, 5] {
+                format!("Weekdays at {at}")
+            } else if days == [0, 6] {
+                format!("Weekends at {at}")
+            } else if days.len() == 1 {
+                format!("{}s at {at}", DAY_NAMES[(days[0] % 7) as usize])
+            } else {
+                let short: Vec<&str> = days
+                    .iter()
+                    .map(|day| &DAY_NAMES[(day % 7) as usize][..3])
+                    .collect();
+                format!("{} at {at}", short.join(", "))
+            }
+        }
+        _ => "Custom timing".to_owned(),
+    }
+}
+
+/// v1 `timingPhrase` (summary detail), cron lines that do
+/// not read as days+time keep their words.
+pub fn timing_phrase(timing: &serde_json::Value) -> String {
+    let text = |key: &str| {
+        timing
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    match text("kind") {
+        "once" => format!("once on {}", full_when(text("at"))),
+        "every_hours" => {
+            let hours = timing
+                .get("hours")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
+            if hours == 1 {
+                "every hour".to_owned()
+            } else {
+                format!("every {hours} hours")
+            }
+        }
+        "after_finish" => {
+            let minutes = timing
+                .get("minutes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
+            if minutes == 1 {
+                "1 minute after each run finishes".to_owned()
+            } else {
+                format!("{minutes} minutes after each run finishes")
+            }
+        }
+        "cron" => format!("on the cron line \u{201c}{}\u{201d}", text("expr").trim()),
+        _ => {
+            let days = timing_days(timing);
+            let at = clock_label(text("time"));
+            if days.len() == 7 {
+                format!("every day at {at}")
+            } else if days == [1, 2, 3, 4, 5] {
+                format!("every weekday at {at}")
+            } else if days == [0, 6] {
+                format!("every weekend at {at}")
+            } else if days.is_empty() {
+                "on no days yet".to_owned()
+            } else {
+                let names: Vec<&str> = days
+                    .iter()
+                    .map(|day| DAY_NAMES[(day % 7) as usize])
+                    .collect();
+                format!("every {} at {at}", names.join(" and "))
+            }
+        }
+    }
+}
+
+/// v1 `daysCaption` under the day pills.
+pub fn days_caption(days: &[u64]) -> String {
+    if days.is_empty() {
+        return "Pick at least one day".to_owned();
+    }
+    if days.len() == 7 {
+        return "Every day".to_owned();
+    }
+    if days == [1, 2, 3, 4, 5] {
+        return "Every weekday".to_owned();
+    }
+    if days == [0, 6] {
+        return "Every weekend".to_owned();
+    }
+    let names: Vec<String> = days
+        .iter()
+        .map(|day| format!("{}s", DAY_NAMES[(day % 7) as usize]))
+        .collect();
+    match names.len() {
+        1 => names[0].clone(),
+        2 => format!("{} and {}", names[0], names[1]),
+        _ => format!(
+            "{}, and {}",
+            names[..names.len() - 1].join(", "),
+            names[names.len() - 1]
+        ),
+    }
+}
+
+/// Editor timing text fields for a timing: primary +
+/// secondary (once date + time; else time/cron/hours/
+/// minutes + empty).
+fn timing_fields(timing: &serde_json::Value) -> (String, String) {
+    let text = |key: &str| {
+        timing
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let num = |key: &str, fallback: u64| {
+        timing
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(fallback)
+            .to_string()
+    };
+    match text("kind").as_str() {
+        "once" => {
+            let at = text("at");
+            (
+                at.get(..10).unwrap_or_default().to_owned(),
+                at.get(11..16).unwrap_or("09:00").to_owned(),
+            )
+        }
+        "every_hours" => (num("hours", 1), String::new()),
+        "after_finish" => (num("minutes", 30), String::new()),
+        "cron" => (text("expr"), String::new()),
+        _ => (text("time"), String::new()),
+    }
+}
+
+/// Folds the timing text fields back into a timing (the
+/// structural parts — days, interval anchor — ride along).
+fn timing_from_fields(
+    preset: &str,
+    timing: &serde_json::Value,
+    primary: &str,
+    secondary: &str,
+) -> serde_json::Value {
+    let mut timing = timing.clone();
+    match preset {
+        "once" => {
+            // Date + time as typed, read as UTC: no zone
+            // conversion in this build yet (residual).
+            timing = serde_json::json!({
+                "kind": "once",
+                "at": format!("{}T{}:00Z", primary.trim(), secondary.trim()),
+            });
+        }
+        "every_hours" => {
+            let hours: u64 = primary.trim().parse().unwrap_or(1);
+            let from = timing
+                .get("from")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            timing = serde_json::json!({"kind": "every_hours", "hours": hours, "from": from});
+        }
+        "after_finish" => {
+            let minutes: u64 = primary.trim().parse().unwrap_or(30);
+            timing = serde_json::json!({"kind": "after_finish", "minutes": minutes});
+        }
+        "cron" => {
+            timing = serde_json::json!({"kind": "cron", "expr": primary.trim()});
+        }
+        _ => {
+            if timing.get("kind").and_then(serde_json::Value::as_str) == Some("daily")
+                || timing_days(&timing).len() == 7
+            {
+                timing = serde_json::json!({"kind": "daily", "time": primary.trim()});
+            } else {
+                let days = timing_days(&timing);
+                timing =
+                    serde_json::json!({"kind": "weekly", "days": days, "time": primary.trim()});
+            }
+        }
+    }
+    timing
+}
+
+/// Now (+ `days`) as an RFC 3339 UTC stamp, for interval
+/// anchors and the once default (v1 `new Date()`).
+fn now_stamp(days: i64) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+        + days * 86_400;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil from days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// v1 `timingFor`: the timing a When choice starts with,
+/// carrying the time of day over.
+fn timing_for(preset: &str, from: &serde_json::Value) -> serde_json::Value {
+    let time = match from.get("kind").and_then(serde_json::Value::as_str) {
+        Some("daily" | "weekly") => from
+            .get("time")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("09:00")
+            .to_owned(),
+        Some("once") => from
+            .get("at")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|at| at.get(11..16))
+            .unwrap_or("09:00")
+            .to_owned(),
+        _ => "09:00".to_owned(),
+    };
+    match preset {
+        "once" => {
+            let tomorrow = now_stamp(1);
+            let date = tomorrow.get(..10).unwrap_or_default();
+            serde_json::json!({"kind": "once", "at": format!("{date}T{time}:00Z")})
+        }
+        "every_hours" => {
+            let hours = match from.get("kind").and_then(serde_json::Value::as_str) {
+                Some("every_hours") => from
+                    .get("hours")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1),
+                Some("after_finish") => (from
+                    .get("minutes")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(60)
+                    / 60)
+                    .max(1),
+                _ => 1,
+            };
+            serde_json::json!({"kind": "every_hours", "hours": hours, "from": now_stamp(0)})
+        }
+        "after_finish" => {
+            let minutes = match from.get("kind").and_then(serde_json::Value::as_str) {
+                Some("after_finish") => from
+                    .get("minutes")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(30),
+                Some("every_hours") => {
+                    from.get("hours")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1)
+                        * 60
+                }
+                _ => 30,
+            };
+            serde_json::json!({"kind": "after_finish", "minutes": minutes})
+        }
+        "daily" => serde_json::json!({"kind": "daily", "time": time}),
+        "weekdays" => {
+            serde_json::json!({"kind": "weekly", "days": [1, 2, 3, 4, 5], "time": time})
+        }
+        "cron" => {
+            if from.get("kind").and_then(serde_json::Value::as_str) == Some("cron") {
+                return from.clone();
+            }
+            let mut parts = time.split(':');
+            let hour: u32 = parts.next().and_then(|h| h.parse().ok()).unwrap_or(9);
+            let minute: u32 = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+            serde_json::json!({"kind": "cron", "expr": format!("{minute} {hour} * * 1-5")})
+        }
+        _ => {
+            let days = if from.get("kind").and_then(serde_json::Value::as_str) == Some("weekly") {
+                timing_days(from)
+            } else {
+                vec![1]
+            };
+            serde_json::json!({"kind": "weekly", "days": days, "time": time})
+        }
+    }
+}
+
 /// Settings + requests + schedules state. Field names track
 /// the v1 daemon settings keys they patch.
 pub struct Settings {
@@ -1719,6 +2287,15 @@ pub struct Settings {
     /// Schedule id the runs above belong to / were asked
     /// for; stale answers for another schedule drop.
     pub schedule_runs_for: Option<String>,
+    /// Open schedule editor / new-schedule form.
+    pub schedule_editor: Option<ScheduleEditor>,
+    /// Editor text fields: name, prompt, timing primary
+    /// (time/cron/date/hours/minutes), timing secondary
+    /// (once time).
+    pub schedule_edits: Vec<TextEdit>,
+    /// Home daemon time zone from `schedules.list`, for new
+    /// schedules (v1 store `timeZone`).
+    pub schedules_time_zone: String,
     pub account_sel: usize,
     /// Last daemon `settings.get`/`settings.update` document;
     /// `None` in seeded scenes (patches record locally only).
@@ -1833,6 +2410,9 @@ impl Default for Settings {
             schedule_runs_older: false,
             schedule_runs_error: None,
             schedule_runs_for: None,
+            schedule_editor: None,
+            schedule_edits: vec![TextEdit::default(); 4],
+            schedules_time_zone: String::new(),
             account_sel: 0,
             doc: None,
             base_doc: None,
@@ -1978,6 +2558,402 @@ impl Settings {
     /// Queues one settings-pane call for `poll` to drain.
     pub fn queue_call(&mut self, call: Call) {
         self.outbox.push(Out::Call(call));
+    }
+
+    /// Seeds the editor text fields from its draft.
+    fn seed_schedule_edits(&mut self) {
+        let Some(editor) = &self.schedule_editor else {
+            return;
+        };
+        let text = |value: Option<&serde_json::Value>| {
+            value
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let timing = editor.draft.get("timing").cloned().unwrap_or_default();
+        let (primary, secondary) = timing_fields(&timing);
+        self.schedule_edits = vec![
+            TextEdit::new(text(editor.draft.get("name"))),
+            TextEdit::new(text(editor.draft.get("prompt"))),
+            TextEdit::new(&primary),
+            TextEdit::new(&secondary),
+        ];
+    }
+
+    /// Asks `schedules.preview` for the editor timing.
+    fn queue_schedule_preview(&mut self) {
+        let Some(draft) = self.editor_draft() else {
+            return;
+        };
+        let timing = draft.get("timing").cloned().unwrap_or_default();
+        let time_zone = draft
+            .get("time_zone")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(editor) = &mut self.schedule_editor {
+            editor.preview = None;
+        }
+        self.queue_call(Call::SchedulePreview {
+            timing: timing.to_string(),
+            time_zone,
+        });
+    }
+
+    /// Opens a schedule in the editor (v1 openSchedule +
+    /// PastRuns load on open).
+    pub fn open_schedule_editor(&mut self, index: usize) {
+        let Some(row) = self.schedules.get(index) else {
+            return;
+        };
+        let (id, raw) = (row.id.clone(), row.raw.clone());
+        self.open_schedule = Some(index);
+        let schedule: serde_json::Value =
+            serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+        let draft = draft_of(&schedule);
+        let preset = preset_of(draft.get("timing").unwrap_or(&serde_json::Value::Null));
+        self.schedule_editor = Some(ScheduleEditor {
+            id: Some(id.clone()),
+            saved: Some(draft.clone()),
+            draft,
+            preset,
+            more_open: false,
+            saving: false,
+            error: None,
+            preview: None,
+            confirming_delete: false,
+        });
+        self.seed_schedule_edits();
+        let unseen = schedule
+            .get("unseen_failed_runs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if unseen > 0 {
+            self.queue_call(Call::ScheduleMarkSeen(id.clone()));
+        }
+        if self.schedule_runs_for.as_deref() != Some(id.as_str()) {
+            self.schedule_runs = None;
+            self.schedule_runs_older = false;
+            self.schedule_runs_error = None;
+            self.schedule_runs_for = Some(id.clone());
+            self.queue_call(Call::ScheduleRuns(id));
+        }
+        self.queue_schedule_preview();
+    }
+
+    /// Opens the new-schedule form (v1 `initial` draft:
+    /// weekdays 9:00, first project, default agent,
+    /// supervised, home machine, new thread each run).
+    /// `prefill` is a starter template (name, prompt,
+    /// timing), unsaved.
+    pub fn new_schedule_editor(
+        &mut self,
+        project_id: &str,
+        provider_kind: &str,
+        prefill: Option<(&str, &str, serde_json::Value)>,
+    ) {
+        let (name, prompt, timing) = match prefill {
+            Some((name, prompt, timing)) => (name.to_owned(), prompt.to_owned(), timing),
+            None => (
+                String::new(),
+                String::new(),
+                serde_json::json!({"kind": "weekly", "days": [1, 2, 3, 4, 5], "time": "09:00"}),
+            ),
+        };
+        let preset = preset_of(&timing);
+        self.open_schedule = None;
+        self.schedule_editor = Some(ScheduleEditor {
+            id: None,
+            saved: None,
+            draft: serde_json::json!({
+                "name": name, "prompt": prompt, "project_id": project_id,
+                "provider": {"kind": provider_kind, "instance": "default"},
+                "model": null, "effort": null,
+                "permission_mode": "supervised",
+                "machine": {"kind": "home"}, "timing": timing,
+                "time_zone": self.schedules_time_zone.clone(),
+                "thread_policy": "new_each", "delivery": "queue",
+                "missed": "skip", "enabled": true,
+            }),
+            preset,
+            more_open: false,
+            saving: false,
+            error: None,
+            preview: None,
+            confirming_delete: false,
+        });
+        self.seed_schedule_edits();
+        self.queue_schedule_preview();
+    }
+
+    /// The draft as it would save: structural picks plus
+    /// the text fields folded in (name newlines stripped,
+    /// v1 name field; timing text parsed per preset).
+    pub fn editor_draft(&self) -> Option<serde_json::Value> {
+        let editor = self.schedule_editor.as_ref()?;
+        let mut draft = editor.draft.clone();
+        let edit = |slot: usize| {
+            self.schedule_edits
+                .get(slot)
+                .map_or_else(String::new, |edit| edit.text.clone())
+        };
+        draft["name"] = serde_json::json!(edit(0).replace('\n', ""));
+        draft["prompt"] = serde_json::json!(edit(1));
+        draft["timing"] = timing_from_fields(
+            &editor.preset,
+            draft.get("timing").unwrap_or(&serde_json::Value::Null),
+            &edit(2),
+            &edit(3),
+        );
+        Some(draft)
+    }
+
+    /// v1 `dirty`: creating always, else draft != opened.
+    pub fn editor_dirty(&self) -> bool {
+        let Some(editor) = &self.schedule_editor else {
+            return false;
+        };
+        match (&editor.saved, self.editor_draft()) {
+            (Some(saved), Some(draft)) => *saved != draft,
+            _ => true,
+        }
+    }
+
+    /// Save pressed (v1 `save`): prompt/project validated
+    /// in v1's words, then create or update. Offline, the
+    /// mutation settles named in `poll`, never faked.
+    pub fn save_schedule_editor(&mut self) {
+        let Some(editor) = &self.schedule_editor else {
+            return;
+        };
+        if editor.saving {
+            return;
+        }
+        let Some(draft) = self.editor_draft() else {
+            return;
+        };
+        let problem = if draft
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|prompt| prompt.trim().is_empty())
+            && draft
+                .get("script")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|script| script.trim().is_empty())
+        {
+            Some("Write what the agent should do each time.")
+        } else if draft
+            .get("project_id")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            Some("Choose a project for this schedule.")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            if let Some(editor) = &mut self.schedule_editor {
+                editor.error = Some(problem.to_owned());
+            }
+            return;
+        }
+        let id = editor.id.clone();
+        if let Some(editor) = &mut self.schedule_editor {
+            editor.saving = true;
+            editor.error = None;
+        }
+        match id {
+            Some(id) => self.queue_call(Call::ScheduleUpdate {
+                id,
+                draft: draft.to_string(),
+            }),
+            None => self.queue_call(Call::ScheduleCreate(draft.to_string())),
+        }
+    }
+
+    /// Discard changes (v1 revert): back to the opened copy.
+    pub fn discard_schedule_editor(&mut self) {
+        let Some(editor) = &mut self.schedule_editor else {
+            return;
+        };
+        if let Some(saved) = editor.saved.clone() {
+            editor.preset = preset_of(saved.get("timing").unwrap_or(&serde_json::Value::Null));
+            editor.draft = saved;
+            editor.error = None;
+        }
+        self.seed_schedule_edits();
+        self.queue_schedule_preview();
+    }
+
+    /// When choice picked (v1 `choose` + `timingFor`):
+    /// carries the time of day over; a new schedule's
+    /// missed default follows the kind.
+    pub fn choose_schedule_preset(&mut self, preset: &str) {
+        let Some(draft) = self.editor_draft() else {
+            return;
+        };
+        let timing = timing_for(
+            preset,
+            draft.get("timing").unwrap_or(&serde_json::Value::Null),
+        );
+        let creating = self
+            .schedule_editor
+            .as_ref()
+            .is_some_and(|editor| editor.id.is_none());
+        if let Some(editor) = &mut self.schedule_editor {
+            editor.preset = preset.to_owned();
+            editor.draft["timing"] = timing;
+            editor.error = None;
+            if creating {
+                let kind = editor.draft["timing"]
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                editor.draft["missed"] = serde_json::json!(match kind.as_str() {
+                    "daily" | "weekly" | "cron" => "skip",
+                    _ => "run_once",
+                });
+            }
+        }
+        self.seed_schedule_edits();
+        self.queue_schedule_preview();
+    }
+
+    /// Day pill tapped (v1 DayPills): seven days is daily.
+    pub fn toggle_schedule_day(&mut self, day: u64) {
+        let Some(draft) = self.editor_draft() else {
+            return;
+        };
+        let timing = draft.get("timing").cloned().unwrap_or_default();
+        let time = timing
+            .get("time")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("09:00")
+            .to_owned();
+        let mut days: Vec<u64> = match timing.get("kind").and_then(serde_json::Value::as_str) {
+            Some("daily") => (0..7).collect(),
+            _ => timing
+                .get("days")
+                .and_then(serde_json::Value::as_array)
+                .map(|days| days.iter().filter_map(serde_json::Value::as_u64).collect())
+                .unwrap_or_default(),
+        };
+        if days.contains(&day) {
+            days.retain(|d| *d != day);
+        } else {
+            days.push(day);
+            days.sort_unstable();
+        }
+        if let Some(editor) = &mut self.schedule_editor {
+            editor.draft["timing"] = if days.len() == 7 {
+                serde_json::json!({"kind": "daily", "time": time})
+            } else {
+                serde_json::json!({"kind": "weekly", "days": days, "time": time})
+            };
+            editor.error = None;
+        }
+        self.queue_schedule_preview();
+    }
+
+    /// Folds a fresh `schedules.list`: rows replace, the
+    /// open editor adopts an outside save when it still
+    /// shows the copy it was opened from (v1 effect), and
+    /// PastRuns reloads when the open schedule's
+    /// `last_run` changed (v1 PastRuns effect deps).
+    pub fn apply_schedules_list(&mut self, rows: Vec<ScheduleRow>) {
+        let open_id = self
+            .schedule_editor
+            .as_ref()
+            .and_then(|editor| editor.id.clone());
+        let before_key = open_id.as_ref().and_then(|id| {
+            self.schedules
+                .iter()
+                .find(|row| &row.id == id)
+                .map(|row| row.last_run_key.clone())
+        });
+        self.schedules = rows;
+        let Some(id) = open_id else {
+            return;
+        };
+        self.open_schedule = self.schedules.iter().position(|row| row.id == id);
+        let Some(row) = self.schedules.iter().find(|row| row.id == id) else {
+            return;
+        };
+        let (raw, key) = (row.raw.clone(), row.last_run_key.clone());
+        if before_key.as_deref() != Some(key.as_str())
+            && self.schedule_runs_for.as_deref() == Some(id.as_str())
+        {
+            self.queue_call(Call::ScheduleRuns(id.clone()));
+        }
+        let clean = !self.editor_dirty();
+        if clean {
+            let schedule: serde_json::Value =
+                serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+            let draft = draft_of(&schedule);
+            if let Some(editor) = &mut self.schedule_editor {
+                editor.preset = preset_of(draft.get("timing").unwrap_or(&serde_json::Value::Null));
+                editor.saved = Some(draft.clone());
+                editor.draft = draft;
+            }
+            self.seed_schedule_edits();
+        } else if let Some(editor) = &mut self.schedule_editor {
+            // Dirty form keeps the person's edits; the saved
+            // copy moves so dirty still measures from the
+            // daemon's latest (v1 `shown` ref).
+            let schedule: serde_json::Value =
+                serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+            editor.saved = Some(draft_of(&schedule));
+        }
+    }
+
+    /// Upserts one settled schedule (create/update/run
+    /// answers carry the whole `Schedule`, v1 `putIn`).
+    fn upsert_schedule(&mut self, schedule: &serde_json::Value) {
+        let id = schedule
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if id.is_empty() {
+            return;
+        }
+        let enabled = schedule
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let row = ScheduleRow {
+            name: schedule
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            line: if enabled {
+                timing_short(schedule.get("timing").unwrap_or(&serde_json::Value::Null))
+            } else {
+                "Paused".to_owned()
+            },
+            enabled,
+            project_id: schedule
+                .get("project_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            raw: schedule.to_string(),
+            last_run_key: last_run_key(schedule),
+            next_run_at: schedule
+                .get("next_run_at")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            id: id.clone(),
+        };
+        match self.schedules.iter().position(|row| row.id == id) {
+            Some(index) => self.schedules[index] = row,
+            None => self.schedules.push(row),
+        }
+        self.open_schedule = self.schedules.iter().position(|row| row.id == id);
     }
 
     /// Opens the pair dialog fresh (v1 mounts per open)
@@ -2179,6 +3155,11 @@ impl Settings {
                     self.schedule_runs = Some(runs);
                     self.schedule_runs_older = older;
                     self.schedule_runs_error = None;
+                    // v1 loadRuns putIn: the detail's schedule
+                    // copy replaces the list row.
+                    if let Some(schedule) = value.get("schedule") {
+                        self.upsert_schedule(schedule);
+                    }
                 }
             }
             (Call::ScheduleRuns(id), Err(reason)) => {
@@ -2190,6 +3171,114 @@ impl Settings {
                     self.schedule_runs_older = false;
                 }
             }
+            (Call::ScheduleCreate(_) | Call::ScheduleUpdate { .. }, Ok(value)) => {
+                // v1 createSchedule/saveSchedule: the answer
+                // joins the list and stays open, clean.
+                self.upsert_schedule(&value);
+                let draft = draft_of(&value);
+                if let Some(editor) = &mut self.schedule_editor {
+                    editor.id = value
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    editor.saved = Some(draft.clone());
+                    editor.draft = draft;
+                    editor.saving = false;
+                    editor.error = None;
+                }
+                self.seed_schedule_edits();
+                if let Some(id) = self
+                    .schedule_editor
+                    .as_ref()
+                    .and_then(|editor| editor.id.clone())
+                    && self.schedule_runs_for.as_deref() != Some(id.as_str())
+                {
+                    self.schedule_runs = None;
+                    self.schedule_runs_older = false;
+                    self.schedule_runs_error = None;
+                    self.schedule_runs_for = Some(id.clone());
+                    self.queue_call(Call::ScheduleRuns(id));
+                }
+                self.queue_schedule_preview();
+            }
+            (Call::ScheduleCreate(_), Err(reason)) => {
+                if let Some(editor) = &mut self.schedule_editor {
+                    editor.saving = false;
+                    editor.error = Some(format!("Couldn't create the schedule. {reason}"));
+                }
+            }
+            (Call::ScheduleUpdate { .. }, Err(reason)) => {
+                if let Some(editor) = &mut self.schedule_editor {
+                    editor.saving = false;
+                    editor.error = Some(format!("Couldn't save the schedule. {reason}"));
+                }
+            }
+            (Call::SchedulePreview { .. }, Ok(value)) => {
+                let times = value
+                    .get("times")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|times| {
+                        times
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let error = value
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                if let Some(editor) = &mut self.schedule_editor {
+                    editor.preview = Some((times, error));
+                }
+            }
+            // A preview refusal paints no tiles (v1 catch).
+            (Call::SchedulePreview { .. }, Err(_)) => {
+                if let Some(editor) = &mut self.schedule_editor {
+                    editor.preview = None;
+                }
+            }
+            (Call::ScheduleRunNow(id), Ok(_)) => {
+                // The run lands via schedules.changed ->
+                // list -> last_run reload; ask now too so
+                // PastRuns follows even without the notice.
+                if self.schedule_runs_for.as_deref() == Some(id.as_str()) {
+                    self.queue_call(Call::ScheduleRuns(id.clone()));
+                }
+            }
+            (Call::ScheduleRunNow(_), Err(reason)) => {
+                if let Some(editor) = &mut self.schedule_editor {
+                    editor.error = Some(format!("Couldn't run the schedule. {reason}"));
+                }
+            }
+            (Call::ScheduleDelete(id), Ok(_)) => {
+                self.schedules.retain(|row| &row.id != id);
+                self.open_schedule = None;
+                self.schedule_editor = None;
+                self.schedule_runs_for = None;
+                self.schedule_runs = None;
+            }
+            (Call::ScheduleDelete(_), Err(reason)) => {
+                if let Some(editor) = &mut self.schedule_editor {
+                    editor.confirming_delete = false;
+                    editor.error = Some(format!("Couldn't delete the schedule. {reason}"));
+                }
+            }
+            (Call::ScheduleApprove { .. }, Ok(value)) => {
+                self.upsert_schedule(&value);
+            }
+            (Call::ScheduleApprove { .. }, Err(reason)) => {
+                if let Some(editor) = &mut self.schedule_editor {
+                    editor.error = Some(format!("Couldn't approve the schedule. {reason}"));
+                }
+            }
+            (Call::ScheduleMarkSeen(_), Ok(value)) => {
+                self.upsert_schedule(&value);
+            }
+            // Best effort (v1): the count stays until the
+            // next open.
+            (Call::ScheduleMarkSeen(_), Err(_)) => {}
             (Call::Registry, Ok(value)) => {
                 self.registry = Some(parse_registry(&value));
                 self.registry_error = None;
@@ -9652,29 +10741,35 @@ fn option_label(name: &str, fg: Color, weight: f32, t: Tokens) -> El {
 }
 
 /// Starter templates (v1 SCHEDULE_TEMPLATES): name, blurb,
-/// timing line, glyph.
-const TEMPLATES: [(&str, &str, &str); 3] = [
+/// timing line, prompt, timing JSON. Pressing one opens
+/// the editor prefilled, unsaved.
+const TEMPLATES: [(&str, &str, &str, &str, &str); 3] = [
     (
         "Nightly test self-healing",
         "Run the tests overnight, fix what broke",
         "Every day at 2:00 AM",
+        "Run the project\u{2019}s test suite. If everything passes, say so in one line. If tests fail, work out whether the code or the test is wrong, make the smallest fix on a new branch, run the failing tests again, and open a pull request describing the failure and the fix. Do not merge anything.",
+        "{\"kind\":\"daily\",\"time\":\"02:00\"}",
     ),
     (
         "PR gatekeeper",
         "Watch open pull requests for blockers",
         "Weekdays at 9:00 AM",
+        "Check the open pull requests. For each one, report whether its checks pass, whether it has merge conflicts, and whether it is waiting on review. Flag anything that has been blocked for more than a day and say what would unblock it. Do not merge, approve or close anything.",
+        "{\"kind\":\"weekly\",\"days\":[1,2,3,4,5],\"time\":\"09:00\"}",
     ),
     (
         "Dependency watch",
         "Outdated and vulnerable dependencies, weekly",
         "Mondays at 7:30 AM",
+        "Check for outdated dependencies and known vulnerabilities. Update patch and minor versions, run the test suite, and open a pull request if it passes. List major-version updates and anything you could not update, with the reason. Do not merge anything.",
+        "{\"kind\":\"weekly\",\"days\":[1],\"time\":\"07:30\"}",
     ),
 ];
 
 /// Schedules rail page: list in the sidebar's place +
+/// the editor for the open/new schedule, or the
 /// choose-a-schedule empty page with starter templates.
-/// Opening a schedule (editor) is a later slice; rows record
-/// the open intent, enable state is the daemon's.
 /// v1 `PastRuns` (ScheduleEditor.tsx): header + run strip,
 /// one row per run, and — when older runs exist past the
 /// limit — one quiet line naming how many recent runs are
@@ -9710,7 +10805,7 @@ fn past_runs(st: &Settings, t: Tokens) -> El {
         }
         head = head.child(strip);
     }
-    let mut section = col().key("schedule-runs").pt(20.0).child(head);
+    let mut section = col().key("schedule-runs").pt(36.0).child(head);
     if let Some(error) = &st.schedule_runs_error {
         section = section.child(label(error, 12.0, 400.0, t.red).wrap());
     }
@@ -9794,8 +10889,1241 @@ fn past_runs(st: &Settings, t: Tokens) -> El {
     section
 }
 
+/// Editor text field bound to a `schedule_edits` slot
+/// (clone for paint, live slot on edit, like sheet_text).
+fn schedule_field(
+    s: &State,
+    slot: usize,
+    key: &str,
+    label_text: &str,
+    placeholder: &str,
+    size_weight: (f32, f32),
+    t: Tokens,
+) -> El {
+    let edit = s
+        .settings
+        .schedule_edits
+        .get(slot)
+        .cloned()
+        .unwrap_or_default();
+    text_input(&edit, font(size_weight.0, size_weight.1))
+        .key(key.to_owned())
+        .label(label_text.to_owned())
+        .color(t.text)
+        .placeholder(placeholder.to_owned(), t.dim(0.45))
+        .on_edit(move |s: &mut State| {
+            if slot >= s.settings.schedule_edits.len() {
+                s.settings
+                    .schedule_edits
+                    .resize(slot + 1, TextEdit::default());
+            }
+            &mut s.settings.schedule_edits[slot]
+        })
+        .grow(1.0)
+        .shrink()
+}
+
+/// Small boxed field (v1 kit TextField): wash fill, border.
+fn schedule_boxed_field(
+    s: &State,
+    slot: usize,
+    key: &str,
+    label_text: &str,
+    placeholder: &str,
+    width: f32,
+    t: Tokens,
+) -> El {
+    row()
+        .w(width)
+        .h(32.0)
+        .items_center()
+        .px(10.0)
+        .radius(8.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+        .border(1.0, t.wash(0.09))
+        .child(
+            schedule_field(s, slot, key, label_text, placeholder, (13.0, 400.0), t).single_line(),
+        )
+}
+
+/// A row of the runs-with card (v1 CardRow): glyph + name
+/// in the 98 label column, picker after, hairline divided.
+fn schedule_card_row(label_text: &str, control: El, divided: On, t: Tokens) -> El {
+    let mut row_el = row()
+        .min_h(44.0)
+        .items_center()
+        .gap(10.0)
+        .child(
+            row()
+                .w(98.0)
+                .shrink()
+                .items_center()
+                .gap(9.0)
+                .child(
+                    el().size(16.0, 16.0)
+                        .center()
+                        .child(icon(&CALENDAR, 15.0).color(t.dim(0.62))),
+                )
+                .child(label(label_text, 13.0, 400.0, t.dim(0.62))),
+        )
+        .child(control);
+    if divided == On::Yes {
+        row_el = row_el.border_sides([1.0, 0.0, 0.0, 0.0], t.card_edge);
+    }
+    row_el
+}
+
+/// More-options form row (v1 FormRow): 112 label column.
+fn schedule_form_row(label_text: &str, control: El, t: Tokens) -> El {
+    row()
+        .min_h(32.0)
+        .items_center()
+        .child(
+            label(label_text, 13.0, 400.0, t.dim(0.62))
+                .w(112.0)
+                .shrink(),
+        )
+        .child(control)
+}
+
+/// Sets one draft field from a picker press (locked repo
+/// schedules refuse, v1 `patch`).
+fn schedule_patch(s: &mut State, key: &str, value: serde_json::Value) {
+    if schedule_locked(s) {
+        return;
+    }
+    if let Some(editor) = &mut s.settings.schedule_editor {
+        editor.draft[key] = value;
+        editor.error = None;
+    }
+}
+
+/// A shared schedule follows its repository file (v1
+/// `locked`): the form shows it, edits refuse.
+fn schedule_locked(s: &State) -> bool {
+    let Some(id) = s
+        .settings
+        .schedule_editor
+        .as_ref()
+        .and_then(|editor| editor.id.as_ref())
+    else {
+        return false;
+    };
+    s.settings
+        .schedules
+        .iter()
+        .find(|row| &row.id == id)
+        .and_then(|row| serde_json::from_str::<serde_json::Value>(&row.raw).ok())
+        .is_some_and(|schedule| schedule.get("repo").is_some_and(|repo| !repo.is_null()))
+}
+
+fn schedule_segment_pick(s: &mut State, index: usize) {
+    if schedule_locked(s) {
+        return;
+    }
+    let preset = match index {
+        1 => {
+            if s.settings
+                .schedule_editor
+                .as_ref()
+                .is_some_and(|editor| editor.preset == "after_finish")
+            {
+                "after_finish"
+            } else {
+                "every_hours"
+            }
+        }
+        2 => "once",
+        _ => "weekdays",
+    };
+    s.settings.choose_schedule_preset(preset);
+}
+
+/// The schedule editor page (v1 ScheduleEditor.tsx):
+/// name, summary, banners, prompt card, When card,
+/// runs-with card, More options, save row, past runs.
+/// Picker menus cycle on press in this build (the popover
+/// seam is owed repo-wide); values and wire shapes are
+/// v1's.
+fn schedule_editor_view(s: &State, t: Tokens) -> El {
+    let st = &s.settings;
+    let Some(editor) = &st.schedule_editor else {
+        return col();
+    };
+    let draft = st.editor_draft().unwrap_or_default();
+    let creating = editor.id.is_none();
+    let locked = schedule_locked(s);
+    let dirty = st.editor_dirty();
+    let sched_row = editor
+        .id
+        .as_ref()
+        .and_then(|id| st.schedules.iter().find(|row| &row.id == id));
+    let raw: serde_json::Value = sched_row
+        .and_then(|row| serde_json::from_str(&row.raw).ok())
+        .unwrap_or_default();
+    let text = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let timing = draft.get("timing").cloned().unwrap_or_default();
+    let enabled = draft
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let machine = draft.get("machine").cloned().unwrap_or_default();
+    let machine_name = match text(&machine, "kind").as_str() {
+        "fixed" => text(&machine, "name"),
+        "any" => "any computer that's online".to_owned(),
+        _ => "this computer".to_owned(),
+    };
+    let project_id = text(&draft, "project_id");
+    let project_name = s
+        .projects
+        .iter()
+        .find(|project| project.id == project_id && !project_id.is_empty())
+        .map(|project| project.name.clone())
+        .unwrap_or_else(|| project_id.clone());
+    let provider_kind = draft
+        .pointer("/provider/kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("claude-code")
+        .to_owned();
+    let agent_name = AGENT_KINDS
+        .iter()
+        .position(|kind| *kind == provider_kind)
+        .map(|index| AGENTS[index].to_owned())
+        .unwrap_or_else(|| provider_kind.clone());
+    let model_name = text(&draft, "model");
+    let permission = text(&draft, "permission_mode");
+    let permission_label = PERMISSION_WIRE
+        .iter()
+        .position(|wire| *wire == permission)
+        .map(|index| PERMISSION_MODES[index].0.to_owned())
+        .unwrap_or_else(|| "Ask".to_owned());
+
+    let mut page = col().key("schedule-editor").w(620.0).shrink();
+    // Title-bar actions ride the page top in this build
+    // (v1 SchedulesBar): Cancel creating, Pause/Resume +
+    // Run now + Delete existing.
+    let mut actions = row().items_center().gap(8.0).pb(12.0);
+    actions = actions.child(el().grow(1.0));
+    if creating {
+        actions = actions.child(ghost_button(
+            "schedule-cancel",
+            "Cancel",
+            t,
+            |s: &mut State| {
+                s.settings.schedule_editor = None;
+                s.settings.open_schedule = None;
+            },
+        ));
+    } else if let Some(row) = sched_row {
+        let (id, was_enabled) = (row.id.clone(), row.enabled);
+        actions = actions.child(button(
+            "schedule-toggle",
+            if was_enabled { "Pause" } else { "Resume" },
+            t,
+            move |s: &mut State| {
+                if let Some(row) = s.settings.schedules.iter_mut().find(|row| row.id == id) {
+                    row.enabled = !was_enabled;
+                }
+                s.settings.outbox.push(Out::ScheduleEnabled {
+                    id: id.clone(),
+                    enabled: !was_enabled,
+                });
+            },
+        ));
+        let run_id = row.id.clone();
+        actions = actions.child(button(
+            "schedule-run-now",
+            "Run now",
+            t,
+            move |s: &mut State| {
+                s.settings.queue_call(Call::ScheduleRunNow(run_id.clone()));
+            },
+        ));
+        actions = actions.child(ghost_button(
+            "schedule-delete",
+            "Delete…",
+            t,
+            |s: &mut State| {
+                if let Some(editor) = &mut s.settings.schedule_editor {
+                    editor.confirming_delete = true;
+                }
+            },
+        ));
+    }
+    page = page.child(actions);
+    if editor.confirming_delete {
+        let id = editor.id.clone().unwrap_or_default();
+        let name = text(&draft, "name");
+        page = page.child(
+            col()
+                .key("delete-schedule")
+                .gap(8.0)
+                .padding(14.0)
+                .mb(12.0)
+                .radius(13.0)
+                .fill(card_fill(t))
+                .border(1.0, t.wash(0.09))
+                .child(label(
+                    &format!("Delete \u{201c}{name}\u{201d}?"),
+                    14.0,
+                    600.0,
+                    t.text,
+                ))
+                .child(
+                    label(
+                        "It stops running, a run in progress is stopped, and its run history is removed. Its sessions are kept.",
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(ghost_button(
+                            "delete-schedule-cancel",
+                            "Cancel",
+                            t,
+                            |s: &mut State| {
+                                if let Some(editor) = &mut s.settings.schedule_editor {
+                                    editor.confirming_delete = false;
+                                }
+                            },
+                        ))
+                        .child(destructive_button(
+                            "delete-schedule-confirm",
+                            "Delete schedule",
+                            On::No,
+                            t,
+                            move |s: &mut State| {
+                                s.settings
+                                    .queue_call(Call::ScheduleDelete(id.clone()));
+                            },
+                        )),
+                ),
+        );
+    }
+    // Name: 28/650 borderless, placeholder is the prompt's
+    // first line (v1).
+    let prompt_first = text(&draft, "prompt")
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Schedule name")
+        .chars()
+        .take(120)
+        .collect::<String>();
+    page = page.child(
+        row().h(40.0).items_center().child(
+            schedule_field(
+                s,
+                0,
+                "schedule-name",
+                "Name",
+                &prompt_first,
+                (28.0, 650.0),
+                t,
+            )
+            .single_line(),
+        ),
+    );
+    // Summary card (existing at top, creating above save).
+    let preview_times: Vec<String> = editor
+        .preview
+        .as_ref()
+        .map(|(times, _)| times.clone())
+        .unwrap_or_default();
+    let timing_error = editor.preview.as_ref().and_then(|(_, error)| error.clone());
+    let next = if dirty || creating {
+        preview_times.first().cloned()
+    } else {
+        sched_row
+            .map(|row| row.next_run_at.clone())
+            .filter(|next| !next.is_empty())
+    };
+    let phrase = timing_phrase(&timing);
+    let place = if text(&machine, "kind") == "any" {
+        "on any computer that's online".to_owned()
+    } else {
+        format!("on {machine_name}")
+    };
+    let (headline, detail) = if !enabled {
+        (
+            "Paused".to_owned(),
+            format!("Once resumed, it runs {phrase} {place}."),
+        )
+    } else if let Some(next) = &next {
+        (
+            format!(
+                "{} run {}",
+                if creating { "First" } else { "Next" },
+                full_when(next)
+            ),
+            format!(
+                "{}{} {place}. {}",
+                phrase
+                    .chars()
+                    .next()
+                    .map_or(String::new(), |c| c.to_uppercase().collect()),
+                &phrase[phrase.chars().next().map_or(0, char::len_utf8)..],
+                if text(&draft, "missed") == "skip" {
+                    "If it can't run then, that run is skipped."
+                } else {
+                    "If it can't run then, it runs once when it's back."
+                }
+            ),
+        )
+    } else if text(&timing, "kind") == "once" && !creating {
+        ("It has run".to_owned(), format!("{phrase} {place}."))
+    } else {
+        ("No run coming up".to_owned(), format!("{phrase} {place}."))
+    };
+    let last_failed = raw
+        .get("last_run")
+        .filter(|run| text(run, "outcome") == "failed")
+        .cloned();
+    let summary = |prominent: On| {
+        let prominent = prominent == On::Yes;
+        let (tile, glyph_color, tile_fill) = if !enabled {
+            (40.0, t.dim(0.62), t.wash(0.06))
+        } else if last_failed.is_some() && prominent {
+            (40.0, t.red, t.red.alpha(0.14))
+        } else {
+            (
+                if prominent { 40.0 } else { 32.0 },
+                accent_fg(t),
+                accent(t).alpha(0.14),
+            )
+        };
+        row()
+            .key(if prominent {
+                "schedule-summary"
+            } else {
+                "schedule-summary-new"
+            })
+            .items_center()
+            .gap(12.0)
+            .padding(if prominent { 14.0 } else { 12.0 })
+            .radius(13.0)
+            .fill(if enabled {
+                accent(t).alpha(if t.dark { 0.10 } else { 0.06 })
+            } else {
+                t.wash(0.05)
+            })
+            .child(
+                el().size(tile, tile)
+                    .radius(if prominent { 12.0 } else { 10.0 })
+                    .center()
+                    .fill(tile_fill)
+                    .child(icon(&CLOCK, if prominent { 20.0 } else { 17.0 }).color(glyph_color)),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .gap(2.0)
+                    .child(label(
+                        &headline,
+                        if prominent { 17.0 } else { 14.0 },
+                        600.0,
+                        t.text,
+                    ))
+                    .child(label(&detail, 12.5, 400.0, t.dim(0.62)).wrap()),
+            )
+    };
+    if !creating && timing_error.is_none() {
+        page = page.child(col().pt(16.0).child(summary(On::Yes)));
+    }
+    // Banners: shared/proposed review, waiting, paused,
+    // last failed (v1 ProblemRows, plain card form).
+    let banner = |key: &str, title: &str, body: &str, danger: On| {
+        col()
+            .key(key.to_owned())
+            .gap(2.0)
+            .padding(12.0)
+            .mt(10.0)
+            .radius(12.0)
+            .fill(if danger == On::Yes {
+                t.red.alpha(0.08)
+            } else {
+                card_fill(t)
+            })
+            .border(1.0, t.wash(0.09))
+            .child(label(title, 13.0, 600.0, t.text))
+            .child(label(body, 12.5, 400.0, t.dim(0.62)).wrap())
+    };
+    if let Some(repo) = raw.get("repo").filter(|repo| !repo.is_null()) {
+        let approved = text(repo, "approved_hash");
+        let hash = text(repo, "content_hash");
+        let (title, body) = if !text(repo, "retired_at").is_empty() {
+            (
+                "Removed from the repository",
+                "Its entry left .koko/schedules.json, so it won't run again. Its past runs stay below, and you can delete it.",
+            )
+        } else if hash.is_empty() {
+            (
+                "Its entry in .koko/schedules.json can't be read",
+                "It won't run until the file is fixed.",
+            )
+        } else if approved == hash {
+            (
+                "Shared in .koko/schedules.json",
+                "Approved on this computer. To change it, edit the file; any change needs your approval again.",
+            )
+        } else {
+            (
+                "A schedule shared in this repository",
+                "Anyone who can change .koko/schedules.json wrote this, so read it before you approve.",
+            )
+        };
+        page = page.child(banner("schedule-shared", title, body, On::No));
+        if !hash.is_empty() && approved != hash && text(repo, "retired_at").is_empty() {
+            let id = editor.id.clone().unwrap_or_default();
+            page = page.child(row().pt(8.0).child(primary_btn(
+                "schedule-approve",
+                "Approve on this computer",
+                t,
+                move |s: &mut State| {
+                    s.settings.queue_call(Call::ScheduleApprove {
+                        id: id.clone(),
+                        content_hash: hash.clone(),
+                    });
+                },
+            )));
+        }
+    } else if let Some(proposal) = raw.get("proposal").filter(|p| !p.is_null()) {
+        let hash = text(proposal, "content_hash");
+        if text(proposal, "approved_hash") != hash {
+            page = page.child(banner(
+                "schedule-proposed",
+                "An agent proposed this schedule",
+                "It won't run until you approve it.",
+                On::No,
+            ));
+            let id = editor.id.clone().unwrap_or_default();
+            page = page.child(row().pt(8.0).child(primary_btn(
+                "schedule-approve",
+                "Approve",
+                t,
+                move |s: &mut State| {
+                    s.settings.queue_call(Call::ScheduleApprove {
+                        id: id.clone(),
+                        content_hash: hash.clone(),
+                    });
+                },
+            )));
+        }
+    }
+    if !text(&raw, "waiting_reason").is_empty() {
+        page = page.child(banner(
+            "schedule-waiting",
+            "Waiting to run",
+            &text(&raw, "waiting_reason"),
+            On::No,
+        ));
+    }
+    if !text(&raw, "paused_reason").is_empty() {
+        page = page.child(banner(
+            "schedule-paused-reason",
+            "Paused by Koko",
+            &text(&raw, "paused_reason"),
+            On::Yes,
+        ));
+    }
+    if let Some(failed) = &last_failed {
+        let thread_id = text(failed, "thread_id");
+        let mut card = banner(
+            "schedule-last-failed",
+            if thread_id.is_empty() {
+                "The last run didn't start"
+            } else {
+                "The last run failed"
+            },
+            &{
+                let reason = text(failed, "reason");
+                if reason.is_empty() {
+                    "Try again, or check the agent and the computer it runs on.".to_owned()
+                } else {
+                    reason
+                }
+            },
+            On::Yes,
+        );
+        let id = editor.id.clone().unwrap_or_default();
+        let mut buttons = row().gap(8.0).pt(6.0);
+        if !thread_id.is_empty() {
+            buttons = buttons.child(button(
+                "schedule-last-failed-open",
+                "Open thread",
+                t,
+                move |s: &mut State| {
+                    s.record_nav();
+                    s.settings.schedules_open = false;
+                    s.new_chat = false;
+                    if thread_id != s.open_thread {
+                        s.open_thread = thread_id.clone();
+                        s.pending_open = Some(thread_id.clone());
+                        s.transcript.clear();
+                    }
+                },
+            ));
+        }
+        buttons = buttons.child(button(
+            "schedule-last-failed-retry",
+            "Try again",
+            t,
+            move |s: &mut State| {
+                s.settings.queue_call(Call::ScheduleRunNow(id.clone()));
+            },
+        ));
+        card = card.child(buttons);
+        page = page.child(card);
+    }
+    // Prompt card.
+    page = page.child(
+        col()
+            .key("schedule-prompt-card")
+            .gap(6.0)
+            .padding(14.0)
+            .mt(if creating { 16.0 } else { 20.0 })
+            .radius(13.0)
+            .fill(card_fill(t))
+            .border(1.0, t.wash(0.09))
+            .child(label(
+                "What should the agent do each time?",
+                13.0,
+                500.0,
+                t.dim(0.62),
+            ))
+            .child(
+                schedule_field(
+                    s,
+                    1,
+                    "schedule-prompt",
+                    "What should the agent do each time?",
+                    "Check last night's CI runs and open an issue for each new failure",
+                    (14.0, 400.0),
+                    t,
+                )
+                .min_h(52.0),
+            ),
+    );
+    // When card.
+    let segment = match editor.preset.as_str() {
+        "every_hours" | "after_finish" => 1,
+        "once" => 2,
+        _ => 0,
+    };
+    let mut when = col()
+        .key("schedule-when")
+        .gap(14.0)
+        .padding(14.0)
+        .mt(12.0)
+        .radius(13.0)
+        .fill(card_fill(t))
+        .border(1.0, t.wash(0.09));
+    if editor.preset != "cron" {
+        when = when.child(row().child(segmented(
+            "schedule-preset",
+            &["Days of the week", "On an interval", "Once"],
+            segment,
+            t,
+            schedule_segment_pick,
+        )));
+    }
+    match editor.preset.as_str() {
+        "cron" => {
+            when = when.child(
+                row()
+                    .items_center()
+                    .gap(10.0)
+                    .child(label("Cron line", 13.0, 400.0, t.dim(0.62)))
+                    .child(schedule_boxed_field(
+                        s,
+                        2,
+                        "schedule-cron",
+                        "Cron line",
+                        "30 9 * * 1-5",
+                        220.0,
+                        t,
+                    )),
+            );
+        }
+        "every_hours" | "after_finish" => {
+            let after = editor.preset == "after_finish";
+            let unit = if after {
+                let minutes: u64 = st
+                    .schedule_edits
+                    .get(2)
+                    .and_then(|edit| edit.text.trim().parse().ok())
+                    .unwrap_or(30);
+                if minutes == 1 { "minute" } else { "minutes" }
+            } else {
+                let hours: u64 = st
+                    .schedule_edits
+                    .get(2)
+                    .and_then(|edit| edit.text.trim().parse().ok())
+                    .unwrap_or(1);
+                if hours == 1 { "hour" } else { "hours" }
+            };
+            when = when
+                .child(
+                    row()
+                        .items_center()
+                        .gap(10.0)
+                        .child(label("Every", 15.0, 500.0, t.text))
+                        .child(schedule_boxed_field(
+                            s,
+                            2,
+                            if after {
+                                "schedule-after-finish-minutes"
+                            } else {
+                                "schedule-hours"
+                            },
+                            if after {
+                                "Minutes after the previous run finishes"
+                            } else {
+                                "Hours between runs"
+                            },
+                            if after { "30" } else { "1" },
+                            90.0,
+                            t,
+                        ))
+                        .child(label(unit, 13.0, 400.0, t.dim(0.62)))
+                        .child(if after {
+                            label("after the previous run finishes", 13.0, 400.0, t.dim(0.62))
+                        } else {
+                            label("", 13.0, 400.0, t.dim(0.62))
+                        }),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(10.0)
+                        .child(switch(
+                            "schedule-after-finish",
+                            On::from(after),
+                            t,
+                            move |s: &mut State| {
+                                if schedule_locked(s) {
+                                    return;
+                                }
+                                s.settings.choose_schedule_preset(if after {
+                                    "every_hours"
+                                } else {
+                                    "after_finish"
+                                });
+                            },
+                        ))
+                        .child(
+                            label(
+                                "Count from when the previous run finishes, so a long run pushes the next one out.",
+                                12.0,
+                                400.0,
+                                t.dim(0.45),
+                            )
+                            .wrap()
+                            .grow(1.0)
+                            .shrink(),
+                        ),
+                );
+        }
+        "once" => {
+            when = when.child(
+                row()
+                    .items_center()
+                    .gap(14.0)
+                    .child(schedule_boxed_field(
+                        s,
+                        3,
+                        "schedule-time",
+                        "Time",
+                        "09:00",
+                        90.0,
+                        t,
+                    ))
+                    .child(label("on", 13.0, 400.0, t.dim(0.62)))
+                    .child(schedule_boxed_field(
+                        s,
+                        2,
+                        "schedule-date",
+                        "Date",
+                        "YYYY-MM-DD",
+                        130.0,
+                        t,
+                    )),
+            );
+        }
+        _ => {
+            let days = timing_days(&timing);
+            let mut pills = row().gap(6.0);
+            for (day, letter) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
+                let on = days.contains(&(day as u64));
+                pills = pills.child(
+                    el().key(format!("schedule-day-{day}"))
+                        .role("checkbox")
+                        .label(DAY_NAMES[day].to_owned())
+                        .a11y_selected(on)
+                        .size(32.0, 32.0)
+                        .radius(16.0)
+                        .center()
+                        .fill(if on {
+                            accent(t).alpha(0.16)
+                        } else {
+                            t.wash(0.05)
+                        })
+                        .hover(t.wash(0.08))
+                        .on_press(move |s: &mut State| {
+                            if schedule_locked(s) {
+                                return;
+                            }
+                            s.settings.toggle_schedule_day(day as u64);
+                        })
+                        .child(label(
+                            letter,
+                            12.0,
+                            600.0,
+                            if on { accent_fg(t) } else { t.dim(0.62) },
+                        )),
+                );
+            }
+            when = when.child(
+                row()
+                    .items_center()
+                    .gap(22.0)
+                    .child(
+                        row()
+                            .h(54.0)
+                            .items_center()
+                            .pl(14.0)
+                            .pr(10.0)
+                            .radius(13.0)
+                            .fill(t.wash(0.05))
+                            .child(
+                                schedule_field(
+                                    s,
+                                    2,
+                                    "schedule-time",
+                                    "Time",
+                                    "09:00",
+                                    (32.0, 650.0),
+                                    t,
+                                )
+                                .single_line()
+                                .w(110.0),
+                            ),
+                    )
+                    .child(col().gap(6.0).child(pills).child(label(
+                        &days_caption(&days),
+                        12.0,
+                        400.0,
+                        if days.is_empty() { t.red } else { t.dim(0.62) },
+                    ))),
+            );
+        }
+    }
+    when = when.child(el().h(1.0).fill(t.card_edge));
+    if let Some(error) = &timing_error {
+        when = when.child(label(error, 12.0, 400.0, t.red).wrap());
+    } else if editor.preview.is_some() && preview_times.is_empty() {
+        when = when.child(label(
+            "That time has passed. Pick one in the future.",
+            12.0,
+            400.0,
+            t.red,
+        ));
+    } else if !preview_times.is_empty() {
+        let mut tiles = row().key("schedule-preview").gap(8.0);
+        for (index, at) in preview_times.iter().take(5).enumerate() {
+            let when_label = full_when(at);
+            let weekday = when_label.split(',').next().unwrap_or_default().to_owned();
+            let day = at.get(8..10).unwrap_or_default().trim_start_matches('0');
+            let clock = at.get(11..16).unwrap_or_default();
+            tiles = tiles.child(
+                col()
+                    .key(format!("schedule-next-{index}"))
+                    .label(when_label)
+                    .grow(1.0)
+                    .shrink()
+                    .h(64.0)
+                    .items_center()
+                    .justify_center()
+                    .radius(10.0)
+                    .fill(if index == 0 {
+                        accent(t).alpha(if t.dark { 0.12 } else { 0.07 })
+                    } else {
+                        t.wash(0.05)
+                    })
+                    .border(if index == 0 { 1.0 } else { 0.0 }, accent(t).alpha(0.35))
+                    .child(label(
+                        &weekday,
+                        11.0,
+                        500.0,
+                        if index == 0 {
+                            accent_fg(t)
+                        } else {
+                            t.dim(0.62)
+                        },
+                    ))
+                    .child(label(
+                        if day.is_empty() { "–" } else { day },
+                        18.0,
+                        650.0,
+                        if index == 0 { accent_fg(t) } else { t.text },
+                    ))
+                    .child(label(&clock_label(clock), 11.0, 400.0, t.dim(0.45))),
+            );
+        }
+        when = when.child(tiles);
+    }
+    page = page.child(when);
+    // Runs-with card: Computer / Project / Agent.
+    let projects: Vec<(String, String)> = s
+        .projects
+        .iter()
+        .map(|project| (project.id.clone(), project.name.clone()))
+        .collect();
+    let machine_kind = text(&machine, "kind");
+    let runs_with = col()
+        .key("schedule-runs-with")
+        .px(14.0)
+        .py(4.0)
+        .mt(12.0)
+        .radius(13.0)
+        .fill(card_fill(t))
+        .border(1.0, t.wash(0.09))
+        .child(schedule_card_row(
+            "Computer",
+            select(
+                "schedule-machine",
+                &match machine_kind.as_str() {
+                    "fixed" => machine_name,
+                    "any" => "Any computer that's online".to_owned(),
+                    _ => "This computer".to_owned(),
+                },
+                t,
+                move |s: &mut State| {
+                    let next = if machine_kind == "home" {
+                        serde_json::json!({"kind": "any"})
+                    } else {
+                        serde_json::json!({"kind": "home"})
+                    };
+                    schedule_patch(s, "machine", next);
+                },
+            ),
+            On::No,
+            t,
+        ))
+        .child(schedule_card_row(
+            "Project",
+            select(
+                "schedule-project",
+                if project_name.is_empty() {
+                    "Choose a project"
+                } else {
+                    &project_name
+                },
+                t,
+                move |s: &mut State| {
+                    if projects.is_empty() {
+                        return;
+                    }
+                    let current = s
+                        .settings
+                        .schedule_editor
+                        .as_ref()
+                        .map(|editor| text(&editor.draft, "project_id"))
+                        .unwrap_or_default();
+                    let index = projects
+                        .iter()
+                        .position(|(id, _)| *id == current)
+                        .map_or(0, |index| (index + 1) % projects.len());
+                    schedule_patch(
+                        s,
+                        "project_id",
+                        serde_json::json!(projects[index].0.clone()),
+                    );
+                },
+            ),
+            On::Yes,
+            t,
+        ))
+        .child(schedule_card_row(
+            "Agent",
+            select(
+                "schedule-agent",
+                &if model_name.is_empty() {
+                    agent_name
+                } else {
+                    format!("{agent_name} · {model_name}")
+                },
+                t,
+                move |s: &mut State| {
+                    let current = s
+                        .settings
+                        .schedule_editor
+                        .as_ref()
+                        .and_then(|editor| {
+                            editor
+                                .draft
+                                .pointer("/provider/kind")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default();
+                    let index = AGENT_KINDS
+                        .iter()
+                        .position(|kind| *kind == current)
+                        .map_or(1, |index| (index + 1) % AGENT_KINDS.len());
+                    // A different agent clears the model (v1).
+                    schedule_patch(
+                        s,
+                        "provider",
+                        serde_json::json!({"kind": AGENT_KINDS[index], "instance": "default"}),
+                    );
+                    schedule_patch(s, "model", serde_json::Value::Null);
+                    schedule_patch(s, "effort", serde_json::Value::Null);
+                },
+            ),
+            On::Yes,
+            t,
+        ));
+    page = page.child(runs_with);
+    // More options.
+    let more_shown = editor.more_open || editor.preset == "cron";
+    page = page.child(
+        row()
+            .key("schedule-more-options")
+            .role("button")
+            .label("More options")
+            .a11y_selected(more_shown)
+            .h(28.0)
+            .items_center()
+            .gap(6.0)
+            .mt(18.0)
+            .px(8.0)
+            .radius(8.0)
+            .hover(t.wash(0.06))
+            .on_press(|s: &mut State| {
+                if let Some(editor) = &mut s.settings.schedule_editor {
+                    editor.more_open = !editor.more_open;
+                }
+            })
+            .child(icon(&CHEV_R, 12.0).color(t.dim(0.62)))
+            .child(label("More options", 13.0, 500.0, t.dim(0.62))),
+    );
+    if more_shown {
+        let policy = text(&draft, "thread_policy");
+        let policy_label = match policy.as_str() {
+            "continue" => "Adds to one thread",
+            "fresh_session" => "Adds to one thread, new session",
+            _ => "Starts a new thread",
+        };
+        let delivery = text(&draft, "delivery");
+        let missed = text(&draft, "missed");
+        let mut more = col().key("schedule-more").gap(6.0).pt(8.0);
+        more = more.child(schedule_form_row(
+            "Each run",
+            select("schedule-thread", policy_label, t, {
+                let policy = policy.clone();
+                move |s: &mut State| {
+                    let next = match policy.as_str() {
+                        "new_each" => "continue",
+                        "continue" => "fresh_session",
+                        _ => "new_each",
+                    };
+                    schedule_patch(s, "thread_policy", serde_json::json!(next));
+                }
+            }),
+            t,
+        ));
+        if policy == "continue" {
+            more = more.child(schedule_form_row(
+                "If busy",
+                select(
+                    "schedule-delivery",
+                    if delivery == "steer_or_start" {
+                        "Steer or start"
+                    } else {
+                        "Queue"
+                    },
+                    t,
+                    move |s: &mut State| {
+                        let next = if delivery == "steer_or_start" {
+                            "queue"
+                        } else {
+                            "steer_or_start"
+                        };
+                        schedule_patch(s, "delivery", serde_json::json!(next));
+                    },
+                ),
+                t,
+            ));
+        }
+        more = more.child(schedule_form_row(
+            "If it can't run",
+            select(
+                "schedule-missed",
+                if missed == "skip" {
+                    "Skip that run"
+                } else {
+                    "Run once when possible"
+                },
+                t,
+                move |s: &mut State| {
+                    let next = if missed == "skip" { "run_once" } else { "skip" };
+                    schedule_patch(s, "missed", serde_json::json!(next));
+                },
+            ),
+            t,
+        ));
+        more = more.child(schedule_form_row(
+            "Permissions",
+            select(
+                "schedule-permission",
+                &permission_label,
+                t,
+                move |s: &mut State| {
+                    let current = s
+                        .settings
+                        .schedule_editor
+                        .as_ref()
+                        .map(|editor| text(&editor.draft, "permission_mode"))
+                        .unwrap_or_default();
+                    let index = PERMISSION_WIRE
+                        .iter()
+                        .position(|wire| *wire == current)
+                        .map_or(0, |index| (index + 1) % PERMISSION_WIRE.len());
+                    schedule_patch(
+                        s,
+                        "permission_mode",
+                        serde_json::json!(PERMISSION_WIRE[index]),
+                    );
+                },
+            ),
+            t,
+        ));
+        let zone = text(&draft, "time_zone");
+        if !zone.is_empty() && !matches!(editor.preset.as_str(), "every_hours" | "after_finish") {
+            more = more.child(schedule_form_row(
+                "Time zone",
+                label(&zone, 13.0, 400.0, t.dim(0.62)),
+                t,
+            ));
+        }
+        let cron_on = editor.preset == "cron";
+        more = more.child(schedule_form_row(
+            "Use a cron line",
+            row()
+                .items_center()
+                .gap(10.0)
+                .child(switch(
+                    "schedule-use-cron",
+                    On::from(cron_on),
+                    t,
+                    move |s: &mut State| {
+                        if schedule_locked(s) {
+                            return;
+                        }
+                        s.settings.choose_schedule_preset(if cron_on {
+                            "weekdays"
+                        } else {
+                            "cron"
+                        });
+                    },
+                ))
+                .child(label(
+                    "For timings the choices above can't express.",
+                    12.0,
+                    400.0,
+                    t.dim(0.45),
+                )),
+            t,
+        ));
+        page = page.child(more);
+    }
+    if creating && timing_error.is_none() {
+        page = page.child(col().pt(18.0).child(summary(On::No)));
+    }
+    if (!creating && dirty || creating) && !locked {
+        let mut save_row = row().items_center().gap(10.0).pt(14.0);
+        if !creating {
+            save_row = save_row.child(ghost_button(
+                "schedule-revert",
+                "Discard changes",
+                t,
+                |s: &mut State| s.settings.discard_schedule_editor(),
+            ));
+        } else {
+            save_row = save_row.child(el().grow(1.0));
+        }
+        if editor.saving || timing_error.is_some() {
+            save_row = save_row.child(disabled_button(
+                "schedule-save",
+                if creating {
+                    "Create schedule"
+                } else {
+                    "Save changes"
+                },
+                t,
+            ));
+        } else {
+            save_row = save_row.child(primary_btn(
+                "schedule-save",
+                if creating {
+                    "Create schedule"
+                } else {
+                    "Save changes"
+                },
+                t,
+                |s: &mut State| s.settings.save_schedule_editor(),
+            ));
+        }
+        page = page.child(save_row);
+    }
+    if let Some(error) = &editor.error {
+        page = page.child(col().pt(8.0).child(label(error, 12.0, 400.0, t.red).wrap()));
+    }
+    if !creating {
+        page = page.child(past_runs(st, t));
+    }
+    col()
+        .key("schedule-detail")
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.content)
+        .corners([0.0, 12.0, 12.0, 0.0])
+        .border_sides([0.6, 0.6, 0.6, 0.6], t.card_edge)
+        .items_center()
+        .child(
+            col()
+                .pt(48.0)
+                .pb(96.0)
+                .child(page)
+                .scroll(ScrollSpec::default())
+                .shrink()
+                .min_h(0.0),
+        )
+}
+
 pub fn schedules_view(s: &State, t: Tokens) -> El {
     let st = &s.settings;
+    // New-schedule defaults: first project, picked agent.
+    let default_project = s
+        .projects
+        .iter()
+        .find(|project| !project.id.is_empty())
+        .map(|project| project.id.clone())
+        .unwrap_or_default();
+    let default_agent = AGENT_KINDS[s.agent.min(AGENT_KINDS.len() - 1)];
     let mut list = col()
         .key("schedules-sidebar")
         .w(256.0)
@@ -9819,15 +12147,18 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         .radius(7.0)
                         .center()
                         .hover(t.wash(0.045))
-                        .on_press(|s: &mut State| {
-                            s.settings.patch("schedule_new", "open");
+                        .on_press({
+                            let project = default_project.clone();
+                            move |s: &mut State| {
+                                s.settings
+                                    .new_schedule_editor(&project, default_agent, None);
+                            }
                         })
                         .child(icon(&PLUS, 16.0).color(t.pack(0x0067_B0EC))),
                 ),
         );
     let mut rows = col().grow(1.0).min_h(0.0);
     for (i, sched) in st.schedules.iter().enumerate() {
-        let sched_id = sched.id.clone();
         rows = rows.child(
             col().px(8.0).child(
                 row()
@@ -9840,18 +12171,13 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                     .px(8.0)
                     .radius(7.0)
                     .hover(t.wash(0.04))
+                    .fill(if st.open_schedule == Some(i) {
+                        t.wash(0.04)
+                    } else {
+                        Color::TRANSPARENT
+                    })
                     .on_press(move |s: &mut State| {
-                        s.settings.open_schedule = Some(i);
-                        // v1 PastRuns loads on open; a changed
-                        // last run re-reads there too (the list
-                        // fold carries no last_run yet, owed).
-                        if s.settings.schedule_runs_for.as_deref() != Some(sched_id.as_str()) {
-                            s.settings.schedule_runs = None;
-                            s.settings.schedule_runs_older = false;
-                            s.settings.schedule_runs_error = None;
-                            s.settings.schedule_runs_for = Some(sched_id.clone());
-                            s.settings.queue_call(Call::ScheduleRuns(sched_id.clone()));
-                        }
+                        s.settings.open_schedule_editor(i);
                     })
                     .child(
                         el().w(16.0)
@@ -9905,10 +12231,23 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                     .child(label("Not now", 12.0, 500.0, t.dim(0.62))),
             ),
     );
-    for (name, blurb, _timing) in TEMPLATES {
+    for (name, blurb, _timing, prompt, timing_json) in TEMPLATES {
+        let project = default_project.clone();
         suggested = suggested.child(
             row()
+                .key(format!("schedules-suggested-{name}"))
+                .role("button")
+                .label(format!("New schedule from template: {name}"))
                 .min_h(44.0)
+                .on_press(move |s: &mut State| {
+                    let timing: serde_json::Value =
+                        serde_json::from_str(timing_json).unwrap_or_default();
+                    s.settings.new_schedule_editor(
+                        &project,
+                        default_agent,
+                        Some((name, prompt, timing)),
+                    );
+                })
                 .items_center()
                 .gap(9.0)
                 .pl(8.0)
@@ -9929,9 +12268,22 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
     // Empty page: media card, title, description, primary
     // button, starter template cards.
     let mut cards = row().gap(8.0).w(560.0);
-    for (name, blurb, timing) in TEMPLATES {
+    for (name, blurb, timing, prompt, timing_json) in TEMPLATES {
+        let project = default_project.clone();
         cards = cards.child(
             col()
+                .key(format!("schedules-template-{name}"))
+                .role("button")
+                .label(format!("New schedule from template: {name}"))
+                .on_press(move |s: &mut State| {
+                    let timing: serde_json::Value =
+                        serde_json::from_str(timing_json).unwrap_or_default();
+                    s.settings.new_schedule_editor(
+                        &project,
+                        default_agent,
+                        Some((name, prompt, timing)),
+                    );
+                })
                 .grow(1.0)
                 .gap(2.0)
                 .padding(11.0)
@@ -9952,55 +12304,13 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                 .child(label(timing, 12.0, 400.0, t.dim(0.45)).truncate()),
         );
     }
-    if let Some(open) = st.open_schedule.filter(|i| *i < st.schedules.len()) {
-        let sched = &st.schedules[open];
-        let detail = col()
-            .key("schedule-detail")
-            .grow(1.0)
-            .h_full()
-            .min_h(0.0)
-            .padding(32.0)
-            .gap(16.0)
-            .fill(t.content)
-            .corners([0.0, 12.0, 12.0, 0.0])
-            .border_sides([0.6, 0.6, 0.6, 0.6], t.card_edge)
-            .child(
-                row()
-                    .items_center()
-                    .gap(12.0)
-                    .child(label(&sched.name, 20.0, 600.0, t.text).grow(1.0))
-                    .child(button(
-                        "schedule-toggle",
-                        if sched.enabled { "Pause" } else { "Resume" },
-                        t,
-                        move |s: &mut State| {
-                            if let Some(row) = s.settings.schedules.get_mut(open) {
-                                row.enabled = !row.enabled;
-                                let (id, enabled) = (row.id.clone(), row.enabled);
-                                s.settings.outbox.push(Out::ScheduleEnabled { id, enabled });
-                            }
-                        },
-                    )),
-            )
-            .child(label(&sched.line, 14.0, 400.0, t.dim(0.62)))
-            .child(label(
-                "The schedule editor lands in a later slice; pause/resume is wired to the daemon.",
-                13.0,
-                400.0,
-                t.dim(0.45),
-            ))
-            .child(
-                past_runs(st, t)
-                    .scroll(ScrollSpec::default())
-                    .shrink()
-                    .min_h(0.0),
-            );
+    if st.schedule_editor.is_some() {
         return row()
             .grow(1.0)
             .h_full()
             .min_h(0.0)
             .child(list)
-            .child(detail);
+            .child(schedule_editor_view(s, t));
     }
     let page = col()
         .key("schedules-empty")
@@ -10072,8 +12382,12 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         .radius(8.0)
                         .fill(accent(t).alpha(0.14))
                         .hover(accent(t).alpha(0.20))
-                        .on_press(|s: &mut State| {
-                            s.settings.patch("schedule_new", "open");
+                        .on_press({
+                            let project = default_project;
+                            move |s: &mut State| {
+                                s.settings
+                                    .new_schedule_editor(&project, default_agent, None);
+                            }
                         })
                         .child(icon(&PLUS, 14.0).color(accent(t)))
                         .child(label("New schedule", 13.5, 500.0, accent(t))),
@@ -10751,5 +13065,126 @@ mod tests {
         let mut needy = entry("needy", "not_running", stdio("needy"));
         needy.missing_secrets = vec!["TOKEN".to_owned()];
         assert_eq!(filter_tools(&[needy], &[], "zzz").2, 1);
+    }
+
+    #[test]
+    fn schedule_editor_create_update_and_reload_on_last_run() {
+        // Daemon arms verified at v1 49fe014:
+        // schedules.create/update/preview/run/delete/
+        // approve/mark_seen all dispatch in
+        // crates/koko-daemon orchestrator/schedules.rs.
+        let mut st = Settings::default();
+        // New form: v1 initial draft, preview asked.
+        st.new_schedule_editor("proj-1", "claude-code", None);
+        assert!(st.editor_dirty());
+        assert!(matches!(
+            st.outbox.last(),
+            Some(Out::Call(Call::SchedulePreview { .. }))
+        ));
+        // Empty prompt refuses in v1's words, no call queued.
+        let queued = st.outbox.len();
+        st.save_schedule_editor();
+        assert_eq!(st.outbox.len(), queued);
+        assert_eq!(
+            st.schedule_editor.as_ref().and_then(|e| e.error.as_deref()),
+            Some("Write what the agent should do each time.")
+        );
+        st.schedule_edits[0] = TextEdit::new("Nightly");
+        st.schedule_edits[1] = TextEdit::new("Run the tests");
+        st.save_schedule_editor();
+        let draft = match st.outbox.last().cloned() {
+            Some(Out::Call(Call::ScheduleCreate(draft))) => draft,
+            other => {
+                assert!(other.is_none(), "create queued");
+                return;
+            }
+        };
+        let (method, params) = Call::ScheduleCreate(draft).rpc();
+        assert_eq!(method, "schedules.create");
+        assert_eq!(params["name"], "Nightly");
+        assert_eq!(params["timing"]["kind"], "weekly");
+        assert_eq!(params["missed"], "skip");
+        // Settle: row joins, editor clean and open on it.
+        let created = serde_json::json!({
+            "id": "s1", "name": "Nightly", "prompt": "Run the tests",
+            "project_id": "proj-1",
+            "provider": {"kind": "claude-code", "instance": "default"},
+            "permission_mode": "supervised", "machine": {"kind": "home"},
+            "timing": {"kind": "weekly", "days": [1,2,3,4,5], "time": "09:00"},
+            "time_zone": "", "thread_policy": "new_each",
+            "delivery": "queue", "missed": "skip", "enabled": true,
+            "next_run_at": "2026-12-24T09:00:00Z",
+            "last_run": {"id": "r1", "outcome": "started", "queued": false},
+        });
+        st.apply_call(&Call::ScheduleCreate("{}".to_owned()), Ok(created.clone()));
+        assert!(!st.editor_dirty());
+        assert_eq!(st.schedules.last().map(|row| row.id.as_str()), Some("s1"));
+        // Edit + day pill: dirty, update wire shape exact.
+        st.toggle_schedule_day(0);
+        assert!(st.editor_dirty());
+        st.discard_schedule_editor();
+        assert!(!st.editor_dirty());
+        st.schedule_edits[1] = TextEdit::new("Run the tests twice");
+        st.save_schedule_editor();
+        let (id, draft) = match st.outbox.last().cloned() {
+            Some(Out::Call(Call::ScheduleUpdate { id, draft })) => (id, draft),
+            other => {
+                assert!(other.is_none(), "update queued");
+                return;
+            }
+        };
+        assert_eq!(id, "s1");
+        let (method, params) = Call::ScheduleUpdate { id, draft }.rpc();
+        assert_eq!(method, "schedules.update");
+        assert_eq!(params["draft"]["prompt"], "Run the tests twice");
+        // A refused save names itself, form stays dirty.
+        st.apply_call(
+            &Call::ScheduleUpdate {
+                id: "s1".to_owned(),
+                draft: "{}".to_owned(),
+            },
+            Err("daemon away".to_owned()),
+        );
+        assert!(st.editor_dirty());
+        assert!(
+            st.schedule_editor
+                .as_ref()
+                .and_then(|e| e.error.as_deref())
+                .is_some_and(|error| error.contains("Couldn't save the schedule"))
+        );
+        // Reload on last_run: a list fold whose open row's
+        // last_run changed re-asks schedules.get; an
+        // unchanged fold does not.
+        st.discard_schedule_editor();
+        st.outbox.clear();
+        let mut row = st.schedules.last().cloned().expect("row");
+        st.apply_schedules_list(vec![row.clone()]);
+        assert!(
+            !st.outbox
+                .iter()
+                .any(|out| matches!(out, Out::Call(Call::ScheduleRuns(_)))),
+            "unchanged last_run does not reload"
+        );
+        let mut moved = created;
+        moved["last_run"] = serde_json::json!({"id": "r2", "outcome": "failed", "queued": false});
+        row.raw = moved.to_string();
+        row.last_run_key = last_run_key(&moved);
+        st.apply_schedules_list(vec![row]);
+        assert!(
+            st.outbox
+                .iter()
+                .any(|out| matches!(out, Out::Call(Call::ScheduleRuns(id)) if id == "s1")),
+            "changed last_run reloads past runs"
+        );
+        // Preset words + timing phrases (v1 format.ts).
+        assert_eq!(
+            timing_short(&serde_json::json!({"kind": "weekly", "days": [1], "time": "07:30"})),
+            "Mondays at 7:30 AM"
+        );
+        assert_eq!(days_caption(&[1, 2, 3, 4, 5]), "Every weekday");
+        assert_eq!(
+            preset_of(&serde_json::json!({"kind": "cron", "expr": "0 9 * * *"})),
+            "cron"
+        );
     }
 }
