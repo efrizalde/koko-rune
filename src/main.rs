@@ -6603,6 +6603,7 @@ mod tests {
             conn: daemon::Conn::Connected,
             ..State::default()
         };
+        state.settings.access_writes = true;
         state.settings.open_pair();
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
