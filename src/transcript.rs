@@ -68,7 +68,7 @@ static TERM: Icon = glyph(
 );
 
 /// One tool/work member inside a Worked fold.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ToolCall {
     /// Row label, e.g. "Edited src/orders.rs" / "Ran cargo test".
     pub label: String,
@@ -76,6 +76,14 @@ pub struct ToolCall {
     pub command: bool,
     /// Unified-diff body for edit rows, when the daemon sent one.
     pub diff: Option<String>,
+    /// Raw tool name as the daemon projected it ("Bash", "Grep").
+    pub name: String,
+    /// Raw tool input as JSON text (live-work naming reads it).
+    pub input: String,
+    /// Settled (v1 `complete`); false = still in flight.
+    pub complete: bool,
+    /// Settled in error (v1 `is_error`).
+    pub is_error: bool,
 }
 
 /// One conversation turn: user bubble + assistant body.
@@ -111,6 +119,15 @@ pub struct Turn {
     pub steered: bool,
     /// Latest plan/todo list this turn touched (#1590).
     pub plan: Vec<PlanStep>,
+    /// A segment is still streaming (assistant `complete:
+    /// false`); only the latest turn may paint it live
+    /// (v1 cf90a56).
+    pub running: bool,
+    /// Turn summary seen (v1 `end`); a resumed older segment
+    /// can lack it after a newer turn takes over.
+    pub end: bool,
+    /// Turn ended in error; never paints working indicators.
+    pub failed: bool,
 }
 
 /// One running-turn checklist step (#1590).
@@ -136,7 +153,8 @@ pub enum PlanStatus {
 /// Which seeded slice a scene paints (scroll framing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Slice {
-    /// Rich tail (rich-bottom refs): previous footer + 4 turns.
+    /// Rich tail (8e4c057 rich-bottom refs): previous card
+    /// tail + footer, then the last turn with its card.
     #[default]
     Tail,
     /// Rich head (rich-top refs): date, worked fold, markdown.
@@ -230,11 +248,19 @@ fn seed_tools() -> Vec<ToolCall> {
                 "-  await orders.update({ id: orderId }, { status: 'reserved' })\n+  await orders.update(\n+    { id: orderId, version: order.version },\n+    { status: 'reserved', version: order.version + 1 },\n+  )"
                     .to_owned(),
             ),
+            name: "Edit".to_owned(),
+            input: r#"{"file_path":"src/orders.ts"}"#.to_owned(),
+            complete: true,
+            ..ToolCall::default()
         },
         ToolCall {
             label: "Ran cargo test checkout".to_owned(),
             command: true,
             diff: None,
+            name: "Bash".to_owned(),
+            input: r#"{"command":"cargo test checkout"}"#.to_owned(),
+            complete: true,
+            ..ToolCall::default()
         },
     ]
 }
@@ -295,6 +321,7 @@ pub fn seed_checklist() -> Vec<Turn> {
         "9:58 AM",
         "9:59 AM",
     );
+    t.running = true;
     t.plan = [
         ("Reproduce the flaky checkout test", PlanStatus::Done),
         ("Trace the reservation / webhook race", PlanStatus::Done),
@@ -869,11 +896,18 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens) -> El {
     } else {
         &crate::CHEV_R
     };
+    // Settled without a summary (older segment, end marker
+    // missing): the summary names the fold, not "Working".
+    let head = if turn.worked.is_empty() {
+        work_summary(&turn.tools)
+    } else {
+        turn.worked.clone()
+    };
     let mut fold = col().key(format!("work-{idx}")).w_full().child(
         row()
             .key(format!("work-head-{idx}"))
             .role("button")
-            .label(turn.worked.clone())
+            .label(head.clone())
             .h(28.0)
             .items_center()
             .gap(8.0)
@@ -886,7 +920,7 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens) -> El {
             })
             .child(icon(&WRENCH, 13.0).color(t.dim(0.58)))
             .child(label(
-                &turn.worked,
+                &head,
                 14.0,
                 if turn.work_open { 600.0 } else { 400.0 },
                 if turn.work_open { t.text } else { t.dim(0.68) },
@@ -932,7 +966,7 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens) -> El {
 /// with the diff stats trailing; the dock column truncates.
 fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
     let header = rows.start == 0;
-    let wide = slice == Slice::Palette;
+    let wide = matches!(slice, Slice::Palette | Slice::Tail);
     // (wide name, dock-truncated name, adds, dels, generated)
     const FILES: [(&str, &str, &str, &str, bool); 4] = [
         ("src/payments/webhook.rs", "src/pa…", "+42", "−18", false),
@@ -964,7 +998,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
     if header {
         card = card.child(
             row()
-                .h(54.0)
+                .h(59.0)
                 .items_center()
                 .gap(8.0)
                 .pl(14.0)
@@ -992,12 +1026,25 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                         .fill(t.wash(0.06))
                         .child(label("Review", 13.0, 500.0, t.text)),
                 )
-                .child(icon(&crate::CHEV_R, 12.0).color(t.pack(0x0070_B8F3))),
+                .child(icon(&crate::CHEV_D, 12.0).color(t.dim(0.55))),
         );
+        card = card.child(el().h(1.0).w_full().fill(t.wash(0.07)));
     }
-    for (wide_name, narrow_name, adds, dels, generated) in &FILES[rows] {
+    let last = rows.end - 1;
+    for (at, (wide_name, narrow_name, adds, dels, generated)) in
+        FILES.iter().enumerate().take(rows.end).skip(rows.start)
+    {
+        if at > rows.start {
+            card = card.child(el().h(1.0).w_full().fill(t.wash(0.07)));
+        }
         let mut row_ = row()
-            .h(45.0)
+            .h(
+                if at == last || (at == rows.start && !header && slice == Slice::Tail) {
+                    45.0
+                } else {
+                    44.0
+                },
+            )
             .items_center()
             .gap(8.0)
             .pl(12.0)
@@ -1012,12 +1059,8 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                     .border(1.4, hue(0x00C9_6A45).alpha(0.8))
             });
         if wide {
-            row_ = row_.child(
-                label(wide_name, 13.5, 400.0, t.text)
-                    .grow(1.0)
-                    .shrink()
-                    .truncate(),
-            );
+            // Name + generated pill sit together; stats trail.
+            row_ = row_.child(label(wide_name, 13.5, 400.0, t.text).shrink().truncate());
             if *generated {
                 row_ = row_.child(
                     row()
@@ -1043,11 +1086,9 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             row_ = row_.child(label(narrow_name, 13.5, 400.0, t.text).w(62.0).truncate());
         }
         row_ = row_
+            .child(el().grow(1.0))
             .child(label(adds, 12.5, 500.0, t.green))
             .child(label(dels, 12.5, 500.0, t.red));
-        if !wide {
-            row_ = row_.child(el().grow(1.0));
-        }
         row_ = row_
             .child(icon(&FILE_ICON, 13.0).color(t.pack(0x00FC_D065)))
             .child(icon(&crate::PANEL_R, 14.0).color(t.pack(0x006C_B4EE)));
@@ -1114,7 +1155,36 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
         }
         col_el = col_el.child(bubble_row);
     }
-    if !turn.worked.is_empty() {
+    // Working indicators only on the latest turn (cf90a56):
+    // older segments settle into the fold even when their
+    // end marker is missing, never as live work.
+    let thread = if s
+        .thread_at(s.selected)
+        .is_some_and(|th| th.status == crate::Status::Running)
+    {
+        ThreadRun::Running
+    } else {
+        ThreadRun::Settled
+    };
+    if turn_is_live(&s.transcript, idx, thread) {
+        let live = live_work_label(turn).unwrap_or_else(|| "Thinking".to_owned());
+        col_el = col_el.child(el().h(14.0)).child(
+            row()
+                .key(format!("work-live-{idx}"))
+                .role("status")
+                .label(live.clone())
+                .h(28.0)
+                .items_center()
+                .gap(8.0)
+                .child(icon(&WRENCH, 13.0).color(t.dim(0.58)))
+                .child(
+                    label(&live, 14.0, 400.0, t.dim(0.68))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                ),
+        );
+    } else if !turn.worked.is_empty() || !turn.tools.is_empty() {
         col_el = col_el.child(el().h(14.0)).child(work_fold(turn, idx, t));
     }
     let blocks = parse_blocks(&turn.assistant);
@@ -1127,6 +1197,8 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     // 2 low in dock refs), so their pt/spacers stay.
     let body_pt = if turn.user.is_empty() {
         16.0
+    } else if s.slice == Slice::Tail {
+        45.0
     } else if s.slice == Slice::Palette {
         41.0
     } else if s.slice == Slice::Dock {
@@ -1140,13 +1212,24 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     }
     col_el = col_el.child(body);
     if turn.edited_card {
+        // Rich-bottom card top 371 (body ink 323, box ends
+        // 363); dock dividers sit at the ref 430/475/520/565
+        // with gap 5, palette keeps gap 9 behind its overlay.
+        let gap = match s.slice {
+            Slice::Tail => 8.0,
+            Slice::Dock => 5.0,
+            _ => 9.0,
+        };
         col_el = col_el
-            .child(el().h(14.0))
+            .child(el().h(gap))
             .child(edited_card(t, 0..4, s.slice));
     }
     if !turn.at.is_empty() {
         col_el = col_el
-            .child(el().h(if s.slice == Slice::Palette { 6.0 } else { 2.0 }))
+            .child(el().h(match s.slice {
+                Slice::Palette | Slice::Tail => 6.0,
+                _ => 2.0,
+            }))
             .child(footer(
                 &turn.at,
                 t,
@@ -1309,26 +1392,29 @@ pub fn view(s: &State, t: Tokens) -> El {
     let mut column = col().key("transcript-column").w(column_w);
     match s.slice {
         Slice::Tail => {
-            // b482d8f rich-bottom framing: the ship-column
-            // answer at the top (its user bubble scrolled off),
-            // then the last three turns whole.
-            column = column.child(el().h(18.0));
-            for (i, turn) in s.transcript.iter().enumerate().skip(1) {
-                if i > 1 {
-                    column = column.child(el().h(14.0));
-                }
-                // First tail turn: user bubble scrolled off.
-                let framed;
-                let turn = if i == 1 {
-                    framed = Turn {
-                        user: String::new(),
-                        ..turn.clone()
-                    };
-                    &framed
-                } else {
-                    turn
-                };
-                column = column.child(turn_el(turn, i, s, t));
+            // 8e4c057 rich-bottom framing (docs/refs-8e4c057.md):
+            // bottom-anchored tail — the previous turn's
+            // edited-files card rows 1..4 (top 59, rows 45,
+            // bottom 194), its 9:15 footer (ink 207), then the
+            // last turn whole (bubble 235, card 371..610,
+            // footer ink 623) with empty space to the composer.
+            // At b482d8f the same scene framed four plain turns;
+            // v1 now attaches the thread-diff card to the last
+            // turns, so the tail sits much lower.
+            column = column
+                .child(el().h(13.0))
+                .child(edited_card(t, 1..4, Slice::Tail))
+                .child(el().h(4.0))
+                .child(footer(
+                    "9:15 AM",
+                    t,
+                    "footer-tail-prev",
+                    FooterKind::Earlier,
+                ))
+                .child(el().h(16.0));
+            if let Some(turn) = s.transcript.last() {
+                let idx = s.transcript.len() - 1;
+                column = column.child(turn_el(turn, idx, s, t));
             }
         }
         Slice::Dock => {
@@ -1406,6 +1492,996 @@ pub fn view(s: &State, t: Tokens) -> El {
                 }),
         )
         .child(prompt_rail(t))
+}
+
+// ------------------------------------------------------------ live work
+//
+// v1 12f9ba8 transcript items, ported from the shared client
+// (`packages/koko-client/src/toolActivity.ts` + `workRun.ts`,
+// eb888ba) and the desktop turn rule (cf90a56). Only the
+// naming/selection slice the live row needs: kinds, verbs,
+// time/nice wrapper stripping, search glob/scope, and the
+// queued read/search yield. Settled summary phrases stay the
+// existing work fold's.
+
+/// Whether turn `idx` paints working indicators (cf90a56):
+/// only the latest turn, even when an older segment's end
+/// marker is missing after a newer turn took over. A long
+/// live turn can start before the loaded page, so its user
+/// message (and with it `running`) may be missing; the
+/// thread's status still says it is live.
+/// Thread-level run state feeding `turn_is_live`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadRun {
+    /// Thread status says a turn is running.
+    Running,
+    /// Thread is idle/settled.
+    Settled,
+}
+
+#[must_use]
+pub fn turn_is_live(turns: &[Turn], idx: usize, thread: ThreadRun) -> bool {
+    let Some(turn) = turns.get(idx) else {
+        return false;
+    };
+    !turn.failed
+        && idx + 1 == turns.len()
+        && (turn.running || (thread == ThreadRun::Running && !turn.end))
+}
+
+/// What kind of work a tool call is, for live naming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivityKind {
+    Read,
+    Search,
+    Command,
+    Edit,
+    Write,
+    Other,
+}
+
+/// One live-work line: present-tense verb + detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Activity {
+    kind: ActivityKind,
+    verb: &'static str,
+    detail: String,
+}
+
+impl Activity {
+    fn text(&self) -> String {
+        if self.detail.is_empty() {
+            self.verb.to_owned()
+        } else {
+            format!("{} {}", self.verb, self.detail)
+        }
+    }
+}
+
+fn normalized(value: &str) -> String {
+    value
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Tool name leaf: `mcp__fs__read_file` / `fs.read` -> normalized leaf.
+fn tool_leaf(name: &str) -> String {
+    let leaf = name
+        .rsplit(['_', '.', ':', '/'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(name);
+    // `read_file` splits to `file`; keep the joined form when
+    // the separator is a single underscore inside the name.
+    if name.contains("__") || name.contains(['.', ':', '/']) {
+        normalized(leaf)
+    } else {
+        normalized(name)
+    }
+}
+
+fn compact_text(value: &str) -> String {
+    let one_line = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() > 120 {
+        let cut: String = one_line.chars().take(119).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        one_line
+    }
+}
+
+fn compact_path(value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    if value == "." {
+        return "current directory".to_owned();
+    }
+    if value == ".." {
+        return "parent directory".to_owned();
+    }
+    let clean = value
+        .strip_prefix("file://")
+        .unwrap_or(value)
+        .trim_end_matches(['\\', '/']);
+    let parts: Vec<&str> = clean.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+    match parts.len() {
+        0 => clean.to_owned(),
+        1 | 2 => parts.join("/"),
+        _ => format!("…/{}", parts[parts.len() - 2..].join("/")),
+    }
+}
+
+fn basename(path: &str) -> &str {
+    let clean = path.trim_end_matches(['\\', '/']);
+    clean.rsplit(['\\', '/']).next().unwrap_or(clean)
+}
+
+/// A file's row name; every skill's file is `SKILL.md`, which
+/// names nothing, so it keeps its folder (workRun fileLabel).
+fn file_label(path: &str) -> String {
+    let name = basename(path);
+    if !name.eq_ignore_ascii_case("skill.md") {
+        return name.to_owned();
+    }
+    let parent = path
+        .trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .nth(1)
+        .unwrap_or("");
+    if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn input_string(input: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    // v1 inputRecords also unwraps nested record carriers;
+    // the daemon projection carries the input object itself.
+    let record = match input {
+        serde_json::Value::Object(_) => Some(input),
+        serde_json::Value::String(text) => {
+            // Parsed by caller into a Value when possible.
+            let _ = text;
+            None
+        }
+        _ => None,
+    }?;
+    keys.iter().find_map(|key| {
+        record
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn parse_input(input: &str) -> serde_json::Value {
+    serde_json::from_str(input).unwrap_or(serde_json::Value::Null)
+}
+
+// --- shell spans (quote-aware tokens with offsets) ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanKind {
+    Bare,
+    Single,
+    Double,
+    Ansi,
+}
+
+#[derive(Debug, Clone)]
+struct SpanPart {
+    kind: SpanKind,
+    raw: String,
+}
+
+#[derive(Debug, Clone)]
+struct ShellSpan {
+    start: usize,
+    end: usize,
+    parts: Vec<SpanPart>,
+    value: String,
+}
+
+fn unquote_part(part: &SpanPart) -> String {
+    match part.kind {
+        SpanKind::Single => part.raw.clone(),
+        SpanKind::Double => {
+            let mut out = String::new();
+            let mut chars = part.raw.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some(next @ ('$' | '"' | '\\' | '`')) => out.push(next),
+                        Some('\n') => {}
+                        Some(next) => {
+                            out.push('\\');
+                            out.push(next);
+                        }
+                        None => out.push('\\'),
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+        SpanKind::Ansi => part
+            .raw
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .replace("\\'", "'")
+            .replace("\\\\", "\\"),
+        SpanKind::Bare => {
+            let mut out = String::new();
+            let mut chars = part.raw.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Quote-aware tokens with byte offsets; `None` when a quote
+/// never closes (v1 shellSpans).
+fn shell_spans(value: &str) -> Option<Vec<ShellSpan>> {
+    let bytes = value.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut parts = Vec::new();
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'\'') {
+                let close = scan_quoted(value, i + 2, b'\'')?;
+                parts.push(SpanPart {
+                    kind: SpanKind::Ansi,
+                    raw: value[i + 2..close].to_owned(),
+                });
+                i = close + 1;
+            } else if bytes[i] == b'\'' {
+                let close = value[i + 1..].find('\'').map(|at| i + 1 + at)?;
+                parts.push(SpanPart {
+                    kind: SpanKind::Single,
+                    raw: value[i + 1..close].to_owned(),
+                });
+                i = close + 1;
+            } else if bytes[i] == b'"' {
+                let close = scan_quoted(value, i + 1, b'"')?;
+                parts.push(SpanPart {
+                    kind: SpanKind::Double,
+                    raw: value[i + 1..close].to_owned(),
+                });
+                i = close + 1;
+            } else {
+                let bare_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == b'\''
+                        || bytes[i] == b'"'
+                        || (bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'\''))
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                parts.push(SpanPart {
+                    kind: SpanKind::Bare,
+                    raw: value[bare_start..i].to_owned(),
+                });
+            }
+        }
+        let text = parts.iter().map(unquote_part).collect();
+        spans.push(ShellSpan {
+            start,
+            end: i.min(bytes.len()),
+            parts,
+            value: text,
+        });
+    }
+    Some(spans)
+}
+
+fn scan_quoted(value: &str, from: usize, quote: u8) -> Option<usize> {
+    let bytes = value.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn shell_tokens(value: &str) -> Vec<String> {
+    shell_spans(value).map_or_else(
+        || value.split_whitespace().map(str::to_owned).collect(),
+        |spans| spans.into_iter().map(|span| span.value).collect(),
+    )
+}
+
+fn executable(value: &str) -> String {
+    basename(value).to_ascii_lowercase()
+}
+
+/// Short-option cluster of a `-abc` token, or `None`.
+fn span_cluster(span: &ShellSpan) -> Option<String> {
+    let first = span.parts.first()?;
+    if first.kind != SpanKind::Bare || first.raw.starts_with("--") || !first.raw.starts_with('-') {
+        return None;
+    }
+    Some(first.raw[1..].to_owned())
+}
+
+/// What follows `bare_chars_used` chars of a token's bare head, unquoted.
+fn attached_after(span: &ShellSpan, bare_chars_used: usize) -> String {
+    let Some(first) = span.parts.first() else {
+        return String::new();
+    };
+    let rest = if first.raw.len() > bare_chars_used {
+        unquote_part(&SpanPart {
+            kind: SpanKind::Bare,
+            raw: first.raw[bare_chars_used..].to_owned(),
+        })
+    } else {
+        String::new()
+    };
+    rest + &span.parts[1..].iter().map(unquote_part).collect::<String>()
+}
+
+fn is_redirect_operator(raw: &str) -> bool {
+    let rest = raw.trim_start_matches(|c: char| c.is_ascii_digit());
+    matches!(rest, ">" | ">>" | "<" | "<<" | "<<-" | "&>" | "&>>")
+}
+
+fn is_redirect_attached(raw: &str) -> bool {
+    let rest = raw.trim_start_matches(|c: char| c.is_ascii_digit());
+    [">>", ">", "<<-", "<<", "<", "&>>", "&>", ">&", "<&"]
+        .iter()
+        .any(|op| rest.starts_with(op))
+}
+
+fn is_env_assignment(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    for c in chars {
+        if c == '=' {
+            return true;
+        }
+        if !c.is_ascii_alphanumeric() && c != '_' {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_signed_int(value: &str) -> bool {
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Offset where the program after a `time`/`nice` prefix
+/// starts, or `None` to keep today's label. Conservative:
+/// only the option shapes below are recognized, anything
+/// else bails whole (eb888ba wrapperProgramOffset).
+fn wrapper_program_offset(segment: &str) -> Option<usize> {
+    let spans = shell_spans(segment)?;
+    if spans.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let mut saw_wrapper = false;
+    while i < spans.len() {
+        let tool = executable(&spans[i].value);
+        if tool != "time" && tool != "nice" {
+            break;
+        }
+        saw_wrapper = true;
+        let mut j = i + 1;
+        let mut options_ended = false;
+        let mut program: Option<usize> = None;
+        while j < spans.len() {
+            let span = &spans[j];
+            let raw = &segment[span.start..span.end];
+            let value = &span.value;
+            if !options_ended && is_redirect_operator(raw) {
+                j += 2;
+                continue;
+            }
+            if !options_ended && is_redirect_attached(raw) && raw.len() > 1 {
+                j += 1;
+                continue;
+            }
+            if options_ended {
+                program = Some(j);
+                break;
+            }
+            if is_env_assignment(value) {
+                return None;
+            }
+            let quoted = raw.starts_with('\'') || raw.starts_with('"') || raw.starts_with("$'");
+            if quoted {
+                if value.starts_with(['-', '+']) {
+                    return None;
+                }
+                program = Some(j);
+                break;
+            }
+            if raw == "--" {
+                options_ended = true;
+                j += 1;
+                continue;
+            }
+            if tool == "nice" && is_signed_int(raw) && raw.starts_with(['+', '-']) {
+                j += 1;
+                continue;
+            }
+            if let Some(long) = raw.strip_prefix("--") {
+                let (name, attached) = match long.split_once('=') {
+                    Some((name, attached)) => (name, Some(attached)),
+                    None => (long, None),
+                };
+                let boolean_longs: &[&str] = if tool == "time" {
+                    &["portability", "verbose", "append"]
+                } else {
+                    &[]
+                };
+                let value_longs: &[&str] = if tool == "time" {
+                    &["format", "output"]
+                } else {
+                    &["adjustment"]
+                };
+                if boolean_longs.contains(&name) && attached.is_none() {
+                    j += 1;
+                    continue;
+                }
+                if value_longs.contains(&name) {
+                    let val = attached
+                        .map(str::to_owned)
+                        .or_else(|| spans.get(j + 1).map(|next| next.value.clone()))?;
+                    if val.is_empty() {
+                        return None;
+                    }
+                    if tool == "nice" && !is_signed_int(&val) {
+                        return None;
+                    }
+                    j += if attached.is_none() { 2 } else { 1 };
+                    continue;
+                }
+                return None;
+            }
+            if let Some(cluster) = span_cluster(span).filter(|cluster| !cluster.is_empty()) {
+                if tool == "nice" {
+                    if !cluster.starts_with('n') {
+                        return None;
+                    }
+                    let attached = attached_after(span, 2);
+                    let val = if attached.is_empty() {
+                        spans.get(j + 1).map(|next| next.value.clone())?
+                    } else {
+                        attached.clone()
+                    };
+                    if !is_signed_int(&val) {
+                        return None;
+                    }
+                    j += if attached.is_empty() { 2 } else { 1 };
+                    continue;
+                }
+                let mut consumed_next = false;
+                let mut ok = true;
+                for (k, letter) in cluster.char_indices() {
+                    if "pval".contains(letter) {
+                        continue;
+                    }
+                    if letter == 'f' || letter == 'o' {
+                        let attached = attached_after(span, k + 2);
+                        let val = if attached.is_empty() {
+                            spans.get(j + 1).map(|next| next.value.clone())
+                        } else {
+                            Some(attached.clone())
+                        };
+                        match val {
+                            Some(val) if !val.is_empty() => {
+                                consumed_next = attached.is_empty();
+                            }
+                            _ => ok = false,
+                        }
+                        break;
+                    }
+                    ok = false;
+                    break;
+                }
+                if !ok {
+                    return None;
+                }
+                j += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            if raw.starts_with(['-', '+']) {
+                return None;
+            }
+            program = Some(j);
+            break;
+        }
+        let program = program.filter(|at| *at < spans.len())?;
+        i = program;
+    }
+    saw_wrapper.then(|| spans[i].start)
+}
+
+/// A segment with its `time`/`nice` prefix removed, or itself.
+fn strip_wrapper(segment: &str) -> String {
+    let trimmed = segment.trim_start();
+    wrapper_program_offset(trimmed)
+        .map_or_else(|| segment.to_owned(), |offset| trimmed[offset..].to_owned())
+}
+
+/// Tokens naming the work: wrappers interleaved so either
+/// order works (`time sudo x`, `sudo time x`).
+fn meaningful_command_tokens(segment: &str) -> Vec<String> {
+    let mut rest = segment.trim().to_owned();
+    for _ in 0..8 {
+        if let Some(offset) = wrapper_program_offset(&rest) {
+            rest = rest[offset..].to_owned();
+            continue;
+        }
+        let Some(spans) = shell_spans(&rest) else {
+            break;
+        };
+        let tokens: Vec<String> = spans.iter().map(|span| span.value.clone()).collect();
+        let tool = executable(tokens.first().map_or("", String::as_str));
+        let drop = |rest: &str, spans: &[ShellSpan], count: usize| -> Option<String> {
+            if count >= spans.len() {
+                Some(String::new())
+            } else {
+                Some(rest[spans[count].start..].to_owned())
+            }
+        };
+        let next = if tool == "rtk" || tool == "sudo" {
+            drop(&rest, &spans, 1)
+        } else if tool == "command" {
+            // A `-v`/`-V` lookup names itself.
+            let lookup = tokens.get(1).is_some_and(|arg| {
+                arg.starts_with('-')
+                    && arg.len() > 1
+                    && arg[1..].chars().all(|c| "pvV".contains(c))
+                    && arg.contains(['v', 'V'])
+            });
+            if lookup {
+                break;
+            }
+            drop(&rest, &spans, 1)
+        } else if tool == "timeout" {
+            let duration = tokens.get(1).is_some_and(|arg| {
+                let digits = arg.trim_end_matches(['s', 'm', 'h', 'd']);
+                !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+            });
+            drop(&rest, &spans, if duration { 2 } else { 1 })
+        } else if tool == "env" {
+            let mut count = 1;
+            while tokens
+                .get(count)
+                .is_some_and(|arg| arg.starts_with('-') || is_env_assignment(arg))
+            {
+                count += 1;
+            }
+            drop(&rest, &spans, count)
+        } else {
+            break;
+        };
+        match next {
+            Some(next) if !next.is_empty() => rest = next,
+            _ => break,
+        }
+    }
+    shell_tokens(&rest)
+}
+
+fn positional_args(args: &[String]) -> Vec<String> {
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if is_redirect_operator(arg) {
+            i += 2;
+            continue;
+        }
+        if is_redirect_attached(arg) && arg.len() > 1 {
+            i += 1;
+            continue;
+        }
+        if !arg.is_empty() && !arg.starts_with('-') {
+            positional.push(arg.clone());
+        }
+        i += 1;
+    }
+    positional
+}
+
+/// First `-g`/`--glob` pattern in search args, with glob
+/// flags removed so their values are not operands.
+fn search_glob(args: &[String]) -> (Option<String>, Vec<String>) {
+    let mut rest = Vec::new();
+    let mut glob = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let value = if arg == "-g" || arg == "--glob" {
+            i += 1;
+            args.get(i).cloned()
+        } else if let Some(value) = arg.strip_prefix("--glob=") {
+            Some(value.to_owned())
+        } else if arg.starts_with("-g") && arg.len() > 2 {
+            Some(arg[2..].to_owned())
+        } else {
+            rest.push(arg.clone());
+            i += 1;
+            continue;
+        };
+        if glob.is_none()
+            && let Some(value) = value
+        {
+            let clean = value
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))
+                .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
+                .unwrap_or(&value);
+            if !clean.is_empty() && !clean.starts_with('!') {
+                glob = Some(clean.to_owned());
+            }
+        }
+        i += 1;
+    }
+    (glob, rest)
+}
+
+/// Shell segments split on `;`, `|`, `&&`, `||`, newline,
+/// outside quotes (heredoc bodies stay with their command).
+fn shell_segments(value: &str) -> Vec<String> {
+    let bytes = value.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match quote {
+            Some(b'\'') => {
+                if bytes[i] == b'\'' {
+                    quote = None;
+                }
+            }
+            Some(q) => {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                } else if bytes[i] == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                } else if bytes[i] == b'\'' || bytes[i] == b'"' {
+                    quote = Some(bytes[i]);
+                } else if bytes[i] == b';' || bytes[i] == b'\n' || bytes[i] == b'|' {
+                    let segment = value[start..i].trim();
+                    if !segment.is_empty() {
+                        segments.push(segment.to_owned());
+                    }
+                    if bytes[i] == b'|' && bytes.get(i + 1) == Some(&b'|') {
+                        i += 1;
+                    }
+                    start = i + 1;
+                } else if bytes[i] == b'&' && bytes.get(i + 1) == Some(&b'&') {
+                    let segment = value[start..i].trim();
+                    if !segment.is_empty() {
+                        segments.push(segment.to_owned());
+                    }
+                    i += 1;
+                    start = i + 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    let segment = value[start..].trim();
+    if !segment.is_empty() {
+        segments.push(segment.to_owned());
+    }
+    segments
+}
+
+fn search_detail(query: Option<&str>, path: &str) -> String {
+    match (query, path.is_empty()) {
+        (Some(query), false) => format!("for {query} in {path}"),
+        (Some(query), true) => format!("for {query}"),
+        (None, false) => format!("in {path}"),
+        (None, true) => String::new(),
+    }
+}
+
+/// Live line for a shell command (v1 commandLine, present tense).
+fn command_activity(raw_command: &str) -> Activity {
+    let segments = shell_segments(raw_command);
+    let segment = segments
+        .iter()
+        .find(|candidate| {
+            let tool = executable(
+                meaningful_command_tokens(candidate)
+                    .first()
+                    .map_or("", String::as_str),
+            );
+            tool != "cd" && tool != "pushd"
+        })
+        .cloned()
+        .unwrap_or_else(|| raw_command.to_owned());
+    let tokens = meaningful_command_tokens(&segment);
+    let tool = executable(tokens.first().map_or("", String::as_str));
+    let args: Vec<String> = tokens.iter().skip(1).cloned().collect();
+    let positional = positional_args(&args);
+    if ["cat", "nl", "head", "tail", "sed", "less", "more"].contains(&tool.as_str()) {
+        let detail = positional
+            .last()
+            .map(|path| compact_path(path))
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| "a file".to_owned());
+        return Activity {
+            kind: ActivityKind::Read,
+            verb: "Reading",
+            detail,
+        };
+    }
+    if ["rg", "grep", "ag", "ack"].contains(&tool.as_str()) {
+        let (glob, rest) = search_glob(&args);
+        let operands = positional_args(&rest);
+        let query = operands.first().map(String::as_str);
+        let path = if operands.len() > 1 {
+            compact_path(operands.last().map_or("", String::as_str))
+        } else {
+            glob.unwrap_or_default()
+        };
+        return Activity {
+            kind: ActivityKind::Search,
+            verb: "Searching",
+            detail: search_detail(query, &path),
+        };
+    }
+    if tool == "find" || tool == "fd" {
+        let name_at = args
+            .iter()
+            .position(|arg| arg == "-name" || arg == "-iname");
+        let query = name_at
+            .and_then(|at| args.get(at + 1))
+            .map(String::as_str)
+            .or_else(|| {
+                if tool == "fd" {
+                    positional.first().map(String::as_str)
+                } else {
+                    None
+                }
+            });
+        let path = compact_path(if tool == "find" {
+            positional.first().map_or("", String::as_str)
+        } else {
+            positional.get(1).map_or("", String::as_str)
+        });
+        return Activity {
+            kind: ActivityKind::Search,
+            verb: "Searching",
+            detail: search_detail(query, &path),
+        };
+    }
+    if tool == "ls" {
+        let detail = positional
+            .last()
+            .map(|path| compact_path(path))
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| "current directory".to_owned());
+        return Activity {
+            kind: ActivityKind::Other,
+            verb: "Listing",
+            detail,
+        };
+    }
+    if tool == "git" {
+        let (verb, detail) = match args.first().map(String::as_str) {
+            Some("status") => ("Checking", "repository status"),
+            Some("diff") => ("Reviewing", "changes"),
+            Some("log" | "show") => ("Reading", "Git history"),
+            _ => ("", ""),
+        };
+        if !verb.is_empty() {
+            return Activity {
+                kind: ActivityKind::Read,
+                verb,
+                detail: detail.to_owned(),
+            };
+        }
+    }
+    Activity {
+        kind: ActivityKind::Command,
+        verb: "Running",
+        detail: compact_text(&strip_wrapper(&segment)),
+    }
+}
+
+/// Live line for one tool call (v1 toolLine, present tense,
+/// the kinds the live row names; the rest keep their label).
+fn tool_activity(call: &ToolCall) -> Activity {
+    let input = parse_input(&call.input);
+    let tool = normalized(&call.name);
+    let leaf = tool_leaf(&call.name);
+    let matches = |set: &[&str]| set.contains(&tool.as_str()) || set.contains(&leaf.as_str());
+    if (matches(&[
+        "bash",
+        "shell",
+        "execute",
+        "exec",
+        "run",
+        "command",
+        "commandexecution",
+    ]) || leaf == "execcommand")
+        && let Some(command) = input_string(&input, &["command", "cmd"])
+    {
+        return command_activity(&command);
+    }
+    if matches(&["read", "readfile", "viewfile", "openfile"])
+        || leaf.starts_with("read")
+        || leaf.starts_with("getfile")
+        || leaf.starts_with("viewfile")
+    {
+        let path = input_string(&input, &["file_path", "filePath", "path"]).unwrap_or_default();
+        return Activity {
+            kind: ActivityKind::Read,
+            verb: "Reading",
+            detail: if path.is_empty() {
+                call.label.clone()
+            } else {
+                file_label(&path)
+            },
+        };
+    }
+    if matches(&["grep", "glob", "search", "ripgrep", "find", "findfiles"])
+        || leaf.starts_with("search")
+        || leaf.starts_with("find")
+    {
+        let query = input_string(&input, &["pattern", "query"]);
+        // A folder wins over the file pattern; with no folder
+        // the pattern names the scope (eb888ba).
+        let path = input_string(&input, &["path", "directory", "cwd"])
+            .map(|path| compact_path(&path))
+            .filter(|path| !path.is_empty())
+            .or_else(|| input_string(&input, &["glob", "include"]))
+            .unwrap_or_default();
+        let scope = if path.contains('*') {
+            path
+        } else {
+            basename(&path).to_owned()
+        };
+        return Activity {
+            kind: ActivityKind::Search,
+            verb: "Searching",
+            detail: search_detail(query.as_deref(), &scope),
+        };
+    }
+    if matches(&["websearch", "searchweb", "webrun"]) {
+        let query = input_string(&input, &["query", "pattern"]);
+        return Activity {
+            kind: ActivityKind::Search,
+            verb: "Searching",
+            detail: query.map_or_else(
+                || "the web".to_owned(),
+                |query| format!("the web for {query}"),
+            ),
+        };
+    }
+    if matches(&["write", "writefile", "createfile"]) || leaf.starts_with("write") {
+        let path = input_string(&input, &["file_path", "filePath", "path"]).unwrap_or_default();
+        return Activity {
+            kind: ActivityKind::Write,
+            verb: "Writing",
+            detail: if path.is_empty() {
+                call.label.clone()
+            } else {
+                file_label(&path)
+            },
+        };
+    }
+    if matches(&[
+        "edit",
+        "editfile",
+        "multiedit",
+        "applypatch",
+        "strreplaceeditor",
+        "patch",
+        "filechange",
+    ]) || leaf.starts_with("edit")
+        || leaf.starts_with("applypatch")
+    {
+        let path = input_string(&input, &["file_path", "filePath", "path"]).unwrap_or_default();
+        return Activity {
+            kind: ActivityKind::Edit,
+            verb: "Editing",
+            detail: if path.is_empty() {
+                call.label.clone()
+            } else {
+                file_label(&path)
+            },
+        };
+    }
+    if matches(&[
+        "todowrite",
+        "todo",
+        "plan",
+        "updateplan",
+        "taskcreate",
+        "taskupdate",
+    ]) {
+        return Activity {
+            kind: ActivityKind::Other,
+            verb: "Updating the plan",
+            detail: String::new(),
+        };
+    }
+    Activity {
+        kind: ActivityKind::Other,
+        verb: "Using",
+        detail: if call.name.is_empty() {
+            call.label.clone()
+        } else {
+            call.name.clone()
+        },
+    }
+}
+
+/// The live tail naming the running work (eb888ba): the
+/// newest call in flight, except a queued read/search gives
+/// way to other work in flight so a slow command is named
+/// while it runs. `None` when nothing is in flight.
+#[must_use]
+pub fn live_work_label(turn: &Turn) -> Option<String> {
+    let newest = turn.tools.iter().rev().find(|call| !call.complete)?;
+    let mut call = newest;
+    let kind = tool_activity(call).kind;
+    if matches!(kind, ActivityKind::Read | ActivityKind::Search) {
+        for other in turn.tools.iter().rev() {
+            if other.complete || std::ptr::eq(other, newest) {
+                continue;
+            }
+            let other_kind = tool_activity(other).kind;
+            if !matches!(other_kind, ActivityKind::Read | ActivityKind::Search) {
+                call = other;
+                break;
+            }
+        }
+    }
+    Some(tool_activity(call).text())
 }
 
 // ------------------------------------------------------------ daemon fold
@@ -1512,12 +2588,35 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                                         .get("diff")
                                         .and_then(serde_json::Value::as_str)
                                         .map(str::to_owned),
+                                    name: part
+                                        .get("name")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    input: part
+                                        .get("input")
+                                        .map(serde_json::Value::to_string)
+                                        .unwrap_or_default(),
+                                    complete: part
+                                        .get("complete")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(true),
+                                    is_error: part
+                                        .get("is_error")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(false),
                                 });
                             }
                             _ => {}
                         }
                     }
                 }
+                // Segment still streaming = running; only the
+                // latest turn paints it live (cf90a56).
+                turn.running = entry
+                    .get("complete")
+                    .and_then(serde_json::Value::as_bool)
+                    .is_some_and(|complete| !complete);
                 turn.at = at;
             }
             Some("tool_call") => {
@@ -1543,19 +2642,36 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                     label: name.to_owned(),
                     command: matches!(name, "Bash" | "bash" | "exec" | "shell"),
                     diff: None,
+                    name: name.to_owned(),
+                    input: call
+                        .get("input")
+                        .map(serde_json::Value::to_string)
+                        .unwrap_or_default(),
+                    complete: entry
+                        .get("complete")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true),
+                    is_error: entry
+                        .get("is_error")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
                 });
             }
             Some("turn_summary") => {
-                if let Some(turn) = turns.last_mut()
-                    && !turn.tools.is_empty()
-                {
-                    let secs = entry
-                        .get("duration_ms")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0)
-                        / 1000;
-                    turn.worked = format!("Worked for {secs}s");
-                    turn.work_summary = work_summary(&turn.tools);
+                if let Some(turn) = turns.last_mut() {
+                    turn.end = true;
+                    turn.running = false;
+                    turn.failed = entry.get("stop_reason").and_then(serde_json::Value::as_str)
+                        == Some("error");
+                    if !turn.tools.is_empty() {
+                        let secs = entry
+                            .get("duration_ms")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0)
+                            / 1000;
+                        turn.worked = format!("Worked for {secs}s");
+                        turn.work_summary = work_summary(&turn.tools);
+                    }
                 }
             }
             _ => {}
@@ -1692,6 +2808,228 @@ mod tests {
             .iter_mut()
             .for_each(|x| x.status = PlanStatus::Pending);
         assert!(active_plan(&seed).is_none());
+    }
+
+    fn live_call(name: &str, input: serde_json::Value) -> ToolCall {
+        ToolCall {
+            label: name.to_owned(),
+            name: name.to_owned(),
+            input: input.to_string(),
+            complete: false,
+            ..ToolCall::default()
+        }
+    }
+
+    fn live_label(calls: Vec<ToolCall>) -> Option<String> {
+        live_work_label(&Turn {
+            tools: calls,
+            ..Turn::default()
+        })
+    }
+
+    #[test]
+    fn wrapped_commands_name_the_wrapped_program() {
+        // v1 eb888ba cases.
+        for command in [
+            "time bun test",
+            "time -p bun test",
+            "time --verbose bun test",
+            "time -f '%e seconds' bun test",
+            "time --format=%e bun test",
+            "time -o timing.txt bun test",
+            "time >timing.txt bun test",
+            "time 2> timing.txt bun test",
+            "/usr/bin/time bun test",
+            "nice bun test",
+            "nice -n 5 bun test",
+            "nice -n5 bun test",
+            "nice --adjustment=-5 bun test",
+            "nice -5 bun test",
+            "time nice -n 5 bun test",
+            "nice time -p bun test",
+        ] {
+            assert_eq!(
+                live_label(vec![live_call("Bash", json!({"command": command}))]),
+                Some("Running bun test".to_owned()),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            live_label(vec![live_call(
+                "Bash",
+                json!({"command": "time sudo bun test"})
+            )]),
+            Some("Running sudo bun test".to_owned())
+        );
+        // Kind follows the program: a timed read/search is one.
+        assert_eq!(
+            live_label(vec![live_call(
+                "Bash",
+                json!({"command": "time cat src/a.ts"})
+            )]),
+            Some("Reading src/a.ts".to_owned())
+        );
+        assert_eq!(
+            live_label(vec![live_call(
+                "Bash",
+                json!({"command": "sudo time cat src/a.ts"})
+            )]),
+            Some("Reading src/a.ts".to_owned())
+        );
+        assert_eq!(
+            live_label(vec![live_call(
+                "Bash",
+                json!({"command": "time git status"})
+            )]),
+            Some("Checking repository status".to_owned())
+        );
+    }
+
+    #[test]
+    fn unrecognized_wrapper_keeps_todays_label() {
+        for command in [
+            "time",
+            "time -p",
+            "time --bogus bun test",
+            "time -f",
+            "time FOO=bar bun test",
+            "nice",
+            "nice -n soon bun test",
+            "nice --bogus bun test",
+            "time nice --bogus bun test",
+        ] {
+            assert_eq!(
+                live_label(vec![live_call("Bash", json!({"command": command}))]),
+                Some(format!("Running {command}")),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_pattern_names_scope_without_folder() {
+        assert_eq!(
+            live_label(vec![live_call(
+                "Grep",
+                json!({"pattern": "useFresh", "glob": "**/*.ts"})
+            )]),
+            Some("Searching for useFresh in **/*.ts".to_owned())
+        );
+        assert_eq!(
+            live_label(vec![live_call(
+                "grep",
+                json!({"pattern": "useFresh", "include": "*.ts"})
+            )]),
+            Some("Searching for useFresh in *.ts".to_owned())
+        );
+        // A folder wins over the pattern.
+        assert_eq!(
+            live_label(vec![live_call(
+                "Grep",
+                json!({"pattern": "useFresh", "path": "src", "glob": "*.ts"})
+            )]),
+            Some("Searching for useFresh in src".to_owned())
+        );
+        for command in [
+            "rg -g '*.ts' useFresh",
+            "rg -g'*.ts' useFresh",
+            "rg --glob '*.ts' useFresh",
+            "rg --glob=*.ts useFresh",
+        ] {
+            assert_eq!(
+                live_label(vec![live_call("Bash", json!({"command": command}))]),
+                Some("Searching for useFresh in *.ts".to_owned()),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            live_label(vec![live_call(
+                "Bash",
+                json!({"command": "rg -g '*.ts' useFresh src"})
+            )]),
+            Some("Searching for useFresh in src".to_owned())
+        );
+        assert_eq!(
+            live_label(vec![live_call("Bash", json!({"command": "rg useFresh"}))]),
+            Some("Searching for useFresh".to_owned())
+        );
+    }
+
+    #[test]
+    fn queued_read_or_search_gives_way_to_other_work() {
+        let bash = || live_call("Bash", json!({"command": "bun test"}));
+        let read = || live_call("Read", json!({"file_path": "/w/a.ts"}));
+        let grep = || live_call("Grep", json!({"pattern": "x"}));
+        assert_eq!(
+            live_label(vec![bash(), read()]),
+            Some("Running bun test".to_owned())
+        );
+        assert_eq!(
+            live_label(vec![bash(), grep()]),
+            Some("Running bun test".to_owned())
+        );
+        assert_eq!(live_label(vec![read()]), Some("Reading a.ts".to_owned()));
+        assert_eq!(live_label(vec![grep()]), Some("Searching for x".to_owned()));
+        assert_eq!(
+            live_label(vec![read(), grep()]),
+            Some("Searching for x".to_owned())
+        );
+        assert_eq!(
+            live_label(vec![
+                live_call("Edit", json!({"file_path": "/w/a.ts"})),
+                live_call("Read", json!({"file_path": "/w/b.ts"})),
+                grep(),
+            ]),
+            Some("Editing a.ts".to_owned())
+        );
+        // Settled work is not in flight.
+        let mut settled = bash();
+        settled.complete = true;
+        assert_eq!(
+            live_label(vec![settled, read()]),
+            Some("Reading a.ts".to_owned())
+        );
+        assert_eq!(live_label(vec![]), None);
+    }
+
+    #[test]
+    fn working_indicators_only_on_latest_turn() {
+        // Older segment missing its end marker settles (cf90a56).
+        let turns = fold_entries(&[
+            json!({"role":"user","message":{"parts":[{"type":"text","text":"one"}]}}),
+            json!({"role":"assistant","text":"working","complete":false}),
+            json!({"role":"tool_call","complete":false,
+                   "call":{"name":"Bash","input":{"command":"bun test"}}}),
+            json!({"role":"user","message":{"parts":[{"type":"text","text":"two"}]}}),
+            json!({"role":"assistant","text":"done","complete":true}),
+            json!({"role":"turn_summary","stop_reason":"completed","duration_ms":1000}),
+        ]);
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].running && !turns[0].end);
+        assert!(
+            !turn_is_live(&turns, 0, ThreadRun::Running),
+            "older turn settles"
+        );
+        assert!(
+            !turn_is_live(&turns, 1, ThreadRun::Running),
+            "ended latest turn"
+        );
+        // Latest turn live via segment or thread status.
+        let mut live = turns;
+        live[1].end = false;
+        live[1].running = true;
+        assert!(turn_is_live(&live, 1, ThreadRun::Settled));
+        live[1].running = false;
+        assert!(
+            turn_is_live(&live, 1, ThreadRun::Running),
+            "thread status names it"
+        );
+        assert!(!turn_is_live(&live, 1, ThreadRun::Settled));
+        live[1].failed = true;
+        assert!(
+            !turn_is_live(&live, 1, ThreadRun::Running),
+            "failed never works"
+        );
     }
 
     #[test]
