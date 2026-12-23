@@ -3281,6 +3281,12 @@ fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
 /// true when consumed. ⌘ is Ctrl off macOS (Rune
 /// `Key::Command`, as v1 `platform/keys.ts`).
 pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    if ev.key == Key::Escape && s.settings.open && !s.settings.tools_query.text.is_empty() {
+        // Tools search (v1 43caa04): Escape clears a typed
+        // query; the field x is the other clear control.
+        s.settings.tools_query = rune::TextEdit::default();
+        return true;
+    }
     if ev.key == Key::Escape && s.edit_menu.is_some() {
         // Dismiss the in-window field edit menu (v1 menus
         // close on Escape); native menus never reach here.

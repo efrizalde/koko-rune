@@ -1172,6 +1172,9 @@ pub struct Settings {
     pub tools_busy: String,
     pub tools_sheet: Option<ToolSheet>,
     pub tools_edits: Vec<TextEdit>,
+    /// Tools page search (v1 43caa04 `query`): filters
+    /// saved + found servers; Escape / the field x clear.
+    pub tools_query: TextEdit,
     /// Poll deadlines (frame clock seconds) for the
     /// devices (5s) / exposure (10s) re-reads.
     pub devices_due: f64,
@@ -1274,6 +1277,7 @@ impl Default for Settings {
             tools_busy: String::new(),
             tools_sheet: None,
             tools_edits: Vec::new(),
+            tools_query: TextEdit::default(),
             devices_due: 0.0,
             exposure_due: 0.0,
             schedules: seed_schedules(),
@@ -5771,10 +5775,7 @@ fn provider_display_name(kind: &str) -> &str {
 /// Servers that need the person first (v1 serverOrder).
 fn mcp_order(servers: &[McpEntry]) -> Vec<McpEntry> {
     let rank = |entry: &McpEntry| {
-        if entry.state == "needs_sign_in"
-            || !entry.missing_secrets.is_empty()
-            || !entry.missing_variables.is_empty()
-        {
+        if mcp_needs_attention(entry) && entry.state != "failed" {
             0
         } else if entry.state == "failed" {
             1
@@ -5789,6 +5790,62 @@ fn mcp_order(servers: &[McpEntry]) -> Vec<McpEntry> {
             .then_with(|| a.server.name.cmp(&b.server.name))
     });
     rows
+}
+
+/// A saved server the person has to act on: a missing
+/// value, a refused sign-in, or a failed start (v1
+/// `needsAttention`, 43caa04).
+fn mcp_needs_attention(entry: &McpEntry) -> bool {
+    entry.state == "needs_sign_in"
+        || entry.state == "failed"
+        || !entry.missing_secrets.is_empty()
+        || !entry.missing_variables.is_empty()
+}
+
+/// Whether a server matches the Tools search: its name,
+/// its address or command, or the agent it was found in
+/// (v1 `serverMatches`, 43caa04).
+fn mcp_server_matches(server: &McpServer, query: &str, source: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    [server.name.as_str(), &mcp_transport_summary(server), source]
+        .iter()
+        .any(|field| field.to_lowercase().contains(&needle))
+}
+
+/// The Tools page under a search (v1 `filterTools`,
+/// 43caa04): kept saved + found rows, and how many hidden
+/// saved servers need the person, so a filtered page
+/// never reads as all clear.
+fn filter_tools(
+    servers: &[McpEntry],
+    found: &[McpFound],
+    query: &str,
+) -> (Vec<McpEntry>, Vec<McpFound>, usize) {
+    let kept: Vec<McpEntry> = servers
+        .iter()
+        .filter(|entry| mcp_server_matches(&entry.server, query, ""))
+        .cloned()
+        .collect();
+    let hidden_attention = servers
+        .iter()
+        .filter(|entry| {
+            mcp_needs_attention(entry)
+                && !kept
+                    .iter()
+                    .any(|kept| kept.server.name == entry.server.name)
+        })
+        .count();
+    let kept_found = found
+        .iter()
+        .filter(|entry| {
+            mcp_server_matches(&entry.server, query, provider_display_name(&entry.harness))
+        })
+        .cloned()
+        .collect();
+    (kept, kept_found, hidden_attention)
 }
 
 /// (line, tone, fix) — v1 serverStatus, 12f9ba8 copy.
@@ -7309,17 +7366,111 @@ fn pair_dialog(s: &State, t: Tokens) -> El {
         .absolute(0.0, 0.0)
 }
 
-/// Tools pane (v1 settings/Tools.tsx at 12f9ba8): gateway
-/// switch, server rows that open their sheet on press
-/// (switch + one fix outside the press area), found rows
-/// that open the prefilled sheet switched off.
+/// Tools pane (v1 settings/Tools.tsx at 141fec4): search
+/// field + Add server on top (43caa04; the field x is the
+/// one clear control, ae5ecc4), gateway switch, server
+/// rows that open their sheet on press (switch + one fix
+/// outside the press area), found rows that open the
+/// prefilled sheet switched off. A search hides sections
+/// with no matches and notes hidden servers that need
+/// attention.
 fn tools_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     let view = st.tools.as_ref();
     let gateway_on = view.is_some_and(|view| view.enabled);
     let busy = !st.tools_busy.is_empty();
     let gateway_disabled = view.is_none() || st.tools_busy == "gateway";
-    let mut out = vec![section(
+    let full = view.is_some_and(|view| view.servers.len() >= view.max_servers);
+    let add_disabled = view.is_none() || full;
+    let query = st.tools_query.text.clone();
+    let searching = !query.trim().is_empty();
+    let ordered = view.map_or_else(Vec::new, |view| mcp_order(&view.servers));
+    let newly: Vec<McpFound> = st.tools_found.as_ref().map_or_else(Vec::new, |found| {
+        found.iter().filter(|entry| !entry.added).cloned().collect()
+    });
+    let (kept_servers, kept_found, hidden_attention) = filter_tools(&ordered, &newly, &query);
+    let nothing_matches = searching
+        && view.is_some()
+        && st.tools_found.is_some()
+        && kept_servers.is_empty()
+        && kept_found.is_empty();
+    // Search + Add server (v1 PageBlock, gap 8, pb 24).
+    let mut search_field = row()
+        .key("tools-search")
+        .grow(1.0)
+        .shrink()
+        .h(28.0)
+        .items_center()
+        .gap(6.0)
+        .pl(8.0)
+        .pr(6.0)
+        .radius(8.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+        .child(icon(&SEARCH, 14.0).color(t.dim(0.62)))
+        .child(
+            text_input(&st.tools_query, font(13.5, 400.0))
+                .key("tools-search-input")
+                .label("Search servers")
+                .color(t.text)
+                .placeholder("Search servers".to_owned(), t.dim(0.5))
+                .on_edit(|s: &mut State| &mut s.settings.tools_query)
+                .grow(1.0)
+                .shrink(),
+        );
+    if !query.is_empty() {
+        search_field = search_field.child(
+            el().key("tools-search-clear")
+                .role("button")
+                .label("Clear search")
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .center()
+                .fill(t.wash(0.12))
+                .hover(t.wash(0.2))
+                .on_press(|s: &mut State| s.settings.tools_query = TextEdit::default())
+                .child(label(
+                    "\u{00d7}",
+                    10.0,
+                    400.0,
+                    if t.dark {
+                        hue(0x0018_1818)
+                    } else {
+                        Color::WHITE
+                    },
+                )),
+        );
+    }
+    let mut search_block = col().key("tools-search-block").gap(8.0).pb(24.0).child(
+        row().items_center().gap(10.0).child(search_field).child(
+            button("tools-add-server", "Add server", t, move |s: &mut State| {
+                if !add_disabled {
+                    s.settings.open_tool_sheet(None, None);
+                }
+            })
+            .opacity(if add_disabled { 0.5 } else { 1.0 }),
+        ),
+    );
+    if searching && hidden_attention > 0 {
+        search_block = search_block.child(
+            label(
+                &format!(
+                    "{hidden_attention} hidden {} attention.",
+                    if hidden_attention == 1 {
+                        "server needs"
+                    } else {
+                        "servers need"
+                    }
+                ),
+                13.0,
+                400.0,
+                hue(0x00B4_5309),
+            )
+            .key("tools-hidden-attention")
+            .font(font(13.0, 400.0).lh(19.5)),
+        );
+    }
+    let mut out = vec![search_block];
+    out.push(section(
         "MCP gateway",
         vec![setting_row(
             "Offer these servers to agents",
@@ -7341,135 +7492,139 @@ fn tools_pane(s: &State, t: Tokens) -> Vec<El> {
             t,
         )],
         t,
-    )];
-    let full = view.is_some_and(|view| view.servers.len() >= view.max_servers);
-    let add_disabled = view.is_none() || full;
-    let mut rows = Vec::new();
-    if let Some(error) = &st.tools_error {
-        rows.push(
-            label(
-                &format!("Couldn't read the MCP gateway. {error}"),
-                14.0,
-                400.0,
-                t.red,
-            )
-            .px(18.0)
-            .py(16.0)
-            .wrap(),
-        );
-    }
-    match view {
-        None => {
-            if st.tools_error.is_none() {
-                rows.push(setting_row(
-                    "",
-                    "Reading the servers…",
-                    el().size(0.0, 0.0),
-                    t,
-                ));
-            }
-        }
-        Some(view) if view.servers.is_empty() => {
-            rows.push(setting_row(
-                "No servers yet",
-                "Add a server by the command that starts it, or by its web address.",
-                el().size(0.0, 0.0),
-                t,
-            ));
-        }
-        Some(view) => {
-            for entry in mcp_order(&view.servers) {
-                rows.push(mcp_server_row(s, &entry, gateway_on.into(), busy.into(), t));
-            }
-            if full {
-                rows.push(setting_row(
-                    "",
-                    &format!(
-                        "This machine has {} servers, the most it keeps. Remove one to add another.",
-                        view.max_servers
-                    ),
-                    el().size(0.0, 0.0),
-                    t,
-                ));
-            }
-        }
-    }
-    out.push(section_trailing(
-        "Servers",
-        Some(
-            button("tools-add-server", "Add server", t, move |s: &mut State| {
-                if !add_disabled {
-                    s.settings.open_tool_sheet(None, None);
-                }
-            })
-            .opacity(if add_disabled { 0.5 } else { 1.0 }),
-        ),
-        rows,
-        t,
     ));
-    // Found in agents' settings.
-    let mut found_rows = Vec::new();
-    if let Some(error) = &st.tools_found_error {
-        found_rows.push(
-            label(
-                &format!("Couldn't read your agents’ MCP settings. {error}"),
-                14.0,
-                400.0,
-                t.red,
-            )
-            .px(18.0)
-            .py(16.0)
-            .wrap(),
+    // Servers: hidden under a search with no saved match,
+    // unless the view has not landed or an error paints.
+    if !searching || !kept_servers.is_empty() || view.is_none() || st.tools_error.is_some() {
+        let mut rows = Vec::new();
+        if let Some(error) = &st.tools_error {
+            rows.push(
+                label(
+                    &format!("Couldn't read the MCP gateway. {error}"),
+                    14.0,
+                    400.0,
+                    t.red,
+                )
+                .px(18.0)
+                .py(16.0)
+                .wrap(),
+            );
+        }
+        match view {
+            None => {
+                if st.tools_error.is_none() {
+                    rows.push(setting_row(
+                        "",
+                        "Reading the servers…",
+                        el().size(0.0, 0.0),
+                        t,
+                    ));
+                }
+            }
+            Some(view) if view.servers.is_empty() => {
+                rows.push(setting_row(
+                    "No servers yet",
+                    "Add a server by the command that starts it, or by its web address.",
+                    el().size(0.0, 0.0),
+                    t,
+                ));
+            }
+            Some(view) => {
+                for entry in &kept_servers {
+                    rows.push(mcp_server_row(s, entry, gateway_on.into(), busy.into(), t));
+                }
+                if full && !searching {
+                    rows.push(setting_row(
+                        "",
+                        &format!(
+                            "This machine has {} servers, the most it keeps. Remove one to add another.",
+                            view.max_servers
+                        ),
+                        el().size(0.0, 0.0),
+                        t,
+                    ));
+                }
+            }
+        }
+        out.push(section("Servers", rows, t));
+    }
+    // Found in agents' settings: same hiding rule.
+    if !searching || !kept_found.is_empty() || st.tools_found.is_none() {
+        let mut found_rows = Vec::new();
+        if let Some(error) = &st.tools_found_error {
+            found_rows.push(
+                label(
+                    &format!("Couldn't read your agents’ MCP settings. {error}"),
+                    14.0,
+                    400.0,
+                    t.red,
+                )
+                .px(18.0)
+                .py(16.0)
+                .wrap(),
+            );
+        }
+        match &st.tools_found {
+            None => {
+                if st.tools_found_error.is_none() {
+                    found_rows.push(setting_row(
+                        "",
+                        "Reading your agents’ settings…",
+                        el().size(0.0, 0.0),
+                        t,
+                    ));
+                }
+            }
+            Some(_) => {
+                if newly.is_empty() {
+                    found_rows.push(setting_row(
+                        "Nothing new",
+                        "Servers named in Claude Code, Codex, OpenCode, Omp or Pi settings show up here. Koko reads those files and changes nothing in them.",
+                        el().size(0.0, 0.0),
+                        t,
+                    ));
+                }
+                for entry in &kept_found {
+                    let found = entry.clone();
+                    let press_disabled = view.is_none() || full || busy;
+                    found_rows.push(mcp_press_row(
+                        &format!("tools-found-open-{}-{}", entry.harness, entry.name),
+                        &format!("Add {}", entry.name),
+                        &entry.name,
+                        &format!(
+                            "{} · {}",
+                            provider_display_name(&entry.harness),
+                            mcp_transport_summary(&entry.server)
+                        ),
+                        "normal",
+                        None,
+                        press_disabled.into(),
+                        el().size(0.0, 0.0),
+                        move |s: &mut State| {
+                            if !press_disabled {
+                                s.settings.open_tool_sheet(None, Some(&found));
+                            }
+                        },
+                        t,
+                    ));
+                }
+            }
+        }
+        out.push(section("Found in your agents’ settings", found_rows, t));
+    }
+    if nothing_matches {
+        out.push(
+            col().key("tools-no-matches").pb(30.0).child(
+                label(
+                    &format!("No servers match “{}”.", query.trim()),
+                    14.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .font(font(14.0, 400.0).lh(21.7)),
+            ),
         );
     }
-    match &st.tools_found {
-        None => {
-            if st.tools_found_error.is_none() {
-                found_rows.push(setting_row(
-                    "",
-                    "Reading your agents’ settings…",
-                    el().size(0.0, 0.0),
-                    t,
-                ));
-            }
-        }
-        Some(found) => {
-            let newly: Vec<&McpFound> = found.iter().filter(|entry| !entry.added).collect();
-            if newly.is_empty() {
-                found_rows.push(setting_row(
-                    "Nothing new",
-                    "Servers named in Claude Code, Codex, OpenCode, Omp or Pi settings show up here. Koko reads those files and changes nothing in them.",
-                    el().size(0.0, 0.0),
-                    t,
-                ));
-            }
-            for entry in newly {
-                let found = entry.clone();
-                let press_disabled = view.is_none() || full || busy;
-                found_rows.push(mcp_press_row(
-                    &format!("tools-found-open-{}-{}", entry.harness, entry.name),
-                    &format!("Add {}", entry.name),
-                    &entry.name,
-                    &format!(
-                        "{} · {}",
-                        provider_display_name(&entry.harness),
-                        mcp_transport_summary(&entry.server)
-                    ),
-                    "normal",
-                    None,
-                    press_disabled.into(),
-                    el().size(0.0, 0.0),
-                    move |s: &mut State| {
-                        if !press_disabled {
-                            s.settings.open_tool_sheet(None, Some(&found));
-                        }
-                    },
-                    t,
-                ));
-            }
-        }
-    }
-    out.push(section("Found in your agents’ settings", found_rows, t));
     out
 }
 
@@ -9314,5 +9469,76 @@ mod tests {
         assert_eq!(server["enabled"], false);
         assert_eq!(previous_name, None);
         assert_eq!(found, Some(("claude-code".to_owned(), "linear".to_owned())));
+    }
+    #[test]
+    fn tools_search_filters_and_counts_hidden_attention() {
+        // v1 toolsModel.test.ts search suite (43caa04).
+        let entry = |name: &str, state: &str, transport: serde_json::Value| {
+            let view = parse_mcp_view(&serde_json::json!({
+                "enabled": true, "max_servers": 30,
+                "servers": [{"server": {"name": name, "enabled": true,
+                    "transport": transport, "scope": {}},
+                    "status": {"state": state}, "per_thread": false}],
+            }));
+            view.servers.into_iter().next().unwrap()
+        };
+        let stdio = |name: &str| serde_json::json!({"kind": "stdio", "command": "npx", "args": ["-y", name]});
+        let saved = vec![
+            entry("github", "connected", stdio("github")),
+            entry(
+                "docs",
+                "connected",
+                serde_json::json!({"kind": "http", "url": "https://example.com/mcp"}),
+            ),
+            entry("broken", "failed", stdio("broken")),
+        ];
+        let found = vec![
+            McpFound {
+                harness: "claude-code".to_owned(),
+                name: "linear".to_owned(),
+                server: parse_mcp_server(&serde_json::json!({
+                    "name": "linear",
+                    "transport": {"kind": "http", "url": "https://mcp.linear.app/mcp"},
+                })),
+                added: false,
+            },
+            McpFound {
+                harness: "codex".to_owned(),
+                name: "files".to_owned(),
+                server: parse_mcp_server(&serde_json::json!({
+                    "name": "files",
+                    "transport": {"kind": "stdio", "command": "npx",
+                        "args": ["-y", "server-files"]},
+                })),
+                added: false,
+            },
+        ];
+        // Name, address, command, source agent; case-insensitive.
+        assert!(mcp_server_matches(&saved[0].server, "GIT", ""));
+        assert!(mcp_server_matches(&saved[1].server, "EXAMPLE.com", ""));
+        assert!(mcp_server_matches(&found[1].server, "server-files", ""));
+        let (_, kept, _) = filter_tools(&saved, &found, "claude");
+        assert_eq!(
+            kept.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["linear"]
+        );
+        let (_, kept, _) = filter_tools(&saved, &found, "codex");
+        assert_eq!(
+            kept.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["files"]
+        );
+        // Section with no matches empties; clearing restores.
+        let (kept, kept_found, _) = filter_tools(&saved, &found, "linear");
+        assert!(kept.is_empty() && kept_found.len() == 1);
+        let (kept, kept_found, _) = filter_tools(&saved, &found, "zzz");
+        assert!(kept.is_empty() && kept_found.is_empty());
+        let (kept, kept_found, hidden) = filter_tools(&saved, &found, "  ");
+        assert_eq!((kept.len(), kept_found.len(), hidden), (3, 2, 0));
+        // Hidden attention counted, shown attention not.
+        assert_eq!(filter_tools(&saved, &found, "github").2, 1);
+        assert_eq!(filter_tools(&saved, &found, "broken").2, 0);
+        let mut needy = entry("needy", "not_running", stdio("needy"));
+        needy.missing_secrets = vec!["TOKEN".to_owned()];
+        assert_eq!(filter_tools(&[needy], &[], "zzz").2, 1);
     }
 }
