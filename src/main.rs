@@ -41,6 +41,7 @@ mod bundle;
 mod daemon;
 mod dock;
 mod dock_rpc;
+mod file_icons;
 mod machines_rpc;
 mod projects;
 mod rest;
@@ -292,8 +293,6 @@ glyphs! {
     STAR = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="currentColor" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X = r#"<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
-    FILE = r##"<path d="M6 2.5h8L19 7.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V4A1.5 1.5 0 0 1 6.5 2.5Z" fill="#FFF5EC" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M13.5 2.5v5.5H19" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##;
-    IMAGE = r##"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="#C8E6F8" fill-opacity="0.7" stroke="currentColor" stroke-width="2.1"/><circle cx="9" cy="10" r="1.8" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m4 18 5.5-5.5 3 3L17 11l3 3.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##;
     HAND = r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.8-3.2L3 13.6a1.6 1.6 0 0 1 2.7-1.7L8 14.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHECK = r#"<path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     LOCK_OPEN = r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1"/><path d="M8 10.5V7a4 4 0 0 1 7.8-1.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
@@ -330,6 +329,27 @@ struct Thread {
     /// `daemon::ThreadRow`, never a wire field (v1 Thread
     /// has no `machine_id`; docs/machines-rpc.md).
     machine_id: Option<String>,
+    /// Unsent composer draft for this thread (v1
+    /// `composerDrafts[thread:<id>]`): stashed when the
+    /// selection leaves, restored when it returns; the
+    /// selected thread's live draft is `State::draft`.
+    /// Paints the pencil marker (fc51519).
+    draft: String,
+    /// Worktree branch when the thread runs in its own
+    /// git worktree (wire `worktree.branch`); paints the
+    /// fork marker (fc51519).
+    worktree_branch: Option<String>,
+    /// Last update (wire `updated_at`, ISO); the Activity
+    /// row's relative timestamp. Empty for seed rows.
+    updated_at: String,
+}
+
+impl Thread {
+    /// Unsent-draft marker state: the live composer draft
+    /// on the selected thread, the stashed draft elsewhere.
+    fn has_draft(&self, live: Option<&str>) -> bool {
+        !live.unwrap_or(&self.draft).trim().is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,6 +401,9 @@ impl From<&SeedThread> for Thread {
             settled: false,
             snoozed: false,
             machine_id: None,
+            draft: String::new(),
+            worktree_branch: None,
+            updated_at: String::new(),
         }
     }
 }
@@ -1319,6 +1342,19 @@ impl State {
             }
             return;
         }
+        // Per-thread composer drafts (v1 composerDrafts):
+        // stash the leaving thread's unsent text, restore
+        // the arriving thread's. New-chat drafts stay put.
+        if !self.new_chat && idx != self.selected {
+            let leaving = self.selected;
+            let text = std::mem::take(&mut self.draft.text);
+            if let Some(th) = self.thread_at_mut(leaving) {
+                th.draft = text;
+            }
+            if let Some(th) = self.thread_at_mut(idx) {
+                self.draft = TextEdit::new(std::mem::take(&mut th.draft));
+            }
+        }
         self.record_nav();
         self.rest.page = rest::Page::Home;
         self.settings.open = false;
@@ -1683,16 +1719,16 @@ impl State {
         // Local read/settle signals survive a list refresh
         // by thread id (unread is a client signal in v1;
         // settled also folds the daemon's `older_at`).
-        let prior: Vec<(String, bool, bool)> = self
+        let prior: Vec<(String, bool, bool, String)> = self
             .projects
             .iter()
             .flat_map(|p| p.threads.iter())
             .chain(self.recents.iter())
             .filter(|th| !th.id.is_empty())
-            .map(|th| (th.id.clone(), th.unread, th.settled))
+            .map(|th| (th.id.clone(), th.unread, th.settled, th.draft.clone()))
             .collect();
         let row = |t: &daemon::ThreadRow| {
-            let kept = prior.iter().find(|(id, _, _)| id == &t.id);
+            let kept = prior.iter().find(|(id, _, _, _)| id == &t.id);
             Thread {
                 id: t.id.clone(),
                 title: t.title.clone(),
@@ -1707,10 +1743,13 @@ impl State {
                 } else {
                     Status::Idle
                 },
-                unread: kept.is_some_and(|(_, unread, _)| *unread),
-                settled: t.settled || kept.is_some_and(|(_, _, settled)| *settled),
+                unread: kept.is_some_and(|(_, unread, _, _)| *unread),
+                settled: t.settled || kept.is_some_and(|(_, _, settled, _)| *settled),
                 snoozed: t.snoozed,
                 machine_id: t.machine_id.clone(),
+                draft: kept.map_or_else(String::new, |(_, _, _, draft)| draft.clone()),
+                worktree_branch: t.worktree_branch.clone(),
+                updated_at: t.updated_at.clone(),
             }
         };
         let visible = |t: &daemon::ThreadRow| !t.child && !t.archived;
@@ -2230,6 +2269,73 @@ fn rail(s: &State, t: Tokens) -> El {
         )
 }
 
+/// Unsent-draft pencil (v1 `edit-03` identity glyph).
+static DRAFT_PENCIL: Icon = glyph(
+    "draft-pencil",
+    r#"<path d="M3.78181 16.3092L3 21L7.69086 20.2182C8.50544 20.0825 9.25725 19.6956 9.84119 19.1116L20.4198 8.53288C21.1934 7.75922 21.1934 6.5049 20.4197 5.73126L18.2687 3.58024C17.495 2.80658 16.2406 2.80659 15.4669 3.58027L4.88841 14.159C4.30447 14.7429 3.91757 15.4947 3.78181 16.3092Z" stroke-linecap="round" stroke-linejoin="round" fill="currentColor" opacity="0.34" stroke="none"/><path d="M3.78181 16.3092L3 21L7.69086 20.2182C8.50544 20.0825 9.25725 19.6956 9.84119 19.1116L20.4198 8.53288C21.1934 7.75922 21.1934 6.5049 20.4197 5.73126L18.2687 3.58024C17.495 2.80658 16.2406 2.80659 15.4669 3.58027L4.88841 14.159C4.30447 14.7429 3.91757 15.4947 3.78181 16.3092Z" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke="currentColor" stroke-width="2.66"/><path d="M14 6L18 10" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke="currentColor" stroke-width="2.66"/>"#,
+);
+/// Worktree fork (v1 `git-fork` identity glyph).
+static WORKTREE_FORK: Icon = glyph(
+    "worktree-fork",
+    r#"<path d="M6 8C7.10457 8 8 7.10457 8 6C8 4.89543 7.10457 4 6 4C4.89543 4 4 4.89543 4 6C4 7.10457 4.89543 8 6 8Z" fill="currentColor" opacity="0.34" stroke="none"/><path d="M12 20C13.1046 20 14 19.1046 14 18C14 16.8954 13.1046 16 12 16C10.8954 16 10 16.8954 10 18C10 19.1046 10.8954 20 12 20Z" fill="currentColor" opacity="0.34" stroke="none"/><path d="M18 8C19.1046 8 20 7.10457 20 6C20 4.89543 19.1046 4 18 4C16.8954 4 16 4.89543 16 6C16 7.10457 16.8954 8 18 8Z" fill="currentColor" opacity="0.34" stroke="none"/><path d="M6 8C7.10457 8 8 7.10457 8 6C8 4.89543 7.10457 4 6 4C4.89543 4 4 4.89543 4 6C4 7.10457 4.89543 8 6 8Z" fill="none" stroke="currentColor" stroke-width="2.66"/><path d="M12 20C13.1046 20 14 19.1046 14 18C14 16.8954 13.1046 16 12 16C10.8954 16 10 16.8954 10 18C10 19.1046 10.8954 20 12 20Z" fill="none" stroke="currentColor" stroke-width="2.66"/><path d="M18 8C19.1046 8 20 7.10457 20 6C20 4.89543 19.1046 4 18 4C16.8954 4 16 4.89543 16 6C16 7.10457 16.8954 8 18 8Z" fill="none" stroke="currentColor" stroke-width="2.66"/><path d="M6.01734 8.74067C6.01734 10.4142 5.77537 12.1995 9.22051 11.9855H12.0053M17.9929 8.57617C18.1259 11.9855 16.9199 11.7648 15.7861 11.9855H12.0053M12.0053 15.7001V11.9855" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke="currentColor" stroke-width="2.66"/>"#,
+);
+
+/// Where a thread-row marker sits (fc51519): Projects
+/// rows carry markers on the top line with the tooltip
+/// above; Activity rows move them to the bottom-right
+/// under the timestamp, tooltip to the right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkerSide {
+    Top,
+    Right,
+}
+
+/// Draft marker (v1 `DraftMarker`): 12px pencil, muted
+/// 0.65, "Unsent draft" tooltip. Compact (Activity) is
+/// a 12x18 box; the Projects top line is 16x16.
+pub(crate) fn draft_marker(side: MarkerSide, t: Tokens) -> El {
+    let (w, h, tip) = match side {
+        MarkerSide::Top => (16.0, 16.0, rune::Side::Top),
+        MarkerSide::Right => (12.0, 18.0, rune::Side::Right),
+    };
+    el().key("draft-marker")
+        .role("img")
+        .label("Unsent draft")
+        .help("Unsent draft")
+        .help_side(tip)
+        .size(w, h)
+        .center()
+        .child(icon(&DRAFT_PENCIL, 12.0).color(t.dim(0.65)))
+}
+
+/// Worktree marker (v1 `WorktreeMarker`): 12px fork,
+/// muted 0.55, "Worktree: <branch>" tooltip.
+pub(crate) fn worktree_marker(branch: &str, side: MarkerSide, t: Tokens) -> El {
+    let label = if branch.is_empty() {
+        "Worktree".to_owned()
+    } else {
+        format!("Worktree: {branch}")
+    };
+    let (h, tip) = match side {
+        MarkerSide::Top => (16.0, rune::Side::Top),
+        MarkerSide::Right => (18.0, rune::Side::Right),
+    };
+    el().key("worktree-marker")
+        .role("img")
+        .label(label.clone())
+        .help(label)
+        .help_side(tip)
+        .size(12.0, h)
+        .center()
+        .child(icon(&WORKTREE_FORK, 12.0).color(t.dim(0.55)))
+}
+
+/// Live composer draft text when `idx` is the selected
+/// thread (its marker reads the composer, not the stash).
+pub(crate) fn live_draft(s: &State, idx: usize) -> Option<&str> {
+    (idx == s.selected && !s.new_chat).then_some(s.draft.text.as_str())
+}
+
 /// Custom thread row (kit defaults don't match v1): 28 tall, radius 8,
 /// 16 mark slot + 4 gap, 14px truncated title, status glyph trailing.
 fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
@@ -2302,7 +2408,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         Status::Pinned => icon(&PIN, 13.0).color(t.pack(0x00F4_B4C9)),
         Status::Idle => el().size(0.0, 0.0),
     };
-    row()
+    let mut row_ = row()
         .key(format!("thread-{idx}"))
         .role("button")
         .label(th.title.clone())
@@ -2347,8 +2453,17 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .grow(1.0)
             .shrink()
             .truncate(),
-        )
-        .child(el().center().child(trailing))
+        );
+    // Projects view markers stay on the top line
+    // (fc51519): draft pencil after the title, worktree
+    // fork before the trailing status glyph.
+    if th.has_draft(live_draft(s, idx)) {
+        row_ = row_.child(draft_marker(MarkerSide::Top, t));
+    }
+    if let Some(branch) = &th.worktree_branch {
+        row_ = row_.child(worktree_marker(branch, MarkerSide::Top, t));
+    }
+    row_.child(el().center().child(trailing))
 }
 
 fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens) -> El {
@@ -3113,9 +3228,14 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                 .radius(8.0)
                 .fill(t.wash(0.05))
                 .border(1.0, t.wash(0.07))
-                .child(
-                    icon(if att.image { &IMAGE } else { &FILE }, 14.0).color(t.pack(0x0083_BEEE)),
-                )
+                .child({
+                    let (glyph, color) = file_icons::paint_for_attachment(
+                        &att.name,
+                        Some(media_type_for(&att.name)),
+                        t,
+                    );
+                    icon(glyph, 14.0).color(color)
+                })
                 .child(
                     label(
                         &match &att.state {
@@ -4491,6 +4611,9 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             settled: false,
             snoozed: false,
             machine_id: None,
+            draft: String::new(),
+            worktree_branch: None,
+            updated_at: String::new(),
         })
         .collect();
 }
@@ -4611,7 +4734,25 @@ fn seed_projects(s: &mut State, mode: Mode, which: u8) {
             s.projects_ui.filter = projects::Filter::Pinned;
             s.projects_ui.menu = projects::Menu::Filter;
         }
-        1 => s.projects_ui.view = projects::View::Activity,
+        1 => {
+            s.projects_ui.view = projects::View::Activity;
+            // Marker seed (fc51519): an unsent draft and a
+            // worktree thread, timestamps old enough that
+            // the relative label is a stable short date.
+            if let Some(th) = s.projects[0].threads.get_mut(1) {
+                th.draft = "Also cover the retry budget".to_owned();
+                th.updated_at = "2026-11-02T09:00:00Z".to_owned();
+            }
+            if let Some(th) = s.projects[1].threads.first_mut() {
+                th.worktree_branch = Some("koko/offline-queue".to_owned());
+                th.updated_at = "2026-11-01T09:00:00Z".to_owned();
+            }
+            if let Some(th) = s.recents.first_mut() {
+                th.draft = "Notes for tomorrow".to_owned();
+                th.worktree_branch = Some("koko/spike".to_owned());
+                th.updated_at = "2026-10-30T09:00:00Z".to_owned();
+            }
+        }
         2 => s.projects_ui.search_open = true,
         _ => {
             s.projects_ui.create = Some(projects::Create {
@@ -5534,6 +5675,8 @@ mod tests {
                     archived: false,
                     child: false,
                     machine_id: Some("m-studio".to_owned()),
+                    worktree_branch: Some("koko/t1".to_owned()),
+                    updated_at: "2026-11-02T09:00:00Z".to_owned(),
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -5548,6 +5691,8 @@ mod tests {
                     archived: false,
                     child: false,
                     machine_id: None,
+                    worktree_branch: None,
+                    updated_at: String::new(),
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -5562,6 +5707,8 @@ mod tests {
                     archived: false,
                     child: true,
                     machine_id: None,
+                    worktree_branch: None,
+                    updated_at: String::new(),
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -5580,6 +5727,12 @@ mod tests {
             Some("m-studio")
         );
         assert_eq!(s.recents[0].machine_id, None);
+        // Activity marker inputs ride the daemon rows.
+        assert_eq!(
+            s.projects[0].threads[0].worktree_branch.as_deref(),
+            Some("koko/t1")
+        );
+        assert_eq!(s.projects[0].threads[0].updated_at, "2026-11-02T09:00:00Z");
         assert_eq!(s.thread_count(), 2);
         assert_eq!(s.selected, 1, "seed selection clamped into live rows");
         assert_eq!(selected_title(&s), "Free chat");
@@ -5587,6 +5740,45 @@ mod tests {
         s.apply(daemon::Event::DaemonSeq { seq: 42 });
         assert_eq!(s.last_seq, 42);
         assert_eq!(s.events_seen, 1);
+    }
+
+    #[test]
+    fn unsent_drafts_stash_per_thread_and_paint_markers() {
+        let mut s = State {
+            selected: 0,
+            draft: TextEdit::new("half-written reply"),
+            ..State::default()
+        };
+        assert!(
+            s.thread_at(0)
+                .is_some_and(|th| th.has_draft(live_draft(&s, 0)))
+        );
+        s.select_thread(1);
+        assert_eq!(s.draft.text, "", "arriving thread starts clean");
+        assert_eq!(
+            s.thread_at(0).map(|th| th.draft.as_str()),
+            Some("half-written reply"),
+            "leaving thread keeps its unsent draft"
+        );
+        s.draft = TextEdit::new("other draft");
+        s.select_thread(0);
+        assert_eq!(s.draft.text, "half-written reply", "draft restored");
+        assert_eq!(
+            s.thread_at(1).map(|th| th.draft.as_str()),
+            Some("other draft")
+        );
+        // Activity seed paints both markers with tooltips.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_projects(&mut state, Mode::Light, 1);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("draft-marker").is_some(), "draft pencil paints");
+        assert!(rt.find("worktree-marker").is_some(), "worktree fork paints");
+        assert!(rt.find("activity-list").is_some());
     }
 
     #[test]
