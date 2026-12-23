@@ -85,3 +85,27 @@ cards, Rune snap earlier turns); agents drop is seed shape
 plus segmented selected not lime. Below 93.5 gate vs latest
 main; parity iteration owed. Bundled kokod pin 8e4c057,
 check-bundle green in CI, unsigned.
+
+## Lane B worst-surface redo (2026-12-23, feat/lane-b-worst)
+
+Transcript tail reframed to rich-bottom (previous edited-files
+card rows 1..4 + footer, last turn whole with its card;
+dividers, dim directory, muted footer/card glyphs) and
+settings-agents reshaped to the fakedaemon seed (8 installed
+agents, no version/path, no switches until the settings doc
+lands, empty registry under "More agents", accent segmented
+thumb, mark-shaped agent tiles, 65px row pitch). Chrome,
+sidebar and settings-nav glyphs paint muted ink in outline
+form like the refs (`Tokens::pack` is muted ink except the
+selection fill).
+
+Local CpuPainter Δ8 whole-frame vs reference-8e4c057:
+transcript 92.72/92.97 (was 89.06), settings-agents
+94.71/94.95 (was 87.21), sidebar 96.49/96.36, palette
+91.91/93.48, dock-changes 89.31/89.42, settings-general
+93.68/93.58. Judged visually side-by-side: framing, cards,
+segmented and rows now match the refs; the remaining Δ8 is
+mostly text AA (LCD fringe in refs vs grayscale hinted,
+docs/text-aa.md ceiling) plus sidebar/composer glyph-shape
+detail. 95 whole-frame not reached on transcript; agents is
+at the AA ceiling. CI snap numbers supersede local ones.
