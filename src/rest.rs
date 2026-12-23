@@ -3795,7 +3795,9 @@ fn palette(s: &State, t: Tokens) -> El {
             list.scroll(ScrollSpec::default())
                 .shrink()
                 .min_h(0.0)
-                .max_h(346.0),
+                // Panel bottom border paints y574 in
+                // the 49fe014 refs, not 573.
+                .max_h(347.0),
         );
     col()
         .key("palette-scrim")

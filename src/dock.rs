@@ -4547,7 +4547,12 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 .min_h(0.0)
                 .mb(-7.0)
                 .child(files_header(&title, adds, dels, None, t).mt(1.0))
-                .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)),
+                .child(
+                    list.scroll(ScrollSpec::default())
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .mt(-1.0),
+                ),
         );
     }
     match dock
@@ -4652,7 +4657,14 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                     list = list.child(find_match_summary(&change.path, found, t));
                 }
             }
-            pane.child(files_col.child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)))
+            pane.child(
+                files_col.child(
+                    list.scroll(ScrollSpec::default())
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .mt(-1.0),
+                ),
+            )
         }
         Some(_) => {
             let text = if dock.source == Source::Thread {
@@ -7133,7 +7145,8 @@ fn artifact_card(
     col()
         .key(key.to_owned())
         .h(102.0)
-        .mx(12.0)
+        .ml(12.0)
+        .mr(13.0)
         .mb(12.0)
         .padding(12.0)
         .radius(14.0)
@@ -7159,7 +7172,8 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
             row()
                 .items_center()
                 .gap(8.0)
-                .px(12.0)
+                .pl(12.0)
+                .pr(13.0)
                 .pt(12.0)
                 .mb(12.0)
                 .child(label("Artifacts", 14.0, 500.0, t.text).grow(1.0))
@@ -7198,7 +7212,8 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
     }
     pane = pane.child(
         col()
-            .px(12.0)
+            .pl(12.0)
+            .pr(13.0)
             .pb(16.0)
             .gap(8.0)
             .child(
