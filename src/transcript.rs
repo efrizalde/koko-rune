@@ -1086,11 +1086,31 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
     let header = rows.start == 0;
     let wide = matches!(slice, Slice::Palette | Slice::Tail);
     // (wide name, dock-truncated name, adds, dels, generated)
+    // Narrow (dock/terminal column) names middle-truncate
+    // like v1, keeping the filename (62b5248 terminal ref).
     const FILES: [(&str, &str, &str, &str, bool); 4] = [
-        ("src/payments/webhook.rs", "src/pa…", "+42", "-18", false),
-        ("src/payments/retry.rs", "src/pay…", "+87", "-0", false),
-        ("tests/webhook_retry.rs", "tests/w…", "+64", "-6", false),
-        ("Cargo.lock", "", "+12", "-12", true),
+        (
+            "src/payments/webhook.rs",
+            "src/p…webhook.rs",
+            "+42",
+            "-18",
+            false,
+        ),
+        (
+            "src/payments/retry.rs",
+            "src/payme…retry.rs",
+            "+87",
+            "-0",
+            false,
+        ),
+        (
+            "tests/webhook_retry.rs",
+            "t…webhook_retry.rs",
+            "+64",
+            "-6",
+            false,
+        ),
+        ("Cargo.lock", "Cargo.l…", "+12", "-12", true),
     ];
     let mut card = col()
         .key(if header {
@@ -1198,9 +1218,10 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                 );
             }
             row_ = row_.child(el().grow(1.0));
-        } else if narrow_name.is_empty() {
-            row_ = row_
-                .child(
+        } else {
+            row_ = row_.child(label(narrow_name, 13.5, 400.0, t.text).shrink().truncate());
+            if *generated {
+                row_ = row_.child(
                     row()
                         .h(18.0)
                         .items_center()
@@ -1208,12 +1229,9 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                         .radius(9.0)
                         .fill(t.wash(0.06))
                         .child(label("generated", 11.0, 400.0, t.dim(0.55))),
-                )
-                .child(el().grow(1.0));
-        } else {
-            row_ = row_
-                .child(label(narrow_name, 13.5, 400.0, t.text).w(62.0).truncate())
-                .child(el().grow(1.0));
+                );
+            }
+            row_ = row_.child(el().grow(1.0));
         }
         row_ = row_
             .child(el().grow(1.0))

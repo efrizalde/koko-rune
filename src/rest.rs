@@ -1855,6 +1855,7 @@ enum PaletteAction {
     OpenSettings,
     OpenMachines,
     ReplayWelcome,
+    MigrateThread,
     Thread(usize),
     /// Archived thread by daemon id (viewing it never
     /// un-archives it, v1).
@@ -2081,7 +2082,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         &'static Icon,
         u32,
         PaletteAction,
-    ); 20] = [
+    ); 21] = [
         (
             "Resume session",
             &[],
@@ -2217,6 +2218,13 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             &FEATHER,
             0x00F8_CC60,
             PaletteAction::ReplayWelcome,
+        ),
+        (
+            "Migrate thread to project\u{2026}",
+            &[],
+            &FOLDER,
+            0x00FE_C844,
+            PaletteAction::MigrateThread,
         ),
     ];
     // The Archived tab lists archived threads only (v1);
@@ -2868,6 +2876,11 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             open_machines(s);
         }
         PaletteAction::ReplayWelcome => s.rest.onboard = Some(0),
+        PaletteAction::MigrateThread => {
+            s.features.migrate_open = true;
+            s.features.migrate_error = None;
+            s.features.migrate_query = TextEdit::default();
+        }
         PaletteAction::Thread(idx) => s.select_thread(idx),
         PaletteAction::ArchivedThread(id) => {
             // Viewing an archived thread never un-archives
@@ -3307,7 +3320,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 .child(
                     el().size(20.0, 20.0)
                         .center()
-                        .child(icon(item.glyph, 12.0).color(t.pack(item.color))),
+                        .child(icon(item.glyph, 15.0).color(t.pack(item.color))),
                 )
                 .child(palette_label(item, t))
                 .child(if item.keys.is_empty() {
@@ -3324,7 +3337,7 @@ fn palette(s: &State, t: Tokens) -> El {
         .radius(16.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.055))
-        .shadow(4.0, 24.0, Color::BLACK.alpha(0.35))
+        .shadow(2.0, 16.0, Color::BLACK.alpha(0.18))
         .clip_rounded(16.0)
         .child(
             row()
@@ -3335,7 +3348,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 .child(
                     el().size(20.0, 20.0)
                         .center()
-                        .child(icon(&SEARCH, 12.0).color(t.pack(0x00FA_CE63))),
+                        .child(icon(&SEARCH, 15.0).color(t.dim(0.55))),
                 )
                 .child(
                     text_input(&s.rest.palette_query, font(15.0, 400.0))
@@ -3542,7 +3555,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
         .radius(12.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.10))
-        .shadow(2.0, 12.0, Color::BLACK.alpha(0.12))
+        .shadow(2.0, 12.0, Color::BLACK.alpha(0.08))
         .child(
             row()
                 .h(28.0)
@@ -3553,7 +3566,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         .w(220.0)
                         .h(28.0)
                         .items_center()
-                        .gap(6.0)
+                        .gap(10.0)
                         .px(8.0)
                         .radius(8.0)
                         .fill(field)
@@ -3588,7 +3601,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                     s.rest.find_query = TextEdit::default();
                                     s.rest.find_index = 0;
                                 })
-                                .child(icon(&X, 9.0).color(hue(0x00FF_5D78)))
+                                .child(icon(&X, 9.0).color(t.dim(0.72)))
                         }),
                 )
                 .child(
@@ -3627,8 +3640,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     &X,
                     "Close find",
                     t,
-                    Color::WHITE,
-                    Some(t.pack(0x00FC_7E92)),
+                    t.dim(0.72),
+                    None,
                     |s: &mut State| s.rest.close_find(),
                 ))),
         )
@@ -3667,7 +3680,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
         let mut results = col()
             .key("thread-find-results")
             .max_h(320.0)
-            .mt(4.0)
+            .mt(6.0)
             .pr(3.0);
         for (i, hit) in rows.iter().take(shown).enumerate() {
             let active = i == s.rest.find_index.min(rows.len() - 1);
@@ -5213,44 +5226,44 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 )),
         );
     }
-    // v1 panel chrome (r5 ref): green terminal glyph +
-    // "Terminal" + pink alive dot, trailing actions. The
-    // session tab strip only paints with >1 session; a
-    // single terminal is just the panel.
+    // v1 dock tab chrome (62b5248 terminal ref): the
+    // pane is a dock tab — terminal glyph + "Terminal" +
+    // close-session x on the left, new-terminal + and
+    // panel toggle trailing, hairline under. History is
+    // Ctrl+Shift+H (terminal_command), not a header icon.
+    // The session tab strip only paints with >1 session.
     let alive = term.active_session().is_some_and(|s| s.info.alive);
     let header = row()
         .key("terminal-header")
         .h(44.0)
         .items_center()
-        .gap(8.0)
-        .pl(16.0)
+        .gap(7.0)
+        .pl(15.0)
         .pr(10.0)
-        .child(icon(&TERM, 15.0).color(hue(0x005F_CF8C)))
-        .child(label("Terminal", 13.5, 500.0, t.text))
-        .child(if alive {
-            el().size(7.0, 7.0).radius(3.5).fill(hue(0x00FA_8D9D))
-        } else {
-            el().size(0.0, 0.0)
-        })
-        .child(el().grow(1.0))
+        .child(icon(&TERM, 15.0).color(t.dim(0.78)))
+        .child(label(
+            "Terminal",
+            13.5,
+            500.0,
+            if alive { t.text } else { t.dim(0.65) },
+        ))
         .child(
-            el().key("terminal-history")
+            el().key("terminal-close-session")
                 .role("button")
-                .label("Command history")
-                .size(24.0, 24.0)
-                .radius(6.0)
+                .label("Close terminal session")
+                .size(20.0, 20.0)
+                .radius(5.0)
                 .center()
                 .hover(t.wash(0.05))
                 .press_fill(t.wash(0.08))
-                .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                    if s.rest.term_history_open {
-                        close_term_history(s, tx);
-                    } else {
-                        open_term_history(s, tx);
+                .on_press(|s: &mut State| {
+                    if !s.rest.term.close_active() {
+                        s.rest.terminal_open = false;
                     }
                 })
-                .child(icon(&HISTORY, 15.0).color(t.dim(0.75))),
+                .child(icon(&X, 11.0).color(t.dim(0.62))),
         )
+        .child(el().grow(1.0))
         .child(icon_btn(
             "terminal-new",
             &PLUS,
@@ -5262,15 +5275,13 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         ))
         .child(icon_btn(
             "terminal-close-pane",
-            &X,
+            &PANEL_R,
             "Close terminal",
             t,
             t.dim(0.75),
             None,
             |s: &mut State| {
-                if !s.rest.term.close_active() {
-                    s.rest.terminal_open = false;
-                }
+                s.rest.terminal_open = false;
             },
         ));
     // v1 screen (r5 ref): first line cap y113 under the
@@ -5292,9 +5303,9 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         })
         .grow(1.0)
         .min_h(0.0)
-        .pl(24.0)
+        .pl(26.0)
         .pr(12.0)
-        .pt(18.0);
+        .pt(17.0);
     if let Some(error) = &term.error {
         screen = screen.child(
             label(error, 12.0, 400.0, t.red)
@@ -5338,22 +5349,17 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             // (or restored after a failed send) until
             // Enter runs it.
             screen = screen.child(
-                row()
-                    .h(21.0)
-                    .items_center()
-                    .gap(6.0)
-                    .child(label("%", 12.0, 400.0, t.dim(0.45)).font(mono))
-                    .child(
-                        text_input(&s.rest.term_input, font(12.0, 400.0).mono())
-                            .single_line()
-                            .key("terminal-input")
-                            .label("Terminal input")
-                            .color(t.text)
-                            .on_edit(|s: &mut State| &mut s.rest.term_input)
-                            .on_submit(|s: &mut State, _: &mut rune::Tx| run_terminal_input(s))
-                            .grow(1.0)
-                            .shrink(),
-                    ),
+                row().h(21.0).items_center().gap(6.0).child(
+                    text_input(&s.rest.term_input, font(12.0, 400.0).mono())
+                        .single_line()
+                        .key("terminal-input")
+                        .label("Terminal input")
+                        .color(t.text)
+                        .on_edit(|s: &mut State| &mut s.rest.term_input)
+                        .on_submit(|s: &mut State, _: &mut rune::Tx| run_terminal_input(s))
+                        .grow(1.0)
+                        .shrink(),
+                ),
             );
         }
     }
@@ -5366,7 +5372,8 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .corners([0.0, 12.0, 12.0, 0.0])
         .border_sides([0.0, 0.0, 0.0, 0.6], t.dim(0.08))
         .clip_rounded(12.0)
-        .child(header);
+        .child(header)
+        .child(el().h(1.0).fill(t.wash(0.07)));
     if term.sessions.len() > 1 {
         pane = pane.child(strip);
     }

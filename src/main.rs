@@ -259,7 +259,10 @@ glyphs! {
     FILTER = r#"<path d="M4 6h16M7 12h10M10 18h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     FOLDER = r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
     ARCHIVE = r#"<rect x="3" y="4" width="18" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9Z" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M10 13h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    PIN = r#"<path d="M15.5 2.5 21.5 8.5l-2.8 1.2-4.6 4.6-3.4.4-.4-3.4 4.6-4.6Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m10.3 14.7-5.8 5.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    PIN = r#"<path d="M14.5 3.5a2.8 2.8 0 0 1 4 4L13 13l-4-4Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m9.5 14.5-4.5 4.5M7 10l7 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
+    HOURGLASS = r#"<path d="M6 3h12M6 21h12M7.5 3v3.2c0 2 1.2 3.4 2.7 4.5 1 .7 1 .9 0 1.6-1.5 1.1-2.7 2.5-2.7 4.5V21M16.5 3v3.2c0 2-1.2 3.4-2.7 4.5-1 .7-1 .9 0 1.6 1.5 1.1 2.7 2.5 2.7 4.5V21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    ANTENNA = r#"<circle cx="12" cy="9" r="1.8" fill="currentColor"/><path d="M8.6 5.6a4.8 4.8 0 0 0 0 6.8M15.4 5.6a4.8 4.8 0 0 1 0 6.8M5.8 2.8a8.8 8.8 0 0 0 0 12.4M18.2 2.8a8.8 8.8 0 0 1 0 12.4M12 10.8V21M8.5 21h7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    CHAT_PLUS = r#"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 8.5v6M9 11.5h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     ALERT = r##"<circle cx="12" cy="12" r="9.5" fill="currentColor"/><path d="M12 7v6" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="16.6" r="1.4" fill="#fff"/>"##;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
@@ -275,15 +278,21 @@ glyphs! {
     PANEL_R = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/><circle cx="17.8" cy="9" r="1" fill="none"/><circle cx="17.8" cy="13" r="1" fill="none"/>"##;
     SPLIT_PLUS = r#"<rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8.5v7M8.5 12h7" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     WINDOW = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/><circle cx="17.8" cy="9" r="1" fill="none"/><circle cx="17.8" cy="13" r="1" fill="none"/>"##;
-    STAR = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="currentColor" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    STAR_O = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
+    BOLT = r#"<path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
+    SPARKLE = r#"<path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M19 16.5l.8 2.2 2.2.8-2.2.8L19 22.5l-.8-2.2-2.2-.8 2.2-.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>"#;
+    GLOBE = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3 12h18M12 3c2.7 2.6 4 5.6 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.6-4-9s1.3-6.4 4-9Z" fill="none" stroke="currentColor" stroke-width="1.7"/>"#;
+    KNOT = r#"<circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 2.8a9.2 9.2 0 0 1 8 4.6M20.8 15a9.2 9.2 0 0 1-6 6.2M8 20.6A9.2 9.2 0 0 1 3.2 12M4.6 6.4A9.2 9.2 0 0 1 12 2.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    PI_MARK = r#"<path d="M4 7.5h16M8.5 7.5v9a3 3 0 0 0 3 3M15.5 7.5v12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
+    A_MARK = r#"<path d="M12 3.5 20.5 20h-4.7L12 11.5 8.2 20H3.5Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#;
+    SWIRL = r#"<path d="M20.5 12a8.5 8.5 0 1 1-2.5-6M20.8 3.8v4.4h-4.4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/>"#;
+    OC_MARK = r##"<rect x="4.5" y="4.5" width="15" height="15" rx="2" fill="currentColor"/><rect x="9" y="9" width="6" height="6" fill="#fff" fill-opacity="0.85"/>"##;
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X = r#"<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     HAND = r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.8-3.2L3 13.6a1.6 1.6 0 0 1 2.7-1.7L8 14.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHECK = r#"<path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     LOCK_OPEN = r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M8 10.5V7a4 4 0 0 1 7.8-1.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
-    TRIANGLE = r#"<path d="M12 4 21 20H3Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
-    SQUARE = r#"<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/>"#;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -557,6 +566,7 @@ struct ModelChoice {
     desc: String,
     efforts: Vec<String>,
     default_effort: Option<String>,
+    is_default: bool,
 }
 
 /// Models for an agent: live catalog rows, else the seeded
@@ -576,18 +586,21 @@ fn models_for(s: &State, agent: usize) -> Vec<ModelChoice> {
                     m.efforts.clone()
                 },
                 default_effort: m.default_effort.clone(),
+                is_default: m.is_default,
             })
             .collect();
     }
     if s.catalog.is_empty() && agent == 0 {
         return CODEX_MODELS
             .iter()
-            .map(|(name, desc)| ModelChoice {
+            .enumerate()
+            .map(|(i, (name, desc))| ModelChoice {
                 id: (*name).to_owned(),
                 name: (*name).to_owned(),
                 desc: (*desc).to_owned(),
                 efforts: EFFORTS.iter().map(|e| e.to_lowercase()).collect(),
                 default_effort: None,
+                is_default: i == 0,
             })
             .collect();
     }
@@ -2540,7 +2553,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .items_center()
             .gap(4.0)
             .child(label("Pending", 12.0, 500.0, hue(0x00D9_7A2B)))
-            .child(icon(&PIN, 11.0).color(t.pack(0x00F4_B4C9))),
+            .child(icon(&HOURGLASS, 12.0).color(hue(0x00D9_7A2B))),
         Status::Running => icon(&SPINNER, 13.0).color(t.dim(0.65)),
         Status::Failed => icon(&ALERT, 14.0).color(hue(0x00FF_5D78)),
         Status::Pinned | Status::Idle if th.unread => {
@@ -2654,13 +2667,13 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         )
         .child(icon_button(
             &format!("project-{pi}-coordinator"),
-            &BRANCH,
+            &ANTENNA,
             t,
             t.pack(0x00F8_9FBE),
         ))
         .child(icon_button(
             &format!("project-{pi}-new"),
-            &EDIT,
+            &CHAT_PLUS,
             t,
             t.pack(0x006C_B4EE),
         ))
@@ -3043,7 +3056,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .child(
             press_button(
                 "add-project",
-                &projects::FOLDER_FILLED,
+                &projects::FOLDER_PLUS,
                 t,
                 t.pack(0x00FE_C844),
                 |s: &mut State| {
@@ -3345,13 +3358,19 @@ fn chip(
 }
 
 fn agent_mark(agent: usize, t: Tokens) -> El {
+    // Brand marks in rail order (62b5248 picker refs):
+    // Codex knot, Claude asterisk, OpenCode square, pi,
+    // Oh My Pi (purple pi), Cursor cube, Antigravity A,
+    // Grok swirl.
     match agent {
+        0 => icon(&KNOT, 14.0).color(t.dim(0.8)),
         1 => icon(&MARK, 13.0).color(CLAUDE),
-        0 => icon(&CUBE, 14.0).color(t.dim(0.75)),
-        2 => icon(&SQUARE, 13.0).color(t.dim(0.65)),
-        4 => icon(&TRIANGLE, 13.0).color(hue(0x008C_74CC)),
-        6 => icon(&TRIANGLE, 13.0).color(t.pack(0x006C_B4EE)),
-        _ => icon(&CUBE, 13.0).color(t.dim(0.6)),
+        2 => icon(&OC_MARK, 13.0).color(t.dim(0.85)),
+        3 => icon(&PI_MARK, 13.0).color(t.dim(0.85)),
+        4 => icon(&PI_MARK, 13.0).color(hue(0x008C_74CC)),
+        5 => icon(&CUBE, 13.0).color(t.dim(0.75)),
+        6 => icon(&A_MARK, 13.0).color(hue(0x003B_82C4)),
+        _ => icon(&SWIRL, 13.0).color(t.dim(0.8)),
     }
 }
 
@@ -3680,12 +3699,14 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             } else {
                 icon(&CHAT, 15.0).color(t.dim(0.62))
             })
-            .child(if s.new_chat {
-                el().size(0.0, 0.0)
-            } else {
-                // Goal chip (v1 header chip): flag + goal
-                // text when set, press opens the editor.
-                let goal_text = if s.features.goal_thread == current_thread_id(s) {
+            .child({
+                // Goal chip (v1): flag + goal text only
+                // while a goal is set on this thread; the
+                // resting strip is chat + keyboard (refs).
+                // Migrate lives in the palette commands.
+                let goal_text = if s.new_chat || s.features.goal_thread != current_thread_id(s) {
+                    None
+                } else {
                     s.features.goal.as_ref().map(|g| {
                         if g.paused {
                             format!("Goal paused: {}", g.text)
@@ -3693,52 +3714,35 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                             format!("Goal: {}", g.text)
                         }
                     })
-                } else {
-                    None
                 };
-                row()
-                    .key("goal-chip")
-                    .role("button")
-                    .label(goal_text.clone().unwrap_or_else(|| "Set a goal".to_owned()))
-                    .h(26.0)
-                    .items_center()
-                    .gap(5.0)
-                    .px(6.0)
-                    .radius(7.0)
-                    .hover(t.wash(0.05))
-                    .on_press(|s: &mut State| {
-                        let tid = current_thread_id(s);
-                        if !tid.is_empty() {
-                            open_goal_editor(s, &tid, None);
-                        }
-                    })
-                    .child(icon(&crate::rest::FLAG, 15.0).color(t.pack(0x00FC_A3C1)))
-                    .child(match goal_text {
-                        Some(text) if !narrow => label(&text, 12.5, 400.0, t.dim(0.75))
-                            .shrink()
-                            .truncate()
-                            .w(220.0),
-                        _ => el().size(0.0, 0.0),
-                    })
-            })
-            .child(if s.new_chat || narrow {
-                el().size(0.0, 0.0)
-            } else {
-                row()
-                    .key("migrate-open")
-                    .role("button")
-                    .label("Migrate to project…")
-                    .h(26.0)
-                    .items_center()
-                    .px(6.0)
-                    .radius(7.0)
-                    .hover(t.wash(0.05))
-                    .on_press(|s: &mut State| {
-                        s.features.migrate_open = true;
-                        s.features.migrate_error = None;
-                        s.features.migrate_query = TextEdit::default();
-                    })
-                    .child(label("Migrate…", 12.5, 400.0, t.dim(0.75)))
+                match goal_text {
+                    Some(text) => row()
+                        .key("goal-chip")
+                        .role("button")
+                        .label(text.clone())
+                        .h(26.0)
+                        .items_center()
+                        .gap(5.0)
+                        .px(6.0)
+                        .radius(7.0)
+                        .hover(t.wash(0.05))
+                        .on_press(|s: &mut State| {
+                            let tid = current_thread_id(s);
+                            if !tid.is_empty() {
+                                open_goal_editor(s, &tid, None);
+                            }
+                        })
+                        .child(icon(&crate::rest::FLAG, 15.0).color(t.pack(0x00FC_A3C1)))
+                        .child(if narrow {
+                            el().size(0.0, 0.0)
+                        } else {
+                            label(&text, 12.5, 400.0, t.dim(0.75))
+                                .shrink()
+                                .truncate()
+                                .w(220.0)
+                        }),
+                    None => el().size(0.0, 0.0),
+                }
             })
             .child(if s.draft.text.trim().is_empty() || narrow {
                 el().size(0.0, 0.0)
@@ -3810,7 +3814,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 })
                 .hover(t.wash(0.05))
                 .on_press(|s: &mut State| s.picker_agent = agent_count(s))
-                .child(icon(&STAR, 13.0).color(t.pack(0x00FC_D065)))
+                .child(icon(&STAR_O, 13.0).color(t.dim(0.62)))
                 .child(label("Favorites", 13.0, 500.0, t.dim(0.55))),
         )
         .child(el().h(1.0).mx(6.0).fill(t.wash(0.07)));
@@ -3886,43 +3890,58 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .pt(6.0),
         );
     } else {
-        list = list.child(
-            row()
-                .key("picker-model-default")
-                .role("button")
-                .label("Agent default")
-                .h(28.0)
-                .items_center()
-                .pl(8.0)
-                .radius(6.0)
-                .fill(t.popover_field)
-                .hover(t.wash(0.06))
-                .on_press(move |s: &mut State| {
-                    if pick_model(s, viewed, None) {
-                        s.picker_open = false;
-                    }
-                })
-                .child(label("Agent default", 13.5, 400.0, t.dim(0.9))),
-        );
+        // v1 picker: no separate Agent-default row — the
+        // catalog default model carries a Default chip and
+        // the selected fill (62b5248 model-picker refs).
+        // The row only paints when the agent has no models
+        // to pick from, so the default stays reachable.
+        let choices = models_for(s, viewed);
+        if choices.is_empty() {
+            list = list.child(
+                row()
+                    .key("picker-model-default")
+                    .role("button")
+                    .label("Agent default")
+                    .h(28.0)
+                    .items_center()
+                    .pl(11.0)
+                    .radius(6.0)
+                    .fill(t.popover_field)
+                    .hover(t.wash(0.06))
+                    .on_press(move |s: &mut State| {
+                        if pick_model(s, viewed, None) {
+                            s.picker_open = false;
+                        }
+                    })
+                    .child(label("Agent default", 13.5, 400.0, t.dim(0.9))),
+            );
+        }
         let mut shown = 0;
-        for (i, choice) in models_for(s, viewed).into_iter().enumerate() {
+        for (i, choice) in choices.into_iter().enumerate() {
             if !query.is_empty() && !choice.name.to_lowercase().contains(&query) {
                 continue;
             }
             shown += 1;
             let picked = choice.clone();
+            let selected = s.model_id.as_deref() == Some(choice.id.as_str())
+                || (s.model_id.is_none() && choice.is_default);
             list = list.child(
                 row()
                     .key(format!("picker-model-{i}"))
                     .role("button")
                     .label(choice.name.clone())
+                    .a11y_selected(selected)
                     .h(43.0)
                     .items_center()
                     .gap(8.0)
-                    .pl(8.0)
-                    .pr(6.0)
-                    .radius(6.0)
-                    .fill(Color::TRANSPARENT)
+                    .pl(11.0)
+                    .pr(10.0)
+                    .radius(8.0)
+                    .fill(if selected {
+                        t.popover_field
+                    } else {
+                        Color::TRANSPARENT
+                    })
                     .hover(t.wash(0.05))
                     .on_press(move |s: &mut State| {
                         if pick_model(s, viewed, Some(&picked)) {
@@ -3931,21 +3950,38 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     })
                     .child(
                         col()
-                            .grow(1.0)
+                            .w(205.0)
                             .shrink()
-                            .child(label(&choice.name, 13.5, 400.0, t.text).truncate())
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(7.0)
+                                    .child(label(&choice.name, 14.0, 400.0, t.text).truncate())
+                                    .child(if choice.is_default {
+                                        row()
+                                            .h(17.0)
+                                            .items_center()
+                                            .px(6.0)
+                                            .radius(5.0)
+                                            .border(1.0, t.wash(0.14))
+                                            .child(label("Default", 11.0, 400.0, t.dim(0.62)))
+                                    } else {
+                                        el().size(0.0, 0.0)
+                                    }),
+                            )
                             .child(label(&choice.desc, 12.5, 400.0, t.dim(0.45)).truncate()),
                     )
+                    .child(el().grow(1.0))
                     .child(kbd("Ctrl", t))
                     .child(kbd(&format!("{}", i + 1), t))
-                    .child(icon(&STAR, 12.0).color(t.pack(0x00FC_D065))),
+                    .child(icon(&STAR_O, 13.0).color(t.dim(0.62))),
             );
         }
         if shown == 0 && !query.is_empty() {
             list = list.child(
                 label("No models match", 13.5, 400.0, t.dim(0.6))
                     .key("picker-no-match")
-                    .pl(8.0)
+                    .pl(11.0)
                     .pt(6.0),
             );
         }
@@ -3999,11 +4035,15 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     pick_effort(s, &step);
                 })
                 .child(if thumb {
-                    el().size(26.0, 26.0)
-                        .radius(13.0)
-                        .fill(hue(0x000E_9F8A))
+                    // v1 effort thumb: green globe disc
+                    // filling the 32px track.
+                    el().size(30.0, 30.0)
+                        .radius(15.0)
+                        .center()
+                        .fill(hue(0x0012_9E6E))
                         .border(1.0, t.wash(0.12))
                         .shadow(1.0, 4.0, Color::BLACK.alpha(0.15))
+                        .child(icon(&GLOBE, 26.0).color(Color::WHITE.alpha(0.85)))
                 } else {
                     el().size(4.0, 4.0).radius(2.0).fill(t.dim(0.35))
                 }),
@@ -4074,7 +4114,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .key("picker-effort")
                 .px(12.0)
                 .pt(8.0)
-                .pb(12.0)
+                .pb(10.0)
                 .gap(6.0)
                 .child(
                     row()
@@ -4088,9 +4128,11 @@ fn model_picker(s: &State, t: Tokens) -> El {
                             hue(0x000E_7C86),
                         ))
                         .child(el().grow(1.0))
-                        .child(icon(&STAR, 12.0).color(t.pack(0x00FC_D065)))
-                        .child(el().w(10.0))
-                        .child(icon(&REFRESH, 13.0).color(t.pack(0x006C_B4EE))),
+                        .child(icon(&BOLT, 13.0).color(t.dim(0.62)))
+                        .child(el().w(12.0))
+                        .child(icon(&SPARKLE, 13.0).color(t.dim(0.62)))
+                        .child(el().w(12.0))
+                        .child(icon(&REFRESH, 13.0).color(t.dim(0.62))),
                 )
                 .child(slider),
         );
@@ -4101,7 +4143,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
         .radius(12.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.10))
-        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .shadow(2.0, 16.0, Color::BLACK.alpha(0.10))
         .clip_rounded(12.0)
         .child(rail)
         .child(pane)
@@ -5797,6 +5839,9 @@ fn seed_draft(s: &mut State, mode: Mode) {
 /// (b482d8f model-picker refs).
 fn seed_picker(s: &mut State, mode: Mode) {
     seed_draft(s, mode);
+    // 62b5248 model-picker refs carry the full-profile
+    // sidebar order, not the composer-draft order.
+    seed_alpha(s, SeedProfile::Full);
     s.picker_agent = 0;
     s.picker_open = true;
 }
