@@ -47,8 +47,9 @@
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 
 use crate::{
-    AGENT_KINDS, AGENTS, BELL, CALENDAR, CHEV_D, CHEV_R, FOLDER, GEAR, Mode, PERMISSION_MODES,
-    PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State, Tokens, font, glyph, hue, label,
+    AGENT_KINDS, AGENTS, ALERT, BELL, CALENDAR, CHECK, CHEV_D, CHEV_R, FOLDER, GEAR, Mode,
+    PERMISSION_MODES, PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State, Tokens, font, glyph, hue,
+    label,
 };
 
 static SUN: Icon = glyph(
@@ -58,6 +59,10 @@ static SUN: Icon = glyph(
 static DOTS_S: Icon = glyph(
     "dots",
     r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#,
+);
+static CLOCK: Icon = glyph(
+    "clock",
+    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static CAL_LINES: Icon = glyph(
     "calendar-lines",
@@ -700,6 +705,170 @@ pub struct ScheduleRow {
     pub project_id: String,
 }
 
+/// One past run of a schedule (v1 `ScheduleRun` subset the
+/// Past runs list paints, ScheduleEditor.tsx `PastRuns`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRun {
+    /// Run id (row key).
+    pub id: String,
+    /// starting / started / succeeded / failed / skipped.
+    pub outcome: String,
+    /// manual / catch_up / scheduled trigger word.
+    pub trigger: String,
+    /// Prompt waiting in the kept thread's queue.
+    pub queued: bool,
+    /// Due times this run stands for (missed coalesce).
+    pub occurrences: u32,
+    /// Lateness followed sleep.
+    pub after_sleep: bool,
+    /// Thread the run opened, when it started one.
+    pub thread_id: Option<String>,
+    /// RFC 3339 start stamp.
+    pub started_at: String,
+    /// Person-worded lateness, when meaningfully late.
+    pub late_note: Option<String>,
+    /// Failure/skip reason; paints over the machine name.
+    pub reason: Option<String>,
+    /// Where it ran; empty for the home machine.
+    pub machine_name: String,
+    /// Script/check output, first three lines paint.
+    pub output: Option<String>,
+}
+
+impl ScheduleRun {
+    /// v1 `outcomeLabel` (schedules/format.ts), exact words.
+    pub fn outcome_label(&self) -> String {
+        if self.queued {
+            return "Queued".to_owned();
+        }
+        let missed = if self.occurrences > 1 {
+            format!(" \u{b7} {} missed runs", self.occurrences)
+        } else {
+            String::new()
+        };
+        match self.outcome.as_str() {
+            "starting" => "Starting\u{2026}".to_owned(),
+            "started" | "succeeded" => {
+                let verb = if self.trigger == "manual" {
+                    "Ran now"
+                } else if self.after_sleep {
+                    "Ran late after sleep"
+                } else if self.trigger == "catch_up" {
+                    "Ran late"
+                } else {
+                    "Ran"
+                };
+                format!("{verb}{missed}")
+            }
+            "skipped" => {
+                let verb = if self.after_sleep {
+                    "Skipped after sleep"
+                } else {
+                    "Skipped"
+                };
+                format!("{verb}{missed}")
+            }
+            "failed" => {
+                if self.thread_id.is_some() {
+                    "Failed".to_owned()
+                } else {
+                    "Didn\u{2019}t start".to_owned()
+                }
+            }
+            other => other.to_owned(),
+        }
+    }
+}
+
+/// Folds a `schedules.get` answer: the runs (newest first,
+/// daemon order) plus `older_runs_exist` (v1 945bf8c;
+/// absent on older daemons reads false).
+pub fn parse_schedule_runs(value: &serde_json::Value) -> (Vec<ScheduleRun>, bool) {
+    let text = |row: &serde_json::Value, key: &str| {
+        row.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let runs = value
+        .get("runs")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(ScheduleRun {
+                        id: text(row, "id")?,
+                        outcome: text(row, "outcome").unwrap_or_default(),
+                        trigger: text(row, "trigger").unwrap_or_default(),
+                        queued: row
+                            .get("queued")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                        occurrences: row
+                            .get("occurrences")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(1),
+                        after_sleep: row
+                            .get("after_sleep")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                        thread_id: text(row, "thread_id").filter(|id| !id.is_empty()),
+                        started_at: text(row, "started_at").unwrap_or_default(),
+                        late_note: text(row, "late_note"),
+                        reason: text(row, "reason"),
+                        machine_name: text(row, "machine_name").unwrap_or_default(),
+                        output: text(row, "output").or_else(|| text(row, "check_output")),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let older = value
+        .get("older_runs_exist")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    (runs, older)
+}
+
+/// v1 `fullWhen`: "Wed, Dec 23, 9:00 AM" from the wire
+/// stamp as sent (no timezone conversion in this fold yet,
+/// matching the transcript clock). Unparseable paints empty.
+pub fn full_when(iso: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let num =
+        |range: std::ops::Range<usize>| iso.get(range).and_then(|part| part.parse::<i64>().ok());
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute)) =
+        (num(0..4), num(5..7), num(8..10), num(11..13), num(14..16))
+    else {
+        return String::new();
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return String::new();
+    }
+    // Days from civil (Howard Hinnant); 1970-01-01 was Thu.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let weekday = DAYS[usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0)];
+    let (hour12, suffix) = match hour {
+        0 => (12, "AM"),
+        1..=11 => (hour, "AM"),
+        12 => (12, "PM"),
+        _ => (hour - 12, "PM"),
+    };
+    format!(
+        "{weekday}, {} {day}, {hour12}:{minute:02} {suffix}",
+        MONTHS[usize::try_from(month - 1).unwrap_or(0)]
+    )
+}
+
 /// Seeded schedules, same rows the r4 fakedaemon serves.
 pub fn seed_schedules() -> Vec<ScheduleRow> {
     vec![
@@ -956,6 +1125,9 @@ pub enum Call {
     ToolsCheck(String),
     /// `mcp_gateway.operations {server, limit: 5}`.
     ToolsOperations(String),
+    /// `schedules.get {id, run_limit: 50}`: past runs for
+    /// the open schedule (v1 `loadRuns`).
+    ScheduleRuns(String),
 }
 
 impl Call {
@@ -1019,6 +1191,7 @@ impl Call {
                 "mcp_gateway.operations",
                 json!({ "server": name, "limit": 5 }),
             ),
+            Self::ScheduleRuns(id) => ("schedules.get", json!({ "id": id, "run_limit": 50 })),
         }
     }
 
@@ -1033,6 +1206,7 @@ impl Call {
                 | Self::ToolsGet
                 | Self::ToolsFound
                 | Self::ToolsOperations(_)
+                | Self::ScheduleRuns(_)
         )
     }
 }
@@ -1535,6 +1709,16 @@ pub struct Settings {
     pub exposure_due: f64,
     pub schedules: Vec<ScheduleRow>,
     pub open_schedule: Option<usize>,
+    /// Past runs of the open schedule; `None` = loading
+    /// (v1 `PastRuns` state).
+    pub schedule_runs: Option<Vec<ScheduleRun>>,
+    /// Older runs exist past the 50 shown (v1 945bf8c).
+    pub schedule_runs_older: bool,
+    /// Past-runs load failure line, when the ask refused.
+    pub schedule_runs_error: Option<String>,
+    /// Schedule id the runs above belong to / were asked
+    /// for; stale answers for another schedule drop.
+    pub schedule_runs_for: Option<String>,
     pub account_sel: usize,
     /// Last daemon `settings.get`/`settings.update` document;
     /// `None` in seeded scenes (patches record locally only).
@@ -1645,6 +1829,10 @@ impl Default for Settings {
             exposure_due: 0.0,
             schedules: seed_schedules(),
             open_schedule: None,
+            schedule_runs: None,
+            schedule_runs_older: false,
+            schedule_runs_error: None,
+            schedule_runs_for: None,
             account_sel: 0,
             doc: None,
             base_doc: None,
@@ -1985,6 +2173,23 @@ impl Settings {
     /// named lines on their surface; nothing is faked.
     pub fn apply_call(&mut self, call: &Call, result: Result<serde_json::Value, String>) {
         match (call, result) {
+            (Call::ScheduleRuns(id), Ok(value)) => {
+                if self.schedule_runs_for.as_deref() == Some(id.as_str()) {
+                    let (runs, older) = parse_schedule_runs(&value);
+                    self.schedule_runs = Some(runs);
+                    self.schedule_runs_older = older;
+                    self.schedule_runs_error = None;
+                }
+            }
+            (Call::ScheduleRuns(id), Err(reason)) => {
+                if self.schedule_runs_for.as_deref() == Some(id.as_str()) {
+                    self.schedule_runs_error =
+                        Some(format!("Couldn't load the past runs. {reason}"));
+                    // Never show a stale hidden count under a
+                    // failed reload (v1 fc0363e).
+                    self.schedule_runs_older = false;
+                }
+            }
             (Call::Registry, Ok(value)) => {
                 self.registry = Some(parse_registry(&value));
                 self.registry_error = None;
@@ -9470,6 +9675,125 @@ const TEMPLATES: [(&str, &str, &str); 3] = [
 /// choose-a-schedule empty page with starter templates.
 /// Opening a schedule (editor) is a later slice; rows record
 /// the open intent, enable state is the daemon's.
+/// v1 `PastRuns` (ScheduleEditor.tsx): header + run strip,
+/// one row per run, and — when older runs exist past the
+/// limit — one quiet line naming how many recent runs are
+/// shown (945bf8c).
+fn past_runs(st: &Settings, t: Tokens) -> El {
+    let runs = st.schedule_runs.as_deref();
+    let mut head =
+        row()
+            .items_center()
+            .gap(12.0)
+            .pb(8.0)
+            .child(label("Past runs", 14.0, 600.0, t.text));
+    if let Some(runs) = runs.filter(|runs| !runs.is_empty()) {
+        // RunStrip: last 14, oldest first, 12px squares.
+        let mut strip = row().key("schedule-run-strip").gap(3.0);
+        for run in runs.iter().take(14).collect::<Vec<_>>().into_iter().rev() {
+            let square = el()
+                .key(format!("schedule-run-square-{}", run.id))
+                .label(format!(
+                    "{}, {}",
+                    run.outcome_label(),
+                    full_when(&run.started_at)
+                ))
+                .size(12.0, 12.0)
+                .radius(3.0);
+            strip = strip.child(match run.outcome.as_str() {
+                "started" | "succeeded" => square.fill(t.green.alpha(0.75)),
+                "failed" => square.fill(t.red),
+                "skipped" => square.fill(t.wash(0.09)),
+                "starting" => square.border(1.0, t.dim(0.45)),
+                _ => square,
+            });
+        }
+        head = head.child(strip);
+    }
+    let mut section = col().key("schedule-runs").pt(20.0).child(head);
+    if let Some(error) = &st.schedule_runs_error {
+        section = section.child(label(error, 12.0, 400.0, t.red).wrap());
+    }
+    if let Some(runs) = runs {
+        if runs.is_empty() {
+            section = section.child(label("No runs yet.", 13.0, 400.0, t.dim(0.62)));
+        }
+        for run in runs {
+            let glyph = match run.outcome.as_str() {
+                "started" | "succeeded" => icon(&CHECK, 14.0).color(t.green),
+                "failed" => icon(&ALERT, 14.0).color(t.red),
+                "skipped" => el().size(9.0, 2.0).radius(1.0).fill(t.dim(0.45)),
+                _ => icon(&CLOCK, 14.0).color(t.dim(0.45)),
+            };
+            let meta = [
+                full_when(&run.started_at),
+                run.late_note.clone().unwrap_or_default(),
+                run.reason
+                    .clone()
+                    .unwrap_or_else(|| run.machine_name.clone()),
+            ]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+            let mut text_col = col()
+                .grow(1.0)
+                .shrink()
+                .gap(1.0)
+                .child(label(&run.outcome_label(), 13.0, 400.0, t.text))
+                .child(label(&meta, 12.0, 400.0, t.dim(0.45)).wrap());
+            if let Some(output) = &run.output {
+                let shown = output.lines().take(3).collect::<Vec<_>>().join("\n");
+                text_col = text_col.child(label(&shown, 12.0, 400.0, t.dim(0.62)).wrap());
+            }
+            let mut run_row = row()
+                .key(format!("schedule-run-{}", run.id))
+                .min_h(40.0)
+                .gap(10.0)
+                .py(6.0)
+                .child(el().w(16.0).h(18.0).center().child(glyph))
+                .child(text_col);
+            if let Some(thread_id) = run
+                .thread_id
+                .clone()
+                .filter(|_| run.queued || matches!(run.outcome.as_str(), "started" | "failed"))
+            {
+                run_row = run_row.child(button(
+                    &format!("schedule-run-open-{}", run.id),
+                    "Open thread",
+                    t,
+                    move |s: &mut State| {
+                        s.record_nav();
+                        s.settings.schedules_open = false;
+                        s.new_chat = false;
+                        if thread_id != s.open_thread {
+                            s.open_thread = thread_id.clone();
+                            s.pending_open = Some(thread_id.clone());
+                            s.transcript.clear();
+                        }
+                    },
+                ));
+            }
+            section = section.child(run_row);
+        }
+        if st.schedule_runs_older {
+            section = section.child(
+                col()
+                    .key("schedule-runs-older-note")
+                    .pt(6.0)
+                    .pl(26.0)
+                    .child(label(
+                        &format!("Showing the {} most recent runs.", runs.len()),
+                        12.0,
+                        400.0,
+                        t.dim(0.45),
+                    )),
+            );
+        }
+    }
+    section
+}
+
 pub fn schedules_view(s: &State, t: Tokens) -> El {
     let st = &s.settings;
     let mut list = col()
@@ -9503,6 +9827,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
         );
     let mut rows = col().grow(1.0).min_h(0.0);
     for (i, sched) in st.schedules.iter().enumerate() {
+        let sched_id = sched.id.clone();
         rows = rows.child(
             col().px(8.0).child(
                 row()
@@ -9517,6 +9842,16 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                     .hover(t.wash(0.04))
                     .on_press(move |s: &mut State| {
                         s.settings.open_schedule = Some(i);
+                        // v1 PastRuns loads on open; a changed
+                        // last run re-reads there too (the list
+                        // fold carries no last_run yet, owed).
+                        if s.settings.schedule_runs_for.as_deref() != Some(sched_id.as_str()) {
+                            s.settings.schedule_runs = None;
+                            s.settings.schedule_runs_older = false;
+                            s.settings.schedule_runs_error = None;
+                            s.settings.schedule_runs_for = Some(sched_id.clone());
+                            s.settings.queue_call(Call::ScheduleRuns(sched_id.clone()));
+                        }
                     })
                     .child(
                         el().w(16.0)
@@ -9653,7 +9988,13 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                 13.0,
                 400.0,
                 t.dim(0.45),
-            ));
+            ))
+            .child(
+                past_runs(st, t)
+                    .scroll(ScrollSpec::default())
+                    .shrink()
+                    .min_h(0.0),
+            );
         return row()
             .grow(1.0)
             .h_full()
@@ -9768,6 +10109,62 @@ mod tests {
         assert_eq!(name("tools"), Some("wrench"));
         assert_eq!(name("plugins"), Some("puzzle"));
         assert_eq!(name("computer"), Some("monitor"));
+    }
+
+    #[test]
+    fn past_runs_fold_older_flag_and_labels() {
+        // v1 945bf8c: older_runs_exist rides schedules.get;
+        // absent (older daemon) reads false.
+        let value = serde_json::json!({
+            "schedule": {"id": "s1"},
+            "runs": [
+                {"id": "r2", "outcome": "failed", "trigger": "scheduled",
+                 "started_at": "2026-12-23T09:00:00Z", "reason": "offline"},
+                {"id": "r1", "outcome": "started", "trigger": "catch_up",
+                 "occurrences": 3, "thread_id": "t1",
+                 "started_at": "2026-12-22T21:05:00Z"}
+            ],
+            "older_runs_exist": true
+        });
+        let (runs, older) = parse_schedule_runs(&value);
+        assert!(older);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].outcome_label(), "Didn\u{2019}t start");
+        assert_eq!(runs[1].outcome_label(), "Ran late \u{b7} 3 missed runs");
+        assert_eq!(full_when(&runs[0].started_at), "Wed, Dec 23, 9:00 AM");
+        assert_eq!(full_when(&runs[1].started_at), "Tue, Dec 22, 9:05 PM");
+        assert_eq!(full_when("junk"), "");
+        let (_, older) = parse_schedule_runs(&serde_json::json!({"runs": []}));
+        assert!(!older);
+        // Fold lands only for the schedule asked about; a
+        // failed reload clears the older flag (fc0363e).
+        let mut st = Settings {
+            schedule_runs_for: Some("s1".to_owned()),
+            ..Settings::default()
+        };
+        st.apply_call(&Call::ScheduleRuns("other".to_owned()), Ok(value.clone()));
+        assert!(st.schedule_runs.is_none());
+        st.apply_call(&Call::ScheduleRuns("s1".to_owned()), Ok(value));
+        assert_eq!(st.schedule_runs.as_ref().map(Vec::len), Some(2));
+        assert!(st.schedule_runs_older);
+        st.apply_call(
+            &Call::ScheduleRuns("s1".to_owned()),
+            Err("daemon away".to_owned()),
+        );
+        assert!(!st.schedule_runs_older);
+        assert!(
+            st.schedule_runs_error
+                .as_deref()
+                .is_some_and(|line| line.contains("past runs"))
+        );
+        // Wire shape is v1 loadRuns exactly.
+        assert_eq!(
+            Call::ScheduleRuns("s1".to_owned()).rpc(),
+            (
+                "schedules.get",
+                serde_json::json!({"id": "s1", "run_limit": 50})
+            )
+        );
     }
 
     #[test]

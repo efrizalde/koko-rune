@@ -51,8 +51,11 @@
 //!
 //! Honesty: this is a line fold, not VT emulation — ANSI
 //! escapes are stripped, `\r` restarts the partial line,
-//! backspace pops a char. Only DECCKM (`CSI ?1h/l`, the
-//! application-cursor mode raw arrows encode against) is
+//! backspace pops a char. DECCKM (`CSI ?1h/l`, the
+//! application-cursor mode raw arrows encode against), the
+//! alternate screen, and OSC 133 shell marks (v1 fa2733d:
+//! a finished command's exit code stamps its command line,
+//! painted as a quiet check/cross in the left padding) are
 //! tracked. Full-screen programs will not paint faithfully
 //! (owed, docs/terminal-r5.md).
 
@@ -358,15 +361,60 @@ pub enum In {
     },
 }
 
+/// One completed terminal line. `exit_code` is the OSC 133
+/// finish mark of the shell command on this line (v1
+/// `Line.exitCode`, fa2733d), once it finished. Display
+/// only: program output can forge the marks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// Line text, escapes stripped.
+    pub text: String,
+    /// Exit code of the command on this line, when marked.
+    pub exit_code: Option<i32>,
+}
+
+impl From<String> for Line {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            exit_code: None,
+        }
+    }
+}
+
+impl PartialEq<str> for Line {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for Line {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+/// The command line awaiting its OSC 133 finish mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingCommand {
+    /// Still the partial line (mark before the newline).
+    Partial,
+    /// Completed line index (mark on the blank output row).
+    Line(usize),
+}
+
 /// One live (or seeded) terminal session's paint state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     /// Daemon info; seeded scenes use an empty id.
     pub info: Info,
     /// Completed output lines, capped.
-    pub lines: Vec<String>,
+    pub lines: Vec<Line>,
     /// Partial last line (prompt / in-progress output).
     pub partial: String,
+    /// Exit mark stamped on the partial line before it
+    /// completed; rides into the completed line.
+    pub partial_exit_code: Option<i32>,
     /// A subscribe ask is out or answered ok: output is
     /// expected. Cleared on refusal/disconnect so the next
     /// list re-asks instead of leaving a silent tab.
@@ -375,6 +423,11 @@ pub struct Session {
     /// (`CSI ?1h`), so arrows/Home/End encode `ESC O …`
     /// (v1 `model.applicationCursor`).
     pub application_cursor: bool,
+    /// Alternate screen active (`CSI ?1049h`): shell marks
+    /// inside it are ignored (v1 fa2733d).
+    alternate: bool,
+    /// Command awaiting its OSC 133 finish mark, if any.
+    pending_command: Option<PendingCommand>,
     /// Incomplete UTF-8 tail carried across output chunks.
     carry: Vec<u8>,
     /// A trailing `\r` whose meaning (CRLF vs redraw) the
@@ -388,8 +441,11 @@ impl Session {
             info,
             lines: Vec::new(),
             partial: String::new(),
+            partial_exit_code: None,
             subscribed: false,
             application_cursor: false,
+            alternate: false,
+            pending_command: None,
             carry: Vec::new(),
             pending_cr: false,
         }
@@ -450,10 +506,19 @@ impl Session {
     }
 
     fn complete_line(&mut self) {
-        self.lines.push(std::mem::take(&mut self.partial));
+        self.lines.push(Line {
+            text: std::mem::take(&mut self.partial),
+            exit_code: self.partial_exit_code.take(),
+        });
+        if self.pending_command == Some(PendingCommand::Partial) {
+            self.pending_command = Some(PendingCommand::Line(self.lines.len() - 1));
+        }
         if self.lines.len() > MAX_LINES {
             let drop = self.lines.len() - MAX_LINES;
             self.lines.drain(..drop);
+            if let Some(PendingCommand::Line(at)) = self.pending_command {
+                self.pending_command = at.checked_sub(drop).map(PendingCommand::Line);
+            }
         }
     }
 
@@ -472,6 +537,7 @@ impl Session {
                 }
                 // Bare \r: redraw restarts the partial line.
                 self.partial.clear();
+                self.partial_exit_code = None;
             }
             match ch {
                 '\u{1b}' => self.skip_escape(&mut chars),
@@ -491,9 +557,10 @@ impl Session {
 impl Session {
     /// Skips one escape sequence after ESC: CSI (`[..final`),
     /// OSC (`]..BEL` or `]..ESC\`), or a two-char sequence.
-    /// The one mode the fold keeps is DECCKM (`CSI ?1h/l`),
-    /// because raw arrow keys encode against it; RIS
-    /// (`ESC c`) resets it with everything else.
+    /// Modes the fold keeps: DECCKM (`CSI ?1h/l`, raw arrows
+    /// encode against it), the alternate screen
+    /// (`CSI ?1049h/l` and kin), and OSC 133 shell marks.
+    /// RIS (`ESC c`) resets them with everything else.
     fn skip_escape(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
         match chars.next() {
             Some('[') => {
@@ -502,9 +569,16 @@ impl Session {
                     if ('\u{40}'..='\u{7e}').contains(&ch) {
                         if params.starts_with('?') && (ch == 'h' || ch == 'l') {
                             // Private modes may arrive batched
-                            // (`?1;25h`); only ?1 is tracked.
-                            if params[1..].split(';').any(|mode| mode == "1") {
-                                self.application_cursor = ch == 'h';
+                            // (`?1;25h`); ?1 and the alternate
+                            // screen modes are tracked.
+                            for mode in params[1..].split(';') {
+                                match mode {
+                                    "1" => self.application_cursor = ch == 'h',
+                                    "47" | "1047" | "1049" => {
+                                        self.alternate = ch == 'h';
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         break;
@@ -513,15 +587,87 @@ impl Session {
                 }
             }
             Some(']') => {
+                let mut payload = String::new();
                 let mut prev = '\0';
                 for ch in chars.by_ref() {
                     if ch == '\u{7}' || (prev == '\u{1b}' && ch == '\\') {
                         break;
                     }
+                    if prev == '\u{1b}' {
+                        payload.push(prev);
+                    }
+                    if ch != '\u{1b}' {
+                        payload.push(ch);
+                    }
                     prev = ch;
                 }
+                if let Some(rest) = payload.strip_prefix("133;") {
+                    self.shell_mark(rest);
+                } else if payload == "133" {
+                    self.shell_mark("");
+                }
             }
-            Some('c') => self.application_cursor = false,
+            Some('c') => {
+                self.application_cursor = false;
+                self.alternate = false;
+                self.pending_command = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// OSC 133 shell marks (v1 `shellMark`, fa2733d): `C`
+    /// starts a command, `D` finishes it with an exit code
+    /// stamped on the command's own line, so the mark rides
+    /// scrollback trimming. A finish with no start (first
+    /// prompt, empty Enter, Ctrl+C at the prompt) marks
+    /// nothing, and marks inside the alternate screen are
+    /// ignored so a full-screen program cannot stamp the
+    /// scrollback. The line fold has no soft-wrap rows, so
+    /// the command line is the partial line when the mark
+    /// lands before its newline, else the last completed
+    /// line (the blank output row case).
+    fn shell_mark(&mut self, rest: &str) {
+        if self.alternate {
+            return;
+        }
+        let (kind, arg) = match rest.split_once(';') {
+            Some((kind, arg)) => (kind, Some(arg)),
+            None => (rest, None),
+        };
+        match kind {
+            "C" => {
+                self.pending_command = if self.partial.chars().any(|ch| ch != ' ') {
+                    Some(PendingCommand::Partial)
+                } else if self.lines.is_empty() {
+                    None
+                } else {
+                    Some(PendingCommand::Line(self.lines.len() - 1))
+                };
+            }
+            "D" => {
+                let pending = self.pending_command.take();
+                let (Some(pending), Some(arg)) = (pending, arg) else {
+                    return;
+                };
+                // v1 `Number(arg)`: empty reads 0, junk is NaN
+                // and stamps nothing.
+                let code = arg.split(';').next().unwrap_or_default().trim();
+                let code = if code.is_empty() {
+                    Some(0)
+                } else {
+                    code.parse::<i32>().ok()
+                };
+                let Some(code) = code else { return };
+                match pending {
+                    PendingCommand::Partial => self.partial_exit_code = Some(code),
+                    PendingCommand::Line(at) => {
+                        if let Some(line) = self.lines.get_mut(at) {
+                            line.exit_code = Some(code);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -578,10 +724,13 @@ impl Terminals {
                 alive: true,
                 exit_code: None,
             },
-            lines,
+            lines: lines.into_iter().map(Line::from).collect(),
             partial: String::new(),
+            partial_exit_code: None,
             subscribed: true,
             application_cursor: false,
+            alternate: false,
+            pending_command: None,
             carry: Vec::new(),
             pending_cr: false,
         }];
@@ -1032,12 +1181,15 @@ impl Terminals {
                     session.info.alive = false;
                     session.info.exit_code = exit_code;
                     if !session.partial.is_empty() {
-                        session.lines.push(std::mem::take(&mut session.partial));
+                        session.lines.push(Line {
+                            text: std::mem::take(&mut session.partial),
+                            exit_code: session.partial_exit_code.take(),
+                        });
                     }
-                    session.lines.push(match exit_code {
+                    session.lines.push(Line::from(match exit_code {
                         Some(code) => format!("[process exited with code {code}]"),
                         None => "[process exited]".to_owned(),
-                    });
+                    }));
                 }
                 None
             }
@@ -1559,6 +1711,46 @@ mod tests {
             bytes: b"boo\n".to_vec(),
         });
         assert_eq!(term.sessions.len(), 1);
+    }
+
+    #[test]
+    fn shell_exit_marks_stamp_the_command_line() {
+        // v1 fa2733d vt.test.ts cases, line-fold shape.
+        let marked = |session: &Session| {
+            session
+                .lines
+                .iter()
+                .filter_map(|line| line.exit_code.map(|code| (line.text.clone(), code)))
+                .collect::<Vec<_>>()
+        };
+        let mut session = Session::new(info("term-1"));
+        // First-prompt finish marks nothing; success and
+        // failure stamp their own command lines.
+        session.push_bytes(
+            b"\x1b]133;D;0\x07$ true\r\n\x1b]133;C\x07\x1b]133;D;0\x07$ false\r\n\x1b]133;C\x07oops\r\n\x1b]133;D;1\x07$ ",
+        );
+        assert_eq!(
+            marked(&session),
+            [("$ true".to_owned(), 0), ("$ false".to_owned(), 1)]
+        );
+        // Empty Enter and Ctrl+C at the prompt mark nothing:
+        // the finish fires at every prompt, only a started
+        // command counts.
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(b"$ \r\n\x1b]133;D;0\x07$ ^C\r\n\x1b]133;D;130\x07$ ");
+        assert!(marked(&session).is_empty());
+        // Alternate screen cannot stamp; the real finish
+        // after it still does. No marks without shell marks.
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(
+            b"$ make\r\n\x1b]133;C\x07\x1b[?1049h\x1b]133;D;9\x07editor\x1b[?1049lbuilt\r\n\x1b]133;D;0\x07$ old\r\noutput\r\n$ ",
+        );
+        assert_eq!(marked(&session), [("$ make".to_owned(), 0)]);
+        // Mark before the newline stamps the partial line and
+        // rides its completion; ST terminator works too.
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(b"$ false\x1b]133;C\x1b\\\x1b]133;D;2\x1b\\\r\n$ ");
+        assert_eq!(marked(&session), [("$ false".to_owned(), 2)]);
     }
 
     #[test]
