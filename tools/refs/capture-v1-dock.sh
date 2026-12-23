@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Capture the v1 R3 dock reference snaps at efrizalde/koko
-# b482d8f (v0.3.2): changes, history, files, editor, pulls,
+# 8e4c057 (v0.4.0): changes, history, files, editor, pulls,
 # previews, notes, light + dark at 1280x820. Same harness as
 # the R2 refs (capture-v1-r2.sh); scene/seed definitions:
-# docs/refs-dock-b482d8f.md.
+# docs/v1-8e4c057-refs-plan.md.
 #
 #   tools/refs/capture-v1-dock.sh [out-root]
 #
 # Out root gets the repo parity layout (dock/
-# reference-b482d8f/ with PNGs + manifest.json) plus the
+# reference-8e4c057/ with PNGs + manifest.json) plus the
 # fakedaemon log. Default out root is the repo parity/ dir.
 #
 # Env: REFS_WORK, V1_REPO, SKIP_ADDON_BUILD as in the sidebar
@@ -16,7 +16,7 @@
 # the exact apt line instead of hanging in the app.
 set -euo pipefail
 
-V1_REV=b482d8f493096d9081b78b3f6c6bad2edab4e5f8
+V1_REV=8e4c057e07a7ae309201960f01e203c30782d128
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$here/../../parity"}
 mkdir -p "$out"
@@ -74,9 +74,21 @@ app="$v1/apps/gpuix"
 (cd "$app" && pnpm install --frozen-lockfile)
 
 # --- fork native addon (the reference renderer, not npm) ------
-if [ "${SKIP_ADDON_BUILD:-0}" != 1 ] \
-   && ! ls "$app"/native/build/gpuix-native.*.node >/dev/null 2>&1; then
+# Stamp guard: a cached addon from an older pin must not
+# render new-pin refs. Rebuild unless the stamp matches the
+# FORK commit in this checkout (stamp caches with the addon).
+fork_commit=$(sed -n 's/^commit=//p' "$app/native/FORK" | head -n 1)
+[ -n "$fork_commit" ] || fail "no commit= in native/FORK"
+stamp="$app/native/build/.refs-fork-commit"
+if [ "${SKIP_ADDON_BUILD:-0}" != 1 ] && { \
+     ! ls "$app"/native/build/gpuix-native.*.node >/dev/null 2>&1 \
+     || [ "$(cat "$stamp" 2>/dev/null)" != "$fork_commit" ]; }; then
+  echo "refs: building fork addon for FORK commit $fork_commit"
   (cd "$app" && KOKO_NATIVE_CHECKS=0 ./native/update.sh)
+  mkdir -p "$app/native/build"
+  printf '%s' "$fork_commit" >"$stamp"
+else
+  echo "refs: fork addon stamp matches FORK commit $fork_commit"
 fi
 ls "$app"/native/build/gpuix-native.*.node >/dev/null 2>&1 \
   || fail "fork addon missing after update.sh (native/build/gpuix-native.*.node)"

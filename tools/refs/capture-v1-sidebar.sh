@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Re-capture the v1 sidebar reference snaps at efrizalde/koko
-# b482d8f (v0.3.2), seeded identically to the Rune
+# 8e4c057 (v0.4.0), seeded identically to the Rune
 # `sidebar-selected{,-dark}` scenes (docs/r1-sidebar-audit.md
-# §7.2). Method + local blocker: docs/refs-b482d8f.md.
+# §7.2). Method + local blocker: docs/v1-8e4c057-refs-plan.md.
 #
 #   tools/refs/capture-v1-sidebar.sh [out-dir]
 #
@@ -19,9 +19,9 @@
 # fails with the exact apt line instead of hanging in the app.
 set -euo pipefail
 
-V1_REV=b482d8f493096d9081b78b3f6c6bad2edab4e5f8
+V1_REV=8e4c057e07a7ae309201960f01e203c30782d128
 here=$(cd "$(dirname "$0")" && pwd)
-out=${1:-"$here/../../parity/sidebar/reference-b482d8f"}
+out=${1:-"$here/../../parity/sidebar/reference-8e4c057"}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 work=${REFS_WORK:-"$HOME/.cache/koko-rune-refs"}
@@ -80,9 +80,21 @@ app="$v1/apps/gpuix"
 # The npm @gpuix/native prebuilt is NOT the reference renderer:
 # Koko's fork addon (native/FORK pin) is. update.sh fetches and
 # builds it; KOKO_NATIVE_CHECKS=0 skips its on-screen checks.
-if [ "${SKIP_ADDON_BUILD:-0}" != 1 ] \
-   && ! ls "$app"/native/build/gpuix-native.*.node >/dev/null 2>&1; then
+# Stamp guard: a cached addon from an older pin must not
+# render new-pin refs. Rebuild unless the stamp matches the
+# FORK commit in this checkout (stamp caches with the addon).
+fork_commit=$(sed -n 's/^commit=//p' "$app/native/FORK" | head -n 1)
+[ -n "$fork_commit" ] || fail "no commit= in native/FORK"
+stamp="$app/native/build/.refs-fork-commit"
+if [ "${SKIP_ADDON_BUILD:-0}" != 1 ] && { \
+     ! ls "$app"/native/build/gpuix-native.*.node >/dev/null 2>&1 \
+     || [ "$(cat "$stamp" 2>/dev/null)" != "$fork_commit" ]; }; then
+  echo "refs: building fork addon for FORK commit $fork_commit"
   (cd "$app" && KOKO_NATIVE_CHECKS=0 ./native/update.sh)
+  mkdir -p "$app/native/build"
+  printf '%s' "$fork_commit" >"$stamp"
+else
+  echo "refs: fork addon stamp matches FORK commit $fork_commit"
 fi
 ls "$app"/native/build/gpuix-native.*.node >/dev/null 2>&1 \
   || fail "fork addon missing after update.sh (native/build/gpuix-native.*.node)"
