@@ -116,8 +116,8 @@ use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, col, el, icon, 
 use crate::dock::{Link, Load};
 use crate::machines_rpc::{FoundRow, MachineAction, MachineOutcome};
 use crate::search_rpc::{
-    ArchivedRow, FIND_DEBOUNCE, FIND_RENDER_PAGE, FindHit, FindPage, PALETTE_DEBOUNCE, SearchData,
-    SearchFetch, find_day,
+    ArchivedRow, FIND_DEBOUNCE, FIND_RENDER_PAGE, FindHit, FindPage, FindStep, FindTarget,
+    PALETTE_DEBOUNCE, SearchData, SearchFetch, find_day, first_index_from, step_index, target_of,
 };
 use crate::{
     ARCHIVE, ARROW_R, CHECK, CHEV_D, EDIT, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP, LOGO, MARK,
@@ -131,10 +131,6 @@ static TERM: Icon = glyph(
 static CHEV_U: Icon = glyph(
     "chevron-up",
     r#"<path d="m5.5 14.5 6.5-6.5 6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
-);
-static CLOCK: Icon = glyph(
-    "clock",
-    r##"<circle cx="12" cy="12" r="8.5" fill="#FFF5EC" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##,
 );
 static MOON: Icon = glyph(
     "moon",
@@ -178,23 +174,23 @@ static EYE: Icon = glyph(
 );
 static SPLIT: Icon = glyph(
     "split-right",
-    r#"<rect x="3.5" y="4.5" width="7" height="15" rx="1.5" fill="currentColor"/><rect x="13.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
+    r#"<rect x="3.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="13.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/>"#,
 );
 static UNDO: Icon = glyph(
     "go-back",
-    r#"<path d="M8.5 5.5 4 10l4.5 4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 10H14a6 6 0 0 1 0 12h-3" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+    r#"<path d="M19.5 12h-15M10 5.5 4.5 12l5.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static CHECK_CIRCLE: Icon = glyph(
     "settle",
-    r##"<circle cx="12" cy="12" r="9" fill="currentColor"/><path d="m8 12.5 2.7 2.7L16.5 9" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m8.5 12.5 2.5 2.5 4.5-5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static MAIL: Icon = glyph(
     "mark-unread",
-    r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 pub(crate) static FLAG: Icon = glyph(
     "attention",
-    r#"<path d="M5.5 21V4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M5.5 4.5c4-2.2 7 2 12.5 0v8c-5.5 2-8.5-2.2-12.5 0Z" fill="currentColor"/>"#,
+    r#"<path d="M8 6h13M8 12h13M8 18h13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#,
 );
 static COPY: Icon = glyph(
     "copy-surface",
@@ -547,6 +543,16 @@ pub struct Rest {
     find_render_cap: usize,
     /// A further find page is loading (v1 `paging`).
     find_paging: bool,
+    /// Query the settled page searched (v1 session
+    /// `searched`): the transcript wash paints this, never
+    /// the still-being-typed field. Empty until a page
+    /// settles (or a date-only search settles).
+    find_searched: String,
+    /// The active match a jump reveals (v1 `FindTarget`),
+    /// published on settle/select/step; generation bumps
+    /// every publish so re-jumping scrolls again.
+    find_target: Option<FindTarget>,
+    find_generation: u64,
     /// The paging answer should land on its first new hit
     /// (v1 `selectNext` stepping past the loaded page).
     find_select_next: bool,
@@ -694,6 +700,9 @@ impl Default for Rest {
             find_to_day: String::new(),
             find_render_cap: FIND_RENDER_PAGE,
             find_paging: false,
+            find_searched: String::new(),
+            find_target: None,
+            find_generation: 0,
             find_select_next: false,
             pending: Vec::new(),
             seen_palette_query: String::new(),
@@ -808,6 +817,8 @@ impl Rest {
             self.find_index = 0;
             self.find_render_cap = FIND_RENDER_PAGE;
             self.find_paging = false;
+            self.find_searched.clear();
+            self.find_target = None;
         }
         self.find_open = true;
     }
@@ -918,6 +929,8 @@ impl Rest {
                 self.find_key = None;
                 self.find_index = 0;
                 self.find_paging = false;
+                self.find_searched.clear();
+                self.find_target = None;
             }
         } else if live && self.find_open && now - self.find_at >= FIND_DEBOUNCE {
             self.queue_find(0);
@@ -1025,19 +1038,29 @@ impl Rest {
             {
                 self.find_paging = false;
                 if *offset == 0 {
-                    self.find_index = 0;
+                    // First jump lands at/after the reading
+                    // row; no reading row is tracked here, so
+                    // the tail default applies (v1
+                    // `firstIndexFrom` with no position).
+                    self.find_index = first_index_from(&page.hits, None).unwrap_or(0);
+                    self.find_searched.clone_from(query);
                     self.find = Load::Ready(page);
+                    self.publish_find_target();
                 } else if let Load::Ready(current) = &mut self.find {
                     // Append the next page; the total the
                     // daemon just counted wins (v1 paging).
                     if self.find_select_next && !page.hits.is_empty() {
                         self.find_index = current.hits.len();
                     }
+                    let landed = self.find_select_next;
                     self.find_select_next = false;
                     current.hits.extend(page.hits);
                     current.truncated = page.truncated;
                     if page.total.is_some() {
                         current.total = page.total;
+                    }
+                    if landed {
+                        self.publish_find_target();
                     }
                 }
             }
@@ -1058,11 +1081,58 @@ impl Rest {
                 // already shown (v1); a failed search names
                 // itself in the count.
                 if *offset == 0 {
+                    self.find_searched.clear();
+                    self.find_target = None;
                     self.find.fail(reason);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Publish the active match for `find_index` (v1
+    /// `targetOf` on select/step/settle).
+    fn publish_find_target(&mut self) {
+        self.find_generation += 1;
+        let generation = self.find_generation;
+        self.find_target = self
+            .find
+            .data()
+            .and_then(|page| target_of(&page.hits, self.find_index, generation));
+    }
+
+    /// Pick a result row (v1 `selectFind`): index + target.
+    pub fn select_find(&mut self, index: usize) {
+        self.find_index = index;
+        self.publish_find_target();
+    }
+
+    /// What the transcript paints for the open bar: the
+    /// settled searched query + exact target once a page
+    /// landed with hits (v1 wash only then); before that
+    /// the seeded local fold (typed query, index-th
+    /// rendered occurrence); a live search still in flight
+    /// paints nothing rather than washing an unsearched
+    /// query.
+    pub fn find_mark(&self) -> Option<crate::transcript::FindMark> {
+        if !self.find_open {
+            return None;
+        }
+        if self.find_target.is_some() && !self.find_searched.is_empty() {
+            return Some(crate::transcript::FindMark {
+                query: self.find_searched.clone(),
+                target: self.find_target.clone(),
+                local_index: None,
+            });
+        }
+        if self.find.data().is_none() && !self.find_query.text.is_empty() {
+            return Some(crate::transcript::FindMark {
+                query: self.find_query.text.clone(),
+                target: None,
+                local_index: Some(self.find_index),
+            });
+        }
+        None
     }
 
     /// Step the find index (v1 `stepFind`): criteria not
@@ -1074,11 +1144,17 @@ impl Rest {
         let backwards = step == Step::Prev;
         let Some(page) = self.find.data() else {
             if local_hits > 0 {
-                self.find_index = if backwards {
-                    (self.find_index + local_hits - 1) % local_hits
-                } else {
-                    (self.find_index + 1) % local_hits
-                };
+                self.find_index = step_index(
+                    Some(self.find_index),
+                    local_hits,
+                    if backwards {
+                        FindStep::Prev
+                    } else {
+                        FindStep::Next
+                    },
+                )
+                .unwrap_or(0);
+                self.find_target = None;
             } else {
                 self.queue_find(0);
             }
@@ -1099,11 +1175,17 @@ impl Rest {
             self.find_index = hits - 1;
             return;
         }
-        self.find_index = if backwards {
-            (self.find_index + hits - 1) % hits
-        } else {
-            (self.find_index + 1) % hits
-        };
+        self.find_index = step_index(
+            Some(self.find_index),
+            hits,
+            if backwards {
+                FindStep::Prev
+            } else {
+                FindStep::Next
+            },
+        )
+        .unwrap_or(0);
+        self.publish_find_target();
     }
     /// Queues one machines call for the daemon client.
     /// Mutations are single-flight: a second press while one
@@ -1339,6 +1421,8 @@ impl Rest {
             String::new(),
             String::new(),
         ));
+        self.find_searched = "compare-and-swap".to_owned();
+        self.publish_find_target();
     }
 
     /// Queues a list re-read (Try again / problem retry),
@@ -1720,7 +1804,7 @@ fn icon_btn(
     t: Tokens,
     color: Color,
     disc: Option<Color>,
-    on_press: impl Fn(&mut State) + 'static,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
     let btn = el()
         .key(key.to_owned())
@@ -1855,6 +1939,7 @@ enum PaletteAction {
     OpenSettings,
     OpenMachines,
     ReplayWelcome,
+    MigrateThread,
     Thread(usize),
     /// Archived thread by daemon id (viewing it never
     /// un-archives it, v1).
@@ -2081,11 +2166,11 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         &'static Icon,
         u32,
         PaletteAction,
-    ); 20] = [
+    ); 21] = [
         (
             "Resume session",
             &[],
-            &CLOCK,
+            &HISTORY,
             0x0070_B8F3,
             PaletteAction::ResumeSession,
         ),
@@ -2217,6 +2302,13 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             &FEATHER,
             0x00F8_CC60,
             PaletteAction::ReplayWelcome,
+        ),
+        (
+            "Migrate thread to project\u{2026}",
+            &[],
+            &FOLDER,
+            0x00FE_C844,
+            PaletteAction::MigrateThread,
         ),
     ];
     // The Archived tab lists archived threads only (v1);
@@ -2868,6 +2960,11 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             open_machines(s);
         }
         PaletteAction::ReplayWelcome => s.rest.onboard = Some(0),
+        PaletteAction::MigrateThread => {
+            s.features.migrate_open = true;
+            s.features.migrate_error = None;
+            s.features.migrate_query = TextEdit::default();
+        }
         PaletteAction::Thread(idx) => s.select_thread(idx),
         PaletteAction::ArchivedThread(id) => {
             // Viewing an archived thread never un-archives
@@ -2933,6 +3030,19 @@ fn run_highlighted(s: &mut State, tx: &mut rune::Tx) {
     run_palette_tx(s, items[at].action.clone(), tx);
 }
 
+/// Reveal the active find match after a step/select
+/// (v1 `useFindJump`): the exact target opens its fold
+/// and scrolls; the seeded local fold scrolls to its
+/// keyed active highlight.
+fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
+    match s.rest.find_target.clone() {
+        Some(target) => {
+            crate::transcript::jump_to_target(tx, &mut s.transcript, &target);
+        }
+        None => crate::transcript::scroll_to_active(tx),
+    }
+}
+
 /// Root keyboard entry (Rune `on_key_preview`, capture
 /// phase so chords work while a field has focus): ⌘K
 /// toggles the palette, ⌘F opens find on the open thread,
@@ -2979,6 +3089,7 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             },
             local,
         );
+        reveal_find(s, tx);
         return true;
     }
     // Palette command chords (caps in the Suggested rows):
@@ -3307,7 +3418,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 .child(
                     el().size(20.0, 20.0)
                         .center()
-                        .child(icon(item.glyph, 12.0).color(t.pack(item.color))),
+                        .child(icon(item.glyph, 15.0).color(t.pack(item.color))),
                 )
                 .child(palette_label(item, t))
                 .child(if item.keys.is_empty() {
@@ -3324,7 +3435,7 @@ fn palette(s: &State, t: Tokens) -> El {
         .radius(16.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.055))
-        .shadow(4.0, 24.0, Color::BLACK.alpha(0.35))
+        .shadow(2.0, 16.0, Color::BLACK.alpha(0.18))
         .clip_rounded(16.0)
         .child(
             row()
@@ -3335,7 +3446,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 .child(
                     el().size(20.0, 20.0)
                         .center()
-                        .child(icon(&SEARCH, 12.0).color(t.pack(0x00FA_CE63))),
+                        .child(icon(&SEARCH, 15.0).color(t.dim(0.55))),
                 )
                 .child(
                     text_input(&s.rest.palette_query, font(15.0, 400.0))
@@ -3542,7 +3653,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
         .radius(12.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.10))
-        .shadow(2.0, 12.0, Color::BLACK.alpha(0.12))
+        .shadow(2.0, 12.0, Color::BLACK.alpha(0.08))
         .child(
             row()
                 .h(28.0)
@@ -3553,7 +3664,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         .w(220.0)
                         .h(28.0)
                         .items_center()
-                        .gap(6.0)
+                        .gap(10.0)
                         .px(8.0)
                         .radius(8.0)
                         .fill(field)
@@ -3566,9 +3677,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 .color(t.text)
                                 .placeholder("Find", t.dim(0.4))
                                 .on_edit(|s: &mut State| &mut s.rest.find_query)
-                                .on_submit(|s: &mut State, _| {
+                                .on_submit(|s: &mut State, tx: &mut rune::Tx| {
                                     let local = find_hits(s).len();
                                     s.rest.step_find(Step::Next, local);
+                                    reveal_find(s, tx);
                                 })
                                 .grow(1.0)
                                 .shrink(),
@@ -3587,8 +3699,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 .on_press(|s: &mut State| {
                                     s.rest.find_query = TextEdit::default();
                                     s.rest.find_index = 0;
+                                    s.rest.find_searched.clear();
+                                    s.rest.find_target = None;
                                 })
-                                .child(icon(&X, 9.0).color(hue(0x00FF_5D78)))
+                                .child(icon(&X, 9.0).color(t.dim(0.72)))
                         }),
                 )
                 .child(
@@ -3605,9 +3719,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     t,
                     t.pack(0x0070_B8F3),
                     None,
-                    |s: &mut State| {
+                    |s: &mut State, tx: &mut rune::Tx| {
                         let local = find_hits(s).len();
                         s.rest.step_find(Step::Prev, local);
+                        reveal_find(s, tx);
                     },
                 )))
                 .child(el().w(28.0).center().child(icon_btn(
@@ -3617,9 +3732,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     t,
                     t.pack(0x0070_B8F3),
                     None,
-                    |s: &mut State| {
+                    |s: &mut State, tx: &mut rune::Tx| {
                         let local = find_hits(s).len();
                         s.rest.step_find(Step::Next, local);
+                        reveal_find(s, tx);
                     },
                 )))
                 .child(el().w(28.0).center().child(icon_btn(
@@ -3627,9 +3743,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     &X,
                     "Close find",
                     t,
-                    Color::WHITE,
-                    Some(t.pack(0x00FC_7E92)),
-                    |s: &mut State| s.rest.close_find(),
+                    t.dim(0.72),
+                    None,
+                    |s: &mut State, _: &mut rune::Tx| s.rest.close_find(),
                 ))),
         )
         .child(
@@ -3686,8 +3802,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         Color::TRANSPARENT
                     })
                     .hover(t.wash(0.045))
-                    .on_press(move |s: &mut State| {
-                        s.rest.find_index = i;
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.rest.select_find(i);
+                        reveal_find(s, tx);
                     })
                     .child(
                         row()
@@ -5213,44 +5330,44 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 )),
         );
     }
-    // v1 panel chrome (r5 ref): green terminal glyph +
-    // "Terminal" + pink alive dot, trailing actions. The
-    // session tab strip only paints with >1 session; a
-    // single terminal is just the panel.
+    // v1 dock tab chrome (62b5248 terminal ref): the
+    // pane is a dock tab — terminal glyph + "Terminal" +
+    // close-session x on the left, new-terminal + and
+    // panel toggle trailing, hairline under. History is
+    // Ctrl+Shift+H (terminal_command), not a header icon.
+    // The session tab strip only paints with >1 session.
     let alive = term.active_session().is_some_and(|s| s.info.alive);
     let header = row()
         .key("terminal-header")
         .h(44.0)
         .items_center()
-        .gap(8.0)
-        .pl(16.0)
+        .gap(7.0)
+        .pl(15.0)
         .pr(10.0)
-        .child(icon(&TERM, 15.0).color(hue(0x005F_CF8C)))
-        .child(label("Terminal", 13.5, 500.0, t.text))
-        .child(if alive {
-            el().size(7.0, 7.0).radius(3.5).fill(hue(0x00FA_8D9D))
-        } else {
-            el().size(0.0, 0.0)
-        })
-        .child(el().grow(1.0))
+        .child(icon(&TERM, 15.0).color(t.dim(0.78)))
+        .child(label(
+            "Terminal",
+            13.5,
+            500.0,
+            if alive { t.text } else { t.dim(0.65) },
+        ))
         .child(
-            el().key("terminal-history")
+            el().key("terminal-close-session")
                 .role("button")
-                .label("Command history")
-                .size(24.0, 24.0)
-                .radius(6.0)
+                .label("Close terminal session")
+                .size(20.0, 20.0)
+                .radius(5.0)
                 .center()
                 .hover(t.wash(0.05))
                 .press_fill(t.wash(0.08))
-                .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                    if s.rest.term_history_open {
-                        close_term_history(s, tx);
-                    } else {
-                        open_term_history(s, tx);
+                .on_press(|s: &mut State| {
+                    if !s.rest.term.close_active() {
+                        s.rest.terminal_open = false;
                     }
                 })
-                .child(icon(&HISTORY, 15.0).color(t.dim(0.75))),
+                .child(icon(&X, 11.0).color(t.dim(0.62))),
         )
+        .child(el().grow(1.0))
         .child(icon_btn(
             "terminal-new",
             &PLUS,
@@ -5258,16 +5375,16 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             t,
             t.dim(0.75),
             None,
-            |s: &mut State| s.rest.term.create(),
+            |s: &mut State, _: &mut rune::Tx| s.rest.term.create(),
         ))
         .child(icon_btn(
             "terminal-close-pane",
-            &X,
+            &PANEL_R,
             "Close terminal",
             t,
             t.dim(0.75),
             None,
-            |s: &mut State| {
+            |s: &mut State, _: &mut rune::Tx| {
                 if !s.rest.term.close_active() {
                     s.rest.terminal_open = false;
                 }
@@ -5292,9 +5409,9 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         })
         .grow(1.0)
         .min_h(0.0)
-        .pl(24.0)
+        .pl(26.0)
         .pr(12.0)
-        .pt(18.0);
+        .pt(17.0);
     if let Some(error) = &term.error {
         screen = screen.child(
             label(error, 12.0, 400.0, t.red)
@@ -5338,22 +5455,17 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             // (or restored after a failed send) until
             // Enter runs it.
             screen = screen.child(
-                row()
-                    .h(21.0)
-                    .items_center()
-                    .gap(6.0)
-                    .child(label("%", 12.0, 400.0, t.dim(0.45)).font(mono))
-                    .child(
-                        text_input(&s.rest.term_input, font(12.0, 400.0).mono())
-                            .single_line()
-                            .key("terminal-input")
-                            .label("Terminal input")
-                            .color(t.text)
-                            .on_edit(|s: &mut State| &mut s.rest.term_input)
-                            .on_submit(|s: &mut State, _: &mut rune::Tx| run_terminal_input(s))
-                            .grow(1.0)
-                            .shrink(),
-                    ),
+                row().h(21.0).items_center().gap(6.0).child(
+                    text_input(&s.rest.term_input, font(12.0, 400.0).mono())
+                        .single_line()
+                        .key("terminal-input")
+                        .label("Terminal input")
+                        .color(t.text)
+                        .on_edit(|s: &mut State| &mut s.rest.term_input)
+                        .on_submit(|s: &mut State, _: &mut rune::Tx| run_terminal_input(s))
+                        .grow(1.0)
+                        .shrink(),
+                ),
             );
         }
     }
@@ -5366,7 +5478,8 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .corners([0.0, 12.0, 12.0, 0.0])
         .border_sides([0.0, 0.0, 0.0, 0.6], t.dim(0.08))
         .clip_rounded(12.0)
-        .child(header);
+        .child(header)
+        .child(el().h(1.0).fill(t.wash(0.07)));
     if term.sessions.len() > 1 {
         pane = pane.child(strip);
     }
@@ -5628,7 +5741,7 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
                     t,
                     t.dim(0.75),
                     None,
-                    |s: &mut State| {
+                    |s: &mut State, _: &mut rune::Tx| {
                         s.rest.task_quick_open = true;
                         s.rest.task_open = None;
                     },
@@ -7202,9 +7315,17 @@ mod tests {
                 total: Some(3),
             })),
         );
-        // Stepping past the loaded page loads the next one.
-        rest.step_find(Step::Next, 0);
+        // Settle lands on the tail-default first jump
+        // (last hit) and publishes its exact target; the
+        // wash reads the searched query, not the field.
         assert_eq!(rest.find_index, 1);
+        let target = rest.find_target.clone().expect("target published");
+        assert_eq!((target.seq, target.occurrence), (2, 0));
+        let mark = rest.find_mark().expect("exact mark");
+        assert_eq!(mark.query, "swap");
+        assert_eq!(mark.target, Some(target.clone()));
+        assert_eq!(mark.local_index, None);
+        // Stepping past the loaded page loads the next one.
         rest.step_find(Step::Next, 0);
         let pending = rest.take_pending();
         assert_eq!(
@@ -7228,6 +7349,21 @@ mod tests {
         );
         assert_eq!(rest.find_index, 2, "lands on first new hit");
         assert_eq!(rest.find.data().unwrap().hits.len(), 3);
+        assert_eq!(
+            rest.find_target.as_ref().map(|t| t.seq),
+            Some(3),
+            "paging landing publishes the new target"
+        );
+        // Picking a row re-publishes with a fresh generation
+        // so re-jumping to the same match scrolls again.
+        rest.select_find(0);
+        let picked = rest.find_target.clone().expect("picked target");
+        assert_eq!((picked.seq, picked.occurrence), (1, 0));
+        assert!(picked.generation > target.generation);
+        // Stepping wraps and re-targets.
+        rest.step_find(Step::Prev, 0);
+        assert_eq!(rest.find_index, 2);
+        assert_eq!(rest.find_target.as_ref().map(|t| t.seq), Some(3));
         // Invalid day text never commits; a real day does.
         rest.find_from = TextEdit::new("2026-13-40");
         rest.tick(1.0, Link::Online, "t1");
@@ -7241,6 +7377,8 @@ mod tests {
         rest.tick(1.2, Link::Online, "t1");
         assert!(rest.find.data().is_none());
         assert!(rest.find_key.is_none());
+        assert!(rest.find_target.is_none(), "clear drops the target");
+        assert!(rest.find_mark().is_none(), "clear drops the wash");
     }
 
     #[test]

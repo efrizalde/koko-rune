@@ -241,9 +241,9 @@ glyphs! {
     HOME = r##"<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M9.5 21v-6.5h5V21Z" fill="currentColor" fill-opacity="0.35"/>"##;
     TASKS = r##"<path d="m3.5 6 1.6 1.6L8 4.7M3.5 12l1.6 1.6L8 10.7M3.5 18l1.6 1.6L8 16.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.5 5.5H21M11.5 11.5H21M11.5 17.5H21" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
     FEATHER = r#"<path d="M12.67 19a2 2 0 0 0 1.42-.59l6.15-6.15a6 6 0 0 0-8.49-8.49L5.6 9.92A2 2 0 0 0 5 11.34V18a1 1 0 0 0 1 1Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8 2 22M17.5 15H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CALENDAR = r##"<rect x="3.5" y="5" width="17" height="15.5" rx="2.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h12a2.5 2.5 0 0 1 2.5 2.5V10h-17Z" fill="currentColor"/><path d="M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
+    CALENDAR = r##"<rect x="3.5" y="5" width="17" height="15.5" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M3.5 10h17M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M7 14h.01M12 14h.01M17 14h.01M7 17.5h.01M12 17.5h.01" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"##;
     BRANCH = r#"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CHART = r##"<path d="M4 20.5h17" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M7 20v-5M12 20V9M17 20V4.5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>"##;
+    CHART = r##"<path d="M3.5 20.5h17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><rect x="6" y="13" width="3.4" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="10.8" y="8" width="3.4" height="12" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="15.6" y="10.5" width="3.4" height="9.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#;
     GEAR = r##"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/>"##;
     PANEL = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 4v16" stroke="currentColor" stroke-width="1.8"/>"#;
@@ -259,8 +259,10 @@ glyphs! {
     FILTER = r#"<path d="M4 6h16M7 12h10M10 18h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     FOLDER = r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
     ARCHIVE = r#"<rect x="3" y="4" width="18" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9Z" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M10 13h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    PIN = r#"<path d="M9 3.5h6l-.8 6 3.3 3.5H6.5L9.8 9.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 13v7.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    HOURGLASS = r#"<path d="M7 3.5h10M7 20.5h10M8 3.5c0 5 8 5 8 8.5s-8 3.5-8 8.5M16 3.5c0 5-8 5-8 8.5s8 3.5 8 8.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    PIN = r#"<path d="M14.5 3.5a2.8 2.8 0 0 1 4 4L13 13l-4-4Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m9.5 14.5-4.5 4.5M7 10l7 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
+    HOURGLASS = r#"<path d="M6 3h12M6 21h12M7.5 3v3.2c0 2 1.2 3.4 2.7 4.5 1 .7 1 .9 0 1.6-1.5 1.1-2.7 2.5-2.7 4.5V21M16.5 3v3.2c0 2-1.2 3.4-2.7 4.5-1 .7-1 .9 0 1.6 1.5 1.1 2.7 2.5 2.7 4.5V21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    ANTENNA = r#"<circle cx="12" cy="9" r="1.8" fill="currentColor"/><path d="M8.6 5.6a4.8 4.8 0 0 0 0 6.8M15.4 5.6a4.8 4.8 0 0 1 0 6.8M5.8 2.8a8.8 8.8 0 0 0 0 12.4M18.2 2.8a8.8 8.8 0 0 1 0 12.4M12 10.8V21M8.5 21h7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    CHAT_PLUS = r#"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 8.5v6M9 11.5h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     ALERT = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 7.5v5.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="16.4" r="1.2" fill="currentColor"/>"#;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
@@ -271,20 +273,25 @@ glyphs! {
     CHAT = r#"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#;
     KEYBOARD = r#"<rect x="2.5" y="6" width="19" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     SHIELD = r#"<path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m9 11.5 2.2 2.2L15.5 9.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    ARROW_L = r#"<path d="M9 5 4.5 10 9 15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 10h9a5.5 5.5 0 0 1 0 11h-2.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
+    ARROW_L = r#"<path d="M19.5 12h-15M10 5.5 4.5 12l5.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_R = r#"<path d="M4 12h15.5M14 5.5l6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    PANEL_R = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 4v16" stroke="currentColor" stroke-width="1.8"/>"#;
-    SPLIT_PLUS = r#"<rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8.5v7M8.5 12h7" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
-    WINDOW = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 4v16" stroke="currentColor" stroke-width="1.8"/>"#;
-    STAR = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="currentColor" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    PANEL_R = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4v16" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
+    WINDOW = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4v16" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
+    STAR_O = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
+    BOLT = r#"<path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
+    SPARKLE = r#"<path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M19 16.5l.8 2.2 2.2.8-2.2.8L19 22.5l-.8-2.2-2.2-.8 2.2-.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>"#;
+    GLOBE = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3 12h18M12 3c2.7 2.6 4 5.6 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.6-4-9s1.3-6.4 4-9Z" fill="none" stroke="currentColor" stroke-width="1.7"/>"#;
+    KNOT = r#"<circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 2.8a9.2 9.2 0 0 1 8 4.6M20.8 15a9.2 9.2 0 0 1-6 6.2M8 20.6A9.2 9.2 0 0 1 3.2 12M4.6 6.4A9.2 9.2 0 0 1 12 2.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    PI_MARK = r#"<path d="M4 7.5h16M8.5 7.5v9a3 3 0 0 0 3 3M15.5 7.5v12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
+    A_MARK = r#"<path d="M12 3.5 20.5 20h-4.7L12 11.5 8.2 20H3.5Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#;
+    SWIRL = r#"<path d="M20.5 12a8.5 8.5 0 1 1-2.5-6M20.8 3.8v4.4h-4.4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/>"#;
+    OC_MARK = r##"<rect x="4.5" y="4.5" width="15" height="15" rx="2" fill="currentColor"/><rect x="9" y="9" width="6" height="6" fill="#fff" fill-opacity="0.85"/>"##;
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X = r#"<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     HAND = r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.8-3.2L3 13.6a1.6 1.6 0 0 1 2.7-1.7L8 14.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHECK = r#"<path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     LOCK_OPEN = r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M8 10.5V7a4 4 0 0 1 7.8-1.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
-    TRIANGLE = r#"<path d="M12 4 21 20H3Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
-    SQUARE = r#"<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/>"#;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,6 +565,7 @@ struct ModelChoice {
     desc: String,
     efforts: Vec<String>,
     default_effort: Option<String>,
+    is_default: bool,
 }
 
 /// Models for an agent: live catalog rows, else the seeded
@@ -577,18 +585,21 @@ fn models_for(s: &State, agent: usize) -> Vec<ModelChoice> {
                     m.efforts.clone()
                 },
                 default_effort: m.default_effort.clone(),
+                is_default: m.is_default,
             })
             .collect();
     }
     if s.catalog.is_empty() && agent == 0 {
         return CODEX_MODELS
             .iter()
-            .map(|(name, desc)| ModelChoice {
+            .enumerate()
+            .map(|(i, (name, desc))| ModelChoice {
                 id: (*name).to_owned(),
                 name: (*name).to_owned(),
                 desc: (*desc).to_owned(),
                 efforts: EFFORTS.iter().map(|e| e.to_lowercase()).collect(),
                 default_effort: None,
+                is_default: i == 0,
             })
             .collect();
     }
@@ -1729,6 +1740,12 @@ impl State {
             daemon::Event::NotesChanged => {
                 self.dock.refresh_notes();
             }
+            daemon::Event::LimitsChanged => {
+                // v1 re-asks pooled cached while Limits is open.
+                if self.rest.page == rest::Page::Usage && self.features.limits_tab {
+                    self.features.limits_requested = false;
+                }
+            }
             daemon::Event::TasksList(result) => match result {
                 Ok(mut tasks) => {
                     for task in &mut tasks {
@@ -1980,14 +1997,15 @@ pub(crate) fn label(s: &str, size: f32, weight: f32, color: Color) -> El {
     text(s.to_owned()).font(font(size, weight)).color(color)
 }
 
-/// 24px icon-button, glyph 17 (v1 icon-pack ink ~15px).
+/// 24px icon-button, glyph 15 (v1 sm icon-button,
+/// audit §2.1/§2.3: 24px buttons, glyph 15).
 fn icon_button(key: &str, glyph: &'static Icon, t: Tokens, color: Color) -> El {
     el().key(key.to_owned())
         .size(24.0, 24.0)
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(glyph, 17.0).color(color))
+        .child(icon(glyph, 15.0).color(color))
 }
 
 /// Icon button with a press handler (projects org controls).
@@ -2054,20 +2072,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .label("Go back")
                 .on_press(|s: &mut State| rest::go_back(s)),
         )
-        .child(
-            el().key("tb-forward")
-                .size(28.0, 28.0)
-                .radius(7.0)
-                .center()
-                .hover(t.wash(0.037))
-                .child(
-                    el().size(17.0, 17.0)
-                        .radius(9.0)
-                        .center()
-                        .fill(t.pack(0x00B0_CDE0))
-                        .child(icon(&ARROW_R, 11.0).color(Color::WHITE)),
-                ),
-        );
+        .child(chrome_button("tb-forward", &ARROW_R, t, t.dim(0.45)));
     let divider = el()
         .key("titlebar-divider")
         .size(1.0, 20.0)
@@ -2093,7 +2098,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
         )
         .child(chrome_button("tb-more", &DOTS, t, t.pack(0x00F8_CC60)))
         .child(
-            chrome_button("tb-dock", &SPLIT_PLUS, t, t.pack(0x007B_D39C))
+            chrome_button("tb-dock", &PANEL_R, t, t.dim(0.72))
                 .role("button")
                 .label("Toggle right sidebar")
                 .on_press(|s: &mut State| s.dock.toggle()),
@@ -2308,7 +2313,22 @@ fn rail(s: &State, t: Tokens) -> El {
                 Color::TRANSPARENT
             })
             .hover(t.wash(0.037))
-            .child(icon(glyph, 17.0).color(t.pack(*color)));
+            .child(icon(glyph, 17.0).color(t.pack(*color)))
+            .child(
+                if i == 2
+                    && s.rest
+                        .tasks
+                        .iter()
+                        .any(|task| task.status == rest::TaskStatus::NeedsReview)
+                {
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(hue(0x00F5_9E0B))
+                        .absolute(26.0, 3.0)
+                } else {
+                    el().size(0.0, 0.0)
+                },
+            );
         dest = match i {
             0 => dest.on_press(|s: &mut State| {
                 s.record_nav();
@@ -2372,7 +2392,7 @@ fn rail(s: &State, t: Tokens) -> El {
                 .child(label(&initial, 14.0, 600.0, t.pack(0x006C_B4EE))),
         );
     }
-    col_.child(el().h(12.0))
+    col_.child(el().w(24.0).h(1.0).my(8.0).fill(t.dim(0.12)))
         .child(
             el().key("rail-plus")
                 .role("button")
@@ -2488,7 +2508,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .w_full()
             .items_center()
             .gap(4.0)
-            .pl(8.0 + depth * 8.0)
+            .pl(10.0 + depth * 6.0)
             .pr(4.0)
             .radius(8.0)
             .fill(t.wash(0.037))
@@ -2558,12 +2578,10 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .w_full()
         .items_center()
         .gap(4.0)
-        .pl(8.0 + depth * 8.0)
-        .pr(if th.status == Status::Idle && !th.unread {
-            14.0
-        } else {
-            8.0
-        })
+        .pl(10.0 + depth * 6.0)
+        // Ref trailing status ink ends ~14px shy of the
+        // card edge, idle rows included.
+        .pr(14.0)
         .radius(8.0)
         .fill(if selected {
             t.wash(0.037)
@@ -2652,24 +2670,31 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .shrink()
                 .truncate(),
         )
-        .child(icon_button(
-            &format!("project-{pi}-coordinator"),
-            &BRANCH,
-            t,
-            t.pack(0x00F8_9FBE),
-        ))
-        .child(icon_button(
-            &format!("project-{pi}-new"),
-            &CHAT,
-            t,
-            t.pack(0x006C_B4EE),
-        ))
-        .child(icon_button(
-            &format!("project-{pi}-open"),
-            if p.collapsed { &CHEV_R } else { &CHEV_D },
-            t,
-            t.pack(0x006C_B4EE),
-        ));
+        // Trailing cluster: 24px buttons at 24px pitch
+        // (62b5248 ref ink centres 24 apart); the header
+        // row's 4px gap is folder-to-name only.
+        .child(
+            row()
+                .items_center()
+                .child(icon_button(
+                    &format!("project-{pi}-coordinator"),
+                    &ANTENNA,
+                    t,
+                    t.pack(0x00F8_9FBE),
+                ))
+                .child(icon_button(
+                    &format!("project-{pi}-new"),
+                    &CHAT_PLUS,
+                    t,
+                    t.pack(0x006C_B4EE),
+                ))
+                .child(icon_button(
+                    &format!("project-{pi}-open"),
+                    if p.collapsed { &CHEV_R } else { &CHEV_D },
+                    t,
+                    t.pack(0x006C_B4EE),
+                )),
+        );
     let mut block = col()
         .key(format!("project-block-{pi}"))
         .mx(6.0)
@@ -2691,7 +2716,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .key(format!("project-{pi}-empty"))
                 .h(28.0)
                 .items_center()
-                .pl(30.0)
+                .pl(36.0)
                 .child(label("No threads yet", 14.0, 400.0, t.dim(0.52))),
         );
     }
@@ -2731,7 +2756,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .h(28.0)
                 .items_center()
                 .gap(4.0)
-                .pl(10.0)
+                .pl(16.0)
                 .pr(8.0)
                 .radius(8.0)
                 .hover(t.wash(0.037))
@@ -2769,14 +2794,14 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .h(28.0)
                 .items_center()
                 .gap(4.0)
-                .pl(17.0)
+                .pl(16.0)
                 .pr(8.0)
                 .radius(8.0)
                 .hover(t.wash(0.037))
                 .child(
                     el().size(16.0, 16.0)
                         .center()
-                        .child(icon(&ARCHIVE, 14.0).color(t.pack(0x0083_BEEE))),
+                        .child(icon(&ARCHIVE, 12.0).color(t.pack(0x0083_BEEE))),
                 )
                 .child(label("Archived", 14.0, 400.0, t.dim(0.52))),
         );
@@ -2998,9 +3023,12 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 .truncate(),
         );
     }
-    let mut section = section.child(el().grow(1.0));
+    let section = section.child(el().grow(1.0));
+    // Trailing cluster at 24px pitch like the project
+    // header (ref ink centres 239/263/287).
+    let mut trailing = row().items_center();
     if ui.view == projects::View::Activity {
-        section = section.child(press_button(
+        trailing = trailing.child(press_button(
             "activity-new-thread",
             &EDIT,
             t,
@@ -3012,7 +3040,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
             },
         ));
     }
-    let section = section
+    let trailing = trailing
         .child(press_button(
             "mark-all-read",
             &CHECKS,
@@ -3043,7 +3071,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .child(
             press_button(
                 "add-project",
-                &projects::FOLDER_FILLED,
+                &projects::FOLDER_PLUS,
                 t,
                 t.pack(0x00FE_C844),
                 |s: &mut State| {
@@ -3060,7 +3088,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 Color::TRANSPARENT
             }),
         );
-
+    let section = section.child(trailing);
     let list = if ui.view == projects::View::Activity {
         projects::activity_list(s, t)
     } else {
@@ -3345,13 +3373,19 @@ fn chip(
 }
 
 fn agent_mark(agent: usize, t: Tokens) -> El {
+    // Brand marks in rail order (62b5248 picker refs):
+    // Codex knot, Claude asterisk, OpenCode square, pi,
+    // Oh My Pi (purple pi), Cursor cube, Antigravity A,
+    // Grok swirl.
     match agent {
+        0 => icon(&KNOT, 14.0).color(t.dim(0.8)),
         1 => icon(&MARK, 13.0).color(CLAUDE),
-        0 => icon(&CUBE, 14.0).color(t.dim(0.75)),
-        2 => icon(&SQUARE, 13.0).color(t.dim(0.65)),
-        4 => icon(&TRIANGLE, 13.0).color(hue(0x008C_74CC)),
-        6 => icon(&TRIANGLE, 13.0).color(t.pack(0x006C_B4EE)),
-        _ => icon(&CUBE, 13.0).color(t.dim(0.6)),
+        2 => icon(&OC_MARK, 13.0).color(t.dim(0.85)),
+        3 => icon(&PI_MARK, 13.0).color(t.dim(0.85)),
+        4 => icon(&PI_MARK, 13.0).color(hue(0x008C_74CC)),
+        5 => icon(&CUBE, 13.0).color(t.dim(0.75)),
+        6 => icon(&A_MARK, 13.0).color(hue(0x003B_82C4)),
+        _ => icon(&SWIRL, 13.0).color(t.dim(0.8)),
     }
 }
 
@@ -3680,12 +3714,14 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             } else {
                 icon(&CHAT, 15.0).color(t.dim(0.62))
             })
-            .child(if s.new_chat || narrow {
-                el().size(0.0, 0.0)
-            } else {
-                // Goal chip (v1 header chip): flag + goal
-                // text when set, press opens the editor.
-                let goal_text = if s.features.goal_thread == current_thread_id(s) {
+            .child({
+                // Goal chip (v1): flag + goal text only
+                // while a goal is set on this thread; the
+                // resting strip is chat + keyboard (refs).
+                // Migrate lives in the palette commands.
+                let goal_text = if s.new_chat || s.features.goal_thread != current_thread_id(s) {
+                    None
+                } else {
                     s.features.goal.as_ref().map(|g| {
                         if g.paused {
                             format!("Goal paused: {}", g.text)
@@ -3693,52 +3729,35 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                             format!("Goal: {}", g.text)
                         }
                     })
-                } else {
-                    None
                 };
-                row()
-                    .key("goal-chip")
-                    .role("button")
-                    .label(goal_text.clone().unwrap_or_else(|| "Set a goal".to_owned()))
-                    .h(26.0)
-                    .items_center()
-                    .gap(5.0)
-                    .px(6.0)
-                    .radius(7.0)
-                    .hover(t.wash(0.05))
-                    .on_press(|s: &mut State| {
-                        let tid = current_thread_id(s);
-                        if !tid.is_empty() {
-                            open_goal_editor(s, &tid, None);
-                        }
-                    })
-                    .child(icon(&crate::rest::FLAG, 15.0).color(t.pack(0x00FC_A3C1)))
-                    .child(match goal_text {
-                        Some(text) if !narrow => label(&text, 12.5, 400.0, t.dim(0.75))
-                            .shrink()
-                            .truncate()
-                            .w(220.0),
-                        _ => el().size(0.0, 0.0),
-                    })
-            })
-            .child(if s.new_chat || narrow {
-                el().size(0.0, 0.0)
-            } else {
-                row()
-                    .key("migrate-open")
-                    .role("button")
-                    .label("Migrate to project…")
-                    .h(26.0)
-                    .items_center()
-                    .px(6.0)
-                    .radius(7.0)
-                    .hover(t.wash(0.05))
-                    .on_press(|s: &mut State| {
-                        s.features.migrate_open = true;
-                        s.features.migrate_error = None;
-                        s.features.migrate_query = TextEdit::default();
-                    })
-                    .child(label("Migrate…", 12.5, 400.0, t.dim(0.75)))
+                match goal_text {
+                    Some(text) => row()
+                        .key("goal-chip")
+                        .role("button")
+                        .label(text.clone())
+                        .h(26.0)
+                        .items_center()
+                        .gap(5.0)
+                        .px(6.0)
+                        .radius(7.0)
+                        .hover(t.wash(0.05))
+                        .on_press(|s: &mut State| {
+                            let tid = current_thread_id(s);
+                            if !tid.is_empty() {
+                                open_goal_editor(s, &tid, None);
+                            }
+                        })
+                        .child(icon(&crate::rest::FLAG, 15.0).color(t.pack(0x00FC_A3C1)))
+                        .child(if narrow {
+                            el().size(0.0, 0.0)
+                        } else {
+                            label(&text, 12.5, 400.0, t.dim(0.75))
+                                .shrink()
+                                .truncate()
+                                .w(220.0)
+                        }),
+                    None => el().size(0.0, 0.0),
+                }
             })
             .child(if s.draft.text.trim().is_empty() || narrow {
                 el().size(0.0, 0.0)
@@ -3810,7 +3829,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 })
                 .hover(t.wash(0.05))
                 .on_press(|s: &mut State| s.picker_agent = agent_count(s))
-                .child(icon(&STAR, 13.0).color(t.pack(0x00FC_D065)))
+                .child(icon(&STAR_O, 13.0).color(t.dim(0.62)))
                 .child(label("Favorites", 13.0, 500.0, t.dim(0.55))),
         )
         .child(el().h(1.0).mx(6.0).fill(t.wash(0.07)));
@@ -3886,43 +3905,58 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .pt(6.0),
         );
     } else {
-        list = list.child(
-            row()
-                .key("picker-model-default")
-                .role("button")
-                .label("Agent default")
-                .h(28.0)
-                .items_center()
-                .pl(8.0)
-                .radius(6.0)
-                .fill(t.popover_field)
-                .hover(t.wash(0.06))
-                .on_press(move |s: &mut State| {
-                    if pick_model(s, viewed, None) {
-                        s.picker_open = false;
-                    }
-                })
-                .child(label("Agent default", 13.5, 400.0, t.dim(0.9))),
-        );
+        // v1 picker: no separate Agent-default row — the
+        // catalog default model carries a Default chip and
+        // the selected fill (62b5248 model-picker refs).
+        // The row only paints when the agent has no models
+        // to pick from, so the default stays reachable.
+        let choices = models_for(s, viewed);
+        if choices.is_empty() {
+            list = list.child(
+                row()
+                    .key("picker-model-default")
+                    .role("button")
+                    .label("Agent default")
+                    .h(28.0)
+                    .items_center()
+                    .pl(11.0)
+                    .radius(6.0)
+                    .fill(t.popover_field)
+                    .hover(t.wash(0.06))
+                    .on_press(move |s: &mut State| {
+                        if pick_model(s, viewed, None) {
+                            s.picker_open = false;
+                        }
+                    })
+                    .child(label("Agent default", 13.5, 400.0, t.dim(0.9))),
+            );
+        }
         let mut shown = 0;
-        for (i, choice) in models_for(s, viewed).into_iter().enumerate() {
+        for (i, choice) in choices.into_iter().enumerate() {
             if !query.is_empty() && !choice.name.to_lowercase().contains(&query) {
                 continue;
             }
             shown += 1;
             let picked = choice.clone();
+            let selected = s.model_id.as_deref() == Some(choice.id.as_str())
+                || (s.model_id.is_none() && choice.is_default);
             list = list.child(
                 row()
                     .key(format!("picker-model-{i}"))
                     .role("button")
                     .label(choice.name.clone())
+                    .a11y_selected(selected)
                     .h(43.0)
                     .items_center()
                     .gap(8.0)
-                    .pl(8.0)
-                    .pr(6.0)
-                    .radius(6.0)
-                    .fill(Color::TRANSPARENT)
+                    .pl(11.0)
+                    .pr(10.0)
+                    .radius(8.0)
+                    .fill(if selected {
+                        t.popover_field
+                    } else {
+                        Color::TRANSPARENT
+                    })
                     .hover(t.wash(0.05))
                     .on_press(move |s: &mut State| {
                         if pick_model(s, viewed, Some(&picked)) {
@@ -3931,21 +3965,38 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     })
                     .child(
                         col()
-                            .grow(1.0)
+                            .w(192.0)
                             .shrink()
-                            .child(label(&choice.name, 13.5, 400.0, t.text).truncate())
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(7.0)
+                                    .child(label(&choice.name, 14.0, 400.0, t.text).truncate())
+                                    .child(if choice.is_default {
+                                        row()
+                                            .h(17.0)
+                                            .items_center()
+                                            .px(6.0)
+                                            .radius(5.0)
+                                            .border(1.0, t.wash(0.14))
+                                            .child(label("Default", 11.0, 400.0, t.dim(0.62)))
+                                    } else {
+                                        el().size(0.0, 0.0)
+                                    }),
+                            )
                             .child(label(&choice.desc, 12.5, 400.0, t.dim(0.45)).truncate()),
                     )
+                    .child(el().grow(1.0))
                     .child(kbd("Ctrl", t))
                     .child(kbd(&format!("{}", i + 1), t))
-                    .child(icon(&STAR, 12.0).color(t.pack(0x00FC_D065))),
+                    .child(icon(&STAR_O, 13.0).color(t.dim(0.62))),
             );
         }
         if shown == 0 && !query.is_empty() {
             list = list.child(
                 label("No models match", 13.5, 400.0, t.dim(0.6))
                     .key("picker-no-match")
-                    .pl(8.0)
+                    .pl(11.0)
                     .pt(6.0),
             );
         }
@@ -3999,11 +4050,15 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     pick_effort(s, &step);
                 })
                 .child(if thumb {
-                    el().size(26.0, 26.0)
-                        .radius(13.0)
-                        .fill(hue(0x000E_9F8A))
+                    // v1 effort thumb: green globe disc
+                    // filling the 32px track.
+                    el().size(30.0, 30.0)
+                        .radius(15.0)
+                        .center()
+                        .fill(hue(0x0012_9E6E))
                         .border(1.0, t.wash(0.12))
                         .shadow(1.0, 4.0, Color::BLACK.alpha(0.15))
+                        .child(icon(&GLOBE, 26.0).color(Color::WHITE.alpha(0.85)))
                 } else {
                     el().size(4.0, 4.0).radius(2.0).fill(t.dim(0.35))
                 }),
@@ -4074,7 +4129,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .key("picker-effort")
                 .px(12.0)
                 .pt(8.0)
-                .pb(12.0)
+                .pb(10.0)
                 .gap(6.0)
                 .child(
                     row()
@@ -4088,9 +4143,11 @@ fn model_picker(s: &State, t: Tokens) -> El {
                             hue(0x000E_7C86),
                         ))
                         .child(el().grow(1.0))
-                        .child(icon(&STAR, 12.0).color(t.pack(0x00FC_D065)))
-                        .child(el().w(10.0))
-                        .child(icon(&REFRESH, 13.0).color(t.pack(0x006C_B4EE))),
+                        .child(icon(&BOLT, 13.0).color(t.dim(0.62)))
+                        .child(el().w(12.0))
+                        .child(icon(&SPARKLE, 13.0).color(t.dim(0.62)))
+                        .child(el().w(12.0))
+                        .child(icon(&REFRESH, 13.0).color(t.dim(0.62))),
                 )
                 .child(slider),
         );
@@ -4101,7 +4158,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
         .radius(12.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.10))
-        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .shadow(2.0, 16.0, Color::BLACK.alpha(0.10))
         .clip_rounded(12.0)
         .child(rail)
         .child(pane)
@@ -4873,17 +4930,444 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
-/// Usage page (v1 usage/UsagePage, summary tab): period +
-/// group pickers over live `usage.summary`, totals, rows
-/// with turns/input/output/cached/tokens/cost and cache
-/// savings. Limits tab is owed (named, not faked).
+/// Usage/Limits tab switch (v1 TABS segmented).
+fn usage_tabs(s: &State, t: Tokens) -> El {
+    let mut tabs = row().key("usage-tab").items_center().gap(4.0);
+    for (limits, name) in [(false, "Usage"), (true, "Limits")] {
+        let active = s.features.limits_tab == limits;
+        tabs = tabs.child(
+            row()
+                .key(format!("usage-tab-{name}"))
+                .role("button")
+                .label(name.to_owned())
+                .a11y_selected(active)
+                .h(28.0)
+                .items_center()
+                .px(12.0)
+                .radius(8.0)
+                .fill(if active {
+                    t.wash(0.105)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    if s.features.limits_tab != limits {
+                        s.features.limits_tab = limits;
+                        // Each tab entry re-reads (v1 effects).
+                        s.features.usage_requested = false;
+                        s.features.limits_requested = false;
+                    }
+                })
+                .child(label(name, 13.0, 500.0, t.text)),
+        );
+    }
+    tabs
+}
+
+/// One pooled account card (v1 LimitCard): header, window
+/// bars with pace tick, reset credits, stale caption,
+/// pooled/machine line.
+fn limit_card(
+    card: features::LimitCard<'_>,
+    group_cards: usize,
+    machines: usize,
+    s: &State,
+    t: Tokens,
+) -> El {
+    let show_default = group_cards > 1;
+    let show_machine = machines > 1;
+    let entry = card.entry;
+    let now = daemon::now_unix();
+    let fill_mode = s.features.limits_fill;
+    let mut head = row().items_center().gap(8.0).child(
+        label(&features::limit_card_title(card), 13.0, 500.0, t.text)
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+    );
+    if show_default && card.account.is_some_and(|a| a.is_default) {
+        head = head.child(label("Default", 11.0, 400.0, t.dim(0.62)));
+    }
+    let plan = entry
+        .plan
+        .clone()
+        .or_else(|| card.account.and_then(|a| a.plan.clone()))
+        .unwrap_or_default();
+    if !plan.is_empty() {
+        head = head.child(label(&plan, 12.0, 400.0, t.dim(0.62)));
+    }
+    let mut body = col()
+        .key(format!(
+            "usage-limit-card-{}",
+            entry.account_key.clone().unwrap_or_else(|| format!(
+                "{}:{}",
+                entry.provider,
+                entry.instance.as_deref().unwrap_or("default")
+            ))
+        ))
+        .grow(1.0)
+        .shrink()
+        .gap(16.0)
+        .padding(16.0)
+        .radius(12.0)
+        .border(1.0, t.wash(0.09))
+        .child(head);
+    for window in &entry.limits {
+        let used = features::limit_used(window, now);
+        let pace = features::limit_pace(window, now);
+        let mut block = col().gap(7.0).child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(label(&features::limit_label(window), 12.0, 400.0, t.text).grow(1.0))
+                .child(label(
+                    &features::limit_usage_label(window, now),
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                )),
+        );
+        if let Some(used) = used {
+            let fill = features::limit_fill_percent(used, fill_mode);
+            let color = match features::limit_tone(used) {
+                "critical" => t.red,
+                "warning" => Color::srgb(0x00B7_791F),
+                _ => t.dim(0.65),
+            };
+            #[expect(clippy::cast_possible_truncation, reason = "bar proportion")]
+            let mut bar = row()
+                .key(format!("usage-limit-bar-{}", window.name))
+                .h(4.0)
+                .radius(2.0)
+                .fill(t.wash(0.10))
+                .child(el().grow(fill as f32).h(4.0).radius(2.0).fill(color))
+                .child(el().grow((100.0 - fill) as f32).h(4.0));
+            if let Some((even_left, _, _)) = &pace {
+                let tick = if fill_mode == features::LimitFill::Used {
+                    100.0 - even_left
+                } else {
+                    *even_left
+                };
+                #[expect(clippy::cast_possible_truncation, reason = "tick proportion")]
+                let tick_row = row()
+                    .h(10.0)
+                    .child(el().grow(tick as f32).h(10.0))
+                    .child(el().w(1.0).h(10.0).fill(t.dim(0.45)))
+                    .child(el().grow((100.0 - tick) as f32).h(10.0));
+                bar = col().child(bar).child(tick_row.absolute(0.0, -3.0));
+            }
+            block = block.child(bar);
+        }
+        let reset = features::limit_reset_label(window, now);
+        if reset.is_some() || pace.is_some() {
+            let mut line = row().items_center().gap(8.0);
+            if let Some(reset) = reset {
+                line = line.child(label(&reset, 11.0, 400.0, t.dim(0.62)).grow(1.0));
+            } else {
+                line = line.child(el().grow(1.0));
+            }
+            if let Some((_, pace_label, short)) = pace {
+                line = line.child(label(
+                    &pace_label,
+                    11.0,
+                    400.0,
+                    if short {
+                        Color::srgb(0x00B7_791F)
+                    } else {
+                        t.dim(0.62)
+                    },
+                ));
+            }
+            block = block.child(line);
+        }
+        body = body.child(block);
+    }
+    if let Some((available, _redeemable)) = entry.reset_credits.filter(|(n, _)| *n > 0) {
+        // Redeem dialog owed (docs/usage-limits.md); the
+        // count paints, no dead button fakes the action.
+        body = body.child(label(
+            &format!(
+                "{available} reset {}",
+                if available == 1 { "credit" } else { "credits" }
+            ),
+            12.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    if let Some(caption) = features::stale_caption(entry, now) {
+        body = body.child(label(&caption, 11.0, 400.0, t.dim(0.62)).wrap());
+    }
+    if entry.pooled_from.len() > 1 {
+        body = body.child(label(
+            &format!("Pooled · {} machines", entry.pooled_from.len()),
+            12.0,
+            500.0,
+            t.text,
+        ));
+    } else if show_machine && let Some(machine) = &entry.machine_name {
+        body = body.child(label(&format!("On {machine}"), 11.0, 400.0, t.dim(0.62)));
+    }
+    body
+}
+
+/// Limits tab (v1 UsagePage limits sections): fill-mode
+/// segmented, Refresh (forced re-read), account-limit
+/// cards grouped by provider, quota sources.
+fn limits_view(s: &State, t: Tokens) -> El {
+    let f = &s.features;
+    let now = daemon::now_unix();
+    let mut toolbar = row()
+        .key("usage-toolbar")
+        .items_center()
+        .gap(8.0)
+        .child(label("Usage", 20.0, 600.0, t.text).grow(1.0))
+        .child(label("Limit bars fill by", 12.0, 400.0, t.dim(0.62)));
+    for (fill_mode, name) in [
+        (features::LimitFill::Remaining, "Remaining"),
+        (features::LimitFill::Used, "Used"),
+    ] {
+        let active = f.limits_fill == fill_mode;
+        toolbar = toolbar.child(
+            row()
+                .key(format!("usage-fill-{name}"))
+                .role("button")
+                .label(name.to_owned())
+                .a11y_selected(active)
+                .h(28.0)
+                .items_center()
+                .px(10.0)
+                .radius(8.0)
+                .fill(if active {
+                    t.wash(0.105)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| s.features.limits_fill = fill_mode)
+                .child(label(name, 13.0, 500.0, t.text)),
+        );
+    }
+    toolbar = toolbar
+        .child(dialog_button(
+            "usage-refresh",
+            if f.limits_loading {
+                "Loading…"
+            } else {
+                "Refresh"
+            },
+            DialogButton::Secondary,
+            (!f.limits_loading).into(),
+            t,
+            |s: &mut State| {
+                s.features.limits_requested = true;
+                s.features.limits_loading = true;
+                s.features
+                    .outbox
+                    .push(features::Call::Limits { refresh: true });
+            },
+        ))
+        .child(usage_tabs(s, t));
+    let body = col()
+        .key("page-usage")
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .px(40.0)
+        .pt(26.0)
+        .pb(40.0)
+        .gap(16.0)
+        .fill(t.content)
+        .corners([12.0, 12.0, 12.0, 12.0])
+        .border(0.6, t.card_edge)
+        .child(toolbar);
+    let mut sections = col().key("usage-limits").gap(28.0);
+    if s.conn != daemon::Conn::Connected {
+        sections = sections.child(label(
+            "Not connected to kokod — limits load when the daemon answers.",
+            14.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    if let Some(error) = &f.limits_error {
+        sections = sections.child(label(error, 13.5, 400.0, t.red).wrap());
+        if f.limits.is_some() {
+            sections = sections.child(label(
+                "Showing the last loaded limits.",
+                13.0,
+                400.0,
+                t.dim(0.62),
+            ));
+        }
+    }
+    let groups = f.limits.as_ref().map(features::UsageLimits::groups);
+    match (&f.limits, &groups) {
+        (None, _) => {
+            if f.limits_loading || s.conn == daemon::Conn::Connected {
+                sections = sections.child(
+                    label("Reading account limits…", 13.0, 400.0, t.dim(0.62))
+                        .key("usage-limits-loading"),
+                );
+            }
+        }
+        (Some(limits), Some(groups)) if groups.is_empty() => {
+            if f.limits_loading || !limits.refreshing.is_empty() {
+                sections = sections.child(
+                    label("Reading account limits…", 13.0, 400.0, t.dim(0.62))
+                        .key("usage-limits-loading"),
+                );
+            } else {
+                sections = sections.child(
+                    col()
+                        .key("usage-limits-empty")
+                        .gap(10.0)
+                        .py(30.0)
+                        .child(label("No account limits yet", 15.0, 500.0, t.text))
+                        .child(
+                            label(
+                                "Limits appear here once a signed-in agent reports its plan windows. Refresh to read them now.",
+                                13.0,
+                                400.0,
+                                t.dim(0.62),
+                            )
+                            .wrap(),
+                        ),
+                );
+            }
+        }
+        (Some(limits), Some(groups)) => {
+            let detail = if f.limits_loading || !limits.refreshing.is_empty() {
+                "Updating…".to_owned()
+            } else {
+                features::updated_ago(limits.newest_updated(), now)
+                    .map(|ago| format!("Updated {ago}"))
+                    .unwrap_or_default()
+            };
+            sections = sections.child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(label("Account limits", 14.0, 600.0, t.text).grow(1.0))
+                    .child(label(&detail, 12.0, 400.0, t.dim(0.62))),
+            );
+            if limits.machines.len() > 1 {
+                let mut machines = row().key("usage-machines").gap(16.0);
+                for machine in &limits.machines {
+                    let text = if machine.stale {
+                        format!(
+                            "{} · last seen {} (stale)",
+                            machine.name,
+                            features::updated_ago(machine.updated_at.as_deref(), now)
+                                .unwrap_or_else(|| "earlier".to_owned())
+                        )
+                    } else {
+                        format!("{} · live", machine.name)
+                    };
+                    machines = machines.child(label(
+                        &text,
+                        12.0,
+                        400.0,
+                        if machine.stale {
+                            Color::srgb(0x00B7_791F)
+                        } else {
+                            t.dim(0.62)
+                        },
+                    ));
+                }
+                sections = sections.child(machines);
+            }
+            for (kind, cards) in groups {
+                let mut group = col()
+                    .key(format!("usage-limits-{kind}"))
+                    .gap(10.0)
+                    .child(label(
+                        features::provider_name(kind),
+                        12.0,
+                        500.0,
+                        t.dim(0.62),
+                    ));
+                // v1 wraps 248-basis cards; two per row here.
+                for pair in cards.chunks(2) {
+                    let mut line = row().gap(14.0);
+                    for card in pair {
+                        line =
+                            line.child(limit_card(*card, cards.len(), limits.machines.len(), s, t));
+                    }
+                    if pair.len() == 1 {
+                        line = line.child(el().grow(1.0));
+                    }
+                    group = group.child(line);
+                }
+                sections = sections.child(group);
+            }
+        }
+        _ => {}
+    }
+    if let Some(limits) = &f.limits {
+        let mut quota =
+            col()
+                .key("usage-quota")
+                .gap(10.0)
+                .child(label("Quota sources", 14.0, 600.0, t.text));
+        if limits.quota_sources.is_empty() {
+            quota = quota.child(label(
+                "Extra limit windows from your own endpoint can join an account card.",
+                12.0,
+                400.0,
+                t.dim(0.62),
+            ));
+        } else {
+            for source in &limits.quota_sources {
+                let (text, color) = if source.ok {
+                    (
+                        format!(
+                            "Reading windows{}",
+                            features::updated_ago(source.updated_at.as_deref(), now)
+                                .map(|ago| format!(" · updated {ago}"))
+                                .unwrap_or_default()
+                        ),
+                        t.dim(0.62),
+                    )
+                } else {
+                    (
+                        source
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "Could not read this source.".to_owned()),
+                        t.red,
+                    )
+                };
+                quota = quota.child(
+                    row()
+                        .items_center()
+                        .gap(12.0)
+                        .child(label(&source.name, 13.0, 400.0, t.text).grow(1.0))
+                        .child(label(&text, 12.0, 400.0, color)),
+                );
+            }
+        }
+        sections = sections.child(quota);
+    }
+    body.child(sections.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+}
+
+/// Usage page (v1 usage/UsagePage): Usage tab period +
+/// group pickers over live `usage.summary`; Limits tab
+/// pooled account cards over live `usage.limits`
+/// (docs/usage-limits.md).
 fn usage_view(s: &State, t: Tokens) -> El {
+    if s.features.limits_tab {
+        return limits_view(s, t);
+    }
     let f = &s.features;
     let mut toolbar = row()
         .key("usage-toolbar")
         .items_center()
         .gap(8.0)
-        .child(label("Usage", 20.0, 600.0, t.text).grow(1.0));
+        .child(label("Usage", 20.0, 600.0, t.text).grow(1.0))
+        .child(usage_tabs(s, t));
     for (i, (name, _)) in features::USAGE_PERIODS.iter().enumerate() {
         let active = i == f.usage_period;
         toolbar = toolbar.child(
@@ -5480,7 +5964,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 .outbox
                 .push(features::Call::GoalGet { thread_id: tid });
         }
-        if s.rest.page == rest::Page::Usage && !s.features.usage_requested {
+        if s.rest.page == rest::Page::Usage && s.features.limits_tab && !s.features.limits_requested
+        {
+            s.features.limits_requested = true;
+            s.features.limits_loading = true;
+            s.features
+                .outbox
+                .push(features::Call::Limits { refresh: false });
+        } else if s.rest.page == rest::Page::Usage
+            && !s.features.limits_tab
+            && !s.features.usage_requested
+        {
             s.features.usage_requested = true;
             s.features.usage_loading = true;
             let days = features::USAGE_PERIODS[s
@@ -5814,6 +6308,9 @@ fn seed_draft(s: &mut State, mode: Mode) {
 /// (b482d8f model-picker refs).
 fn seed_picker(s: &mut State, mode: Mode) {
     seed_draft(s, mode);
+    // 62b5248 model-picker refs carry the full-profile
+    // sidebar order, not the composer-draft order.
+    seed_alpha(s, SeedProfile::Full);
     s.picker_agent = 0;
     s.picker_open = true;
 }
@@ -6604,6 +7101,33 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("page-usage").is_some(), "usage page paints");
         assert!(rt.find("usage-row-claude-code").is_some());
+        // Limits tab paints pooled cards + quota section.
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        state.rest.page = rest::Page::Usage;
+        state.features.limits_tab = true;
+        state.features.limits = features::parse_limits(&serde_json::json!({
+            "providers": [],
+            "accounts": [{ "provider": "claude-code", "instance": "work",
+                "account_key": "claude-code:a@example.com",
+                "limits": [{ "name": "five_hour", "used_percent": 38.0,
+                             "window_minutes": 300,
+                             "resets_at": 4102444800_i64 }] }],
+            "account_summaries": [{ "key": "claude-code:a@example.com",
+                "provider": { "kind": "claude-code", "instance": "work" },
+                "name": "Work", "is_default": true }],
+        }));
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("usage-limits").is_some(), "limits tab paints");
+        assert!(
+            rt.find("usage-limit-card-claude-code:a@example.com")
+                .is_some(),
+            "pooled card paints"
+        );
+        assert!(rt.find("usage-quota").is_some());
         // Dialog surfaces paint from a preset state (first
         // frame), like the seeded picker scene.
         let mut state = State {
