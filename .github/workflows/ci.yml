@@ -105,12 +105,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Bundled kokod: v1 daemon built from the pinned rev
-      # (8e4c057, v0.4.0). Package `koko`, bin `kokod`
+      # (12f9ba8, v0.4.1). Package `koko`, bin `kokod`
       # (crates/koko/src/bin/kokod.rs -> koko_daemon::run).
       - uses: actions/checkout@v4
         with:
           repository: efrizalde/koko
-          ref: 8e4c057e07a7ae309201960f01e203c30782d128
+          ref: 12f9ba8323f704ee09e38d77efdf53cfebc958cb
           path: kokod-src
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "1.100.1", targets: "x86_64-pc-windows-msvc" }
