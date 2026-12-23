@@ -25,6 +25,24 @@ the client already dialled, never v1's `~/.koko`/4173.
 | Remove (confirm) | `network.remove` | `{machine_id, stolen:false, also_remove:true}` | fresh status |
 | Add found | `network.add` | `{found_id}` | fresh status |
 | Merge found | `network.merge` | `{found_id}` | fresh status |
+| Keep reachable | `network.keep_reachable.set` | `{enabled}` | fresh status |
+
+Recorded from v1 `b482d8f` directly (feat/r5-machines-
+filter): `apps/gpuix/src/machines/network.ts` (every
+action re-reads `network.status` after; the types map in
+`packages/koko-client/src/types.ts` answers
+`network.keep_reachable.set` / `network.follow_updates.set`
+with `NetworkStatus`, `network.doctor {machine_id: null}`
+with `DoctorReport {checks[]}`, `outbox.list {}` with
+`{items[]}`), `settings/Machines.tsx` (Your network rows:
+enabled switch, KeepReachable, keep-network-data via
+`updateSettings({network: {...}})`, Check the network /
+Run check, Outbox, Updates, Add over SSH opens the
+environment dialog — intent/dialog, no RPC of its own),
+`settings/machinesModel.ts` (`reachableRow`: null where
+the daemon reports no login-item kind; external service
+locks the switch), and `sidebar/MachineFilter.tsx` +
+`machineFilter.test.ts` (filter semantics below).
 
 Member row: `{machine_id, name, is_self, os, version,
 status, paused}`; card detail is
@@ -81,15 +99,58 @@ duplicate ids are dropped, never fired back verbatim.
   error settling with the session standing; parser and
   rest fold/single-flight unit tests.
 
+## Filter + pane depth (feat/r5-machines-filter)
+
+- Filter core in `src/machines_rpc.rs`, v1
+  `MachineFilter.tsx` semantics exactly, v1 test fixture
+  ported: `active_filter_id` (gone machine = all, lone
+  machine = no filter), `filter_label` (chosen name else
+  "All machines"), `thread_visible` (owner =
+  thread `machineId` else local), `project_visible`
+  (free chat always; known checkouts where it has one;
+  none recorded = local only). Chosen-filter slot:
+  `Settings::machine_filter` (v1 nav store), painted as
+  the Your-network section accessory label when several
+  machines exist.
+- Pane depth in `src/settings.rs` (`machines_sections`
+  wraps the rest pane): once a live status has landed and
+  the settings document reports them, v1's Your-network
+  rows paint below the card — "Keep this machine
+  reachable when Koko is closed" (document
+  `network.keep_reachable` initial, switch queues
+  `network.keep_reachable.set`, single-flight drop leaves
+  the switch as reported; hidden where the document does
+  not report it) and "Keep network data" (on unless
+  explicitly off, nested `network.keep_network_data`
+  patch through whole-document `settings.update`).
+  Seeded missing-Tailscale scene paints neither (no live
+  status, no document), so the parity snap is unchanged.
+
 ## Owed, honestly
 
-- Settings Machines pane depth beyond the network card
-  (switches for keep-reachable/follow-updates/clipboard,
-  doctor, outbox, update-all, SSH add); Get Tailscale and
-  What is this? record intents only (no URL opener /
-  explainer surface in the app yet).
-- Remove "stolen" variant, machine filter actually
-  filtering threads (menu still records the filter intent),
-  sidebar machine row name from members (hostname stands).
+- Filter actually filtering the sidebar lists: the menu
+  (`src/rest.rs` machine_menu, still intent-only), the
+  thread/project lists (`src/main.rs`/`src/projects.rs`)
+  and the daemon rows (`src/daemon.rs` `ThreadRow` carries
+  no `machine_id`; federation of remote threads/projects
+  does not exist yet, so every row is local-owned) are
+  outside this lane's files. Wiring is: menu rows write
+  `Settings::machine_filter` (All = `None`, member = id,
+  checked from `active_filter_id`), lists fold through
+  `thread_visible`/`project_visible` with the local
+  member id; until federation lands a remote filter
+  correctly shows free chat only.
+- Pane depth remainder: follow-updates switch (needs
+  `follow_updates`/`keep_reachable` parsed into the status
+  fold in rest), clipboard-auto, doctor and outbox and
+  update-all (answers are not a status — each needs a new
+  `MachineOutcome` arm in rest's exhaustive fold), SSH
+  add (v1 opens the environment dialog; no dialog here
+  yet); Get Tailscale and What is this? record intents
+  only (no URL opener / explainer surface in the app yet).
+- Remove "stolen" variant (v1 checkbox in the remove
+  dialog, rest-owned; `also_remove` there is the checked
+  member id list, not `true`), sidebar machine row name
+  from members (hostname stands).
 - No device test: pairing against a second real machine is
   unverified; fake-daemon frames are the proof here.
