@@ -2850,15 +2850,12 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             // textSecondary (v1 kit/Tabs.tsx).
             icon(tab.icon(), 14.0).color(if active { t.text } else { t.dim(0.62) }),
         ))
-        .child(
-            label(
-                &tab.label(dock),
-                13.0,
-                500.0,
-                if active { t.text } else { t.dim(0.62) },
-            )
-            .mt(-1.0),
-        );
+        .child(label(
+            &tab.label(dock),
+            13.0,
+            500.0,
+            if active { t.text } else { t.dim(0.62) },
+        ));
     if tab == Tab::Changes {
         // Tab stats paint once a diff answered (v1 onStats);
         // seeded scenes carry the reference totals.
@@ -3802,6 +3799,9 @@ fn commit_row(
     } else {
         hue(0x00E1_E0DA)
     };
+    // HEAD chip fill is a step lighter on dark in the
+    // refs (33 vs 29 for ref chips).
+    let head_fill = if t.dark { hue(0x0021_211F) } else { chip_fill };
     let subject = if subject.is_empty() {
         "(no message)"
     } else {
@@ -3823,7 +3823,7 @@ fn commit_row(
                 .pl(7.0)
                 .pr(6.0)
                 .radius(8.0)
-                .fill(chip_fill)
+                .fill(head_fill)
                 .child(label("HEAD", 10.0, 600.0, head_c)),
         );
     }
@@ -3901,7 +3901,9 @@ fn commit_row(
                 .mt(1.0)
                 .gap(6.0)
                 .child(title)
-                .child(label(meta, 11.0, 400.0, t.dim(0.34)).truncate()),
+                .child(
+                    label(meta, 11.0, 400.0, t.dim(if t.dark { 0.29 } else { 0.34 })).truncate(),
+                ),
         )
 }
 
@@ -3929,7 +3931,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
             "history-scope",
             &["Current", "All"],
             usize::from(dock.history_all),
-            7.0,
+            8.0,
             Tone::Accent,
             t,
             |s: &mut State, i: usize| {
@@ -3981,11 +3983,16 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
             None => "Root commit".to_owned(),
         };
         return pane.child(list).child(
-            label(&detail, 11.0, 400.0, t.dim(0.34))
-                .key("history-detail")
-                .mt(4.0)
-                .px(8.0)
-                .truncate(),
+            label(
+                &detail,
+                11.0,
+                400.0,
+                t.dim(if t.dark { 0.30 } else { 0.34 }),
+            )
+            .key("history-detail")
+            .mt(4.0)
+            .px(8.0)
+            .truncate(),
         );
     }
     // Live history: error / empty / list, v1 CommitHistory copy.
@@ -4101,7 +4108,15 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
             detail = detail.child(label(&body, 11.0, 400.0, t.dim(0.62)).truncate());
         }
         pane = pane.child(
-            detail.child(label(&parts.join(" \u{b7} "), 11.0, 400.0, t.dim(0.34)).truncate()),
+            detail.child(
+                label(
+                    &parts.join(" \u{b7} "),
+                    11.0,
+                    400.0,
+                    t.dim(if t.dark { 0.30 } else { 0.34 }),
+                )
+                .truncate(),
+            ),
         );
     }
     pane
@@ -5463,8 +5478,13 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 for i in 0..lines {
                     gutter = gutter.child(
                         row().h(20.0).items_center().justify_end().child(
-                            label(&format!("{}", i + 1), 11.5, 400.0, t.dim(0.42))
-                                .font(font(11.5, 400.0).mono()),
+                            label(
+                                &format!("{}", i + 1),
+                                11.5,
+                                400.0,
+                                t.dim(if t.dark { 0.32 } else { 0.38 }),
+                            )
+                            .font(font(11.5, 400.0).mono()),
                         ),
                     );
                 }
@@ -6571,10 +6591,15 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
             row().w(44.0).pr(10.0).justify_end().mt(-1.0).child(
                 // Mono digits: ref two-digit numbers span
                 // x754-766, proportional Geist only 757-766.
-                // Dim 0.42: ref gutter ink core ~150 light
-                // (385px <170 vs 821 at 0.55).
-                label(&format!("{}", index + 1), 11.5, 400.0, t.dim(0.42))
-                    .font(font(11.5, 400.0).mono()),
+                // Dim split: ref gutter core ~154 light /
+                // ~93 dark in the 49fe014 refs.
+                label(
+                    &format!("{}", index + 1),
+                    11.5,
+                    400.0,
+                    t.dim(if t.dark { 0.32 } else { 0.38 }),
+                )
+                .font(font(11.5, 400.0).mono()),
             ),
         )
         .child(
