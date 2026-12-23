@@ -501,6 +501,14 @@ pub enum Event {
         /// Raw daemon result, or its error line.
         result: Result<Value, String>,
     },
+    /// A sessions picker call settled (`crate::sessions`:
+    /// list/resume); `call` echoes the request.
+    Sessions {
+        /// The call that settled.
+        call: Box<crate::sessions::Call>,
+        /// Raw daemon result, or its error line.
+        result: Result<Value, String>,
+    },
     /// A lane-C feature call settled (`crate::features`:
     /// aside/goal/usage/migrate); `call` echoes the request.
     Feature {
@@ -585,6 +593,8 @@ pub enum Command {
     SettingsCall(Box<crate::settings::Call>),
     /// Run one lane-C feature call (`crate::features::Call`).
     Feature(Box<crate::features::Call>),
+    /// Run one sessions picker call (`crate::sessions::Call`).
+    Sessions(Box<crate::sessions::Call>),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -1598,6 +1608,9 @@ struct Client<'a> {
     /// connection-lost (aside card / goal editor / usage
     /// page / migrate dialog unbusy with the error named).
     feature_in_flight: Option<crate::features::Call>,
+    /// A sessions list/resume is out; session end settles
+    /// it connection-lost (picker unbusies, named).
+    sessions_in_flight: Option<crate::sessions::Call>,
     next_id: i64,
     events: &'a Sender<Event>,
     commands: &'a Receiver<Command>,
@@ -2190,6 +2203,18 @@ impl Client<'_> {
                 self.post(Event::SettingsCall { call, result })
             }
             Command::Feature(call) => self.run_feature(*call),
+            Command::Sessions(call) => {
+                let (method, params) = call.rpc();
+                self.sessions_in_flight = Some((*call).clone());
+                let answered = self.call_rpc(method, params);
+                self.sessions_in_flight = None;
+                let result = answered?;
+                if result.is_ok() && matches!(*call, crate::sessions::Call::Resume { .. }) {
+                    // The resumed thread joins the lists.
+                    self.lists_dirty = true;
+                }
+                self.post(Event::Sessions { call, result })
+            }
             // Handled in poll_command; never queued.
             Command::Reconnect | Command::OpenThread(_) => Ok(()),
         }
@@ -3013,6 +3038,7 @@ fn session(
         project_in_flight: None,
         palette_in_flight: None,
         feature_in_flight: None,
+        sessions_in_flight: None,
         next_id: 1,
         events,
         commands,
@@ -3107,6 +3133,16 @@ fn session(
             events,
             waker,
             Event::Palette {
+                call: Box::new(call),
+                result: Err("connection lost \u{2014} the change may not have applied".to_owned()),
+            },
+        );
+    }
+    if let Some(call) = client.sessions_in_flight.take() {
+        let _ = emit(
+            events,
+            waker,
+            Event::Sessions {
                 call: Box::new(call),
                 result: Err("connection lost \u{2014} the change may not have applied".to_owned()),
             },

@@ -52,6 +52,7 @@ mod projects;
 mod pull_follow;
 mod rest;
 mod search_rpc;
+mod sessions;
 mod settings;
 mod terminal;
 mod transcript;
@@ -1354,6 +1355,8 @@ struct State {
     /// Lane-C features (src/features.rs): /btw cards, goal,
     /// usage page, migrate dialog.
     features: features::Features,
+    /// Resume-session picker (src/sessions.rs).
+    sessions: sessions::Picker,
     /// Open in-window field edit menu (src/edit_menu.rs);
     /// only platforms without a native popup menu fill it.
     edit_menu: Option<edit_menu::OpenMenu>,
@@ -1433,6 +1436,7 @@ impl Default for State {
             settings: settings::Settings::default(),
             rest: rest::Rest::default(),
             features: features::Features::default(),
+            sessions: sessions::Picker::default(),
             edit_menu: None,
             window_focused: true,
         }
@@ -1913,6 +1917,25 @@ impl State {
                     self.pending_catalog_refresh = true;
                 }
                 self.settings.apply_call(&call, result);
+            }
+            daemon::Event::Sessions { call, result } => {
+                let projects: Vec<(String, String)> = self
+                    .projects
+                    .iter()
+                    .map(|project| (project.name.clone(), project.path.clone()))
+                    .collect();
+                if let Some(thread_id) = self.sessions.apply(&call, result, &projects) {
+                    self.record_nav();
+                    self.rest.page = rest::Page::Home;
+                    self.settings.open = false;
+                    self.settings.schedules_open = false;
+                    self.new_chat = false;
+                    if thread_id != self.open_thread {
+                        self.open_thread = thread_id.clone();
+                        self.pending_open = Some(thread_id);
+                        self.transcript.clear();
+                    }
+                }
             }
             daemon::Event::Feature { call, result } => {
                 let mut prefs = self.settings.notify.clone();
@@ -6209,6 +6232,50 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             });
         }
         tx.request_poll();
+    }
+    changed |= s.sessions.tick(now);
+    if s.sessions.open && s.sessions.query.text != "" {
+        // Keep polling so the 180ms search debounce lands.
+        tx.request_poll();
+    }
+    if !s.sessions.outbox.is_empty() {
+        let outbox = std::mem::take(&mut s.sessions.outbox);
+        for call in outbox {
+            if s.conn != daemon::Conn::Connected {
+                let projects: Vec<(String, String)> = s
+                    .projects
+                    .iter()
+                    .map(|project| (project.name.clone(), project.path.clone()))
+                    .collect();
+                s.sessions.apply(
+                    &call,
+                    Err("Not connected to kokod — change not sent.".to_owned()),
+                    &projects,
+                );
+                changed = true;
+                continue;
+            }
+            let sent = s.client.as_ref().is_some_and(|client| {
+                client
+                    .commands
+                    .send(daemon::Command::Sessions(Box::new(call.clone())))
+                    .is_ok()
+            });
+            if !sent {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                let projects: Vec<(String, String)> = s
+                    .projects
+                    .iter()
+                    .map(|project| (project.name.clone(), project.path.clone()))
+                    .collect();
+                s.sessions
+                    .apply(&call, Err("daemon client stopped".to_owned()), &projects);
+                changed = true;
+            }
+        }
     }
     if !s.features.outbox.is_empty() {
         let outbox = std::mem::take(&mut s.features.outbox);
