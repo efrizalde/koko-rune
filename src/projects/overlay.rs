@@ -239,7 +239,7 @@ fn add_menu(t: Tokens) -> El {
             Kind::Group,
             t,
         ))
-        .absolute(276.0, 202.0)
+        .absolute(276.0, 203.0)
 }
 
 fn field(

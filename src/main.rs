@@ -3158,10 +3158,18 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             2.0
         })
         .corners([8.0, 8.0, 12.0, 12.0])
-        .border(1.0, t.wash(0.12))
+        // Left hairline paints 1px inset in refs (x59, not
+        // the x58 border box); overlay it, contents unmoved.
+        .border_sides([1.0, 1.0, 1.0, 0.0], t.wash(0.12))
         .child(header);
+    let hairline = || {
+        el().w(1.0)
+            .h_full()
+            .fill(t.wash(0.12))
+            .absolute(1.0, 0.0)
+    };
     if p.collapsed && !s.projects_ui.filtering() {
-        return block;
+        return block.child(hairline());
     }
     block = block.child(el().h(5.0));
     if p.threads.is_empty() {
@@ -3260,7 +3268,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .child(label("Archived", 14.0, 400.0, t.dim(0.52))),
         );
     }
-    block
+    block.child(hairline())
 }
 
 fn action_row(key: &str, glyph: &'static Icon, name: &str, s: &State, t: Tokens, color: u32) -> El {
@@ -4454,10 +4462,12 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         // leftwards without moving its contents.
         .pl(if narrow { 18.0 } else { 30.0 })
         .pr(8.0)
-        .mt(-1.0)
+        // mt-2 + no top border: tab white is continuous
+        // with the pill above it (refs y716-789).
+        .mt(-2.0)
         .corners([0.0, 0.0, 10.0, 10.0])
         .fill(t.composer)
-        .border(1.0, t.wash(0.08))
+        .border_sides([0.0, 1.0, 1.0, 1.0], t.wash(0.08))
         .child(el().size(13.0, 13.0).radius(6.5).border(1.5, t.dim(0.25)))
         .child(el().w(4.0))
         .child(chip(
@@ -4732,7 +4742,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
     let viewed = if favorites { s.agent } else { s.picker_agent };
     let mut rail = col()
         .key("picker-rail")
-        .w(152.0)
+        // 153: right hairline paints x822 on refs; pane
+        // gives the px back, its paddings drop 1 left.
+        .w(153.0)
         .h_full()
         .padding(6.0)
         .gap(2.0)
@@ -4814,7 +4826,8 @@ fn model_picker(s: &State, t: Tokens) -> El {
     let mut list = col()
         .key("picker-models")
         .w_full()
-        .px(5.0)
+        .pl(4.0)
+        .pr(5.0)
         .py(4.0)
         .grow(1.0)
         .shrink()
@@ -4992,14 +5005,15 @@ fn model_picker(s: &State, t: Tokens) -> El {
     }
     let pane = col()
         .key("picker-pane")
-        .w(330.0)
+        .w(329.0)
         .h_full()
         .child(
             row()
                 .key("picker-search-row")
                 .items_center()
                 .gap(4.0)
-                .px(10.0)
+                .pl(9.0)
+                .pr(10.0)
                 .pt(5.0)
                 .pb(4.0)
                 .child(
@@ -5047,18 +5061,20 @@ fn model_picker(s: &State, t: Tokens) -> El {
                         .child(icon(&REFRESH, 14.0).color(t.pack(0x006C_B4EE))),
                 ),
         )
-        .child(el().h(1.0).mx(12.0).fill(t.wash(0.07)))
+        .child(el().h(1.0).ml(11.0).mr(12.0).fill(t.wash(0.07)))
         .child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0))
-        .child(el().h(1.0).mx(12.0).fill(t.wash(0.07)))
+        .child(el().h(1.0).ml(11.0).mr(12.0).fill(t.wash(0.07)))
         .child(
             col()
                 .key("picker-effort")
-                .px(13.0)
-                // pt5: effort label/slider land on the ref
-                // rows (slider track y372-403, not +4 low).
-                .pt(5.0)
-                .pb(6.0)
-                .gap(8.0)
+                .pl(12.0)
+                .pr(13.0)
+                // pt10/gap7/pb10: divider, effort label and
+                // slider track land on the 49fe014 rows
+                // (divider y338, label y354, track y372-403).
+                .pt(10.0)
+                .pb(10.0)
+                .gap(7.0)
                 .child(
                     row()
                         .items_center()
@@ -5229,7 +5245,6 @@ fn content(s: &State, t: Tokens) -> El {
             )
             .child(el().grow(1.0))
             .child(settings::requests_view(s, t))
-            .child(el().h(2.0))
             .child(composer(s, t));
         return body;
     }

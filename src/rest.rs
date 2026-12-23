@@ -175,7 +175,8 @@ static CIRCLE: Icon = glyph(
 );
 static HALF: Icon = glyph(
     "circle-half",
-    r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/>"#,
+    // Running mark on refs: ring + play triangle.
+    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M10.2 8.6 16 12l-5.8 3.4Z" fill="currentColor"/>"#,
 );
 static DASHED: Icon = glyph(
     "circle-dashed",
@@ -183,7 +184,8 @@ static DASHED: Icon = glyph(
 );
 static EYE_RING: Icon = glyph(
     "needs-review",
-    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M12 6.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor"/>"#,
+    // Ring + clock wedge (refs): filled sector top-right.
+    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M12 12V6.8a5.2 5.2 0 0 1 4.5 2.6Z" fill="currentColor"/>"#,
 );
 static CHECK_FILLED: Icon = glyph(
     "done",
@@ -3779,7 +3781,9 @@ fn palette(s: &State, t: Tokens) -> El {
         )
         .child(
             row()
-                .h(26.0)
+                // 25: list/group/selected rows land 1px up
+                // on the 49fe014 refs (selected y261-292).
+                .h(25.0)
                 .items_center()
                 .gap(8.0)
                 .px(17.0)
@@ -4912,7 +4916,8 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
             .gap(18.0)
             .px(18.0)
             .pt(18.0)
-            .pb(22.0)
+            // pb19: card bottom border lands y456 (49fe014).
+            .pb(19.0)
             .child(tiles)
             .child(network.grow(1.0).shrink()),
     );
