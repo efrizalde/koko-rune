@@ -47,6 +47,7 @@ mod features;
 mod file_icons;
 mod front_matter;
 mod machines_rpc;
+mod markdown_preview;
 mod notify;
 mod projects;
 mod pull_follow;
