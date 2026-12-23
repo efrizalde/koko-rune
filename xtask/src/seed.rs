@@ -63,6 +63,7 @@ pub fn tid(n: u32) -> String {
 fn project(id: &str, name: &str, path: &str) -> Value {
     json!({
         "id": id, "name": name, "path": path, "is_git": true,
+        "brief_in_all_threads": false,
         "created_at": "2026-12-09T00:00:00Z",
         "updated_at": "2026-12-09T00:00:00Z",
     })
@@ -419,7 +420,7 @@ fn provider_status(kind: &str) -> Value {
     json!({
         "kind": kind, "display_name": name, "available": true,
         "supported_permission_modes": ["supervised", "accept-edits", "auto", "full-access"],
-        "supports_model_switch": true,
+        "supports_model_switch": true, "supports_fork": false,
         "supports_effort_switch": true,
         "supported_efforts": efforts, "models": models,
         "instances": ["default"],
@@ -442,12 +443,12 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
     let params = if params.is_object() { params } else { &empty };
     match method {
         "daemon.info" => json!({
-            "version": "0.3.2", "protocol_version": 1,
+            "version": "0.4.0", "protocol_version": 1,
             "environment_id": "parity", "hostname": "parity",
             "os": "linux", "arch": "x86_64",
             "data_dir": "/tmp/parity-new/data", "scopes": [],
             "started_at": "2026-12-20T00:00:00Z",
-            "machine_id": "127.0.0.1",
+            "machine_id": "127.0.0.1", "features": [],
         }),
         "projects.list" => projects(),
         // Idempotent per path in v1; the seed answers the
@@ -492,7 +493,7 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
         "providers.list" => json!({
             "providers": AGENT_KINDS.iter().map(|k| provider_status(k)).collect::<Vec<_>>(),
         }),
-        // AccountSummary shape at b482d8f: projects/managed/
+        // AccountSummary shape at 8e4c057: projects/managed/
         // can_sign_out are required; missing them crashes the
         // Accounts pane. Claude + Codex signed in (the R4
         // accounts reference), the rest need sign-in.
@@ -527,12 +528,12 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
             "self_machine": {
                 "machine_id": "127.0.0.1", "name": "This computer",
                 "os": "linux", "status": "online", "is_self": true,
-                "version": "0.3.2",
+                "version": "0.4.0",
             },
             "members": [{
                 "machine_id": "127.0.0.1", "name": "This computer",
                 "os": "linux", "status": "online", "is_self": true,
-                "version": "0.3.2",
+                "version": "0.4.0",
             }],
             "found": [],
             "outbox": {"queued": 0, "failed": 0},
@@ -575,7 +576,7 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
         | "terminals.close" => json!({}),
         "terminals.history.list" => json!({"entries": []}),
         "sessions.scan_projects" => json!({"projects": []}),
-        // Required Settings fields at b482d8f; {} crashes the
+        // Required Settings fields at 8e4c057; {} crashes the
         // composer on settings.providers[kind].
         "settings.get" => json!({
             "default_provider": "claude-code",
@@ -589,6 +590,7 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
                 "terminal_idle_minutes": 30,
                 "daemon_idle_exit_minutes": 0,
                 "save_power_on_battery": false,
+                "prewarm_first_turn": false,
                 "keep_awake_while_working": false,
             },
             "access": {"tailscale": false},
@@ -599,9 +601,9 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
             },
             "tell_agents_about_koko": true,
         }),
-        // b482d8f boot RPCs the reference-era seed predates.
+        // 8e4c057 boot RPCs the reference-era seed predates.
         // Generic {} crashes the client; answer the empty
-        // shapes from packages/koko-client types at b482d8f.
+        // shapes from packages/koko-client types at 8e4c057.
         "usage.limits" => json!({"providers": [], "accounts": []}),
         "threads.unread.list" => json!([]),
         "requests.progress" => json!({"items": []}),

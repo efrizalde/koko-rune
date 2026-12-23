@@ -110,6 +110,33 @@ pub struct Turn {
     pub user_seq: i64,
     /// Daemon event seq of the assistant row; 0 unknown.
     pub assistant_seq: i64,
+    /// Daemon message id of the user entry (steer matching).
+    pub id: String,
+    /// Agent accepted this user message into the running
+    /// turn (#1587): "Steered" label above the bubble.
+    pub steered: bool,
+    /// Latest plan/todo list this turn touched (#1590).
+    pub plan: Vec<PlanStep>,
+}
+
+/// One running-turn checklist step (#1590).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanStep {
+    /// Step text (active form while running, when given).
+    pub label: String,
+    /// completed / in_progress / pending (v1 todo words).
+    pub status: PlanStatus,
+}
+
+/// Checklist step state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStatus {
+    /// Done.
+    Done,
+    /// The current step.
+    Active,
+    /// Not started.
+    Pending,
 }
 
 /// Which seeded slice a scene paints (scroll framing).
@@ -241,6 +268,141 @@ pub fn seed_work() -> Vec<Turn> {
     second.tools = seed_tools();
     second.work_open = true;
     vec![first, second]
+}
+
+/// Seeded steered turn (#1587): a regular prompt, then a
+/// steered follow-up the agent took into the running turn.
+#[must_use]
+pub fn seed_steered() -> Vec<Turn> {
+    let mut turns = vec![
+        turn(
+            "Fix the flaky checkout test.",
+            "On it — tracing the race between `reserveStock` and the payment webhook first.",
+            "9:58 AM",
+            "9:58 AM",
+        ),
+        turn(
+            "Also cover the retry path while you are in there.",
+            "Added: the retry path gets the same compare-and-swap guard and a barrier test.",
+            "9:59 AM",
+            "10:00 AM",
+        ),
+    ];
+    turns[1].steered = true;
+    turns
+}
+
+/// Seeded running turn with a 5-step plan, 2 done (#1590).
+#[must_use]
+pub fn seed_checklist() -> Vec<Turn> {
+    let mut t = turn(
+        "Fix the flaky checkout test and explain the root cause.",
+        "Found it: `reserveStock` races the payment webhook on `order.status`. Writing the compare-and-swap fix now.",
+        "9:58 AM",
+        "9:59 AM",
+    );
+    t.plan = [
+        ("Reproduce the flaky checkout test", PlanStatus::Done),
+        ("Trace the reservation / webhook race", PlanStatus::Done),
+        (
+            "Add the version column compare-and-swap",
+            PlanStatus::Active,
+        ),
+        ("Cover the retry path", PlanStatus::Pending),
+        ("Run the checkout suite", PlanStatus::Pending),
+    ]
+    .into_iter()
+    .map(|(label, status)| PlanStep {
+        label: label.to_owned(),
+        status,
+    })
+    .collect();
+    vec![t]
+}
+
+/// The checklist to paint above the composer (#1590): the
+/// latest turn's plan, only when it has 2+ steps and the
+/// turn has touched it (a done or active step exists).
+#[must_use]
+pub fn active_plan(turns: &[Turn]) -> Option<&[PlanStep]> {
+    let plan = &turns.last()?.plan;
+    (plan.len() >= 2 && plan.iter().any(|step| step.status != PlanStatus::Pending))
+        .then_some(plan.as_slice())
+}
+
+/// Shared plan parser (#1590, thread details reuse it):
+/// a tool call's input as a step list. Claude `TodoWrite`
+/// (`todos: [{content, status, activeForm}]`), Codex
+/// `update_plan` (`plan: [{step, status}]`), and markdown
+/// checklists in assistant text (`- [x] …`). Anything else
+/// is no plan, never a guessed one.
+#[must_use]
+pub fn parse_plan(name: &str, input: &serde_json::Value) -> Option<Vec<PlanStep>> {
+    let rows = match name {
+        "TodoWrite" | "todo_write" => input.get("todos")?.as_array()?,
+        "update_plan" => input.get("plan")?.as_array()?,
+        _ => return None,
+    };
+    let steps: Vec<PlanStep> = rows
+        .iter()
+        .filter_map(|row| {
+            let status = match row.get("status").and_then(serde_json::Value::as_str) {
+                Some("completed" | "done") => PlanStatus::Done,
+                Some("in_progress" | "active") => PlanStatus::Active,
+                _ => PlanStatus::Pending,
+            };
+            let label = if status == PlanStatus::Active {
+                row.get("activeForm")
+                    .or_else(|| row.get("content"))
+                    .or_else(|| row.get("step"))
+            } else {
+                row.get("content").or_else(|| row.get("step"))
+            }
+            .and_then(serde_json::Value::as_str)?
+            .trim();
+            (!label.is_empty()).then(|| PlanStep {
+                label: label.to_owned(),
+                status,
+            })
+        })
+        .collect();
+    (steps.len() >= 2).then_some(steps)
+}
+
+/// Markdown checklist fallback: `- [x]` / `- [ ]` lines,
+/// first open step is the current one.
+fn parse_checklist_text(text: &str) -> Option<Vec<PlanStep>> {
+    let mut steps = Vec::new();
+    let mut active_taken = false;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line
+            .strip_prefix("- [")
+            .or_else(|| line.strip_prefix("* ["))
+        else {
+            continue;
+        };
+        let Some((mark, label)) = rest.split_once("] ") else {
+            continue;
+        };
+        let label = label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        let status = if mark.eq_ignore_ascii_case("x") {
+            PlanStatus::Done
+        } else if active_taken {
+            PlanStatus::Pending
+        } else {
+            active_taken = true;
+            PlanStatus::Active
+        };
+        steps.push(PlanStep {
+            label: label.to_owned(),
+            status,
+        });
+    }
+    (steps.len() >= 2).then_some(steps)
 }
 
 // ------------------------------------------------------------ markdown
@@ -1005,6 +1167,16 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
     if turn.attachment {
         col_el = col_el.child(row().justify_end().pb(8.0).child(attachment_tile(t)));
     }
+    if turn.steered && !turn.user.is_empty() {
+        col_el = col_el.child(
+            row()
+                .key(format!("steered-{idx}"))
+                .justify_end()
+                .pb(4.0)
+                .pr(2.0)
+                .child(label("Steered", 12.0, 500.0, t.dim(0.52))),
+        );
+    }
     if !turn.user.is_empty() {
         let hovered = s.hover_turn == Some(idx);
         let mut bubble_row = row()
@@ -1232,6 +1404,127 @@ fn active_by_turn(s: &State, mark: Option<&FindMark>) -> Vec<Option<usize>> {
     active
 }
 
+/// Running-turn checklist strip directly above the composer
+/// (#1590): closed = progress ring + current step + done
+/// count; open = every step (scrolls past ~7 rows). Press
+/// toggles. An approval/question card takes its place, and
+/// it leaves when the turn ends (plan only folds live).
+fn checklist_strip(s: &State, t: Tokens) -> Option<El> {
+    if s.settings.requests_open && !s.settings.requests.is_empty() {
+        return None;
+    }
+    let plan = active_plan(&s.transcript)?;
+    let done = plan.iter().filter(|x| x.status == PlanStatus::Done).count();
+    let current = plan
+        .iter()
+        .find(|x| x.status == PlanStatus::Active)
+        .or_else(|| plan.iter().find(|x| x.status == PlanStatus::Pending))
+        .map_or("", |x| x.label.as_str());
+    // Progress ring: dim track circle, filled disc scaled by
+    // the done fraction inside it.
+    let frac = f32::from(u16::try_from(done).unwrap_or(u16::MAX))
+        / f32::from(u16::try_from(plan.len()).unwrap_or(u16::MAX));
+    let disc = 4.0 + 8.0 * frac;
+    let ring = el()
+        .size(18.0, 18.0)
+        .radius(9.0)
+        .border(2.0, t.dim(0.25))
+        .center()
+        .child(
+            el().size(disc, disc)
+                .radius(disc / 2.0)
+                .fill(hue(0x000E_9F8A)),
+        );
+    let head = row()
+        .key("checklist-head")
+        .role("button")
+        .label(format!("Checklist {done}/{}", plan.len()))
+        .h(36.0)
+        .w_full()
+        .items_center()
+        .gap(9.0)
+        .px(14.0)
+        .hover(t.wash(0.037))
+        .on_press(|s: &mut State| s.checklist_open = !s.checklist_open)
+        .child(ring)
+        .child(
+            label(current, 13.5, 500.0, t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(label(
+            &format!("{done}/{}", plan.len()),
+            13.0,
+            500.0,
+            t.dim(0.58),
+        ))
+        .child(
+            icon(
+                if s.checklist_open {
+                    &crate::CHEV_D
+                } else {
+                    &crate::CHEV_R
+                },
+                12.0,
+            )
+            .color(t.dim(0.45)),
+        );
+    let mut strip = col()
+        .key("checklist")
+        .w_full()
+        .mb(8.0)
+        .radius(14.0)
+        .fill(t.composer)
+        .border(1.0, t.wash(0.08))
+        .shadow(1.0, 6.0, Color::BLACK.alpha(0.03))
+        .child(head);
+    if s.checklist_open {
+        let mut rows = col().key("checklist-rows").pb(6.0);
+        for (i, step) in plan.iter().enumerate() {
+            let (glyph, color) = match step.status {
+                PlanStatus::Done => ("\u{2713}", hue(0x000E_9F8A)),
+                PlanStatus::Active => ("\u{25cf}", hue(0x000E_9F8A)),
+                PlanStatus::Pending => ("\u{25cb}", t.dim(0.4)),
+            };
+            rows = rows.child(
+                row()
+                    .key(format!("checklist-step-{i}"))
+                    .h(28.0)
+                    .items_center()
+                    .gap(9.0)
+                    .px(14.0)
+                    .child(
+                        el().size(18.0, 18.0)
+                            .center()
+                            .child(label(glyph, 12.0, 600.0, color)),
+                    )
+                    .child(
+                        label(
+                            &step.label,
+                            13.5,
+                            if step.status == PlanStatus::Active {
+                                600.0
+                            } else {
+                                400.0
+                            },
+                            match step.status {
+                                PlanStatus::Done => t.dim(0.52),
+                                PlanStatus::Active => t.text,
+                                PlanStatus::Pending => t.dim(0.72),
+                            },
+                        )
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                    ),
+            );
+        }
+        strip = strip.child(rows.scroll(ScrollSpec::default()).max_h(202.0));
+    }
+    Some(strip)
+}
+
 /// Transcript scroll column + composer, replacing the empty
 /// placeholder once a thread is open / seeded. An open
 /// find bar paints its wash + active match from the bar's
@@ -1357,7 +1650,13 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                 .key("thread-composer-row")
                 .justify_center()
                 .pb(18.0)
-                .child(col().w(column_w).child(crate::composer(s, t))),
+                .child({
+                    let mut stack = col().w(column_w);
+                    if let Some(strip) = checklist_strip(s, t) {
+                        stack = stack.child(strip);
+                    }
+                    stack.child(crate::composer(s, t))
+                }),
         )
         .child(prompt_rail(t))
 }
@@ -1410,6 +1709,18 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                     user_at: at,
                     attachment,
                     user_seq: seq,
+                    id: entry
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    // Projection flag when the daemon carries
+                    // one; the live `message_steered` event is
+                    // the other source (State::steered_ids).
+                    steered: entry
+                        .get("steered")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
                     ..Turn::default()
                 });
             }
@@ -1425,6 +1736,9 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 }
                 if let Some(text) = entry.get("text").and_then(serde_json::Value::as_str) {
                     turn.assistant = text.to_owned();
+                    if let Some(plan) = parse_checklist_text(text) {
+                        turn.plan = plan;
+                    }
                 }
                 if let Some(parts) = entry.get("parts").and_then(serde_json::Value::as_array) {
                     for part in parts {
@@ -1440,6 +1754,13 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                                 }
                             }
                             Some("tool_call" | "tool") => {
+                                if let (Some(name), Some(input)) = (
+                                    part.get("name").and_then(serde_json::Value::as_str),
+                                    part.get("input"),
+                                ) && let Some(plan) = parse_plan(name, input)
+                                {
+                                    turn.plan = plan;
+                                }
                                 let name = part
                                     .get("title")
                                     .or_else(|| part.get("name"))
@@ -1460,6 +1781,31 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                     }
                 }
                 turn.at = at;
+            }
+            Some("tool_call") => {
+                // Real v1 projection: {role:"tool_call",
+                // call:{id,name,input}} as its own entry.
+                if turns.is_empty() {
+                    turns.push(Turn::default());
+                }
+                let Some(turn) = turns.last_mut() else {
+                    continue;
+                };
+                let call = entry.get("call").unwrap_or(&serde_json::Value::Null);
+                let name = call
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Tool call");
+                if let Some(input) = call.get("input")
+                    && let Some(plan) = parse_plan(name, input)
+                {
+                    turn.plan = plan;
+                }
+                turn.tools.push(ToolCall {
+                    label: name.to_owned(),
+                    command: matches!(name, "Bash" | "bash" | "exec" | "shell"),
+                    diff: None,
+                });
             }
             Some("turn_summary") => {
                 if let Some(turn) = turns.last_mut()
@@ -1706,6 +2052,41 @@ mod tests {
         };
         assert_eq!(active_by_turn(&s, Some(&mark)), [None, Some(0)]);
         assert_eq!(active_by_turn(&s, None), [None, None]);
+    }
+
+    #[test]
+    fn plan_parser_todos_update_plan_and_checklist() {
+        let todos = json!({"todos":[
+            {"content":"Reproduce","status":"completed"},
+            {"content":"Fix it","status":"in_progress","activeForm":"Fixing it"},
+            {"content":"Verify","status":"pending"}]});
+        let plan = parse_plan("TodoWrite", &todos).expect("todos parse");
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].status, PlanStatus::Done);
+        assert_eq!(plan[1].label, "Fixing it");
+        let codex = json!({"plan":[
+            {"step":"One","status":"completed"},
+            {"step":"Two","status":"in_progress"}]});
+        assert_eq!(parse_plan("update_plan", &codex).map(|p| p.len()), Some(2));
+        assert!(parse_plan("Bash", &todos).is_none());
+        assert!(parse_plan("TodoWrite", &json!({"todos":[]})).is_none());
+        // Fold: tool_call entry + steered user entry.
+        let turns = fold_entries(&[
+            json!({"role":"user","id":"m1","steered":true,
+                   "message":{"parts":[{"type":"text","text":"also this"}]}}),
+            json!({"role":"tool_call","call":{"name":"TodoWrite","input":todos}}),
+        ]);
+        assert!(turns[0].steered);
+        assert_eq!(turns[0].id, "m1");
+        assert_eq!(active_plan(&turns).map(<[PlanStep]>::len), Some(3));
+        // Untouched / single-step plans never paint.
+        let mut seed = seed_checklist();
+        assert_eq!(active_plan(&seed).map(<[PlanStep]>::len), Some(5));
+        seed[0]
+            .plan
+            .iter_mut()
+            .for_each(|x| x.status = PlanStatus::Pending);
+        assert!(active_plan(&seed).is_none());
     }
 
     #[test]
