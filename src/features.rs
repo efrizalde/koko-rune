@@ -4584,7 +4584,7 @@ mod tests {
             params["sources"][0].get("bearer").is_none(),
             "untouched keeps stored"
         );
-        assert!(!format!("{:?}", f.outbox.last().unwrap()).contains("Team 2") || true);
+        assert!(!format!("{:?}", f.outbox.last().unwrap()).contains("example.com"));
         f.outbox.clear();
         f.apply(
             &Call::QuotaSave {
