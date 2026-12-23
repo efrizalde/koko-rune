@@ -354,6 +354,322 @@ fn day_label(at: &str) -> String {
     format!("{} {date}, {year}", MONTHS[(month - 1) as usize])
 }
 
+/// Find pages probed at most resolving one search jump
+/// (v1 `MAX_JUMP_PROBES` in `find/store.ts`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub const MAX_JUMP_PROBES: usize = 24;
+/// Older-history pages loaded at most for one jump (v1
+/// `MAX_FIND_PAGES` in `find/jump.ts`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "older-history paging is daemon/main work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub const MAX_FIND_PAGES: usize = 400;
+/// Space a jump leaves below the find bar (v1
+/// `FIND_BAR_CLEARANCE` in `find/FindBar.tsx`).
+pub const FIND_BAR_CLEARANCE: f32 = 56.0;
+
+/// The match the bar points at (v1 `FindTarget` in
+/// `find/model.ts`): a block's part and which of that
+/// part's matches it is. v1 also carries `item_id`; this
+/// app's [`FindHit`] does not parse it (its literals live
+/// in `rest.rs`), so same-part grouping is by `seq`+`part`
+/// — one transcript row's part is one item in practice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindTarget {
+    /// Transcript row seq holding the match.
+    pub seq: i64,
+    /// Part the match sits in.
+    pub part: String,
+    /// The nth match of the query in that part's text.
+    pub occurrence: usize,
+    /// Bumped on every jump, so jumping to the same match
+    /// again still scrolls to it (v1 `generation`).
+    pub generation: u64,
+}
+
+/// What hit `index` points at (v1 `targetOf`): hits of
+/// one part arrive in offset order, so its matches before
+/// it give its occurrence.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub fn target_of(hits: &[FindHit], index: usize, generation: u64) -> Option<FindTarget> {
+    let hit = hits.get(index)?;
+    let occurrence = hits[..index]
+        .iter()
+        .rev()
+        .take_while(|prior| prior.seq == hit.seq && prior.part == hit.part)
+        .count();
+    Some(FindTarget {
+        seq: hit.seq,
+        part: hit.part.clone(),
+        occurrence,
+        generation,
+    })
+}
+
+/// Find stepping direction (v1 `stepFind` backwards flag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub enum FindStep {
+    /// Next hit (Enter / ⌘G / next button).
+    Next,
+    /// Previous hit (⇧Enter / ⇧⌘G / previous button).
+    Prev,
+}
+
+/// The next (or previous) hit, wrapping (v1 `stepIndex`).
+/// `index` `None` is before the first hit.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub fn step_index(index: Option<usize>, count: usize, step: FindStep) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    Some(match (index, step) {
+        (None, FindStep::Prev) => count - 1,
+        (None, FindStep::Next) => 0,
+        (Some(at), FindStep::Prev) => (at + count - 1) % count,
+        (Some(at), FindStep::Next) => (at + 1) % count,
+    })
+}
+
+/// The first hit at or after the reading position (a row
+/// `seq`), so the first jump goes forward from where the
+/// reader is (v1 `firstIndexFrom`); no position reads as
+/// the tail, landing on the last hit.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub fn first_index_from(hits: &[FindHit], seq: Option<i64>) -> Option<usize> {
+    let last = hits.len().checked_sub(1)?;
+    let Some(seq) = seq else {
+        return Some(last);
+    };
+    Some(hits.iter().position(|hit| hit.seq >= seq).unwrap_or(last))
+}
+
+/// Non-overlapping match ranges of `query` in `text`, in
+/// order, as UTF-8 byte ranges, case-insensitive (v1
+/// `findRanges(text, query, false)`). A query holding a
+/// newline never matches (v1). Deviation: v1 mirrors the
+/// daemon's NFD/grapheme-edge matcher; this folds each
+/// char with `to_lowercase` and matches whole chars, so
+/// composed/decomposed spellings of an accented letter
+/// do not cross-match here (docs/search-r5.md).
+pub fn find_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() || query.contains(['\n', '\r']) {
+        return Vec::new();
+    }
+    // Folded haystack + needle with a byte map back to the
+    // original: folding can change a char's byte length.
+    let fold = |src: &str| {
+        let mut folded = String::new();
+        let mut map = Vec::new();
+        for (at, ch) in src.char_indices() {
+            for lower in ch.to_lowercase() {
+                let start = folded.len();
+                folded.push(lower);
+                map.push((start, at, at + ch.len_utf8()));
+            }
+        }
+        (folded, map)
+    };
+    let (haystack, map) = fold(text);
+    let (needle, _) = fold(query);
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(&needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        // Both ends must land on folded-char boundaries
+        // that map to original chars (a match never starts
+        // or ends inside one char's folding).
+        let first = map.iter().find(|(at, _, _)| *at == start);
+        let past = map.iter().find(|(at, _, _)| *at == end);
+        if let (Some((_, orig_start, _)), Some((_, orig_end, _))) = (first, past) {
+            ranges.push((*orig_start, *orig_end));
+            from = end;
+        } else if end == haystack.len()
+            && let Some((_, orig_start, _)) = first
+        {
+            ranges.push((*orig_start, text.len()));
+            break;
+        } else {
+            // A refused candidate may overlap a real match,
+            // so step one char, not past it (v1).
+            from = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    ranges
+}
+
+/// Where the nth match of `query` in `text` starts (the
+/// last one when the daemon counted more than the text
+/// shows), or `None` (v1 `nthMatch`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "transcript row reveal is rest.rs hookup (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub fn nth_match(text: &str, query: &str, occurrence: usize) -> Option<usize> {
+    let ranges = find_ranges(text, query);
+    ranges
+        .get(occurrence.min(ranges.len().checked_sub(1)?))
+        .map(|(start, _)| *start)
+}
+
+/// How many matches of `query` start before `offset` in
+/// `text` (v1 `matchesBefore`: the active index inside a
+/// piece that starts at 0).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "transcript row reveal is rest.rs hookup (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub fn matches_before(text: &str, query: &str, offset: usize) -> usize {
+    find_ranges(text, query)
+        .iter()
+        .filter(|(start, _)| *start < offset)
+        .count()
+}
+
+/// The identity a cross-thread search hit carries for its
+/// matched message (v1 `SearchJumpTarget`, #734).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub struct SearchJumpTarget {
+    /// The search text that matched, for highlighting.
+    pub query: String,
+    /// Event sequence of the matched message.
+    pub matched_seq: i64,
+    /// Message id of the matched message.
+    pub matched_item_id: String,
+}
+
+impl ArchivedRow {
+    /// This row's jump target, or `None` for a title/browse
+    /// hit (or an older daemon that sent no identity) —
+    /// v1 `searchJumpTarget`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+        )
+    )]
+    pub fn jump_target(&self, query: &str) -> Option<SearchJumpTarget> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(SearchJumpTarget {
+            query: trimmed.to_owned(),
+            matched_seq: self.matched_seq?,
+            matched_item_id: self.matched_item_id.clone()?,
+        })
+    }
+}
+
+/// Which of one find page's hits is the first match inside
+/// the search hit's message, or `None` when this page
+/// holds none (v1 `resolveSearchHit`). Only the message
+/// part counts: reasoning or tool text in the same turn
+/// is not the message the snippet promised. v1 matches by
+/// `item_id`; [`FindHit`] does not parse it here, so the
+/// matched row's `seq` stands in (docs/search-r5.md).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub fn resolve_search_hit(hits: &[FindHit], matched_seq: i64) -> Option<usize> {
+    hits.iter()
+        .position(|hit| hit.part == "message" && hit.seq == matched_seq)
+}
+
+/// Where the matched message sits relative to one find
+/// page (v1 `searchHitPageDirection`): a later page, an
+/// earlier page, or this page's span. A page whose span
+/// covers `matched_seq` without holding the message means
+/// the message is gone or no longer matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub enum SearchHitPage {
+    /// Probe an earlier page.
+    Earlier,
+    /// Probe a later page.
+    Later,
+    /// This page's span (or no hits): stop probing.
+    Here,
+}
+
+/// [`SearchHitPage`] for `matched_seq` against `hits`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub fn search_hit_page_direction(hits: &[FindHit], matched_seq: i64) -> SearchHitPage {
+    match (hits.first(), hits.last()) {
+        (Some(_), Some(last)) if last.seq < matched_seq => SearchHitPage::Later,
+        (Some(first), Some(_)) if first.seq > matched_seq => SearchHitPage::Earlier,
+        _ => SearchHitPage::Here,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,5 +772,105 @@ mod tests {
         assert_eq!(page.hits[1].when_label(), "");
         assert_eq!(page.hits[2].role_label(), "Tool");
         assert_eq!(parse_find(&json!({})), FindPage::default());
+    }
+
+    fn hit(seq: i64, part: &str) -> FindHit {
+        FindHit {
+            seq,
+            part: part.to_owned(),
+            snippet: String::new(),
+            role: None,
+            at: None,
+        }
+    }
+
+    #[test]
+    fn target_of_counts_occurrence_in_part() {
+        let hits = [
+            hit(3, "message"),
+            hit(3, "message"),
+            hit(3, "reasoning"),
+            hit(5, "message"),
+            hit(5, "message"),
+        ];
+        assert_eq!(target_of(&hits, 0, 7).unwrap().occurrence, 0);
+        assert_eq!(target_of(&hits, 1, 7).unwrap().occurrence, 1);
+        assert_eq!(target_of(&hits, 2, 7).unwrap().occurrence, 0);
+        let target = target_of(&hits, 4, 9).unwrap();
+        assert_eq!(
+            (target.seq, target.occurrence, target.generation),
+            (5, 1, 9)
+        );
+        assert!(target_of(&hits, 5, 1).is_none());
+    }
+
+    #[test]
+    fn step_and_first_index_wrap_like_v1() {
+        assert_eq!(step_index(None, 3, FindStep::Next), Some(0));
+        assert_eq!(step_index(None, 3, FindStep::Prev), Some(2));
+        assert_eq!(
+            step_index(Some(2), 3, FindStep::Next),
+            Some(0),
+            "wraps forward"
+        );
+        assert_eq!(
+            step_index(Some(0), 3, FindStep::Prev),
+            Some(2),
+            "wraps back"
+        );
+        assert_eq!(step_index(Some(0), 0, FindStep::Next), None);
+        let hits = [hit(10, "message"), hit(20, "message"), hit(30, "message")];
+        assert_eq!(first_index_from(&hits, None), Some(2), "tail reader");
+        assert_eq!(first_index_from(&hits, Some(15)), Some(1));
+        assert_eq!(first_index_from(&hits, Some(99)), Some(2));
+        assert_eq!(first_index_from(&[], Some(1)), None);
+    }
+
+    #[test]
+    fn find_ranges_case_insensitive_whole_chars() {
+        assert_eq!(
+            find_ranges("Swap the swap, SWAP!", "swap"),
+            [(0, 4), (9, 13), (15, 19)]
+        );
+        assert_eq!(find_ranges("aaaa", "aa"), [(0, 2), (2, 4)], "non-overlap");
+        assert!(find_ranges("swap", "").is_empty());
+        assert!(find_ranges("a\nb", "a\nb").is_empty(), "newline query");
+        // Folding that changes byte length still maps back:
+        // 'İ' lowercases to two chars, never a partial hit.
+        assert_eq!(find_ranges("xİy", "i̇"), [(1, 3)]);
+        assert_eq!(nth_match("a swap b swap", "swap", 1), Some(9));
+        assert_eq!(nth_match("a swap", "swap", 5), Some(2), "clamps to last");
+        assert_eq!(nth_match("none", "swap", 0), None);
+        assert_eq!(matches_before("swap swap swap", "swap", 10), 2);
+    }
+
+    #[test]
+    fn search_jump_target_and_probing_like_v1() {
+        let row = ArchivedRow {
+            id: "t1".into(),
+            project_id: "p1".into(),
+            title: "t".into(),
+            updated_at: String::new(),
+            matched_seq: Some(41),
+            matched_item_id: Some("m1".into()),
+        };
+        let target = row.jump_target(" swap ").unwrap();
+        assert_eq!(target.query, "swap", "trimmed");
+        assert_eq!(target.matched_seq, 41);
+        assert!(row.jump_target("  ").is_none());
+        let browse = ArchivedRow {
+            matched_seq: None,
+            matched_item_id: None,
+            ..row
+        };
+        assert!(browse.jump_target("swap").is_none(), "title/browse hit");
+        let hits = [hit(40, "reasoning"), hit(41, "message"), hit(41, "message")];
+        assert_eq!(resolve_search_hit(&hits, 41), Some(1), "message part only");
+        assert_eq!(resolve_search_hit(&hits, 40), None);
+        assert_eq!(search_hit_page_direction(&hits, 99), SearchHitPage::Later);
+        assert_eq!(search_hit_page_direction(&hits, 1), SearchHitPage::Earlier);
+        assert_eq!(search_hit_page_direction(&hits, 41), SearchHitPage::Here);
+        assert_eq!(search_hit_page_direction(&[], 41), SearchHitPage::Here);
+        assert_eq!((MAX_JUMP_PROBES, MAX_FIND_PAGES), (24, 400));
     }
 }

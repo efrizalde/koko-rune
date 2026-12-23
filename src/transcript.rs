@@ -13,8 +13,9 @@
 //! link runs) into Rune rich-text spans; no kit Markdown, so
 //! metrics stay v1's.
 
-use rune::{Color, El, Icon, ScrollSpec, Span, col, el, icon, rich, row, text};
+use rune::{Color, El, Icon, ScrollSpec, Span, TextHighlight, col, el, icon, rich, row, text};
 
+use crate::search_rpc::{FIND_BAR_CLEARANCE, FindTarget, find_ranges};
 use crate::{State, Tokens, font, glyph, hue, label};
 
 // Footer glyphs measured off the rich-bottom refs: blue
@@ -104,6 +105,11 @@ pub struct Turn {
     /// Thread-diff edited-files card under the body (dock refs:
     /// v1 attaches the threads.diff card to the last turns).
     pub edited_card: bool,
+    /// Daemon event seq of the user row (find jump target
+    /// identity); 0 when unknown (seeded scenes).
+    pub user_seq: i64,
+    /// Daemon event seq of the assistant row; 0 unknown.
+    pub assistant_seq: i64,
 }
 
 /// Which seeded slice a scene paints (scroll framing).
@@ -417,10 +423,85 @@ fn parse_inline(src: &str, t: Tokens) -> (String, Vec<Span>, Vec<(usize, usize)>
     (out, spans, strikes)
 }
 
+/// Key of the active find match's highlight, the scroll
+/// target a jump reveals (v1 registers the marked element
+/// for the same job, `find/mark.ts`).
+pub const FIND_ACTIVE_KEY: &str = "find-active";
+
+/// What the transcript paints for an open find session
+/// (v1 `find/mark.ts`): the searched query washes every
+/// match quietly, and the one active match — the
+/// `active`-th rendered occurrence in this turn, when the
+/// jump target lands here — paints stronger and keyed
+/// [`FIND_ACTIVE_KEY`] for scroll reveal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindMark {
+    /// The searched query (v1 `session.searched`).
+    pub query: String,
+    /// The active match, when a jump target is known.
+    pub target: Option<FindTarget>,
+    /// Local fold fallback when no target is known: the
+    /// `find_index`-th rendered occurrence in transcript
+    /// order paints active ([`view`] sets this from the
+    /// find bar's index; exact once every daemon hit is a
+    /// loaded message match, approximate with tool/
+    /// reasoning/unloaded hits — the target seam is exact).
+    pub local_index: Option<usize>,
+}
+
+/// Per-turn find painting state: counts rendered matches
+/// in tree order so the active occurrence is exact within
+/// the turn's prose/code/table/diff/user text. Chrome
+/// (footers, fold labels, edited card) never counts.
+#[derive(Debug, Clone)]
+struct FindPaint {
+    query: String,
+    active: Option<usize>,
+    seen: usize,
+}
+
+impl FindPaint {
+    fn new(query: &str, active: Option<usize>) -> Option<Self> {
+        (!query.is_empty()).then(|| Self {
+            query: query.to_owned(),
+            active,
+            seen: 0,
+        })
+    }
+
+    /// Wash + active highlights for one rendered text.
+    fn highlights(&mut self, text: &str) -> Vec<TextHighlight> {
+        find_ranges(text, &self.query)
+            .into_iter()
+            .map(|(start, end)| {
+                let at = self.seen;
+                self.seen += 1;
+                if self.active == Some(at) {
+                    // Active match: stronger amber + ring so
+                    // it reads at a glance over the wash.
+                    TextHighlight::new(start..end, hue(0x00FF_9800).alpha(0.55))
+                        .ring(hue(0x00E6_5100).alpha(0.9), 1.0)
+                        .key(FIND_ACTIVE_KEY)
+                } else {
+                    TextHighlight::new(start..end, hue(0x00FF_D54F).alpha(0.38))
+                }
+            })
+            .collect()
+    }
+}
+
+/// Apply `find`'s highlights for `text` to `el`.
+fn paint_find(el: El, text: &str, find: &mut Option<FindPaint>) -> El {
+    match find {
+        Some(paint) => el.text_highlights(paint.highlights(text)),
+        None => el,
+    }
+}
+
 /// Rich prose element at v1 metrics (14/23, selectable).
-fn prose(src: &str, t: Tokens, size: f32, color: Color) -> El {
+fn prose(src: &str, t: Tokens, size: f32, color: Color, find: &mut Option<FindPaint>) -> El {
     let (plain, spans, strikes) = parse_inline(src, t);
-    let mut el = rich(plain, spans)
+    let mut el = paint_find(rich(plain.clone(), spans), &plain, find)
         .font(font(size, 400.0).lh(23.0))
         .color(color)
         .wrap()
@@ -431,7 +512,7 @@ fn prose(src: &str, t: Tokens, size: f32, color: Color) -> El {
     el
 }
 
-fn code_block(lang: &str, body: &str, t: Tokens) -> El {
+fn code_block(lang: &str, body: &str, t: Tokens, find: &mut Option<FindPaint>) -> El {
     let header = row()
         .key("code-header")
         .h(30.0)
@@ -443,16 +524,18 @@ fn code_block(lang: &str, body: &str, t: Tokens) -> El {
         .child(icon(&WRAP_ICON, 14.0).color(t.dim(0.58)))
         .child(el().w(10.0))
         .child(icon(&COPY, 14.0).color(t.dim(0.58)));
-    let lines: Vec<El> = body
-        .lines()
-        .map(|line| {
-            let (plain, spans) = highlight(line, t);
-            rich(plain, spans)
+    let mut lines: Vec<El> = Vec::new();
+    for line in body.lines() {
+        let (plain, spans) = highlight(line, t);
+        lines.push(paint_find(
+            rich(plain.clone(), spans)
                 .font(font(13.0, 400.0).mono().lh(20.0))
                 .color(t.text)
-                .truncate()
-        })
-        .collect();
+                .truncate(),
+            &plain,
+            find,
+        ));
+    }
     let mut body_el = col().key("code-body").px(12.0).pb(12.0);
     for line in lines {
         body_el = body_el.child(line);
@@ -530,7 +613,7 @@ fn highlight(line: &str, t: Tokens) -> (String, Vec<Span>) {
 }
 
 /// Unified diff rows: + green wash, - red wash, mono 12.5/19.
-fn diff_block(diff: &str, t: Tokens) -> El {
+fn diff_block(diff: &str, t: Tokens, find: &mut Option<FindPaint>) -> El {
     let mut block = col()
         .key("diff")
         .w_full()
@@ -546,18 +629,25 @@ fn diff_block(diff: &str, t: Tokens) -> El {
             (Color::TRANSPARENT, t.dim(0.78))
         };
         block = block.child(
-            row().h(19.0).items_center().px(10.0).fill(fill).child(
-                text(line.to_owned())
-                    .font(font(12.5, 400.0).mono().lh(19.0))
-                    .color(color)
-                    .truncate(),
-            ),
+            row()
+                .h(19.0)
+                .items_center()
+                .px(10.0)
+                .fill(fill)
+                .child(paint_find(
+                    text(line.to_owned())
+                        .font(font(12.5, 400.0).mono().lh(19.0))
+                        .color(color)
+                        .truncate(),
+                    line,
+                    find,
+                )),
         );
     }
     block
 }
 
-fn table(rows: &[Vec<String>], t: Tokens) -> El {
+fn table(rows: &[Vec<String>], t: Tokens, find: &mut Option<FindPaint>) -> El {
     let mut block = col().key("table").w_full().border(1.0, t.wash(0.10));
     for (ri, cells) in rows.iter().enumerate() {
         let mut row_el = row().h(37.0).items_center();
@@ -566,7 +656,7 @@ fn table(rows: &[Vec<String>], t: Tokens) -> El {
         }
         for (ci, cell) in cells.iter().enumerate() {
             let (plain, spans, _) = parse_inline(cell, t);
-            let mut cell_el = rich(plain, spans)
+            let mut cell_el = paint_find(rich(plain.clone(), spans), &plain, find)
                 .font(font(14.0, if ri == 0 { 600.0 } else { 400.0 }).lh(23.0))
                 .color(t.text)
                 .truncate();
@@ -594,15 +684,19 @@ fn table(rows: &[Vec<String>], t: Tokens) -> El {
     block
 }
 
-fn block_el(block: &Block, t: Tokens) -> El {
+fn block_el(block: &Block, t: Tokens, find: &mut Option<FindPaint>) -> El {
     match block {
-        Block::Para(src) => prose(src, t, 14.0, t.text),
+        Block::Para(src) => prose(src, t, 14.0, t.text, find),
         Block::Heading(src) => {
             let (plain, spans, _) = parse_inline(src, t);
-            rich(plain, spans)
-                .font(font(22.0, 700.0).lh(28.0))
-                .color(t.text)
-                .wrap()
+            paint_find(
+                rich(plain.clone(), spans)
+                    .font(font(22.0, 700.0).lh(28.0))
+                    .color(t.text)
+                    .wrap(),
+                &plain,
+                find,
+            )
         }
         Block::List(items) => {
             let mut list = col().gap(4.0);
@@ -611,7 +705,7 @@ fn block_el(block: &Block, t: Tokens) -> El {
                     row()
                         .items_start()
                         .child(label("•", 14.0, 400.0, t.text).w(18.0).pl(4.0))
-                        .child(prose(item, t, 14.0, t.text).grow(1.0).shrink()),
+                        .child(prose(item, t, 14.0, t.text, find).grow(1.0).shrink()),
                 );
             }
             list
@@ -620,15 +714,15 @@ fn block_el(block: &Block, t: Tokens) -> El {
             .items_stretch()
             .child(el().w(2.0).fill(t.wash(0.18)))
             .child(el().w(14.0))
-            .child(prose(src, t, 14.0, t.dim(0.78)).grow(1.0).shrink()),
+            .child(prose(src, t, 14.0, t.dim(0.78), find).grow(1.0).shrink()),
         Block::Code { lang, body } => {
             if lang == "diff" {
-                diff_block(body, t)
+                diff_block(body, t, find)
             } else {
-                code_block(lang, body, t)
+                code_block(lang, body, t, find)
             }
         }
-        Block::Table(rows) => table(rows, t),
+        Block::Table(rows) => table(rows, t, find),
         Block::Rule => el().h(1.0).w_full().fill(t.wash(0.10)),
     }
 }
@@ -701,7 +795,7 @@ fn attachment_tile(t: Tokens) -> El {
     )
 }
 
-fn work_fold(turn: &Turn, idx: usize, t: Tokens) -> El {
+fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -> El {
     let chevron: &'static Icon = if turn.work_open {
         &crate::CHEV_D
     } else {
@@ -755,7 +849,7 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens) -> El {
                     .child(label(&tool.label, 13.5, 400.0, t.dim(0.78))),
             );
             if let Some(diff) = &tool.diff {
-                members = members.child(col().pl(19.0).pb(4.0).child(diff_block(diff, t)));
+                members = members.child(col().pl(19.0).pb(4.0).child(diff_block(diff, t, find)));
             }
         }
         fold = fold.child(members);
@@ -894,7 +988,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
     card
 }
 
-fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
+fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<FindPaint>) -> El {
     let mut col_el = col().key(format!("turn-{idx}")).w_full();
     if !turn.date.is_empty() {
         col_el = col_el.child(
@@ -928,12 +1022,14 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
                     .py(8.0)
                     .radius(14.0)
                     .fill(t.bubble)
-                    .child(
+                    .child(paint_find(
                         text(turn.user.clone())
                             .font(font(14.0, 400.0).lh(21.0))
                             .color(t.text)
                             .wrap(),
-                    ),
+                        &turn.user.clone(),
+                        find,
+                    )),
             );
         if hovered && !turn.user_at.is_empty() {
             // Overlay below-right of the bubble, over the next
@@ -943,7 +1039,9 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
         col_el = col_el.child(bubble_row);
     }
     if !turn.worked.is_empty() {
-        col_el = col_el.child(el().h(14.0)).child(work_fold(turn, idx, t));
+        col_el = col_el
+            .child(el().h(14.0))
+            .child(work_fold(turn, idx, t, find));
     }
     let blocks = parse_blocks(&turn.assistant);
     // Slice framing: palette/find/projects refs sit the last
@@ -964,7 +1062,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     };
     let mut body = col().key(format!("assistant-{idx}")).gap(14.0).pt(body_pt);
     for block in &blocks {
-        body = body.child(block_el(block, t));
+        body = body.child(block_el(block, t, find));
     }
     col_el = col_el.child(body);
     if turn.edited_card {
@@ -1002,9 +1100,161 @@ fn prompt_rail(t: Tokens) -> El {
     rail.absolute(21.0, 300.0)
 }
 
+/// Which turn holds `target`'s row (v1 `turnHolds` over
+/// this app's turn model: user/assistant seq; work and
+/// visuals fold into the assistant row here).
+pub fn turn_index_for_target(turns: &[Turn], target: &FindTarget) -> Option<usize> {
+    if target.seq == 0 {
+        return None;
+    }
+    turns
+        .iter()
+        .position(|turn| turn.user_seq == target.seq || turn.assistant_seq == target.seq)
+}
+
+/// Whether older history remains to page in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "older-history paging is daemon/main work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub enum EarlierHistory {
+    /// An older page can still be loaded.
+    Available,
+    /// Everything is already loaded.
+    Exhausted,
+}
+
+/// Whether `target`'s block is not loaded yet but an
+/// older page can still bring it (v1 `needsOlderPage`):
+/// everything from the oldest loaded row on is here, so a
+/// missing row past it is one the transcript does not show.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "older-history paging is daemon/main work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub fn needs_older_page(turns: &[Turn], target: &FindTarget, earlier: EarlierHistory) -> bool {
+    if earlier == EarlierHistory::Exhausted || turn_index_for_target(turns, target).is_some() {
+        return false;
+    }
+    let oldest = turns
+        .iter()
+        .flat_map(|turn| [turn.user_seq, turn.assistant_seq])
+        .filter(|seq| *seq > 0)
+        .min();
+    oldest.is_none_or(|oldest| oldest > target.seq)
+}
+
+/// Reveal the active find match in the transcript scroll
+/// viewport (v1 `useFindJump` placement): already in view
+/// (clear of the find bar, via the viewport's
+/// `scroll_margin`) nothing scrolls; otherwise it centres
+/// — v1 places it a third down below the bar, Rune's
+/// centre-unless-visible is the nearest primitive.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub fn scroll_to_active(tx: &mut rune::Tx) {
+    tx.scroll_center_unless_visible_in("transcript-scroll", FIND_ACTIVE_KEY);
+}
+
+/// Jump to `target` (v1 `selectFind`/`stepFind` landing):
+/// a fold holding it opens at once, only that fold
+/// (`find/mark.ts`), then the active match reveals.
+/// Returns false when the target's turn is not loaded —
+/// the caller pages older history in first
+/// ([`needs_older_page`], bounded by `MAX_FIND_PAGES`)
+/// and retries, as v1 `pageInTarget` does.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
+    )
+)]
+pub fn jump_to_target(tx: &mut rune::Tx, turns: &mut [Turn], target: &FindTarget) -> bool {
+    let Some(idx) = turn_index_for_target(turns, target) else {
+        return false;
+    };
+    if target.part != "message"
+        && let Some(turn) = turns.get_mut(idx)
+    {
+        turn.work_open = true;
+    }
+    scroll_to_active(tx);
+    true
+}
+
+/// Active occurrence per turn index for `mark`, in
+/// transcript order (see [`FindMark`]).
+fn active_by_turn(s: &State, mark: Option<&FindMark>) -> Vec<Option<usize>> {
+    let mut active = vec![None; s.transcript.len()];
+    let Some(mark) = mark else {
+        return active;
+    };
+    if let Some(target) = &mark.target {
+        if let Some(idx) = turn_index_for_target(&s.transcript, target) {
+            let turn = &s.transcript[idx];
+            // Rendered order is user bubble, work, answer:
+            // a target past the user row counts its matches
+            // first.
+            let base = if target.seq == turn.user_seq && target.part == "message" {
+                0
+            } else {
+                find_ranges(&turn.user, &mark.query).len()
+            };
+            active[idx] = Some(base + target.occurrence);
+        }
+        return active;
+    }
+    if let Some(local) = mark.local_index {
+        let mut seen = 0;
+        for (idx, turn) in s.transcript.iter().enumerate() {
+            let count = find_ranges(&turn.user, &mark.query).len()
+                + find_ranges(&turn.assistant, &mark.query).len();
+            if local < seen + count {
+                active[idx] = Some(local - seen);
+                break;
+            }
+            seen += count;
+        }
+    }
+    active
+}
+
 /// Transcript scroll column + composer, replacing the empty
-/// placeholder once a thread is open / seeded.
+/// placeholder once a thread is open / seeded. An open
+/// find bar paints its wash + active match from the bar's
+/// own query/index (the local fold); [`view_with_find`]
+/// is the exact-target seam for the rest hookup.
 pub fn view(s: &State, t: Tokens) -> El {
+    let mark = (s.rest.find_open && !s.rest.find_query.text.is_empty()).then(|| FindMark {
+        query: s.rest.find_query.text.clone(),
+        target: None,
+        local_index: Some(s.rest.find_index),
+    });
+    view_with_find(s, t, mark.as_ref())
+}
+
+/// [`view`] with an explicit find mark (v1 session
+/// `searched` + `target`): the wash and the exact active
+/// match paint; pair with [`jump_to_target`] on
+/// select/step for the scroll reveal.
+pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
+    let active = active_by_turn(s, mark);
+    let paint = |idx: usize| {
+        mark.and_then(|mark| FindPaint::new(&mark.query, active.get(idx).copied().flatten()))
+    };
     // With the dock open the content card narrows to 426 at
     // 1280 wide and v1's column narrows to 312 centred in it
     // (dock refs: text/composer edges at 364/676).
@@ -1035,7 +1285,7 @@ pub fn view(s: &State, t: Tokens) -> El {
                 } else {
                     turn
                 };
-                column = column.child(turn_el(turn, i, s, t));
+                column = column.child(turn_el(turn, i, s, t, &mut paint(i)));
             }
         }
         Slice::Dock => {
@@ -1053,7 +1303,8 @@ pub fn view(s: &State, t: Tokens) -> El {
                 ))
                 .child(el().h(20.0));
             if let Some(turn) = s.transcript.last() {
-                column = column.child(turn_el(turn, 4, s, t));
+                let last = s.transcript.len() - 1;
+                column = column.child(turn_el(turn, 4, s, t, &mut paint(last)));
             }
         }
         Slice::Palette => {
@@ -1071,7 +1322,8 @@ pub fn view(s: &State, t: Tokens) -> El {
                 ))
                 .child(el().h(14.0));
             if let Some(turn) = s.transcript.last() {
-                column = column.child(turn_el(turn, 4, s, t));
+                let last = s.transcript.len() - 1;
+                column = column.child(turn_el(turn, 4, s, t, &mut paint(last)));
             }
         }
         Slice::Top | Slice::Work | Slice::Live => {
@@ -1082,7 +1334,7 @@ pub fn view(s: &State, t: Tokens) -> El {
                 if i > 0 {
                     column = column.child(el().h(14.0));
                 }
-                column = column.child(turn_el(turn, i, s, t));
+                column = column.child(turn_el(turn, i, s, t, &mut paint(i)));
             }
         }
     }
@@ -1093,7 +1345,8 @@ pub fn view(s: &State, t: Tokens) -> El {
         .min_h(0.0)
         .justify_center()
         .child(column)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        .scroll_margin(FIND_BAR_CLEARANCE);
     col()
         .key("transcript")
         .grow(1.0)
@@ -1121,6 +1374,11 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
     for entry in entries {
         let role = entry.get("role").and_then(serde_json::Value::as_str);
         let at = clock(entry.get("at").and_then(serde_json::Value::as_str));
+        // Find jump identity (v1 `FindTarget.seq`).
+        let seq = entry
+            .get("seq")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
         match role {
             Some("user") => {
                 let mut text = String::new();
@@ -1151,6 +1409,7 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                     user: text,
                     user_at: at,
                     attachment,
+                    user_seq: seq,
                     ..Turn::default()
                 });
             }
@@ -1161,6 +1420,9 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 let Some(turn) = turns.last_mut() else {
                     continue;
                 };
+                if turn.assistant_seq == 0 {
+                    turn.assistant_seq = seq;
+                }
                 if let Some(text) = entry.get("text").and_then(serde_json::Value::as_str) {
                     turn.assistant = text.to_owned();
                 }
@@ -1311,6 +1573,139 @@ mod tests {
         assert_eq!(turns[0].worked, "Worked for 18s");
         assert_eq!(turns[0].work_summary, "Edited 1 file");
         assert_eq!(turns[0].tools.len(), 1);
+    }
+
+    #[test]
+    fn fold_entries_records_find_seqs() {
+        let entries = vec![
+            json!({"role":"user","seq":41,"at":"2026-12-09T09:15:00Z",
+                   "message":{"parts":[{"type":"text","text":"swap?"}]}}),
+            json!({"role":"assistant","seq":42,"at":"2026-12-09T09:16:00Z",
+                   "text":"the swap"}),
+        ];
+        let turns = fold_entries(&entries);
+        assert_eq!((turns[0].user_seq, turns[0].assistant_seq), (41, 42));
+    }
+
+    fn target(seq: i64, part: &str, occurrence: usize) -> FindTarget {
+        FindTarget {
+            seq,
+            part: part.to_owned(),
+            occurrence,
+            generation: 1,
+        }
+    }
+
+    #[test]
+    fn jump_opens_fold_and_needs_older_page_like_v1() {
+        let mut turns = vec![
+            Turn {
+                user_seq: 10,
+                assistant_seq: 11,
+                ..Turn::default()
+            },
+            Turn {
+                user_seq: 20,
+                assistant_seq: 21,
+                ..Turn::default()
+            },
+        ];
+        assert_eq!(
+            turn_index_for_target(&turns, &target(21, "message", 0)),
+            Some(1)
+        );
+        assert_eq!(
+            turn_index_for_target(&turns, &target(0, "message", 0)),
+            None
+        );
+        let mut tx = rune::Tx::default();
+        assert!(jump_to_target(
+            &mut tx,
+            &mut turns,
+            &target(21, "tool_output", 0)
+        ));
+        assert!(turns[1].work_open, "fold holding the match opens");
+        assert!(!turns[0].work_open, "only that fold");
+        assert!(!jump_to_target(
+            &mut tx,
+            &mut turns,
+            &target(5, "message", 0)
+        ));
+        // Older page only when the row is missing and older
+        // than everything loaded.
+        assert!(needs_older_page(
+            &turns,
+            &target(5, "message", 0),
+            EarlierHistory::Available
+        ));
+        assert!(!needs_older_page(
+            &turns,
+            &target(5, "message", 0),
+            EarlierHistory::Exhausted
+        ));
+        assert!(!needs_older_page(
+            &turns,
+            &target(15, "message", 0),
+            EarlierHistory::Available
+        ));
+        assert!(!needs_older_page(
+            &turns,
+            &target(21, "message", 0),
+            EarlierHistory::Available
+        ));
+    }
+
+    #[test]
+    fn find_paint_washes_all_and_keys_active() {
+        let mut paint = FindPaint::new("swap", Some(1)).unwrap();
+        let first = paint.highlights("swap here");
+        let second = paint.highlights("and swap swap");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].key.is_none(), "wash is unkeyed");
+        assert_eq!(second.len(), 2);
+        assert!(second[0].key.is_some(), "active match keyed for reveal");
+        assert!(second[1].key.is_none());
+        assert_ne!(first[0].bg, second[0].bg, "active paints stronger");
+        assert!(FindPaint::new("", Some(0)).is_none());
+    }
+
+    #[test]
+    fn active_by_turn_target_and_local_fold() {
+        let s = State {
+            transcript: vec![
+                Turn {
+                    user: "swap?".into(),
+                    assistant: "swap swap".into(),
+                    user_seq: 10,
+                    assistant_seq: 11,
+                    ..Turn::default()
+                },
+                Turn {
+                    user: "again".into(),
+                    assistant: "swap".into(),
+                    user_seq: 20,
+                    assistant_seq: 21,
+                    ..Turn::default()
+                },
+            ],
+            ..State::default()
+        };
+        // Target: second match in turn 0's answer counts the
+        // user bubble's match first (rendered order).
+        let mark = FindMark {
+            query: "swap".into(),
+            target: Some(target(11, "message", 1)),
+            local_index: None,
+        };
+        assert_eq!(active_by_turn(&s, Some(&mark)), [Some(2), None]);
+        // Local fold: 4th occurrence overall is turn 1's.
+        let mark = FindMark {
+            query: "swap".into(),
+            target: None,
+            local_index: Some(3),
+        };
+        assert_eq!(active_by_turn(&s, Some(&mark)), [None, Some(0)]);
+        assert_eq!(active_by_turn(&s, None), [None, None]);
     }
 
     #[test]
