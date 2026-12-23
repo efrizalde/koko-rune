@@ -1,5 +1,5 @@
 /**
- * Capture the v1 (`62b5248`) R2 reference scenes, light + dark:
+ * Capture the v1 (`141fec4`) R2 reference scenes, light + dark:
  * transcript tail, composer draft, model picker.
  *
  * Copied into the v1 checkout at `apps/gpuix/scripts/refs-capture-r2.ts`
@@ -10,7 +10,7 @@
  *
  * Scenes are the Exact-era seeded states the R2 gates were measured
  * against (transcript 91.9 / composer 95.3 / picker 91.0), re-shot at
- * `62b5248`: fakedaemon `full` profile + "Transcript parity fixture"
+ * `141fec4`: fakedaemon `full` profile + "Transcript parity fixture"
  * tail for transcript; `composer` profile + Free-chat draft with the
  * stored Codex / GPT-6.1-Sol / Low choices for draft + picker. The
  * shell script starts the matching fakedaemon profile per group.
@@ -156,7 +156,7 @@ async function captureTranscript(theme: 'light' | 'dark') {
     // pointer would paint a turn hover footer into the reference.
     await app.mouse.move({ x: 700, y: 23 })
     await sleep(1500)
-    const dir = path.join(out, 'transcript', 'reference-62b5248')
+    const dir = path.join(out, 'transcript', 'reference-141fec4')
     mkdirSync(dir, { recursive: true })
     const file = path.join(dir, `rich-bottom-${theme}-1280x820.png`)
     await app.screenshot({ path: file })
@@ -199,7 +199,7 @@ async function captureComposer(theme: 'light' | 'dark') {
     await cleanFrame(app, theme)
     await app.mouse.move({ x: 1200, y: 700 })
     await sleep(1500)
-    const dir = path.join(out, 'composer', 'reference-62b5248')
+    const dir = path.join(out, 'composer', 'reference-141fec4')
     mkdirSync(dir, { recursive: true })
     const draft = path.join(dir, `draft-${theme}-1280x820.png`)
     await app.screenshot({ path: draft })
