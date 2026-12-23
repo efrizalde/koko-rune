@@ -37,6 +37,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agent_toasts;
 mod bundle;
 mod copy_file;
 mod daemon;
@@ -385,6 +386,9 @@ struct Thread {
     /// Last update (wire `updated_at`, ISO); the Activity
     /// row's relative timestamp. Empty for seed rows.
     updated_at: String,
+    /// Harness kind (wire `provider.kind`); names the agent
+    /// in waiting toasts. Empty for seed rows.
+    provider_kind: String,
 }
 
 impl Thread {
@@ -453,6 +457,7 @@ impl From<&SeedThread> for Thread {
             draft: String::new(),
             worktree_branch: None,
             updated_at: String::new(),
+            provider_kind: String::new(),
         }
     }
 }
@@ -977,6 +982,92 @@ fn announce_notice(s: &mut State, announce: notify::Announce) {
     s.rest.notice = Some(announce.notice);
 }
 
+/// Flat index + title + provider of a known top-level thread.
+fn known_thread(s: &State, thread_id: &str) -> Option<(usize, String, String)> {
+    s.projects
+        .iter()
+        .flat_map(|p| p.threads.iter())
+        .chain(s.recents.iter())
+        .enumerate()
+        .find(|(_, th)| th.id == thread_id && !th.id.is_empty())
+        .map(|(i, th)| (i, th.title.clone(), th.provider_kind.clone()))
+}
+
+/// Harness short name for waiting lines (v1 `agentName`,
+/// capitalised): "Claude", "Codex", …
+fn toast_agent(provider_kind: &str) -> String {
+    let name = match provider_kind {
+        "claude-code" => "Claude",
+        "" => "The agent",
+        other => features::provider_name(other),
+    };
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "The agent".into(),
+    }
+}
+
+/// Reader is looking at this thread (v1 isViewing, minus
+/// window visibility, which Rune does not signal here).
+fn viewing_thread(s: &State, thread_id: &str) -> bool {
+    !s.new_chat
+        && s.rest.page == rest::Page::Home
+        && !s.settings.open
+        && !s.settings.schedules_open
+        && known_thread(s, thread_id)
+            .is_some_and(|(i, _, _)| i == s.selected || s.rest.panes.contains(&i))
+}
+
+/// Deliver one agent announcement (v1 `deliver`): OS post
+/// only while unfocused, in-app toast unless the thread is
+/// already on screen, nothing while viewing it focused.
+fn deliver_agent(s: &mut State, delivery: agent_toasts::Delivery) {
+    let Some((_, title, _)) = known_thread(s, &delivery.thread_id) else {
+        return;
+    };
+    let enabled = s.settings.doc.is_none() || s.settings.notifications;
+    if !delivery.kind.allowed(agent_toasts::Prefs {
+        enabled,
+        needs_you_only: s.settings.notifications_needs_you_only,
+    }) {
+        return;
+    }
+    let viewing = viewing_thread(s, &delivery.thread_id);
+    if viewing && s.window_focused {
+        return;
+    }
+    let title = if title.trim().is_empty() {
+        "Thread".to_owned()
+    } else {
+        title
+    };
+    if !s.window_focused {
+        notify::post(&notify::Announce {
+            notice: String::new(),
+            id: format!("agent:{}:{}", delivery.thread_id, delivery.seq),
+            title: title.clone(),
+            body: delivery.body.clone(),
+            group: delivery.thread_id.clone(),
+        });
+    }
+    // On screen but unfocused: the OS post said it; a toast
+    // would only sit on the page being read (v1).
+    if !viewing {
+        s.toasts.show(&delivery, title);
+    }
+}
+
+/// Open a thread by daemon id (toast action / OS click).
+fn open_thread_by_id(s: &mut State, thread_id: &str) {
+    if let Some((idx, _, _)) = known_thread(s, thread_id) {
+        s.select_thread(idx);
+        if s.toasts.viewed(thread_id) {
+            notify::dismiss_group(thread_id);
+        }
+    }
+}
+
 fn open_prompt_link(s: &mut State, link: features::PromptLink) {
     let mut notice = None;
     if let Some(repo) = &link.repo {
@@ -1483,6 +1574,10 @@ struct State {
     /// announce). Starts focused; the first focus event
     /// corrects a background launch.
     window_focused: bool,
+    /// Agent event toasts (src/agent_toasts.rs).
+    toasts: agent_toasts::Toasts,
+    /// Last poll frame clock (toast timers).
+    toast_clock: f64,
 }
 
 impl Default for State {
@@ -1558,6 +1653,8 @@ impl Default for State {
             sessions: sessions::Picker::default(),
             edit_menu: None,
             window_focused: true,
+            toasts: agent_toasts::Toasts::default(),
+            toast_clock: 0.0,
         }
     }
 }
@@ -1726,6 +1823,14 @@ impl State {
         self.selected = idx;
         if let Some(th) = self.thread_at_mut(idx) {
             th.unread = false;
+        }
+        // Looking at the thread clears its waiting toasts.
+        let viewed_id = self
+            .thread_at(idx)
+            .map(|th| th.id.clone())
+            .unwrap_or_default();
+        if !viewed_id.is_empty() && self.toasts.viewed(&viewed_id) {
+            notify::dismiss_group(&viewed_id);
         }
         self.request_open();
     }
@@ -2101,6 +2206,43 @@ impl State {
                     announce_notice(self, announce);
                 }
             }
+            daemon::Event::Agent(event) => {
+                let thread_id = event
+                    .get("thread_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let known = known_thread(self, &thread_id);
+                let agent = known
+                    .as_ref()
+                    .map_or_else(|| "The agent".into(), |(_, _, kind)| toast_agent(kind));
+                if let Some(raw) = agent_toasts::parse(&event, &agent) {
+                    let resolved = matches!(raw, agent_toasts::Raw::Resolved { .. });
+                    let enabled = self.settings.doc.is_none() || self.settings.notifications;
+                    let allowed = match &raw {
+                        agent_toasts::Raw::Notice { kind, .. } => {
+                            kind.allowed(agent_toasts::Prefs {
+                                enabled,
+                                needs_you_only: self.settings.notifications_needs_you_only,
+                            })
+                        }
+                        _ => true,
+                    };
+                    let deliveries = self.toasts.apply(
+                        raw,
+                        agent_toasts::Gate {
+                            known: known.is_some(),
+                            allowed,
+                        },
+                    );
+                    if resolved {
+                        notify::dismiss_group(&thread_id);
+                    }
+                    for delivery in deliveries {
+                        deliver_agent(self, delivery);
+                    }
+                }
+            }
             daemon::Event::UploadSettled { key, result } => {
                 if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
                     att.state = match result {
@@ -2171,6 +2313,7 @@ impl State {
                 draft: kept.map_or_else(String::new, |(_, _, _, draft)| draft.clone()),
                 worktree_branch: t.worktree_branch.clone(),
                 updated_at: t.updated_at.clone(),
+                provider_kind: t.provider_kind.clone(),
             }
         };
         let visible = |t: &daemon::ThreadRow| !t.child && !t.archived;
@@ -5413,6 +5556,74 @@ fn notice_pill(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Agent toast stack (v1 `Toaster`): 356px cards, 16px
+/// padding, 14px gap, 16px from the bottom-right corner,
+/// newest three, title 13/500 over body 13, ink "Open
+/// thread" pill. Seeded scenes carry no toasts.
+fn toast_stack(s: &State, t: Tokens) -> Option<El> {
+    if s.toasts.visible.is_empty() {
+        return None;
+    }
+    let mut stack = col()
+        .key("toast-stack")
+        .w_full()
+        .h_full()
+        .items_end()
+        .justify_end()
+        .gap(14.0)
+        .padding(16.0)
+        .absolute(0.0, 0.0);
+    for toast in s
+        .toasts
+        .visible
+        .iter()
+        .rev()
+        .take(agent_toasts::VISIBLE)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let id = toast.id.clone();
+        let thread_id = toast.thread_id.clone();
+        let text = col()
+            .grow(1.0)
+            .gap(2.0)
+            .child(label(&toast.title, 13.0, 500.0, t.text).truncate())
+            .child(label(&toast.body, 13.0, 400.0, t.text));
+        let card = row()
+            .key(format!("toast-{}", toast.id))
+            .role("status")
+            .label(format!("{}: {}", toast.title, toast.body))
+            .w(356.0)
+            .items_center()
+            .gap(6.0)
+            .padding(16.0)
+            .radius(10.0)
+            .fill(t.composer)
+            .border(1.0, t.wash(0.10))
+            .shadow(4.0, 12.0, Color::BLACK.alpha(0.10))
+            .child(text)
+            .child(
+                row()
+                    .key(format!("toast-open-{}", toast.id))
+                    .role("button")
+                    .label("Open thread")
+                    .h(24.0)
+                    .items_center()
+                    .px(10.0)
+                    .radius(4.0)
+                    .fill(t.text)
+                    .on_press(move |s: &mut State| {
+                        s.toasts.dismiss(&id);
+                        open_thread_by_id(s, &thread_id);
+                    })
+                    .child(label("Open thread", 12.0, 500.0, t.composer)),
+            );
+        stack = stack.child(card);
+    }
+    Some(stack)
+}
+
 /// Dialog button emphasis (v1 kit Button variants).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialogButton {
@@ -6639,6 +6850,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(notice) = notice_pill(s, t) {
         root = root.child(notice);
     }
+    if let Some(toasts) = toast_stack(s, t) {
+        root = root.child(toasts);
+    }
     if let Some(shield) = shield(s, t) {
         root = root.child(shield);
     }
@@ -6657,6 +6871,8 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Local notification prefs (quiet hours etc.) load
     // live only; seeded scenes keep the defaults.
     s.settings.notify = features::NotifyPrefs::load();
+    // Agent toasts: nothing predating this window announces.
+    s.toasts.started_unix = daemon::now_unix();
     s.settings.load_question_drafts();
     s.features.follow.load();
     s.client = Some(daemon::start(waker));
@@ -6710,13 +6926,41 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // pull opens the dock PRs pane (v1 openFollowed).
     let mut clicks_changed = false;
     for id in notify::take_clicks() {
-        if id.starts_with("pull-follow:") {
+        if let Some(rest) = id.strip_prefix("agent:") {
+            // agent:<thread>:<seq>; a click on an older post
+            // reports its group, which is the thread id.
+            let thread_id = rest.rsplit_once(':').map_or(rest, |(thread, _)| thread);
+            open_thread_by_id(s, thread_id);
+            clicks_changed = true;
+        } else if known_thread(s, &id).is_some() {
+            open_thread_by_id(s, &id);
+            clicks_changed = true;
+        } else if id.starts_with("pull-follow:") {
             s.record_nav();
             s.settings.open = false;
             s.settings.schedules_open = false;
             s.rest.page = rest::Page::Home;
             s.dock.open_links();
             clicks_changed = true;
+        }
+    }
+    // Agent toast timers (6s cards, 3s done-quote wait).
+    {
+        let dt = if s.toast_clock > 0.0 {
+            (now - s.toast_clock).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        s.toast_clock = now;
+        if s.toasts.needs_tick() {
+            let before = s.toasts.visible.len();
+            for delivery in s.toasts.tick(dt) {
+                deliver_agent(s, delivery);
+            }
+            if s.toasts.visible.len() != before {
+                clicks_changed = true;
+            }
+            tx.request_poll();
         }
     }
     // Dock first: context switches and debounced inputs queue
@@ -7343,6 +7587,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             draft: String::new(),
             worktree_branch: None,
             updated_at: String::new(),
+            provider_kind: String::new(),
         })
         .collect();
 }
@@ -8669,6 +8914,7 @@ mod tests {
                     machine_id: Some("m-studio".to_owned()),
                     worktree_branch: Some("koko/t1".to_owned()),
                     updated_at: "2026-11-02T09:00:00Z".to_owned(),
+                    provider_kind: "claude-code".to_owned(),
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -8685,6 +8931,7 @@ mod tests {
                     machine_id: None,
                     worktree_branch: None,
                     updated_at: String::new(),
+                    provider_kind: String::new(),
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -8701,6 +8948,7 @@ mod tests {
                     machine_id: None,
                     worktree_branch: None,
                     updated_at: String::new(),
+                    provider_kind: String::new(),
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -8733,6 +8981,50 @@ mod tests {
         s.apply(daemon::Event::DaemonSeq { seq: 42 });
         assert_eq!(s.last_seq, 42);
         assert_eq!(s.events_seen, 1);
+    }
+
+    #[test]
+    fn agent_toasts_deliver_live_and_suppress_viewed() {
+        let mut s = State::default();
+        s.toasts.started_unix = 1_000;
+        // Two known top-level threads; viewing the first.
+        for (i, id) in ["t-viewed", "t-other"].iter().enumerate() {
+            let th = s.thread_at_mut(i).unwrap();
+            th.id = (*id).to_owned();
+            th.provider_kind = "claude-code".into();
+        }
+        s.selected = 0;
+        s.new_chat = false;
+        let event = |kind: &str, thread: &str, seq: i64| {
+            daemon::Event::Agent(Box::new(serde_json::json!({
+                "kind": kind, "thread_id": thread, "seq": seq,
+                "at": "1970-01-01T01:00:00Z", "error": "boom",
+                "stop_reason": "completed", "turn_id": format!("turn{seq}"),
+                "approval": {"id": "a1", "tool_name": "Bash", "summary": "Run tests"},
+            })))
+        };
+        // Viewing it focused: no toast.
+        s.apply(event("turn_failed", "t-viewed", 1));
+        assert!(s.toasts.visible.is_empty());
+        // Another thread failing: toast with its title.
+        s.apply(event("turn_failed", "t-other", 2));
+        assert_eq!(s.toasts.visible.len(), 1);
+        assert_eq!(s.toasts.visible[0].body, "Failed: boom");
+        // Needs-you-only: done stays quiet, approval alerts
+        // and stays until the thread is opened.
+        s.settings.notifications = true;
+        s.settings.doc = Some(serde_json::json!({}));
+        s.settings.notifications_needs_you_only = true;
+        s.apply(event("turn_completed", "t-other", 3));
+        assert_eq!(s.toasts.visible.len(), 1);
+        s.apply(event("approval_requested", "t-other", 4));
+        assert_eq!(s.toasts.visible.len(), 2);
+        assert_eq!(s.toasts.visible[1].body, "Needs approval: Run tests");
+        open_thread_by_id(&mut s, "t-other");
+        assert_eq!(s.toasts.visible.len(), 1, "viewed clears waiting toast");
+        // Unknown/child thread never announces.
+        s.apply(event("turn_failed", "t-child", 5));
+        assert_eq!(s.toasts.visible.len(), 1);
     }
 
     #[test]
