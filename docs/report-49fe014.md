@@ -1,3 +1,113 @@
+# Report: koko-rune `8c217f0` vs v1 refs `49fe014` (0.4.3)
+
+Round-6 pin+deliver lane, 2026-12-24. Pin chase: koko
+main re-checked repeatedly during the lane and at
+write time is still exactly
+`49fe0143281d34c0b9e910aac54c499b6442cd5e` (0.4.3) —
+not past it. So no refs/kokod bump was owed or made:
+`reference-49fe014/` refs, bundled kokod pin
+(`src/bundle.rs`, CI checkout) and harness branches
+stay at 49fe014, which remains latest koko main.
+
+Measured build: koko-rune main `8c217f0` (round-6
+merges incl. parity-sweep6, dock-hist-editor-r6,
+owed-spaces-filter, schedules-editor, find-in-diff,
+terminal-vt-marks, dock-history-parity). CI run
+51430795266: linux success (snaps artifact, 69 PNGs,
+copied to `parity/*.png`, 62 tracked files changed);
+windows job was still in progress when the GitHub API
+rate limit (403) stopped further API polling in this
+lane, so windows-green and the refreshed zips from
+this run are NOT yet verified here — see Deliverables.
+
+Δ8 = % pixels within 8/255 per RGB channel, whole
+frame 1280x820, all 48 reference frames under
+`parity/{sidebar,transcript,composer,dock,r4,r5}/reference-49fe014/`;
+dock's 7 tabs count as one surface, so 18 surfaces.
+Per-frame values at 2dp; means computed from those.
+
+## Headline (round 6, `8c217f0`)
+
+- **18-surface mean 95.11%** (95.1131 from 2dp
+  frames) — **4.89%** behind. Exact vs 49fe014 =
+  latest koko main at write time. Up from 94.93
+  (94.9301) at `bb9b596` on the same refs
+  (round-5 section below).
+- **Per-image mean 94.60%** (94.6035, 48 frames) —
+  5.40% behind.
+- Not release-ready: Grope's Windows device test is
+  still zero, build unsigned (SmartScreen may warn).
+  Seeded-scene parity only; interaction-only items
+  paint nothing in seeded frames, unmeasured by Δ8.
+
+## Per-surface Δ8 (light / dark, surface mean, behind)
+
+| surface | light | dark | mean | behind |
+| --- | ---: | ---: | ---: | ---: |
+| composer | 97.07 | 96.92 | 97.00 | 3.01 |
+| sidebar | 97.06 | 96.91 | 96.99 | 3.02 |
+| onboarding | 96.63 | 96.33 | 96.48 | 3.52 |
+| tasks | 96.46 | 96.32 | 96.39 | 3.61 |
+| schedules | 96.30 | 96.09 | 96.20 | 3.81 |
+| machines | 95.88 | 95.62 | 95.75 | 4.25 |
+| settings-agents | 95.67 | 95.36 | 95.52 | 4.49 |
+| settings-accounts | 95.29 | 95.18 | 95.24 | 4.77 |
+| palette | 95.12 | 94.88 | 95.00 | 5.00 |
+| settings-appearance | 95.03 | 94.86 | 94.95 | 5.06 |
+| picker | 94.69 | 94.52 | 94.61 | 5.40 |
+| requests | 94.70 | 94.37 | 94.54 | 5.47 |
+| transcript | 94.55 | 94.41 | 94.48 | 5.52 |
+| find | 94.16 | 94.00 | 94.08 | 5.92 |
+| settings-general | 94.14 | 93.97 | 94.06 | 5.95 |
+| terminal | 94.03 | 93.80 | 93.92 | 6.09 |
+| projects | 93.91 | 93.69 | 93.80 | 6.20 |
+| dock (7 tabs) | — | — | 93.08 | 6.93 |
+
+Dock tabs (light / dark, tab mean): files
+94.30/94.08 (94.19), previews 93.63/93.40 (93.52),
+notes 93.50/93.07 (93.29), changes 93.30/92.87
+(93.09), pulls 92.84/92.60 (92.72), history
+92.84/92.50 (92.67), editor 92.21/91.91 (92.06,
+worst tab; editor-dark worst frame).
+
+Eye check (sidebar-selected light, dock-editor dark,
+picker light, dock-history dark): v1-like geometry,
+no clipping/breakage; remaining tells are text
+density / LCD-fringe AA ceiling (`docs/text-aa.md`),
+worst in dock editor/history code/commit text.
+
+## Deliverables
+
+- Screenshots refreshed: `parity/*.png` from CI
+  51430795266 snaps (69 PNGs, 62 tracked changed).
+- Windows zips: NOT refreshed in this lane. On disk
+  `~/workspace/koko-rune-windows-single.zip` /
+  `-installer.zip` are still the round-5 `bb9b596`
+  build (CI 51413059557, hashes in the round-5
+  section below) — do not present them as `8c217f0`.
+  Owed once the GitHub API rate limit resets:
+  confirm CI 51430795266 windows green, download its
+  `koko-windows` artifact, replace both zips, verify
+  single-entry + `unzip -t`, record size/sha256 here
+  and in `docs/handoff-draft.md`.
+- Unsigned; double-click single exe, own
+  data/port/token, bundled kokod 49fe014, v1
+  untouched (once refreshed).
+
+## Owed list
+
+Parity, worst first: dock (93.08; editor 92.06,
+history 92.67), projects (93.80), terminal (93.92),
+settings-general (94.06), find (94.08). Carried owed
+items: `docs/v1-49fe014-delta.md`, delta-141
+residuals, report-62b5248 owed list where not closed.
+Release owed: zip refresh above, Grope's Windows
+device test, signing (his cert decision), signed
+APK/mobile later. Re-chase the pin the moment koko
+main moves past 49fe014 with code.
+
+---
+
 # Report: koko-rune `bb9b596` vs v1 refs `49fe014` (0.4.3)
 
 Round-5 pin+deliver lane, 2026-12-24. Pin chase first:

@@ -1,42 +1,37 @@
 # Handoff draft (not sent)
 
-State as of 2026-12-24, round-5 pin+deliver lane. Draft
-for the next Grope-facing update; do not send as-is —
-numbers below are exact for the named build only and
-later lanes may land after it.
+State as of 2026-12-24, round-6 pin+deliver lane.
+Draft for the next Grope-facing update; do not send
+as-is — numbers are exact for the named build only.
 
-- koko main chased past `dfd123f`: it moved with code
-  to `49fe014` (0.4.3, verified still main at report
-  time), so the pin was bumped — refs re-captured at
-  49fe014, bundled kokod pin moved with it, desktop
-  delta (changes multi-select, result-unknown rows,
-  terminal exit marks, schedules hidden-runs note, find
-  visible-count) ported and merged.
-- Merged main `bb9b596` measured vs
-  reference-49fe014: 18-surface Δ8 mean **94.93%**
-  (5.07 behind, up from 94.66 at the pin bump on the
-  same refs), per-image 94.30% (5.70 behind). Full
-  table in `docs/report-49fe014.md`.
-- Windows CI confirmed green: run 51413059557, linux +
-  windows both success (bundled kokod 49fe014,
-  bundled-daemon smoke, upgrade path, silent
-  install/uninstall included).
-- Deliverables refreshed from that CI run:
-  `~/workspace/koko-rune-windows-single.zip`
-  (53,310,150 bytes, sha256
-  `666de55333285e7abbe3d8463559bf036c9e3c82315ac0ee6b94f3b49f121adc`,
-  only `koko-rune.exe`, kokod embedded, double-click)
-  and `~/workspace/koko-rune-windows-installer.zip`
-  (58,136,877 bytes, sha256
-  `b647f09ea7c09402a68a523c99b225d70d3612f227468c5f2614fbbf029cceb3`,
-  only `koko-rune-setup.exe`, per-user, no admin).
-- Screenshots refreshed: `parity/*.png` from the same
-  CI run (69 snaps, 62 tracked changed).
-- Honest catches, one line each: unsigned (SmartScreen
-  may warn); Grope's Windows device test still zero,
-  so not release-ready; worst surfaces dock (92.40,
-  history tab 89.29), projects (93.74), terminal
-  (93.89).
-- Next: parity iteration on dock history/editor, then
-  the owed list in `docs/report-49fe014.md`; re-chase
-  the pin the moment koko main moves past 49fe014.
+- Pin chase: koko main is still exactly `49fe014`
+  (0.4.3) — not past it — so refs and bundled kokod
+  stay pinned there; no bump owed. Re-chase the
+  moment main moves past 49fe014 with code.
+- Merged main `8c217f0` measured vs
+  reference-49fe014: 18-surface Δ8 mean **95.11%**
+  (95.1131, 4.89 behind, up from 94.93 at `bb9b596`
+  on same refs), per-image 94.60% (94.6035, 5.40
+  behind). Full table in `docs/report-49fe014.md`.
+- CI 51430795266 linux green; snaps refreshed into
+  `parity/*.png` (69 PNGs, 62 tracked changed),
+  eye-checked sidebar/dock-editor/picker/history —
+  v1-like, no breakage, dock editor/history text AA
+  is the remaining tell.
+- Windows zips NOT yet refreshed: GitHub API rate
+  limit (403) hit while the windows job of CI
+  51430795266 was in progress. Zips on disk are
+  still round-5 `bb9b596` (CI 51413059557). Owed
+  after rate-limit reset: confirm windows green,
+  download `koko-windows`, replace
+  `~/workspace/koko-rune-windows-single.zip` +
+  `-installer.zip`, verify single-entry/unzip -t,
+  record size/sha256 in report + here. Do not send
+  the stale zips as the `8c217f0` build.
+- Honest catches: unsigned (SmartScreen may warn);
+  Grope's Windows device test still zero, so not
+  release-ready; worst surfaces dock (93.08, editor
+  tab 92.06), projects (93.80), terminal (93.92).
+- Next: zip refresh above, parity iteration on dock
+  editor/history, then owed list in
+  `docs/report-49fe014.md`.
