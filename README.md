@@ -2,7 +2,7 @@
 
 Koko desktop rebuilt on [Rune](https://github.com/anomalyco/rune)
 (MIT native Rust UI framework behind OpenCode 2.6), porting
-[koko v1](https://github.com/efrizalde/koko) v0.4.1 behaviour/UI 1:1.
+[koko v1](https://github.com/efrizalde/koko) v0.4.2 behaviour/UI 1:1.
 `kokod` stays the data backend, bundled inside the app:
 Koko Rune is a different app from v1, with its own data dir
 (`%LOCALAPPDATA%\KokoRune`), port, and token.

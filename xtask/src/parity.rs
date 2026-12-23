@@ -243,12 +243,12 @@ pub fn side_by_side(args: &[String]) -> Result<(), Error> {
     let cells = [
         labelled(
             &load_rgb(Path::new(&args[0]))?,
-            "v1 12f9ba8 reference - light",
+            "v1 62b5248 reference - light",
         )?,
         labelled(&load_rgb(Path::new(&args[2]))?, "koko-rune - light")?,
         labelled(
             &load_rgb(Path::new(&args[1]))?,
-            "v1 12f9ba8 reference - dark",
+            "v1 62b5248 reference - dark",
         )?,
         labelled(&load_rgb(Path::new(&args[3]))?, "koko-rune - dark")?,
     ];
@@ -365,7 +365,7 @@ pub fn manifest_r2(args: &[String]) -> Result<(), Error> {
         ),
     ];
     for (surface, names, seed) in surfaces {
-        let dir = out.join(surface).join("reference-12f9ba8");
+        let dir = out.join(surface).join("reference-62b5248");
         let mut files = Map::new();
         for name in &names {
             manifest_entry(&dir, name, &mut files)?;
@@ -393,7 +393,7 @@ pub fn manifest_dock(args: &[String]) -> Result<(), Error> {
     }
     let dir = PathBuf::from(&args[0])
         .join("dock")
-        .join("reference-12f9ba8");
+        .join("reference-62b5248");
     let mut files = Map::new();
     let mut names = Vec::new();
     for scene in [
@@ -425,7 +425,7 @@ pub fn manifest_r4(args: &[String]) -> Result<(), Error> {
     if args.len() != 2 {
         return Err("usage: xtask manifest-r4 OUT_ROOT V1_REV".into());
     }
-    let dir = PathBuf::from(&args[0]).join("r4").join("reference-12f9ba8");
+    let dir = PathBuf::from(&args[0]).join("r4").join("reference-62b5248");
     let mut files = Map::new();
     let mut names = Vec::new();
     for scene in [
@@ -462,7 +462,7 @@ pub fn manifest_r5(args: &[String]) -> Result<(), Error> {
     if args.len() != 2 {
         return Err("usage: xtask manifest-r5 OUT_ROOT V1_REV".into());
     }
-    let dir = PathBuf::from(&args[0]).join("r5").join("reference-12f9ba8");
+    let dir = PathBuf::from(&args[0]).join("r5").join("reference-62b5248");
     let mut files = Map::new();
     let mut names = Vec::new();
     for scene in [
