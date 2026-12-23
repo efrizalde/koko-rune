@@ -33,7 +33,8 @@ use crate::dock_rpc::{
     staging_blocker,
 };
 use crate::front_matter::{self, EntryKind as FmKind};
-use crate::{State, Tokens, font, glyph, hue, label};
+use crate::markdown_preview::{self, Expected, MoveKey, Segment};
+use crate::{CHECK, State, Tokens, font, glyph, hue, label};
 
 /// Dock width at the 1280x820 parity size (v1 default 538,
 /// geometry clamp in `dockGeometry`).
@@ -100,6 +101,7 @@ glyphs! {
     X = r#"<path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
     MORE = r#"<path d="M5 12h.01M12 12h.01M19 12h.01" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>"#;
     CHEV_D = r#"<path d="m6 9.5 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    CHEV_U = r#"<path d="m6 14.5 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     FEATHER = r#"<path d="M20 4c-6 0-12 6-13.5 13.5L4 20l2.5-2.5C14 16 20 10 20 4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M20 4C14 10 9 15 4 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
     NOTE_ADD = r#"<path d="M6 3h8l4 4v14H6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M14 3v4h4M12 11v6M9 14h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
 }
@@ -516,6 +518,20 @@ pub struct Dock {
     fm_new_error: Option<String>,
     /// Add-item row: (entry raw, draft).
     fm_adding: Option<(String, TextEdit)>,
+    /// File the outline fold/active state belongs to.
+    md_file: String,
+    /// Outline depth pref (v1 `koko.files.outline`, 1-6).
+    md_depth: u8,
+    /// Outline rail hidden pref (strip shows instead).
+    md_hidden: bool,
+    /// Outline prefs read from disk (live only).
+    md_prefs_loaded: bool,
+    /// Collapsed outline heading indices, per file.
+    md_collapsed: Vec<usize>,
+    /// Heading the reader last jumped to (rail current).
+    md_active: Option<usize>,
+    /// Stale-toggle refusal line (v1 `md-task-error`).
+    md_task_error: Option<String>,
     notice: Option<String>,
     action_error: Option<String>,
     // Debounce bookkeeping for tick() (frame-clock seconds).
@@ -601,6 +617,13 @@ impl Default for Dock {
             fm_new_value: TextEdit::default(),
             fm_new_error: None,
             fm_adding: None,
+            md_file: String::new(),
+            md_depth: 6,
+            md_hidden: false,
+            md_prefs_loaded: false,
+            md_collapsed: Vec::new(),
+            md_active: None,
+            md_task_error: None,
             notice: None,
             action_error: None,
             seen_history_query: String::new(),
@@ -856,6 +879,10 @@ impl Dock {
         self.fm_new_value = TextEdit::default();
         self.fm_new_error = None;
         self.fm_adding = None;
+        self.md_file.clear();
+        self.md_collapsed.clear();
+        self.md_active = None;
+        self.md_task_error = None;
         self.notice = None;
         self.action_error = None;
     }
@@ -1016,6 +1043,88 @@ impl Dock {
         };
         let id = draft.id();
         self.fm_apply(&edit, &id);
+    }
+
+    /// Outline prefs + per-file state (v1 `filePrefs.ts`
+    /// outline half): depth/hidden persist device-locally,
+    /// collapsed/active/task-error reset per file. Seeded
+    /// scenes never read or write the real prefs.
+    fn sync_md_outline(&mut self) {
+        if self.seeded {
+            return;
+        }
+        if !self.md_prefs_loaded {
+            self.md_prefs_loaded = true;
+            let path = crate::bundle::app_root().join("md-outline.json");
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+            {
+                if let Some(depth) = value.get("depth").and_then(serde_json::Value::as_u64) {
+                    self.md_depth = u8::try_from(depth.clamp(1, 6)).unwrap_or(6);
+                }
+                self.md_hidden = value
+                    .get("hidden")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+            }
+        }
+        if self.md_file != self.file_path {
+            self.md_file.clone_from(&self.file_path);
+            self.md_collapsed.clear();
+            self.md_active = None;
+            self.md_task_error = None;
+        }
+    }
+
+    /// Persist outline depth/hidden (v1 `setOutlinePrefs`).
+    /// A failed write keeps the in-memory prefs; the next
+    /// change retries.
+    fn save_md_prefs(&self) {
+        if !self.md_prefs_loaded {
+            return;
+        }
+        let root = crate::bundle::app_root();
+        drop(std::fs::create_dir_all(&root));
+        drop(std::fs::write(
+            root.join("md-outline.json"),
+            serde_json::json!({ "depth": self.md_depth, "hidden": self.md_hidden }).to_string(),
+        ));
+    }
+
+    /// Fold/unfold one outline subtree.
+    fn toggle_md_collapsed(&mut self, index: usize) {
+        if let Some(at) = self.md_collapsed.iter().position(|i| *i == index) {
+            self.md_collapsed.remove(at);
+        } else {
+            self.md_collapsed.push(index);
+        }
+    }
+
+    /// Task checkbox toggle (v1 `toggleTaskItem`): rewrites
+    /// one marker in the buffer, dirty until Save like a
+    /// properties edit. A stale ordinal/state refuses with
+    /// v1's line instead of toggling whatever sits there.
+    fn toggle_md_task(&mut self, ordinal: usize, expected: Expected) {
+        let Some(source) = self.file_source() else {
+            return;
+        };
+        let body_offset =
+            front_matter::split(&source).map_or(0, |doc| source.len() - doc.body.len());
+        match markdown_preview::toggle_task(&source, body_offset, ordinal, expected) {
+            Some(next) => {
+                if let Some(buffer) = &mut self.buffer {
+                    buffer.edit.text = next;
+                }
+                self.md_task_error = None;
+            }
+            None => {
+                self.md_task_error = Some(
+                    "That task changed since the preview drew it, so nothing was toggled. \
+                     Reopen the preview to see the current file."
+                        .to_owned(),
+                );
+            }
+        }
     }
 
     /// Queues the fetch a pane needs when it opens (or
@@ -1258,6 +1367,7 @@ impl Dock {
             return false;
         }
         self.sync_fm();
+        self.sync_md_outline();
         let before = self.pending.len();
         if self.history_search.text != self.seen_history_query {
             self.seen_history_query = self.history_search.text.clone();
@@ -5030,7 +5140,14 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         } else {
             FmAccess::ReadOnly
         };
-        return pane.child(markdown_preview(dock, &source, access, t));
+        let conflicted = buffer.is_some_and(|b| b.conflict.is_some());
+        return pane.child(markdown_preview(
+            dock,
+            &source,
+            access,
+            conflicted.into(),
+            t,
+        ));
     }
     match dock.file.data() {
         Some(data) if data.binary => pane.child(
@@ -5155,27 +5272,492 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
 }
 
 /// Markdown file preview (v1 `MarkdownPreview`): the
-/// front-matter Properties panel over the rendered body.
-/// Outline rail / task toggles / selection claim are not
-/// ported yet (docs/owed-round3.md); the body renders with
-/// the transcript block subset, nothing dropped silently
-/// beyond that subset's own rules.
-fn markdown_preview(dock: &Dock, source: &str, access: FmAccess, t: Tokens) -> El {
+/// front-matter Properties panel over the rendered body,
+/// sections split at headings so the outline rail can
+/// scroll to a section's own box, task lines drawn as real
+/// checkboxes while the file is editable and unconflicted
+/// (v1 `canToggleTasks`). The dock column is fixed at
+/// 538px here, past v1's 500px narrow cutoff, so the rail
+/// always fits; selection/Select-All claim stays owed
+/// (docs/owed-md-outline.md).
+fn markdown_preview(dock: &Dock, source: &str, access: FmAccess, conflicted: On, t: Tokens) -> El {
     let doc = front_matter::split(source);
     let body = doc.as_ref().map_or(source, |doc| doc.body.as_str());
-    let mut col_el = col()
-        .key("dock-file-content")
-        .w_full()
-        .padding(12.0)
-        .gap(10.0);
+    let (headings, sections) = markdown_preview::split_sections(body);
+    let interactive = access == FmAccess::Editable && conflicted == On::No;
+    // Task ordinals must match the whole-body scan the
+    // toggle runs; a section split that changed what the
+    // scanner sees keeps tasks as plain Markdown instead
+    // of risking a wrong-line toggle (v1 `previewRows`).
+    let section_tasks: Vec<Vec<Segment>> = sections
+        .iter()
+        .map(|section| markdown_preview::split_task_segments(&section.text))
+        .collect();
+    let counted: usize = section_tasks
+        .iter()
+        .flatten()
+        .filter(|segment| matches!(segment, Segment::Task(_)))
+        .count();
+    let tasks_live = interactive && counted == markdown_preview::task_count(body);
+
+    let mut doc_el = col().key("dock-md-doc").w_full().padding(12.0).gap(10.0);
     if let Some(doc) = &doc {
-        col_el = col_el.child(properties_panel(dock, doc, access, t));
+        doc_el = doc_el.child(properties_panel(dock, doc, access, t));
     }
-    col_el
-        .child(crate::transcript::markdown_el(body, t))
+    if let Some(error) = &dock.md_task_error {
+        doc_el = doc_el.child(
+            label(error, 12.0, 400.0, hue(0x00B7_791F))
+                .key("md-task-error")
+                .wrap(),
+        );
+    }
+    let mut ordinal = 0usize;
+    for (section, segments) in sections.iter().zip(&section_tasks) {
+        if section.heading.is_none() && section.text.trim().is_empty() && headings.len() >= 2 {
+            continue;
+        }
+        let key = match section.heading {
+            Some(index) => format!("md-section-{index}"),
+            None => "md-section-preamble".to_owned(),
+        };
+        let mut section_el = col().key(key).w_full().gap(4.0);
+        if tasks_live {
+            for segment in segments {
+                match segment {
+                    Segment::Markdown(text) => {
+                        section_el = section_el.child(crate::transcript::markdown_el(
+                            &format!("md-prose-{ordinal}"),
+                            text,
+                            t,
+                        ));
+                    }
+                    Segment::Task(item) => {
+                        section_el = section_el.child(md_task_row(ordinal, item, t));
+                        ordinal += 1;
+                    }
+                }
+            }
+        } else {
+            section_el = section_el.child(crate::transcript::markdown_el(
+                &format!("md-prose-{}", section.heading.map_or(0, |i| i + 1)),
+                &section.text,
+                t,
+            ));
+        }
+        doc_el = doc_el.child(section_el);
+    }
+    let document = doc_el
+        .key("dock-file-content")
         .scroll(ScrollSpec::default())
         .grow(1.0)
+        .shrink()
         .min_h(0.0)
+        .min_w(0.0);
+    if headings.len() < 2 {
+        return document;
+    }
+    let mut split = row()
+        .key("dock-md-preview")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(document);
+    if dock.md_hidden {
+        split = split.child(
+            col()
+                .key("md-outline-strip")
+                .w(28.0)
+                .items_center()
+                .pt(6.0)
+                .border_sides([0.6, 0.0, 0.0, 0.0], t.border_light())
+                .child(md_icon_btn(
+                    "md-outline-show",
+                    &LIST_TREE,
+                    "Show outline",
+                    t,
+                    |s: &mut State| {
+                        s.dock.md_hidden = false;
+                        s.dock.save_md_prefs();
+                    },
+                )),
+        );
+    } else {
+        split = split.child(outline_rail(dock, &headings, t));
+    }
+    split
+}
+
+/// A task label is inline content; drawn on its own, a
+/// leading block marker would reparse it as a heading or
+/// list (v1 `inlineLabelSource`).
+fn inline_label_source(label: &str) -> String {
+    if label.starts_with(['#', '>', '-', '+', '*', '=', '~', '`']) {
+        return format!("\\{label}");
+    }
+    let digits = label.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits)
+        && label[digits..].starts_with(['.', ')'])
+        && label[digits + 1..].starts_with([' ', '\t'])
+    {
+        return format!("{}\\{}", &label[..digits], &label[digits..]);
+    }
+    label.to_owned()
+}
+
+/// One task line (v1 `renderTask`): checkbox, ordered
+/// marker when written, inline label (secondary ink once
+/// checked).
+fn md_task_row(ordinal: usize, item: &markdown_preview::TaskItem, t: Tokens) -> El {
+    let checked = item.checked;
+    let mut row_el = row()
+        .key(format!("md-task-row-{ordinal}"))
+        .items_start()
+        .gap(8.0)
+        .pl(f32::from(u16::try_from(item.indent.min(12)).unwrap_or(12)) * 10.0)
+        .py(2.0);
+    if let Some(ordered) = &item.ordered {
+        row_el = row_el.child(label(ordered, 14.0, 400.0, t.dim(0.62)).w(22.0).shrink());
+    }
+    let name = if item.plain_label.is_empty() {
+        "Untitled task".to_owned()
+    } else {
+        item.plain_label.clone()
+    };
+    row_el = row_el.child(
+        el().key(format!("md-task-{ordinal}"))
+            .role("checkbox")
+            .label(name)
+            .a11y_selected(checked)
+            .focusable(true)
+            .press_on_return()
+            .mt(2.0)
+            .on_press(move |s: &mut State| {
+                s.dock.toggle_md_task(
+                    ordinal,
+                    if checked {
+                        Expected::Checked
+                    } else {
+                        Expected::Unchecked
+                    },
+                );
+            })
+            .child(md_checkbox(checked.into(), t)),
+    );
+    if !item.label.is_empty() {
+        // Checked labels paint secondary ink (v1); the
+        // block renderer reads its ink from the tokens.
+        let mut label_tokens = t;
+        if checked {
+            label_tokens.text = t.dim(0.62);
+        }
+        row_el = row_el.child(
+            crate::transcript::markdown_el(
+                &format!("md-task-label-{ordinal}"),
+                &inline_label_source(&item.label),
+                label_tokens,
+            )
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+        );
+    }
+    row_el
+}
+
+/// v1 kit Checkbox: 16px, radius 5; off is a 1.5px ink
+/// ring, on is the accent with an on-accent tick.
+fn md_checkbox(checked: On, t: Tokens) -> El {
+    let on = checked == On::Yes;
+    el().size(16.0, 16.0)
+        .radius(5.0)
+        .center()
+        .fill(if on { accent(t) } else { Color::TRANSPARENT })
+        .border(1.5, if on { Color::TRANSPARENT } else { t.dim(0.35) })
+        .child(if on {
+            icon(&CHECK, 11.0).color(t.on_accent())
+        } else {
+            el().size(11.0, 11.0)
+        })
+}
+
+/// 24px icon button (v1 kit IconButton sm) for the rail.
+fn md_icon_btn(
+    key: &str,
+    glyph: &'static Icon,
+    name: &str,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .hover(t.wash(0.06))
+        .press_fill(t.wash(0.09))
+        .on_press(on_press)
+        .child(icon(glyph, 14.0).color(t.dim(0.62)))
+}
+
+/// The headings rail (v1 `md-outline`): 184px, header with
+/// collapse/expand/hide, Depth H1-H6, entries at 24px with
+/// fold chevrons and hidden counts. One tab stop with
+/// arrow/Home/End roving (Rune `focus_group` on a list);
+/// Enter/Space jumps, Left/Right folds.
+fn outline_rail(dock: &Dock, headings: &[markdown_preview::Heading], t: Tokens) -> El {
+    let shown = markdown_preview::visible(headings, dock.md_depth, &dock.md_collapsed);
+    let minimum = headings.iter().map(|h| h.level).min().unwrap_or(1);
+    let mut rail = col()
+        .key("md-outline")
+        .w(184.0)
+        .shrink()
+        .min_h(0.0)
+        .border_sides([0.6, 0.0, 0.0, 0.0], t.border_light())
+        .child(
+            row()
+                .h(36.0)
+                .items_center()
+                .pl(10.0)
+                .pr(4.0)
+                .child(label("Outline", 11.0, 600.0, t.dim(0.45)).grow(1.0))
+                .child(md_icon_btn(
+                    "md-outline-collapse-all",
+                    &CHEV_U,
+                    "Collapse all headings",
+                    t,
+                    |s: &mut State| {
+                        if let Some(source) = s.dock.file_source() {
+                            let doc = front_matter::split(&source);
+                            let body = doc
+                                .as_ref()
+                                .map_or(source.as_str(), |doc| doc.body.as_str());
+                            let (headings, _) = markdown_preview::split_sections(body);
+                            s.dock.md_collapsed = markdown_preview::collapsible(&headings);
+                        }
+                    },
+                ))
+                .child(md_icon_btn(
+                    "md-outline-expand-all",
+                    &CHEV_D,
+                    "Expand all headings",
+                    t,
+                    |s: &mut State| s.dock.md_collapsed.clear(),
+                ))
+                .child(md_icon_btn(
+                    "md-outline-hide",
+                    &PANEL_R,
+                    "Hide outline",
+                    t,
+                    |s: &mut State| {
+                        s.dock.md_hidden = true;
+                        s.dock.save_md_prefs();
+                    },
+                )),
+        );
+    let mut depth_row = row()
+        .items_center()
+        .gap(1.0)
+        .pl(8.0)
+        .pr(6.0)
+        .pb(8.0)
+        .child(label("Depth", 11.0, 400.0, t.dim(0.45)).mr(4.0));
+    for depth in 1..=6u8 {
+        let selected = dock.md_depth == depth;
+        depth_row = depth_row.child(
+            row()
+                .key(format!("md-outline-depth-{depth}"))
+                .role("button")
+                .label(format!("Show headings to H{depth}"))
+                .a11y_selected(selected)
+                .focusable(true)
+                .press_on_return()
+                .size(20.0, 22.0)
+                .center()
+                .radius(6.0)
+                .fill(if selected {
+                    if t.dark {
+                        hue(0x001B_1B1A)
+                    } else {
+                        hue(0x00E9_E8E2)
+                    }
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.06))
+                .on_press(move |s: &mut State| {
+                    s.dock.md_depth = depth;
+                    s.dock.save_md_prefs();
+                })
+                .child(label(
+                    &format!("H{depth}"),
+                    11.0,
+                    if selected { 600.0 } else { 400.0 },
+                    if selected { t.text } else { t.dim(0.45) },
+                )),
+        );
+    }
+    rail = rail.child(depth_row);
+    if shown.is_empty() {
+        return rail.child(
+            label("No headings at this depth", 11.0, 400.0, t.dim(0.45))
+                .pl(10.0)
+                .pt(4.0),
+        );
+    }
+    let mut list = col()
+        .key("md-outline-list")
+        .role("list")
+        .focus_group()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(4.0)
+        .pb(8.0);
+    for &index in &shown {
+        list = list.child(outline_entry(dock, headings, &shown, index, minimum, t));
+    }
+    rail.child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+/// One rail entry (v1 `OutlineEntry`).
+fn outline_entry(
+    dock: &Dock,
+    headings: &[markdown_preview::Heading],
+    shown: &[usize],
+    index: usize,
+    minimum: u8,
+    t: Tokens,
+) -> El {
+    let heading = &headings[index];
+    let parent = markdown_preview::has_children(headings, index);
+    let folded = dock.md_collapsed.contains(&index);
+    let current = dock.md_active == Some(index);
+    let hidden = if folded {
+        Some(markdown_preview::hidden_count(
+            headings,
+            index,
+            dock.md_depth,
+            &dock.md_collapsed,
+        ))
+    } else {
+        None
+    };
+    let name = format!(
+        "{}, heading {}{}",
+        if heading.text.is_empty() {
+            "Untitled heading"
+        } else {
+            &heading.text
+        },
+        heading.level,
+        hidden.map_or_else(String::new, |count| {
+            format!(
+                ", {count} hidden heading{}",
+                if count == 1 { "" } else { "s" }
+            )
+        })
+    );
+    let shown_keys: Vec<usize> = shown.to_vec();
+    let indent = 2.0 + f32::from((heading.level - minimum).min(4)) * 10.0;
+    let mut entry = row()
+        .key(format!("md-outline-entry-{index}"))
+        .role("button")
+        .label(name)
+        .a11y_selected(current)
+        .focusable(true)
+        .focus_selected(current)
+        .press_on_return()
+        .h(24.0)
+        .items_center()
+        .pl(indent)
+        .pr(6.0)
+        .radius(6.0)
+        .fill(if current {
+            if t.dark {
+                hue(0x001B_1B1A)
+            } else {
+                hue(0x00E9_E8E2)
+            }
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.wash(0.06))
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            s.dock.md_active = Some(index);
+            tx.scroll_into_view_in("dock-file-content", format!("md-section-{index}"));
+        })
+        .on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+                if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+                    return false;
+                }
+                // Roving (v1 `outlineMoveTarget`): arrows,
+                // Home, and End move focus entry to entry
+                // and stop at the ends; the list's focus
+                // group keeps the rail to one tab stop.
+                let move_key = match ev.key {
+                    Key::Down => Some(MoveKey::Down),
+                    Key::Up => Some(MoveKey::Up),
+                    Key::Home => Some(MoveKey::Home),
+                    Key::End => Some(MoveKey::End),
+                    _ => None,
+                };
+                if let Some(move_key) = move_key {
+                    if let Some(target) =
+                        markdown_preview::move_target(&shown_keys, index, move_key)
+                    {
+                        s.dock.md_active = Some(target);
+                        tx.focus(format!("md-outline-entry-{target}"), true);
+                    }
+                    return true;
+                }
+                match ev.key {
+                    Key::Left if parent && !folded => {
+                        s.dock.toggle_md_collapsed(index);
+                        true
+                    }
+                    Key::Right if parent && folded => {
+                        s.dock.toggle_md_collapsed(index);
+                        true
+                    }
+                    _ => false,
+                }
+            },
+        );
+    entry = entry.child(
+        el().key(format!("md-outline-toggle-{index}"))
+            .size(14.0, 24.0)
+            .center()
+            .on_press(move |s: &mut State| {
+                if parent {
+                    s.dock.toggle_md_collapsed(index);
+                }
+            })
+            .child(if parent {
+                icon(if folded { &CHEV_R } else { &CHEV_D }, 11.0).color(t.dim(0.45))
+            } else {
+                el().size(11.0, 11.0)
+            }),
+    );
+    entry = entry.child(
+        label(
+            if heading.text.is_empty() {
+                "Untitled"
+            } else {
+                &heading.text
+            },
+            12.0,
+            if current { 600.0 } else { 400.0 },
+            if current { t.text } else { t.dim(0.62) },
+        )
+        .grow(1.0)
+        .shrink()
+        .truncate(),
+    );
+    if let Some(count) = hidden {
+        entry = entry.child(label(&count.to_string(), 11.0, 400.0, t.dim(0.45)).ml(6.0));
+    }
+    entry
 }
 
 /// One properties field (v1 kit TextField sm): h28 wash,
