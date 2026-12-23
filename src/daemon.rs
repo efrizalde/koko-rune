@@ -110,6 +110,10 @@ pub struct ProjectRow {
     /// yet and a remote filter hides them, as v1 does for a
     /// project with no checkout there.
     pub checkout_machines: Option<Vec<String>>,
+    /// Space this project belongs to (wire `space_id`,
+    /// v1 `Project.space_id`): absent for free chat and
+    /// on daemons without spaces.
+    pub space_id: Option<String>,
 }
 
 /// One thread row from `threads.list` (sidebar subset).
@@ -1176,6 +1180,10 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                     id: str_field(row, "id").to_owned(),
                     name: str_field(row, "name").to_owned(),
                     path: str_field(row, "path").to_owned(),
+                    space_id: {
+                        let space = str_field(row, "space_id").trim();
+                        (!space.is_empty()).then(|| space.to_owned())
+                    },
                 })
                 .collect()
         })
@@ -1632,6 +1640,9 @@ struct Client<'a> {
     transcript_dirty: bool,
     /// settings.changed / schedules.changed arrived.
     r4_dirty: bool,
+    /// spaces.changed / spaces.placements_changed arrived:
+    /// re-read `spaces.list` (v1 `followSpaces`).
+    spaces_dirty: bool,
 }
 
 impl Client<'_> {
@@ -1784,6 +1795,16 @@ impl Client<'_> {
             }
             "settings.changed" | "schedules.changed" => {
                 self.r4_dirty = true;
+            }
+            "spaces.changed" => {
+                self.spaces_dirty = true;
+            }
+            "spaces.placements_changed" => {
+                // A project moved spaces: the list and the
+                // projects' `space_id`s both re-read (v1
+                // `followSpaces` + placements refresh).
+                self.spaces_dirty = true;
+                self.lists_dirty = true;
             }
             "terminal.output" => {
                 let terminal_id = str_field(params, "terminal_id").trim().to_owned();
@@ -2028,6 +2049,26 @@ impl Client<'_> {
         self.run_machines(MachineAction::Refresh)
     }
 
+    /// `spaces.list` on connect and on `spaces.changed`
+    /// (v1 `loadSpaces`/`followSpaces`): the rail and the
+    /// space filter read it. Any RPC failure is silent —
+    /// a daemon without spaces leaves the filter off, and
+    /// other failures retry on the next connection (v1
+    /// leaves `supported` null the same way); transport
+    /// loss still ends the session.
+    fn fetch_spaces(&mut self) -> Result<(), End> {
+        let answered = self.call_rpc("spaces.list", json!({}))?;
+        if let Ok(value) = answered
+            && let Ok(spaces) = parse_palette_result(&PaletteCall::ListSpaces, &value)
+        {
+            self.post(Event::Palette {
+                call: Box::new(PaletteCall::ListSpaces),
+                result: Ok(spaces),
+            })?;
+        }
+        Ok(())
+    }
+
     /// Runs one machines/network call, settling into
     /// [`Event::Machines`]. RPC errors settle as errors (the
     /// session stands); transport loss ends the session and
@@ -2176,23 +2217,21 @@ impl Client<'_> {
                 // The checklist sheet's scan, a group add with
                 // its ticked members, or a repository add
                 // (v1 `ProjectsScanReposParams`/`ProjectsAddParams`).
+                // Adding lands in the active space (v1
+                // `addProjectToCurrentSpace`): `space_id`
+                // rides the add when a space is active.
+                let mut add = json!({ "path": req.path, "name": req.name });
+                if req.group {
+                    add["kind"] = json!("group");
+                    add["members"] = json!(req.members);
+                }
+                if let Some(space_id) = &req.space_id {
+                    add["space_id"] = json!(space_id);
+                }
                 let (method, params) = if req.scan {
                     ("projects.scan_repos", json!({ "path": req.path }))
-                } else if req.group {
-                    (
-                        "projects.add",
-                        json!({
-                            "path": req.path,
-                            "name": req.name,
-                            "kind": "group",
-                            "members": req.members,
-                        }),
-                    )
                 } else {
-                    (
-                        "projects.add",
-                        json!({ "path": req.path, "name": req.name }),
-                    )
+                    ("projects.add", add)
                 };
                 let answered = self.call_rpc(method, params);
                 self.project_in_flight = None;
@@ -3135,6 +3174,7 @@ fn session(
         waker,
         last_seq: 0,
         lists_dirty: false,
+        spaces_dirty: false,
         last_refresh: Instant::now(),
         open_thread: open_thread.clone(),
         transcript_dirty: open_thread.is_some(),
@@ -3326,6 +3366,9 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
     // page and palette read it; failure settles into the
     // page's LoadFailure state, never ends the session.
     client.fetch_tasks()?;
+    // Before machines: bootstrap event order stays stable
+    // for the fake-daemon sessions that drain to Machines.
+    client.fetch_spaces()?;
     client.fetch_machines()?;
 
     let mut heartbeat_at = Instant::now() + HEARTBEAT;
@@ -3358,6 +3401,11 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
             client.r4_dirty = false;
             client.last_refresh = Instant::now();
             client.fetch_r4()?;
+            continue;
+        }
+        if client.spaces_dirty {
+            client.spaces_dirty = false;
+            client.fetch_spaces()?;
             continue;
         }
         if client.lists_dirty && client.last_refresh.elapsed() >= REFRESH_MIN_GAP {
@@ -3546,7 +3594,8 @@ mod tests {
     fn parse_lists_decodes_sidebar_rows_and_head() {
         let lists = parse_lists(
             &json!({"projects": [
-                {"id": "p1", "name": "Alpha"},
+                {"id": "p1", "name": "Alpha", "space_id": "sp-work"},
+                {"id": "p2", "name": "Beta", "space_id": null},
                 {"id": "", "name": "junk"},
             ]}),
             &json!({
@@ -3563,7 +3612,9 @@ mod tests {
                 "head_seq": 41,
             }),
         );
-        assert_eq!(lists.projects.len(), 1);
+        assert_eq!(lists.projects.len(), 2);
+        assert_eq!(lists.projects[0].space_id.as_deref(), Some("sp-work"));
+        assert_eq!(lists.projects[1].space_id, None);
         assert_eq!(lists.threads.len(), 5);
         assert!(lists.threads[0].pinned);
         assert_eq!(lists.threads[0].worktree_branch.as_deref(), Some("koko/t1"));
@@ -3902,6 +3953,7 @@ mod tests {
                         assert_eq!(params, &json!({"thread_id": "t1"}));
                         json!({"commit": "b2c3d4e", "message": "Add retry", "ahead": 2})
                     }
+                    "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
                         json!(null)
@@ -3970,6 +4022,7 @@ mod tests {
                     | Event::SettingsDoc(_)
                     | Event::Machines { .. }
                     | Event::Schedules { .. }
+                    | Event::Palette { .. }
                     | Event::TasksList(_) => {}
                     other => unreachable!("expected dock settle, got {other:?}"),
                 }
@@ -4243,6 +4296,7 @@ mod tests {
                         ws.send(Message::Text(frame.into())).unwrap();
                         continue;
                     }
+                    "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
                         json!(null)
@@ -4629,6 +4683,7 @@ mod tests {
                              "text": "hello", "complete": true},
                         ]})
                     }
+                    "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
                         json!(null)
@@ -4700,6 +4755,13 @@ mod tests {
             unreachable!("expected tasks list");
         };
         assert!(tasks.unwrap().is_empty());
+        // Spaces bootstrap: spaces.list settles (empty
+        // here) before machines.
+        let Event::Palette { call, result } = next(&handle) else {
+            unreachable!("expected spaces list");
+        };
+        assert_eq!(*call, PaletteCall::ListSpaces);
+        assert!(result.unwrap().is_empty());
         // Machines bootstrap: network.status members fold.
         let Event::Machines { action, result } = next(&handle) else {
             unreachable!("expected machines status");
@@ -4970,6 +5032,7 @@ mod tests {
                          "status": "online"}]}),
                     // No answer: the socket just dies.
                     "threads.target.set" => return,
+                    "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
                         json!(null)
@@ -5120,6 +5183,7 @@ mod tests {
                         assert_eq!(params, &json!({"id": "k1"}));
                         json!({"id": id, "result": task("done", 6)})
                     }
+                    "spaces.list" => json!({"id": id, "result": {"spaces": []}}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
                         json!({"id": id, "result": null})
@@ -5354,6 +5418,7 @@ mod tests {
                                "truncated": true, "total": 41,
                                "through_seq": 99})
                     }
+                    "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
                         json!(null)
@@ -5561,6 +5626,7 @@ mod tests {
                         ws.send(Message::Text(frame.into())).unwrap();
                         continue;
                     }
+                    "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
                         json!(null)
@@ -5857,6 +5923,7 @@ mod tests {
                         assert_eq!(params, &json!({"thread_id": "t1"}));
                         json!({"archived_child_thread_ids": []})
                     }
+                    "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
                         json!(null)
@@ -6026,10 +6093,12 @@ mod tests {
                         assert_eq!(
                             params,
                             &json!({"path": "/home/grope/acme", "name": "acme",
-                                    "kind": "group", "members": ["api", "web"]})
+                                    "kind": "group", "members": ["api", "web"],
+                                    "space_id": "sp-work"})
                         );
                         json!({"id": "p-acme", "name": "acme", "kind": "group"})
                     }
+                    "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
                         json!(null)
@@ -6077,6 +6146,7 @@ mod tests {
             path: "/home/grope/acme".to_owned(),
             name: "acme".to_owned(),
             group: true,
+            space_id: None,
             members: Vec::new(),
             scan: true,
         };
@@ -6100,6 +6170,7 @@ mod tests {
             path: "/home/grope/acme".to_owned(),
             name: "acme".to_owned(),
             group: true,
+            space_id: Some("sp-work".to_owned()),
             members: vec!["api".to_owned(), "web".to_owned()],
             scan: false,
         };
@@ -6111,6 +6182,7 @@ mod tests {
             path: "/home/grope/broken".to_owned(),
             name: "broken".to_owned(),
             group: true,
+            space_id: None,
             members: vec!["api".to_owned(), "web".to_owned()],
             scan: false,
         };

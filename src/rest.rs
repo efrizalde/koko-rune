@@ -699,7 +699,9 @@ pub struct Rest {
     pub split_cache: Vec<crate::transcript::Turn>,
     /// Spaces for the rail (daemon list/create, local seeded).
     pub spaces: Vec<Space>,
-    /// Active space id; `None` = all spaces (v1 filter).
+    /// Active space id (v1 `currentSpaceId`): the first
+    /// space once the list lands, `None` only while no
+    /// spaces are known (feature off / not loaded yet).
     pub active_space: Option<String>,
     /// A `spaces.create` is in flight (dialog busy guard).
     pub space_busy: bool,
@@ -2431,18 +2433,23 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         let mut idx = 0;
         for p in &s.projects {
             for th in &p.threads {
-                active.push(PaletteItem {
-                    group: "Threads",
-                    label: th.title.clone(),
-                    highlights: query.label_ranges(&th.title),
-                    keywords: format!("{} {}", th.title, p.name),
-                    meta: p.name.clone(),
-                    updated_at: th.updated_at.clone(),
-                    keys: &[],
-                    glyph: &MARK,
-                    color: 0x00D9_7757,
-                    action: PaletteAction::Thread(idx),
-                });
+                // Another space's threads stay out (v1
+                // palette `inSpace`); the flat index still
+                // advances past them.
+                if s.project_in_space(p) {
+                    active.push(PaletteItem {
+                        group: "Threads",
+                        label: th.title.clone(),
+                        highlights: query.label_ranges(&th.title),
+                        keywords: format!("{} {}", th.title, p.name),
+                        meta: p.name.clone(),
+                        updated_at: th.updated_at.clone(),
+                        keys: &[],
+                        glyph: &MARK,
+                        color: 0x00D9_7757,
+                        action: PaletteAction::Thread(idx),
+                    });
+                }
                 idx += 1;
             }
         }
@@ -2489,6 +2496,11 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         let loaded = s.rest.archived_key.as_deref() == Some(s.rest.palette_query.text.trim());
         if loaded && let Some(rows) = s.rest.archived.data() {
             for row in rows {
+                // Another space's archived threads stay out
+                // (v1 palette `inSpace`).
+                if !s.project_id_in_space(&row.project_id) {
+                    continue;
+                }
                 let meta = if row.project_id == crate::daemon::FREE_CHAT_PROJECT_ID {
                     "Free chat".to_owned()
                 } else {
@@ -2594,6 +2606,9 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             .tasks
             .iter()
             .enumerate()
+            // Another space's tasks stay out (v1 palette
+            // `inSpace`); global/unknown always show.
+            .filter(|(_, task)| s.project_id_in_space(&task.project_id))
             .map(|(i, task)| PaletteItem {
                 group: "Tasks",
                 label: task.title.clone(),
@@ -2620,6 +2635,11 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             }
         }
         for (i, p) in s.projects.iter().enumerate() {
+            // Another space's projects stay out (v1
+            // palette `inSpace`).
+            if !s.project_in_space(p) {
+                continue;
+            }
             let item = PaletteItem {
                 group: "Projects",
                 label: p.name.clone(),
@@ -2713,14 +2733,18 @@ impl Rest {
             (PaletteCall::ListSpaces, Ok(spaces)) => {
                 // The daemon list is the truth; a locally
                 // created seeded space only exists with no
-                // client, so it never meets this fold.
+                // client, so it never meets this fold. The
+                // active space survives while it exists;
+                // otherwise the first space scopes the app
+                // (v1 `currentSpaceId` — no all-spaces state
+                // once spaces exist, none = feature off).
                 self.spaces = spaces;
                 if self
                     .active_space
                     .as_ref()
-                    .is_some_and(|id| !self.spaces.iter().any(|sp| &sp.id == id))
+                    .is_none_or(|id| !self.spaces.iter().any(|sp| &sp.id == id))
                 {
-                    self.active_space = None;
+                    self.active_space = self.spaces.first().map(|sp| sp.id.clone());
                 }
             }
             (PaletteCall::ListSpaces, Err(reason)) => {
@@ -3075,14 +3099,27 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             // after the current thread in that list, wrapping
             // (within a rank, sidebar order — no updated_at
             // in the local row yet).
-            let mut items: Vec<(u8, usize)> = s
-                .projects
-                .iter()
-                .flat_map(|p| p.threads.iter())
-                .chain(s.recents.iter())
-                .enumerate()
-                .filter_map(|(i, th)| attention_rank(th).map(|rank| (rank, i)))
-                .collect();
+            // Attention scopes to the active space (v1
+            // `attention.ts` `inSpace`); recents (free
+            // chat) always count. Flat indices are kept.
+            let mut items: Vec<(u8, usize)> = Vec::new();
+            let mut idx = 0;
+            for p in &s.projects {
+                for th in &p.threads {
+                    if s.project_in_space(p)
+                        && let Some(rank) = attention_rank(th)
+                    {
+                        items.push((rank, idx));
+                    }
+                    idx += 1;
+                }
+            }
+            for th in &s.recents {
+                if let Some(rank) = attention_rank(th) {
+                    items.push((rank, idx));
+                }
+                idx += 1;
+            }
             items.sort();
             if items.is_empty() {
                 s.rest.notice = Some("Nothing needs attention.".to_owned());
@@ -8694,6 +8731,73 @@ mod tests {
         assert!(!s.rest.space_busy && s.rest.dialog.is_none());
         assert_eq!(s.rest.active_space.as_deref(), Some("sp2"));
         assert!(s.rest.spaces.iter().any(|sp| sp.id == "sp2"));
+    }
+
+    #[test]
+    fn space_filter_scopes_sidebar_palette_and_attention() {
+        let mut s = State::default();
+        // Seed projects join spaces; ids make them known.
+        s.projects[0].id = "p-alpha".to_owned();
+        s.projects[0].space_id = Some("sp-work".to_owned());
+        s.projects[1].id = "p-beta".to_owned();
+        s.projects[1].space_id = Some("sp-play".to_owned());
+        s.projects[2].id = "p-gamma".to_owned();
+        // No spaces known: everything shows (feature off).
+        assert!(s.projects.iter().all(|p| s.project_in_space(p)));
+        // The list fold activates the first space (v1
+        // `currentSpaceId`), then keeps a valid active one.
+        s.rest.apply_palette(
+            &PaletteCall::ListSpaces,
+            Ok(vec![
+                Space {
+                    id: "sp-work".to_owned(),
+                    name: "Work".to_owned(),
+                },
+                Space {
+                    id: "sp-play".to_owned(),
+                    name: "Play".to_owned(),
+                },
+            ]),
+        );
+        assert_eq!(s.rest.active_space.as_deref(), Some("sp-work"));
+        assert!(s.project_in_space(&s.projects[0]));
+        assert!(!s.project_in_space(&s.projects[1]));
+        assert!(!s.project_in_space(&s.projects[2]), "no space_id hides");
+        // Free chat / global / unknown always show (v1
+        // `inSpace`).
+        assert!(s.project_id_in_space(""));
+        assert!(s.project_id_in_space(crate::daemon::FREE_CHAT_PROJECT_ID));
+        assert!(s.project_id_in_space("p-not-loaded"));
+        assert!(!s.project_id_in_space("p-beta"));
+        // Palette threads/projects scope to Work; recents
+        // (free chat) stay.
+        let labels: Vec<String> = palette_items(&s).iter().map(|i| i.label.clone()).collect();
+        assert!(labels.iter().any(|l| l == "Alpha Service"));
+        assert!(!labels.iter().any(|l| l == "Beta Mobile"));
+        assert!(
+            labels
+                .iter()
+                .any(|l| l == "Brainstorm names for the release")
+        );
+        // Next attention skips the other space's failure:
+        // Beta's failed thread (flat 3) is out, so the
+        // unread recent wins; in Play it would be first.
+        s.recents[0].unread = true;
+        s.selected = 2;
+        run_palette(&mut s, PaletteAction::NextAttention);
+        assert_eq!(s.selected, 8, "free-chat unread, not Beta failed");
+        // A re-list without the active space falls back to
+        // the first remaining space, never to all-spaces.
+        s.rest.active_space = Some("sp-gone".to_owned());
+        s.rest.apply_palette(
+            &PaletteCall::ListSpaces,
+            Ok(vec![Space {
+                id: "sp-play".to_owned(),
+                name: "Play".to_owned(),
+            }]),
+        );
+        assert_eq!(s.rest.active_space.as_deref(), Some("sp-play"));
+        assert!(s.project_in_space(&s.projects[1]));
     }
 
     #[test]
