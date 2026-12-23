@@ -69,3 +69,19 @@ error toast in any scene.
 - Dock scenes keep the titlebar thread tooltip in frame (same
   capture artifact as b482d8f). Everything else clean: seeded
   content per scene, no menu/intro leftovers.
+
+## Re-measure 2026-12-23 (main 81577f9, CI 51262511421 snaps)
+
+Δ8 vs reference-8e4c057, 48 frames: **18-surface mean 93.32**
+(dock tabs one surface), per-image 92.55. Sidebar 96.38,
+composer 96.28, onboarding 96.26, schedules 95.84, tasks 95.02,
+accounts 94.91, machines 94.38, appearance 94.53, requests
+93.99, general 93.61, palette 92.72, picker 92.55, find 92.34,
+terminal 92.25, projects 92.11, dock 90.27 (history 87.19 worst
+tab), transcript 89.06, settings-agents 87.21. Transcript drop
+is scene scroll framing (ref rich-bottom shows edited-files
+cards, Rune snap earlier turns); agents drop is seed shape
+(ref 8 installed, no switches; Rune 5 + switches + catalog grid)
+plus segmented selected not lime. Below 93.5 gate vs latest
+main; parity iteration owed. Bundled kokod pin 8e4c057,
+check-bundle green in CI, unsigned.
