@@ -6099,6 +6099,265 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Pooled / redeem dialogs (v1 `usage/PooledDialogs.tsx`
+/// at 49fe014): 512 dialog, header 18/600 + description,
+/// body px16, footer right. Redeem spends a banked credit
+/// only from its confirm; close is refused while busy.
+fn usage_dialog_overlay(s: &State, t: Tokens) -> Option<El> {
+    let dialog = s.features.usage_dialog.as_ref()?;
+    let now = daemon::now_unix();
+    let (key, title, description, mut body, footer) = match dialog {
+        features::UsageDialog::Pooled {
+            entry,
+            account_name,
+        } => {
+            let mut body = col().gap(12.0).px(16.0).pt(4.0).pb(8.0);
+            for name in &entry.pooled_from {
+                let status = s
+                    .features
+                    .limits
+                    .as_ref()
+                    .and_then(|limits| limits.machines.iter().find(|m| &m.name == name));
+                let (text, color) = match status {
+                    Some(machine) if machine.stale => (
+                        format!(
+                            "Last seen {} · stale",
+                            features::updated_ago(machine.updated_at.as_deref(), now)
+                                .unwrap_or_else(|| "earlier".to_owned())
+                        ),
+                        Color::srgb(0x00B7_791F),
+                    ),
+                    _ => ("Live".to_owned(), t.dim(0.62)),
+                };
+                body = body.child(
+                    row()
+                        .items_center()
+                        .gap(12.0)
+                        .child(label(name, 13.0, 400.0, t.text).grow(1.0))
+                        .child(label(&text, 12.0, 400.0, color)),
+                );
+            }
+            if let Some(machine) = &entry.machine_name {
+                let ago = features::updated_ago(entry.updated_at.as_deref(), now)
+                    .map(|ago| format!(", {ago}"))
+                    .unwrap_or_default();
+                body = body.child(
+                    label(
+                        &format!("Freshest reading from {machine}{ago}."),
+                        12.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                );
+            }
+            if let Some((available, _)) = entry.reset_credits.filter(|(n, _)| *n > 0) {
+                body = body.child(label(
+                    &format!(
+                        "{available} banked reset {} on this account.",
+                        if available == 1 { "credit" } else { "credits" }
+                    ),
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                ));
+            }
+            let footer = row()
+                .items_center()
+                .gap(8.0)
+                .px(16.0)
+                .py(12.0)
+                .child(el().grow(1.0))
+                .child(dialog_button(
+                    "usage-pooled-close",
+                    "Done",
+                    DialogButton::Secondary,
+                    settings::On::Yes,
+                    t,
+                    |s: &mut State| s.features.usage_dialog = None,
+                ));
+            (
+                "usage-pooled",
+                account_name.clone(),
+                "This account is signed in on more than one machine. Each window shows the freshest reading; the machines below contributed.".to_owned(),
+                body,
+                footer,
+            )
+        }
+        features::UsageDialog::Redeem {
+            entry,
+            account_name,
+            window,
+            busy,
+            answer,
+            failed,
+        } => {
+            let windows = features::UsageDialog::redeem_windows(entry);
+            let chosen_label = windows
+                .iter()
+                .find(|(name, _)| name == window)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_default();
+            let mut body = col().gap(12.0).px(16.0).pt(4.0).pb(8.0);
+            if windows.len() > 1 {
+                let mut segmented = row().key("usage-redeem-window").items_center().gap(4.0);
+                for (name, label_text) in &windows {
+                    let active = name == window;
+                    let name = name.clone();
+                    segmented = segmented.child(
+                        row()
+                            .key(format!("usage-redeem-window-{name}"))
+                            .role("button")
+                            .label(label_text.clone())
+                            .a11y_selected(active)
+                            .h(28.0)
+                            .items_center()
+                            .px(12.0)
+                            .radius(8.0)
+                            .fill(if active {
+                                t.wash(0.105)
+                            } else {
+                                Color::TRANSPARENT
+                            })
+                            .hover(t.wash(0.05))
+                            .on_press(move |s: &mut State| {
+                                if let Some(features::UsageDialog::Redeem {
+                                    window: chosen,
+                                    busy,
+                                    ..
+                                }) = &mut s.features.usage_dialog
+                                    && !*busy
+                                {
+                                    chosen.clone_from(&name);
+                                }
+                            })
+                            .child(label(label_text, 13.0, 500.0, t.text)),
+                    );
+                }
+                body = body.child(segmented);
+            }
+            if let Some(answer) = answer {
+                body = body.child(
+                    label(answer, 13.0, 400.0, if *failed { t.red } else { t.text })
+                        .font(font(13.0, 400.0).lh(19.0))
+                        .wrap(),
+                );
+            }
+            let done = answer.is_some() && !failed;
+            let mut footer = row()
+                .items_center()
+                .gap(8.0)
+                .px(16.0)
+                .py(12.0)
+                .child(el().grow(1.0))
+                .child(dialog_button(
+                    "usage-redeem-cancel",
+                    if done { "Done" } else { "Cancel" },
+                    DialogButton::Secondary,
+                    (!busy).into(),
+                    t,
+                    |s: &mut State| s.features.usage_dialog = None,
+                ));
+            if answer.is_none() || *failed {
+                footer = footer.child(dialog_button(
+                    "usage-redeem-confirm",
+                    if *busy { "Using…" } else { "Use reset" },
+                    DialogButton::Primary,
+                    (!busy && !window.is_empty()).into(),
+                    t,
+                    |s: &mut State| {
+                        let Some(features::UsageDialog::Redeem {
+                            entry,
+                            window,
+                            busy,
+                            answer,
+                            ..
+                        }) = &mut s.features.usage_dialog
+                        else {
+                            return;
+                        };
+                        if *busy || window.is_empty() {
+                            return;
+                        }
+                        *busy = true;
+                        *answer = None;
+                        let call = features::Call::RedeemReset {
+                            provider: entry.provider.clone(),
+                            instance: entry
+                                .instance
+                                .clone()
+                                .unwrap_or_else(|| "default".to_owned()),
+                            window: window.clone(),
+                        };
+                        s.features.outbox.push(call);
+                    },
+                ));
+            }
+            (
+                "usage-redeem",
+                "Use a reset credit?".to_owned(),
+                format!(
+                    "This spends one banked reset credit for {account_name} on the {chosen_label} window. It cannot be undone."
+                ),
+                body,
+                footer,
+            )
+        }
+    };
+    // Header close (v1 DialogHeader X): refused while a
+    // redeem is in flight, like the scrim close in v1.
+    let busy = matches!(dialog, features::UsageDialog::Redeem { busy: true, .. });
+    let mut header = col()
+        .gap(6.0)
+        .pl(16.0)
+        .pr(48.0)
+        .pt(16.0)
+        .pb(8.0)
+        .child(
+            label(&title, 18.0, 600.0, t.text)
+                .font(font(18.0, 600.0).lh(22.0))
+                .wrap(),
+        )
+        .child(
+            label(&description, 14.0, 400.0, t.dim(0.62))
+                .font(font(14.0, 400.0).lh(19.0))
+                .wrap(),
+        );
+    if !busy {
+        header = header.child(
+            el().key("usage-dialog-close")
+                .role("button")
+                .label("Close")
+                .size(32.0, 32.0)
+                .radius(10.0)
+                .center()
+                .hover(t.wash(0.06))
+                .on_press(|s: &mut State| s.features.usage_dialog = None)
+                .child(label("×", 16.0, 400.0, t.dim(0.62)))
+                .absolute(472.0, 8.0),
+        );
+    }
+    body = col().child(header).child(body).child(footer);
+    Some(
+        col()
+            .key(format!("{key}-overlay"))
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(
+                body.key(key.to_owned())
+                    .w(512.0)
+                    .radius(14.0)
+                    .fill(t.content)
+                    .border(1.0, t.wash(0.10))
+                    .shadow(4.0, 24.0, Color::BLACK.alpha(0.18)),
+            )
+            .absolute(0.0, 0.0),
+    )
+}
+
 /// Usage/Limits tab switch (v1 TABS segmented).
 fn usage_tabs(s: &State, t: Tokens) -> El {
     let mut tabs = row().key("usage-tab").items_center().gap(4.0);
@@ -6252,29 +6511,88 @@ fn limit_card(
         }
         body = body.child(block);
     }
-    if let Some((available, _redeemable)) = entry.reset_credits.filter(|(n, _)| *n > 0) {
-        // Redeem dialog owed (docs/usage-limits.md); the
-        // count paints, no dead button fakes the action.
-        body = body.child(label(
-            &format!(
-                "{available} reset {}",
-                if available == 1 { "credit" } else { "credits" }
-            ),
-            12.0,
-            400.0,
-            t.dim(0.62),
-        ));
+    if let Some((available, redeemable)) = entry.reset_credits.filter(|(n, _)| *n > 0) {
+        let mut credits = row().items_center().gap(8.0).child(
+            label(
+                &format!(
+                    "{available} reset {}",
+                    if available == 1 { "credit" } else { "credits" }
+                ),
+                12.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .grow(1.0),
+        );
+        if redeemable {
+            let entry = entry.clone();
+            let account_name = features::limit_card_title(card);
+            credits = credits.child(
+                row()
+                    .key(format!(
+                        "usage-redeem-{}-{}",
+                        entry.provider,
+                        entry.instance.as_deref().unwrap_or("default")
+                    ))
+                    .role("button")
+                    .label("Use reset")
+                    .h(26.0)
+                    .items_center()
+                    .px(8.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State| {
+                        let window = features::UsageDialog::redeem_windows(&entry)
+                            .first()
+                            .map(|(name, _)| name.clone())
+                            .unwrap_or_default();
+                        s.features.usage_dialog = Some(features::UsageDialog::Redeem {
+                            entry: entry.clone(),
+                            account_name: account_name.clone(),
+                            window,
+                            busy: false,
+                            answer: None,
+                            failed: false,
+                        });
+                    })
+                    .child(label("Use reset", 12.0, 500.0, t.text)),
+            );
+        }
+        body = body.child(credits);
     }
     if let Some(caption) = features::stale_caption(entry, now) {
         body = body.child(label(&caption, 11.0, 400.0, t.dim(0.62)).wrap());
     }
     if entry.pooled_from.len() > 1 {
-        body = body.child(label(
-            &format!("Pooled · {} machines", entry.pooled_from.len()),
-            12.0,
-            500.0,
-            t.text,
-        ));
+        let pooled_entry = entry.clone();
+        let account_name = features::limit_card_title(card);
+        body = body.child(
+            row()
+                .key(format!(
+                    "usage-pooled-{}-{}",
+                    entry.provider,
+                    entry.instance.as_deref().unwrap_or("default")
+                ))
+                .role("button")
+                .label(format!("Pooled · {} machines", entry.pooled_from.len()))
+                .items_center()
+                .px(4.0)
+                .py(2.0)
+                .radius(6.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.features.usage_dialog = Some(features::UsageDialog::Pooled {
+                        entry: pooled_entry.clone(),
+                        account_name: account_name.clone(),
+                    });
+                })
+                .child(label(
+                    &format!("Pooled · {} machines", entry.pooled_from.len()),
+                    12.0,
+                    500.0,
+                    t.text,
+                )),
+        );
     } else if show_machine && let Some(machine) = &entry.machine_name {
         body = body.child(label(&format!("On {machine}"), 11.0, 400.0, t.dim(0.62)));
     }
@@ -6854,6 +7172,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = migrate_overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = usage_dialog_overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(notice) = notice_pill(s, t) {
@@ -8612,7 +8933,16 @@ mod tests {
                 "account_key": "claude-code:a@example.com",
                 "limits": [{ "name": "five_hour", "used_percent": 38.0,
                              "window_minutes": 300,
-                             "resets_at": 4102444800_i64 }] }],
+                             "resets_at": 4102444800_i64 },
+                            { "name": "weekly", "used_percent": 10.0,
+                              "window_minutes": 10080,
+                              "resets_at": 4102444800_i64 }],
+                "pooled_from": ["laptop", "desktop"],
+                "machine_name": "laptop",
+                "reset_credits": { "available": 2, "redeemable": true } }],
+            "machines": [{ "name": "laptop", "stale": false },
+                         { "name": "desktop", "stale": true,
+                           "updated_at": "2026-12-23T00:00:00Z" }],
             "account_summaries": [{ "key": "claude-code:a@example.com",
                 "provider": { "kind": "claude-code", "instance": "work" },
                 "name": "Work", "is_default": true }],
@@ -8626,6 +8956,47 @@ mod tests {
             "pooled card paints"
         );
         assert!(rt.find("usage-quota").is_some());
+        // Pooled line opens the pooled dialog; Done closes.
+        let (px, py) = rt
+            .find("usage-pooled-claude-code-work")
+            .expect("pooled button paints");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("usage-pooled").is_some(), "pooled dialog paints");
+        let (dx, dy) = rt.find("usage-pooled-close").expect("done paints");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.features.usage_dialog.is_none());
+        // Use reset opens the confirm; picking Weekly then
+        // confirming queues the live redeem call, busy.
+        let (rx, ry) = rt
+            .find("usage-redeem-claude-code-work")
+            .expect("use reset paints");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(3.0 / 60.0);
+        assert!(rt.find("usage-redeem").is_some(), "redeem dialog paints");
+        let (wx, wy) = rt
+            .find("usage-redeem-window-weekly")
+            .expect("window segmented paints");
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(4.0 / 60.0);
+        let (cx, cy) = rt.find("usage-redeem-confirm").expect("confirm paints");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(5.0 / 60.0);
+        assert!(matches!(
+            rt.state.features.outbox.last(),
+            Some(features::Call::RedeemReset { provider, instance, window })
+                if provider == "claude-code" && instance == "work" && window == "weekly"
+        ));
+        assert!(matches!(
+            rt.state.features.usage_dialog,
+            Some(features::UsageDialog::Redeem { busy: true, .. })
+        ));
         // Dialog surfaces paint from a preset state (first
         // frame), like the seeded picker scene.
         let mut state = State {

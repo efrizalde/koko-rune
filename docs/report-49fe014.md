@@ -1,3 +1,84 @@
+# Report: koko-rune `64764b7` vs v1 refs `49fe014` (0.4.3) — round 8
+
+Round-8 pin+deliver lane, 2026-12-24. Pin chase:
+koko main via `git ls-remote` is still exactly
+`49fe0143281d34c0b9e910aac54c499b6442cd5e` (0.4.3) —
+not past it — so no refs/kokod bump owed or made;
+refs, bundled kokod pin and harness stay at 49fe014,
+which remains latest koko main.
+
+Windows CI confirmed (API back, no rate limit hit):
+CI 51430795266 at `8c217f0` completed success,
+linux + windows both green (windows
+20:27:58–21:33:28Z). Current main `64764b7` CI
+51443452796: linux success, windows still
+in_progress at write time (started 21:34:43Z;
+previous windows job took ~65 min) — windows-green
+for `64764b7` itself is NOT yet verified, and the
+zips below are the `8c217f0` build, not `64764b7`.
+
+Zips refreshed from the `8c217f0` `koko-windows`
+artifact and verified byte-identical to the artifact
+download, single-entry, `unzip -t` clean both:
+`~/workspace/koko-rune-windows-single.zip`
+53,442,969 B sha256
+`60baa5c7d6b4c61f7e873dca0f29cb5b5b4900dd92425720676728f2d9ae3979`
+(exactly `koko-rune.exe`, 135,306,752 B);
+`~/workspace/koko-rune-windows-installer.zip`
+58,228,489 B sha256
+`c715f2bae6c9942c870db6e0fb654ac2d0b9c6ee2570d9c0a16c10759701290e`
+(exactly `koko-rune-setup.exe`, 58,763,159 B).
+Bundled kokod 49fe014, own KokoRune data/port/token.
+Unsigned, SmartScreen may warn; Grope device test
+still zero — not release-ready. The round-6/7 owed
+zip refresh is closed for `8c217f0`; refresh again
+from `64764b7` (or later main) once its windows job
+is green.
+
+Screenshots refreshed: snaps artifact (69 PNGs) from
+CI 51443452796 linux at `64764b7` copied to
+`parity/*.png` (54 tracked files changed).
+Eye-checked sidebar light, picker light,
+dock-editor dark: v1-like, no clipping/breakage;
+dock editor/history text AA remains the tell.
+
+Exact mean, all 48 frames under
+`parity/{sidebar,transcript,composer,dock,r4,r5}/reference-49fe014/`
+vs the `64764b7` snaps, `xtask compare` Δ8
+whole-frame 1280x820, per-frame 2dp, means from
+those: **18-surface mean 95.3900%** (95.39,
+**4.6100 behind**), up from 95.1131 at `8c217f0` on
+the same refs; **per-image mean 94.8815%** (94.88,
+5.1185 behind), up from 94.6035. Exact vs 49fe014 =
+latest koko main at write time.
+
+Per-surface (light/dark, mean): composer
+97.21/97.05 (97.13), sidebar 97.17/97.04 (97.11),
+onboarding 96.63/96.33 (96.48), settings-accounts
+96.45/96.38 (96.42), tasks 96.46/96.32 (96.39),
+schedules 96.46/96.29 (96.38), machines
+96.02/95.88 (95.95), settings-agents 95.67/95.36
+(95.52), settings-appearance 95.41/95.25 (95.33),
+requests 95.30/95.32 (95.31), palette 95.36/95.05
+(95.21), picker 95.14/94.96 (95.05), transcript
+94.87/94.67 (94.77), find 94.48/94.27 (94.38),
+projects 94.24/93.99 (94.12), terminal 94.21/93.98
+(94.10), settings-general 94.14/93.97 (94.06),
+dock 93.36 (7 tabs: files 94.48/94.26, previews
+93.82/93.58, notes 93.68/93.25, pulls 93.57/93.36,
+changes 93.45/93.12, history 93.12/92.76, editor
+92.42/92.11 worst tab; editor-dark worst frame).
+
+Owed, in order: (1) confirm windows green for
+`64764b7`/later main, download `koko-windows`,
+replace both zips, verify single-entry/`unzip -t`,
+record size/sha256 here + handoff; (2) re-chase pin
+if koko main moves past 49fe014; (3) parity
+worst-first dock editor/history, settings-general,
+terminal/projects; (4) device test, signing.
+
+---
+
 # Report: koko-rune `8c217f0` vs v1 refs `49fe014` (0.4.3) — round 7 check
 
 Round-7 pin+deliver lane, 2026-12-24. Pin chase:

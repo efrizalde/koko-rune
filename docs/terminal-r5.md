@@ -241,20 +241,19 @@ marks only, no VT emulator:
 - VT emulation: v1 `terminal/vt.ts` is a full emulator
   (cell grid, SGR colour/underline, cursor addressing,
   alternate screen, scroll regions, mouse modes + SGR
-  reporting, bracketed paste, focus reporting, synchronized
-  output, title/OSC). Not small, not ported: the fold
-  strips ANSI, `\r` restarts the partial line, backspace
-  pops, and tracks only DECCKM/DECAWM, the alternate
-  screen, OSC 133 marks, soft-wrap rows, and erase
-  display/line within a screen-window approximation
-  (cleared rows collapse instead of staying blank, no
+  reporting, synchronized output). Not small, not ported:
+  the fold strips ANSI, `\r` restarts the partial line,
+  backspace pops, and tracks DECCKM/DECAWM, bracketed
+  paste (`?2004`), focus reporting (`?1004` + enable
+  reply), OSC 0/2 titles, split-escape carry, soft reset,
+  the alternate screen, OSC 133 marks, soft-wrap rows,
+  and erase display/line within a screen-window
+  approximation (round8, docs/usage-dialogs-r8.md;
+  cleared rows collapse instead of staying blank, no
   cursor addressing, so `0J`/`0K` erase nothing and a
   redraw after cursor-up repaints as new lines) —
-  full-screen programs
-  (vim, TUIs) will not paint faithfully, and escape
-  sequences split across output chunks are not carried
-  (only split UTF-8 is). Paste bracketing, mouse reporting,
-  and focus in/out bytes wait on the same emulator modes.
+  full-screen programs (vim, TUIs) will not paint
+  faithfully. Mouse reporting waits on the emulator.
 - `terminals.visibility` / `activity.set` votes, agent-CLI
   menu, per-tab close buttons, activity badges on
   background tabs, scrollback find, selection/copy.
