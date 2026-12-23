@@ -86,29 +86,70 @@ grayscale match to how the v1 refs were captured, and
 deterministic across platforms so Linux snaps predict
 the Windows build.
 
-## Remaining ceiling: subpixel
+## Subpixel experiment (2026-12-23, lane AA): measured, rejected
 
-`WindfoilRgb` (per-subpixel coverage, dual-source
-blending) is the mode that could reproduce v1's fringe,
-but at this pin it cannot be verified or gated here:
-headless snaps on GPU-less machines fall back to
-CpuPainter, where it draws as WindfoilChromium —
-byte-identical PNGs in the table above. Inside layers it
-also falls back to grayscale, so popovers would fringe
-differently from the page behind them. Shipping it blind
-for Grope's Windows GPU (unknown scale factor; fringe
-also assumes RGB stripe order) trades a measured gain
-for an unmeasured one.
+The gate above is not the CPU painter — it blends LCD
+masks channel by channel in software (`gather_lcd`).
+LCD masks are gated on dual-source blending state,
+which only Rune's GPU renderer notes
+(`note_dual_source`); headless/CPU runs never note it,
+so `WindfoilRgb` silently drew as `WindfoilChromium`.
+Noting it up front in `main`
+(`rune::text::note_dual_source(true)`; a GPU without
+dual-source re-notes false at device init) makes LCD
+engage deterministically in headless snaps: CI snap
+byte-identical to local, fringe share (whole frame,
+`|R-B| > 25`) sidebar light 1.44% vs ref 1.37%
+(Hinted 0.09%), picker 2.27% ref, editor 4.49% ref.
 
-Upstream ask (Rune, no PRs — issue): CPU/headless
-dual-source-equivalent subpixel blending so
-`WindfoilRgb`/`ClearType` snaps are deterministic and
-gateable in CI, or a documented snap flag that forces
-LCD masks through the CPU painter. Until then the
-fringe share above (~3.5-6.6% of text-region pixels in
-refs vs ~0.2-1.8% grayscale) is the quantified ceiling
-on text-crop Δ8; whole-frame scores are no longer
-text-AA-bound at the same rate.
+It still loses. Δ8/255 whole-frame, all 48 reference
+frames vs `reference-62b5248`, same code (`cb5f133`),
+CI snaps both sides (main 51325269934 vs lane
+51334395440):
+
+| mode | mean Δ8 | vs Hinted |
+| --- | ---: | --- |
+| **Hinted** (shipped) | **93.651** | — |
+| WindfoilRgb + note | 93.306 | -0.345, 47/48 worse |
+| HintedRgb (fork, below) | 93.375 | -0.276, 0/48 better |
+
+WindfoilRgb's unhinted quarter-pixel pens lose more
+than fringe gains (worst dock-editor -0.68/-0.67,
+settings-general -0.64/-0.65; only palette light
++0.10, a layer surface). A fork variant was measured
+too: `efrizalde/rune` branch `koko-hinted-rgb`
+(`050205a`, on the pin) adds `FontSmoothing::HintedRgb`
+— autohint + whole-pixel pens + per-subpixel box
+coverage, Hinted fallback in layers / without
+dual-source, 6 files / +18 lines. Fringe share then
+matches refs exactly (sidebar 1.37% = ref, editor
+4.52% vs 4.49%) and Δ8 still drops on every frame
+(editor -0.48/-0.46, sidebar -0.15/-0.14). Zoomed,
+Rune's fringe is stronger/more saturated than v1's:
+exact per-subpixel box coverage, no LCD filter, and
+glyph phase differs from v1's rasterizer, so fringe
+lands on the wrong channels at Δ8 tolerance.
+Attenuating fringe offline
+(`hinted + k*(hintedrgb-hinted)`, k = 0.1..1.0) is
+monotonically worse than k = 0; BGR channel swap is
+worse again (92.063 at k = 1), so RGB order is right
+and amplitude is not the fix. `ClearType` headless on
+Linux draws grayscale (fringe 0.09%) and also trails
+Hinted on the 4 scenes probed (sidebar 96.79 vs
+96.84, editor 90.22 vs 90.58, picker 93.49 vs 93.60,
+transcript 94.21 vs 94.27).
+
+Conclusion: the ~3pt text-AA ceiling is not
+recoverable through Rune LCD modes at this pin;
+grayscale Hinted is the measured best and stays.
+Recovering it would need v1's actual LCD raster
+(filtered subpixel coverage at v1's glyph phase) in
+both the CPU mask fill and the GPU outline shader —
+upstream territory, not a mode switch. The fork
+branch is kept for that experiment; the pin stays
+`anomalyco/rune` `82a32042`. Inside layers LCD modes
+also fall back to grayscale, so popovers would fringe
+differently from the page behind them regardless.
 
 Also owed a device check, not a code change: on Windows
 `FontSmoothing::DirectWrite`/`ClearType` may match v1's
