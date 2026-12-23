@@ -2494,11 +2494,15 @@ impl Settings {
         else {
             return;
         };
-        let _ = std::fs::create_dir_all(&root);
-        let _ = std::fs::write(
-            root.join("question-drafts.json"),
-            question_drafts_json(&self.question_drafts).to_string(),
-        );
+        let saved = std::fs::create_dir_all(&root).and_then(|()| {
+            std::fs::write(
+                root.join("question-drafts.json"),
+                question_drafts_json(&self.question_drafts).to_string(),
+            )
+        });
+        if let Err(reason) = saved {
+            eprintln!("question drafts not saved: {reason}");
+        }
     }
 
     pub fn clear_question_draft(&mut self, key: &str) {

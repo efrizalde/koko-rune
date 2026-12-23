@@ -25,6 +25,30 @@ pub enum Platform {
     Linux,
 }
 
+/// Linux display server (clipboard writer order, v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Display {
+    Wayland,
+    X11,
+}
+
+impl Display {
+    fn current() -> Self {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            Self::Wayland
+        } else {
+            Self::X11
+        }
+    }
+}
+
+/// PowerShell apartment (file drop needs STA, v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Apartment {
+    Sta,
+    Mta,
+}
+
 impl Platform {
     pub fn current() -> Self {
         if cfg!(target_os = "macos") {
@@ -64,9 +88,9 @@ const UTF8_IO: &str = "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
 
 /// PowerShell without quoting trouble: `-EncodedCommand` is
 /// the fixed script as base64 UTF-16LE (v1 `powershell`).
-fn powershell(script: &str, sta: bool) -> Cmd {
+fn powershell(script: &str, apartment: Apartment) -> Cmd {
     let mut args = vec!["-NoProfile".to_owned(), "-NonInteractive".to_owned()];
-    if sta {
+    if apartment == Apartment::Sta {
         args.push("-STA".to_owned());
     }
     args.push("-ExecutionPolicy".to_owned());
@@ -107,7 +131,7 @@ fn base64_utf16le(text: &str) -> String {
 
 /// Writers that put a file itself on the clipboard, in
 /// try order (v1 `clipboardFileCommands`).
-pub fn clipboard_file_commands(platform: Platform, wayland: bool) -> Vec<Cmd> {
+pub fn clipboard_file_commands(platform: Platform, display: Display) -> Vec<Cmd> {
     match platform {
         Platform::Macos => vec![cmd(
             "osascript",
@@ -117,7 +141,7 @@ pub fn clipboard_file_commands(platform: Platform, wayland: bool) -> Vec<Cmd> {
             &format!(
                 "{UTF8_IO}$p=[Console]::In.ReadToEnd();Add-Type -AssemblyName System.Windows.Forms;$l=New-Object System.Collections.Specialized.StringCollection;[void]$l.Add($p);$d=New-Object System.Windows.Forms.DataObject;$d.SetFileDropList($l);[System.Windows.Forms.Clipboard]::SetDataObject($d,$true)"
             ),
-            true,
+            Apartment::Sta,
         )],
         Platform::Linux => {
             let wl = cmd("wl-copy", &["--type", "text/uri-list"]);
@@ -125,7 +149,7 @@ pub fn clipboard_file_commands(platform: Platform, wayland: bool) -> Vec<Cmd> {
                 "xclip",
                 &["-selection", "clipboard", "-t", "text/uri-list", "-in"],
             );
-            if wayland {
+            if display == Display::Wayland {
                 vec![wl, xclip]
             } else {
                 vec![xclip, wl]
@@ -136,20 +160,20 @@ pub fn clipboard_file_commands(platform: Platform, wayland: bool) -> Vec<Cmd> {
 
 /// Plain-text writers, for the Copy relative/absolute path
 /// items beside Copy file (v1 `clipboardWriteCommands`).
-pub fn clipboard_text_commands(platform: Platform, wayland: bool) -> Vec<Cmd> {
+pub fn clipboard_text_commands(platform: Platform, display: Display) -> Vec<Cmd> {
     match platform {
         Platform::Macos => vec![cmd("pbcopy", &[])],
         Platform::Windows => vec![powershell(
             &format!(
                 "{UTF8_IO}$t=[Console]::In.ReadToEnd();if($t.Length -eq 0){{Set-Clipboard -Value $null}}else{{Set-Clipboard -Value $t}}"
             ),
-            false,
+            Apartment::Mta,
         )],
         Platform::Linux => {
             let wl = cmd("wl-copy", &[]);
             let xclip = cmd("xclip", &["-selection", "clipboard", "-in"]);
             let xsel = cmd("xsel", &["--clipboard", "--input"]);
-            if wayland {
+            if display == Display::Wayland {
                 vec![wl, xclip, xsel]
             } else {
                 vec![xclip, xsel, wl]
@@ -317,9 +341,9 @@ pub fn copy_file_refusal(file: &str, platform: Platform, env: &Env) -> Option<St
     inside.then(|| "That file is inside Koko's own state folder, so it was not copied.".to_owned())
 }
 
-fn clipboard_tools(platform: Platform, wayland: bool) -> &'static str {
+fn clipboard_tools(platform: Platform, display: Display) -> &'static str {
     match platform {
-        Platform::Linux if wayland => "wl-clipboard (wl-copy, wl-paste)",
+        Platform::Linux if display == Display::Wayland => "wl-clipboard (wl-copy, wl-paste)",
         Platform::Linux => "xclip or xsel",
         _ => "the system clipboard",
     }
@@ -345,7 +369,9 @@ fn run_one(command: &Cmd, input: &str) -> Result<(), String> {
         .spawn()
         .map_err(|error| error.to_string())?;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.as_bytes());
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|error| error.to_string())?;
     }
     // v1 timeout: 5s. xclip/wl-copy fork to hold the
     // selection, so the parent exits well before this.
@@ -358,16 +384,14 @@ fn run_one(command: &Cmd, input: &str) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
-                let _ = child.kill();
+                if let Err(reason) = child.kill() {
+                    eprintln!("clipboard writer kill failed: {reason}");
+                }
                 return Err(format!("{} did not finish", command.command));
             }
             Err(error) => return Err(error.to_string()),
         }
     }
-}
-
-fn wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
 /// Put `file` on the clipboard as a file (v1
@@ -381,11 +405,11 @@ pub fn write_clipboard_file(file: &str) -> Result<(), String> {
         file.to_owned()
     };
     run_first(
-        &clipboard_file_commands(platform, wayland()),
+        &clipboard_file_commands(platform, Display::current()),
         &input,
         &format!(
             "Copying needs {}. Install it, then try again.",
-            clipboard_tools(platform, wayland())
+            clipboard_tools(platform, Display::current())
         ),
     )
 }
@@ -394,11 +418,11 @@ pub fn write_clipboard_file(file: &str) -> Result<(), String> {
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     let platform = Platform::current();
     run_first(
-        &clipboard_text_commands(platform, wayland()),
+        &clipboard_text_commands(platform, Display::current()),
         text,
         &format!(
             "Copying needs {}. Install it, then try again.",
-            clipboard_tools(platform, wayland())
+            clipboard_tools(platform, Display::current())
         ),
     )
 }
@@ -470,8 +494,10 @@ mod tests {
             }
         }
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         String::from_utf16(&units).unwrap()
     }
@@ -479,16 +505,16 @@ mod tests {
     #[test]
     fn copying_a_file_writes_the_file_itself_per_platform_path_on_stdin_only() {
         // v1 os.test.ts (a267c76).
-        let mac = clipboard_file_commands(Platform::Macos, false);
+        let mac = clipboard_file_commands(Platform::Macos, Display::X11);
         assert_eq!(mac[0].command, "osascript");
         assert!(mac[0].args.last().unwrap().contains("writeObjects"));
         assert!(mac[0].args.last().unwrap().contains("fileURLWithPath"));
         assert!(!mac[0].args.join(" ").contains("/Users/ada/out/report.pdf"));
-        let win = clipboard_file_commands(Platform::Windows, false);
+        let win = clipboard_file_commands(Platform::Windows, Display::X11);
         assert!(win[0].args.iter().any(|arg| arg == "-STA"));
         assert!(decode(&win[0]).contains("SetFileDropList"));
         assert!(decode(&win[0]).contains("SetDataObject($d,$true)"));
-        let linux: Vec<Vec<String>> = clipboard_file_commands(Platform::Linux, false)
+        let linux: Vec<Vec<String>> = clipboard_file_commands(Platform::Linux, Display::X11)
             .iter()
             .map(|cmd| {
                 let mut row = vec![cmd.command.clone()];
@@ -511,7 +537,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            clipboard_file_commands(Platform::Linux, true)[0].command,
+            clipboard_file_commands(Platform::Linux, Display::Wayland)[0].command,
             "wl-copy"
         );
     }
