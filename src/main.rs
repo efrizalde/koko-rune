@@ -275,15 +275,24 @@ glyphs! {
     LAPTOP = r##"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="1.6"/><path d="M3 19h18l-1.5-3h-15Z" fill="currentColor" fill-opacity="0.5" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
     EDIT = r#"<rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8.5v7M8.5 12h7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     HISTORY = r#"<path d="M5 5v14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M19 5.5v13L9.5 12Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#;
-    CHECKS = r#"<path d="m3 12.5 4 4L15 8M11 16.5l1.5 1.5L20.5 9.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    FILTER = r#"<path d="M4 6h16M7 12h10M10 18h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    FOLDER = r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
+    // v1 Line set artwork (62b5248 icons/artwork/line.ts,
+    // stroke 1.75): check-check, filter-add, folder-01.
+    CHECKS = r#"<path d="M2 13 L6.5 17.5 L16 7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.5 16.5 L12.5 17.5 L22 7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    FILTER = r#"<path d="M3 6 H21" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M6.5 12 H17.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M9.5 18 H14.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
+    FOLDER = r##"<path d="M3 7 A2 2 0 0 1 5 5 H9 L11 7 H19 A2 2 0 0 1 21 9 V18 A2 2 0 0 1 19 20 H5 A2 2 0 0 1 3 18 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    FOLDER_OPEN = r##"<path d="M5 20 A2 2 0 0 1 3 18 V7 A2 2 0 0 1 5 5 H9 L11 7 H17 A2 2 0 0 1 19 9 V11.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 20 L7.18 12.58 A1.5 1.5 0 0 1 8.62 11.5 L19.5 11.5 A1.5 1.5 0 0 1 20.93 13.42 L19.42 18.56 A2 2 0 0 1 17.5 20 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    LAYERS = r##"<path d="M12.67 2.84 L19.71 6.36 A1 1 0 0 1 19.71 8.14 L12.67 11.66 A1.5 1.5 0 0 1 11.33 11.66 L4.29 8.14 A1 1 0 0 1 4.29 6.36 L11.33 2.84 A1.5 1.5 0 0 1 12.67 2.84 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 11.75 L11.33 16.16 A1.5 1.5 0 0 0 12.67 16.16 L21.5 11.75" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 16.25 L11.33 20.66 A1.5 1.5 0 0 0 12.67 20.66 L21.5 16.25" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"##;
     ARCHIVE = r#"<rect x="3" y="4" width="18" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9Z" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M10 13h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     PIN = r#"<path d="M14.5 3.5a2.8 2.8 0 0 1 4 4L13 13l-4-4Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m9.5 14.5-4.5 4.5M7 10l7 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
-    HOURGLASS = r#"<path d="M6 3h12M6 21h12M7.5 3v3.2c0 2 1.2 3.4 2.7 4.5 1 .7 1 .9 0 1.6-1.5 1.1-2.7 2.5-2.7 4.5V21M16.5 3v3.2c0 2-1.2 3.4-2.7 4.5-1 .7-1 .9 0 1.6 1.5 1.1 2.7 2.5 2.7 4.5V21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    ANTENNA = r#"<circle cx="12" cy="9" r="1.8" fill="currentColor"/><path d="M8.6 5.6a4.8 4.8 0 0 0 0 6.8M15.4 5.6a4.8 4.8 0 0 1 0 6.8M5.8 2.8a8.8 8.8 0 0 0 0 12.4M18.2 2.8a8.8 8.8 0 0 1 0 12.4M12 10.8V21M8.5 21h7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    CHAT_PLUS = r#"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 8.5v6M9 11.5h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    ALERT = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 7.5v5.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="16.4" r="1.2" fill="currentColor"/>"#;
+    // v1 Line set: hourglass, network (coordinator),
+    // chat-add-01 (new thread), octagon-x (failed).
+    HOURGLASS = r#"<path d="M5 2.5 H19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M5 21.5 H19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M7 2.5 V6 C7 9 9.5 10.2 12 12 C14.5 13.8 17 15 17 18 V21.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M17 2.5 V6 C17 9 14.5 10.2 12 12 C9.5 13.8 7 15 7 18 V21.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    ANTENNA = r#"<path d="M7.5 21.5 L12 9.5 L16.5 21.5 M9 17.5 H15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.25 7.5 A1.25 1.25 0 1 1 10.75 7.5 A1.25 1.25 0 1 1 13.25 7.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.54 5.5 A4 4 0 0 0 8.54 9.5 M15.46 5.5 A4 4 0 0 1 15.46 9.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M5.5 3.75 A7.5 7.5 0 0 0 5.5 11.25 M18.5 3.75 A7.5 7.5 0 0 1 18.5 11.25" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
+    CHAT_PLUS = r#"<path d="M3 21 V5.5 A2 2 0 0 1 5 3.5 H19 A2 2 0 0 1 21 5.5 V15.5 A2 2 0 0 1 19 17.5 H6.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 7 V14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M8.5 10.5 H15.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
+    ALERT = r#"<path d="M7.76 3.51 A1.75 1.75 0 0 1 9 3 L15 3 A1.75 1.75 0 0 1 16.24 3.51 L20.49 7.76 A1.75 1.75 0 0 1 21 9 L21 15 A1.75 1.75 0 0 1 20.49 16.24 L16.24 20.49 A1.75 1.75 0 0 1 15 21 L9 21 A1.75 1.75 0 0 1 7.76 20.49 L3.51 16.24 A1.75 1.75 0 0 1 3 15 L3 9 A1.75 1.75 0 0 1 3.51 7.76 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 9 L15 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M15 9 L9 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
+    // v1 MatrixLoader rest frame: 4x4 dots, corners hidden
+    // (orbit), ink alpha 0.58*0.7 at rest opacity.
+    MATRIX = r#"<circle cx="9.5" cy="4.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="4.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="4.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="9.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="19.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="4.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="9.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="19.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="9.5" cy="19.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="19.5" r="1.7" fill="currentColor" fill-opacity="0.45"/>"#;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
     SWAP = r#"<path d="M5.5 12h13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M9 8 5.5 12 9 16M15 8l3.5 4L15 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -2081,12 +2090,16 @@ pub(crate) fn label(s: &str, size: f32, weight: f32, color: Color) -> El {
 /// 24px icon-button, glyph 15 (v1 sm icon-button,
 /// audit §2.1/§2.3: 24px buttons, glyph 15).
 fn icon_button(key: &str, glyph: &'static Icon, t: Tokens, color: Color) -> El {
+    icon_button_glyph(key, glyph, 15.0, t, color)
+}
+
+fn icon_button_glyph(key: &str, glyph: &'static Icon, size: f32, t: Tokens, color: Color) -> El {
     el().key(key.to_owned())
         .size(24.0, 24.0)
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(glyph, 15.0).color(color))
+        .child(icon(glyph, size).color(color))
 }
 
 /// Icon button with a press handler (projects org controls).
@@ -2596,10 +2609,11 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .key(format!("thread-rename-{idx}"))
             .h(28.0)
             .w_full()
+            .mx(6.0)
             .items_center()
             .gap(4.0)
-            .pl(10.0 + depth * 6.0)
-            .pr(4.0)
+            .pl(4.0 + depth * 6.0)
+            .pr(10.0)
             .radius(8.0)
             .fill(t.wash(0.037))
             .child(
@@ -2645,18 +2659,26 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     let selected = idx == s.selected;
     // v1 glyph priority: pending > working > failed >
     // unread (envelope, link ink) > pinned; settled dims.
+    // v1 StatusGlyph: hourglass 13 amber (#e17100 light,
+    // rgba(255,210,48,.9) dark), MatrixLoader working,
+    // octagon-x 13 red, pin 12 muted(0.34) = ink ~0.20.
+    let amber = if t.dark {
+        hue(0x00FF_D230).alpha(0.9)
+    } else {
+        hue(0x00E1_7100)
+    };
     let trailing = match th.status {
         Status::Pending => row()
             .items_center()
             .gap(4.0)
-            .child(label("Pending", 12.0, 500.0, hue(0x00D9_7A2B)))
-            .child(icon(&HOURGLASS, 12.0).color(hue(0x00D9_7A2B))),
-        Status::Running => icon(&SPINNER, 13.0).color(t.dim(0.65)),
-        Status::Failed => icon(&ALERT, 14.0).color(hue(0x00FF_5D78)),
+            .child(label("Pending", 12.0, 500.0, amber))
+            .child(icon(&HOURGLASS, 13.0).color(amber)),
+        Status::Running => icon(&MATRIX, 14.0).color(t.dim(0.406)),
+        Status::Failed => icon(&ALERT, 13.0).color(t.red),
         Status::Pinned | Status::Idle if th.unread => {
             icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 }))
         }
-        Status::Pinned => icon(&PIN, 13.0).color(t.dim(0.34)),
+        Status::Pinned => icon(&PIN, 12.0).color(t.dim(0.20)),
         Status::Idle => el().size(0.0, 0.0),
     };
     let mut row_ = row()
@@ -2666,12 +2688,16 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .a11y_selected(selected)
         .h(28.0)
         .w_full()
+        // v1 row wrapper INSET 6: selected/hover pill sits
+        // inside the card edge, content x unchanged.
+        .mx(6.0)
         .items_center()
         .gap(4.0)
-        .pl(10.0 + depth * 6.0)
+        .pl(4.0 + depth * 6.0)
         // Ref trailing status ink ends ~14px shy of the
-        // card edge, idle rows included.
-        .pr(14.0)
+        // card edge, idle rows included. mx(6) shifts the
+        // w_full row right, so pr carries both insets.
+        .pr(20.0)
         .radius(8.0)
         .fill(if selected {
             t.wash(0.037)
@@ -2742,16 +2768,20 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             }
         })
         .child(
+            // v1 ProjectMark: group layers-01, open
+            // folder-open, closed folder-01, ink 0.95.
             el().size(16.0, 16.0).center().child(
                 icon(
                     if p.group {
-                        &projects::FOLDERS_FILLED
-                    } else {
+                        &LAYERS
+                    } else if p.collapsed {
                         &FOLDER
+                    } else {
+                        &FOLDER_OPEN
                     },
                     16.0,
                 )
-                .color(t.dim(0.85)),
+                .color(t.dim(0.95)),
             ),
         )
         .child(
@@ -2766,9 +2796,10 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         .child(
             row()
                 .items_center()
-                .child(icon_button(
+                .child(icon_button_glyph(
                     &format!("project-{pi}-coordinator"),
                     &ANTENNA,
+                    14.0,
                     t,
                     t.pack(0x00F8_9FBE),
                 ))
@@ -2778,11 +2809,12 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                     t,
                     t.pack(0x006C_B4EE),
                 ))
-                .child(icon_button(
+                .child(icon_button_glyph(
                     &format!("project-{pi}-open"),
                     if p.collapsed { &CHEV_R } else { &CHEV_D },
+                    14.0,
                     t,
-                    t.pack(0x006C_B4EE),
+                    t.dim(0.55),
                 )),
         );
     let mut block = col()
@@ -3143,7 +3175,13 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 "filter",
                 &FILTER,
                 t,
-                t.pack(0x006E_B6F0),
+                // v1 kit IconButton active: accent tint bg,
+                // accentFg glyph.
+                if ui.filtering() || ui.hide_empty {
+                    t.accent_fg()
+                } else {
+                    t.pack(0x006E_B6F0)
+                },
                 |s: &mut State| {
                     s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Filter {
                         projects::Menu::None
@@ -3153,7 +3191,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 },
             )
             .fill(if ui.filtering() || ui.hide_empty {
-                t.wash(0.06)
+                t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
             } else {
                 Color::TRANSPARENT
             }),
@@ -3163,8 +3201,8 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 "add-project",
                 &projects::FOLDER_PLUS,
                 t,
-                if t.dark && ui.menu == projects::Menu::Add {
-                    hue(0x00D5_F293)
+                if ui.menu == projects::Menu::Add {
+                    t.accent_fg()
                 } else {
                     t.pack(0x00FE_C844)
                 },
@@ -3177,7 +3215,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 },
             )
             .fill(if ui.menu == projects::Menu::Add {
-                hue(if t.dark { 0x003B_4030 } else { 0x00CE_D9DE })
+                t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
             } else {
                 Color::TRANSPARENT
             }),

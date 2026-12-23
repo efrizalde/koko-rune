@@ -28,19 +28,20 @@ pub static FOLDERS: Icon = glyph(
     "folders",
     r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##,
 );
-/// v1 folder mark is a muted outline (8e4c057 refs).
+/// v1 Line set (62b5248): folder-01, folders (folder +
+/// check), folder-add, stroke 1.75.
 pub static FOLDER_FILLED: Icon = glyph(
     "folder-filled",
-    r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M3 10.5h18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##,
+    r##"<path d="M3 7 A2 2 0 0 1 5 5 H9 L11 7 H19 A2 2 0 0 1 21 9 V18 A2 2 0 0 1 19 20 H5 A2 2 0 0 1 3 18 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"##,
 );
 pub static FOLDERS_FILLED: Icon = glyph(
     "folders-filled",
-    r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##,
+    r##"<path d="M3 7 A2 2 0 0 1 5 5 H9 L11 7 H19 A2 2 0 0 1 21 9 V18 A2 2 0 0 1 19 20 H5 A2 2 0 0 1 3 18 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.5 13.5 L11 16 L15.5 11" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"##,
 );
 
 pub static FOLDER_PLUS: Icon = glyph(
     "folder-plus",
-    r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 11v5M9.5 13.5h5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
+    r##"<path d="M3 7 A2 2 0 0 1 5 5 H9 L11 7 H19 A2 2 0 0 1 21 9 V18 A2 2 0 0 1 19 20 H5 A2 2 0 0 1 3 18 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 10.5 V16.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M9 13.5 H15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"##,
 );
 
 fn menu_panel(key: &str, w: f32, t: Tokens) -> El {
@@ -190,12 +191,12 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
         .key(key.to_owned())
         .role("button")
         .label(name.to_owned())
-        .min_h(48.0)
+        .min_h(26.0)
         .items_start()
         .gap(8.0)
         .px(8.0)
         .pt(5.0)
-        .pb(5.0)
+        .pb(9.0)
         .radius(8.0)
         .hover(t.wash(0.05))
         .press_fill(t.wash(0.08))
@@ -206,14 +207,17 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
                 ..Create::default()
             });
         })
-        .child(icon(glyph, 17.0).color(t.pack(0x00FE_C844)).mt(2.0))
+        // v1 MenuItem described: icon 16 ink 0.8 mt 2, label
+        // 14/20, desc 12/16 muted; ref desc ink ~174 on 242
+        // panel (alpha ~0.31) at 62b5248.
+        .child(icon(glyph, 16.0).color(t.dim(0.8)).mt(2.0))
         .child(
             col()
                 .grow(1.0)
                 .shrink()
                 .gap(1.0)
                 .child(label(name, 14.0, 400.0, t.text).truncate())
-                .child(label(desc, 12.0, 400.0, t.dim(0.5)).wrap()),
+                .child(label(desc, 12.0, 400.0, t.dim(if t.dark { 0.33 } else { 0.34 })).wrap()),
         )
 }
 
@@ -222,7 +226,7 @@ fn add_menu(t: Tokens) -> El {
         .child(add_item(
             "add-repository",
             &FOLDER_FILLED,
-            "Repository...",
+            "Repository…",
             "One folder, usually one git repository.",
             Kind::Repository,
             t,
@@ -230,7 +234,7 @@ fn add_menu(t: Tokens) -> El {
         .child(add_item(
             "add-group",
             &FOLDERS_FILLED,
-            "Group of repositories...",
+            "Group of repositories…",
             "A parent folder with several git repositories inside. Agents see all of them.",
             Kind::Group,
             t,
