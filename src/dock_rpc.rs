@@ -78,6 +78,47 @@ impl DiffSource {
     }
 }
 
+/// One per-file git write (v1 `actOnFiles` kinds, #109/#1623):
+/// stage, unstage, or discard every path in one daemon call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileVerb {
+    /// `git.stage`.
+    Stage,
+    /// `git.unstage`.
+    Unstage,
+    /// `git.discard`.
+    Discard,
+}
+
+impl FileVerb {
+    /// RPC method for the verb.
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Stage => "git.stage",
+            Self::Unstage => "git.unstage",
+            Self::Discard => "git.discard",
+        }
+    }
+
+    /// Button verb (v1 batch labels build on this).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stage => "Stage",
+            Self::Unstage => "Unstage",
+            Self::Discard => "Discard",
+        }
+    }
+
+    /// Past tense for the done notice (v1 `actOnFiles`).
+    pub fn done(self) -> &'static str {
+        match self {
+            Self::Stage => "Staged",
+            Self::Unstage => "Unstaged",
+            Self::Discard => "Discarded",
+        }
+    }
+}
+
 /// PRs vs issues (v1 LinkedItems kinds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinksKind {
@@ -203,6 +244,16 @@ pub enum DockFetch {
         /// Owning project; `None` = global scope.
         project_id: Option<String>,
     },
+    /// Per-file write: stage/unstage/discard `paths` in one
+    /// call (v1 `actOnFiles`, #1623 batch included).
+    GitFiles {
+        /// Thread whose workspace is written.
+        thread_id: String,
+        /// Which write.
+        verb: FileVerb,
+        /// Every selected path, visible order.
+        paths: Vec<String>,
+    },
     /// Environment write (commit/push/create PR).
     Git {
         /// Thread whose workspace is written.
@@ -251,6 +302,30 @@ pub struct GitRow {
     pub pull_request: Option<(u64, String, String)>,
     /// Why a repository reads as not git, when reported.
     pub issue: Option<String>,
+    /// Git operation in progress (`merge`, `rebase`, ...);
+    /// pauses destructive writes (v1 `stagingBlocker`).
+    pub operation: Option<String>,
+    /// Files with merge conflicts (Commit blocker copy).
+    pub conflicted_files: u64,
+    /// Per-file index/worktree state (`git.status` `files`,
+    /// v1 `GitFileStatus`): drives per-file and batch
+    /// stage/unstage/discard. Empty from an older daemon.
+    pub files: Vec<GitFileStatus>,
+}
+
+/// One file's index/worktree state (v1 `GitFileStatus`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitFileStatus {
+    /// Path relative to the workspace.
+    pub path: String,
+    /// Staged changes exist.
+    pub staged: bool,
+    /// Unstaged changes exist.
+    pub unstaged: bool,
+    /// Not in git yet.
+    pub untracked: bool,
+    /// Merge conflict.
+    pub conflicted: bool,
 }
 
 /// One changed file (`threads.diff` `FileChange` subset).
@@ -574,6 +649,352 @@ fn str_list(value: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+// --- Changes selection + batch writes (v1 49fe014) ----------
+// Recorded from `commitActions.ts` / `Diff.tsx` at 49fe014
+// (fd14728 + 362beb9 multi-select, e98b792 find-visible).
+// Copy is v1's exact wording; the dock paints it.
+
+/// How a click on a changed file edits the selection
+/// (v1 `FileSelectionClick`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionClick {
+    /// Plain click/Enter/Space: replace, anchor moves.
+    Plain,
+    /// Cmd/Ctrl-click or Ctrl+Space: flip one file.
+    Toggle,
+    /// Shift-click, Shift+Space, Shift+arrows: anchor range.
+    Range,
+}
+
+/// The next selection after a click, in the visible order of
+/// one section (v1 `nextFileSelection`). Plain replaces,
+/// toggle flips one file, range takes every file between the
+/// anchor and this one. The anchor moves on plain and toggle
+/// clicks only, so repeated shift-clicks keep extending from
+/// the same file. Selection keeps visible order.
+pub fn next_file_selection(
+    order: &[String],
+    selected: &[String],
+    anchor: Option<&str>,
+    path: &str,
+    click: SelectionClick,
+) -> (Vec<String>, String) {
+    match click {
+        SelectionClick::Toggle => {
+            let mut next: Vec<String> = order
+                .iter()
+                .filter(|p| selected.contains(p) != (*p == path))
+                .cloned()
+                .collect();
+            // A toggled path outside the visible order (stale
+            // row) still flips in, as v1's Set does.
+            if !order.iter().any(|p| p == path) && !selected.iter().any(|p| p == path) {
+                next.push(path.to_owned());
+            }
+            (next, path.to_owned())
+        }
+        SelectionClick::Range => {
+            let span = anchor.and_then(|anchor| {
+                let from = order.iter().position(|p| p == anchor)?;
+                let to = order.iter().position(|p| p == path)?;
+                Some((from.min(to), from.max(to), anchor.to_owned()))
+            });
+            match span {
+                Some((from, to, anchor)) => (order[from..=to].to_vec(), anchor),
+                None => (vec![path.to_owned()], path.to_owned()),
+            }
+        }
+        SelectionClick::Plain => (vec![path.to_owned()], path.to_owned()),
+    }
+}
+
+/// Drop selected paths that left the list, so a refresh never
+/// acts on a vanished file (v1 `pruneFileSelection`).
+pub fn prune_file_selection(selected: &[String], order: &[String]) -> Vec<String> {
+    order
+        .iter()
+        .filter(|path| selected.contains(path))
+        .cloned()
+        .collect()
+}
+
+/// What discarding one file loses (v1 `discardWarning`).
+pub fn discard_warning(file: &GitFileStatus) -> String {
+    if file.untracked {
+        format!(
+            "Delete untracked {}? It is not in git and cannot be recovered from there.",
+            file.path
+        )
+    } else if file.staged && !file.unstaged {
+        format!(
+            "Discard {}? Its changes are staged only; discarding removes them and returns the file to HEAD.",
+            file.path
+        )
+    } else if file.staged {
+        format!(
+            "Discard {}? Both its staged and unstaged changes are lost and the file returns to HEAD.",
+            file.path
+        )
+    } else {
+        format!(
+            "Discard {}? Its unstaged changes are lost and the file returns to HEAD.",
+            file.path
+        )
+    }
+}
+
+/// What discarding several files loses, count named first
+/// (v1 `discardBatchWarning`).
+pub fn discard_batch_warning(files: &[GitFileStatus]) -> String {
+    let untracked = files.iter().filter(|file| file.untracked).count();
+    if untracked == files.len() {
+        return format!(
+            "Delete {} untracked files? They are not in git and cannot be recovered from there.",
+            files.len()
+        );
+    }
+    let base = format!(
+        "Discard {} files? Their changes are lost and the files return to HEAD.",
+        files.len()
+    );
+    if untracked > 0 {
+        format!(
+            "{base} {untracked} untracked {} will be deleted.",
+            if untracked == 1 { "file" } else { "files" }
+        )
+    } else {
+        base
+    }
+}
+
+/// Paths one batch verb acts on, from the selected files'
+/// statuses (v1 `selectedBatchPaths`). A mixed staged and
+/// unstaged selection stages or unstages only its subset, so
+/// the label names that count. Unknown statuses act on
+/// nothing, discard included.
+pub fn selected_batch_paths(statuses: &[Option<&GitFileStatus>], verb: FileVerb) -> Vec<String> {
+    statuses
+        .iter()
+        .filter_map(|status| *status)
+        .filter(|status| match verb {
+            FileVerb::Stage => status.unstaged || status.untracked,
+            FileVerb::Unstage => status.staged,
+            FileVerb::Discard => true,
+        })
+        .map(|status| status.path.clone())
+        .collect()
+}
+
+/// A batch verb's label, with the acted count when it is a
+/// subset of the selection (v1 `batchVerbLabel`).
+pub fn batch_verb_label(verb: &str, acted: usize, selected: usize) -> String {
+    if acted < selected {
+        format!("{verb} {acted}")
+    } else {
+        verb.to_owned()
+    }
+}
+
+/// The selection bar's blocker line, scoped to the verbs it
+/// blocks and dropped when the Commit row above already
+/// names the same cause, so the reason prints once
+/// (v1 `selectionBlockerLine`). A discard-only blocker names
+/// Discard, since Stage and Unstage beside it still work.
+pub fn selection_blocker_line(
+    all: Option<&str>,
+    discard_only: Option<&str>,
+    shown_above: Option<&str>,
+) -> Option<String> {
+    let reason = all.or(discard_only)?;
+    if let Some(above) = shown_above
+        && (reason == above
+            || (reason.starts_with("An agent run") && above.starts_with("An agent run")))
+    {
+        return None;
+    }
+    Some(match all {
+        Some(reason) => reason.to_owned(),
+        None => format!("Discard pauses. {reason}"),
+    })
+}
+
+/// Why stage/unstage/discard pause on git state alone
+/// (v1 `stagingBlocker` git leg): a git operation in
+/// progress pauses the destructive verbs; staging a conflict
+/// resolution on a detached HEAD stays allowed. The thread
+/// legs (agent run, read-only, archived, moved, machine
+/// away) need thread state the dock does not carry yet.
+pub fn staging_blocker(git: Option<&GitRow>, verb: FileVerb) -> Option<String> {
+    let operation = git.and_then(|git| git.operation.as_deref())?;
+    (verb == FileVerb::Discard)
+        .then(|| format!("A git {operation} is in progress. Finish or abort it first."))
+}
+
+/// Why commit/push pause on git state alone (v1
+/// `gitWriteBlocker` repo leg): conflicts, an operation, or
+/// a detached HEAD. The selection bar compares against this
+/// so one cause never prints twice.
+pub fn git_write_blocker(git: Option<&GitRow>) -> Option<String> {
+    let git = git.filter(|git| git.is_git)?;
+    if git.conflicted_files > 0 {
+        let n = git.conflicted_files;
+        return Some(format!(
+            "{n} {} merge conflicts. Resolve them first.",
+            if n == 1 { "file has" } else { "files have" }
+        ));
+    }
+    if let Some(operation) = &git.operation {
+        return Some(format!(
+            "A git {operation} is in progress. Finish or abort it first."
+        ));
+    }
+    if git.branch.is_none() {
+        return Some(
+            "HEAD is detached, so there is no branch to commit to or push. Switch to a branch first."
+                .to_owned(),
+        );
+    }
+    None
+}
+
+/// Some find patches were truncated (v1 `findTruncated`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
+    )
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Truncated {
+    /// At least one loaded patch was truncated.
+    Yes,
+    /// Every loaded patch was whole.
+    No,
+}
+
+/// Find-in-diff file cap (v1 `FIND_FILE_CAP`): patches load
+/// for the first this many visible text files.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
+    )
+)]
+pub const FIND_FILE_CAP: usize = 100;
+
+/// Case-insensitive substring match count over a patch's
+/// content lines, headers and hunk markers excluded
+/// (v1 `findInPatch` count).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
+    )
+)]
+pub fn find_in_patch_count(patch: &str, query: &str) -> usize {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut old_left = 0usize;
+    let mut new_left = 0usize;
+    for line in patch.lines() {
+        if old_left == 0 && new_left == 0 {
+            // Hunk header: @@ -a[,b] +c[,d] @@
+            if let Some(rest) = line.strip_prefix("@@ -")
+                && let Some((old, rest)) = rest.split_once(" +")
+                && let Some((new, _)) = rest.split_once(" @@")
+            {
+                old_left = hunk_count(old);
+                new_left = hunk_count(new);
+            }
+            continue;
+        }
+        if line.starts_with('\\') {
+            continue;
+        }
+        let text = line.get(1..).unwrap_or("");
+        if line.starts_with('-') {
+            old_left = old_left.saturating_sub(1);
+        } else if line.starts_with('+') {
+            new_left = new_left.saturating_sub(1);
+        } else {
+            // Context (' ' prefix or the empty line v1 counts).
+            old_left = old_left.saturating_sub(1);
+            new_left = new_left.saturating_sub(1);
+        }
+        if text.to_lowercase().contains(&needle) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// `start[,count]` hunk span count (absent count = 1, v1).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
+    )
+)]
+fn hunk_count(span: &str) -> usize {
+    span.split_once(',')
+        .map_or(1, |(_, count)| count.parse().unwrap_or(0))
+}
+
+/// Match counts for the visible files only (v1
+/// `findInVisiblePatches`, e98b792): loaded patches outlive a
+/// path filter change, so a filtered-out file must not add
+/// to the count beside Find in diff.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
+    )
+)]
+pub fn find_in_visible_patches(
+    patches: &[(String, String)],
+    visible_paths: &[String],
+    query: &str,
+) -> Vec<(String, usize)> {
+    visible_paths
+        .iter()
+        .filter_map(|path| {
+            patches
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, patch)| (path.clone(), find_in_patch_count(patch, query)))
+        })
+        .collect()
+}
+
+/// The count beside Find in diff (v1 `findCountText`): the
+/// first-N-files cap note bases on the visible text files,
+/// not every file the source holds (e98b792).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
+    )
+)]
+pub fn find_count_text(total: usize, visible_text_files: usize, truncated: Truncated) -> String {
+    let mut text = format!("{total} {}", if total == 1 { "match" } else { "matches" });
+    if visible_text_files > FIND_FILE_CAP {
+        text.push_str(&format!(" in first {FIND_FILE_CAP} files"));
+    }
+    if truncated == Truncated::Yes {
+        text.push_str(" \u{b7} some files truncated");
+    }
+    text
+}
+
 /// Parses `git.status`.
 pub fn parse_git(result: &Value) -> GitRow {
     let pull_request = result.get("pull_request").and_then(|pr| {
@@ -596,6 +1017,24 @@ pub fn parse_git(result: &Value) -> GitRow {
         remote_url: opt_str(result, "remote_url"),
         pull_request,
         issue: opt_str(result, "issue"),
+        operation: opt_str(result, "operation"),
+        conflicted_files: u64_field(result, "conflicted_files"),
+        files: result
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| !str_field(row, "path").is_empty())
+                    .map(|row| GitFileStatus {
+                        path: str_field(row, "path").to_owned(),
+                        staged: bool_field(row, "staged"),
+                        unstaged: bool_field(row, "unstaged"),
+                        untracked: bool_field(row, "untracked"),
+                        conflicted: bool_field(row, "conflicted"),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -1461,5 +1900,195 @@ mod tests {
             Some("GBK".into())
         );
         assert_eq!(save_convert_encoding("permission denied"), None);
+    }
+
+    fn paths(list: &[&str]) -> Vec<String> {
+        list.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    fn status(path: &str) -> GitFileStatus {
+        GitFileStatus {
+            path: path.into(),
+            ..GitFileStatus::default()
+        }
+    }
+
+    #[test]
+    fn file_selection_plain_toggle_range_prune() {
+        // v1 commitActions.test.ts file selection cases.
+        let order = paths(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        let (plain, anchor) = next_file_selection(
+            &order,
+            &paths(&["a.txt", "b.txt"]),
+            Some("a.txt"),
+            "c.txt",
+            SelectionClick::Plain,
+        );
+        assert_eq!(plain, paths(&["c.txt"]));
+        assert_eq!(anchor, "c.txt");
+        let (toggled, anchor) = next_file_selection(
+            &order,
+            &plain,
+            Some(&anchor),
+            "a.txt",
+            SelectionClick::Toggle,
+        );
+        assert_eq!(toggled, paths(&["a.txt", "c.txt"]));
+        let (untoggled, _) = next_file_selection(
+            &order,
+            &toggled,
+            Some(&anchor),
+            "a.txt",
+            SelectionClick::Toggle,
+        );
+        assert_eq!(untoggled, paths(&["c.txt"]));
+        let (range, anchor) = next_file_selection(
+            &order,
+            &paths(&["c.txt"]),
+            Some("c.txt"),
+            "a.txt",
+            SelectionClick::Range,
+        );
+        assert_eq!(range, paths(&["a.txt", "b.txt", "c.txt"]));
+        assert_eq!(anchor, "c.txt", "range keeps the anchor");
+        let (bare, _) = next_file_selection(&order, &[], None, "b.txt", SelectionClick::Range);
+        assert_eq!(bare, paths(&["b.txt"]));
+        assert_eq!(
+            prune_file_selection(&paths(&["a.txt", "gone.txt"]), &order),
+            paths(&["a.txt"])
+        );
+    }
+
+    #[test]
+    fn batch_subsets_labels_blockers_and_warnings() {
+        // v1 batch subsets and blocker scope cases.
+        let a = GitFileStatus {
+            unstaged: true,
+            ..status("a.txt")
+        };
+        let b = GitFileStatus {
+            staged: true,
+            ..status("b.txt")
+        };
+        let c = GitFileStatus {
+            staged: true,
+            unstaged: true,
+            ..status("c.txt")
+        };
+        let mixed = [Some(&a), Some(&b), Some(&c), None];
+        assert_eq!(
+            selected_batch_paths(&mixed, FileVerb::Stage),
+            paths(&["a.txt", "c.txt"])
+        );
+        assert_eq!(
+            selected_batch_paths(&mixed, FileVerb::Unstage),
+            paths(&["b.txt", "c.txt"])
+        );
+        assert_eq!(
+            selected_batch_paths(&mixed, FileVerb::Discard),
+            paths(&["a.txt", "b.txt", "c.txt"])
+        );
+        assert_eq!(batch_verb_label("Stage", 2, 3), "Stage 2");
+        assert_eq!(batch_verb_label("Stage", 3, 3), "Stage");
+        let operation = "A git merge is in progress. Finish or abort it first.";
+        assert_eq!(
+            selection_blocker_line(None, Some(operation), Some(operation)),
+            None
+        );
+        assert_eq!(
+            selection_blocker_line(
+                None,
+                Some(operation),
+                Some("2 files have merge conflicts. Resolve them first.")
+            )
+            .as_deref(),
+            Some("Discard pauses. A git merge is in progress. Finish or abort it first.")
+        );
+        assert_eq!(
+            selection_blocker_line(Some("This thread is read only."), None, None).as_deref(),
+            Some("This thread is read only.")
+        );
+        assert_eq!(
+            selection_blocker_line(
+                Some("An agent run is in progress. Staging pauses until it finishes."),
+                None,
+                Some("An agent run is in progress. Commit and push pause until it finishes.")
+            ),
+            None
+        );
+        assert_eq!(selection_blocker_line(None, None, Some(operation)), None);
+        // Batch discard warning names the count (fd14728).
+        assert!(discard_batch_warning(&[a.clone(), b.clone()]).contains("Discard 2 files?"));
+        let untracked = GitFileStatus {
+            untracked: true,
+            ..status("b.txt")
+        };
+        assert!(
+            discard_batch_warning(&[a.clone(), untracked.clone()])
+                .contains("1 untracked file will be deleted")
+        );
+        assert!(
+            discard_batch_warning(&[
+                GitFileStatus {
+                    untracked: true,
+                    ..status("a.txt")
+                },
+                untracked
+            ])
+            .contains("Delete 2 untracked files?")
+        );
+        assert!(discard_warning(&a).contains("Discard a.txt? Its unstaged changes"));
+    }
+
+    #[test]
+    fn find_counts_only_visible_files() {
+        // v1 diffPatch.test.ts e98b792 case shape.
+        let patch = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -9,3 +9,3 @@\n const a = 1\n-const b = 2\n+const b = 3\n";
+        let patches = vec![
+            ("a.ts".to_owned(), patch.to_owned()),
+            ("b.ts".to_owned(), patch.to_owned()),
+        ];
+        let visible = find_in_visible_patches(&patches, &paths(&["a.ts"]), "const b");
+        assert_eq!(visible, vec![("a.ts".to_owned(), 2)]);
+        assert!(find_in_visible_patches(&patches, &[], "const b").is_empty());
+        // Headers never count; empty query counts nothing.
+        assert_eq!(find_in_patch_count(patch, "a.ts"), 0);
+        assert_eq!(find_in_patch_count(patch, "  "), 0);
+        assert_eq!(find_count_text(1, 3, Truncated::No), "1 match");
+        assert_eq!(
+            find_count_text(2, FIND_FILE_CAP + 1, Truncated::Yes),
+            "2 matches in first 100 files \u{b7} some files truncated"
+        );
+        assert_eq!(
+            find_count_text(2, FIND_FILE_CAP, Truncated::No),
+            "2 matches"
+        );
+    }
+
+    #[test]
+    fn parse_git_carries_file_status_and_operation() {
+        let git = parse_git(&json!({
+            "is_git": true, "branch": "main", "dirty_files": 2,
+            "operation": "merge", "conflicted_files": 1,
+            "files": [
+                {"path": "a.txt", "staged": true, "unstaged": true},
+                {"path": "b.txt", "untracked": true},
+                {"path": ""},
+            ],
+        }));
+        assert_eq!(git.operation.as_deref(), Some("merge"));
+        assert_eq!(git.conflicted_files, 1);
+        assert_eq!(git.files.len(), 2);
+        assert!(git.files[0].staged && git.files[0].unstaged);
+        assert!(git.files[1].untracked);
+        assert_eq!(
+            staging_blocker(Some(&git), FileVerb::Discard).as_deref(),
+            Some("A git merge is in progress. Finish or abort it first.")
+        );
+        assert_eq!(staging_blocker(Some(&git), FileVerb::Stage), None);
+        assert_eq!(
+            git_write_blocker(Some(&git)).as_deref(),
+            Some("1 file has merge conflicts. Resolve them first.")
+        );
     }
 }

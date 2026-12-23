@@ -2582,6 +2582,23 @@ impl Client<'_> {
                     id: str_field(&result, "id").to_owned(),
                     revision: result.get("revision").and_then(Value::as_u64).unwrap_or(0),
                 }),
+            DockFetch::GitFiles {
+                thread_id,
+                verb,
+                paths,
+            } => {
+                let verb = *verb;
+                let notice = if paths.len() == 1 {
+                    format!("{} {}", verb.done(), paths[0])
+                } else {
+                    format!("{} {} files", verb.done(), paths.len())
+                };
+                self.call_rpc(
+                    verb.method(),
+                    json!({ "thread_id": thread_id, "paths": paths }),
+                )?
+                .map(|_| DockData::Notice(notice))
+            }
             DockFetch::Git { thread_id, action } => {
                 let action: GitAction = *action;
                 self.call_rpc(action.method(), json!({ "thread_id": thread_id }))?
