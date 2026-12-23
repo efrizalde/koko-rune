@@ -46,6 +46,7 @@ mod features;
 mod file_icons;
 mod front_matter;
 mod machines_rpc;
+mod notify;
 mod projects;
 mod pull_follow;
 mod rest;
@@ -819,6 +820,18 @@ fn open_goal_editor(s: &mut State, thread_id: &str, seed: Option<String>) {
 /// prefill a new-thread draft, never send; the named
 /// project/provider/model are honoured when they exist
 /// here, permission/branch/worktree never change.
+/// Paint an announcement's notice pill; post its OS
+/// notification only while the window is unfocused (v1
+/// `announce`: toast always, system notification when not
+/// looking). The master `notifications` gate already ran
+/// in `features::apply` for followed pulls.
+fn announce_notice(s: &mut State, announce: notify::Announce) {
+    if announce.posts() && !s.window_focused {
+        notify::post(&announce);
+    }
+    s.rest.notice = Some(announce.notice);
+}
+
 fn open_prompt_link(s: &mut State, link: features::PromptLink) {
     let mut notice = None;
     if let Some(repo) = &link.repo {
@@ -1310,6 +1323,11 @@ struct State {
     /// Open in-window field edit menu (src/edit_menu.rs);
     /// only platforms without a native popup menu fill it.
     edit_menu: Option<edit_menu::OpenMenu>,
+    /// Window focus (Rune `on_window_focus`): OS
+    /// notifications post only while unfocused (v1
+    /// announce). Starts focused; the first focus event
+    /// corrects a background launch.
+    window_focused: bool,
 }
 
 impl Default for State {
@@ -1379,6 +1397,7 @@ impl Default for State {
             rest: rest::Rest::default(),
             features: features::Features::default(),
             edit_menu: None,
+            window_focused: true,
         }
     }
 }
@@ -1850,8 +1869,8 @@ impl State {
             daemon::Event::Feature { call, result } => {
                 let mut prefs = self.settings.notify.clone();
                 prefs.master = self.settings.notifications;
-                if let Some(notice) = self.features.apply(&call, result, &prefs) {
-                    self.rest.notice = Some(notice);
+                if let Some(announce) = self.features.apply(&call, result, &prefs) {
+                    announce_notice(self, announce);
                 }
             }
             daemon::Event::UploadSettled { key, result } => {
@@ -5682,6 +5701,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.frame)
         .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| rest::key(s, ev, tx))
+        .on_window_focus(|s: &mut State, focused: bool, _tx: &mut Tx| {
+            s.window_focused = focused;
+        })
         .child(titlebar(s, t))
         .child(row().grow(1.0).w_full().child(rail(s, t)).child(card));
     if s.dock.open && s.dock.seeded {
@@ -5744,11 +5766,6 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // live only; seeded scenes keep the defaults.
     s.settings.notify = features::NotifyPrefs::load();
     s.features.follow.load();
-    if let Some(href) = PENDING_PROMPT_LINK.get()
-        && let Some(link) = features::parse_prompt_link(href)
-    {
-        open_prompt_link(s, link);
-    }
     s.client = Some(daemon::start(waker));
 }
 
@@ -5786,6 +5803,19 @@ fn dock_context(s: &State) -> (String, String, String) {
     reason = "spinner angle in [0, TAU); f32 paint precision is enough"
 )]
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    // OS-notification clicks (src/notify.rs): a followed
+    // pull opens the dock PRs pane (v1 openFollowed).
+    let mut clicks_changed = false;
+    for id in notify::take_clicks() {
+        if id.starts_with("pull-follow:") {
+            s.record_nav();
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.rest.page = rest::Page::Home;
+            s.dock.open_links();
+            clicks_changed = true;
+        }
+    }
     // Dock first: context switches and debounced inputs queue
     // fetches even before the client exists (seeded scenes
     // no-op inside the dock).
@@ -5795,7 +5825,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else {
         dock::Link::Offline
     };
-    let mut changed = s
+    let mut changed = clicks_changed;
+    changed |= s
         .dock
         .set_context(&thread_id, &project_id, &project_name, connected);
     changed |= s.dock.tick(now);
@@ -6075,12 +6106,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if s.conn != daemon::Conn::Connected {
                 let mut prefs = s.settings.notify.clone();
                 prefs.master = s.settings.notifications;
-                if let Some(notice) = s.features.apply(
+                if let Some(announce) = s.features.apply(
                     &call,
                     Err("Not connected to kokod — change not sent.".to_owned()),
                     &prefs,
                 ) {
-                    s.rest.notice = Some(notice);
+                    announce_notice(s, announce);
                 }
                 changed = true;
                 continue;
@@ -6098,11 +6129,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 };
                 let mut prefs = s.settings.notify.clone();
                 prefs.master = s.settings.notifications;
-                if let Some(notice) =
+                if let Some(announce) =
                     s.features
                         .apply(&call, Err("daemon client stopped".to_owned()), &prefs)
                 {
-                    s.rest.notice = Some(notice);
+                    announce_notice(s, announce);
                 }
                 changed = true;
             }
@@ -6645,25 +6676,33 @@ fn seed_requests(s: &mut State, mode: Mode) {
     s.settings.requests_open = true;
 }
 
-/// Prompt link handed to the process (`koko://prompt?…`
-/// deep link / argv), applied once in `setup`.
-static PENDING_PROMPT_LINK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let Some(link) = args.iter().find(|a| a.starts_with("koko://prompt")) {
-        let _ = PENDING_PROMPT_LINK.set(link.clone());
-    }
     if args.iter().any(|a| a == "--check-bundle") {
         std::process::exit(bundle::check_bundle());
     }
     if args.iter().any(|a| a == "--register-protocol") {
         std::process::exit(bundle::register_protocol_cli());
     }
+    if args.iter().any(|a| a == "--check-notify") {
+        std::process::exit(notify::check_cli());
+    }
     // Prompt-link handler: shipped builds point `koko://`
     // at this exe (installer writes the same keys; the
     // single-exe zip self-registers). Snap runs never do.
+    // Single-instance (Rune substrate): a later launch —
+    // a `koko://` link click, a toast activation, a second
+    // double-click — forwards its links to the running
+    // process (`on_open_url` below) and brings it forward
+    // instead of opening a rival window/daemon. Identity
+    // registers first so taskbar grouping + toasts carry
+    // it from the first window.
     if !args.iter().any(|a| a == "--snap") {
+        rune::url_schemes(["koko"]);
+        notify::register();
+        if !rune::single_instance(notify::app_id()) {
+            return;
+        }
         bundle::register_protocol();
     }
     // Bundled kokod auto-start (src/bundle.rs): a different
@@ -6965,6 +7004,18 @@ fn main() {
     .on_field_menu(|s: &mut State, req: rune::FieldMenuRequest, _tx: &mut Tx| {
         let masked = edit_menu::masked_field(s, req.field_key());
         s.edit_menu = Some(edit_menu::OpenMenu::from_request(&req, masked));
+    })
+    // `koko://` links: the launch link and every forwarded
+    // later launch (single-instance). Prompt links prefill
+    // a draft, never send; toast activations queue as
+    // notification clicks for the poll loop.
+    .on_open_url(|s: &mut State, url: &str, _tx: &mut Tx| {
+        if notify::click_from_url(url) {
+            return;
+        }
+        if let Some(link) = features::parse_prompt_link(url) {
+            open_prompt_link(s, link);
+        }
     })
     .run();
 }

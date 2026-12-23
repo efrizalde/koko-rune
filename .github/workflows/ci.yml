@@ -308,6 +308,17 @@ jobs:
           $handler2 = (Get-ItemProperty 'HKCU:\Software\Classes\koko\shell\open\command').'(default)'
           if ($handler2 -ne "`"$single\koko-rune.exe`" `"%1`"") { throw "single-exe handler wrong: $handler2" }
           Remove-Item 'HKCU:\Software\Classes\koko' -Recurse -Force
+          # OS notifications: the shipped exe registers its own
+          # AppUserModelID (dev.koko.rune, never v1's) and can post.
+          $nout = "$env:RUNNER_TEMP\check-notify.out"
+          $n = Start-Process "$single\koko-rune.exe" -ArgumentList '--check-notify' -Wait -PassThru -RedirectStandardOutput $nout
+          $ntext = Get-Content $nout -Raw
+          Write-Host $ntext
+          if ($n.ExitCode -ne 0) { throw "check-notify exit $($n.ExitCode)" }
+          if ($ntext -notmatch 'app_id=dev\.koko\.rune') { throw "check-notify wrong identity" }
+          if ($ntext -notmatch 'available=true') { throw "check-notify unavailable" }
+          $aumid = (Get-ItemProperty 'HKCU:\Software\Classes\AppUserModelId\dev.koko.rune').DisplayName
+          if ($aumid -ne 'Koko Rune') { throw "AppUserModelId display name wrong: $aumid" }
       - uses: actions/upload-artifact@v4
         with:
           name: koko-windows

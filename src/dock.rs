@@ -598,6 +598,14 @@ impl Dock {
         }
     }
 
+    /// Open the PRs & issues pane (a followed-PR
+    /// notification click lands here; v1 `openFollowed`
+    /// goes to its pulls page and focuses the pull — this
+    /// shell's pulls surface is the dock Links tab).
+    pub fn open_links(&mut self) {
+        self.choose(Tab::Links);
+    }
+
     fn choose(&mut self, tab: Tab) {
         if !self.tabs.contains(&tab) {
             self.tabs.push(tab);
