@@ -136,6 +136,14 @@ static MOON: Icon = glyph(
     "moon",
     r#"<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
+static SUN: Icon = glyph(
+    "sun",
+    r#"<circle cx="12" cy="12" r="4" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2 19 19M19 5l-1.8 1.8M6.8 17.2 5 19" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+);
+static NOTE: Icon = glyph(
+    "note",
+    r#"<path d="M6 2.5h8L19 7.5V21a.5.5 0 0 1-.5.5h-12A.5.5 0 0 1 6 21Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M9 12h6M9 15.5h6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+);
 static ALARM: Icon = glyph(
     "wake",
     r#"<circle cx="12" cy="13" r="7.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M12 9.5V13l2.5 1.8M5.5 3 3 5.5M18.5 3 21 5.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -1909,6 +1917,11 @@ struct PaletteItem {
     /// project-only match or an empty query.
     highlights: Vec<(usize, usize)>,
     meta: String,
+    /// Last activity (wire `updated_at`, ISO; empty when
+    /// the row has none): v1 newest-first ordering within
+    /// ranking tiers and the All-tab activity mix
+    /// (`byPaletteActivity`). ISO strings sort as time.
+    updated_at: String,
     /// Shortcut caps (Suggested commands); empty = meta text.
     keys: &'static [&'static str],
     glyph: &'static Icon,
@@ -1946,6 +1959,10 @@ enum PaletteAction {
     ArchivedThread(String),
     Project(usize),
     Task(usize),
+    NewNote,
+    CaptureNote,
+    OpenNotes,
+    ToggleTheme,
 }
 
 /// Accent-fold one char into `out`, lowercased (v1
@@ -2337,6 +2354,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             keywords: name.to_owned(),
             highlights: query.label_ranges(name),
             meta: String::new(),
+            updated_at: String::new(),
             keys,
             glyph,
             color,
@@ -2346,33 +2364,36 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             items.push(item);
         }
     }
+    // Threads (v1 `Palette.tsx` 62b5248): active rows sort
+    // newest first (`updated_at` desc, stable) BEFORE the
+    // tier ranking, so input order inside a tier is
+    // newest-first and the browse slice is the 40 most
+    // recent; a query ranks the full list. Archived rows
+    // arrive daemon-matched, already newest-first
+    // (`mergeArchivedPaletteThreads`, search_rpc). The
+    // All tab mixes both statuses by activity
+    // (`byPaletteActivity`), browsing bounded like each
+    // status alone; other groups keep v1 order
+    // Suggested / Threads / Notes / Tasks / Projects /
+    // Themes and ride Active + All only.
+    let mut thread_rows: Vec<PaletteItem> = Vec::new();
     if s.rest.palette_tab != PaletteTab::Archived {
-        // Active threads rank by tier, input order inside
-        // a tier (v1 sorts newest-first first; the UI
-        // Thread model carries no updated_at yet, so input
-        // order is project order then recents —
-        // docs/palette-042.md). Browsing (no query) caps
-        // at PALETTE_THREAD_BROWSE_LIMIT; a query searches
-        // the full list, so a match past the browse slice
-        // still appears.
-        let mut threads: Vec<(u8, PaletteItem)> = Vec::new();
+        let mut active: Vec<PaletteItem> = Vec::new();
         let mut idx = 0;
         for p in &s.projects {
             for th in &p.threads {
-                let item = PaletteItem {
+                active.push(PaletteItem {
                     group: "Threads",
                     label: th.title.clone(),
                     highlights: query.label_ranges(&th.title),
                     keywords: format!("{} {}", th.title, p.name),
                     meta: p.name.clone(),
+                    updated_at: th.updated_at.clone(),
                     keys: &[],
                     glyph: &MARK,
                     color: 0x00D9_7757,
                     action: PaletteAction::Thread(idx),
-                };
-                if let Some(ranked) = palette_ranked(&query, item) {
-                    threads.push(ranked);
-                }
+                });
                 idx += 1;
             }
         }
@@ -2380,29 +2401,36 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             // Recents are free chats: no project name, so
             // keywords are the title alone (meta "Recents"
             // is a section label, not a project).
-            let item = PaletteItem {
+            active.push(PaletteItem {
                 group: "Threads",
                 label: th.title.clone(),
                 highlights: query.label_ranges(&th.title),
                 keywords: th.title.clone(),
                 meta: "Recents".to_owned(),
+                updated_at: th.updated_at.clone(),
                 keys: &[],
                 glyph: &MARK,
                 color: 0x00D9_7757,
                 action: PaletteAction::Thread(idx),
-            };
-            if let Some(ranked) = palette_ranked(&query, item) {
-                threads.push(ranked);
-            }
+            });
             idx += 1;
         }
-        // Stable sort: input order holds inside a tier.
-        threads.sort_by_key(|(tier, _)| *tier);
-        if query.is_empty() {
-            threads.truncate(PALETTE_THREAD_BROWSE_LIMIT);
+        // Stable: equal timestamps keep sidebar order;
+        // seeded rows (empty `updated_at`) keep theirs, so
+        // the seeded palette snap is unchanged.
+        active.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        if query.is_empty() && s.rest.palette_tab == PaletteTab::Active {
+            active.truncate(PALETTE_THREAD_BROWSE_LIMIT);
         }
-        items.extend(threads.into_iter().map(|(_, item)| item));
+        let mut ranked: Vec<(u8, PaletteItem)> = active
+            .into_iter()
+            .filter_map(|item| palette_ranked(&query, item))
+            .collect();
+        // Stable sort: newest-first holds inside a tier.
+        ranked.sort_by_key(|(tier, _)| *tier);
+        thread_rows = ranked.into_iter().map(|(_, item)| item).collect();
     }
+    let mut archived_rows: Vec<PaletteItem> = Vec::new();
     if s.rest.palette_tab != PaletteTab::Active {
         // Daemon-matched rows skip the label filter (v1:
         // titles and messages matched daemon-side); rows
@@ -2425,12 +2453,13 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 } else {
                     row.title.clone()
                 };
-                items.push(PaletteItem {
+                archived_rows.push(PaletteItem {
                     group: "Threads",
                     highlights: query.label_ranges(&label),
                     keywords: format!("{label} {meta}"),
                     label,
                     meta,
+                    updated_at: row.updated_at.clone(),
                     keys: &[],
                     glyph: &ARCHIVE,
                     color: 0x0083_BEEE,
@@ -2439,35 +2468,146 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             }
         }
     }
-    for (i, task) in s.rest.tasks.iter().enumerate() {
-        let item = PaletteItem {
-            group: "Tasks",
-            label: task.title.clone(),
-            keywords: task.title.clone(),
-            highlights: query.label_ranges(&task.title),
-            meta: task.key.clone(),
-            keys: &[],
-            glyph: &TASKS,
-            color: 0x0069_AFEC,
-            action: PaletteAction::Task(i),
-        };
-        if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
-            items.push(item);
+    match s.rest.palette_tab {
+        PaletteTab::Active => items.extend(thread_rows),
+        PaletteTab::Archived => items.extend(archived_rows),
+        PaletteTab::All => {
+            // Both statuses in one Threads group, mixed by
+            // activity (v1 `byPaletteActivity`, stable:
+            // ties keep active-then-archived input order).
+            let mut mixed = thread_rows;
+            mixed.extend(archived_rows);
+            mixed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            if query.is_empty() {
+                mixed.truncate(PALETTE_THREAD_BROWSE_LIMIT);
+            }
+            items.extend(mixed);
         }
     }
-    for (i, p) in s.projects.iter().enumerate() {
+    if !archived_tab {
+        // Notes (v1 noteItems): the three commands, then
+        // note rows newest-first (50). Rows need the
+        // dock's private notes list / a notes page, which
+        // this lane cannot reach (docs/search-r5.md owed);
+        // the commands open the dock notes destination.
+        let notes: [(
+            &str,
+            &str,
+            &'static [&'static str],
+            &'static Icon,
+            PaletteAction,
+        ); 3] = [
+            (
+                "New note",
+                "new note create write notes",
+                &[],
+                &PLUS,
+                PaletteAction::NewNote,
+            ),
+            (
+                "Capture note\u{2026}",
+                "quick note capture jot write notes",
+                &["Ctrl", "Shift", "N"],
+                &PENCIL,
+                PaletteAction::CaptureNote,
+            ),
+            (
+                "Open Notes",
+                "notes open list pages",
+                &[],
+                &NOTE,
+                PaletteAction::OpenNotes,
+            ),
+        ];
+        for (name, keywords, keys, glyph, action) in notes {
+            let item = PaletteItem {
+                group: "Notes",
+                label: name.to_owned(),
+                keywords: keywords.to_owned(),
+                highlights: query.label_ranges(name),
+                meta: String::new(),
+                updated_at: String::new(),
+                keys,
+                glyph,
+                color: 0x00FF_C740,
+                action,
+            };
+            if let Some((_, item)) = palette_ranked(&query, item) {
+                items.push(item);
+            }
+        }
+        // Tasks (v1 taskItems rows): newest first, 50
+        // bounded, keywords key + spaced key + status
+        // label. The New/Open task commands stay in
+        // Suggested here (curated order, palette-042).
+        let mut tasks: Vec<PaletteItem> = s
+            .rest
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(i, task)| PaletteItem {
+                group: "Tasks",
+                label: task.title.clone(),
+                keywords: format!(
+                    "{} {} {}",
+                    task.key,
+                    task.key.replace('-', " "),
+                    task.status.label()
+                ),
+                highlights: query.label_ranges(&task.title),
+                meta: task.key.clone(),
+                updated_at: task.updated_at.clone(),
+                keys: &[],
+                glyph: &TASKS,
+                color: 0x0069_AFEC,
+                action: PaletteAction::Task(i),
+            })
+            .collect();
+        tasks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        tasks.truncate(50);
+        for item in tasks {
+            if let Some((_, item)) = palette_ranked(&query, item) {
+                items.push(item);
+            }
+        }
+        for (i, p) in s.projects.iter().enumerate() {
+            let item = PaletteItem {
+                group: "Projects",
+                label: p.name.clone(),
+                keywords: p.name.clone(),
+                highlights: query.label_ranges(&p.name),
+                meta: format!("{} threads", p.threads.len()),
+                updated_at: String::new(),
+                keys: &[],
+                glyph: &FOLDER,
+                color: 0x00FE_C844,
+                action: PaletteAction::Project(i),
+            };
+            if let Some((_, item)) = palette_ranked(&query, item) {
+                items.push(item);
+            }
+        }
+        // Themes (v1 themeItems): one toggle row, meta
+        // naming the destination variant, sun in dark /
+        // moon in light.
+        let dark = s.mode == crate::Mode::Dark;
         let item = PaletteItem {
-            group: "Projects",
-            label: p.name.clone(),
-            keywords: p.name.clone(),
-            highlights: query.label_ranges(&p.name),
-            meta: format!("{} threads", p.threads.len()),
+            group: "Themes",
+            label: "Toggle theme".to_owned(),
+            keywords: "theme dark light appearance switch mode toggle".to_owned(),
+            highlights: query.label_ranges("Toggle theme"),
+            meta: if dark {
+                "Switch to light".to_owned()
+            } else {
+                "Switch to dark".to_owned()
+            },
+            updated_at: String::new(),
             keys: &[],
-            glyph: &FOLDER,
-            color: 0x00FE_C844,
-            action: PaletteAction::Project(i),
+            glyph: if dark { &SUN } else { &MOON },
+            color: 0x00FA_CE63,
+            action: PaletteAction::ToggleTheme,
         };
-        if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
+        if let Some((_, item)) = palette_ranked(&query, item) {
             items.push(item);
         }
     }
@@ -2789,6 +2929,19 @@ pub(crate) fn wake_selected(s: &mut State) {
     }
 }
 
+/// Open the notes destination (v1 `goPage('notes')`):
+/// notes live in the dock Notes pane here, so open the
+/// dock and refresh its list. Selecting the Notes tab
+/// itself needs a dock seam (docs/search-r5.md owed).
+fn open_notes(s: &mut State) {
+    s.record_nav();
+    s.rest.page = Page::Home;
+    s.settings.open = false;
+    s.settings.schedules_open = false;
+    s.dock.open = true;
+    s.dock.refresh_notes();
+}
+
 /// Run one palette command. Returns the clipboard payload
 /// for Copy surface (the caller owns the `Tx` that writes
 /// it); every other command completes here.
@@ -2994,6 +3147,35 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             s.record_nav();
             s.rest.page = Page::Tasks;
             s.rest.task_open = Some(i);
+        }
+        PaletteAction::OpenNotes => open_notes(s),
+        PaletteAction::NewNote => {
+            open_notes(s);
+            // v1 opens the note editor overlay; no editor
+            // seam reaches rest.rs yet (dock-owned), so the
+            // intent is recorded and named, never faked.
+            s.rest.intent("notes.create".to_owned());
+            s.rest.notice = Some(
+                "Notes are in the right sidebar; the new-note editor is not wired yet.".to_owned(),
+            );
+        }
+        PaletteAction::CaptureNote => {
+            open_notes(s);
+            s.rest.intent("notes.capture".to_owned());
+            s.rest.notice =
+                Some("Notes are in the right sidebar; quick capture is not wired yet.".to_owned());
+        }
+        PaletteAction::ToggleTheme => {
+            // v1 `setAppearance({theme})`: explicit variant,
+            // mirrored into the settings theme slot like the
+            // onboarding/settings pickers.
+            let dark = s.mode != crate::Mode::Dark;
+            s.mode = if dark {
+                crate::Mode::Dark
+            } else {
+                crate::Mode::Light
+            };
+            s.settings.theme = usize::from(dark);
         }
     }
     None
@@ -7850,6 +8032,164 @@ mod tests {
             .map(|i| i.label.as_str())
             .collect();
         assert_eq!(found, ["needle past slice"], "search sees past the slice");
+    }
+
+    #[test]
+    fn palette_newest_first_within_tiers_and_all_mix() {
+        // v1 62b5248: threads sort `updated_at` desc
+        // before tier ranking (input order inside a tier
+        // is newest-first), the browse slice is the most
+        // recent, and All mixes active + archived by
+        // activity (`byPaletteActivity`).
+        let mut state = State::default();
+        state.rest.open_palette();
+        let project = state.projects[0].clone();
+        let thread = state.projects[0].threads[0].clone();
+        let row = |title: &str, name: &str, at: &str| {
+            let mut p = project.clone();
+            p.name = name.to_owned();
+            let mut th = thread.clone();
+            th.id = title.to_owned();
+            th.title = title.to_owned();
+            th.updated_at = at.to_owned();
+            p.threads = vec![th];
+            p
+        };
+        state.projects = vec![
+            row("cafe old", "Zed", "2026-12-01T09:00:00Z"),
+            row("cafe new", "Zed", "2026-12-03T09:00:00Z"),
+            row("other", "Cafe", "2026-12-04T09:00:00Z"),
+            row("cafe mid", "Zed", "2026-12-02T09:00:00Z"),
+        ];
+        state.recents.clear();
+        state.rest.tasks.clear();
+        let labels = |state: &State, group: &str| {
+            palette_items(state)
+                .into_iter()
+                .filter(|i| i.group == group)
+                .map(|i| i.label)
+                .collect::<Vec<_>>()
+        };
+        // Browsing: pure newest-first.
+        assert_eq!(
+            labels(&state, "Threads"),
+            ["other", "cafe new", "cafe mid", "cafe old"]
+        );
+        // Query: exact-label tier newest-first, then the
+        // project-name-only row despite being newest.
+        state.rest.palette_query.text = "cafe".to_owned();
+        assert_eq!(
+            labels(&state, "Threads"),
+            ["cafe new", "cafe mid", "cafe old", "other"]
+        );
+        // All: archived rows interleave by activity.
+        state.rest.palette_query.text.clear();
+        state.rest.palette_tab = PaletteTab::All;
+        state.rest.archived_key = Some(String::new());
+        state.rest.archived = Load::Ready(vec![ArchivedRow {
+            id: "arch-1".to_owned(),
+            project_id: String::new(),
+            title: "archived between".to_owned(),
+            updated_at: "2026-12-02T12:00:00Z".to_owned(),
+            matched_seq: None,
+            matched_item_id: None,
+        }]);
+        assert_eq!(
+            labels(&state, "Threads"),
+            [
+                "other",
+                "cafe new",
+                "archived between",
+                "cafe mid",
+                "cafe old"
+            ]
+        );
+        // Archived tab: archived only, no other groups.
+        state.rest.palette_tab = PaletteTab::Archived;
+        let items = palette_items(&state);
+        assert!(items.iter().all(|i| i.group == "Threads"));
+        assert_eq!(labels(&state, "Threads"), ["archived between"]);
+    }
+
+    #[test]
+    fn palette_notes_themes_groups_and_task_order() {
+        // v1 group order Suggested / Threads / Notes /
+        // Tasks / Projects / Themes; task rows newest
+        // first with key/status keywords.
+        let mut state = State::default();
+        state.rest.open_palette();
+        state.rest.tasks = vec![
+            live_task("a", 1, "2026-12-01T09:00:00Z"),
+            live_task("b", 1, "2026-12-03T09:00:00Z"),
+        ];
+        state.rest.tasks[0].title = "older task".to_owned();
+        state.rest.tasks[0].key = "TSK-1".to_owned();
+        state.rest.tasks[1].title = "newer task".to_owned();
+        state.rest.tasks[1].key = "TSK-2".to_owned();
+        state.rest.tasks[1].status = TaskStatus::Running;
+        let items = palette_items(&state);
+        let mut groups: Vec<&str> = Vec::new();
+        for item in &items {
+            if groups.last() != Some(&item.group) {
+                groups.push(item.group);
+            }
+        }
+        assert_eq!(
+            groups,
+            [
+                "Suggested",
+                "Threads",
+                "Notes",
+                "Tasks",
+                "Projects",
+                "Themes"
+            ]
+        );
+        let notes: Vec<&str> = items
+            .iter()
+            .filter(|i| i.group == "Notes")
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(notes, ["New note", "Capture note\u{2026}", "Open Notes"]);
+        let tasks: Vec<&PaletteItem> = items.iter().filter(|i| i.group == "Tasks").collect();
+        assert_eq!(tasks[0].label, "newer task");
+        assert_eq!(tasks[0].keywords, "TSK-2 TSK 2 Running");
+        assert_eq!(tasks[1].label, "older task");
+        // Keyword search reaches notes commands and tasks
+        // by spaced key / status (v1 keywords).
+        state.rest.palette_query.text = "jot".to_owned();
+        assert!(
+            palette_items(&state)
+                .iter()
+                .any(|i| i.label == "Capture note\u{2026}")
+        );
+        state.rest.palette_query.text = "tsk 2".to_owned();
+        assert!(
+            palette_items(&state)
+                .iter()
+                .any(|i| i.label == "newer task")
+        );
+        // Themes toggle flips mode + settings slot, meta
+        // naming the destination.
+        state.rest.palette_query.text.clear();
+        let theme = palette_items(&state)
+            .into_iter()
+            .find(|i| i.group == "Themes")
+            .expect("themes row");
+        assert_eq!(theme.label, "Toggle theme");
+        assert_eq!(theme.meta, "Switch to dark");
+        run_palette(&mut state, PaletteAction::ToggleTheme);
+        assert_eq!(state.mode, crate::Mode::Dark);
+        assert_eq!(state.settings.theme, 1);
+        let theme = palette_items(&state)
+            .into_iter()
+            .find(|i| i.group == "Themes")
+            .expect("themes row");
+        assert_eq!(theme.meta, "Switch to light");
+        // Open Notes opens the dock destination.
+        run_palette(&mut state, PaletteAction::OpenNotes);
+        assert!(state.dock.open);
+        assert!(!state.rest.palette_open);
     }
 
     #[test]
