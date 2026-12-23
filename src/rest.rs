@@ -3234,6 +3234,13 @@ fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
 /// true when consumed. ⌘ is Ctrl off macOS (Rune
 /// `Key::Command`, as v1 `platform/keys.ts`).
 pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    if ev.key == Key::Escape && s.edit_menu.is_some() {
+        // Dismiss the in-window field edit menu (v1 menus
+        // close on Escape); native menus never reach here.
+        s.edit_menu = None;
+        tx.resolve_field_menu(None);
+        return true;
+    }
     if ev.is_command('k') && !ev.mods.shift && !ev.mods.alt {
         if s.rest.palette_open {
             s.rest.close_palette();
