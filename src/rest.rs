@@ -5509,7 +5509,17 @@ fn terminal_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             TermCommand::History => open_term_history(s, tx),
             TermCommand::Paste => {
                 tx.read_clipboard(|s: &mut State, content, _| {
-                    let bytes = crate::terminal::paste_bytes(content.text());
+                    let mode = if s
+                        .rest
+                        .term
+                        .active_session()
+                        .is_some_and(|session| session.bracketed_paste)
+                    {
+                        crate::terminal::Paste::Bracketed
+                    } else {
+                        crate::terminal::Paste::Plain
+                    };
+                    let bytes = crate::terminal::paste_bytes(content.text(), mode);
                     s.rest.term.send_raw(&bytes);
                 });
             }
@@ -5755,6 +5765,13 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| terminal_key(s, ev, tx))
         .on_focus_within_change(|s: &mut State, within, _tx: &mut rune::Tx| {
             s.rest.term_focused = within;
+            // Focus reporting (`CSI ?1004h`): the program
+            // hears focus in/out (v1 onFocus/onBlur).
+            if within {
+                s.rest.term.focus_in();
+            } else {
+                s.rest.term.focus_out();
+            }
         })
         .grow(1.0)
         .min_h(0.0)

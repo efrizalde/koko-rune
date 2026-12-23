@@ -642,9 +642,10 @@ pub fn since_rfc3339(now_unix: i64, days: i64) -> String {
 // titles, re-asked cached on `usage.limits.changed`.
 // Labels/pace/fill/stale port `packages/koko-client/src/
 // {limitLabel,limitPace,limitFill}.ts` + `shared/lib/
-// providerUsage.ts`. Owed, named in docs/usage-limits.md:
-// tracked-providers menu, forecast, pooled/redeem/quota
-// dialogs, fill/tab persistence.
+// providerUsage.ts`. Pooled + redeem dialogs landed
+// round8 (docs/usage-dialogs-r8.md). Owed, named in
+// docs/usage-limits.md: tracked-providers menu, forecast,
+// pricing/quota dialogs, fill/tab persistence.
 
 /// One plan window (v1 `ProviderUsage.limits[]`).
 #[derive(Debug, Clone, PartialEq)]
@@ -1912,6 +1913,17 @@ pub enum Call {
         /// Re-read every provider now (v1 Refresh).
         refresh: bool,
     },
+    /// `usage.reset_credit.redeem {provider:{kind,instance},
+    /// window, confirm:true}` (v1 RedeemDialog; spends one
+    /// banked credit, cannot be undone).
+    RedeemReset {
+        /// Provider kind of the card.
+        provider: String,
+        /// Account instance (`default` when unset, v1).
+        instance: String,
+        /// Window name chosen in the dialog.
+        window: String,
+    },
     /// `queue.list {thread_id}` for the open thread.
     QueueList {
         /// Thread whose queue loads.
@@ -2071,6 +2083,18 @@ impl Call {
                 }
                 ("usage.limits", params)
             }
+            Self::RedeemReset {
+                provider,
+                instance,
+                window,
+            } => (
+                "usage.reset_credit.redeem",
+                json!({
+                    "provider": { "kind": provider, "instance": instance },
+                    "window": window,
+                    "confirm": true,
+                }),
+            ),
             Self::QueueList { thread_id } => ("queue.list", json!({ "thread_id": thread_id })),
             Self::QueueRemove { thread_id, id } => {
                 ("queue.remove", json!({ "thread_id": thread_id, "id": id }))
@@ -2173,6 +2197,54 @@ impl Call {
 
 // ---------------------------------------------------------------- state
 
+/// Open usage dialog (v1 `PooledDialogs.tsx` at 49fe014):
+/// the card entry is snapshotted at open, as v1 holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UsageDialog {
+    /// Where a pooled card's numbers came from.
+    Pooled {
+        /// Card entry at open.
+        entry: ProviderLimits,
+        /// Account display name (v1 dialogName).
+        account_name: String,
+    },
+    /// Spend one banked reset credit (confirm first).
+    Redeem {
+        /// Card entry at open.
+        entry: ProviderLimits,
+        /// Account display name (v1 dialogName).
+        account_name: String,
+        /// Chosen window name (v1: first window default).
+        window: String,
+        /// Redeem call in flight; close is refused (v1).
+        busy: bool,
+        /// Provider answer verbatim, or the failure line.
+        answer: Option<String>,
+        /// Answer is a failure (red, retry offered, v1).
+        failed: bool,
+    },
+}
+
+impl UsageDialog {
+    /// Redeem windows: `(name, label)` per v1 — the wire
+    /// name, falling back to the painted label when unnamed.
+    pub fn redeem_windows(entry: &ProviderLimits) -> Vec<(String, String)> {
+        entry
+            .limits
+            .iter()
+            .map(|window| {
+                let label = limit_label(window);
+                let name = if window.name.trim().is_empty() {
+                    label.clone()
+                } else {
+                    window.name.clone()
+                };
+                (name, label)
+            })
+            .collect()
+    }
+}
+
 /// Lane-C UI state (one slot on `State`).
 #[derive(Debug)]
 pub struct Features {
@@ -2219,6 +2291,8 @@ pub struct Features {
     pub limits_requested: bool,
     /// Bar fill direction (default remaining, v1).
     pub limits_fill: LimitFill,
+    /// Open pooled/redeem dialog, when one is up.
+    pub usage_dialog: Option<UsageDialog>,
     /// Migrate dialog open.
     pub migrate_open: bool,
     /// Migrate project search.
@@ -2280,6 +2354,7 @@ impl Default for Features {
             limits_error: None,
             limits_requested: false,
             limits_fill: LimitFill::Remaining,
+            usage_dialog: None,
             migrate_open: false,
             migrate_query: TextEdit::default(),
             migrate_archive: true,
@@ -2455,6 +2530,47 @@ impl Features {
             (Call::Limits { .. }, Err(reason)) => {
                 self.limits_loading = false;
                 self.limits_error = Some(format!("Couldn't load limits. {reason}"));
+                None
+            }
+            (Call::RedeemReset { .. }, Ok(value)) => {
+                // Provider's answer verbatim (v1); a missing
+                // message is named, never faked as success copy.
+                let message = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        "The daemon answered the redeem without a message.".to_owned()
+                    });
+                if let Some(UsageDialog::Redeem {
+                    busy,
+                    answer,
+                    failed,
+                    ..
+                }) = &mut self.usage_dialog
+                {
+                    *busy = false;
+                    *answer = Some(message);
+                    *failed = false;
+                }
+                // v1 onDone = refreshAll: re-read limits so
+                // the spent credit / reset window paints true.
+                self.limits_loading = true;
+                self.outbox.push(Call::Limits { refresh: true });
+                None
+            }
+            (Call::RedeemReset { .. }, Err(reason)) => {
+                if let Some(UsageDialog::Redeem {
+                    busy,
+                    answer,
+                    failed,
+                    ..
+                }) = &mut self.usage_dialog
+                {
+                    *busy = false;
+                    *answer = Some(reason);
+                    *failed = true;
+                }
                 None
             }
             (Call::QueueList { thread_id }, Ok(value)) => {
@@ -2912,5 +3028,79 @@ mod tests {
         assert_eq!(method, "usage.summary");
         assert_eq!(params["group_by"], json!("model"));
         assert!(params.get("since").is_none(), "all time omits since");
+    }
+
+    #[test]
+    fn redeem_dialog_rpc_and_settle() {
+        let (method, params) = Call::RedeemReset {
+            provider: "codex".into(),
+            instance: "default".into(),
+            window: "primary".into(),
+        }
+        .rpc();
+        assert_eq!(method, "usage.reset_credit.redeem");
+        assert_eq!(
+            params,
+            json!({ "provider": { "kind": "codex", "instance": "default" },
+                    "window": "primary", "confirm": true })
+        );
+        // Unnamed windows redeem by their painted label (v1).
+        let entry = parse_provider_limits(&json!({
+            "provider": "codex",
+            "limits": [{ "used_percent": 90.0, "window_minutes": 300 },
+                       { "name": "weekly", "used_percent": 10.0,
+                         "window_minutes": 10080 }],
+            "reset_credits": { "available": 2, "redeemable": true },
+        }))
+        .expect("entry");
+        assert_eq!(
+            UsageDialog::redeem_windows(&entry),
+            [
+                ("5h".to_owned(), "5h".to_owned()),
+                ("weekly".to_owned(), "Weekly".to_owned())
+            ]
+        );
+        let mut f = Features {
+            usage_dialog: Some(UsageDialog::Redeem {
+                entry,
+                account_name: "Work".into(),
+                window: "primary".into(),
+                busy: true,
+                answer: None,
+                failed: false,
+            }),
+            ..Features::default()
+        };
+        let call = Call::RedeemReset {
+            provider: "codex".into(),
+            instance: "default".into(),
+            window: "primary".into(),
+        };
+        // Failure: verbatim line, retry stays offered, no
+        // limits re-read queued.
+        f.apply(
+            &call,
+            Err("no credits left".into()),
+            &NotifyPrefs::default(),
+        );
+        assert!(f.outbox.is_empty());
+        assert!(matches!(
+            &f.usage_dialog,
+            Some(UsageDialog::Redeem { busy: false, failed: true, answer: Some(a), .. })
+                if a == "no credits left"
+        ));
+        // Success: answer verbatim + limits re-read (v1
+        // onDone = refreshAll).
+        f.apply(
+            &call,
+            Ok(json!({ "message": "Reset applied." })),
+            &NotifyPrefs::default(),
+        );
+        assert!(matches!(
+            &f.usage_dialog,
+            Some(UsageDialog::Redeem { busy: false, failed: false, answer: Some(a), .. })
+                if a == "Reset applied."
+        ));
+        assert_eq!(f.outbox, [Call::Limits { refresh: true }]);
     }
 }
