@@ -417,6 +417,10 @@ struct Project {
     /// `daemon::ProjectRow`; client-side federation data,
     /// not a wire field (docs/machines-rpc.md).
     checkout_machines: Option<Vec<String>>,
+    /// Space this project belongs to (wire `space_id`);
+    /// `None` for seed/free-chat rows and daemons without
+    /// spaces. The space filter reads it (v1 `inSpace`).
+    space_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1498,6 +1502,7 @@ impl Default for State {
                     settled_open: false,
                     group: false,
                     checkout_machines: Some(Vec::new()),
+                    space_id: None,
                 })
                 .collect(),
             recents: SEED_RECENTS.iter().map(Thread::from).collect(),
@@ -1601,6 +1606,32 @@ impl State {
             p.checkout_machines.as_deref(),
             self.local_machine(),
         )
+    }
+
+    /// Project shows in the active space (v1 `inSpace`):
+    /// no active space shows everything, free chat always
+    /// shows, else the project's `space_id` must match.
+    pub(crate) fn project_in_space(&self, p: &Project) -> bool {
+        match &self.rest.active_space {
+            None => true,
+            Some(active) => {
+                p.id == daemon::FREE_CHAT_PROJECT_ID
+                    || p.space_id.as_deref() == Some(active.as_str())
+            }
+        }
+    }
+
+    /// An item owned by `project_id` shows in the active
+    /// space (v1 `inSpace`): no project, free chat, and
+    /// projects this client has not loaded always show.
+    pub(crate) fn project_id_in_space(&self, project_id: &str) -> bool {
+        if project_id.is_empty() || project_id == daemon::FREE_CHAT_PROJECT_ID {
+            return true;
+        }
+        match self.projects.iter().find(|p| p.id == project_id) {
+            Some(p) => self.project_in_space(p),
+            None => true,
+        }
     }
 
     /// Flat thread by sidebar index (projects then recents).
@@ -2161,6 +2192,7 @@ impl State {
                 settled_open: false,
                 group: false,
                 checkout_machines: p.checkout_machines.clone(),
+                space_id: p.space_id.clone(),
             })
             .collect();
         self.recents = lists
@@ -2757,9 +2789,16 @@ fn rail(s: &State, t: Tokens) -> El {
         };
         col_ = col_.child(dest);
     }
-    // Spaces (v1 rail): initial buttons under the
-    // destinations, active filled; plus opens New space.
-    for space in &s.rest.spaces {
+    // Spaces (v1 `RailSpaces`): initial buttons under the
+    // destinations, active filled, only once a second
+    // space exists; plus opens New space. Pressing the
+    // active tile is a no-op (v1 `activateSpace`) — there
+    // is no all-spaces state once spaces exist.
+    for space in if s.rest.spaces.len() >= 2 {
+        &s.rest.spaces[..]
+    } else {
+        &[]
+    } {
         let active = s.rest.active_space.as_deref() == Some(space.id.as_str());
         let id = space.id.clone();
         let initial = space
@@ -2782,11 +2821,7 @@ fn rail(s: &State, t: Tokens) -> El {
                 })
                 .hover(t.wash(0.037))
                 .on_press(move |s: &mut State| {
-                    s.rest.active_space = if s.rest.active_space.as_deref() == Some(id.as_str()) {
-                        None
-                    } else {
-                        Some(id.clone())
-                    };
+                    s.rest.active_space = Some(id.clone());
                 })
                 .child(label(&initial, 14.0, 600.0, t.pack(0x006C_B4EE))),
         );
@@ -3428,13 +3463,17 @@ fn sidebar(s: &State, t: Tokens) -> El {
             .child(label("·", 14.0, 400.0, t.dim(0.58)))
             .child(label(summary, 14.0, 400.0, t.dim(0.7)).truncate());
     }
-    // Active space name follows the section label (v1,
-    // 12px secondary) once a space exists.
-    if let Some(space) = s
-        .rest
-        .active_space
-        .as_ref()
-        .and_then(|id| s.rest.spaces.iter().find(|sp| &sp.id == id))
+    // Active space name follows the section label (v1
+    // `SectionLabel`, 12px secondary) once a second space
+    // exists.
+    if let Some(space) = (s.rest.spaces.len() >= 2)
+        .then(|| {
+            s.rest
+                .active_space
+                .as_ref()
+                .and_then(|id| s.rest.spaces.iter().find(|sp| &sp.id == id))
+        })
+        .flatten()
     {
         section = section.child(
             label(&space.name, 12.0, 400.0, t.dim(0.62))
@@ -3525,7 +3564,8 @@ fn sidebar(s: &State, t: Tokens) -> El {
         let mut idx = 0;
         let mut shown = 0;
         for (pi, p) in s.projects.iter().enumerate() {
-            if projects::project_visible(p, ui) && s.project_on_machine(p) {
+            if projects::project_visible(p, ui) && s.project_on_machine(p) && s.project_in_space(p)
+            {
                 if shown > 0 {
                     list = list.child(el().h(12.0).key(format!("project-gap-{pi}")));
                 }
@@ -8604,6 +8644,7 @@ mod tests {
                 name: "Live".to_owned(),
                 path: "/repos/live".to_owned(),
                 checkout_machines: Some(vec!["m-studio".to_owned()]),
+                space_id: Some("sp-work".to_owned()),
             }],
             threads: vec![
                 daemon::ThreadRow {
@@ -8666,6 +8707,7 @@ mod tests {
             s.projects[0].checkout_machines,
             Some(vec!["m-studio".to_owned()])
         );
+        assert_eq!(s.projects[0].space_id.as_deref(), Some("sp-work"));
         assert_eq!(
             s.projects[0].threads[0].machine_id.as_deref(),
             Some("m-studio")
