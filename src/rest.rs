@@ -131,6 +131,10 @@ static MOON: Icon = glyph(
     "moon",
     r#"<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
+static ALARM: Icon = glyph(
+    "wake",
+    r#"<circle cx="12" cy="13" r="7.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M12 9.5V13l2.5 1.8M5.5 3 3 5.5M18.5 3 21 5.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static PENCIL: Icon = glyph(
     "pencil",
     r#"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4.2 1.2L5 16Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="m14.5 6.5 3 3" stroke="currentColor" stroke-width="2.1"/>"#,
@@ -458,6 +462,20 @@ pub enum PaletteCall {
     /// `threads.update {thread_id, settle: true}`.
     Settle {
         /// Thread to settle into Older/Settled.
+        thread_id: String,
+    },
+    /// `threads.update {thread_id, snoozed_until}` (or
+    /// `snooze_indefinitely: true` when `until` is None).
+    Snooze {
+        /// Thread to snooze.
+        thread_id: String,
+        /// RFC3339 deadline; None = indefinitely.
+        until: Option<String>,
+    },
+    /// `threads.update {thread_id, snoozed_until: null,
+    /// snooze_indefinitely: false}` (v1 WAKE_PATCH).
+    Wake {
+        /// Thread to wake.
         thread_id: String,
     },
     /// `spaces.create {name}`.
@@ -1743,6 +1761,7 @@ enum PaletteAction {
     RenameThread,
     ArchiveThread,
     SnoozeThread,
+    WakeThread,
     OpenSettings,
     OpenMachines,
     ReplayWelcome,
@@ -1812,6 +1831,15 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             PaletteAction::SettleThread,
         ),
         (
+            // Beside Settle (#1490); label/glyph/caps flip
+            // to Wake in palette_items when snoozed.
+            "Snooze thread",
+            &["Ctrl", "Shift", "Z"],
+            &MOON,
+            0x0070_B8F3,
+            PaletteAction::SnoozeThread,
+        ),
+        (
             "Mark thread unread",
             &["Ctrl", "Shift", "U"],
             &MAIL,
@@ -1861,13 +1889,6 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             PaletteAction::RenameThread,
         ),
         (
-            "Snooze thread\u{2026}",
-            &[],
-            &CLOCK,
-            0x00FA_CE63,
-            PaletteAction::SnoozeThread,
-        ),
-        (
             "Archive thread\u{2026}",
             &[],
             &ARCHIVE,
@@ -1908,6 +1929,22 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
     // Suggested/Tasks/Projects ride Active and All.
     let archived_tab = s.rest.palette_tab == PaletteTab::Archived;
     for (name, keys, glyph, color, action) in suggested {
+        // Snooze/wake row (#1490): one Suggested row beside
+        // Settle, flipping by the open thread's snoozed
+        // state; archived/new-chat surfaces get no row,
+        // running threads keep it. Wake carries no caps.
+        let (name, keys, glyph, action) = if matches!(action, PaletteAction::SnoozeThread) {
+            if s.new_chat || s.thread_at(s.selected).is_none() {
+                continue;
+            }
+            if s.thread_at(s.selected).is_some_and(|th| th.snoozed) {
+                ("Wake thread", &[][..], &ALARM, PaletteAction::WakeThread)
+            } else {
+                (name, keys, glyph, action)
+            }
+        } else {
+            (name, keys, glyph, action)
+        };
         if !archived_tab && hits(name) {
             items.push(PaletteItem {
                 group: "Suggested",
@@ -2025,6 +2062,18 @@ impl Rest {
             }
             (PaletteCall::Settle { .. }, Err(reason)) => {
                 self.notice = Some(format!("Settle failed: {reason}"));
+            }
+            (PaletteCall::Snooze { .. }, Ok(_)) => {
+                self.notice = Some("Thread snoozed.".to_owned());
+            }
+            (PaletteCall::Snooze { .. }, Err(reason)) => {
+                self.notice = Some(format!("Snooze failed: {reason}"));
+            }
+            (PaletteCall::Wake { .. }, Ok(_)) => {
+                self.notice = Some("Thread woken.".to_owned());
+            }
+            (PaletteCall::Wake { .. }, Err(reason)) => {
+                self.notice = Some(format!("Wake failed: {reason}"));
             }
             (PaletteCall::CreateSpace { name }, Ok(spaces)) => {
                 self.space_busy = false;
@@ -2234,6 +2283,88 @@ fn attention_rank(th: &crate::Thread) -> Option<u8> {
     }
 }
 
+/// Snooze presets (v1 SNOOZE_PRESETS): elapsed minutes,
+/// then tomorrow / next week at 9am, then indefinitely.
+/// No local-timezone source in this build, so the 9am
+/// presets resolve in UTC (named in docs/transcript-040.md).
+pub(crate) const SNOOZE_PRESETS: [&str; 6] = [
+    "30 minutes",
+    "1 hour",
+    "2 hours",
+    "Tomorrow morning",
+    "Next week",
+    "Indefinitely",
+];
+
+/// Deadline for a preset index; None = indefinitely.
+fn snooze_until(preset: usize, now: i64) -> Option<String> {
+    let at = match preset {
+        0 => now + 30 * 60,
+        1 => now + 3600,
+        2 => now + 2 * 3600,
+        3 | 4 => {
+            let days = if preset == 3 { 1 } else { 7 };
+            (now.div_euclid(86_400) + days) * 86_400 + 9 * 3600
+        }
+        _ => return None,
+    };
+    Some(crate::daemon::rfc3339_utc(at))
+}
+
+/// Apply a snooze preset to the selected thread (#1490):
+/// optimistic snoozed flag, live `threads.update` patch
+/// queued (error rolls back in main's Palette fold), then
+/// advance to the next active thread, wrapping like settle
+/// (v1 snoozeAdvanceTarget). Seeded: local flag + notice.
+pub(crate) fn apply_snooze(s: &mut State, preset: usize) {
+    let Some(th) = s.thread_at(s.selected) else {
+        return;
+    };
+    let (id, title) = (th.id.clone(), th.title.clone());
+    if let Some(th) = s.thread_at_mut(s.selected) {
+        th.snoozed = true;
+    }
+    if s.client.is_some() && !id.is_empty() {
+        s.rest.palette_outbox.push(PaletteCall::Snooze {
+            thread_id: id,
+            until: snooze_until(preset, crate::daemon::now_unix()),
+        });
+    } else {
+        s.rest.notice = Some(format!("\u{201c}{title}\u{201d} snoozed."));
+    }
+    // Advance: next non-snoozed, non-settled row after the
+    // snoozed one, wrapping; stay when it is the only one.
+    let count = s.thread_count();
+    for step in 1..count {
+        let idx = (s.selected + step) % count;
+        if s.thread_at(idx)
+            .is_some_and(|th| !th.snoozed && !th.settled)
+        {
+            s.select_thread(idx);
+            break;
+        }
+    }
+}
+
+/// Wake the selected snoozed thread (#1490): optimistic
+/// flag clear, live WAKE_PATCH queued.
+pub(crate) fn wake_selected(s: &mut State) {
+    let Some(th) = s.thread_at(s.selected) else {
+        return;
+    };
+    let (id, title) = (th.id.clone(), th.title.clone());
+    if let Some(th) = s.thread_at_mut(s.selected) {
+        th.snoozed = false;
+    }
+    if s.client.is_some() && !id.is_empty() {
+        s.rest
+            .palette_outbox
+            .push(PaletteCall::Wake { thread_id: id });
+    } else {
+        s.rest.notice = Some(format!("\u{201c}{title}\u{201d} woken."));
+    }
+}
+
 /// Run one palette command. Returns the clipboard payload
 /// for Copy surface (the caller owns the `Tx` that writes
 /// it); every other command completes here.
@@ -2394,6 +2525,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             });
         }
         PaletteAction::SnoozeThread => s.rest.dialog = Some(Dialog::Snooze),
+        PaletteAction::WakeThread => wake_selected(s),
         PaletteAction::OpenSettings => {
             s.record_nav();
             s.settings.open = true;
@@ -2525,6 +2657,14 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             Some(PaletteAction::NextAttention)
         } else if ev.is_command('c') && ev.mods.shift && !ev.mods.alt {
             Some(PaletteAction::CopySurface)
+        } else if ev.is_command('z') && ev.mods.shift && !ev.mods.alt {
+            // Snooze shortcut (v1 \u{2318}\u{21e7}Z): opens
+            // the preset dialog, or wakes a snoozed thread.
+            Some(if s.thread_at(s.selected).is_some_and(|th| th.snoozed) {
+                PaletteAction::WakeThread
+            } else {
+                PaletteAction::SnoozeThread
+            })
         } else {
             None
         };
@@ -5786,15 +5926,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
         }
         Some(Dialog::Snooze) => {
             let mut options = col().px(8.0).pb(4.0);
-            for (i, name) in [
-                "Later today",
-                "Tomorrow",
-                "Next week",
-                "When the agent finishes",
-            ]
-            .iter()
-            .enumerate()
-            {
+            for (i, name) in SNOOZE_PRESETS.iter().enumerate() {
                 options = options.child(
                     row()
                         .key(format!("snooze-{i}"))
@@ -5807,17 +5939,16 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         .radius(9.0)
                         .hover(t.wash(0.05))
                         .on_press(move |s: &mut State| {
-                            s.rest
-                                .intent(format!("threads.snooze {{ thread_id, until: {i} }}"));
+                            apply_snooze(s, i);
                             s.rest.dialog = None;
                         })
-                        .child(icon(&CLOCK, 15.0).color(t.pack(0x0070_B8F3)))
+                        .child(icon(&MOON, 15.0).color(t.pack(0x0070_B8F3)))
                         .child(label(name, 14.0, 400.0, t.text)),
                 );
             }
             dialog_shell(
                 "Snooze thread",
-                "It comes back to the top of the list when the snooze ends.",
+                "It leaves the active list and wakes then, or sooner if it needs approval, asks a question, fails, or gets a message.",
                 options,
                 dialog_button(
                     "dialog-cancel",
@@ -6438,14 +6569,21 @@ mod tests {
                 "Split right",
                 "Go back",
                 "Settle thread",
+                "Snooze thread",
                 "Mark thread unread",
                 "Next thread needing attention",
                 "Copy link or path of this surface",
-                "New space\u{2026}",
             ]
         );
         assert_eq!(items[1].keys, ["Ctrl", "N"]);
-        assert_eq!(items[6].keys, ["Ctrl", "Shift", "U"]);
+        assert_eq!(items[6].keys, ["Ctrl", "Shift", "Z"]);
+        assert_eq!(items[7].keys, ["Ctrl", "Shift", "U"]);
+        // Snoozed open thread flips the row to Wake, no caps.
+        state.thread_at_mut(state.selected).unwrap().snoozed = true;
+        let items = palette_items(&state);
+        assert_eq!(items[6].label, "Wake thread");
+        assert!(items[6].keys.is_empty());
+        state.thread_at_mut(state.selected).unwrap().snoozed = false;
         // Next attention lands on the failed Beta thread
         // (flat index 3, after the selected Alpha row).
         run_palette(&mut state, PaletteAction::NextAttention);
@@ -6586,6 +6724,26 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("Settle failed"))
         );
+    }
+
+    #[test]
+    fn snooze_advances_wrapping_and_wake_flips_back() {
+        let mut s = State::default();
+        // Selected 2 snoozes -> advance to 3.
+        apply_snooze(&mut s, 1);
+        assert!(s.thread_at(2).is_some_and(|th| th.snoozed));
+        assert_eq!(s.selected, 3);
+        // Wake from the palette row action.
+        s.select_thread(2);
+        run_palette(&mut s, PaletteAction::WakeThread);
+        assert!(!s.thread_at(2).is_some_and(|th| th.snoozed));
+        // Preset deadlines: elapsed + indefinite.
+        assert_eq!(
+            snooze_until(0, 1_700_000_000).as_deref(),
+            Some("2023-11-14T22:43:20Z")
+        );
+        assert_eq!(snooze_until(5, 1_700_000_000), None);
+        assert!(snooze_until(3, 1_700_000_000).is_some_and(|u| u.ends_with("T09:00:00Z")));
     }
 
     #[test]
