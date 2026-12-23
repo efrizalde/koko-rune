@@ -322,6 +322,9 @@ struct Thread {
     /// Settled into Older/Settled (daemon `older_at`, or the
     /// palette Settle command before its RPC settles).
     settled: bool,
+    /// Snoozed (daemon `snoozed_until`/`snoozed_indefinitely`,
+    /// or the palette snooze before its RPC settles, #1490).
+    snoozed: bool,
     /// Owning machine (sidebar machine filter); `None` =
     /// local. Client-side federation tag from
     /// `daemon::ThreadRow`, never a wire field (v1 Thread
@@ -338,6 +341,9 @@ struct Project {
     archived: bool,
     /// Disclosure state (v1 project card collapse).
     collapsed: bool,
+    /// Settled disclosure open (#1509; settled threads hide
+    /// behind it in the Projects view).
+    settled_open: bool,
     /// Group of repositories (v1 group project).
     group: bool,
     /// Machines with a checkout here (sidebar machine
@@ -373,6 +379,7 @@ impl From<&SeedThread> for Thread {
             status: seed.status,
             unread: false,
             settled: false,
+            snoozed: false,
             machine_id: None,
         }
     }
@@ -636,6 +643,12 @@ fn send(s: &mut State) {
         return;
     }
     let thread_id = current_thread_id(s);
+    // A send into a running turn steers it (#1587); the
+    // daemon confirms with `message_steered`, which labels
+    // the bubble. Idle/new threads send normally.
+    let steer = !thread_id.is_empty()
+        && s.thread_at(s.selected)
+            .is_some_and(|th| th.status == Status::Running && th.id == thread_id);
     let req = daemon::SendRequest {
         thread_id: (!thread_id.is_empty()).then_some(thread_id),
         project_id: None,
@@ -665,6 +678,15 @@ fn send(s: &mut State) {
                 AttachState::Uploading | AttachState::Failed(_) => None,
             })
             .collect(),
+        steer,
+        message_id: format!(
+            "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
+            u32::try_from(daemon::now_unix()).unwrap_or(0),
+            u16::try_from(s.next_attach_key >> 16).unwrap_or(0),
+            u16::try_from(s.next_attach_key & 0xfff).unwrap_or(0),
+            u16::try_from(s.events_seen & 0xfff).unwrap_or(0),
+            u64::try_from(daemon::now_unix()).unwrap_or(0) << 16 | (s.next_attach_key & 0xffff),
+        ),
     };
     let Some(client) = &s.client else {
         s.send_error = Some("Not connected to kokod — message not sent.".to_owned());
@@ -1053,6 +1075,15 @@ struct State {
     slice: transcript::Slice,
     /// Turn whose user footer hover overlay paints.
     hover_turn: Option<usize>,
+    /// Running-turn checklist expanded (#1590).
+    checklist_open: bool,
+    /// Message ids the daemon confirmed steered into the
+    /// running turn (#1587 `message_steered` events); folded
+    /// onto turns by id/text across transcript refetches.
+    steered_ids: Vec<String>,
+    /// Reconnect shield scrim shown (300ms delay, #1549).
+    shield_shown: bool,
+    shield_since: Option<f64>,
     /// Daemon thread id the transcript belongs to.
     open_thread: String,
     /// Thread id to fetch via the client on the next poll.
@@ -1128,6 +1159,7 @@ impl Default for State {
                     threads: p.threads.iter().map(Thread::from).collect(),
                     archived: p.archived,
                     collapsed: false,
+                    settled_open: false,
                     group: false,
                     checkout_machines: Some(Vec::new()),
                 })
@@ -1144,6 +1176,10 @@ impl Default for State {
             transcript: Vec::new(),
             slice: transcript::Slice::Live,
             hover_turn: None,
+            checklist_open: false,
+            steered_ids: Vec::new(),
+            shield_shown: false,
+            shield_since: None,
             open_thread: String::new(),
             pending_open: None,
             draft: TextEdit::default(),
@@ -1332,10 +1368,33 @@ impl State {
             } => {
                 if thread_id == self.open_thread {
                     self.transcript = turns;
+                    for turn in &mut self.transcript {
+                        if self.steered_ids.contains(&turn.id) {
+                            turn.steered = true;
+                        }
+                    }
                     self.slice = transcript::Slice::Live;
                     self.hover_turn = None;
                     self.settings.requests_open = !requests.is_empty();
                     self.settings.requests = requests;
+                }
+            }
+            daemon::Event::Steered {
+                thread_id,
+                message_id,
+                text,
+            } => {
+                if thread_id == self.open_thread {
+                    if !message_id.is_empty() && !self.steered_ids.contains(&message_id) {
+                        self.steered_ids.push(message_id.clone());
+                    }
+                    for turn in &mut self.transcript {
+                        if (!message_id.is_empty() && turn.id == message_id)
+                            || (!text.is_empty() && turn.user == text)
+                        {
+                            turn.steered = true;
+                        }
+                    }
                 }
             }
             daemon::Event::SettingsDoc(doc) => self.settings.apply_doc(doc),
@@ -1534,17 +1593,36 @@ impl State {
             daemon::Event::Palette { call, result } => {
                 // A refused settle rolls the optimistic
                 // settled flag back; the notice names it.
-                if result.is_err()
-                    && let rest::PaletteCall::Settle { thread_id } = &*call
-                {
-                    for th in self
-                        .projects
-                        .iter_mut()
-                        .flat_map(|p| p.threads.iter_mut())
-                        .chain(self.recents.iter_mut())
-                    {
-                        if &th.id == thread_id {
-                            th.settled = false;
+                if result.is_err() {
+                    // Roll the optimistic flag back; the
+                    // notice names the failure.
+                    let (thread_id, settled, snoozed) = match &*call {
+                        rest::PaletteCall::Settle { thread_id } => {
+                            (Some(thread_id), Some(false), None)
+                        }
+                        rest::PaletteCall::Snooze { thread_id, .. } => {
+                            (Some(thread_id), None, Some(false))
+                        }
+                        rest::PaletteCall::Wake { thread_id } => {
+                            (Some(thread_id), None, Some(true))
+                        }
+                        _ => (None, None, None),
+                    };
+                    if let Some(thread_id) = thread_id {
+                        for th in self
+                            .projects
+                            .iter_mut()
+                            .flat_map(|p| p.threads.iter_mut())
+                            .chain(self.recents.iter_mut())
+                        {
+                            if &th.id == thread_id {
+                                if let Some(settled) = settled {
+                                    th.settled = settled;
+                                }
+                                if let Some(snoozed) = snoozed {
+                                    th.snoozed = snoozed;
+                                }
+                            }
                         }
                     }
                 }
@@ -1621,6 +1699,7 @@ impl State {
                 },
                 unread: kept.is_some_and(|(_, unread, _)| *unread),
                 settled: t.settled || kept.is_some_and(|(_, _, settled)| *settled),
+                snoozed: t.snoozed,
                 machine_id: t.machine_id.clone(),
             }
         };
@@ -1639,6 +1718,7 @@ impl State {
                     .collect(),
                 archived: lists.archived_projects.contains(&p.id),
                 collapsed: false,
+                settled_open: false,
                 group: false,
                 checkout_machines: p.checkout_machines.clone(),
             })
@@ -2349,13 +2429,70 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .child(label("No threads yet", 14.0, 400.0, t.dim(0.52))),
         );
     }
+    // Settled disclosure (#1509): settled threads hide
+    // behind a "Settled" row in the Projects view (the
+    // owed Older disclosure, with v1's new name). Filtering
+    // or a settled selection paints them inline.
+    let visible = |th: &Thread| {
+        projects::thread_visible(th.status, s.projects_ui.filter) && s.thread_on_machine(th)
+    };
+    let settled_count = p
+        .threads
+        .iter()
+        .filter(|th| th.settled && visible(th))
+        .count();
+    let settled_open = p.settled_open
+        || s.projects_ui.filtering()
+        || p.threads
+            .iter()
+            .enumerate()
+            .any(|(i, th)| th.settled && first_idx + i == s.selected);
     for (i, th) in p.threads.iter().enumerate() {
-        if !projects::thread_visible(th.status, s.projects_ui.filter) || !s.thread_on_machine(th) {
+        if !visible(th) || th.settled {
             continue;
         }
         block = block
             .child(thread_row(first_idx + i, th, 1.0, s, t))
             .child(el().h(2.0));
+    }
+    if settled_count > 0 && !s.projects_ui.filtering() {
+        block = block.child(
+            row()
+                .key(format!("settled-{pi}"))
+                .role("button")
+                .label("Settled")
+                .a11y_selected(settled_open)
+                .h(28.0)
+                .items_center()
+                .gap(4.0)
+                .pl(10.0)
+                .pr(8.0)
+                .radius(8.0)
+                .hover(t.wash(0.037))
+                .on_press(move |s: &mut State| {
+                    if let Some(p) = s.projects.get_mut(pi) {
+                        p.settled_open = !p.settled_open;
+                    }
+                })
+                .child(
+                    el().size(16.0, 16.0).center().child(
+                        icon(if settled_open { &CHEV_D } else { &CHEV_R }, 12.0)
+                            .color(t.pack(0x006C_B4EE)),
+                    ),
+                )
+                .child(label("Settled", 14.0, 400.0, t.dim(0.52)))
+                .child(label(&format!("{settled_count}"), 12.5, 400.0, t.dim(0.42))),
+        );
+    }
+    if settled_open {
+        for (i, th) in p.threads.iter().enumerate() {
+            if !visible(th) || !th.settled {
+                continue;
+            }
+            block = block
+                .child(thread_row(first_idx + i, th, 1.0, s, t))
+                .child(el().h(2.0));
+        }
     }
     if p.archived && !s.projects_ui.filtering() {
         block = block.child(
@@ -2757,57 +2894,86 @@ fn reconnect_button(t: Tokens) -> El {
         .child(label("Reconnect", 14.0, 500.0, t.text))
 }
 
-/// Floating connection banner pill over the content card (v1):
-/// spinner + "Reconnecting to {env}…" while an attempt is in
-/// flight; red dot + failure line + Reconnect while backing off.
-fn banner(s: &State, t: Tokens) -> Option<El> {
-    let daemon::Conn::Reconnecting { reason, .. } = &s.conn else {
-        return None;
+/// Reconnect shield (#1549, replaces the banner pill):
+/// full-window overlay under the titlebar (drag + window
+/// buttons still work) while reconnecting / a Reconnect is
+/// in flight / it failed — nothing under it takes a click.
+/// Centred card swaps in place: spinner + "Reconnecting to
+/// {machine}…" in flight, reason + Reconnect while backing
+/// off. The scrim/card paint after a 300ms delay
+/// (`shield_shown`, poll-driven); the click block is
+/// immediate. First-connection Welcome gets click-block
+/// only, no card.
+fn shield(s: &State, t: Tokens) -> Option<El> {
+    let reason = match &s.conn {
+        daemon::Conn::Reconnecting { reason, .. } => reason,
+        daemon::Conn::Connecting if s.rest.onboard.is_some() => {
+            return Some(
+                el().key("conn-shield")
+                    .w_full()
+                    .h_full()
+                    .on_press(|_: &mut State| {})
+                    .absolute(0.0, 46.0),
+            );
+        }
+        _ => return None,
     };
-    let pill = match reason {
-        None => row()
-            .key("conn-banner")
+    if !s.shield_shown {
+        return Some(
+            el().key("conn-shield")
+                .w_full()
+                .h_full()
+                .on_press(|_: &mut State| {})
+                .absolute(0.0, 46.0),
+        );
+    }
+    let card = match reason {
+        None => col()
+            .key("conn-shield-card")
             .role("status")
             .label("Reconnecting")
-            .h(36.0)
-            .px(14.0)
+            .w(340.0)
             .items_center()
-            .gap(8.0)
-            .radius(18.0)
+            .gap(12.0)
+            .padding(24.0)
+            .radius(16.0)
             .fill(t.composer)
             .border(1.0, t.wash(0.10))
-            .shadow(2.0, 12.0, Color::BLACK.alpha(0.08))
-            .child(spinner(s, t, 14.0))
+            .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+            .child(spinner(s, t, 20.0))
             .child(label(
                 &format!("Reconnecting to {}…", env_name(s)),
-                14.0,
-                400.0,
-                t.dim(0.9),
+                15.0,
+                500.0,
+                t.text,
             )),
-        Some(reason) => row()
-            .key("conn-banner")
+        Some(reason) => col()
+            .key("conn-shield-card")
             .role("status")
             .label(reason.clone())
-            .h(36.0)
-            .pl(14.0)
-            .pr(6.0)
+            .w(340.0)
             .items_center()
-            .gap(8.0)
-            .radius(18.0)
+            .gap(12.0)
+            .padding(24.0)
+            .radius(16.0)
             .fill(t.composer)
             .border(1.0, t.wash(0.10))
-            .shadow(2.0, 12.0, Color::BLACK.alpha(0.08))
-            .child(el().size(7.0, 7.0).radius(3.5).fill(t.red))
-            .child(label(reason, 14.0, 400.0, t.dim(0.9)).shrink().truncate())
+            .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+            .child(el().size(8.0, 8.0).radius(4.0).fill(t.red))
+            .child(label(reason, 14.0, 400.0, t.dim(0.85)).wrap())
             .child(reconnect_button(t)),
     };
     Some(
-        row()
-            .key("conn-banner-row")
+        col()
+            .key("conn-shield")
             .w_full()
+            .h_full()
             .center()
-            .absolute(0.0, 12.0)
-            .child(pill),
+            .items_center()
+            .fill(Color::BLACK.alpha(if t.dark { 0.45 } else { 0.28 }))
+            .on_press(|_: &mut State| {})
+            .child(card)
+            .absolute(0.0, 46.0),
     )
 }
 
@@ -3625,10 +3791,7 @@ fn content(s: &State, t: Tokens) -> El {
             .child(settings::requests_view(s, t))
             .child(el().h(2.0))
             .child(composer(s, t));
-        return match banner(s, t) {
-            Some(pill) => body.child(pill),
-            None => body,
-        };
+        return body;
     }
     if !s.transcript.is_empty() {
         let body = col()
@@ -3640,10 +3803,7 @@ fn content(s: &State, t: Tokens) -> El {
             .corners([0.0, 12.0, 12.0, 0.0])
             .border(0.6, t.card_edge)
             .child(transcript::view(s, t));
-        return match banner(s, t) {
-            Some(pill) => body.child(pill),
-            None => body,
-        };
+        return body;
     }
     // New chat (b482d8f draft refs): scope headline over the
     // composer, group sitting above centre; empty thread keeps
@@ -3689,10 +3849,7 @@ fn content(s: &State, t: Tokens) -> El {
             .child(el().grow(1.0))
             .child(composer(s, t));
     }
-    match banner(s, t) {
-        Some(pill) => body.child(pill),
-        None => body,
-    }
+    body
 }
 
 /// Inactive split pane (Split right): header press focuses
@@ -3863,6 +4020,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     }
     if let Some(notice) = notice_pill(s, t) {
         root = root.child(notice);
+    }
+    if let Some(shield) = shield(s, t) {
+        root = root.child(shield);
     }
     root
 }
@@ -4234,6 +4394,23 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         };
         changed = true;
     }
+    // Shield scrim delay (#1549): clicks block at once,
+    // the scrim/card paint 300ms into a reconnect.
+    if matches!(s.conn, daemon::Conn::Reconnecting { .. }) {
+        let since = *s.shield_since.get_or_insert(now);
+        let show = now - since >= 0.3;
+        if show != s.shield_shown {
+            s.shield_shown = show;
+            changed = true;
+        }
+        if !show {
+            tx.request_poll();
+        }
+    } else if s.shield_since.is_some() || s.shield_shown {
+        s.shield_since = None;
+        s.shield_shown = false;
+        changed = true;
+    }
     let spinning = matches!(s.conn, daemon::Conn::Connecting)
         || matches!(s.conn, daemon::Conn::Reconnecting { reason: None, .. });
     if spinning {
@@ -4299,6 +4476,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             status: *status,
             unread: false,
             settled: false,
+            snoozed: false,
             machine_id: None,
         })
         .collect();
@@ -4575,6 +4753,30 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
     }
 }
 
+/// Seeded running-turn scenes (#1590 checklist, #1587
+/// steered, #1549 shield over the transcript).
+fn seed_running(s: &mut State, mode: Mode, kind: u8) {
+    seed_transcript(s, mode, transcript::Slice::Live);
+    s.selected = 5;
+    match kind {
+        0 => s.transcript = transcript::seed_checklist(),
+        1 => {
+            s.transcript = transcript::seed_checklist();
+            s.checklist_open = true;
+        }
+        2 => s.transcript = transcript::seed_steered(),
+        _ => {
+            s.conn = daemon::Conn::Reconnecting {
+                delay_ms: 0,
+                reason: None,
+            };
+            s.show_spinner = true;
+            s.spinner_angle = 0.8;
+            s.shield_shown = true;
+        }
+    }
+}
+
 /// Seeded requests scene: three-card queue over the composer.
 fn seed_requests(s: &mut State, mode: Mode) {
     s.mode = mode;
@@ -4638,6 +4840,7 @@ fn main() {
                 };
                 s.show_spinner = true;
                 s.spinner_angle = 0.8;
+                s.shield_shown = true;
             }),
             ("transcript", |s: &mut State| {
                 seed_transcript(s, Mode::Light, transcript::Slice::Tail)
@@ -4816,6 +5019,27 @@ fn main() {
             }),
             ("dialog-rename", |s: &mut State| {
                 seed_rest(s, Mode::Light, 9);
+            }),
+            ("transcript-checklist", |s: &mut State| {
+                seed_running(s, Mode::Light, 0)
+            }),
+            ("transcript-checklist-dark", |s: &mut State| {
+                seed_running(s, Mode::Dark, 0);
+            }),
+            ("transcript-checklist-open", |s: &mut State| {
+                seed_running(s, Mode::Light, 1)
+            }),
+            ("transcript-steered", |s: &mut State| {
+                seed_running(s, Mode::Light, 2)
+            }),
+            ("transcript-steered-dark", |s: &mut State| {
+                seed_running(s, Mode::Dark, 2);
+            }),
+            ("reconnect-shield", |s: &mut State| {
+                seed_running(s, Mode::Light, 3)
+            }),
+            ("reconnect-shield-dark", |s: &mut State| {
+                seed_running(s, Mode::Dark, 3);
             }),
         ],
         setup: Some(setup),
@@ -5264,6 +5488,7 @@ mod tests {
                     pending: false,
                     running: false,
                     settled: false,
+                    snoozed: false,
                     archived: false,
                     child: false,
                     machine_id: Some("m-studio".to_owned()),
@@ -5277,6 +5502,7 @@ mod tests {
                     pending: false,
                     running: false,
                     settled: false,
+                    snoozed: false,
                     archived: false,
                     child: false,
                     machine_id: None,
@@ -5290,6 +5516,7 @@ mod tests {
                     pending: false,
                     running: false,
                     settled: false,
+                    snoozed: false,
                     archived: false,
                     child: true,
                     machine_id: None,
@@ -5359,7 +5586,7 @@ mod tests {
         };
         let mut rt = Runtime::new(connected, view, (1280.0, 820.0), env);
         rt.frame(0.0);
-        assert!(rt.find("conn-banner").is_none(), "seeded scene unchanged");
+        assert!(rt.find("conn-shield").is_none(), "seeded scene unchanged");
         assert!(rt.find("conn-unavailable").is_none());
         assert!(rt.find("conn-connecting").is_none());
         // Sidebar geometry: rail 52 + sidebar 256 => content starts 308.
@@ -5377,22 +5604,30 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("conn-connecting").is_some());
         assert!(rt.find("machine-dot").is_some());
-        // Reconnecting keeps content under the floating pill,
-        // centred over the content card (x 308..1272).
+        // Reconnecting: the shield (#1549) covers the window
+        // under the titlebar, centred card, and nothing under
+        // it takes a click (sidebar row press is swallowed).
         let reconnecting = State {
             conn: daemon::Conn::Reconnecting {
                 delay_ms: 0,
                 reason: None,
             },
             show_spinner: true,
+            shield_shown: true,
             ..State::default()
         };
         let mut rt = Runtime::new(reconnecting, view, (1280.0, 820.0), env);
         rt.frame(0.0);
-        let (bx, by) = rt.find("conn-banner").expect("banner pill");
-        assert!((bx - 790.0).abs() < 40.0, "pill centred on content: {bx}");
-        assert!(by < 140.0, "pill floats at content top: {by}");
-        assert!(rt.find("composer").is_some(), "content kept under pill");
+        let (bx, by) = rt.find("conn-shield-card").expect("shield card");
+        assert!((bx - 640.0).abs() < 40.0, "card centred: {bx}");
+        assert!(by > 300.0, "card centred vertically: {by}");
+        assert!(rt.find("composer").is_some(), "content kept under shield");
+        let before = rt.state.selected;
+        let (x, y) = rt.find("thread-4").expect("thread row under shield");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected, before, "shield blocks clicks");
         // Unavailable phase with a working Reconnect button.
         let unavailable = State {
             conn: daemon::Conn::Unavailable {

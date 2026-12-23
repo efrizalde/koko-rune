@@ -128,6 +128,9 @@ pub struct ThreadRow {
     pub running: bool,
     /// Settled into Older (`older_at` present).
     pub settled: bool,
+    /// Snoozed now (`snoozed_indefinitely`, or a future
+    /// `snoozed_until`; #1490).
+    pub snoozed: bool,
     /// Archived threads hide from the list.
     pub archived: bool,
     /// Subagent/delegated child: hidden from top-level lists.
@@ -236,6 +239,11 @@ pub struct SendRequest {
     pub text: String,
     /// Ready uploaded attachments, chip order.
     pub attachments: Vec<AttachmentPart>,
+    /// Steer into the running turn (`threads.steer`, #1587)
+    /// instead of `threads.send`; only with a thread id.
+    pub steer: bool,
+    /// Client message id (`threads.steer` requires one).
+    pub message_id: String,
 }
 
 /// A settled send.
@@ -349,6 +357,16 @@ pub enum Event {
     ProvidersFailed(String),
     /// A send settled: delivered, or the daemon's error line.
     SendSettled(Result<SendOutcome, String>),
+    /// The agent accepted a message into the running turn
+    /// (`message_steered`, #1587): label that user bubble.
+    Steered {
+        /// Thread the steer landed in.
+        thread_id: String,
+        /// Steered message id.
+        message_id: String,
+        /// Steered text (matches the bubble before ids fold).
+        text: String,
+    },
     /// An upload settled, naming its chip key.
     UploadSettled {
         /// Chip key from the request.
@@ -970,6 +988,21 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
             "threads.update",
             json!({ "thread_id": thread_id, "settle": true }),
         ),
+        PaletteCall::Snooze { thread_id, until } => (
+            "threads.update",
+            match until {
+                Some(until) => json!({ "thread_id": thread_id, "snoozed_until": until }),
+                None => json!({ "thread_id": thread_id, "snooze_indefinitely": true }),
+            },
+        ),
+        PaletteCall::Wake { thread_id } => (
+            "threads.update",
+            json!({
+                "thread_id": thread_id,
+                "snoozed_until": Value::Null,
+                "snooze_indefinitely": false,
+            }),
+        ),
         PaletteCall::CreateSpace { name } => ("spaces.create", json!({ "name": name })),
         PaletteCall::ListSpaces => ("spaces.list", json!({})),
     }
@@ -993,7 +1026,9 @@ fn parse_space(value: &Value) -> Option<Space> {
 /// `{spaces: [...]}` sorted by daemon position when given.
 fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<Vec<Space>, String> {
     match call {
-        PaletteCall::Settle { .. } => Ok(Vec::new()),
+        PaletteCall::Settle { .. } | PaletteCall::Snooze { .. } | PaletteCall::Wake { .. } => {
+            Ok(Vec::new())
+        }
         PaletteCall::CreateSpace { .. } => {
             let space = parse_space(value)
                 .or_else(|| value.get("space").and_then(parse_space))
@@ -1020,6 +1055,47 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<Vec<Space>,
             Ok(spaces.into_iter().map(|(_, space)| space).collect())
         }
     }
+}
+
+/// Unix seconds now (0 before the epoch, never panics).
+#[must_use]
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// RFC3339 UTC stamp for a unix second (snooze deadlines,
+/// #1490; civil-from-days, no chrono dependency).
+#[must_use]
+pub fn rfc3339_utc(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// True when an RFC3339 stamp is still ahead of now.
+/// Same-format UTC stamps compare lexically; an offset
+/// stamp is taken at face value (daemon writes UTC).
+fn is_future_rfc3339(stamp: &str) -> bool {
+    let stamp = stamp.trim();
+    !stamp.is_empty() && stamp > rfc3339_utc(now_unix()).as_str()
 }
 
 /// Decodes `projects.list` + `threads.list` results, skipping
@@ -1058,6 +1134,11 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                     pending: str_field(row, "status").trim() == "awaiting-approval",
                     running: str_field(row, "status").trim() == "running",
                     settled: !str_field(row, "older_at").trim().is_empty(),
+                    snoozed: row
+                        .get("snoozed_indefinitely")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || is_future_rfc3339(str_field(row, "snoozed_until")),
                     archived: str_field(row, "status").trim() == "archived",
                     child: row.get("subagent").is_some_and(|v| !v.is_null())
                         || row.get("delegation").is_some_and(|v| !v.is_null()),
@@ -1214,6 +1295,16 @@ fn message_parts(req: &SendRequest) -> Value {
 fn send_call(req: &SendRequest) -> (&'static str, Value) {
     let message = message_parts(req);
     if let Some(thread_id) = &req.thread_id {
+        if req.steer {
+            return (
+                "threads.steer",
+                json!({
+                    "id": req.message_id,
+                    "thread_id": thread_id,
+                    "message": message,
+                }),
+            );
+        }
         return (
             "threads.send",
             json!({ "thread_id": thread_id, "message": message }),
@@ -1532,6 +1623,26 @@ impl Client<'_> {
                 }
                 if self.open_thread.as_deref() == event.get("thread_id").and_then(Value::as_str) {
                     self.transcript_dirty = true;
+                }
+                if kind == "message_steered"
+                    && let Some(thread_id) = event.get("thread_id").and_then(Value::as_str)
+                {
+                    let text = event
+                        .pointer("/message/parts")
+                        .and_then(Value::as_array)
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    self.post(Event::Steered {
+                        thread_id: thread_id.to_owned(),
+                        message_id: str_field(event, "message_id").to_owned(),
+                        text,
+                    })?;
                 }
                 if matches!(
                     kind.as_str(),
@@ -2026,7 +2137,12 @@ impl Client<'_> {
         let answered = self.call_rpc(method, params);
         self.palette_in_flight = None;
         let result = answered?.and_then(|value| parse_palette_result(&call, &value));
-        if result.is_ok() && matches!(call, PaletteCall::Settle { .. }) {
+        if result.is_ok()
+            && matches!(
+                call,
+                PaletteCall::Settle { .. } | PaletteCall::Snooze { .. } | PaletteCall::Wake { .. }
+            )
+        {
             // The settled thread's `older_at` lands with the
             // next list refresh.
             self.lists_dirty = true;
@@ -3136,6 +3252,8 @@ mod tests {
                 media_type: "image/png".to_owned(),
                 size: 3,
             }],
+            steer: false,
+            message_id: String::new(),
         };
         let (method, params) = send_call(&req);
         assert_eq!(method, "threads.send");
@@ -4187,6 +4305,8 @@ mod tests {
                     media_type: "image/png".to_owned(),
                     size: 3,
                 }],
+                steer: false,
+                message_id: String::new(),
             })))
             .unwrap();
         let Event::SendSettled(created) = next(&handle) else {
@@ -4210,6 +4330,8 @@ mod tests {
                 permission_mode: None,
                 text: "again".to_owned(),
                 attachments: Vec::new(),
+                steer: false,
+                message_id: String::new(),
             })))
             .unwrap();
         let Event::SendSettled(busy) = next(&handle) else {
@@ -4323,6 +4445,8 @@ mod tests {
                 permission_mode: None,
                 text: "drop me".to_owned(),
                 attachments: Vec::new(),
+                steer: false,
+                message_id: String::new(),
             })))
             .unwrap();
         let Event::SendSettled(lost) = next(&handle) else {
