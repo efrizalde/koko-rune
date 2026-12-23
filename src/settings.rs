@@ -7732,6 +7732,7 @@ fn sheet_text(
     key: &str,
     label_text: &str,
     placeholder: &str,
+    secret: crate::edit_menu::Masked,
     t: Tokens,
 ) -> El {
     let edit = s
@@ -7743,6 +7744,15 @@ fn sheet_text(
     // Leak-free slot borrow: the edit shown is a clone for
     // paint; on_edit returns the live slot by index. The
     // pool is sized when the sheet opens / rows are added.
+    // A value marked Secret paints masked and never cuts
+    // or copies (v1 948c8db masked-field rule; Rune
+    // `El::secure` also drops selection/undo/IME and
+    // redacts accessibility text). Unchecking Secret
+    // reveals it again, as v1's `secure: !revealed`.
+    let mut input = text_input(&edit, font(13.0, 400.0).mono());
+    if secret == crate::edit_menu::Masked::Yes {
+        input = input.secure();
+    }
     row()
         .w_full()
         .h(32.0)
@@ -7752,7 +7762,7 @@ fn sheet_text(
         .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
         .border(1.0, t.wash(0.09))
         .child(
-            text_input(&edit, font(13.0, 400.0).mono())
+            input
                 .single_line()
                 .key(key.to_owned())
                 .label(label_text.to_owned())
@@ -7837,7 +7847,15 @@ fn tools_sheet(s: &State, t: Tokens) -> Option<El> {
     body = body.child(sheet_field(
         "Name",
         "Agents see its tools as name__tool.",
-        sheet_text(s, 0, "tools-form-name", "Server name", "github", t),
+        sheet_text(
+            s,
+            0,
+            "tools-form-name",
+            "Server name",
+            "github",
+            crate::edit_menu::Masked::No,
+            t,
+        ),
         t,
     ));
     body = body.child(seg_row(
@@ -7859,19 +7877,35 @@ fn tools_sheet(s: &State, t: Tokens) -> Option<El> {
         body = body.child(sheet_field(
             "Command",
             "A program on this computer’s PATH, or its full path. ${NAME} reads Koko’s environment.",
-            sheet_text(s, 1, "tools-form-command", "Command", "npx", t),
+            sheet_text(s, 1, "tools-form-command", "Command", "npx", crate::edit_menu::Masked::No, t),
             t,
         ));
         body = body.child(sheet_field(
             "Arguments",
             "One per line.",
-            sheet_text(s, 2, "tools-form-args", "Arguments", "-y", t),
+            sheet_text(
+                s,
+                2,
+                "tools-form-args",
+                "Arguments",
+                "-y",
+                crate::edit_menu::Masked::No,
+                t,
+            ),
             t,
         ));
         body = body.child(sheet_field(
             "Working folder",
             "Optional. A full path.",
-            sheet_text(s, 3, "tools-form-cwd", "Working folder", "", t),
+            sheet_text(
+                s,
+                3,
+                "tools-form-cwd",
+                "Working folder",
+                "",
+                crate::edit_menu::Masked::No,
+                t,
+            ),
             t,
         ));
         body = body.child(sheet_field(
@@ -7915,6 +7949,7 @@ fn tools_sheet(s: &State, t: Tokens) -> Option<El> {
                 "tools-form-url",
                 "Address",
                 "https://example.com/mcp",
+                crate::edit_menu::Masked::No,
                 t,
             ),
             t,
@@ -7952,6 +7987,7 @@ fn tools_sheet(s: &State, t: Tokens) -> Option<El> {
                     } else {
                         "Authorization"
                     },
+                    crate::edit_menu::Masked::No,
                     t,
                 )))
                 .child(el().w(168.0).child(sheet_text(
@@ -7960,6 +7996,7 @@ fn tools_sheet(s: &State, t: Tokens) -> Option<El> {
                     &format!("tools-form-value-{i}"),
                     "Value",
                     &placeholder,
+                    (*secret).into(),
                     t,
                 )))
                 .child(sheet_check(

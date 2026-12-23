@@ -41,6 +41,7 @@ mod bundle;
 mod daemon;
 mod dock;
 mod dock_rpc;
+mod edit_menu;
 mod features;
 mod file_icons;
 mod machines_rpc;
@@ -1304,6 +1305,9 @@ struct State {
     /// Lane-C features (src/features.rs): /btw cards, goal,
     /// usage page, migrate dialog.
     features: features::Features,
+    /// Open in-window field edit menu (src/edit_menu.rs);
+    /// only platforms without a native popup menu fill it.
+    edit_menu: Option<edit_menu::OpenMenu>,
 }
 
 impl Default for State {
@@ -1372,6 +1376,7 @@ impl Default for State {
             settings: settings::Settings::default(),
             rest: rest::Rest::default(),
             features: features::Features::default(),
+            edit_menu: None,
         }
     }
 }
@@ -5704,6 +5709,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(shield) = shield(s, t) {
         root = root.child(shield);
     }
+    if let Some(menu) = edit_menu::overlay(s, t) {
+        root = root.child(menu);
+    }
     root
 }
 
@@ -6887,6 +6895,14 @@ fn main() {
         ..AppSpec::new("Koko Rune", (1280.0, 820.0), State::default, view)
     })
     .font_smoothing(FontSmoothing::Hinted)
+    // Right-click edit menu (v1 948c8db): native on
+    // macOS/Windows; platforms without a native popup menu
+    // (Linux) deliver the request here for the in-window
+    // fallback in src/edit_menu.rs.
+    .on_field_menu(|s: &mut State, req: rune::FieldMenuRequest, _tx: &mut Tx| {
+        let masked = edit_menu::masked_field(s, req.field_key());
+        s.edit_menu = Some(edit_menu::OpenMenu::from_request(&req, masked));
+    })
     .run();
 }
 
