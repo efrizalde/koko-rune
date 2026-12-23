@@ -548,6 +548,23 @@ pub struct Settings {
     pub keep_awake_while_working: bool,
     /// Generic switch rows on the remaining panes, by table index.
     pub extra: Vec<bool>,
+    // Machines (v1 settings/Machines.tsx "Your network")
+    /// Sidebar machine filter (v1 nav `machineFilter`):
+    /// `None` = all machines. The filter core is
+    /// `crate::machines_rpc::{active_filter_id, filter_label,
+    /// thread_visible, project_visible}`; the sidebar menu
+    /// (rest) and thread/project lists (main/projects) are
+    /// the remaining wiring.
+    pub machine_filter: Option<String>,
+    /// `settings.network.keep_reachable` from the daemon
+    /// document; `None` where the document does not report
+    /// it (older daemon: the row stays hidden, v1
+    /// `reachableRow` null).
+    pub keep_reachable: Option<bool>,
+    /// `settings.network.keep_network_data` (v1: on unless
+    /// explicitly off); `None` where the document has no
+    /// network section (the row stays hidden).
+    pub keep_network_data: Option<bool>,
     pub schedules: Vec<ScheduleRow>,
     pub open_schedule: Option<usize>,
     pub account_sel: usize,
@@ -600,6 +617,9 @@ impl Default for Settings {
             save_power_on_battery: false,
             keep_awake_while_working: true,
             extra: (0..24).map(|i| i != 9).collect(), // 9: daemon auto-update off
+            machine_filter: None,
+            keep_reachable: None,
+            keep_network_data: None,
             schedules: seed_schedules(),
             open_schedule: None,
             account_sel: 0,
@@ -659,6 +679,17 @@ impl Settings {
             && let Some(i) = PERMISSION_WIRE.iter().position(|m| *m == mode)
         {
             self.default_permission = i;
+        }
+        // Machines "Your network" rows (v1 Machines.tsx):
+        // keep-reachable only where the daemon reports it,
+        // keep-network-data on unless explicitly off, both
+        // hidden without a network section.
+        if let Some(network) = doc.get("network").filter(|n| n.is_object()) {
+            self.keep_reachable = network
+                .get("keep_reachable")
+                .and_then(serde_json::Value::as_bool);
+            self.keep_network_data =
+                Some(network.get("keep_network_data") != Some(&serde_json::Value::Bool(false)));
         }
         if let Some(n) = doc
             .pointer("/orchestration/max_active_children")
@@ -743,6 +774,16 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
                     key.to_owned(),
                     serde_json::Value::String(PERMISSION_WIRE[i].to_owned()),
                 );
+            }
+        }
+        "network.keep_network_data" => {
+            // v1 updateSettings({network: {...network,
+            // keep_network_data}}): nested, siblings kept.
+            if let Some(network) = obj
+                .get_mut("network")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                network.insert("keep_network_data".to_owned(), boolean(value));
             }
         }
         "max_active_children" => {
@@ -2323,6 +2364,94 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
     }
 }
 
+/// Settings > Machines: the network card + member list
+/// (`crate::rest::machines_pane`), then v1's "Your network"
+/// depth rows that have a daemon call behind them —
+/// keep-reachable (`network.keep_reachable.set`, answers
+/// fresh status) and keep-network-data (whole-document
+/// `settings.update`, v1 `updateSettings`). Painted only
+/// once a live status has landed and the settings document
+/// reports the rows, so the seeded missing-Tailscale card
+/// (the parity ref) is unchanged. Doctor/outbox/SSH-add
+/// stay owed: their answers are not a status, so they need
+/// a new outcome arm in rest's fold (docs/machines-rpc.md).
+fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
+    let mut sections = crate::rest::machines_pane(s, t);
+    let st = &s.settings;
+    if !s.rest.machines_live || (st.keep_reachable.is_none() && st.keep_network_data.is_none()) {
+        return sections;
+    }
+    let mut rows = Vec::new();
+    if let Some(on) = st.keep_reachable {
+        rows.push(setting_row(
+            "Keep this machine reachable when Koko is closed",
+            if on {
+                "Koko starts in the background when you sign in, so your other machines reach this one with the app closed."
+            } else {
+                "Your other machines reach this one only while Koko is open."
+            },
+            switch(
+                "machines-keep-reachable",
+                on.into(),
+                t,
+                move |s: &mut State| {
+                    let next = !on;
+                    // Single-flight: a dropped press (another
+                    // mutation flying) leaves the switch as
+                    // the daemon last reported it.
+                    if s.rest.queue_machine(
+                        crate::machines_rpc::MachineAction::SetKeepReachable(next),
+                    ) {
+                        s.settings.keep_reachable = Some(next);
+                    }
+                },
+            ),
+            t,
+        ));
+    }
+    if let Some(on) = st.keep_network_data {
+        rows.push(setting_row(
+            "Keep network data",
+            "Keep cached project and thread lists from your other machines on this computer.",
+            switch(
+                "machines-keep-network-data",
+                on.into(),
+                t,
+                move |s: &mut State| {
+                    let next = !on;
+                    s.settings.keep_network_data = Some(next);
+                    s.settings.patch(
+                        "network.keep_network_data",
+                        if next { "true" } else { "false" },
+                    );
+                },
+            ),
+            t,
+        ));
+    }
+    // Filter trigger label as the section accessory when
+    // several machines exist (v1 MachineFilter label; the
+    // chosen filter itself is set from the sidebar menu).
+    let accessory = if s.rest.machines.len() > 1 {
+        let rows: Vec<(&str, &str)> = s
+            .rest
+            .machines
+            .iter()
+            .map(|m| (m.id.as_str(), m.name.as_str()))
+            .collect();
+        Some(label(
+            &crate::machines_rpc::filter_label(&rows, st.machine_filter.as_deref()),
+            13.0,
+            400.0,
+            t.dim(0.62),
+        ))
+    } else {
+        None
+    };
+    sections.push(section_trailing("Your network", accessory, rows, t));
+    sections
+}
+
 fn pane(s: &State, t: Tokens) -> Vec<El> {
     match TABS[s.settings.tab.min(TABS.len() - 1)].id {
         "general" => general_pane(s, t),
@@ -2331,7 +2460,7 @@ fn pane(s: &State, t: Tokens) -> Vec<El> {
         "keyboard" => keyboard_pane(s, t),
         "agents" => agents_pane(s, t),
         "accounts" => accounts_pane(s, t),
-        "machines" => crate::rest::machines_pane(s, t),
+        "machines" => machines_sections(s, t),
         id => generic_pane(s, t, id),
     }
 }
@@ -3083,6 +3212,39 @@ mod tests {
     fn machines_tab_index_points_at_machines() {
         assert_eq!(TABS[MACHINES_TAB].id, "machines");
         assert_eq!(TABS[MACHINES_TAB].group, "System");
+    }
+
+    #[test]
+    fn machines_network_rows_come_from_the_document() {
+        let mut st = Settings::default();
+        // No network section: both rows hidden (v1).
+        st.apply_doc(serde_json::json!({"notifications": true}));
+        assert_eq!(st.keep_reachable, None);
+        assert_eq!(st.keep_network_data, None);
+        // Network section without keep_reachable (older
+        // daemon): that row hidden, keep-network-data on
+        // unless explicitly off (v1 !== false).
+        st.apply_doc(serde_json::json!({"network": {"enabled": true, "port": 4174}}));
+        assert_eq!(st.keep_reachable, None);
+        assert_eq!(st.keep_network_data, Some(true));
+        st.apply_doc(serde_json::json!({"network": {
+            "enabled": true, "keep_reachable": true, "keep_network_data": false,
+        }}));
+        assert_eq!(st.keep_reachable, Some(true));
+        assert_eq!(st.keep_network_data, Some(false));
+        // Toggling keep-network-data patches the nested
+        // field, siblings kept, and queues settings.update.
+        st.patch("network.keep_network_data", "true");
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(
+            doc.pointer("/network/keep_network_data"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            doc.pointer("/network/keep_reachable"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(st.outbox.last(), Some(&Out::SettingsDoc));
     }
 
     #[test]

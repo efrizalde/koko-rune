@@ -121,6 +121,11 @@ pub enum MachineAction {
     },
     /// `network.code.create`: show a code for this machine.
     ShowCode,
+    /// `network.keep_reachable.set`: start the daemon at
+    /// login while in a network (v1 Machines "Keep this
+    /// machine reachable when Koko is closed"); answers the
+    /// fresh status, like every other mutation.
+    SetKeepReachable(bool),
 }
 
 impl MachineAction {
@@ -136,6 +141,7 @@ impl MachineAction {
             Self::MergeFound { .. } => "network.merge",
             Self::Pause { .. } => "network.pause",
             Self::ShowCode => "network.code.create",
+            Self::SetKeepReachable(_) => "network.keep_reachable.set",
         }
     }
 
@@ -159,6 +165,7 @@ impl MachineAction {
             Self::AddFound { found_id } | Self::MergeFound { found_id } => {
                 json!({ "found_id": found_id })
             }
+            Self::SetKeepReachable(enabled) => json!({ "enabled": enabled }),
         }
     }
 
@@ -359,6 +366,81 @@ pub fn parse_outcome(action: &MachineAction, result: &Value) -> Result<MachineOu
     }
 }
 
+/// The machine the sidebar filter names, or `None` for all
+/// (v1 `activeMachineFilter`, sidebar/MachineFilter.tsx): a
+/// machine that is gone counts as all, and a lone machine
+/// has no filter at all (the row is a Settings shortcut).
+pub fn active_filter_id<'a>(machine_ids: &[&'a str], chosen: Option<&str>) -> Option<&'a str> {
+    let chosen = chosen?;
+    if machine_ids.len() < 2 {
+        return None;
+    }
+    machine_ids.iter().copied().find(|id| *id == chosen)
+}
+
+/// Sidebar trigger label for the filter (v1 MachineFilter):
+/// the chosen machine's name, else "All machines".
+pub fn filter_label(machines: &[(&str, &str)], chosen: Option<&str>) -> String {
+    let ids: Vec<&str> = machines.iter().map(|(id, _)| *id).collect();
+    match active_filter_id(&ids, chosen) {
+        Some(active) => machines
+            .iter()
+            .find(|(id, _)| *id == active)
+            .map_or_else(|| "All machines".to_owned(), |(_, name)| (*name).to_owned()),
+        None => "All machines".to_owned(),
+    }
+}
+
+/// Whether a thread stays in the sidebar under the filter
+/// (v1 `filterByMachine`): its owner is its `machineId`, or
+/// the local machine when it carries none. No active filter
+/// keeps everything.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "sidebar list wiring is rest/main-owned; docs/machines-rpc.md owed"
+    )
+)]
+pub fn thread_visible(
+    active: Option<&str>,
+    thread_machine: Option<&str>,
+    local: Option<&str>,
+) -> bool {
+    match active {
+        None => true,
+        Some(active) => thread_machine.or(local) == Some(active),
+    }
+}
+
+/// Whether a project stays in the sidebar under the filter
+/// (v1 `filterByMachine`): free chat (`checkout_machines`
+/// `None`) always; a project with known checkouts stays
+/// where it has one; a project with none recorded stays
+/// only on the local machine. No active filter keeps
+/// everything.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "sidebar list wiring is rest/main-owned; docs/machines-rpc.md owed"
+    )
+)]
+pub fn project_visible(
+    active: Option<&str>,
+    checkout_machines: Option<&[String]>,
+    local: Option<&str>,
+) -> bool {
+    match active {
+        None => true,
+        Some(active) => match checkout_machines {
+            None => true,
+            Some([]) => Some(active) == local,
+            Some(machines) => machines.iter().any(|id| id == active),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +519,90 @@ mod tests {
         assert_eq!(MachineAction::ShowCode.method(), "network.code.create");
         assert!(!MachineAction::Refresh.is_mutation());
         assert!(MachineAction::ShowCode.is_mutation());
+        assert_eq!(
+            MachineAction::SetKeepReachable(true).method(),
+            "network.keep_reachable.set"
+        );
+        assert_eq!(
+            MachineAction::SetKeepReachable(false).params(),
+            json!({"enabled": false})
+        );
+        assert!(MachineAction::SetKeepReachable(true).is_mutation());
+        // It answers the fresh status (v1 types map), so the
+        // status fold settles it like every other mutation.
+        let outcome = parse_outcome(
+            &MachineAction::SetKeepReachable(true),
+            &json!({"enabled": true, "members": [
+                {"machine_id": "m-self", "name": "Desk", "is_self": true},
+            ]}),
+        )
+        .unwrap();
+        assert!(matches!(outcome, MachineOutcome::Status(_)));
+    }
+
+    /// Ported from v1 `sidebar/machineFilter.test.ts`
+    /// (b482d8f): same projects/threads/machinesOf fixture.
+    #[test]
+    fn filter_matches_v1_machine_filter_cases() {
+        // projects: both=[mac,vps], only-vps=[vps],
+        // only-mac=[mac], free=free chat.
+        let projects: [(&str, Option<Vec<String>>); 4] = [
+            ("both", Some(vec!["mac".into(), "vps".into()])),
+            ("only-vps", Some(vec!["vps".into()])),
+            ("only-mac", Some(vec!["mac".into()])),
+            ("free", None),
+        ];
+        // threads: a=local (no machineId), b=vps, c=sat.
+        let threads: [(&str, Option<&str>); 3] =
+            [("a", None), ("b", Some("vps")), ("c", Some("sat"))];
+        let visible = |active: Option<&str>| {
+            (
+                projects
+                    .iter()
+                    .filter(|(_, checkouts)| {
+                        project_visible(active, checkouts.as_deref(), Some("mac"))
+                    })
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>(),
+                threads
+                    .iter()
+                    .filter(|(_, machine)| thread_visible(active, *machine, Some("mac")))
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // No filter keeps everything.
+        assert_eq!(
+            visible(None),
+            (
+                vec!["both", "only-vps", "only-mac", "free"],
+                vec!["a", "b", "c"]
+            )
+        );
+        // One machine: its threads, the projects it has a
+        // checkout of, and free chat.
+        assert_eq!(
+            visible(Some("vps")),
+            (vec!["both", "only-vps", "free"], vec!["b"])
+        );
+        assert_eq!(
+            visible(Some("mac")),
+            (vec!["both", "only-mac", "free"], vec!["a"])
+        );
+        // A project with no recorded checkout is local-only.
+        assert!(project_visible(Some("mac"), Some(&[]), Some("mac")));
+        assert!(!project_visible(Some("vps"), Some(&[]), Some("mac")));
+        // A machine that is gone is treated as no filter by
+        // the header; a lone machine has no filter either.
+        assert_eq!(active_filter_id(&["mac", "vps"], Some("nobody")), None);
+        assert_eq!(active_filter_id(&["mac", "vps"], Some("vps")), Some("vps"));
+        assert_eq!(active_filter_id(&["mac"], Some("mac")), None);
+        assert_eq!(active_filter_id(&["mac", "vps"], None), None);
+        // Trigger label follows the active filter.
+        let rows = [("mac", "Desk"), ("vps", "Build server")];
+        assert_eq!(filter_label(&rows, Some("vps")), "Build server");
+        assert_eq!(filter_label(&rows, Some("nobody")), "All machines");
+        assert_eq!(filter_label(&rows, None), "All machines");
     }
 
     #[test]
