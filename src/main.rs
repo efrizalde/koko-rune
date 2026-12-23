@@ -2566,7 +2566,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         Status::Pinned | Status::Idle if th.unread => {
             icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 }))
         }
-        Status::Pinned => icon(&PIN, 13.0).color(t.pack(0x00F4_B4C9)),
+        Status::Pinned => icon(&PIN, 13.0).color(t.dim(0.34)),
         Status::Idle => el().size(0.0, 0.0),
     };
     let mut row_ = row()

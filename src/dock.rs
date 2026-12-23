@@ -2239,7 +2239,7 @@ fn add_menu(dock: &Dock, t: Tokens) -> El {
                 .child(icon(panel.icon(), 16.0).color(t.dim(0.62)))
                 .child(label(&panel.label(dock), 13.0, 400.0, t.text).grow(1.0))
                 .child(if open {
-                    label("Open", 12.0, 400.0, t.dim(0.45))
+                    label("Open", 12.0, 400.0, t.dim(0.34))
                 } else {
                     el().size(0.0, 0.0)
                 }),
@@ -2539,10 +2539,10 @@ fn change_row(path: &str, additions: u64, deletions: u64, generated: On, t: Toke
         })
         .child(label(name, 13.0, 400.0, t.text).shrink().truncate());
     if !folder.is_empty() {
-        row_ = row_.child(label(folder, 12.0, 400.0, t.dim(0.45)).shrink().truncate());
+        row_ = row_.child(label(folder, 12.0, 400.0, t.dim(0.34)).shrink().truncate());
     }
     if generated {
-        row_ = row_.child(label("generated", 11.0, 400.0, t.dim(0.45)));
+        row_ = row_.child(label("generated", 11.0, 400.0, t.dim(0.34)));
     }
     row_ = row_.child(el().grow(1.0));
     if additions > 0 {
@@ -2656,7 +2656,7 @@ fn commit_row(
                 .px(6.0)
                 .radius(8.0)
                 .fill(chip_fill)
-                .child(label(reference, 10.0, 400.0, t.dim(0.45))),
+                .child(label(reference, 10.0, 400.0, t.dim(0.34))),
         );
     }
     if refs.len() > 2 {
@@ -2718,7 +2718,7 @@ fn commit_row(
                 .mt(1.0)
                 .gap(6.0)
                 .child(title)
-                .child(label(meta, 11.0, 400.0, t.dim(0.45)).truncate()),
+                .child(label(meta, 11.0, 400.0, t.dim(0.34)).truncate()),
         )
 }
 
@@ -2796,7 +2796,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
             None => "Root commit".to_owned(),
         };
         return pane.child(list).child(
-            label(&detail, 11.0, 400.0, t.dim(0.45))
+            label(&detail, 11.0, 400.0, t.dim(0.34))
                 .key("history-detail")
                 .mt(4.0)
                 .px(8.0)
@@ -2916,7 +2916,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
             detail = detail.child(label(&body, 11.0, 400.0, t.dim(0.62)).truncate());
         }
         pane = pane.child(
-            detail.child(label(&parts.join(" \u{b7} "), 11.0, 400.0, t.dim(0.45)).truncate()),
+            detail.child(label(&parts.join(" \u{b7} "), 11.0, 400.0, t.dim(0.34)).truncate()),
         );
     }
     pane
@@ -3030,7 +3030,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
         .child(icon_btn("diff-display", &SLIDERS, t, t.dim(0.68), |_| {}));
     let _ = &mut source_row;
     let mut caption = row().items_center().gap(6.0).child(
-        label(&dock.source.label(dock), 11.0, 400.0, t.dim(0.45))
+        label(&dock.source.label(dock), 11.0, 400.0, t.dim(0.34))
             .grow(1.0)
             .shrink()
             .truncate(),
@@ -3552,7 +3552,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 .truncate(),
         );
     if let Some(encoding) = buffer.and_then(|b| b.encoding.as_deref()) {
-        header = header.child(label(encoding, 11.0, 400.0, t.dim(0.45)));
+        header = header.child(label(encoding, 11.0, 400.0, t.dim(0.34)));
     }
     if let Some(buffer) = buffer
         && (buffer.saving || buffer.dirty())
@@ -3906,7 +3906,7 @@ fn pull_row(
         col()
             .items_end()
             .gap(5.0)
-            .child(label(&format!("#{number}"), 12.0, 400.0, t.dim(0.45)));
+            .child(label(&format!("#{number}"), 12.0, 400.0, t.dim(0.34)));
     if additions.is_some() || deletions.is_some() {
         let mut diff = row().gap(6.0);
         if let Some(additions) = additions {
@@ -4026,7 +4026,7 @@ fn issue_row(
                 .child(label(title, 13.0, 500.0, t.text).truncate())
                 .child(meta),
         )
-        .child(label(&format!("#{number}"), 12.0, 400.0, t.dim(0.45)))
+        .child(label(&format!("#{number}"), 12.0, 400.0, t.dim(0.34)))
 }
 
 fn links_pane(dock: &Dock, t: Tokens) -> El {
@@ -4792,7 +4792,7 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
     if !dock.seeded {
         if dock.note_saving {
             pane = pane.child(
-                label("Saving\u{2026}", 11.0, 400.0, t.dim(0.45))
+                label("Saving\u{2026}", 11.0, 400.0, t.dim(0.34))
                     .key("dock-note-saving")
                     .pl(14.0)
                     .pb(4.0),
