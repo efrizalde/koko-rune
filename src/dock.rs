@@ -3810,7 +3810,11 @@ fn commit_row(
             row()
                 .h(16.0)
                 .items_center()
-                .px(6.0)
+                // pl7/pr6: ref chip rects/text sit 1px
+                // right of px6 (HEAD ink x1088, rect
+                // x1082-1119 in the 49fe014 refs).
+                .pl(7.0)
+                .pr(6.0)
                 .radius(8.0)
                 .fill(chip_fill)
                 .child(label("HEAD", 10.0, 600.0, head_c)),
@@ -3821,7 +3825,11 @@ fn commit_row(
             row()
                 .h(16.0)
                 .items_center()
-                .px(6.0)
+                // pl7/pr6: ref chip rects/text sit 1px
+                // right of px6 (HEAD ink x1088, rect
+                // x1082-1119 in the 49fe014 refs).
+                .pl(7.0)
+                .pr(6.0)
                 .radius(8.0)
                 .fill(chip_fill)
                 .child(label(reference, 10.0, 400.0, t.dim(0.50))),
@@ -4511,9 +4519,21 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 if files.len() == 1 { "file" } else { "files" }
             )
         };
-        return pane
-            .child(files_header(&title, adds, dels, None, t).mt(1.0))
-            .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+        // Shrinkable wrapper: with Commit history above,
+        // header + list overflow the card bottom and clip
+        // there (v1 refs: card ends y811, files header ink
+        // y794-805); as fixed pane children they stretched
+        // the whole card row to y818.
+        return pane.child(
+            col()
+                .key("dock-diff-files")
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .mb(-7.0)
+                .child(files_header(&title, adds, dels, None, t).mt(1.0))
+                .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)),
+        );
     }
     match dock
         .changes
@@ -4564,21 +4584,31 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                     if files.len() == 1 { "file" } else { "files" }
                 )
             };
-            let mut pane = pane.child(files_header(
-                &title,
-                adds,
-                dels,
-                // Open all opens the tree's first file, not
-                // the filter's (full-tree actions, f6b138f).
-                all.first().map(|f| f.path.clone()),
-                t,
-            ));
+            // Same shrinkable wrapper as the seeded path:
+            // header + list clip at the card bottom under
+            // Commit history instead of stretching it.
+            let mut files_col = col()
+                .key("dock-diff-files")
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .mb(-7.0)
+                .child(files_header(
+                    &title,
+                    adds,
+                    dels,
+                    // Open all opens the tree's first file, not
+                    // the filter's (full-tree actions, f6b138f).
+                    all.first().map(|f| f.path.clone()),
+                    t,
+                ));
             if multi_selected {
                 let statuses: Vec<Option<&GitFileStatus>> = selected_files
                     .iter()
                     .map(|file| status_of(&file.path))
                     .collect();
-                pane = pane.child(selection_bar(dock, &statuses, selected_files.len(), t));
+                files_col =
+                    files_col.child(selection_bar(dock, &statuses, selected_files.len(), t));
             }
             let mut list = col().key("dock-diff-list").w_full();
             for change in &files {
@@ -4607,7 +4637,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                     list = list.child(find_match_summary(&change.path, found, t));
                 }
             }
-            pane.child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+            pane.child(files_col.child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)))
         }
         Some(_) => {
             let text = if dock.source == Source::Thread {
@@ -5402,7 +5432,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 // the highlighted rows for parity.
                 const MAX_LINES: usize = 5000;
                 let lines = (buffer.edit.text.matches('\n').count() + 1).min(MAX_LINES);
-                let mut gutter = col().w(43.0).pr(10.0);
+                let mut gutter = col().w(44.0).pr(10.0);
                 for i in 0..lines {
                     gutter = gutter.child(row().h(20.0).items_center().justify_end().child(label(
                         &format!("{}", i + 1),
@@ -6504,10 +6534,13 @@ fn fm_add_key(s: &mut State) {
 }
 
 fn code_line(index: usize, line: &str, t: Tokens) -> El {
+    // Gutter 44: v1 code ink starts x786 in the 49fe014
+    // refs (dock x742 + 44); at 43 every mono glyph sat
+    // 1px left of its ref stem.
     row()
         .h(20.0)
         .items_center()
-        .child(row().w(43.0).pr(10.0).justify_end().mt(-1.0).child(label(
+        .child(row().w(44.0).pr(10.0).justify_end().mt(-1.0).child(label(
             &format!("{}", index + 1),
             11.5,
             400.0,
