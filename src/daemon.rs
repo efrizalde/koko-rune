@@ -2007,9 +2007,16 @@ impl Client<'_> {
                 terminal_id: terminal_id.clone(),
                 result: result.map(|_| ()),
             },
-            (Out::Input { terminal_id, line }, result) => In::InputSettled {
+            (
+                Out::Input {
+                    terminal_id,
+                    restore,
+                    ..
+                },
+                result,
+            ) => In::InputSettled {
                 terminal_id: terminal_id.clone(),
-                line: line.clone(),
+                restore: restore.clone(),
                 result: result.map(|_| ()),
             },
             (Out::Resize { terminal_id, .. }, result) => In::Resized {
@@ -2023,6 +2030,9 @@ impl Client<'_> {
             (Out::History { .. }, result) => {
                 In::History(result.map(|value| crate::terminal::parse_history(&value)))
             }
+            (Out::HistoryClear, result) => In::HistoryCleared(
+                result.map(|value| crate::terminal::parse_history_cleared(&value)),
+            ),
         };
         self.post(Event::Terminal(incoming))
     }
@@ -3561,7 +3571,12 @@ mod tests {
                         assert_eq!(params["terminal_id"], "term-2");
                         let data = crate::terminal::base64_decode(params["data"].as_str().unwrap())
                             .unwrap();
-                        assert_eq!(data, b"echo hi\r");
+                        // Typed line, or the raw-key frame
+                        // (Ctrl-C + Up) from the R5 raw lane.
+                        assert!(
+                            data == b"echo hi\r" || data == b"\x03\x1b[A",
+                            "input frame {data:?}"
+                        );
                         json!({})
                     }
                     "terminals.resize" => {
@@ -3574,10 +3589,26 @@ mod tests {
                         json!({})
                     }
                     "terminals.history.list" => {
-                        assert_eq!(params, &json!({"thread_id": "t1", "limit": 100}));
-                        json!({"entries": [{"display_command": "echo hi",
+                        // Panel ask, then the search ask.
+                        assert!(
+                            params
+                                == &json!({"thread_id": "t1",
+                                               "failures_only": false,
+                                               "limit": 100})
+                                || params
+                                    == &json!({"query": "git",
+                                                      "failures_only": true,
+                                                      "limit": 100}),
+                            "history params {params}"
+                        );
+                        json!({"entries": [{"command": "echo hi",
+                                             "display_command": "echo hi",
                                              "exit_code": 0}],
                                "total": 1, "cap": 500})
+                    }
+                    "terminals.history.clear" => {
+                        assert_eq!(params, &json!({}));
+                        json!({"cleared": 1})
                     }
                     "terminals.close" => {
                         assert_eq!(params, &json!({"terminal_id": "term-2"}));
@@ -3604,7 +3635,12 @@ mod tests {
                         }});
                         ws.send(Message::Text(note.to_string().into())).unwrap();
                     }
-                    "terminals.input" => {
+                    "terminals.input"
+                        if crate::terminal::base64_decode(
+                            params["data"].as_str().unwrap_or_default(),
+                        )
+                        .is_some_and(|data| data == b"echo hi\r") =>
+                    {
                         for note in [
                             json!({"method": "terminal.output", "params": {
                                 "terminal_id": "term-2",
@@ -3695,11 +3731,29 @@ mod tests {
             unreachable!("expected created terminal");
         };
         assert_eq!(created.id, "term-2");
+        // Raw keys first: Ctrl-C + Up as one frame.
         send(
             &handle,
             Out::Input {
                 terminal_id: "term-2".into(),
-                line: "echo hi".into(),
+                bytes: b"\x03\x1b[A".to_vec(),
+                restore: None,
+            },
+        );
+        assert!(matches!(
+            next_term(&handle),
+            In::InputSettled {
+                restore: None,
+                result: Ok(()),
+                ..
+            }
+        ));
+        send(
+            &handle,
+            Out::Input {
+                terminal_id: "term-2".into(),
+                bytes: b"echo hi\r".to_vec(),
+                restore: Some("echo hi".into()),
             },
         );
         assert!(matches!(
@@ -3724,12 +3778,27 @@ mod tests {
             &handle,
             Out::History {
                 thread_id: Some("t1".into()),
+                query: None,
+                failures_only: false,
             },
         );
-        let In::History(Ok(entries)) = next_term(&handle) else {
+        let In::History(Ok(page)) = next_term(&handle) else {
             unreachable!("expected history");
         };
-        assert_eq!(entries[0].display_command, "echo hi");
+        assert_eq!(page.entries[0].display_command, "echo hi");
+        assert_eq!((page.total, page.cap), (1, 500));
+        // Search ask (all projects, failures) + clear.
+        send(
+            &handle,
+            Out::History {
+                thread_id: None,
+                query: Some("git".into()),
+                failures_only: true,
+            },
+        );
+        assert!(matches!(next_term(&handle), In::History(Ok(_))));
+        send(&handle, Out::HistoryClear);
+        assert_eq!(next_term(&handle), In::HistoryCleared(Ok(1)));
         // RPC error settles named; the session stands.
         send(
             &handle,

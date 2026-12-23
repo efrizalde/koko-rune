@@ -19,15 +19,35 @@
 //! `data` wins here, verify against real kokod is owed);
 //! `terminals.resize{terminal_id, cols, rows}`;
 //! `terminals.close{terminal_id}`;
-//! `terminals.history.list{thread_id?, limit}` ->
-//! `{entries:[{display_command, exit_code, ...}], total, cap}`.
+//! `terminals.history.list{query?, thread_id?, failures_only,
+//! limit}` -> `{entries:[{command, display_command,
+//! exit_code, ...}], total, cap}`;
+//! `terminals.history.clear{}` -> `{cleared}`.
 //! Listed/created terminals subscribe once (replay), input is
 //! the typed line + `\r`, a failed input restores the line.
 //!
+//! Raw keys (R5 lane 2, recorded from v1 `terminal/keys.ts` +
+//! `inputStream.ts` + `Terminal.tsx` at `b482d8f`, read via
+//! `gh api`): v1 sends xterm.js 6.0.0 key bytes through one
+//! ordered stream per terminal — bytes queue, one
+//! `terminals.input` write in flight, everything queued
+//! meanwhile goes as the next frame, frames cap at 32 KiB.
+//! [`key_bytes`] ports `terminalKey`; [`Terminals::send_key`]
+//! / [`Terminals::send_raw`] queue onto the outbox, coalescing
+//! into a trailing unsent input frame for the same terminal
+//! (the outbox drains in order through the one daemon leg, so
+//! frames cannot pass each other). History search is the v1
+//! panel's `history.list` ask (query/scope/failures, 120 ms
+//! debounce is the panel's); clear is the protocol call v1's
+//! Settings > Storage confirm button makes — the pane itself
+//! has no clear button in v1.
+//!
 //! Honesty: this is a line fold, not VT emulation — ANSI
 //! escapes are stripped, `\r` restarts the partial line,
-//! backspace pops a char. Full-screen programs will not paint
-//! faithfully (owed, docs/terminal-r5.md).
+//! backspace pops a char. Only DECCKM (`CSI ?1h/l`, the
+//! application-cursor mode raw arrows encode against) is
+//! tracked. Full-screen programs will not paint faithfully
+//! (owed, docs/terminal-r5.md).
 
 use serde_json::{Value, json};
 
@@ -42,6 +62,9 @@ pub const ROWS: u16 = 24;
 const MAX_LINES: usize = 1000;
 /// History page size (v1 pane ask).
 const HISTORY_LIMIT: u32 = 100;
+/// Most bytes one input write carries (v1 `MAX_INPUT_FRAME`);
+/// a larger paste goes out as several writes in order.
+const MAX_INPUT_FRAME: usize = 32 * 1024;
 
 /// One daemon terminal (`TerminalInfo` subset we paint).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,10 +90,57 @@ pub struct Info {
 /// One recorded command (`terminals.history.list` entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
-    /// Masked-when-secret command text.
+    /// Command as typed, for insert/run (v1 `command`).
+    pub command: String,
+    /// Masked-when-secret command text lists show.
     pub display_command: String,
     /// Exit code, when finished.
     pub exit_code: Option<i32>,
+}
+
+/// Which commands the history panel asks for (v1 scope
+/// toggle; default `Project`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+    )
+)]
+pub enum HistoryScope {
+    /// This thread's project (`thread_id` on the ask).
+    #[default]
+    Project,
+    /// Every project on this machine (no `thread_id`).
+    All,
+}
+
+/// What picking a history row does (v1 Enter vs Shift+Enter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+    )
+)]
+pub enum HistoryPick {
+    /// Send the command, no newline: nothing runs.
+    Insert,
+    /// Send the command, then Enter.
+    Run,
+}
+
+/// One `terminals.history.list` answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPage {
+    /// Matching commands, newest first.
+    pub entries: Vec<HistoryEntry>,
+    /// Rows stored on this machine.
+    pub total: u32,
+    /// Retention cap they are pruned to.
+    pub cap: u32,
 }
 
 /// UI -> daemon terminal request, queued in [`Terminals`]'s
@@ -92,12 +162,16 @@ pub enum Out {
         /// Terminal to stream.
         terminal_id: String,
     },
-    /// `terminals.input`: one typed line (daemon gets line+`\r`).
+    /// `terminals.input`: raw PTY bytes (a typed line + `\r`,
+    /// raw keys, a history insert/run), base64 on the wire.
     Input {
         /// Terminal receiving input.
         terminal_id: String,
-        /// Typed line, kept for restore-on-failure.
-        line: String,
+        /// Bytes to write, at most one v1 input frame.
+        bytes: Vec<u8>,
+        /// Typed line to restore into the box on failure;
+        /// raw keys restore nothing.
+        restore: Option<String>,
     },
     /// `terminals.resize` to the pane size.
     Resize {
@@ -113,11 +187,24 @@ pub enum Out {
         /// Terminal to close.
         terminal_id: String,
     },
-    /// `terminals.history.list` for a thread scope.
+    /// `terminals.history.list`: the v1 panel ask.
     History {
-        /// Thread scope.
+        /// Thread scope (`None` = all projects).
         thread_id: Option<String>,
+        /// Trimmed search text; omitted when empty.
+        query: Option<String>,
+        /// Only non-zero exits (v1 Failures toggle).
+        failures_only: bool,
     },
+    /// `terminals.history.clear` (v1 Settings > Storage).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+        )
+    )]
+    HistoryClear,
 }
 
 impl Out {
@@ -135,11 +222,13 @@ impl Out {
                 "terminals.subscribe",
                 json!({ "terminal_id": terminal_id, "replay": true }),
             ),
-            Self::Input { terminal_id, line } => (
+            Self::Input {
+                terminal_id, bytes, ..
+            } => (
                 "terminals.input",
                 json!({
                     "terminal_id": terminal_id,
-                    "data": base64_encode(format!("{line}\r").as_bytes()),
+                    "data": base64_encode(bytes),
                 }),
             ),
             Self::Resize {
@@ -153,11 +242,22 @@ impl Out {
             Self::Close { terminal_id } => {
                 ("terminals.close", json!({ "terminal_id": terminal_id }))
             }
-            Self::History { thread_id } => {
+            Self::History {
+                thread_id,
+                query,
+                failures_only,
+            } => {
+                // v1 panel ask: query only when typed, scope
+                // only in project mode, failures always sent.
                 let mut params = scoped(thread_id);
+                if let Some(query) = query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+                    params["query"] = json!(query);
+                }
+                params["failures_only"] = json!(failures_only);
                 params["limit"] = json!(HISTORY_LIMIT);
                 ("terminals.history.list", params)
             }
+            Self::HistoryClear => ("terminals.history.clear", json!({})),
         }
     }
 
@@ -173,9 +273,13 @@ impl Out {
                 terminal_id: terminal_id.clone(),
                 result: Err(reason),
             },
-            Self::Input { terminal_id, line } => In::InputSettled {
+            Self::Input {
+                terminal_id,
+                restore,
+                ..
+            } => In::InputSettled {
                 terminal_id: terminal_id.clone(),
-                line: line.clone(),
+                restore: restore.clone(),
                 result: Err(reason),
             },
             Self::Resize { terminal_id, .. } => In::Resized {
@@ -187,6 +291,7 @@ impl Out {
                 result: Err(reason),
             },
             Self::History { .. } => In::History(Err(reason)),
+            Self::HistoryClear => In::HistoryCleared(Err(reason)),
         }
     }
 }
@@ -212,13 +317,13 @@ pub enum In {
         /// Ok, or the daemon's error line.
         result: Result<(), String>,
     },
-    /// `terminals.input` settled; the line rides along so a
-    /// failure can restore it into the input box.
+    /// `terminals.input` settled; a typed line rides along
+    /// so a failure can restore it into the input box.
     InputSettled {
         /// Terminal that was fed.
         terminal_id: String,
-        /// Typed line.
-        line: String,
+        /// Typed line to restore, when there was one.
+        restore: Option<String>,
         /// Ok, or the daemon's error line.
         result: Result<(), String>,
     },
@@ -237,7 +342,9 @@ pub enum In {
         result: Result<(), String>,
     },
     /// `terminals.history.list` settled.
-    History(Result<Vec<HistoryEntry>, String>),
+    History(Result<HistoryPage, String>),
+    /// `terminals.history.clear` settled: rows cleared.
+    HistoryCleared(Result<u32, String>),
     /// `terminal.output`: raw PTY bytes (base64 decoded).
     Output {
         /// Terminal that wrote.
@@ -267,6 +374,10 @@ pub struct Session {
     /// expected. Cleared on refusal/disconnect so the next
     /// list re-asks instead of leaving a silent tab.
     pub subscribed: bool,
+    /// DECCKM: the program asked for application cursor keys
+    /// (`CSI ?1h`), so arrows/Home/End encode `ESC O …`
+    /// (v1 `model.applicationCursor`).
+    pub application_cursor: bool,
     /// Incomplete UTF-8 tail carried across output chunks.
     carry: Vec<u8>,
     /// A trailing `\r` whose meaning (CRLF vs redraw) the
@@ -281,6 +392,7 @@ impl Session {
             lines: Vec::new(),
             partial: String::new(),
             subscribed: false,
+            application_cursor: false,
             carry: Vec::new(),
             pending_cr: false,
         }
@@ -365,7 +477,7 @@ impl Session {
                 self.partial.clear();
             }
             match ch {
-                '\u{1b}' => skip_escape(&mut chars),
+                '\u{1b}' => self.skip_escape(&mut chars),
                 '\n' => self.complete_line(),
                 '\r' => self.pending_cr = true,
                 '\u{8}' => {
@@ -379,27 +491,42 @@ impl Session {
     }
 }
 
-/// Skips one escape sequence after ESC: CSI (`[..final`),
-/// OSC (`]..BEL` or `]..ESC\`), or a two-char sequence.
-fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    match chars.next() {
-        Some('[') => {
-            for ch in chars.by_ref() {
-                if ('\u{40}'..='\u{7e}').contains(&ch) {
-                    break;
+impl Session {
+    /// Skips one escape sequence after ESC: CSI (`[..final`),
+    /// OSC (`]..BEL` or `]..ESC\`), or a two-char sequence.
+    /// The one mode the fold keeps is DECCKM (`CSI ?1h/l`),
+    /// because raw arrow keys encode against it; RIS
+    /// (`ESC c`) resets it with everything else.
+    fn skip_escape(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        match chars.next() {
+            Some('[') => {
+                let mut params = String::new();
+                for ch in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&ch) {
+                        if params.starts_with('?') && (ch == 'h' || ch == 'l') {
+                            // Private modes may arrive batched
+                            // (`?1;25h`); only ?1 is tracked.
+                            if params[1..].split(';').any(|mode| mode == "1") {
+                                self.application_cursor = ch == 'h';
+                            }
+                        }
+                        break;
+                    }
+                    params.push(ch);
                 }
             }
-        }
-        Some(']') => {
-            let mut prev = '\0';
-            for ch in chars.by_ref() {
-                if ch == '\u{7}' || (prev == '\u{1b}' && ch == '\\') {
-                    break;
+            Some(']') => {
+                let mut prev = '\0';
+                for ch in chars.by_ref() {
+                    if ch == '\u{7}' || (prev == '\u{1b}' && ch == '\\') {
+                        break;
+                    }
+                    prev = ch;
                 }
-                prev = ch;
             }
+            Some('c') => self.application_cursor = false,
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -418,6 +545,15 @@ pub struct Terminals {
     pub history: Vec<HistoryEntry>,
     /// History failure line, when the ask refused.
     pub history_error: Option<String>,
+    /// History search text (v1 panel field).
+    pub history_query: String,
+    /// History scope toggle (v1 default: this project).
+    pub history_scope: HistoryScope,
+    /// History Failures toggle.
+    pub history_failures: bool,
+    /// Rows stored / retention cap, from the last answer
+    /// (v1 panel footer + Storage row).
+    pub history_total: Option<(u32, u32)>,
     /// Requests queued for the daemon client.
     pub outbox: Vec<Out>,
     /// Thread scope the pane last listed for.
@@ -445,6 +581,7 @@ impl Terminals {
             lines,
             partial: String::new(),
             subscribed: true,
+            application_cursor: false,
             carry: Vec::new(),
             pending_cr: false,
         }];
@@ -515,24 +652,109 @@ impl Terminals {
         }
     }
 
+    /// The active session input may go to: alive, daemon-id'd,
+    /// not the seeded scene.
+    fn input_target(&self) -> Option<String> {
+        let active = self.active.clone()?;
+        let session = self.sessions.iter().find(|s| s.info.id == active)?;
+        (!self.seeded && session.info.alive && !active.is_empty()).then_some(active)
+    }
+
+    /// Queues input bytes for one terminal, coalescing into
+    /// a trailing unsent frame for it (v1 input stream: one
+    /// write in flight, queued bytes ride the next frame;
+    /// frames cap at 32 KiB, the rest follows in order). A
+    /// typed line's restore text rides its frame and is
+    /// never coalesced away.
+    fn queue_input(&mut self, terminal_id: &str, bytes: &[u8], restore: Option<String>) {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if restore.is_none()
+                && let Some(Out::Input {
+                    terminal_id: queued_id,
+                    bytes: queued,
+                    restore: queued_restore,
+                }) = self.outbox.last_mut()
+                && queued_id == terminal_id
+                && queued_restore.is_none()
+                && queued.len() < MAX_INPUT_FRAME
+            {
+                let take = (MAX_INPUT_FRAME - queued.len()).min(rest.len());
+                queued.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+                continue;
+            }
+            let take = MAX_INPUT_FRAME.min(rest.len());
+            self.outbox.push(Out::Input {
+                terminal_id: terminal_id.to_owned(),
+                bytes: rest[..take].to_vec(),
+                restore: restore.clone(),
+            });
+            rest = &rest[take..];
+        }
+    }
+
     /// Run button / Enter: queue the line for the active
     /// alive session. False when there is nowhere to send it
     /// (caller keeps the typed line).
     pub fn send_input(&mut self, line: &str) -> bool {
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.input_target() else {
             return false;
         };
-        let Some(session) = self.sessions.iter().find(|s| s.info.id == active) else {
-            return false;
-        };
-        if !session.info.alive || active.is_empty() {
+        self.queue_input(
+            &active,
+            format!("{line}\r").as_bytes(),
+            Some(line.to_owned()),
+        );
+        true
+    }
+
+    /// Raw bytes for the active alive session (history
+    /// insert/run, paste). False when nowhere to send them.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+        )
+    )]
+    pub fn send_raw(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
             return false;
         }
-        self.outbox.push(Out::Input {
-            terminal_id: active,
-            line: line.to_owned(),
-        });
+        let Some(active) = self.input_target() else {
+            return false;
+        };
+        self.queue_input(&active, bytes, None);
         true
+    }
+
+    /// One key press against the active session, encoded as
+    /// v1 encodes it ([`key_bytes`]). True when bytes were
+    /// queued — the caller consumes the key then (Tab belongs
+    /// to the shell, not focus navigation). False leaves the
+    /// key to the app: ⌘ chords, Shift+PageUp/Down (viewport
+    /// scroll in v1), no live session.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+        )
+    )]
+    pub fn send_key(&mut self, event: &rune::KeyEvent) -> bool {
+        let Some(session) = self.active_session() else {
+            return false;
+        };
+        let cursor = if session.application_cursor {
+            CursorKeys::Application
+        } else {
+            CursorKeys::Normal
+        };
+        let Some(bytes) = key_bytes(event, cursor) else {
+            return false;
+        };
+        self.send_raw(&bytes)
     }
 
     /// Close button: close the active session (removed now,
@@ -558,15 +780,114 @@ impl Terminals {
         true
     }
 
-    /// History toggle opened: ask for the scope's commands.
+    /// History panel opened: v1 resets the query and asks
+    /// (scope/failures keep their toggles).
     pub fn load_history(&mut self) {
+        self.history_query.clear();
+        self.ask_history();
+    }
+
+    /// Search text changed: ask again (the panel debounces
+    /// 120 ms in v1; the ask itself is this).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+        )
+    )]
+    pub fn set_history_query(&mut self, query: &str) {
+        self.history_query = query.to_owned();
+        self.ask_history();
+    }
+
+    /// Scope toggle flipped (This project / All projects).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+        )
+    )]
+    pub fn toggle_history_scope(&mut self) {
+        self.history_scope = match self.history_scope {
+            HistoryScope::Project => HistoryScope::All,
+            HistoryScope::All => HistoryScope::Project,
+        };
+        self.ask_history();
+    }
+
+    /// Failures toggle flipped.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+        )
+    )]
+    pub fn toggle_history_failures(&mut self) {
+        self.history_failures = !self.history_failures;
+        self.ask_history();
+    }
+
+    fn ask_history(&mut self) {
         if self.seeded {
             return;
         }
         self.history_error = None;
+        let query = self.history_query.trim();
         self.outbox.push(Out::History {
-            thread_id: self.scope.clone().flatten(),
+            thread_id: match self.history_scope {
+                HistoryScope::Project => self.scope.clone().flatten(),
+                HistoryScope::All => None,
+            },
+            query: (!query.is_empty()).then(|| query.to_owned()),
+            failures_only: self.history_failures,
         });
+    }
+
+    /// Clear history (v1 Settings > Storage, after its
+    /// confirm): the daemon drops every recorded command.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+        )
+    )]
+    pub fn clear_history(&mut self) {
+        if self.seeded {
+            return;
+        }
+        self.history_error = None;
+        self.outbox.push(Out::HistoryClear);
+    }
+
+    /// History row picked: insert sends the command with no
+    /// newline (nothing runs), run sends it + Enter (v1
+    /// `insertText`/`runText`). False when nowhere to send.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+        )
+    )]
+    pub fn pick_history(&mut self, index: usize, run: HistoryPick) -> bool {
+        let Some(entry) = self.history.get(index) else {
+            return false;
+        };
+        let text = match run {
+            HistoryPick::Insert => entry
+                .command
+                .replace("\r\n", " ")
+                .replace(['\r', '\n'], " "),
+            HistoryPick::Run => format!(
+                "{}\r",
+                entry.command.replace("\r\n", "\r").replace('\n', "\r")
+            ),
+        };
+        self.send_raw(text.as_bytes())
     }
 
     fn ensure_subscribed(&mut self, index: usize) {
@@ -691,14 +1012,16 @@ impl Terminals {
                 }
                 None
             }
-            In::InputSettled { line, result, .. } => match result {
+            In::InputSettled {
+                restore, result, ..
+            } => match result {
                 Ok(()) => {
                     self.error = None;
                     None
                 }
                 Err(reason) => {
                     self.error = Some(format!("Terminal input failed: {reason}"));
-                    Some(line)
+                    restore
                 }
             },
             In::Resized { result, .. } => {
@@ -713,13 +1036,26 @@ impl Terminals {
                 }
                 None
             }
-            In::History(Ok(entries)) => {
-                self.history = entries;
+            In::History(Ok(page)) => {
+                self.history = page.entries;
+                self.history_total = Some((page.total, page.cap));
                 self.history_error = None;
                 None
             }
             In::History(Err(reason)) => {
                 self.history_error = Some(format!("Command history failed: {reason}"));
+                None
+            }
+            In::HistoryCleared(Ok(_cleared)) => {
+                self.history.clear();
+                if let Some((total, _cap)) = &mut self.history_total {
+                    *total = 0;
+                }
+                self.history_error = None;
+                None
+            }
+            In::HistoryCleared(Err(reason)) => {
+                self.history_error = Some(format!("Command history clear failed: {reason}"));
                 None
             }
             In::Output { terminal_id, bytes } => {
@@ -807,19 +1143,28 @@ pub fn parse_list(result: &Value) -> Vec<Info> {
 }
 
 /// Parses a `terminals.history.list` result.
-pub fn parse_history(result: &Value) -> Vec<HistoryEntry> {
-    result
+pub fn parse_history(result: &Value) -> HistoryPage {
+    let count = |key: &str| {
+        result
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or_default()
+    };
+    let entries = result
         .get("entries")
         .and_then(Value::as_array)
         .map(|rows| {
             rows.iter()
                 .filter_map(|row| {
+                    let command = row.get("command").and_then(Value::as_str);
                     let display_command = row
                         .get("display_command")
-                        .or_else(|| row.get("command"))
-                        .and_then(Value::as_str)?
+                        .and_then(Value::as_str)
+                        .or(command)?
                         .to_owned();
                     Some(HistoryEntry {
+                        command: command.unwrap_or(&display_command).to_owned(),
                         display_command,
                         exit_code: row
                             .get("exit_code")
@@ -829,7 +1174,217 @@ pub fn parse_history(result: &Value) -> Vec<HistoryEntry> {
                 })
                 .collect()
         })
+        .unwrap_or_default();
+    HistoryPage {
+        entries,
+        total: count("total"),
+        cap: count("cap"),
+    }
+}
+
+/// Parses a `terminals.history.clear` result (`{cleared}`).
+pub fn parse_history_cleared(result: &Value) -> u32 {
+    result
+        .get("cleared")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
         .unwrap_or_default()
+}
+
+/// Cursor-key encoding the program selected (DECCKM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+    )
+)]
+pub enum CursorKeys {
+    /// `ESC [ A` form.
+    Normal,
+    /// `ESC O A` form (`CSI ?1h`).
+    Application,
+}
+
+/// Bytes one key press sends the program, or `None` when
+/// nothing is sent from the key itself. Port of v1
+/// `terminalKey` (`terminal/keys.ts` at `b482d8f`, xterm.js
+/// 6.0.0 bytes, macOptionIsMeta off, Shift+Enter = line
+/// feed) onto Rune key events: ⌘/Super (`logo`) never
+/// reaches the shell, Ctrl+letter is its control byte
+/// (Ctrl+C `\x03`, Ctrl+D `\x04`, Ctrl+Z `\x1a`), arrows /
+/// Home / End / F1-F12 carry the xterm modifier parameter,
+/// Shift+PageUp/Down send nothing (v1 scrolls the viewport).
+/// Terminal commands (copy/paste/find/history chords) are
+/// the caller's to claim first, as v1 claims them before
+/// `terminalKey`. Rune reports no `keyChar`, so two v1
+/// layout cases narrow: Ctrl+2 (v1 reads `@` -> NUL) and
+/// Ctrl+Shift+- (v1 reads `_` -> `\x1f`) send nothing here;
+/// the composed characters themselves (Ctrl+@, Ctrl+_)
+/// still encode.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
+    )
+)]
+pub fn key_bytes(event: &rune::KeyEvent, cursor: CursorKeys) -> Option<Vec<u8>> {
+    use rune::Key;
+    let m = event.mods;
+    if m.logo {
+        return None;
+    }
+    let modifiers = u8::from(m.shift) | u8::from(m.alt) << 1 | u8::from(m.ctrl) << 2;
+    let modified = modifiers + 1;
+    let cursor_key = |final_byte: char| -> Vec<u8> {
+        if modifiers > 0 {
+            format!("\u{1b}[1;{modified}{final_byte}").into_bytes()
+        } else if cursor == CursorKeys::Application {
+            format!("\u{1b}O{final_byte}").into_bytes()
+        } else {
+            format!("\u{1b}[{final_byte}").into_bytes()
+        }
+    };
+    let tilde = |code: u8| -> Vec<u8> {
+        if modifiers > 0 {
+            format!("\u{1b}[{code};{modified}~").into_bytes()
+        } else {
+            format!("\u{1b}[{code}~").into_bytes()
+        }
+    };
+    let bytes = match &event.key {
+        Key::Backspace => {
+            let mut out = Vec::new();
+            if m.alt {
+                out.push(0x1b);
+            }
+            out.push(if m.ctrl { 0x08 } else { 0x7f });
+            out
+        }
+        Key::Tab => {
+            if m.shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                b"\t".to_vec()
+            }
+        }
+        Key::Enter => {
+            if m.alt {
+                b"\x1b\r".to_vec()
+            } else if m.shift && !m.ctrl {
+                b"\n".to_vec()
+            } else {
+                b"\r".to_vec()
+            }
+        }
+        Key::Escape => {
+            if m.alt {
+                b"\x1b\x1b".to_vec()
+            } else {
+                b"\x1b".to_vec()
+            }
+        }
+        Key::Left => cursor_key('D'),
+        Key::Right => cursor_key('C'),
+        Key::Up => cursor_key('A'),
+        Key::Down => cursor_key('B'),
+        Key::Home => cursor_key('H'),
+        Key::End => cursor_key('F'),
+        Key::Insert => tilde(2),
+        Key::Delete => tilde(3),
+        Key::PageUp | Key::PageDown => {
+            if m.shift {
+                return None;
+            }
+            let code = if event.key == Key::PageUp { 5 } else { 6 };
+            if m.ctrl {
+                format!("\u{1b}[{code};{modified}~").into_bytes()
+            } else {
+                format!("\u{1b}[{code}~").into_bytes()
+            }
+        }
+        Key::Function(n) => match n {
+            1..=4 => {
+                let final_byte = char::from(b'P' + n - 1);
+                if modifiers > 0 {
+                    format!("\u{1b}[1;{modified}{final_byte}").into_bytes()
+                } else {
+                    format!("\u{1b}O{final_byte}").into_bytes()
+                }
+            }
+            5 => tilde(15),
+            6 => tilde(17),
+            7 => tilde(18),
+            8 => tilde(19),
+            9 => tilde(20),
+            10 => tilde(21),
+            11 => tilde(23),
+            12 => tilde(24),
+            _ => return None,
+        },
+        // Ctrl+char off macOS (⌘ carries `logo`, handled
+        // above): the control byte, or nothing for chords
+        // the terminal/app claims (Ctrl+Shift+C and friends).
+        Key::Command(ch) => return ctrl_byte(*ch, m),
+        Key::Text(text) => {
+            if m.ctrl && m.alt {
+                // Windows AltGr reports Ctrl+Alt with the
+                // composed character: that is text. On macOS
+                // Ctrl+Option composes too, but v1 sends the
+                // control reading (`@` -> NUL, `_` -> US).
+                if cfg!(target_os = "macos") {
+                    return match text.as_str() {
+                        "_" => Some(vec![0x1f]),
+                        "@" => Some(vec![0x00]),
+                        _ => None,
+                    };
+                }
+                text.as_bytes().to_vec()
+            } else if m.ctrl {
+                // Ctrl+Space and friends arriving as text.
+                let mut chars = text.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) => return ctrl_byte(ch, m),
+                    _ => return None,
+                }
+            } else {
+                // Plain, shifted, or Option-composed text.
+                text.as_bytes().to_vec()
+            }
+        }
+        _ => return None,
+    };
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// v1 Ctrl branch: plain Ctrl+key is its control byte;
+/// with Shift/Alt only `_`/`@` still encode, the rest send
+/// nothing of their own.
+fn ctrl_byte(ch: char, m: rune::Mods) -> Option<Vec<u8>> {
+    if !m.shift && !m.alt {
+        let byte = match ch {
+            'a'..='z' => u8::try_from(ch as u32 - 96).ok()?,
+            ' ' => 0x00,
+            '3'..='7' => u8::try_from(ch as u32 - 51 + 27).ok()?,
+            '8' => 0x7f,
+            '[' => 0x1b,
+            '\\' => 0x1c,
+            ']' => 0x1d,
+            _ => return ctrl_byte_shifted(ch),
+        };
+        return Some(vec![byte]);
+    }
+    ctrl_byte_shifted(ch)
+}
+
+fn ctrl_byte_shifted(ch: char) -> Option<Vec<u8>> {
+    match ch {
+        '_' => Some(vec![0x1f]),
+        '@' => Some(vec![0x00]),
+        _ => None,
+    }
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -948,7 +1503,8 @@ mod tests {
         );
         let (method, params) = Out::Input {
             terminal_id: "term-1".into(),
-            line: "echo hi".into(),
+            bytes: b"echo hi\r".to_vec(),
+            restore: Some("echo hi".into()),
         }
         .call();
         assert_eq!(method, "terminals.input");
@@ -986,8 +1542,9 @@ mod tests {
             { "command": "ls" },
             { "exit_code": 1 },
         ], "total": 3, "cap": 500 }));
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].display_command, "git status");
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(history.entries[0].display_command, "git status");
+        assert_eq!((history.total, history.cap), (3, 500));
     }
 
     #[test]
@@ -1056,7 +1613,7 @@ mod tests {
         term.outbox.clear();
         let restore = term.apply(In::InputSettled {
             terminal_id: "term-9".into(),
-            line: "cargo test".into(),
+            restore: Some("cargo test".into()),
             result: Err("terminal is gone".into()),
         });
         assert_eq!(restore.as_deref(), Some("cargo test"));
@@ -1134,5 +1691,226 @@ mod tests {
             ],
             "resubscribe + pane size wins"
         );
+    }
+
+    fn ev(key: rune::Key, mods: rune::Mods) -> rune::KeyEvent {
+        rune::KeyEvent { key, mods }
+    }
+
+    /// Mods from bits: 1 shift, 2 alt, 4 ctrl.
+    fn mods(bits: u8) -> rune::Mods {
+        rune::Mods {
+            shift: bits & 1 > 0,
+            alt: bits & 2 > 0,
+            ctrl: bits & 4 > 0,
+            cmd: bits & 4 > 0,
+            logo: false,
+        }
+    }
+
+    #[test]
+    fn key_bytes_match_v1_terminal_key() {
+        use rune::Key;
+        let plain = rune::Mods::default();
+        let normal = CursorKeys::Normal;
+        let app = CursorKeys::Application;
+        let kb = |key: Key, m: rune::Mods| key_bytes(&ev(key, m), normal);
+        // Ctrl letters reach the shell as control bytes.
+        for (ch, byte) in [('c', 0x03), ('d', 0x04), ('z', 0x1a), ('a', 0x01)] {
+            assert_eq!(kb(Key::Command(ch), mods(4)), Some(vec![byte]), "ctrl-{ch}");
+        }
+        // Ctrl+Shift+C is the terminal's copy chord: no bytes.
+        assert_eq!(kb(Key::Command('c'), mods(5)), None);
+        assert_eq!(kb(Key::Command('='), mods(4)), None);
+        assert_eq!(kb(Key::Command('@'), mods(5)), Some(vec![0x00]));
+        assert_eq!(kb(Key::Command('_'), mods(5)), Some(vec![0x1f]));
+        assert_eq!(kb(Key::Command('['), mods(4)), Some(vec![0x1b]));
+        assert_eq!(kb(Key::Command('8'), mods(4)), Some(vec![0x7f]));
+        // ⌘/Super never reaches the shell.
+        let logo = rune::Mods {
+            cmd: true,
+            logo: true,
+            ..rune::Mods::default()
+        };
+        assert_eq!(kb(Key::Command('c'), logo), None);
+        assert_eq!(kb(Key::Left, logo), None);
+        // Arrows/Home/End: normal, application, modified.
+        assert_eq!(kb(Key::Up, plain).unwrap(), b"\x1b[A");
+        assert_eq!(key_bytes(&ev(Key::Up, plain), app).unwrap(), b"\x1bOA");
+        assert_eq!(key_bytes(&ev(Key::Home, plain), app).unwrap(), b"\x1bOH");
+        assert_eq!(kb(Key::End, plain).unwrap(), b"\x1b[F");
+        assert_eq!(kb(Key::Left, mods(1)).unwrap(), b"\x1b[1;2D");
+        assert_eq!(kb(Key::Right, mods(2)).unwrap(), b"\x1b[1;3C");
+        assert_eq!(kb(Key::Down, mods(4)).unwrap(), b"\x1b[1;5B");
+        assert_eq!(kb(Key::Up, mods(7)).unwrap(), b"\x1b[1;8A");
+        // Backspace/Tab/Enter/Escape, v1 chords included.
+        assert_eq!(kb(Key::Backspace, plain).unwrap(), b"\x7f");
+        assert_eq!(kb(Key::Backspace, mods(4)).unwrap(), b"\x08");
+        assert_eq!(kb(Key::Backspace, mods(2)).unwrap(), b"\x1b\x7f");
+        assert_eq!(kb(Key::Tab, plain).unwrap(), b"\t");
+        assert_eq!(kb(Key::Tab, mods(1)).unwrap(), b"\x1b[Z");
+        assert_eq!(kb(Key::Enter, plain).unwrap(), b"\r");
+        assert_eq!(kb(Key::Enter, mods(1)).unwrap(), b"\n");
+        assert_eq!(kb(Key::Enter, mods(3)).unwrap(), b"\x1b\r");
+        assert_eq!(kb(Key::Enter, mods(5)).unwrap(), b"\r");
+        assert_eq!(kb(Key::Escape, plain).unwrap(), b"\x1b");
+        assert_eq!(kb(Key::Escape, mods(2)).unwrap(), b"\x1b\x1b");
+        // Insert/Delete/Page/F-keys with modifier parameter.
+        assert_eq!(kb(Key::Insert, plain).unwrap(), b"\x1b[2~");
+        assert_eq!(kb(Key::Insert, mods(1)).unwrap(), b"\x1b[2;2~");
+        assert_eq!(kb(Key::Insert, mods(7)).unwrap(), b"\x1b[2;8~");
+        assert_eq!(kb(Key::Delete, mods(4)).unwrap(), b"\x1b[3;5~");
+        assert_eq!(kb(Key::PageUp, plain).unwrap(), b"\x1b[5~");
+        assert_eq!(kb(Key::PageUp, mods(1)), None);
+        assert_eq!(kb(Key::PageDown, mods(4)).unwrap(), b"\x1b[6;5~");
+        assert_eq!(kb(Key::Function(1), plain).unwrap(), b"\x1bOP");
+        assert_eq!(kb(Key::Function(4), mods(1)).unwrap(), b"\x1b[1;2S");
+        assert_eq!(kb(Key::Function(5), plain).unwrap(), b"\x1b[15~");
+        assert_eq!(kb(Key::Function(12), plain).unwrap(), b"\x1b[24~");
+        assert_eq!(kb(Key::Function(13), plain), None);
+        // Text: plain, composed, Ctrl+Space, AltGr off macOS.
+        assert_eq!(kb(Key::Text("x".into()), plain).unwrap(), b"x");
+        assert_eq!(kb(Key::Text(" ".into()), mods(4)).unwrap(), vec![0x00]);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            kb(Key::Text("@".into()), mods(6)).unwrap(),
+            b"@",
+            "AltGr types the character"
+        );
+    }
+
+    #[test]
+    fn raw_keys_queue_coalesce_and_cap_frames() {
+        let mut term = Terminals::default();
+        term.open(Some("t1".into()));
+        term.outbox.clear();
+        term.apply(In::Listed(Ok(vec![info("term-1")])));
+        term.outbox.clear();
+        // Ctrl-C then Up then Tab coalesce into one frame.
+        assert!(term.send_key(&ev(rune::Key::Command('c'), mods(4))));
+        assert!(term.send_key(&ev(rune::Key::Up, rune::Mods::default())));
+        assert!(term.send_key(&ev(rune::Key::Tab, rune::Mods::default())));
+        assert_eq!(term.outbox.len(), 1, "one coalesced frame");
+        let (method, params) = term.outbox[0].call();
+        assert_eq!(method, "terminals.input");
+        assert_eq!(
+            base64_decode(params["data"].as_str().unwrap()).unwrap(),
+            b"\x03\x1b[A\t"
+        );
+        // A typed line never coalesces into raw bytes.
+        assert!(term.send_input("ls"));
+        assert_eq!(term.outbox.len(), 2);
+        // Oversize paste splits at the v1 frame cap, in order.
+        term.outbox.clear();
+        assert!(term.send_raw(&vec![b'x'; MAX_INPUT_FRAME + 5]));
+        assert_eq!(term.outbox.len(), 2);
+        let sizes: Vec<usize> = term
+            .outbox
+            .iter()
+            .map(|out| match out {
+                Out::Input { bytes, .. } => bytes.len(),
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(sizes, [MAX_INPUT_FRAME, 5]);
+        // DECCKM from output flips arrow encoding; RIS resets.
+        term.outbox.clear();
+        term.apply(In::Output {
+            terminal_id: "term-1".into(),
+            bytes: b"\x1b[?1h\x1b[?25l".to_vec(),
+        });
+        assert!(term.active_session().unwrap().application_cursor);
+        assert!(term.send_key(&ev(rune::Key::Up, rune::Mods::default())));
+        let (_, params) = term.outbox[0].call();
+        assert_eq!(
+            base64_decode(params["data"].as_str().unwrap()).unwrap(),
+            b"\x1bOA"
+        );
+        term.apply(In::Output {
+            terminal_id: "term-1".into(),
+            bytes: b"\x1bc".to_vec(),
+        });
+        assert!(!term.active_session().unwrap().application_cursor);
+        // Exited session takes no keys.
+        term.apply(In::Exited {
+            terminal_id: "term-1".into(),
+            exit_code: Some(0),
+        });
+        assert!(!term.send_key(&ev(rune::Key::Up, rune::Mods::default())));
+    }
+
+    #[test]
+    fn history_search_clear_and_pick() {
+        let mut term = Terminals::default();
+        term.open(Some("t1".into()));
+        term.outbox.clear();
+        term.apply(In::Listed(Ok(vec![info("term-1")])));
+        term.outbox.clear();
+        // Panel open: project scope, no query, failures sent.
+        term.load_history();
+        assert_eq!(
+            term.outbox[0].call(),
+            (
+                "terminals.history.list",
+                json!({ "thread_id": "t1", "failures_only": false, "limit": 100 })
+            )
+        );
+        // Search + toggles re-ask in v1 shape.
+        term.set_history_query(" git ");
+        assert_eq!(
+            term.outbox[1].call().1,
+            json!({ "thread_id": "t1", "query": "git", "failures_only": false, "limit": 100 })
+        );
+        term.toggle_history_scope();
+        term.toggle_history_failures();
+        assert_eq!(
+            term.outbox[3].call().1,
+            json!({ "query": "git", "failures_only": true, "limit": 100 }),
+            "all-projects scope drops thread_id"
+        );
+        term.outbox.clear();
+        term.apply(In::History(Ok(parse_history(&json!({
+            "entries": [
+                { "command": "git status", "display_command": "git status", "exit_code": 0 },
+                { "command": "echo a\nb", "display_command": "echo a b", "exit_code": 1 },
+            ],
+            "total": 2, "cap": 500,
+        })))));
+        assert_eq!(term.history_total, Some((2, 500)));
+        // Insert sends no newline; run sends command + Enter.
+        assert!(term.pick_history(1, HistoryPick::Insert));
+        assert!(term.pick_history(0, HistoryPick::Run));
+        let sent: Vec<Vec<u8>> = term
+            .outbox
+            .iter()
+            .map(|out| match out {
+                Out::Input { bytes, .. } => bytes.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [b"echo a bgit status\r".to_vec()],
+            "one ordered stream"
+        );
+        assert!(!term.pick_history(9, HistoryPick::Run));
+        // Clear asks, settles empty, failure names itself.
+        term.outbox.clear();
+        term.clear_history();
+        assert_eq!(
+            term.outbox[0].call(),
+            ("terminals.history.clear", json!({}))
+        );
+        term.apply(In::HistoryCleared(Ok(2)));
+        assert!(term.history.is_empty());
+        assert_eq!(term.history_total, Some((0, 500)));
+        term.apply(In::HistoryCleared(Err("read only".into())));
+        assert!(
+            term.history_error
+                .as_deref()
+                .unwrap()
+                .contains("clear failed")
+        );
+        assert_eq!(parse_history_cleared(&json!({ "cleared": 7 })), 7);
     }
 }
