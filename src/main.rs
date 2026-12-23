@@ -140,6 +140,43 @@ impl Tokens {
     pub(crate) fn dim(self, a: f32) -> Color {
         self.ink.alpha(a)
     }
+
+    /// v1 icon-pack colour by its light value (measured off
+    /// the b482d8f refs): sidebar/titlebar/palette/composer
+    /// glyphs paint full-strength in light and a dimmed twin
+    /// in dark; unlisted colours (brand/full-strength pack
+    /// hues on settings/dock surfaces) pass through.
+    pub(crate) fn pack(self, light: u32) -> Color {
+        let rgb = if self.dark {
+            match light {
+                0x006C_B4EE | 0x0069_B3EF | 0x0070_B8F3 | 0x006E_B6F0 | 0x0067_B0EC
+                | 0x0073_BBF7 | 0x0069_AFEC => 0x0044_8BC6,
+                0x0065_B1F0 => 0x0046_93D4,
+                0x0083_BEEE => 0x003B_76A7,
+                0x00B0_CDE0 => 0x0034_5068,
+                0x00D7_E3E8 => 0x002F_4356,
+                0x00FE_8FB7 => 0x00F9_8AB2,
+                0x00F8_9EBD => 0x00D3_7999,
+                0x00F8_9FBE => 0x00CD_7595,
+                0x00FC_A3C1 => 0x00C9_7191,
+                0x00FC_A3C2 => 0x00CF_7797,
+                0x00F4_B4C9 => 0x009B_5C72,
+                0x00FC_7E92 => 0x00CF_5267,
+                0x00FA_CE63 => 0x00CB_A038,
+                0x00F8_CC60 => 0x00D3_A73C,
+                0x00FE_C844 => 0x00F9_C33F,
+                0x00FC_D065 => 0x00C9_9E36,
+                0x008C_D7A8 => 0x0047_8E63,
+                0x0079_D29C => 0x0054_AD78,
+                0x007B_D39C | 0x0082_DAA5 => 0x0053_A976,
+                0x007F_D7A0 => 0x004F_A873,
+                other => other,
+            }
+        } else {
+            light
+        };
+        Color::srgb(rgb)
+    }
 }
 
 // Claude provider mark #D97757, in linear sRGB.
@@ -180,53 +217,55 @@ macro_rules! glyphs {
     )*};
 }
 
-// Stroke glyphs (24 viewBox), drawn at 12-18px like v1's icon set.
+// Icon-pack glyphs (24 viewBox): v1's set paints filled
+// in colour with darker accents, not monochrome outline.
 glyphs! {
-    HOME = r#"<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    TASKS = r#"<path d="m3.5 6 1.6 1.6L8 4.7M3.5 12l1.6 1.6L8 10.7M3.5 18l1.6 1.6L8 16.7M11.5 5.5H21M11.5 11.5H21M11.5 17.5H21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    FEATHER = r#"<path d="M12.67 19a2 2 0 0 0 1.42-.59l6.15-6.15a6 6 0 0 0-8.49-8.49L5.6 9.92A2 2 0 0 0 5 11.34V18a1 1 0 0 0 1 1Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8 2 22M17.5 15H9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CALENDAR = r#"<rect x="3.5" y="5" width="17" height="15.5" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.5 10h17M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    BRANCH = r#"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CHART = r#"<path d="M4 20h17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M7 20v-5M12 20V9M17 20V4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    GEAR = r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    PANEL = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9.5 4v16" stroke="currentColor" stroke-width="1.7"/>"#;
-    CHEV_D = r#"<path d="m5.5 9.5 6.5 6.5 6.5-6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    SEARCH = r#"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    BELL = r#"<path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 3h-15Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M10 21a2.2 2.2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    LAPTOP = r#"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3 19h18l-1.5-3h-15Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    EDIT = r#"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 8v7M8.5 11.5h7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    HISTORY = r#"<path d="M6 5v14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M19 5.5v13L9.5 12Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CHECKS = r#"<path d="m3 12.5 4 4L15 8M11 16.5l1.5 1.5L20.5 9.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    FILTER = r#"<path d="M3 5h18l-7 8v5.5l-4 2V13Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    FOLDER = r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    ARCHIVE = r#"<rect x="3" y="4" width="18" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    PIN = r#"<path d="M9 4h6l-1 7 3.5 3.5H6.5L10 11Z" fill="currentColor"/><path d="M12 14.5V21" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    OCTAGON = r#"<path d="M8 3h8l5 5v8l-5 5H8l-5-5V8Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="m9.5 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    HOME = r##"<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z" fill="#FFF5EC" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M9.5 21v-6.5h5V21Z" fill="#FFC740"/>"##;
+    TASKS = r##"<path d="m3.5 6 1.6 1.6L8 4.7M3.5 12l1.6 1.6L8 10.7M3.5 18l1.6 1.6L8 16.7" fill="none" stroke="#79D29C" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.5 5.5H21M11.5 11.5H21M11.5 17.5H21" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
+    FEATHER = r#"<path d="M12.67 19a2 2 0 0 0 1.42-.59l6.15-6.15a6 6 0 0 0-8.49-8.49L5.6 9.92A2 2 0 0 0 5 11.34V18a1 1 0 0 0 1 1Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8 2 22M17.5 15H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    CALENDAR = r##"<rect x="3.5" y="5" width="17" height="15.5" rx="2.5" fill="#FFF5EC" fill-opacity="0.92" stroke="currentColor" stroke-width="2.1"/><path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h12a2.5 2.5 0 0 1 2.5 2.5V10h-17Z" fill="currentColor"/><path d="M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
+    BRANCH = r#"<circle cx="6" cy="5.5" r="2.6" fill="currentColor"/><circle cx="6" cy="18.5" r="2.6" fill="currentColor"/><circle cx="18" cy="18.5" r="2.6" fill="currentColor"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    CHART = r##"<path d="M4 20.5h17" fill="none" stroke="#F8CC60" stroke-width="2.4" stroke-linecap="round"/><path d="M7 20v-5M12 20V9M17 20V4.5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>"##;
+    PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#;
+    GEAR = r##"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.2" fill="#FFC740"/>"##;
+    PANEL = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="#FFF5EC" fill-opacity="0.92" stroke="currentColor" stroke-width="1.8"/><path d="M3 6a2 2 0 0 1 2-2h4.5v16H5a2 2 0 0 1-2-2Z" fill="currentColor"/><path d="m13 9.5 3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    CHEV_D = r#"<path d="m5.5 9.5 6.5 6.5 6.5-6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="#C8E6F8" fill-opacity="0.8" stroke="currentColor" stroke-width="2.1"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
+    BELL = r#"<path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 3h-15Z" fill="currentColor" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M10 21a2.2 2.2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    LAPTOP = r##"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="1.6"/><path d="M3 19h18l-1.5-3h-15Z" fill="#FF8DB6" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
+    EDIT = r##"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="#FE8FB7" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 8v7M8.5 11.5h7" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    HISTORY = r#"<path d="M5 5v14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><path d="M19 5.5v13L9.5 12Z" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>"#;
+    CHECKS = r#"<path d="m3 12.5 4 4L15 8M11 16.5l1.5 1.5L20.5 9.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    FILTER = r#"<path d="M3 5h18l-7 8v5.5l-4 2V13Z" fill="currentColor" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    FOLDER = r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#FE9D5B" stroke-width="1.4" stroke-linejoin="round"/>"##;
+    ARCHIVE = r##"<rect x="3" y="4" width="18" height="5" rx="1" fill="currentColor" stroke="currentColor" stroke-width="2.1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9Z" fill="#FFF5EC" fill-opacity="0.85" stroke="currentColor" stroke-width="1.8"/><path d="M10 13h4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
+    PIN = r#"<path d="M9 4h6l-1 7 3.5 3.5H6.5L10 11Z" fill="currentColor"/><path d="M12 14.5V21" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    ALERT = r##"<circle cx="12" cy="12" r="9.5" fill="currentColor"/><path d="M12 7v6" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="16.6" r="1.4" fill="#fff"/>"##;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
-    DOTS = r#"<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>"#;
-    SWAP = r#"<path d="M4 7h13M13.5 3.5 17 7l-3.5 3.5M20 17H7M10.5 13.5 7 17l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    DOTS = r##"<rect x="2.5" y="7" width="19" height="10" rx="5" fill="currentColor"/><circle cx="8" cy="12" r="1.5" fill="#554D69"/><circle cx="12" cy="12" r="1.5" fill="#554D69"/><circle cx="16" cy="12" r="1.5" fill="#554D69"/>"##;
+    SWAP = r#"<path d="M4.5 12h15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><path d="M8 7 3.5 12 8 17M16 7l4.5 5L16 17" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SPINNER = r#"<path d="M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
     ARROW_UP = r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    FLAG = r#"<path d="M5 21V4m0 1h11l-2.5 3.5L16 12H5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    KEYBOARD = r#"<rect x="2.5" y="6" width="19" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    SHIELD = r#"<path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m9 11.5 2.2 2.2L15.5 9.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    ARROW_L = r#"<path d="M20 12H4.5M10 5.5 3.5 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    ARROW_R = r#"<path d="M4 12h15.5M14 5.5l6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    PANEL_R = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M14.5 4v16" stroke="currentColor" stroke-width="1.7"/>"#;
-    WINDOW = r#"<rect x="3" y="5" width="18" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 9.5h18" stroke="currentColor" stroke-width="1.7"/><circle cx="6.2" cy="7.2" r=".9" fill="currentColor"/><circle cx="9.2" cy="7.2" r=".9" fill="currentColor"/>"#;
-    STAR = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    X = r#"<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    FILE = r#"<path d="M6 2.5h8L19 7.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V4A1.5 1.5 0 0 1 6.5 2.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M13.5 2.5v5.5H19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    IMAGE = r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="9" cy="10" r="1.8" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m4 18 5.5-5.5 3 3L17 11l3 3.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    HAND = r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.8-3.2L3 13.6a1.6 1.6 0 0 1 2.7-1.7L8 14.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    FLAG = r#"<path d="M5.5 21V4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M5.5 4.5c4-2.2 7 2 12.5 0v8c-5.5 2-8.5-2.2-12.5 0Z" fill="currentColor"/>"#;
+    KEYBOARD = r#"<rect x="2.5" y="6" width="19" height="12" rx="2" fill="currentColor" fill-opacity="0.8" stroke="currentColor" stroke-width="2.1"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    SHIELD = r##"<path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5Z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="m9 11.5 2.2 2.2L15.5 9.5" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    ARROW_L = r#"<path d="M9 5 4.5 10 9 15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 10h9a5.5 5.5 0 0 1 0 11h-2.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
+    ARROW_R = r#"<path d="M4 12h15.5M14 5.5l6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    PANEL_R = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="#FFF5EC" fill-opacity="0.92" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/><circle cx="17.8" cy="9" r="1" fill="#FFF5EC"/><circle cx="17.8" cy="13" r="1" fill="#FFF5EC"/>"##;
+    SPLIT_PLUS = r##"<rect x="4" y="4" width="16" height="16" rx="3" fill="currentColor"/><path d="M12 8.5v7M8.5 12h7" stroke="#2B2148" stroke-width="2.2" stroke-linecap="round"/>"##;
+    WINDOW = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="#FFF5EC" fill-opacity="0.92" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/><circle cx="17.8" cy="9" r="1" fill="#FFF5EC"/><circle cx="17.8" cy="13" r="1" fill="#FFF5EC"/>"##;
+    STAR = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="currentColor" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    X = r#"<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    FILE = r##"<path d="M6 2.5h8L19 7.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V4A1.5 1.5 0 0 1 6.5 2.5Z" fill="#FFF5EC" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M13.5 2.5v5.5H19" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##;
+    IMAGE = r##"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="#C8E6F8" fill-opacity="0.7" stroke="currentColor" stroke-width="2.1"/><circle cx="9" cy="10" r="1.8" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m4 18 5.5-5.5 3 3L17 11l3 3.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##;
+    HAND = r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.8-3.2L3 13.6a1.6 1.6 0 0 1 2.7-1.7L8 14.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHECK = r#"<path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    LOCK_OPEN = r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8 10.5V7a4 4 0 0 1 7.8-1.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
-    CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    TRIANGLE = r#"<path d="M12 4 21 20H3Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
-    SQUARE = r#"<rect x="5" y="5" width="14" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/>"#;
+    LOCK_OPEN = r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1"/><path d="M8 10.5V7a4 4 0 0 1 7.8-1.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    TRIANGLE = r#"<path d="M12 4 21 20H3Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    SQUARE = r#"<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/>"#;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1444,14 +1483,14 @@ pub(crate) fn label(s: &str, size: f32, weight: f32, color: Color) -> El {
     text(s.to_owned()).font(font(size, weight)).color(color)
 }
 
-/// 24px icon-button, glyph 15 (v1 kit `sm` with sidebar glyph override).
+/// 24px icon-button, glyph 17 (v1 icon-pack ink ~15px).
 fn icon_button(key: &str, glyph: &'static Icon, t: Tokens, color: Color) -> El {
     el().key(key.to_owned())
         .size(24.0, 24.0)
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(glyph, 15.0).color(color))
+        .child(icon(glyph, 17.0).color(color))
 }
 
 /// Icon button with a press handler (projects org controls).
@@ -1468,14 +1507,14 @@ fn press_button(
         .on_press(on_press)
 }
 
-/// 28px titlebar chrome button, glyph 16 (v1 ChromeIcon).
+/// 28px titlebar chrome button, glyph 18 (v1 ChromeIcon).
 fn chrome_button(key: &str, glyph: &'static Icon, t: Tokens, color: Color) -> El {
     el().key(key.to_owned())
         .size(28.0, 28.0)
         .radius(7.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(glyph, 16.0).color(color))
+        .child(icon(glyph, 18.0).color(color))
 }
 
 fn titlebar(s: &State, t: Tokens) -> El {
@@ -1493,13 +1532,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .radius(7.0)
                 .center()
                 .hover(t.wash(0.037))
-                .child(
-                    el().size(19.0, 19.0)
-                        .radius(5.0)
-                        .center()
-                        .fill(hue(0x003B_82F6).alpha(0.85))
-                        .child(icon(&PANEL, 13.0).color(Color::WHITE)),
-                ),
+                .child(icon(&PANEL, 19.0).color(t.pack(0x006C_B4EE))),
         )
         .child(
             row()
@@ -1516,9 +1549,9 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .hover(t.wash(0.037))
                 .child(icon(&LOGO, 16.0).color(t.text))
                 .child(label("Koko", 17.0, 700.0, t.text))
-                .child(icon(&CHEV_D, 12.0).color(hue(0x003B_82F6))),
+                .child(icon(&CHEV_D, 12.0).color(t.pack(0x006C_B4EE))),
         )
-        .child(chrome_button("tb-back", &ARROW_L, t, hue(0x005B_8DEF)))
+        .child(chrome_button("tb-back", &ARROW_L, t, t.pack(0x006C_B4EE)))
         .child(
             el().key("tb-forward")
                 .size(28.0, 28.0)
@@ -1529,8 +1562,8 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     el().size(17.0, 17.0)
                         .radius(9.0)
                         .center()
-                        .fill(t.wash(0.10))
-                        .child(el().size(5.0, 5.0).radius(3.0).fill(hue(0x005B_8DEF))),
+                        .fill(t.pack(0x00B0_CDE0))
+                        .child(icon(&ARROW_R, 11.0).color(Color::WHITE)),
                 ),
         );
     let divider = el()
@@ -1553,17 +1586,17 @@ fn titlebar(s: &State, t: Tokens) -> El {
             row()
                 .items_center()
                 .gap(9.0)
-                .child(icon(&SWAP, 15.0).color(hue(0x003B_82F6)))
+                .child(icon(&SWAP, 15.0).color(t.pack(0x0065_B1F0)))
                 .child(label("Hand off", 14.0, 400.0, t.dim(0.68))),
         )
-        .child(chrome_button("tb-more", &DOTS, t, hue(0x00D9_9A2B)))
+        .child(chrome_button("tb-more", &DOTS, t, t.pack(0x00F8_CC60)))
         .child(
-            chrome_button("tb-dock", &PANEL_R, t, hue(0x0022_9E6B))
+            chrome_button("tb-dock", &SPLIT_PLUS, t, t.pack(0x007B_D39C))
                 .role("button")
                 .label("Toggle right sidebar")
                 .on_press(|s: &mut State| s.dock.toggle()),
         )
-        .child(chrome_button("tb-window", &WINDOW, t, hue(0x005B_8DEF)));
+        .child(chrome_button("tb-window", &WINDOW, t, t.pack(0x006C_B4EE)));
     if s.settings.open || s.settings.schedules_open || s.rest.page != rest::Page::Home {
         let crumb = if s.settings.open {
             format!("Settings  /  {}", s.settings.tab_label())
@@ -1598,7 +1631,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                             .hover(t.wash(0.037))
                             .child(icon(&LOGO, 16.0).color(t.text))
                             .child(label("Koko", 17.0, 700.0, t.text))
-                            .child(icon(&CHEV_D, 12.0).color(hue(0x003B_82F6))),
+                            .child(icon(&CHEV_D, 12.0).color(t.pack(0x006C_B4EE))),
                     ),
                 label(&crumb, 12.0, 400.0, t.dim(0.62))
                     .key("settings-breadcrumb")
@@ -1636,11 +1669,12 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .fill(t.frame)
             .child(left)
             .child(el().grow(1.0))
-            .child(
-                row()
-                    .pr(22.0)
-                    .child(chrome_button("tb-window", &WINDOW, t, hue(0x005B_8DEF))),
-            );
+            .child(row().pr(22.0).child(chrome_button(
+                "tb-window",
+                &WINDOW,
+                t,
+                t.pack(0x006C_B4EE),
+            )));
     }
     if s.rest.terminal_open && !s.dock.open {
         // Terminal pane open (r5 ref): plain thread title,
@@ -1678,16 +1712,21 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .ml(20.0)
             .radius(9.0)
             .fill(t.wash(0.06))
-            .child(icon(&MARK, 12.0).color(CLAUDE))
+            .child(icon(&MARK, 13.0).color(CLAUDE))
             .child(label(selected_title(s), 13.0, 500.0, t.text));
         let cluster = row()
             .key("titlebar-right")
             .items_center()
             .gap(20.0)
             .pr(48.0)
-            .child(chrome_button("tb-swap", &SWAP, t, hue(0x003B_82F6)))
-            .child(chrome_button("tb-term", &WINDOW, t, hue(0x00D9_9A2B)))
-            .child(chrome_button("tb-split", &PANEL_R, t, hue(0x0022_9E6B)))
+            .child(chrome_button("tb-swap", &SWAP, t, t.pack(0x0065_B1F0)))
+            .child(chrome_button("tb-term", &DOTS, t, t.pack(0x00F8_CC60)))
+            .child(chrome_button(
+                "tb-split",
+                &SPLIT_PLUS,
+                t,
+                t.pack(0x007B_D39C),
+            ))
             .child(
                 el().key("tb-dock")
                     .role("button")
@@ -1695,10 +1734,10 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     .size(30.0, 30.0)
                     .radius(9.0)
                     .center()
-                    .fill(hue(0x002F_4356))
+                    .fill(t.pack(0x00D7_E3E8))
                     .hover(t.wash(0.08))
                     .on_press(|s: &mut State| s.dock.toggle())
-                    .child(icon(&PANEL_R, 16.0).color(Color::WHITE)),
+                    .child(icon(&PANEL_R, 18.0).color(t.pack(0x006C_B4EE))),
             );
         return row()
             .key("titlebar")
@@ -1709,7 +1748,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .child(left)
             .child(divider)
             .child(pill)
-            .child(chrome_button("tb-new-tab", &PLUS, t, hue(0x003B_82F6)).ml(6.0))
+            .child(chrome_button("tb-new-tab", &PLUS, t, t.pack(0x0067_B0EC)).ml(6.0))
             .child(el().grow(1.0))
             .child(cluster);
     }
@@ -1727,13 +1766,16 @@ fn titlebar(s: &State, t: Tokens) -> El {
 }
 
 fn rail(s: &State, t: Tokens) -> El {
+    // v1 rail order (b482d8f ref): home, notes feather,
+    // tasks checklist, schedules calendar, pulls branch,
+    // usage chart; colours are pack light values.
     let destinations: [(&str, &'static Icon, u32); 6] = [
-        ("home", &HOME, 0x003B_82F6),
-        ("tasks", &TASKS, 0x0022_9E6B),
-        ("notes", &FEATHER, 0x00E8_8A2B),
-        ("schedules", &CALENDAR, 0x00E5_6B9A),
-        ("pulls", &BRANCH, 0x002E_8B8B),
-        ("usage", &CHART, 0x003B_82F6),
+        ("home", &HOME, 0x004B_A8F5),
+        ("notes", &FEATHER, 0x00F8_CC60),
+        ("tasks", &TASKS, 0x0069_AFEC),
+        ("schedules", &CALENDAR, 0x00F8_9EBD),
+        ("pulls", &BRANCH, 0x0069_B3EF),
+        ("usage", &CHART, 0x0069_B3EF),
     ];
     let mut col_ = col()
         .key("rail")
@@ -1746,7 +1788,7 @@ fn rail(s: &State, t: Tokens) -> El {
     for (i, (name, glyph, color)) in destinations.iter().enumerate() {
         let active = match i {
             0 => !s.settings.open && !s.settings.schedules_open && s.rest.page == rest::Page::Home,
-            1 => s.rest.page == rest::Page::Tasks && !s.settings.open,
+            2 => s.rest.page == rest::Page::Tasks && !s.settings.open,
             3 => s.settings.schedules_open,
             _ => false,
         };
@@ -1764,14 +1806,14 @@ fn rail(s: &State, t: Tokens) -> El {
                 Color::TRANSPARENT
             })
             .hover(t.wash(0.037))
-            .child(icon(glyph, 15.0).color(hue(*color)));
+            .child(icon(glyph, 17.0).color(t.pack(*color)));
         dest = match i {
             0 => dest.on_press(|s: &mut State| {
                 s.settings.open = false;
                 s.settings.schedules_open = false;
                 s.rest.page = rest::Page::Home;
             }),
-            1 => dest.on_press(|s: &mut State| {
+            2 => dest.on_press(|s: &mut State| {
                 s.settings.open = false;
                 s.settings.schedules_open = false;
                 s.rest.page = rest::Page::Tasks;
@@ -1792,7 +1834,7 @@ fn rail(s: &State, t: Tokens) -> El {
                 .center()
                 .fill(t.wash(0.06))
                 .hover(t.wash(0.08))
-                .child(icon(&PLUS, 15.0).color(hue(0x003B_82F6))),
+                .child(icon(&PLUS, 17.0).color(t.pack(0x0067_B0EC))),
         )
         .child(el().grow(1.0))
         .child(
@@ -1814,7 +1856,7 @@ fn rail(s: &State, t: Tokens) -> El {
                     s.settings.schedules_open = false;
                     s.settings.open = true;
                 })
-                .child(icon(&GEAR, 15.0).color(hue(0x003B_82F6))),
+                .child(icon(&GEAR, 17.0).color(t.pack(0x0069_B3EF))),
         )
 }
 
@@ -1836,7 +1878,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .child(
                 el().size(16.0, 16.0)
                     .center()
-                    .child(icon(&MARK, 12.0).color(CLAUDE)),
+                    .child(icon(&MARK, 13.0).color(CLAUDE)),
             )
             .child(
                 text_input(&s.rest.rename_input, font(14.0, 400.0))
@@ -1875,13 +1917,13 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     }
     let selected = idx == s.selected;
     let trailing = match th.status {
-        Status::Pinned => icon(&PIN, 12.0).color(hue(0x00E5_6B9A)),
-        Status::Failed => icon(&OCTAGON, 13.0).color(t.red),
+        Status::Pinned => icon(&PIN, 13.0).color(t.pack(0x00F4_B4C9)),
+        Status::Failed => icon(&ALERT, 14.0).color(hue(0x00FF_5D78)),
         Status::Pending => row()
             .items_center()
             .gap(4.0)
             .child(label("Pending", 12.0, 500.0, hue(0x00D9_7A2B)))
-            .child(icon(&PIN, 11.0).color(hue(0x00E5_6B9A))),
+            .child(icon(&PIN, 11.0).color(t.pack(0x00F4_B4C9))),
         Status::Idle => el().size(0.0, 0.0),
     };
     row()
@@ -1911,7 +1953,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .child(
             el().size(16.0, 16.0)
                 .center()
-                .child(icon(&MARK, 12.0).color(CLAUDE)),
+                .child(icon(&MARK, 13.0).color(CLAUDE)),
         )
         .child(
             label(
@@ -1961,9 +2003,9 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                     } else {
                         &projects::FOLDER_FILLED
                     },
-                    16.0,
+                    17.0,
                 )
-                .color(projects::folder_color(t)),
+                .color(t.pack(0x00FE_C844)),
             ),
         )
         .child(
@@ -1976,19 +2018,19 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             &format!("project-{pi}-coordinator"),
             &BRANCH,
             t,
-            hue(0x008E_7CC3),
+            t.pack(0x00F8_9FBE),
         ))
         .child(icon_button(
             &format!("project-{pi}-new"),
             &EDIT,
             t,
-            hue(0x005B_8DEF),
+            t.pack(0x006C_B4EE),
         ))
         .child(icon_button(
             &format!("project-{pi}-open"),
             &CHEV_R,
             t,
-            hue(0x003B_82F6),
+            t.pack(0x006C_B4EE),
         ));
     let mut block = col()
         .key(format!("project-block-{pi}"))
@@ -2039,7 +2081,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .child(
                     el().size(16.0, 16.0)
                         .center()
-                        .child(icon(&ARCHIVE, 12.0).color(hue(0x005B_8DEF))),
+                        .child(icon(&ARCHIVE, 14.0).color(t.pack(0x0083_BEEE))),
                 )
                 .child(label("Archived", 14.0, 400.0, t.dim(0.52))),
         );
@@ -2078,7 +2120,7 @@ fn action_row(key: &str, glyph: &'static Icon, name: &str, s: &State, t: Tokens,
     row_.child(
         el().size(16.0, 16.0)
             .center()
-            .child(icon(glyph, 14.0).color(hue(color))),
+            .child(icon(glyph, 16.0).color(t.pack(color))),
     )
     .child(label(name, 14.0, 400.0, t.dim(0.95)))
 }
@@ -2090,7 +2132,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(&BELL, 15.0).color(hue(0x00E8_8A2B)));
+        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)));
     // Audit 2.1 header row: machine filter (flex-grow) + search + bell,
     // padding 8/4/6/8. App-menu lives in the titlebar (see titlebar()).
     let machine = row()
@@ -2111,7 +2153,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .child(
             el().size(16.0, 16.0)
                 .center()
-                .child(icon(&LAPTOP, 14.0).color(hue(0x002E_8B8B)))
+                .child(icon(&LAPTOP, 16.0).color(hue(0x004B_80D4)))
                 .child(
                     el().key("machine-dot")
                         .size(6.0, 6.0)
@@ -2132,7 +2174,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 .shrink()
                 .truncate(),
         )
-        .child(icon(&CHEV_D, 12.0).color(hue(0x003B_82F6)));
+        .child(icon(&CHEV_D, 12.0).color(t.pack(0x006C_B4EE)));
     let header = row()
         .key("sidebar-header")
         .w_full()
@@ -2147,7 +2189,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
             "search",
             &SEARCH,
             t,
-            hue(0x00B4_7A2B),
+            t.pack(0x00FA_CE63),
             |s: &mut State| {
                 // v1 sidebar search opens the command palette.
                 if s.rest.palette_open {
@@ -2165,14 +2207,14 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .pt(6.0)
         .pb(5.0)
         .gap(3.0)
-        .child(action_row("new-chat", &EDIT, "New chat", s, t, 0x00E5_6B9A))
+        .child(action_row("new-chat", &EDIT, "New chat", s, t, 0x004B_A8F5))
         .child(action_row(
             "resume",
             &HISTORY,
             "Resume session",
             s,
             t,
-            0x00E5_6B9A,
+            0x00FE_8FB7,
         ));
     let ui = &s.projects_ui;
     let view_name = match ui.view {
@@ -2213,7 +2255,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     };
                 })
                 .child(label(view_name, 14.0, 500.0, t.dim(0.78)))
-                .child(icon(&CHEV_D, 12.0).color(hue(0x003B_82F6))),
+                .child(icon(&CHEV_D, 12.0).color(t.pack(0x006C_B4EE))),
         );
     if let Some(summary) = ui.summary() {
         section = section
@@ -2226,7 +2268,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
             "activity-new-thread",
             &EDIT,
             t,
-            hue(0x00E5_6B9A),
+            t.pack(0x006C_B4EE),
             |s: &mut State| {
                 s.new_chat = true;
                 s.transcript.clear();
@@ -2234,15 +2276,26 @@ fn sidebar(s: &State, t: Tokens) -> El {
         ));
     }
     let section = section
-        .child(icon_button("mark-all-read", &CHECKS, t, hue(0x0022_9E6B)))
+        .child(icon_button(
+            "mark-all-read",
+            &CHECKS,
+            t,
+            t.pack(0x008C_D7A8),
+        ))
         .child(
-            press_button("filter", &FILTER, t, hue(0x003B_82F6), |s: &mut State| {
-                s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Filter {
-                    projects::Menu::None
-                } else {
-                    projects::Menu::Filter
-                };
-            })
+            press_button(
+                "filter",
+                &FILTER,
+                t,
+                t.pack(0x006E_B6F0),
+                |s: &mut State| {
+                    s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Filter {
+                        projects::Menu::None
+                    } else {
+                        projects::Menu::Filter
+                    };
+                },
+            )
             .fill(if ui.filtering() || ui.hide_empty {
                 t.wash(0.06)
             } else {
@@ -2254,7 +2307,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 "add-project",
                 &projects::FOLDER_FILLED,
                 t,
-                projects::folder_color(t),
+                t.pack(0x00FE_C844),
                 |s: &mut State| {
                     s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Add {
                         projects::Menu::None
@@ -2309,7 +2362,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     .radius(8.0)
                     .hover(t.wash(0.037))
                     .child(label("Recents", 14.0, 400.0, t.dim(0.52)))
-                    .child(icon(&CHEV_R, 12.0).color(hue(0x003B_82F6))),
+                    .child(icon(&CHEV_R, 12.0).color(t.pack(0x006C_B4EE))),
             );
             for th in &s.recents {
                 if projects::thread_visible(th.status, ui.filter) {
@@ -2520,7 +2573,7 @@ fn chip(
         .child(if text.is_empty() {
             el().size(0.0, 0.0)
         } else {
-            icon(&CHEV_D, 11.0).color(hue(0x003B_82F6))
+            icon(&CHEV_D, 11.0).color(t.pack(0x006C_B4EE))
         })
 }
 
@@ -2529,8 +2582,8 @@ fn agent_mark(agent: usize, t: Tokens) -> El {
         1 => icon(&MARK, 13.0).color(CLAUDE),
         0 => icon(&CUBE, 14.0).color(t.dim(0.75)),
         2 => icon(&SQUARE, 13.0).color(t.dim(0.65)),
-        4 => icon(&TRIANGLE, 13.0).color(hue(0x008E_7CC3)),
-        6 => icon(&TRIANGLE, 13.0).color(hue(0x005B_8DEF)),
+        4 => icon(&TRIANGLE, 13.0).color(hue(0x008C_74CC)),
+        6 => icon(&TRIANGLE, 13.0).color(t.pack(0x006C_B4EE)),
         _ => icon(&CUBE, 13.0).color(t.dim(0.6)),
     }
 }
@@ -2556,7 +2609,9 @@ fn attachments_row(s: &State, t: Tokens) -> El {
                 .radius(8.0)
                 .fill(t.wash(0.05))
                 .border(1.0, t.wash(0.07))
-                .child(icon(if att.image { &IMAGE } else { &FILE }, 14.0).color(hue(0x005B_8DEF)))
+                .child(
+                    icon(if att.image { &IMAGE } else { &FILE }, 14.0).color(t.pack(0x0083_BEEE)),
+                )
                 .child(
                     label(
                         &match &att.state {
@@ -2663,7 +2718,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                             }
                         });
                     })
-                    .child(icon(&PLUS, 16.0).color(hue(0x005B_8DEF))),
+                    .child(icon(&PLUS, 16.0).color(t.pack(0x0073_BBF7))),
             )
             .child(editor)
             .child(
@@ -2701,7 +2756,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         .child(chip(
             "permission-chip",
             &SHIELD,
-            hue(0x0022_9E6B),
+            t.pack(0x0082_DAA5),
             if narrow {
                 ""
             } else {
@@ -2750,7 +2805,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     tab = tab.child(model_chip.child(if narrow {
         el().size(0.0, 0.0)
     } else {
-        icon(&CHEV_D, 11.0).color(hue(0x003B_82F6))
+        icon(&CHEV_D, 11.0).color(t.pack(0x006C_B4EE))
     }));
     let mut composer_col = col().key("composer").w_full();
     if let Some(error) = &s.send_error {
@@ -2771,7 +2826,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .child(if s.new_chat {
                 el().size(0.0, 0.0)
             } else {
-                icon(&FLAG, 15.0).color(hue(0x00E5_6B9A))
+                icon(&FLAG, 15.0).color(t.pack(0x00FC_A3C1))
             })
             .child(icon(&KEYBOARD, 16.0).color(t.dim(0.55)))
             .child(el().grow(1.0))
@@ -2818,7 +2873,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 })
                 .hover(t.wash(0.05))
                 .on_press(|s: &mut State| s.picker_agent = agent_count(s))
-                .child(icon(&STAR, 14.0).color(t.dim(0.65)))
+                .child(icon(&STAR, 13.0).color(t.pack(0x00FC_D065)))
                 .child(label("Favorites", 13.0, 500.0, t.dim(0.55))),
         )
         .child(el().h(1.0).mx(6.0).fill(t.wash(0.07)));
@@ -2869,7 +2924,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .pl(8.0)
                 .radius(6.0)
                 .hover(t.wash(0.05))
-                .child(icon(&PLUS, 14.0).color(hue(0x00E5_6B9A)))
+                .child(icon(&PLUS, 14.0).color(t.pack(0x00F8_9FBE)))
                 .child(label("Add Provider", 13.0, 500.0, t.dim(0.72))),
         );
     let query = s.picker_search.text.to_lowercase();
@@ -2944,7 +2999,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     )
                     .child(kbd("Ctrl", t))
                     .child(kbd(&format!("{}", i + 1), t))
-                    .child(icon(&STAR, 12.0).color(hue(0x00D9_9A2B))),
+                    .child(icon(&STAR, 12.0).color(t.pack(0x00FC_D065))),
             );
         }
         if shown == 0 && !query.is_empty() {
@@ -3038,7 +3093,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                         .pl(8.0)
                         .radius(8.0)
                         .fill(t.popover_field)
-                        .child(icon(&SEARCH, 14.0).color(t.dim(0.55)))
+                        .child(icon(&SEARCH, 14.0).color(t.pack(0x00FA_CE63)))
                         .child(
                             text_input(&s.picker_search, font(13.5, 400.0))
                                 .key("picker-search-input")
@@ -3069,7 +3124,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                             s.picker_search = TextEdit::default();
                             s.pending_catalog_refresh = true;
                         })
-                        .child(icon(&REFRESH, 14.0).color(t.dim(0.6))),
+                        .child(icon(&REFRESH, 14.0).color(t.pack(0x006C_B4EE))),
                 ),
         )
         .child(el().h(1.0).mx(12.0).fill(t.wash(0.07)))
@@ -3094,9 +3149,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
                             hue(0x000E_7C86),
                         ))
                         .child(el().grow(1.0))
-                        .child(icon(&STAR, 13.0).color(hue(0x00D9_9A2B)))
+                        .child(icon(&STAR, 12.0).color(t.pack(0x00FC_D065)))
                         .child(el().w(10.0))
-                        .child(icon(&REFRESH, 13.0).color(hue(0x003B_82F6))),
+                        .child(icon(&REFRESH, 13.0).color(t.pack(0x006C_B4EE))),
                 )
                 .child(slider),
         );
@@ -3149,7 +3204,7 @@ fn permission_menu(s: &State, t: Tokens) -> El {
                     }
                 })
                 .child(icon(glyph, 18.0).color(if i == 3 {
-                    hue(0x00E8_8A2B)
+                    t.pack(0x00FA_CE63)
                 } else {
                     t.dim(0.85)
                 }))
@@ -4186,6 +4241,18 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn pack_colours_dim_in_dark_and_pass_through_unlisted() {
+        let light = Tokens::of(Mode::Light);
+        let dark = Tokens::of(Mode::Dark);
+        assert_eq!(light.pack(0x006C_B4EE), hue(0x006C_B4EE));
+        assert_eq!(dark.pack(0x006C_B4EE), hue(0x0044_8BC6));
+        assert_eq!(dark.pack(0x00FE_C844), hue(0x00F9_C33F));
+        // Full-strength pack hues (settings/dock) never dim.
+        assert_eq!(dark.pack(0x004B_A8F5), hue(0x004B_A8F5));
+        assert_eq!(dark.pack(0x00FF_C740), hue(0x00FF_C740));
+    }
 
     #[test]
     fn seed_is_three_projects_ten_threads_selected_checkout() {

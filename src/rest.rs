@@ -106,27 +106,27 @@ use crate::{
 
 static TERM: Icon = glyph(
     "terminal",
-    r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="currentColor" fill-opacity="0.3" stroke="currentColor" stroke-width="2.1"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static CHEV_U: Icon = glyph(
     "chevron-up",
-    r#"<path d="m5.5 14.5 6.5-6.5 6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<path d="m5.5 14.5 6.5-6.5 6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static CLOCK: Icon = glyph(
     "clock",
-    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r##"<circle cx="12" cy="12" r="8.5" fill="#FFF5EC" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##,
 );
 static MOON: Icon = glyph(
     "moon",
-    r#"<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
+    r#"<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
 static PENCIL: Icon = glyph(
     "pencil",
-    r#"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4.2 1.2L5 16Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m14.5 6.5 3 3" stroke="currentColor" stroke-width="1.7"/>"#,
+    r#"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4.2 1.2L5 16Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="m14.5 6.5 3 3" stroke="currentColor" stroke-width="2.1"/>"#,
 );
 static SERVER: Icon = glyph(
     "server",
-    r#"<rect x="3.5" y="4" width="17" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="3.5" y="13" width="17" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="7" cy="7.5" r="1" fill="currentColor"/><circle cx="7" cy="16.5" r="1" fill="currentColor"/>"#,
+    r#"<rect x="3.5" y="4" width="17" height="7" rx="2" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1"/><rect x="3.5" y="13" width="17" height="7" rx="2" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1"/><circle cx="7" cy="7.5" r="1" fill="currentColor"/><circle cx="7" cy="16.5" r="1" fill="currentColor"/>"#,
 );
 static TAILSCALE_DOTS: Icon = glyph(
     "tailscale-dots",
@@ -142,23 +142,23 @@ static EXT_LINK: Icon = glyph(
 );
 static CIRCLE: Icon = glyph(
     "circle",
-    r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+    r#"<circle cx="12" cy="12" r="8" fill="currentColor" fill-opacity="0.25" stroke="currentColor" stroke-width="2.1"/>"#,
 );
 static HALF: Icon = glyph(
     "circle-half",
-    r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/>"#,
+    r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/>"#,
 );
 static EYE: Icon = glyph(
     "eye",
-    r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+    r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
 );
 static SPLIT: Icon = glyph(
     "split-right",
-    r#"<rect x="3.5" y="4.5" width="7" height="15" rx="1.5" fill="currentColor"/><rect x="13.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+    r#"<rect x="3.5" y="4.5" width="7" height="15" rx="1.5" fill="currentColor"/><rect x="13.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
 );
 static UNDO: Icon = glyph(
     "go-back",
-    r#"<path d="M8.5 5.5 4 10l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 10H14a6 6 0 0 1 0 12h-3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    r#"<path d="M8.5 5.5 4 10l4.5 4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 10H14a6 6 0 0 1 0 12h-3" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
 static CHECK_CIRCLE: Icon = glyph(
     "settle",
@@ -166,15 +166,15 @@ static CHECK_CIRCLE: Icon = glyph(
 );
 static MAIL: Icon = glyph(
     "mark-unread",
-    r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static FLAG: Icon = glyph(
     "attention",
-    r#"<path d="M5.5 21V4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M5.5 4.5c4-2.2 7 2 12.5 0v8c-5.5 2-8.5-2.2-12.5 0Z" fill="currentColor"/>"#,
+    r#"<path d="M5.5 21V4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M5.5 4.5c4-2.2 7 2 12.5 0v8c-5.5 2-8.5-2.2-12.5 0Z" fill="currentColor"/>"#,
 );
 static COPY: Icon = glyph(
     "copy-surface",
-    r#"<rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" transform="translate(2 2)" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    r##"<rect x="9" y="9" width="11" height="11" rx="2" fill="#C8E6F8" fill-opacity="0.7" stroke="currentColor" stroke-width="2.1"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" transform="translate(2 2)" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
 
 /// Which rest page replaces sidebar+content in the card.
@@ -1686,134 +1686,134 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             "Resume session",
             &[],
             &CLOCK,
-            0x005B_8DEF,
+            0x0070_B8F3,
             PaletteAction::ResumeSession,
         ),
         (
             "New thread",
             &["Ctrl", "N"],
             &EDIT,
-            0x00E5_6B9A,
+            0x00FC_A3C2,
             PaletteAction::NewChat,
         ),
         (
             "Toggle right sidebar",
             &["Ctrl", "J"],
             &PANEL_R,
-            0x005B_8DEF,
+            0x0070_B8F3,
             PaletteAction::ToggleDock,
         ),
         (
             "Split right",
             &["Ctrl", "\\"],
             &SPLIT,
-            0x005B_8DEF,
+            0x0070_B8F3,
             PaletteAction::SplitRight,
         ),
         (
             "Go back",
             &["Alt", "\u{2190}"],
             &UNDO,
-            0x005B_8DEF,
+            0x0070_B8F3,
             PaletteAction::GoBack,
         ),
         (
             "Settle thread",
             &[],
             &CHECK_CIRCLE,
-            0x0022_9E6B,
+            0x007B_D39C,
             PaletteAction::SettleThread,
         ),
         (
             "Mark thread unread",
             &["Ctrl", "Shift", "U"],
             &MAIL,
-            0x00E5_6B9A,
+            0x00FC_7E92,
             PaletteAction::MarkUnread,
         ),
         (
             "Next thread needing attention",
             &["Ctrl", "Shift", "A"],
             &FLAG,
-            0x00E5_6B9A,
+            0x00FC_A3C1,
             PaletteAction::NextAttention,
         ),
         (
             "Copy link or path of this surface",
             &["Ctrl", "Shift", "C"],
             &COPY,
-            0x005B_8DEF,
+            0x0070_B8F3,
             PaletteAction::CopySurface,
         ),
         (
             "New space\u{2026}",
             &[],
             &PLUS,
-            0x005B_8DEF,
+            0x0070_B8F3,
             PaletteAction::NewSpace,
         ),
         (
             "Find in thread",
             &["Ctrl", "F"],
             &SEARCH,
-            0x00B4_7A2B,
+            0x00FA_CE63,
             PaletteAction::FindInThread,
         ),
         (
             "Open terminal",
             &[],
             &TERM,
-            0x002E_8B8B,
+            0x0079_D29C,
             PaletteAction::OpenTerminal,
         ),
         (
             "Rename thread",
             &["F2"],
             &PENCIL,
-            0x003B_82F6,
+            0x0070_B8F3,
             PaletteAction::RenameThread,
         ),
         (
             "Snooze thread\u{2026}",
             &[],
             &CLOCK,
-            0x00E8_8A2B,
+            0x00FA_CE63,
             PaletteAction::SnoozeThread,
         ),
         (
             "Archive thread\u{2026}",
             &[],
             &ARCHIVE,
-            0x005B_8DEF,
+            0x0083_BEEE,
             PaletteAction::ArchiveThread,
         ),
         (
             "Open Tasks",
             &[],
             &TASKS,
-            0x0022_9E6B,
+            0x0069_AFEC,
             PaletteAction::OpenTasks,
         ),
-        ("New task", &[], &PLUS, 0x0022_9E6B, PaletteAction::NewTask),
+        ("New task", &[], &PLUS, 0x007B_D39C, PaletteAction::NewTask),
         (
             "Machines",
             &[],
             &SERVER,
-            0x002E_8B8B,
+            0x0070_B8F3,
             PaletteAction::OpenMachines,
         ),
         (
             "Settings",
             &[],
             &GEAR,
-            0x003B_82F6,
+            0x0070_B8F3,
             PaletteAction::OpenSettings,
         ),
         (
             "Replay welcome",
             &[],
             &FEATHER,
-            0x00E8_8A2B,
+            0x00F8_CC60,
             PaletteAction::ReplayWelcome,
         ),
     ];
@@ -1891,7 +1891,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                     meta,
                     keys: &[],
                     glyph: &ARCHIVE,
-                    color: 0x005B_8DEF,
+                    color: 0x0083_BEEE,
                     action: PaletteAction::ArchivedThread(row.id.clone()),
                 });
             }
@@ -1905,7 +1905,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 meta: task.key.clone(),
                 keys: &[],
                 glyph: &TASKS,
-                color: 0x0022_9E6B,
+                color: 0x0069_AFEC,
                 action: PaletteAction::Task(i),
             });
         }
@@ -1918,7 +1918,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 meta: format!("{} threads", p.threads.len()),
                 keys: &[],
                 glyph: &FOLDER,
-                color: 0x00D9_9A2B,
+                color: 0x00FE_C844,
                 action: PaletteAction::Project(i),
             });
         }
@@ -2386,7 +2386,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 .child(
                     el().size(20.0, 20.0)
                         .center()
-                        .child(icon(item.glyph, 16.0).color(hue(item.color))),
+                        .child(icon(item.glyph, 18.0).color(t.pack(item.color))),
                 )
                 .child(
                     label(&item.label, 14.0, 400.0, t.text)
@@ -2418,7 +2418,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 .child(
                     el().size(20.0, 20.0)
                         .center()
-                        .child(icon(&SEARCH, 16.0).color(hue(0x00B4_7A2B))),
+                        .child(icon(&SEARCH, 18.0).color(t.pack(0x00FA_CE63))),
                 )
                 .child(
                     text_input(&s.rest.palette_query, font(15.0, 400.0))
@@ -2632,7 +2632,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         .px(8.0)
                         .radius(8.0)
                         .fill(t.popover_field)
-                        .child(icon(&SEARCH, 14.0).color(hue(0x00E8_8A2B)))
+                        .child(icon(&SEARCH, 15.0).color(t.pack(0x00FA_CE63)))
                         .child(
                             text_input(&s.rest.find_query, font(13.5, 400.0))
                                 .single_line()
@@ -2677,7 +2677,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     &CHEV_U,
                     "Previous match",
                     t,
-                    hue(0x0070_B8F3),
+                    t.pack(0x0070_B8F3),
                     None,
                     |s: &mut State| {
                         let local = find_hits(s).len();
@@ -2689,7 +2689,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     &CHEV_D,
                     "Next match",
                     t,
-                    hue(0x0070_B8F3),
+                    t.pack(0x0070_B8F3),
                     None,
                     |s: &mut State| {
                         let local = find_hits(s).len();
@@ -2702,7 +2702,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     "Close find",
                     t,
                     Color::WHITE,
-                    Some(hue(0x00FC_7E92)),
+                    Some(t.pack(0x00FC_7E92)),
                     |s: &mut State| s.rest.close_find(),
                 )),
         )
@@ -3127,7 +3127,7 @@ fn onboard_projects(s: &State, t: Tokens) -> El {
                             el().size(13.0, 13.0)
                         }),
                 )
-                .child(icon(&FOLDER, 16.0).color(hue(0x00D9_9A2B)))
+                .child(icon(&FOLDER, 17.0).color(t.pack(0x00FE_C844)))
                 .child(
                     col()
                         .grow(1.0)
@@ -3163,7 +3163,7 @@ fn onboard_prefs(s: &State, t: Tokens) -> El {
             .items_center()
             .gap(12.0)
             .px(12.0)
-            .child(icon(&MOON, 16.0).color(hue(0x003B_82F6)))
+            .child(icon(&MOON, 16.0).color(t.pack(0x0070_B8F3)))
             .child(
                 col()
                     .grow(1.0)
@@ -3654,7 +3654,7 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
                                 .fill(t.wash(0.05))
                                 .child(
                                     icon(if machine.local { &LAPTOP } else { &SERVER }, 18.0)
-                                        .color(hue(0x002E_8B8B)),
+                                        .color(hue(0x004B_80D4)),
                                 ),
                         )
                         .child(
@@ -3943,7 +3943,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 .fill(if on { t.wash(0.07) } else { Color::TRANSPARENT })
                 .hover(t.wash(0.045))
                 .on_press(move |s: &mut State| s.rest.term.select(i))
-                .child(icon(&TERM, 13.0).color(hue(0x002E_8B8B)))
+                .child(icon(&TERM, 14.0).color(t.pack(0x0079_D29C)))
                 .child(label(
                     &name,
                     12.5,
@@ -4139,9 +4139,9 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
 fn status_glyph(status: TaskStatus, t: Tokens) -> El {
     let (glyph, color) = match status {
         TaskStatus::Inbox => (&CIRCLE, t.dim(0.45)),
-        TaskStatus::Todo => (&CIRCLE, hue(0x003B_82F6)),
-        TaskStatus::Running => (&HALF, hue(0x00E8_8A2B)),
-        TaskStatus::NeedsReview => (&EYE, hue(0x008E_7CC3)),
+        TaskStatus::Todo => (&CIRCLE, t.pack(0x0070_B8F3)),
+        TaskStatus::Running => (&HALF, t.pack(0x00F8_CC60)),
+        TaskStatus::NeedsReview => (&EYE, hue(0x008C_74CC)),
         TaskStatus::Done => (&CHECK, t.green),
         TaskStatus::Canceled => (&X, t.dim(0.4)),
     };
@@ -4219,7 +4219,7 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
                     .px(8.0)
                     .radius(8.0)
                     .fill(t.wash(0.045))
-                    .child(icon(&SEARCH, 14.0).color(hue(0x00E8_8A2B)))
+                    .child(icon(&SEARCH, 15.0).color(t.pack(0x00FA_CE63)))
                     .child(
                         text_input(&s.rest.task_query, font(13.0, 400.0))
                             .single_line()
@@ -4243,7 +4243,7 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
     ] {
         let on = s.rest.task_filter == filter;
         let glyph = match filter {
-            TaskFilter::All => icon(&TASKS, 16.0).color(t.dim(0.65)),
+            TaskFilter::All => icon(&TASKS, 16.0).color(t.pack(0x0069_AFEC)),
             TaskFilter::Global => el().size(8.0, 8.0).radius(4.0).fill(hue(0x009A_B8D0)),
             TaskFilter::Inbox => status_glyph(TaskStatus::Inbox, t),
             TaskFilter::Running => status_glyph(TaskStatus::Running, t),
@@ -4320,7 +4320,7 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
                     .child(
                         el().w(16.0)
                             .center()
-                            .child(el().size(8.0, 8.0).radius(4.0).fill(hue(0x00D9_9A2B))),
+                            .child(el().size(8.0, 8.0).radius(4.0).fill(t.pack(0x00F8_CC60))),
                     )
                     .child(label(&p.name, 13.0, 400.0, t.text).grow(1.0).truncate())
                     .child(label(&n.to_string(), 12.0, 400.0, t.dim(0.45))),
@@ -5329,7 +5329,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                                 .intent(format!("threads.snooze {{ thread_id, until: {i} }}"));
                             s.rest.dialog = None;
                         })
-                        .child(icon(&CLOCK, 15.0).color(t.dim(0.7)))
+                        .child(icon(&CLOCK, 15.0).color(t.pack(0x0070_B8F3)))
                         .child(label(name, 14.0, 400.0, t.text)),
                 );
             }

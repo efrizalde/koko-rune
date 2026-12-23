@@ -22,11 +22,11 @@ use crate::{State, Tokens, font, glyph, hue, label};
 // thin outlines.
 static COPY: Icon = glyph(
     "copy",
-    r#"<path fill="currentColor" fill-rule="evenodd" d="M8 3h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm0 4v7h7V7H8Z"/><path d="M4 16V6a2 2 0 0 1 2-2" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#,
+    r#"<path fill="currentColor" fill-rule="evenodd" d="M8 3h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm0 4v7h7V7H8Z"/><path d="M4 16V6a2 2 0 0 1 2-2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
 static FORK: Icon = glyph(
     "fork",
-    r#"<circle cx="6" cy="5" r="3" fill="currentColor"/><circle cx="18" cy="5" r="3" fill="currentColor"/><circle cx="12" cy="19" r="3" fill="currentColor"/><path d="M6 7.6v2.9a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7.6M12 12.5v3.9" fill="none" stroke="currentColor" stroke-width="2.4"/>"#,
+    r#"<circle cx="6" cy="5" r="3" fill="currentColor"/><circle cx="18" cy="5" r="3" fill="currentColor"/><circle cx="12" cy="19" r="3" fill="currentColor"/><path d="M6 7.6v2.9a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7.6M12 12.5v3.9" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
 );
 static RETRY: Icon = glyph(
     "retry",
@@ -40,19 +40,19 @@ static REGEN: Icon = glyph(
 );
 static BOOKMARK: Icon = glyph(
     "bookmark",
-    r#"<path d="M6 3h12v18l-6-4.4L6 21Z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
+    r#"<path d="M6 3h12v18l-6-4.4L6 21Z" fill="currentColor" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
 static WRENCH: Icon = glyph(
     "wrench",
-    r#"<path d="M14.7 6.3a4.2 4.2 0 0 0-5.6 5L3 17.4V21h3.6l6.1-6.1a4.2 4.2 0 0 0 5-5.6l-2.9 2.9-2.4-.6-.6-2.4Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
+    r#"<path d="M14.7 6.3a4.2 4.2 0 0 0-5.6 5L3 17.4V21h3.6l6.1-6.1a4.2 4.2 0 0 0 5-5.6l-2.9 2.9-2.4-.6-.6-2.4Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
 static WRAP_ICON: Icon = glyph(
     "wrap",
-    r#"<path d="M4 6h13M4 11h16M4 16h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="m17 13.5 3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<path d="M4 6h13M4 11h16M4 16h10" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="m17 13.5 3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static FILE_ICON: Icon = glyph(
     "file",
-    r#"<path d="M6 3h8l4 4v14H6Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14 3v4h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
+    r##"<path d="M6 3h8l4 4v14H6Z" fill="#FFF5EC" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M14 3v4h4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##,
 );
 static GEAR_ICON: Icon = glyph(
     "gear-file",
@@ -60,7 +60,7 @@ static GEAR_ICON: Icon = glyph(
 );
 static TERM: Icon = glyph(
     "term",
-    r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m7 9 3 3-3 3M12.5 15.5H17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="currentColor" fill-opacity="0.3" stroke="currentColor" stroke-width="2.1"/><path d="m7 9 3 3-3 3M12.5 15.5H17" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 
 /// One tool/work member inside a Worked fold.
@@ -646,14 +646,14 @@ fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
         .pt(1.0)
         .items_center()
         .gap(18.0)
-        .child(icon(&RETRY, 13.0).color(hue(0x002E_7CD6)));
+        .child(icon(&RETRY, 13.0).color(t.pack(0x0070_B8F3)));
     if kind == FooterKind::Last {
-        row = row.child(icon(&REGEN, 13.0).color(hue(0x002E_7CD6)));
+        row = row.child(icon(&REGEN, 13.0).color(t.pack(0x0070_B8F3)));
     }
-    row.child(icon(&COPY, 13.0).color(hue(0x002E_7CD6)))
-        .child(icon(&FORK, 13.0).color(hue(0x00E5_6B9A)))
-        .child(icon(&BOOKMARK, 13.0).color(hue(0x00E5_6B9A)))
-        .child(icon(&crate::PIN, 13.0).color(hue(0x00E5_6B9A)))
+    row.child(icon(&COPY, 13.0).color(t.pack(0x0083_BEEE)))
+        .child(icon(&FORK, 13.0).color(t.pack(0x00FC_A3C1)))
+        .child(icon(&BOOKMARK, 13.0).color(t.pack(0x00FC_A3C1)))
+        .child(icon(&crate::PIN, 13.0).color(t.pack(0x00F4_B4C9)))
         .child(label(at, 12.5, 400.0, t.dim(0.58)))
 }
 
@@ -826,7 +826,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                         .fill(t.wash(0.06))
                         .child(label("Review", 13.0, 500.0, t.text)),
                 )
-                .child(icon(&crate::CHEV_R, 12.0).color(hue(0x005B_8DEF))),
+                .child(icon(&crate::CHEV_R, 12.0).color(t.pack(0x0070_B8F3))),
         );
     }
     for (wide_name, narrow_name, adds, dels, generated) in &FILES[rows] {
@@ -836,7 +836,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             .gap(8.0)
             .pl(12.0)
             .pr(12.0)
-            .child(icon(&crate::CHEV_R, 11.0).color(hue(0x005B_8DEF).alpha(0.85)))
+            .child(icon(&crate::CHEV_R, 11.0).color(t.pack(0x0070_B8F3)))
             .child(if slice == Slice::Dock {
                 icon(&GEAR_ICON, 15.0).color(t.dim(0.55))
             } else {
@@ -883,8 +883,8 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             row_ = row_.child(el().grow(1.0));
         }
         row_ = row_
-            .child(icon(&FILE_ICON, 13.0).color(hue(0x00C9_9E36)))
-            .child(icon(&crate::PANEL_R, 13.0).color(t.dim(0.55)));
+            .child(icon(&FILE_ICON, 13.0).color(t.pack(0x00FC_D065)))
+            .child(icon(&crate::PANEL_R, 14.0).color(t.pack(0x006C_B4EE)));
         card = card.child(row_);
     }
     card

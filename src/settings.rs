@@ -54,7 +54,7 @@ use crate::{
 
 static SUN: Icon = glyph(
     "sun",
-    r#"<circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2 19 19M19 5l-1.8 1.8M6.8 17.2 5 19" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    r#"<circle cx="12" cy="12" r="4.5" fill="currentColor" stroke="currentColor" stroke-width="2.1"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2 19 19M19 5l-1.8 1.8M6.8 17.2 5 19" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
 static MOON: Icon = glyph(
     "moon",
@@ -62,67 +62,67 @@ static MOON: Icon = glyph(
 );
 static HALF: Icon = glyph(
     "half",
-    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17Z" fill="currentColor"/>"#,
+    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17Z" fill="currentColor"/>"#,
 );
 static USERS: Icon = glyph(
     "users",
-    r#"<circle cx="9" cy="8.5" r="3.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3 20c.6-3.2 3-5 6-5s5.4 1.8 6 5M16 5.6a3.5 3.5 0 0 1 0 5.9M17.8 15.4c1.7.7 2.8 2.2 3.2 4.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    r##"<circle cx="9" cy="8.5" r="3.5" fill="#FF8DB6" stroke="currentColor" stroke-width="2.1"/><path d="M3 20c.6-3.2 3-5 6-5s5.4 1.8 6 5Z" fill="#FF8DB6" fill-opacity="0.7" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M16 5.6a3.5 3.5 0 0 1 0 5.9M17.8 15.4c1.7.7 2.8 2.2 3.2 4.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
 static ROBOT: Icon = glyph(
     "robot",
-    r#"<rect x="4.5" y="8" width="15" height="11" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 8V4.5M9 4.5h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="9.5" cy="13" r="1.1" fill="currentColor"/><circle cx="14.5" cy="13" r="1.1" fill="currentColor"/><path d="M9.5 16.5h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    r##"<rect x="4.5" y="8" width="15" height="11" rx="2.5" fill="#FFC740" stroke="currentColor" stroke-width="2.1"/><path d="M12 8V4.5M9 4.5h6" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="9.5" cy="13" r="1.1" fill="currentColor"/><circle cx="14.5" cy="13" r="1.1" fill="currentColor"/><path d="M9.5 16.5h5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
 static PLUG: Icon = glyph(
     "plug",
-    r#"<path d="M9 3v5M15 3v5M6.5 8h11v3a5.5 5.5 0 0 1-11 0Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 16.5V21" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    r#"<path d="M9 3v5M15 3v5M6.5 8h11v3a5.5 5.5 0 0 1-11 0Z" fill="currentColor" fill-opacity="0.6" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 16.5V21" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
 static PUZZLE: Icon = glyph(
     "puzzle",
-    r#"<path d="M10 4.5a2.2 2.2 0 1 1 4 0h4.5v5a2.2 2.2 0 1 0 0 4v5h-5a2.2 2.2 0 1 1-4 0H5v-5a2.2 2.2 0 1 0 0-4v-5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
+    r#"<path d="M10 4.5a2.2 2.2 0 1 1 4 0h4.5v5a2.2 2.2 0 1 0 0 4v5h-5a2.2 2.2 0 1 1-4 0H5v-5a2.2 2.2 0 1 0 0-4v-5Z" fill="currentColor" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
 static BOOK: Icon = glyph(
     "book",
-    r#"<path d="M12 6c-1.8-1.6-4.2-2.2-7.5-2.2v14c3.3 0 5.7.6 7.5 2.2 1.8-1.6 4.2-2.2 7.5-2.2v-14C16.2 3.8 13.8 4.4 12 6Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 6v13.8" stroke="currentColor" stroke-width="1.7"/>"#,
+    r##"<path d="M12 6c-1.8-1.6-4.2-2.2-7.5-2.2v14c3.3 0 5.7.6 7.5 2.2 1.8-1.6 4.2-2.2 7.5-2.2v-14C16.2 3.8 13.8 4.4 12 6Z" fill="#FFF5EC" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 6v13.8" stroke="currentColor" stroke-width="2.1"/>"##,
 );
 static MOUSE: Icon = glyph(
     "mouse",
-    r#"<rect x="7" y="3" width="10" height="18" rx="5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 7v3.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    r#"<rect x="7" y="3" width="10" height="18" rx="5" fill="currentColor" stroke="currentColor" stroke-width="2.1"/><path d="M12 7v3.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
 static SERVER: Icon = glyph(
     "server",
-    r#"<rect x="3.5" y="4" width="17" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="3.5" y="13" width="17" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="7" cy="7.5" r="1" fill="currentColor"/><circle cx="7" cy="16.5" r="1" fill="currentColor"/>"#,
+    r#"<rect x="3.5" y="4" width="17" height="7" rx="2" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1"/><rect x="3.5" y="13" width="17" height="7" rx="2" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1"/><circle cx="7" cy="7.5" r="1" fill="currentColor"/><circle cx="7" cy="16.5" r="1" fill="currentColor"/>"#,
 );
 static PHONE: Icon = glyph(
     "phone",
-    r#"<rect x="7" y="2.5" width="10" height="19" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M10.5 18.8h3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    r#"<rect x="7" y="2.5" width="10" height="19" rx="2.5" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1"/><path d="M10.5 18.8h3" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
 static TRAY: Icon = glyph(
     "tray",
-    r#"<path d="M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4M12 3v10M7.5 8.5 12 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<path d="M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4M12 3v10M7.5 8.5 12 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static DISK: Icon = glyph(
     "disk",
-    r#"<path d="M5 3.5h11L20.5 8v12a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 20V5A1.5 1.5 0 0 1 5 3.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><rect x="7" y="3.5" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="7.5" y="14" width="9" height="7.5" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+    r#"<path d="M5 3.5h11L20.5 8v12a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 20V5A1.5 1.5 0 0 1 5 3.5Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><rect x="7" y="3.5" width="9" height="6" fill="none" stroke="currentColor" stroke-width="2.1"/><rect x="7.5" y="14" width="9" height="7.5" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
 );
 static INFO: Icon = glyph(
     "info",
-    r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 11v5.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="7.8" r="1.1" fill="currentColor"/>"#,
+    r#"<circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M12 11v5.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="7.8" r="1.1" fill="currentColor"/>"#,
 );
 static TERM: Icon = glyph(
     "term",
-    r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="currentColor" fill-opacity="0.3" stroke="currentColor" stroke-width="2.1"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static PENCIL: Icon = glyph(
     "pencil",
-    r#"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4.2 1.2L5 16Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m14.5 6.5 3 3" stroke="currentColor" stroke-width="1.7"/>"#,
+    r#"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4.2 1.2L5 16Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="m14.5 6.5 3 3" stroke="currentColor" stroke-width="2.1"/>"#,
 );
 static EYE: Icon = glyph(
     "eye",
-    r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
+    r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
 );
 static ARROW_L: Icon = glyph(
     "arrow-left",
-    r#"<path d="M20 12H4.5M10 5.5 3.5 12l6.5 6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<path d="M9 5 4.5 10 9 15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 10h9a5.5 5.5 0 0 1 0 11h-2.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#,
 );
 
 /// One settings tab (v1 `TABS` order, labels, descriptions).
@@ -1031,12 +1031,11 @@ fn value_row(title: &str, desc: &str, value: &str, t: Tokens) -> El {
 /// (the ref nav is not monochrome); nearest hue per tab.
 fn tab_hue(id: &str, t: Tokens) -> Color {
     match id {
-        "appearance" | "notifications" => hue(0x00E8_8A2B),
-        "keyboard" => hue(0x0022_9E6B),
-        "plugins" => hue(0x00D6_4A8A),
-        "projects" => hue(0x00D9_9A2B),
-        "tools" | "skills" => t.dim(0.75),
-        _ => hue(0x003B_82F6),
+        "appearance" | "notifications" | "projects" => hue(0x00FF_C740),
+        "keyboard" => hue(0x005F_CF8C),
+        "plugins" => hue(0x00FF_8DB6),
+        "tools" => t.dim(0.75),
+        _ => hue(0x004B_A8F5),
     }
 }
 
@@ -1064,7 +1063,7 @@ fn nav(s: &State, t: Tokens) -> El {
                 .radius(8.0)
                 .hover(t.wash(0.037))
                 .on_press(|s: &mut State| s.settings.open = false)
-                .child(icon(&ARROW_L, 16.0).color(t.dim(0.62)))
+                .child(icon(&ARROW_L, 17.0).color(t.pack(0x006C_B4EE)))
                 .child(label("Back to workspace", 14.0, 400.0, t.text)),
         )
         .child(
@@ -1079,7 +1078,11 @@ fn nav(s: &State, t: Tokens) -> El {
                 .radius(8.0)
                 .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
                 .border(1.0, t.wash(0.08))
-                .child(icon(&SEARCH, 14.0).color(t.dim(0.5)))
+                .child(
+                    el().size(14.0, 14.0)
+                        .center()
+                        .child(icon(&SEARCH, 16.0).color(t.pack(0x00FA_CE63))),
+                )
                 .child(
                     text_input(&st.query, font(14.0, 400.0))
                         .key("settings-search-input")
@@ -1133,7 +1136,11 @@ fn nav(s: &State, t: Tokens) -> El {
                             .queue_machine(crate::machines_rpc::MachineAction::Refresh);
                     }
                 })
-                .child(icon(tab.glyph, 16.0).color(tab_hue(tab.id, t)))
+                .child(
+                    el().size(16.0, 16.0)
+                        .center()
+                        .child(icon(tab.glyph, 16.0).color(tab_hue(tab.id, t))),
+                )
                 .child(label(tab.label, 14.0, 400.0, t.text).truncate()),
         );
     }
@@ -1365,10 +1372,10 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                 .child(
                     row()
                         .gap(10.0)
-                        .child(icon(&GEAR, 18.0).color(hue(0x003B_82F6)))
-                        .child(icon(&BELL, 18.0).color(hue(0x00E8_8A2B)))
-                        .child(icon(&FOLDER, 18.0).color(hue(0x00D9_9A2B)))
-                        .child(icon(&SHIELD, 18.0).color(hue(0x0022_9E6B))),
+                        .child(icon(&GEAR, 18.0).color(hue(0x004B_A8F5)))
+                        .child(icon(&BELL, 18.0).color(hue(0x00FF_C740)))
+                        .child(icon(&FOLDER, 18.0).color(hue(0x00FF_C740)))
+                        .child(icon(&SHIELD, 18.0).color(hue(0x005F_CF8C))),
                 )
                 .child(label(name, 14.0, 500.0, t.text))
                 .child(label(note, 12.5, 400.0, t.dim(0.58))),
@@ -1475,9 +1482,9 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                                 16.0,
                             )
                             .color(match i {
-                                1 => hue(0x00F5_C542),
+                                1 => hue(0x00FF_C740),
                                 2 => accent(t),
-                                _ => hue(0x00E8_8A2B),
+                                _ => hue(0x00FF_C740),
                             }),
                         )
                         .child(label(
@@ -1882,7 +1889,7 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
     // Provider mark hues (v1 brand marks paint in colour).
     let mark = |i: usize| match i {
         1 => hue(0x00D9_7757),
-        3 => hue(0x003B_82F6),
+        3 => hue(0x004B_A8F5),
         _ => t.text,
     };
     let mut left = col().w(248.0).padding(12.0).gap(2.0);
@@ -2437,7 +2444,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .pr(9.0)
             .radius(11.0)
             .fill(t.wash(0.06))
-            .child(icon(&FOLDER, 12.0).color(t.dim(0.45)))
+            .child(icon(&FOLDER, 13.0).color(t.pack(0x00FE_C844)))
             .child(label(&front.chip, 12.0, 500.0, t.dim(0.68)).truncate()),
     );
     body = body.child(header);
@@ -2675,7 +2682,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         .on_press(|s: &mut State| {
                             s.settings.patch("schedule_new", "open");
                         })
-                        .child(icon(&PLUS, 16.0).color(t.dim(0.62))),
+                        .child(icon(&PLUS, 16.0).color(t.pack(0x0067_B0EC))),
                 ),
         );
     let mut rows = col().grow(1.0).min_h(0.0);
@@ -2787,7 +2794,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         .radius(8.0)
                         .center()
                         .fill(t.wash(0.06))
-                        .child(icon(&CALENDAR, 14.0).color(t.dim(0.62))),
+                        .child(icon(&CALENDAR, 15.0).color(t.pack(0x00F8_9EBD))),
                 )
                 .child(label(name, 13.0, 600.0, t.text).wrap())
                 .child(label(blurb, 12.0, 400.0, t.dim(0.62)).wrap())
@@ -2859,7 +2866,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         .fill(t.card)
                         .border(1.0, t.wash(0.10))
                         .shadow(1.0, 3.0, Color::BLACK.alpha(0.05))
-                        .child(icon(&CALENDAR, 18.0).color(hue(0x00E5_6B9A))),
+                        .child(icon(&CALENDAR, 18.0).color(t.pack(0x00F8_9EBD))),
                 )
                 .child(label("Choose a schedule", 20.0, 600.0, t.text))
                 .child(

@@ -13,7 +13,7 @@
 mod overlay;
 
 pub use overlay::overlay;
-pub(crate) use overlay::{FOLDER_FILLED, FOLDERS_FILLED, folder_color};
+pub(crate) use overlay::{FOLDER_FILLED, FOLDERS_FILLED};
 
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
@@ -224,7 +224,7 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         .child(
             el().size(16.0, 16.0)
                 .center()
-                .child(icon(&MARK, 12.0).color(crate::CLAUDE)),
+                .child(icon(&MARK, 13.0).color(crate::CLAUDE)),
         )
         .child(
             col()

@@ -5,20 +5,20 @@
 use rune::{Color, El, Icon, TextEdit, col, el, icon, row, text_input};
 
 use super::{Create, Filter, Menu, View, derive_name, submit_create};
-use crate::{CHECK, MARK, SEARCH, State, Tokens, font, glyph, hue, label};
+use crate::{CHECK, MARK, SEARCH, State, Tokens, font, glyph, label};
 
 static ACTIVITY: Icon = glyph(
     "activity",
-    r#"<path d="M3 12h4l2.5-6 4 12L16 12h5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<path d="M3 12h4l2.5-6 4 12L16 12h5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 pub static FOLDERS: Icon = glyph(
     "folders",
-    r#"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
+    r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="#FE9D5B" stroke-width="2.1" stroke-linejoin="round"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#FE9D5B" stroke-width="1.4" stroke-linejoin="round"/>"##,
 );
 /// v1 folder mark is filled, not outline (b482d8f refs:
 /// yellow front, orange back tab, thin dark outline).
-/// Front paints `currentColor` so callers pick the theme
-/// yellow via [`folder_color`].
+/// Front paints `currentColor` so callers pick the pack
+/// yellow (`Tokens::pack(0x00FE_C844)`).
 pub static FOLDER_FILLED: Icon = glyph(
     "folder-filled",
     r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="#fea467"/><path d="M3 10.5h18V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#41375a" stroke-width="0.9" stroke-linejoin="round"/>"##,
@@ -28,15 +28,9 @@ pub static FOLDERS_FILLED: Icon = glyph(
     r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="#fea467"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="#fea467"/><path d="M3 12h14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#41375a" stroke-width="0.9" stroke-linejoin="round"/>"##,
 );
 
-/// Theme yellow for the filled folder front (refs:
-/// #fecb53 light, #e8b63e dark).
-pub fn folder_color(t: Tokens) -> rune::Color {
-    hue(if t.dark { 0x00E8_B63E } else { 0x00FE_CB53 })
-}
-
 static FOLDER_PLUS: Icon = glyph(
     "folder-plus",
-    r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 11v5M9.5 13.5h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#FE9D5B" stroke-width="1.4" stroke-linejoin="round"/><path d="M12 11v5M9.5 13.5h5" stroke="#fff" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
 
 fn menu_panel(key: &str, w: f32, t: Tokens) -> El {
@@ -202,7 +196,7 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
                 ..Create::default()
             });
         })
-        .child(icon(glyph, 16.0).color(folder_color(t)).mt(2.0))
+        .child(icon(glyph, 17.0).color(t.pack(0x00FE_C844)).mt(2.0))
         .child(
             col()
                 .grow(1.0)
@@ -300,7 +294,7 @@ fn create_dialog(s: &State, t: Tokens) -> El {
                 .gap(8.0)
                 .child(
                     icon(if create.group { &FOLDERS } else { &FOLDER_PLUS }, 17.0)
-                        .color(hue(0x00D9_9A2B)),
+                        .color(t.pack(0x00FE_C844)),
                 )
                 .child(label(title, 15.0, 600.0, t.text)),
         )
@@ -399,7 +393,7 @@ fn search_palette(s: &State, t: Tokens) -> El {
                 .items_center()
                 .gap(8.0)
                 .px(10.0)
-                .child(icon(&SEARCH, 16.0).color(t.dim(0.55)))
+                .child(icon(&SEARCH, 16.0).color(t.pack(0x00FA_CE63)))
                 .child(
                     text_input(&s.projects_ui.query, font(15.0, 400.0))
                         .key("search-input")
@@ -460,9 +454,9 @@ fn search_palette(s: &State, t: Tokens) -> El {
                             } else {
                                 &FOLDER_FILLED
                             },
-                            15.0,
+                            16.0,
                         )
-                        .color(folder_color(t)),
+                        .color(t.pack(0x00FE_C844)),
                     )
                     .child(
                         label(&p.name, 14.0, 400.0, t.text)
@@ -503,7 +497,7 @@ fn search_palette(s: &State, t: Tokens) -> El {
                             s.projects_ui.search_open = false;
                             s.request_open();
                         })
-                        .child(icon(&MARK, 12.0).color(crate::CLAUDE))
+                        .child(icon(&MARK, 13.0).color(crate::CLAUDE))
                         .child(
                             label(&th.title, 14.0, 400.0, t.text)
                                 .grow(1.0)
