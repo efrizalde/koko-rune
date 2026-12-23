@@ -47,7 +47,7 @@
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 
 use crate::{
-    AGENT_KINDS, AGENTS, BELL, CALENDAR, CHEV_D, CHEV_R, CUBE, FOLDER, GEAR, KEYBOARD, MARK, Mode,
+    AGENT_KINDS, AGENTS, BELL, CALENDAR, CHEV_D, CHEV_R, FOLDER, GEAR, KEYBOARD, Mode,
     PERMISSION_MODES, PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State, Tokens, font, glyph, hue,
     label,
 };
@@ -95,6 +95,10 @@ static SERVER: Icon = glyph(
 static PHONE: Icon = glyph(
     "phone",
     r#"<rect x="7" y="2.5" width="10" height="19" rx="2.5" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1"/><path d="M10.5 18.8h3" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+);
+static WIFI: Icon = glyph(
+    "wifi",
+    r#"<path d="M2.5 9a15 15 0 0 1 19 0M5.5 12.5a10.5 10.5 0 0 1 13 0M8.6 16a6 6 0 0 1 6.8 0" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="19.2" r="1.3" fill="currentColor"/>"#,
 );
 static TRAY: Icon = glyph(
     "tray",
@@ -533,6 +537,45 @@ pub enum Call {
     Revoke(String),
     /// `access.tokens.revoke_all {except_self: true}`.
     RevokeAll,
+    /// `access.pairing.create` (pair dialog invitation).
+    PairCreate {
+        /// ClientRole wire word.
+        role: String,
+        /// Required for operator/admin.
+        allow_elevated: bool,
+        /// Token lifetime; `None` = never expires.
+        expires_in_secs: Option<u64>,
+    },
+    /// `access.exposure.set {tailscale, mode?}`.
+    ExposureSet {
+        /// Reachable over Tailscale.
+        tailscale: bool,
+        /// TailscaleAccessMode when enabling.
+        mode: Option<String>,
+    },
+    /// `access.tokens.restore {token_id}`.
+    Restore(String),
+    /// `access.tokens.delete {token_id}`.
+    DeleteToken(String),
+    /// `mcp_gateway.get {}`: Tools pane view.
+    ToolsGet,
+    /// `mcp_gateway.found {}`: servers in agents' settings.
+    ToolsFound,
+    /// `mcp_gateway.set_enabled {enabled}`.
+    ToolsSetEnabled(bool),
+    /// `mcp_gateway.save_server` (server JSON serialized:
+    /// `Call` stays `Eq`).
+    ToolsSave {
+        server: String,
+        previous_name: Option<String>,
+        found: Option<(String, String)>,
+    },
+    /// `mcp_gateway.remove_server {name}`.
+    ToolsRemove(String),
+    /// `mcp_gateway.check {name}`: start/check a server.
+    ToolsCheck(String),
+    /// `mcp_gateway.operations {server, limit: 5}`.
+    ToolsOperations(String),
 }
 
 impl Call {
@@ -547,13 +590,70 @@ impl Call {
             Self::Exposure => ("access.exposure.get", json!({})),
             Self::Revoke(id) => ("access.tokens.revoke", json!({ "token_id": id })),
             Self::RevokeAll => ("access.tokens.revoke_all", json!({ "except_self": true })),
+            Self::PairCreate {
+                role,
+                allow_elevated,
+                expires_in_secs,
+            } => {
+                let mut params = json!({ "role": role });
+                if *allow_elevated {
+                    params["allow_elevated"] = json!(true);
+                }
+                if let Some(secs) = expires_in_secs {
+                    params["expires_in_secs"] = json!(secs);
+                }
+                ("access.pairing.create", params)
+            }
+            Self::ExposureSet { tailscale, mode } => {
+                let mut params = json!({ "tailscale": tailscale });
+                if let Some(mode) = mode {
+                    params["mode"] = json!(mode);
+                }
+                ("access.exposure.set", params)
+            }
+            Self::Restore(id) => ("access.tokens.restore", json!({ "token_id": id })),
+            Self::DeleteToken(id) => ("access.tokens.delete", json!({ "token_id": id })),
+            Self::ToolsGet => ("mcp_gateway.get", json!({})),
+            Self::ToolsFound => ("mcp_gateway.found", json!({})),
+            Self::ToolsSetEnabled(enabled) => {
+                ("mcp_gateway.set_enabled", json!({ "enabled": enabled }))
+            }
+            Self::ToolsSave {
+                server,
+                previous_name,
+                found,
+            } => (
+                "mcp_gateway.save_server",
+                json!({
+                    "server": serde_json::from_str::<serde_json::Value>(server)
+                        .unwrap_or_else(|_| json!({})),
+                    "previous_name": previous_name,
+                    "found": found.as_ref().map(|(harness, name)| {
+                        json!({ "harness": harness, "name": name })
+                    }),
+                }),
+            ),
+            Self::ToolsRemove(name) => ("mcp_gateway.remove_server", json!({ "name": name })),
+            Self::ToolsCheck(name) => ("mcp_gateway.check", json!({ "name": name })),
+            Self::ToolsOperations(name) => (
+                "mcp_gateway.operations",
+                json!({ "server": name, "limit": 5 }),
+            ),
         }
     }
 
     /// Reads may drop silently offline (next open re-reads);
     /// mutations must settle named.
     pub fn is_mutation(&self) -> bool {
-        !matches!(self, Self::Registry | Self::Devices | Self::Exposure)
+        !matches!(
+            self,
+            Self::Registry
+                | Self::Devices
+                | Self::Exposure
+                | Self::ToolsGet
+                | Self::ToolsFound
+                | Self::ToolsOperations(_)
+        )
     }
 }
 
@@ -625,6 +725,131 @@ pub struct DeviceRow {
     pub caption: String,
     pub role: String,
     pub revoked: bool,
+}
+
+/// `access.exposure.get` (v1 `Exposure`): how this machine
+/// is reached, for the pair dialog's Connection group and
+/// the paired-devices reach strip.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExposureInfo {
+    pub tailscale: bool,
+    pub tailscale_ip: Option<String>,
+    pub installed: Option<bool>,
+    pub running: Option<bool>,
+    pub detail: Option<String>,
+    pub dns_name: Option<String>,
+    pub magic_dns: Option<bool>,
+    pub https_certs: Option<bool>,
+    pub mode: Option<String>,
+    pub serve_url: Option<String>,
+    pub serve_port: Option<u64>,
+}
+
+fn parse_exposure(v: &serde_json::Value) -> ExposureInfo {
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let flag = |k: &str| v.get(k).and_then(serde_json::Value::as_bool);
+    ExposureInfo {
+        tailscale: flag("tailscale").unwrap_or(false),
+        tailscale_ip: text("tailscale_ip"),
+        installed: flag("tailscale_installed"),
+        running: flag("tailscale_running"),
+        detail: text("tailscale_detail"),
+        dns_name: text("tailscale_dns_name"),
+        magic_dns: flag("magic_dns_enabled"),
+        https_certs: flag("https_certs_enabled"),
+        mode: text("tailscale_mode"),
+        serve_url: text("tailscale_serve_url"),
+        serve_port: v
+            .get("tailscale_serve_port")
+            .and_then(serde_json::Value::as_u64),
+    }
+}
+
+/// One live pairing invitation (`access.pairing.create`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invitation {
+    pub code: String,
+    pub expires_at: String,
+    pub endpoints: Vec<String>,
+    pub expired: bool,
+}
+
+/// Pair-a-device dialog state (v1 environments/Dialogs
+/// `DeviceAccess`): role/expiry form, then the invitation
+/// (QR + code + address), over the paired-device list.
+#[derive(Debug)]
+pub struct PairDialog {
+    /// Index into `PAIR_ROLES`; opens on Agent (v1).
+    pub role: usize,
+    pub allow_elevated: bool,
+    /// Index into `PAIR_EXPIRY`; opens on Never.
+    pub expiry: usize,
+    pub invitation: Option<Invitation>,
+    pub busy: bool,
+    pub exposure_busy: bool,
+    pub error: Option<String>,
+    pub show_revoked: bool,
+    pub zoom: bool,
+    pub copied: bool,
+}
+
+impl Default for PairDialog {
+    fn default() -> Self {
+        Self {
+            role: 1,
+            allow_elevated: false,
+            expiry: 0,
+            invitation: None,
+            busy: false,
+            exposure_busy: false,
+            error: None,
+            show_revoked: false,
+            zoom: false,
+            copied: false,
+        }
+    }
+}
+
+/// v1 ROLES: wire word, label, hint.
+const PAIR_ROLES: [(&str, &str, &str); 4] = [
+    (
+        "viewer",
+        "Viewer",
+        "Read-only: it can follow threads and machines but not change them.",
+    ),
+    (
+        "agent",
+        "Agent",
+        "Runs threads and their tools and reviews changes. No terminal, accounts or network admin.",
+    ),
+    (
+        "operator",
+        "Operator",
+        "Everything an agent can do, plus direct terminal access.",
+    ),
+    (
+        "admin",
+        "Admin",
+        "Full control, including terminals, accounts and network administration.",
+    ),
+];
+
+/// v1 EXPIRY: seconds (0 = never), label.
+const PAIR_EXPIRY: [(u64, &str); 5] = [
+    (0, "Never"),
+    (3600, "In 1 hour"),
+    (86400, "In 24 hours"),
+    (604800, "In 7 days"),
+    (2592000, "In 30 days"),
+];
+
+fn pair_elevated(role: usize) -> bool {
+    role >= 2
 }
 
 fn device_caption(v: &serde_json::Value, now_secs: i64) -> String {
@@ -857,6 +1082,13 @@ pub struct Settings {
     /// Harness whose update check is in flight / its note.
     pub checking: Option<String>,
     pub check_note: Option<(String, String)>,
+    /// `daemon.info` features carry `acp.agents.v1`;
+    /// `None` until info lands (v1 paints nothing under
+    /// Installed), `Some(false)` = the "More agents"
+    /// update row, never a registry read.
+    pub acp_supported: Option<bool>,
+    /// `daemon.info.environment_id` (pairing invitation).
+    pub environment_id: String,
     /// ACP registry catalog; `None` = not read yet.
     pub registry: Option<Vec<RegistryAgent>>,
     pub registry_error: Option<String>,
@@ -884,7 +1116,27 @@ pub struct Settings {
     /// `access.exposure.get` tailscale reach; `None` =
     /// unknown/unsupported (strip fact hidden, v1).
     pub exposure_tailscale: Option<bool>,
-    pub pair_note: bool,
+    /// Full exposure fact for the pair dialog; the strip
+    /// reads `exposure_tailscale` alone.
+    pub exposure: Option<ExposureInfo>,
+    /// `access_write` scope from daemon.info (v1
+    /// deviceAccess): gates dialog mutations.
+    pub access_writes: bool,
+    /// Pair-a-device dialog; `None` = closed.
+    pub pair: Option<PairDialog>,
+    /// Pair dialog address field (kept beside the dialog
+    /// so text_input can borrow it directly).
+    pub pair_address: TextEdit,
+    // Tools (MCP gateway)
+    pub tools: Option<McpView>,
+    pub tools_error: Option<String>,
+    pub tools_found: Option<Vec<McpFound>>,
+    pub tools_found_error: Option<String>,
+    pub tools_requested: bool,
+    /// Busy key: "" / "gateway" / server name.
+    pub tools_busy: String,
+    pub tools_sheet: Option<ToolSheet>,
+    pub tools_edits: Vec<TextEdit>,
     /// Poll deadlines (frame clock seconds) for the
     /// devices (5s) / exposure (10s) re-reads.
     pub devices_due: f64,
@@ -952,6 +1204,8 @@ impl Default for Settings {
             disabled_providers: None,
             checking: None,
             check_note: None,
+            acp_supported: None,
+            environment_id: String::new(),
             registry: None,
             registry_error: None,
             registry_requested: false,
@@ -970,7 +1224,18 @@ impl Default for Settings {
             devices_requested: false,
             show_revoked: false,
             exposure_tailscale: None,
-            pair_note: false,
+            exposure: None,
+            access_writes: false,
+            pair: None,
+            pair_address: TextEdit::default(),
+            tools: None,
+            tools_error: None,
+            tools_found: None,
+            tools_found_error: None,
+            tools_requested: false,
+            tools_busy: String::new(),
+            tools_sheet: None,
+            tools_edits: Vec::new(),
             devices_due: 0.0,
             exposure_due: 0.0,
             schedules: seed_schedules(),
@@ -1060,10 +1325,11 @@ impl Settings {
                     .map(str::to_owned)
                     .collect(),
             );
-        } else if doc.get("disabled_providers").is_none() && doc.is_object() {
-            // Older daemon without the field: v1 still shows
-            // switches once settings land (empty = all on).
-            self.disabled_providers = Some(Vec::new());
+        } else if doc.is_object() {
+            // No field = v1 `disabled_providers` undefined:
+            // enable switches stay hidden (8e4c057 ref seed
+            // has no field and no switches).
+            self.disabled_providers = None;
         }
         if let Some(c) = doc.get("compaction").filter(|c| c.is_object()) {
             if let Some(idle) = c.get("idle").and_then(serde_json::Value::as_str) {
@@ -1099,6 +1365,195 @@ impl Settings {
     /// Queues one settings-pane call for `poll` to drain.
     pub fn queue_call(&mut self, call: Call) {
         self.outbox.push(Out::Call(call));
+    }
+
+    /// Opens the pair dialog fresh (v1 mounts per open)
+    /// and re-reads exposure + devices.
+    pub fn open_pair(&mut self) {
+        self.pair = Some(PairDialog::default());
+        self.queue_call(Call::Exposure);
+        self.queue_call(Call::Devices);
+    }
+
+    /// Creates an invitation from the dialog form; the
+    /// elevated gate is the caller's (button disabled).
+    pub fn create_invitation(&mut self) {
+        let Some(pair) = &mut self.pair else {
+            return;
+        };
+        if pair.busy {
+            return;
+        }
+        pair.busy = true;
+        pair.error = None;
+        let role = PAIR_ROLES[pair.role.min(3)].0.to_owned();
+        let allow_elevated = pair.allow_elevated && pair_elevated(pair.role);
+        let secs = PAIR_EXPIRY[pair.expiry.min(4)].0;
+        self.queue_call(Call::PairCreate {
+            role,
+            allow_elevated,
+            expires_in_secs: (secs > 0).then_some(secs),
+        });
+    }
+
+    /// Opens the Tools sheet for an entry, a found server
+    /// (prefilled, saved switched off), or a new server.
+    pub fn open_tool_sheet(&mut self, entry: Option<&McpEntry>, found: Option<&McpFound>) {
+        let server = entry.map(|e| &e.server).or(found.map(|f| &f.server));
+        let (form, edits) = match server {
+            Some(server) => {
+                let mut edits = vec![
+                    TextEdit::new(&server.name),
+                    TextEdit::new(&server.command),
+                    TextEdit::new(server.args.join("\n")),
+                    TextEdit::new(&server.cwd),
+                    TextEdit::new(&server.url),
+                ];
+                let mut values = Vec::new();
+                for (key, value, secret) in &server.values {
+                    edits.push(TextEdit::new(key));
+                    edits.push(TextEdit::new(if *secret {
+                        ""
+                    } else {
+                        value.as_deref().unwrap_or_default()
+                    }));
+                    values.push((*secret, *secret));
+                }
+                (
+                    ToolForm {
+                        enabled: server.enabled,
+                        kind: usize::from(server.kind == "http"),
+                        values,
+                        projects: server.projects.clone(),
+                        harnesses: server.harnesses.clone(),
+                        threads: server.threads.clone(),
+                        process: match server.process.as_str() {
+                            "shared" => 1,
+                            "per_thread" => 2,
+                            _ => 0,
+                        },
+                        keep_running: server.keep_running,
+                    },
+                    edits,
+                )
+            }
+            None => (
+                ToolForm {
+                    enabled: true,
+                    kind: 0,
+                    values: Vec::new(),
+                    projects: None,
+                    harnesses: None,
+                    threads: None,
+                    process: 0,
+                    keep_running: false,
+                },
+                vec![TextEdit::default(); 5],
+            ),
+        };
+        self.tools_edits = edits;
+        let entry_name = entry.map(|e| e.server.name.clone());
+        if let Some(name) = &entry_name {
+            self.queue_call(Call::ToolsOperations(name.clone()));
+        }
+        self.tools_sheet = Some(ToolSheet {
+            entry_name,
+            found: found.map(|f| (f.harness.clone(), f.name.clone())),
+            form,
+            problem: None,
+            error: None,
+            saving: false,
+            confirming_remove: false,
+            operations: None,
+        });
+    }
+
+    /// Validates the sheet form (v1 serverFromForm) and
+    /// queues the save; problems stay on the sheet.
+    pub fn save_tool_sheet(&mut self) {
+        let Some(sheet) = &self.tools_sheet else {
+            return;
+        };
+        if sheet.saving {
+            return;
+        }
+        let text = |slot: usize| {
+            self.tools_edits
+                .get(slot)
+                .map_or_else(String::new, |edit| edit.text.clone())
+        };
+        let form = sheet.form.clone();
+        let built = build_mcp_server(&form, &text);
+        match built {
+            Err(problem) => {
+                if let Some(sheet) = &mut self.tools_sheet {
+                    sheet.problem = Some(problem);
+                }
+            }
+            Ok(mut server) => {
+                let previous_name = sheet.entry_name.clone();
+                let found = sheet.found.clone();
+                if found.is_some() {
+                    server["enabled"] = serde_json::json!(false);
+                }
+                if let Some(sheet) = &mut self.tools_sheet {
+                    sheet.saving = true;
+                    sheet.problem = None;
+                    sheet.error = None;
+                }
+                self.queue_call(Call::ToolsSave {
+                    server: server.to_string(),
+                    previous_name,
+                    found,
+                });
+            }
+        }
+    }
+
+    /// Seeded Tools scene: gateway on, one running server,
+    /// one missing its token, one found in Claude Code.
+    pub fn seed_tools(&mut self) {
+        let view = serde_json::json!({
+            "enabled": true,
+            "max_servers": 30,
+            "servers": [
+                {
+                    "server": {
+                        "name": "filesystem", "enabled": true,
+                        "transport": {"kind": "stdio", "command": "npx",
+                            "args": ["-y", "@modelcontextprotocol/server-filesystem", "/seed"]},
+                        "scope": {}
+                    },
+                    "status": {"state": "connected",
+                        "tools": ["read_file","write_file","list_directory","search_files","get_file_info","create_directory","move_file","edit_file","directory_tree","read_multiple_files","read_text_file","read_media_file","list_allowed_directories","search"],
+                        "omitted_tools": []},
+                    "per_thread": false
+                },
+                {
+                    "server": {
+                        "name": "github", "enabled": true,
+                        "transport": {"kind": "http", "url": "https://api.githubcopilot.com/mcp/",
+                            "headers": {"Authorization": {"secret": true}}},
+                        "scope": {}
+                    },
+                    "status": {"state": "needs_sign_in",
+                        "missing_secrets": ["Authorization"]},
+                    "per_thread": false
+                }
+            ]
+        });
+        self.tools = Some(parse_mcp_view(&view));
+        self.tools_found = Some(vec![McpFound {
+            harness: "claude-code".to_owned(),
+            name: "linear".to_owned(),
+            server: parse_mcp_server(&serde_json::json!({
+                "name": "linear", "enabled": true,
+                "transport": {"kind": "http", "url": "https://mcp.linear.app/mcp"},
+                "scope": {}
+            })),
+            added: false,
+        }]);
+        self.tools_requested = true;
     }
 
     /// Folds one settled settings-pane call. Errors land as
@@ -1148,6 +1603,7 @@ impl Settings {
             (Call::Exposure, Ok(value)) => {
                 self.exposure_tailscale =
                     value.get("tailscale").and_then(serde_json::Value::as_bool);
+                self.exposure = Some(parse_exposure(&value));
             }
             // Exposure is a strip fact: a daemon without it
             // just keeps the fact hidden (v1 swallows).
@@ -1157,6 +1613,197 @@ impl Settings {
                     for row in rows.iter_mut().filter(|r| &r.id == id) {
                         row.revoked = true;
                     }
+                }
+            }
+            (Call::PairCreate { .. }, Ok(value)) => {
+                let invitation = Invitation {
+                    code: value
+                        .get("code")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    expires_at: value
+                        .get("expires_at")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    endpoints: value
+                        .get("endpoints")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|rows| {
+                            rows.iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    expired: false,
+                };
+                let address = suggested_address(&invitation.endpoints, self.exposure.as_ref());
+                self.pair_address = TextEdit::new(&address);
+                if let Some(pair) = &mut self.pair {
+                    pair.busy = false;
+                    pair.error = None;
+                    pair.copied = false;
+                    pair.invitation = Some(invitation);
+                }
+            }
+            (Call::PairCreate { .. }, Err(reason)) => {
+                if let Some(pair) = &mut self.pair {
+                    pair.busy = false;
+                    pair.error = Some(format!("Couldn't create the invitation. {reason}"));
+                }
+            }
+            (Call::ExposureSet { .. }, Ok(value)) => {
+                self.exposure_tailscale =
+                    value.get("tailscale").and_then(serde_json::Value::as_bool);
+                self.exposure = Some(parse_exposure(&value));
+                // A live invitation follows the new exposure:
+                // fresh code at the reachable address (v1).
+                let recreate = self
+                    .pair
+                    .as_ref()
+                    .is_some_and(|pair| pair.invitation.is_some());
+                if let Some(pair) = &mut self.pair {
+                    pair.exposure_busy = false;
+                }
+                if recreate {
+                    self.create_invitation();
+                }
+            }
+            (Call::ExposureSet { .. }, Err(reason)) => {
+                if let Some(pair) = &mut self.pair {
+                    pair.exposure_busy = false;
+                    pair.error = Some(format!(
+                        "Couldn't change how this machine is reached. {reason}"
+                    ));
+                }
+            }
+            (Call::Restore(id), Ok(_)) => {
+                if let Some(rows) = &mut self.devices {
+                    for row in rows.iter_mut().filter(|r| &r.id == id) {
+                        row.revoked = false;
+                    }
+                }
+            }
+            (Call::DeleteToken(id), Ok(_)) => {
+                if let Some(rows) = &mut self.devices {
+                    rows.retain(|r| &r.id != id);
+                }
+            }
+            (Call::Restore(_) | Call::DeleteToken(_), Err(reason)) => {
+                self.devices_error = Some(reason);
+            }
+            (Call::ToolsGet, Ok(value)) => {
+                self.tools = Some(parse_mcp_view(&value));
+                self.tools_error = None;
+            }
+            (Call::ToolsGet, Err(reason)) => {
+                if self.tools.is_none() {
+                    self.tools_error = Some(reason);
+                }
+                self.tools_requested = false;
+            }
+            (Call::ToolsFound, Ok(value)) => {
+                self.tools_found = Some(
+                    value
+                        .get("servers")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|rows| {
+                            rows.iter()
+                                .map(|row| McpFound {
+                                    harness: row
+                                        .get("harness")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    name: row
+                                        .get("name")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    server: parse_mcp_server(
+                                        row.get("server").unwrap_or(&serde_json::Value::Null),
+                                    ),
+                                    added: row
+                                        .get("added")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(false),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                );
+                self.tools_found_error = None;
+            }
+            (Call::ToolsFound, Err(reason)) => {
+                if self.tools_found.is_none() {
+                    self.tools_found_error = Some(reason);
+                }
+            }
+            (
+                Call::ToolsSetEnabled(_) | Call::ToolsSave { .. } | Call::ToolsRemove(_),
+                Ok(value),
+            ) => {
+                self.tools = Some(parse_mcp_view(&value));
+                self.tools_error = None;
+                self.tools_busy.clear();
+                if self.tools_sheet.as_ref().is_some_and(|sheet| sheet.saving) {
+                    self.tools_sheet = None;
+                }
+                self.queue_call(Call::ToolsFound);
+            }
+            (Call::ToolsCheck(_), Ok(_)) => {
+                self.tools_busy.clear();
+                self.queue_call(Call::ToolsGet);
+                self.queue_call(Call::ToolsFound);
+            }
+            (
+                Call::ToolsSetEnabled(_)
+                | Call::ToolsSave { .. }
+                | Call::ToolsRemove(_)
+                | Call::ToolsCheck(_),
+                Err(reason),
+            ) => {
+                self.tools_busy.clear();
+                if let Some(sheet) = &mut self.tools_sheet
+                    && sheet.saving
+                {
+                    sheet.saving = false;
+                    sheet.error = Some(reason);
+                } else {
+                    self.tools_error = Some(reason);
+                }
+            }
+            (Call::ToolsOperations(_), Ok(value)) => {
+                if let Some(sheet) = &mut self.tools_sheet {
+                    sheet.operations = Some(
+                        value
+                            .get("operations")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|rows| {
+                                rows.iter()
+                                    .map(|row| {
+                                        let (line, tone) = mcp_operation_line(
+                                            row.get("tool")
+                                                .and_then(serde_json::Value::as_str)
+                                                .unwrap_or_default(),
+                                            row.get("state")
+                                                .and_then(serde_json::Value::as_str)
+                                                .unwrap_or_default(),
+                                            row.get("problem").and_then(serde_json::Value::as_str),
+                                        );
+                                        (line, tone.to_owned())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            (Call::ToolsOperations(_), Err(_)) => {
+                if let Some(sheet) = &mut self.tools_sheet {
+                    sheet.operations = Some(Vec::new());
                 }
             }
             (Call::RevokeAll, Ok(_)) => {
@@ -1177,14 +1824,46 @@ impl Settings {
     /// from `poll` with the frame clock; only connected
     /// panes queue, seeded scenes never fetch.
     pub fn tick(&mut self, now: f64, connected: On) {
+        if connected == On::Yes && self.pair.is_some() {
+            // Dialog list/exposure follow the page cadence;
+            // the invitation code expires on wall time.
+            if now >= self.devices_due {
+                self.devices_due = now + 5.0;
+                self.queue_call(Call::Devices);
+            }
+            if let Some(pair) = &mut self.pair
+                && let Some(invitation) = &mut pair.invitation
+                && !invitation.expired
+            {
+                let wall = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+                if let Some(at) = crate::rest::rfc3339_secs(&invitation.expires_at)
+                    && wall >= at
+                {
+                    invitation.expired = true;
+                    pair.zoom = false;
+                }
+            }
+        }
         if !self.open || connected == On::No {
             return;
         }
         match TABS[self.tab.min(TABS.len() - 1)].id {
             "agents" if self.agent_page == 0 => {
-                if self.registry.is_none() && !self.registry_requested {
+                if self.acp_supported == Some(true)
+                    && self.registry.is_none()
+                    && !self.registry_requested
+                {
                     self.registry_requested = true;
                     self.queue_call(Call::Registry);
+                }
+            }
+            "tools" => {
+                if !self.tools_requested {
+                    self.tools_requested = true;
+                    self.queue_call(Call::ToolsGet);
+                    self.queue_call(Call::ToolsFound);
                 }
             }
             "devices" => {
@@ -1207,7 +1886,12 @@ impl Settings {
     /// catalog (37, v1 fixture count), switches live.
     /// Scene-only; live panes read the daemon.
     pub fn seed_agents(&mut self) {
-        self.disabled_providers = Some(Vec::new());
+        // Ref seed (8e4c057 fakedaemon): settings document
+        // has no `disabled_providers` (no switches) and
+        // `daemon.info.features` is [] (no ACP: the
+        // "More agents" update row, no registry grid).
+        self.disabled_providers = None;
+        self.acp_supported = Some(false);
         self.compaction_background = vec!["claude-code".to_owned()];
         self.compaction_tokens = vec![("codex".to_owned(), 200_000)];
         let popular: [(&str, &str, &str, &str); 6] = [
@@ -1305,6 +1989,34 @@ impl Settings {
         ]);
         self.devices_requested = true;
         self.exposure_tailscale = Some(true);
+        self.access_writes = true;
+        self.exposure = Some(ExposureInfo {
+            tailscale: true,
+            tailscale_ip: Some("100.64.0.2".to_owned()),
+            installed: Some(true),
+            running: Some(true),
+            dns_name: Some("studio.example.ts.net".to_owned()),
+            magic_dns: Some(true),
+            https_certs: Some(true),
+            mode: Some("magic_dns_ws".to_owned()),
+            ..ExposureInfo::default()
+        });
+    }
+
+    /// Seeded pair-dialog scene: devices seed plus a live
+    /// invitation at a Tailscale address (QR paints).
+    pub fn seed_pair(&mut self) {
+        self.seed_devices();
+        self.environment_id = "seed-environment".to_owned();
+        let mut pair = PairDialog::default();
+        self.pair_address = TextEdit::new("https://studio.example.ts.net");
+        pair.invitation = Some(Invitation {
+            code: "123456".to_owned(),
+            expires_at: "2027-01-22T14:32:00Z".to_owned(),
+            endpoints: vec!["https://studio.example.ts.net".to_owned()],
+            expired: false,
+        });
+        self.pair = Some(pair);
     }
 
     /// Answer the front request with option `i`; the queue
@@ -2666,52 +3378,101 @@ fn ghost_btn(
         .child(label(text, 13.0, 500.0, color))
 }
 
-static SWIRL: Icon = glyph(
-    "swirl",
-    r#"<path d="M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M12 7.5a4.5 4.5 0 1 0 4.5 4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M21 3v5h-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
-);
-static SQUARE_OUT: Icon = glyph(
-    "square-out",
-    r#"<rect x="5" y="3.5" width="14" height="17" rx="1.5" fill="none" stroke="currentColor" stroke-width="3.4"/><rect x="9.5" y="10" width="5" height="6.5" fill="currentColor" fill-opacity="0.4"/>"#,
-);
-static SLASH_CIRCLE: Icon = glyph(
-    "slash-circle",
-    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M6 18 18 6" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
-);
+/// Provider brand marks (v1 `providerMarks.ts` vectors at
+/// 8e4c057, fill retinted to currentColor): claude/openai/
+/// cursor/grok/pi. omp/antigravity/opencode are colour
+/// rasters in v1; drawn shapes below approximate them.
+static MARK_CLAUDE: Icon = Icon {
+    name: "claude",
+    view: 257.0,
+    body: "<path fill=\"currentColor\" d=\"m50.23 170.32 50.36-28.26.843-2.46-.843-1.36h-2.46l-8.43-.518-28.77-.778-24.95-1.04-24.18-1.3-6.09-1.3L0 125.8l.583-3.76 5.12-3.43 7.32.648 16.2 1.1 24.3 1.69 17.63 1.04 26.12 2.72h4.15l.583-1.69-1.43-1.04-1.1-1.04-25.15-17.05-27.22-18.02-14.26-10.37-7.71-5.25-3.89-4.92-1.69-10.76 7-7.71 9.4.649 2.4.648 9.53 7.32 20.35 15.75L94.82 91.9l3.89 3.24 1.55-1.1.195-.777-1.75-2.92-14.45-26.12-15.43-26.57-6.87-11.02-1.81-6.61c-.648-2.72-1.1-4.99-1.1-7.78l7.97-10.82L71.42 0 82.05 1.43l4.47 3.89 6.61 15.1 10.69 23.79 16.59 32.34 4.86 9.59 2.59 8.88.973 2.72h1.69v-1.56l1.36-18.21 2.53-22.36 2.46-28.78.843-8.1 4.02-9.72 7.97-5.25 6.22 2.98 5.12 7.32-.713 4.73-3.05 19.77-5.96 30.98-3.89 20.74h2.27l2.59-2.59 10.5-13.93 17.63-22.04 7.78-8.75 9.07-9.66 5.83-4.6h11.02l8.1 12.05-3.63 12.44-11.34 14.39-9.4 12.18-13.48 18.15-8.43 14.52.778 1.17 2.01-.194 30.46-6.48 16.46-2.98 19.64-3.37 8.88 4.15.971 4.21-3.5 8.62-21 5.18-24.63 4.93-36.68 8.69-.454.32.519.65 16.53 1.55 7.07.389h17.3l32.21 2.4 8.43 5.57 5.05 6.8-.843 5.18-12.96 6.61-17.5-4.15-40.83-9.72-14-3.5h-1.94v1.17l11.67 11.41 21.39 19.31 26.77 24.89 1.36 6.16-3.43 4.86-3.63-.518-23.53-17.69-9.07-7.97-20.55-17.3h-1.36v1.81l4.73 6.93 25.02 37.59 1.3 11.54-1.81 3.76-6.48 2.27-7.13-1.3-14.65-20.54-15.1-23.14-12.19-20.74-1.49.84-7.19 77.45-3.37 3.95-7.78 2.98-6.48-4.92-3.44-7.97 3.44-15.75 4.15-20.54 3.37-16.33 3.05-20.29 1.81-6.74-.13-.454-1.49.19-15.29 21-23.27 31.43-18.41 19.7-4.41 1.75-7.65-3.95.713-7.06 4.28-6.29 25.47-32.41 15.36-20.09 9.92-11.6-.065-1.69h-.583L44.07 198.12l-12.05 1.55-5.18-4.86.65-7.97 2.46-2.59 20.35-14-.64.06Z\"/>",
+};
+static MARK_CODEX: Icon = Icon {
+    name: "openai",
+    view: 24.0,
+    body: "<path fill=\"currentColor\" d=\"M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z\"/>",
+};
+static MARK_CURSOR: Icon = Icon {
+    name: "cursor",
+    view: 532.09,
+    body: "<path d=\"M457.43,125.94L244.42,2.96c-6.84-3.95-15.28-3.95-22.12,0L9.3,125.94c-5.75,3.32-9.3,9.46-9.3,16.11v247.99c0,6.65,3.55,12.79,9.3,16.11l213.01,122.98c6.84,3.95,15.28,3.95,22.12,0l213.01-122.98c5.75-3.32,9.3-9.46,9.3-16.11v-247.99c0-6.65-3.55-12.79-9.3-16.11h-.01ZM444.05,151.99l-205.63,356.16c-1.39,2.4-5.06,1.42-5.06-1.36v-233.21c0-4.66-2.49-8.97-6.53-11.31L24.87,145.67c-2.4-1.39-1.42-5.06,1.36-5.06h411.26c5.84,0,9.49,6.33,6.57,11.39h-.01Z\"></path>",
+};
+static MARK_GROK: Icon = Icon {
+    name: "grok",
+    view: 1024.0,
+    body: "<path fill=\"currentColor\" d=\"M395.48 633.83 735.91 381.11c16.69-12.39 40.54-7.56 48.5 11.69 41.85 101.49 23.16 223.46-60.12 307.2-83.27 83.74-199.14 102.11-305.04 60.28l-115.69 53.87C469.49 928.2 670.99 900 796.9 773.28c99.88-100.44 130.81-237.34 101.88-360.81l.262.26C857.11 231.37 909.36 158.87 1016.4 10.63 1018.93 7.12 1021.47 3.6 1024 0L883.14 141.65v-.439L395.39 633.92\"></path><path fill=\"currentColor\" d=\"M325.23 695.25C206.13 580.84 226.66 403.78 328.29 301.67c75.15-75.57 198.26-106.41 305.74-61.07l115.43-53.6c-20.8-15.11-47.45-31.37-78.03-42.79-138.23-57.21-303.73-28.73-416.1 84.18C147.23 337.08 113.24 504.21 171.61 646.83c43.6 106.59-27.87 181.99-99.87 258.08C46.22 931.89 20.62 958.87 0 987.43l325.14-292.09\"></path>",
+};
+static MARK_PI: Icon = Icon {
+    name: "pi",
+    view: 800.0,
+    body: "<path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"M165.29 165.29H517.36V400H400V517.36H282.65V634.72H165.29V165.29ZM282.65 282.65V400H400V282.65H282.65Z\" clip-rule=\"evenodd\"></path><path fill=\"currentColor\" d=\"M517.36 400H634.72V634.72H517.36V400Z\"></path>",
+};
 
-/// Agent tile: pale tile with the agent's mark shape in
-/// its hue (8e4c057 refs); unknown agents keep the initial.
+/// Agent tile (v1 kit AgentTile): app-icon tile, radius
+/// 26%, white/dark gradient approximated flat, hairline
+/// edge, brand mark at 56% for known kinds; unknown kinds
+/// keep the initial on a wash (registry agents).
 fn agent_tile(name: &str, kind: &str, size: f32, t: Tokens) -> El {
-    let hue = match kind {
-        "claude-code" => hue(0x00D9_7757),
-        "omp" => hue(0x008B_5CF6),
-        "antigravity" | "gemini" => hue(0x003B_82F6),
-        "goose" => hue(0x00B4_5309),
-        "qwen-code" => hue(0x007C_3AED),
-        "cline" => hue(0x000E_9F8A),
-        // Codex/OpenCode/pi/Cursor/Grok marks are ink in v1.
-        "codex" | "opencode" | "pi" | "cursor" | "grok-build" | "github-copilot-cli" => t.text,
-        _ => t.dim(0.75),
+    let mark: Option<(&'static Icon, Color)> = match kind {
+        "claude-code" => Some((&MARK_CLAUDE, hue(0x00D9_7757))),
+        "codex" => Some((&MARK_CODEX, t.text)),
+        "cursor" => Some((&MARK_CURSOR, t.text)),
+        "grok-build" => Some((&MARK_GROK, t.text)),
+        "pi" => Some((&MARK_PI, t.text)),
+        _ => None,
     };
-    let mark = match kind {
-        "codex" => icon(&SWIRL, size * 0.58).color(hue),
-        "claude-code" => icon(&MARK, size * 0.58).color(hue),
-        "opencode" => icon(&SQUARE_OUT, size * 0.58).color(hue),
-        "cursor" => icon(&CUBE, size * 0.58).color(hue),
-        "grok-build" => icon(&SLASH_CIRCLE, size * 0.58).color(hue),
-        "pi" | "omp" => label("\u{03c0}", size * 0.5, 600.0, hue),
-        "antigravity" => label("A", size * 0.5, 600.0, hue),
-        _ => {
-            let initial = name.chars().next().unwrap_or('A').to_string();
-            label(&initial, size * 0.42, 600.0, hue)
-        }
+    let drawn = matches!(kind, "opencode" | "omp" | "antigravity");
+    if mark.is_none() && !drawn {
+        let hue = match kind {
+            "gemini" => hue(0x004B_A8F5),
+            "github-copilot-cli" => t.text,
+            "goose" => hue(0x00FF_C740),
+            "qwen-code" => hue(0x009B_7EDE),
+            "cline" => hue(0x005F_CF8C),
+            _ => t.dim(0.75),
+        };
+        let initial = name.chars().next().unwrap_or('A').to_string();
+        return el()
+            .size(size, size)
+            .radius(size * 0.26)
+            .center()
+            .fill(t.wash(if t.dark { 0.07 } else { 0.055 }))
+            .child(label(&initial, size * 0.42, 600.0, hue));
+    }
+    let glyph = size * 0.56;
+    let inner = if let Some((mark, color)) = mark {
+        icon(mark, glyph).color(color)
+    } else if kind == "opencode" {
+        // Black square, white slot (v1 raster mark).
+        el().size(glyph, glyph).radius(3.0).fill(t.text).child(
+            el().size(glyph * 0.34, glyph * 0.62)
+                .fill(if t.dark {
+                    hue(0x0030_3030)
+                } else {
+                    Color::WHITE
+                })
+                .absolute(glyph * 0.48, glyph * 0.19),
+        )
+    } else if kind == "omp" {
+        label("\u{3c0}", glyph, 700.0, hue(0x007C_3AED))
+    } else {
+        label("A", glyph, 700.0, hue(0x0042_85F4))
     };
     el().size(size, size)
-        .radius(size * 0.25)
+        .radius(size * 0.26)
         .center()
-        .fill(t.popover)
-        .border(1.0, t.wash(0.08))
-        .child(mark)
+        .fill(if t.dark {
+            hue(0x0030_3030)
+        } else {
+            hue(0x00F8_F8F9)
+        })
+        .border(1.0, t.wash(if t.dark { 0.10 } else { 0.09 }))
+        .shadow(
+            1.0,
+            2.0,
+            Color::BLACK.alpha(if t.dark { 0.35 } else { 0.08 }),
+        )
+        .child(inner)
 }
 
 /// Installed agents (v1 InstalledAgents): version beside
@@ -2791,9 +3552,15 @@ fn installed_section(s: &State, t: Tokens) -> El {
                     .child(icon(if expanded { &CHEV_D } else { &CHEV_R }, 13.0).color(t.dim(0.62))),
             );
         }
-        head = head
-            .child(chevron_slot)
-            .child(agent_tile(&provider.display_name, &kind, 36.0, t));
+        head = head.child(chevron_slot).child(
+            agent_tile(&provider.display_name, &kind, 36.0, t).opacity(
+                if provider.available && enabled != Some(false) {
+                    1.0
+                } else {
+                    0.55
+                },
+            ),
+        );
         let mut name_row =
             row()
                 .items_center()
@@ -2809,12 +3576,14 @@ fn installed_section(s: &State, t: Tokens) -> El {
                     .truncate(),
             ),
         );
-        // Aligned action slot (28) + switch (32): every row
-        // reserves both, so switches form one column.
-        let mut action_slot = el().w(28.0).center();
+        // v1 renders only the controls that apply: check
+        // (not Cursor/custom/unavailable/disabled), then
+        // the enable switch when the document reports it.
+        // No reserved slots — the ref check sits at the
+        // card's right padding with no switch beside it.
         if enabled != Some(false) && provider.available && kind != "cursor" && !custom_binary {
             let kind2 = kind.clone();
-            action_slot = action_slot.child(
+            head = head.child(
                 el().key(format!("agent-check-{kind}"))
                     .role("button")
                     .label(format!("Check {} for updates", provider.display_name))
@@ -2832,7 +3601,6 @@ fn installed_section(s: &State, t: Tokens) -> El {
                     .child(icon(&REFRESH, 15.0).color(t.dim(0.7))),
             );
         }
-        head = head.child(action_slot);
         if let Some(on) = enabled {
             let kind2 = kind.clone();
             head = head.child(switch(
@@ -2958,6 +3726,25 @@ fn registry_lines(agent: &RegistryAgent, size: f32, t: Tokens) -> El {
 /// named line with Try again.
 fn registry_section(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
+    // v1 AcpAgents: nothing until daemon.info lands;
+    // without the ACP feature, the update row under
+    // "More agents" (the 8e4c057 ref shape).
+    match st.acp_supported {
+        None => return Vec::new(),
+        Some(false) => {
+            return vec![section(
+                "More agents",
+                vec![setting_row(
+                    "Update Koko on this machine to add more agents",
+                    "It runs an older Koko that can't install or run them.",
+                    el().size(0.0, 0.0),
+                    t,
+                )],
+                t,
+            )];
+        }
+        Some(true) => {}
+    }
     let Some(agents) = &st.registry else {
         if let Some(error) = &st.registry_error {
             let unsupported = error.to_lowercase().contains("method")
@@ -3616,7 +4403,7 @@ fn devices_pane(s: &State, t: Tokens) -> Vec<El> {
                 )),
         );
     }
-    let mut pair_rows = vec![
+    let pair_rows = vec![
         row()
             .items_center()
             .gap(24.0)
@@ -3653,11 +4440,9 @@ fn devices_pane(s: &State, t: Tokens) -> Vec<El> {
                     .fill(if connected { t.text } else { t.wash(0.12) })
                     .hover(t.dim(0.85))
                     .on_press(|s: &mut State| {
-                        // The pair dialog itself is not ported
-                        // yet; say so under the card instead
-                        // of faking a QR code.
-                        s.settings.pair_note = true;
-                        s.settings.patch("device_pair", "open");
+                        if matches!(s.conn, crate::daemon::Conn::Connected) {
+                            s.settings.open_pair();
+                        }
                     })
                     .child(icon(&PLUS, 13.0).color(t.content))
                     .child(label("Pair a device", 13.5, 500.0, t.content)),
@@ -3665,19 +4450,6 @@ fn devices_pane(s: &State, t: Tokens) -> Vec<El> {
         el().h(1.0).fill(t.wash(0.09)),
         strip,
     ];
-    if st.pair_note {
-        pair_rows.push(
-            label(
-                "Pairing from Rune isn't ported yet — pair from Koko on this machine, then manage the device here.",
-                13.0,
-                400.0,
-                t.dim(0.62),
-            )
-            .px(22.0)
-            .py(12.0)
-            .wrap(),
-        );
-    }
     let pair_card = section("Pair a device", pair_rows, t);
     // Your devices.
     if !connected && st.devices.is_none() {
@@ -4026,34 +4798,6 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
             ],
             t,
         )],
-        "tools" => vec![
-            section(
-                "MCP gateway",
-                vec![extra_row(
-                    1,
-                    "Offer MCP servers to agents",
-                    "Servers set up once on this machine, offered to the threads you choose.",
-                    st,
-                    t,
-                )],
-                t,
-            ),
-            section(
-                "Servers",
-                vec![
-                    value_row("filesystem", "Local command · 14 tools", "On", t),
-                    setting_row(
-                        "Add server",
-                        "A command or address, with its token and headers.",
-                        button("tools-add-server", "Add server", t, |s: &mut State| {
-                            s.settings.patch("mcp_add", "open")
-                        }),
-                        t,
-                    ),
-                ],
-                t,
-            ),
-        ],
         "skills" => vec![section(
             "Skills",
             vec![
@@ -4469,6 +5213,7 @@ fn pane(s: &State, t: Tokens) -> Vec<El> {
         "agents" => agents_pane(s, t),
         "devices" => devices_pane(s, t),
         "accounts" => accounts_pane(s, t),
+        "tools" => tools_pane(s, t),
         "machines" => machines_sections(s, t),
         "storage" => storage_pane(s, t),
         id => generic_pane(s, t, id),
@@ -4500,8 +5245,11 @@ fn agent_pages(s: &State, t: Tokens) -> El {
                 .grow(1.0)
                 .center()
                 .radius(7.0)
+                // v1 kit Segmented: accent-tint thumb
+                // (light .12 / dark .18), accent-fg label;
+                // dark reads lime, light pale blue.
                 .fill(if on {
-                    accent(t).alpha(if t.dark { 0.24 } else { 0.18 })
+                    accent(t).alpha(if t.dark { 0.18 } else { 0.12 })
                 } else {
                     Color::TRANSPARENT
                 })
@@ -4510,7 +5258,7 @@ fn agent_pages(s: &State, t: Tokens) -> El {
                 .child(label(
                     name,
                     13.0,
-                    if on { 500.0 } else { 400.0 },
+                    500.0,
                     if on { accent_fg(t) } else { t.dim(0.68) },
                 )),
         );
@@ -4583,6 +5331,2823 @@ pub fn view(s: &State, t: Tokens) -> El {
         .h_full()
         .child(nav(s, t))
         .child(content)
+}
+
+/// One MCP gateway server (`McpGatewayServer` subset the
+/// Tools pane paints/edits; `raw` is the daemon's server
+/// object verbatim for toggle saves).
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpServer {
+    pub name: String,
+    pub enabled: bool,
+    pub kind: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub url: String,
+    /// Env (stdio) / headers (http), daemon order.
+    pub values: Vec<(String, Option<String>, bool)>,
+    pub projects: Option<Vec<String>>,
+    pub harnesses: Option<Vec<String>>,
+    pub threads: Option<Vec<String>>,
+    pub process: String,
+    pub keep_running: bool,
+    pub raw: serde_json::Value,
+}
+
+/// One server + its live status (`McpGatewayServerView`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpEntry {
+    pub server: McpServer,
+    pub state: String,
+    pub problem: Option<String>,
+    pub tools: usize,
+    pub omitted: usize,
+    pub missing_secrets: Vec<String>,
+    pub missing_variables: Vec<String>,
+    pub stopped_idle: bool,
+    pub per_thread: bool,
+}
+
+/// `mcp_gateway.get` view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpView {
+    pub enabled: bool,
+    pub servers: Vec<McpEntry>,
+    pub max_servers: usize,
+}
+
+/// A server found in an agent's own settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpFound {
+    pub harness: String,
+    pub name: String,
+    pub server: McpServer,
+    pub added: bool,
+}
+
+fn parse_mcp_server(v: &serde_json::Value) -> McpServer {
+    let text = |value: &serde_json::Value, k: &str| {
+        value
+            .get(k)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let list = |value: &serde_json::Value, k: &str| {
+        value
+            .get(k)
+            .and_then(serde_json::Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+    };
+    let transport = v.get("transport").cloned().unwrap_or_default();
+    let kind = text(&transport, "kind");
+    let values_obj = transport
+        .get(if kind == "http" { "headers" } else { "env" })
+        .and_then(serde_json::Value::as_object);
+    let values = values_obj
+        .map(|map| {
+            map.iter()
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        value
+                            .get("value")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        value
+                            .get("secret")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let scope = v.get("scope").cloned().unwrap_or_default();
+    McpServer {
+        name: text(v, "name"),
+        enabled: v.get("enabled").and_then(serde_json::Value::as_bool) != Some(false),
+        kind,
+        command: text(&transport, "command"),
+        args: list(&transport, "args").unwrap_or_default(),
+        cwd: text(&transport, "cwd"),
+        url: text(&transport, "url"),
+        values,
+        projects: list(&scope, "projects"),
+        harnesses: list(&scope, "harnesses"),
+        threads: list(&scope, "threads"),
+        process: {
+            let process = text(v, "process");
+            if process.is_empty() {
+                "auto".to_owned()
+            } else {
+                process
+            }
+        },
+        keep_running: v
+            .get("keep_running")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        raw: v.clone(),
+    }
+}
+
+fn parse_mcp_view(v: &serde_json::Value) -> McpView {
+    let servers = v
+        .get("servers")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let status = row.get("status").cloned().unwrap_or_default();
+                    let names = |k: &str| {
+                        status
+                            .get(k)
+                            .and_then(serde_json::Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let count = |k: &str| {
+                        status
+                            .get(k)
+                            .and_then(serde_json::Value::as_array)
+                            .map_or(0, Vec::len)
+                    };
+                    McpEntry {
+                        server: parse_mcp_server(
+                            row.get("server").unwrap_or(&serde_json::Value::Null),
+                        ),
+                        state: status
+                            .get("state")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned(),
+                        problem: status
+                            .get("problem")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_owned),
+                        tools: count("tools"),
+                        omitted: count("omitted_tools"),
+                        missing_secrets: names("missing_secrets"),
+                        missing_variables: names("missing_variables"),
+                        stopped_idle: status
+                            .get("stopped_idle")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                        per_thread: row
+                            .get("per_thread")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    McpView {
+        enabled: v
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        servers,
+        max_servers: v
+            .get("max_servers")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(30),
+    }
+}
+
+/// Tools server sheet form (v1 ServerForm); text lives in
+/// `Settings::tools_edits` slots (0 name, 1 command,
+/// 2 args, 3 cwd, 4 url, then key/value pairs) so
+/// text_input can borrow a slot by captured index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolForm {
+    pub enabled: bool,
+    /// 0 = Command (stdio), 1 = Web address (http).
+    pub kind: usize,
+    /// (secret, saved) per value row.
+    pub values: Vec<(bool, bool)>,
+    pub projects: Option<Vec<String>>,
+    pub harnesses: Option<Vec<String>>,
+    pub threads: Option<Vec<String>>,
+    /// 0 auto, 1 shared, 2 per_thread.
+    pub process: usize,
+    pub keep_running: bool,
+}
+
+/// Open Tools sheet: edit / add / add-found.
+#[derive(Debug)]
+pub struct ToolSheet {
+    pub entry_name: Option<String>,
+    pub found: Option<(String, String)>,
+    pub form: ToolForm,
+    pub problem: Option<String>,
+    pub error: Option<String>,
+    pub saving: bool,
+    pub confirming_remove: bool,
+    /// Recent-call lines (text, tone); `None` = reading.
+    pub operations: Option<Vec<(String, String)>>,
+}
+
+const GATEWAY_HARNESSES: [&str; 7] = [
+    "claude-code",
+    "codex",
+    "opencode",
+    "cursor",
+    "grok-build",
+    "omp",
+    "acp",
+];
+
+fn provider_display_name(kind: &str) -> &str {
+    match kind {
+        "claude-code" => "Claude Code",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        "pi" => "Pi",
+        "omp" => "Oh My Pi",
+        "cursor" => "Cursor",
+        "antigravity" => "Antigravity",
+        "grok-build" => "Grok Build",
+        "acp" => "Added agents",
+        other => other,
+    }
+}
+
+/// Servers that need the person first (v1 serverOrder).
+fn mcp_order(servers: &[McpEntry]) -> Vec<McpEntry> {
+    let rank = |entry: &McpEntry| {
+        if entry.state == "needs_sign_in"
+            || !entry.missing_secrets.is_empty()
+            || !entry.missing_variables.is_empty()
+        {
+            0
+        } else if entry.state == "failed" {
+            1
+        } else {
+            2
+        }
+    };
+    let mut rows = servers.to_vec();
+    rows.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.server.name.cmp(&b.server.name))
+    });
+    rows
+}
+
+/// (line, tone, fix) — v1 serverStatus, 12f9ba8 copy.
+fn mcp_status(entry: &McpEntry, gateway_on: On) -> (String, &'static str, Option<&'static str>) {
+    let missing = &entry.missing_secrets;
+    let variables = &entry.missing_variables;
+    if !missing.is_empty() && !variables.is_empty() {
+        return (
+            format!(
+                "Needs secret {} and environment variable {}. Use Add token to enter the secret, and set the variable for Koko or add a default.",
+                missing.join(", "),
+                variables.join(", ")
+            ),
+            "warning",
+            Some("add_token"),
+        );
+    }
+    if !missing.is_empty() {
+        return (
+            format!(
+                "Needs {}. Use Add token to enter the value.",
+                missing.join(", ")
+            ),
+            "warning",
+            Some("add_token"),
+        );
+    }
+    if !variables.is_empty() {
+        let plural = variables.len() > 1;
+        return (
+            format!(
+                "Needs environment variable{} {}. Set {} for Koko, or press the row to add a default.",
+                if plural { "s" } else { "" },
+                variables.join(", "),
+                if plural { "them" } else { "it" }
+            ),
+            "warning",
+            None,
+        );
+    }
+    if gateway_on == On::No {
+        return ("Off while the gateway is off.".to_owned(), "normal", None);
+    }
+    if !entry.server.enabled {
+        return ("Turned off.".to_owned(), "normal", None);
+    }
+    match entry.state.as_str() {
+        "connected" => {
+            let tools = format!(
+                "Running, {} {}",
+                entry.tools,
+                if entry.tools == 1 { "tool" } else { "tools" }
+            );
+            (
+                if entry.omitted > 0 {
+                    format!("{tools}. {} left out of agents’ lists.", entry.omitted)
+                } else {
+                    format!("{tools}.")
+                },
+                "normal",
+                None,
+            )
+        }
+        "needs_sign_in" => (
+            entry
+                .problem
+                .clone()
+                .unwrap_or_else(|| "The server refused Koko’s credentials.".to_owned()),
+            "warning",
+            Some("add_token"),
+        ),
+        "failed" => (
+            entry
+                .problem
+                .clone()
+                .unwrap_or_else(|| "It didn’t start.".to_owned()),
+            "danger",
+            Some("check"),
+        ),
+        "off" => ("Turned off.".to_owned(), "normal", None),
+        _ => {
+            if entry.stopped_idle {
+                (
+                    "Stopped because no thread used it for a while. It starts again when a thread needs it.".to_owned(),
+                    "normal",
+                    Some("check"),
+                )
+            } else {
+                (
+                    "Starts when a thread that may use it begins a turn.".to_owned(),
+                    "normal",
+                    Some("check"),
+                )
+            }
+        }
+    }
+}
+
+fn mcp_transport_summary(server: &McpServer) -> String {
+    if server.kind == "http" {
+        server.url.clone()
+    } else {
+        let mut parts = vec![server.command.clone()];
+        parts.extend(server.args.iter().cloned());
+        parts.join(" ")
+    }
+}
+
+fn mcp_process_summary(entry: &McpEntry) -> Option<String> {
+    if entry.server.kind != "stdio" {
+        return None;
+    }
+    let mode = if entry.per_thread {
+        "One process per thread"
+    } else {
+        "One shared process"
+    };
+    Some(if entry.server.process == "auto" {
+        format!("{mode} (automatic)")
+    } else {
+        mode.to_owned()
+    })
+}
+
+fn mcp_scope_summary(server: &McpServer, project_name: impl Fn(&str) -> Option<String>) -> String {
+    let mut parts = Vec::new();
+    if let Some(projects) = &server.projects {
+        parts.push(if projects.is_empty() {
+            "no projects".to_owned()
+        } else {
+            projects
+                .iter()
+                .map(|id| project_name(id).unwrap_or_else(|| "a removed project".to_owned()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+    }
+    if let Some(threads) = &server.threads {
+        parts.push(format!(
+            "{} {}",
+            threads.len(),
+            if threads.len() == 1 {
+                "thread"
+            } else {
+                "threads"
+            }
+        ));
+    }
+    if let Some(harnesses) = &server.harnesses {
+        parts.push(if harnesses.is_empty() {
+            "no agents".to_owned()
+        } else {
+            harnesses
+                .iter()
+                .map(|kind| provider_display_name(kind))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+    }
+    if parts.is_empty() {
+        "Every project and agent".to_owned()
+    } else {
+        format!("Only {}", parts.join(" · "))
+    }
+}
+
+fn mcp_name_problem(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Some("Give the server a name.");
+    }
+    if trimmed.chars().count() > 48 {
+        return Some("Use at most 48 characters.");
+    }
+    let valid = trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !valid {
+        return Some("Start with a lowercase letter, then use lowercase letters, digits, - or _.");
+    }
+    if trimmed.starts_with("koko") {
+        return Some("Names starting with “koko” are Koko’s own.");
+    }
+    if trimmed.contains("__") || trimmed.ends_with('_') {
+        return Some("Don’t use __ or end the name with _.");
+    }
+    None
+}
+
+fn mcp_operation_line(tool: &str, state: &str, problem: Option<&str>) -> (String, &'static str) {
+    match state {
+        "completed" => (format!("{tool} finished"), "normal"),
+        "running" => (format!("{tool} is running"), "normal"),
+        "interrupted" => (
+            format!("{tool} was cut off when Koko stopped, and was not sent again"),
+            "warning",
+        ),
+        _ => (
+            match problem {
+                Some(problem) => format!("{tool} failed: {problem}"),
+                None => format!("{tool} failed"),
+            },
+            "danger",
+        ),
+    }
+}
+
+/// v1 serverFromForm: the server to save, or the first
+/// thing to fix.
+fn build_mcp_server(
+    form: &ToolForm,
+    text: &impl Fn(usize) -> String,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let name = text(0);
+    if let Some(problem) = mcp_name_problem(&name) {
+        return Err(problem.to_owned());
+    }
+    let mut values = serde_json::Map::new();
+    for (i, (secret, saved)) in form.values.iter().enumerate() {
+        let key = text(5 + i * 2).trim().to_owned();
+        let value = text(6 + i * 2);
+        if key.is_empty() && value.is_empty() {
+            continue;
+        }
+        if key.is_empty() {
+            return Err(if form.kind == 0 {
+                "Name every environment variable.".to_owned()
+            } else {
+                "Name every header.".to_owned()
+            });
+        }
+        if values.contains_key(&key) {
+            return Err(format!("{key} is listed twice."));
+        }
+        if *secret {
+            if value.is_empty() && !saved {
+                return Err(format!("Enter the secret value for {key}."));
+            }
+            values.insert(
+                key,
+                if value.is_empty() {
+                    json!({ "secret": true })
+                } else {
+                    json!({ "value": value, "secret": true })
+                },
+            );
+        } else {
+            values.insert(key, json!({ "value": value }));
+        }
+    }
+    let mut scope = serde_json::Map::new();
+    if let Some(projects) = &form.projects {
+        scope.insert("projects".to_owned(), json!(projects));
+    }
+    if let Some(harnesses) = &form.harnesses {
+        scope.insert("harnesses".to_owned(), json!(harnesses));
+    }
+    if let Some(threads) = &form.threads {
+        scope.insert("threads".to_owned(), json!(threads));
+    }
+    if form.kind == 0 {
+        let command = text(1).trim().to_owned();
+        if command.is_empty() {
+            return Err("Enter the command that starts the server.".to_owned());
+        }
+        let args: Vec<String> = text(2)
+            .lines()
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .collect();
+        let cwd = text(3).trim().to_owned();
+        let mut transport = json!({ "kind": "stdio", "command": command });
+        if !args.is_empty() {
+            transport["args"] = json!(args);
+        }
+        if !cwd.is_empty() {
+            transport["cwd"] = json!(cwd);
+        }
+        if !values.is_empty() {
+            transport["env"] = serde_json::Value::Object(values);
+        }
+        let mut server = json!({
+            "name": name.trim(),
+            "enabled": form.enabled,
+            "transport": transport,
+            "scope": scope,
+        });
+        if form.process != 0 {
+            server["process"] = json!(["auto", "shared", "per_thread"][form.process.min(2)]);
+        }
+        if form.keep_running {
+            server["keep_running"] = json!(true);
+        }
+        Ok(server)
+    } else {
+        let url = text(4).trim().to_owned();
+        if url.is_empty() {
+            return Err("Enter the server’s address.".to_owned());
+        }
+        let lower = url.to_lowercase();
+        let local_http = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
+            .iter()
+            .any(|prefix| {
+                lower.starts_with(prefix)
+                    && matches!(
+                        lower[prefix.len()..].chars().next(),
+                        None | Some(':' | '/' | '?')
+                    )
+            });
+        if !lower.starts_with("https://") && !local_http {
+            return Err(
+                "Use an https:// address. Plain http:// is only for a server on this computer."
+                    .to_owned(),
+            );
+        }
+        let mut transport = json!({ "kind": "http", "url": url });
+        if !values.is_empty() {
+            transport["headers"] = serde_json::Value::Object(values);
+        }
+        Ok(json!({
+            "name": name.trim(),
+            "enabled": form.enabled,
+            "transport": transport,
+            "scope": scope,
+        }))
+    }
+}
+
+/// Pairing access model (v1 environments/pairingAccess.ts
+/// subset): address suggestion, Tailscale mode rules,
+/// summary/onboarding copy. Pure; tested below.
+fn is_loopback_address(address: &str) -> bool {
+    let host = host_of(address);
+    host == "localhost" || host.ends_with(".localhost") || host == "::1" || host.starts_with("127.")
+}
+
+fn host_of(url: &str) -> String {
+    let rest = url.trim().split("://").nth(1).unwrap_or(url.trim());
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_lowercase();
+    }
+    authority.split(':').next().unwrap_or("").to_lowercase()
+}
+
+fn suggested_address(endpoints: &[String], exposure: Option<&ExposureInfo>) -> String {
+    let remote: Vec<&String> = endpoints
+        .iter()
+        .filter(|url| !is_loopback_address(url))
+        .collect();
+    let secure = |url: &String| url.starts_with("wss://") || url.starts_with("https://");
+    let dns_host = exposure
+        .and_then(|e| e.dns_name.as_ref())
+        .map(|name| name.to_lowercase());
+    let ts_ip = exposure.and_then(|e| e.tailscale_ip.clone());
+    let serve_url = exposure
+        .and_then(|e| e.serve_url.clone())
+        .filter(|url| !is_loopback_address(url))
+        .or_else(|| {
+            remote
+                .iter()
+                .find(|url| secure(url))
+                .map(|url| (*url).clone())
+        });
+    let magic_dns_ws = remote
+        .iter()
+        .find(|url| {
+            !secure(url)
+                && dns_host.as_ref().map_or_else(
+                    || host_of(url).ends_with(".ts.net"),
+                    |dns| host_of(url) == *dns,
+                )
+        })
+        .map(|url| (*url).clone());
+    let tailscale_ip_ws = remote
+        .iter()
+        .find(|url| !secure(url) && ts_ip.as_ref().is_some_and(|ip| host_of(url) == *ip))
+        .map(|url| (*url).clone());
+    let first = remote.first().map(|url| (*url).clone());
+    let picked = match exposure.and_then(|e| e.mode.as_deref()) {
+        Some("magic_dns_https") => serve_url.or(magic_dns_ws).or(tailscale_ip_ws).or(first),
+        Some("magic_dns_ws") => magic_dns_ws.or(serve_url).or(tailscale_ip_ws).or(first),
+        Some("tailscale_ip_ws") => tailscale_ip_ws.or(magic_dns_ws).or(serve_url).or(first),
+        _ => serve_url.or(magic_dns_ws).or(tailscale_ip_ws).or(first),
+    };
+    picked.unwrap_or_default()
+}
+
+fn supports_modes(e: &ExposureInfo) -> bool {
+    e.mode.is_some() || e.installed.is_some()
+}
+
+fn can_enable_tailscale(e: &ExposureInfo) -> bool {
+    if !supports_modes(e) {
+        return e.tailscale_ip.is_some();
+    }
+    if e.running != Some(true) {
+        return false;
+    }
+    e.tailscale_ip.is_some()
+        || (e.magic_dns == Some(true) && e.https_certs == Some(true) && e.dns_name.is_some())
+}
+
+/// (mode, label, unavailable reason) in v1 order.
+fn tailscale_modes(e: &ExposureInfo) -> [(&'static str, &'static str, Option<&'static str>); 3] {
+    let installed = e.installed.unwrap_or(true);
+    let running = e.running.unwrap_or(e.tailscale_ip.is_some());
+    let has_ip = e.tailscale_ip.is_some();
+    let has_dns = e.magic_dns == Some(true) && e.dns_name.is_some();
+    let has_https = e.https_certs == Some(true);
+    let base = if !installed {
+        Some("Install Tailscale first.")
+    } else if !running {
+        Some("Start Tailscale and sign in first.")
+    } else {
+        None
+    };
+    [
+        (
+            "magic_dns_https",
+            "MagicDNS HTTPS",
+            base.or(if !has_dns {
+                Some("Enable MagicDNS in Tailscale DNS settings.")
+            } else if !has_https {
+                Some("Enable HTTPS Certificates in Tailscale DNS settings.")
+            } else {
+                None
+            }),
+        ),
+        (
+            "magic_dns_ws",
+            "MagicDNS WS",
+            base.or(if !has_ip {
+                Some("Unavailable in Tailscale userspace mode (no bindable IP).")
+            } else if !has_dns {
+                Some("Enable MagicDNS in Tailscale DNS settings.")
+            } else {
+                None
+            }),
+        ),
+        (
+            "tailscale_ip_ws",
+            "Tailscale IP",
+            base.or(if !has_ip {
+                Some("Unavailable in Tailscale userspace mode (no bindable IP).")
+            } else {
+                None
+            }),
+        ),
+    ]
+}
+
+fn effective_mode(e: &ExposureInfo) -> &'static str {
+    let modes = tailscale_modes(e);
+    let requested = e.mode.as_deref().unwrap_or("magic_dns_ws");
+    if let Some((mode, _, None)) = modes.iter().find(|(mode, _, _)| *mode == requested) {
+        return mode;
+    }
+    modes
+        .iter()
+        .find(|(_, _, unavailable)| unavailable.is_none())
+        .map_or("magic_dns_ws", |(mode, _, _)| mode)
+}
+
+fn default_enable_mode(e: &ExposureInfo) -> &'static str {
+    let modes = tailscale_modes(e);
+    let available = |want: &str| {
+        modes
+            .iter()
+            .any(|(mode, _, unavailable)| *mode == want && unavailable.is_none())
+    };
+    if let Some(mode) = e.mode.as_deref()
+        && available(mode)
+    {
+        return match mode {
+            "magic_dns_https" => "magic_dns_https",
+            "tailscale_ip_ws" => "tailscale_ip_ws",
+            _ => "magic_dns_ws",
+        };
+    }
+    if available("magic_dns_ws") {
+        "magic_dns_ws"
+    } else if available("magic_dns_https") {
+        "magic_dns_https"
+    } else {
+        "tailscale_ip_ws"
+    }
+}
+
+fn tailscale_summary(e: &ExposureInfo) -> String {
+    if !supports_modes(e) {
+        return match (&e.tailscale_ip, e.tailscale) {
+            (Some(ip), true) => format!("Devices on your tailnet connect to {ip} directly."),
+            (Some(_), false) => {
+                "Lets phones and other devices on your tailnet pair without a tunnel.".to_owned()
+            }
+            _ => "Tailscale is not running on this machine.".to_owned(),
+        };
+    }
+    if e.installed != Some(true) {
+        return "Install Tailscale so your phone can pair without an SSH tunnel.".to_owned();
+    }
+    if e.running != Some(true) {
+        return e.detail.as_ref().map_or_else(
+            || "Sign in to Tailscale to pair over your tailnet.".to_owned(),
+            |detail| format!("{detail}. Sign in to pair over Tailscale."),
+        );
+    }
+    if !e.tailscale {
+        return "Lets phones on your tailnet pair without an SSH tunnel.".to_owned();
+    }
+    if e.mode.as_deref() == Some("magic_dns_https")
+        && let Some(url) = &e.serve_url
+    {
+        let clean = url
+            .strip_prefix("wss://")
+            .unwrap_or(url)
+            .strip_suffix("/ws")
+            .unwrap_or(url.strip_prefix("wss://").unwrap_or(url));
+        return format!("Phones connect via {clean} (HTTPS).");
+    }
+    if e.mode.as_deref() == Some("magic_dns_ws")
+        && let Some(name) = &e.dns_name
+    {
+        return format!("Phones connect via {name} (MagicDNS WS).");
+    }
+    if let Some(ip) = &e.tailscale_ip {
+        return format!("Devices on your tailnet connect to {ip} directly.");
+    }
+    "Reachable over Tailscale.".to_owned()
+}
+
+fn tailscale_mode_caption(e: &ExposureInfo, mode: &str) -> String {
+    match mode {
+        "magic_dns_https" => match e.serve_port {
+            Some(port) if port != 443 => format!(
+                "Koko automatically configures Tailscale Serve on HTTPS port {port} (preserving port 443)."
+            ),
+            _ => "Koko automatically configures Tailscale Serve over HTTPS (wss://) for Android, iOS, and desktop.".to_owned(),
+        },
+        "magic_dns_ws" => "Uses your MagicDNS *.ts.net name directly on the Tailscale listener (works on Android and iOS without Tailscale Serve).".to_owned(),
+        _ => "Uses your raw 100.x Tailscale IP directly (desktop/iOS only; Android blocks raw IP cleartext connections).".to_owned(),
+    }
+}
+
+/// (title, body, steps, warn) — v1 tailscaleOnboarding.
+fn tailscale_onboarding(
+    e: &ExposureInfo,
+) -> Option<(&'static str, &'static str, &'static [&'static str], On)> {
+    if !supports_modes(e) {
+        return None;
+    }
+    if e.installed != Some(true) {
+        return Some((
+            "Tailscale is not installed",
+            "Install Tailscale on this computer and your phone, and sign in to the same account to pair from anywhere.",
+            &[
+                "Download and install Tailscale on this computer.",
+                "Open Tailscale and sign in to your account.",
+                "Come back here and click Check again.",
+            ],
+            On::Yes,
+        ));
+    }
+    if e.running != Some(true) {
+        return Some((
+            "Tailscale is not running",
+            "Open Tailscale on this computer and sign in, then check again to pair over MagicDNS or HTTPS.",
+            &[
+                "Open the Tailscale app and make sure it is connected.",
+                "Make sure MagicDNS is enabled in your Tailscale DNS settings (on by default for new tailnets).",
+                "Click Check again below.",
+            ],
+            On::Yes,
+        ));
+    }
+    if e.tailscale_ip.is_none() && (e.magic_dns != Some(true) || e.https_certs != Some(true)) {
+        return Some((
+            "Tailscale has no local address to bind",
+            "Tailscale is running in userspace mode without a network interface IP. Enable MagicDNS and HTTPS Certificates so Koko can expose pairing automatically via Tailscale Serve.",
+            &[
+                "Open Tailscale DNS settings in your browser.",
+                "Enable MagicDNS and HTTPS Certificates.",
+                "Click Check again, then choose MagicDNS HTTPS.",
+            ],
+            On::Yes,
+        ));
+    }
+    if e.magic_dns != Some(true) || e.dns_name.is_none() {
+        return Some((
+            "Enable MagicDNS for Android pairing",
+            "Android release builds block raw IP addresses like 100.x.x.x. Turn on MagicDNS in Tailscale so your phone can connect to a *.ts.net address.",
+            &[
+                "Open Tailscale DNS settings in your browser.",
+                "Click Enable MagicDNS (and optionally Enable HTTPS Certificates for wss://).",
+                "Click Check again below.",
+            ],
+            On::Yes,
+        ));
+    }
+    if e.https_certs != Some(true) {
+        return Some((
+            "Want encrypted wss:// (HTTPS) pairing?",
+            "MagicDNS WS is ready and works on Android & iOS. To also unlock MagicDNS HTTPS (automatic Tailscale Serve), enable HTTPS Certificates in Tailscale.",
+            &[
+                "Open Tailscale DNS settings.",
+                "Under HTTPS Certificates, click Enable HTTPS.",
+                "Click Check again, then switch to MagicDNS HTTPS.",
+            ],
+            On::No,
+        ));
+    }
+    None
+}
+
+/// v1 address.ts normalizeDaemonUrl: http→ws, https→wss,
+/// default port 4173 only for bare hosts, `/ws` suffix.
+fn normalize_daemon_url(address: &str) -> String {
+    let (scheme, rest, bare) = if let Some(rest) = address.strip_prefix("https://") {
+        ("wss", rest, false)
+    } else if let Some(rest) = address.strip_prefix("http://") {
+        ("ws", rest, false)
+    } else if let Some(rest) = address.strip_prefix("wss://") {
+        ("wss", rest, false)
+    } else if let Some(rest) = address.strip_prefix("ws://") {
+        ("ws", rest, false)
+    } else {
+        ("ws", address, true)
+    };
+    let rest = rest.trim_end_matches('/');
+    let (host, path) = match rest.split_once('/') {
+        Some((host, path)) => (host, path),
+        None => (rest, ""),
+    };
+    let host = if bare && !host.contains(':') {
+        format!("{host}:4173")
+    } else {
+        host.to_owned()
+    };
+    if path.is_empty() {
+        format!("{scheme}://{host}/ws")
+    } else {
+        format!("{scheme}://{host}/{path}")
+    }
+}
+
+/// `koko://pair?url=…&code=…&environment=…` (v1
+/// pairingInvitation; URLSearchParams encoding).
+fn pairing_link(address: &str, code: &str, environment_id: &str) -> Option<String> {
+    let address = address.trim();
+    if address.is_empty() || environment_id.is_empty() {
+        return None;
+    }
+    let url = normalize_daemon_url(address);
+    let encode = |value: &str| {
+        let mut out = String::new();
+        for byte in value.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                    out.push(char::from(byte));
+                }
+                b' ' => out.push('+'),
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        out
+    };
+    Some(format!(
+        "koko://pair?url={}&code={}&environment={}",
+        encode(&url),
+        encode(code),
+        encode(environment_id)
+    ))
+}
+
+/// QR tile (v1 QrTile): white rounded square, modules
+/// run-merged per row, 4-module quiet zone.
+fn qr_tile(link: &str, size: f32) -> El {
+    let tile = el()
+        .size(size, size)
+        .radius((size * 0.078).round())
+        .fill(Color::WHITE)
+        .center();
+    let Ok(qr) = qrcodegen::QrCode::encode_text(link, qrcodegen::QrCodeEcc::Medium) else {
+        return tile;
+    };
+    let modules = qr.size();
+    let inner = size - (size * 0.0625).round() * 2.0;
+    #[expect(clippy::cast_precision_loss, reason = "QR module count is tiny")]
+    let module = inner / (modules + 8) as f32;
+    let mut grid = col().w(inner).h(inner).pt(module * 4.0);
+    for y in 0..modules {
+        let mut line = row().h(module).pl(module * 4.0);
+        let mut x = 0;
+        while x < modules {
+            if qr.get_module(x, y) {
+                let start = x;
+                while x < modules && qr.get_module(x, y) {
+                    x += 1;
+                }
+                #[expect(clippy::cast_precision_loss, reason = "QR run length is tiny")]
+                let width = (x - start) as f32 * module;
+                line = line.child(el().w(width).h(module).fill(Color::BLACK));
+            } else {
+                let start = x;
+                while x < modules && !qr.get_module(x, y) {
+                    x += 1;
+                }
+                #[expect(clippy::cast_precision_loss, reason = "QR run length is tiny")]
+                let width = (x - start) as f32 * module;
+                line = line.child(el().w(width).h(module));
+            }
+        }
+        grid = grid.child(line);
+    }
+    tile.child(grid)
+}
+
+fn caption(text: &str, t: Tokens) -> El {
+    label(text, 12.0, 400.0, t.dim(0.62))
+        .font(font(12.0, 400.0).lh(16.5))
+        .wrap()
+}
+
+fn group_title(title: &str, detail: Option<String>, trailing: Option<El>, t: Tokens) -> El {
+    let mut head = row()
+        .min_h(24.0)
+        .items_center()
+        .gap(6.0)
+        .pl(2.0)
+        .child(label(title, 12.0, 600.0, t.dim(0.8)));
+    if let Some(detail) = detail {
+        head = head.child(label(&detail, 12.0, 400.0, t.dim(0.45)));
+    }
+    head = head.child(el().grow(1.0));
+    if let Some(trailing) = trailing {
+        head = head.child(trailing);
+    }
+    head
+}
+
+/// Bordered group card (v1 Dialogs Group): rows split by
+/// hairlines, pad 12/10.
+fn group_card(rows: Vec<El>, t: Tokens) -> El {
+    let mut card = col()
+        .radius(12.0)
+        .border(1.0, t.wash(0.09))
+        .fill(t.wash(if t.dark { 0.02 } else { 0.012 }))
+        .clip_rounded(12.0);
+    for (i, row_el) in rows.into_iter().enumerate() {
+        if i > 0 {
+            card = card.child(el().h(1.0).fill(t.wash(0.09)));
+        }
+        card = card.child(col().px(12.0).py(10.0).gap(8.0).child(row_el));
+    }
+    card
+}
+
+fn group_row(icon_glyph: &'static Icon, title: &str, cap: &str, control: El, t: Tokens) -> El {
+    row()
+        .items_center()
+        .gap(10.0)
+        .child(
+            el().size(28.0, 28.0)
+                .radius(8.0)
+                .center()
+                .fill(t.wash(if t.dark { 0.06 } else { 0.05 }))
+                .child(icon(icon_glyph, 15.0).color(t.dim(0.62))),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(1.0)
+                .child(label(title, 13.0, 500.0, t.text).truncate())
+                .child(caption(cap, t)),
+        )
+        .child(control)
+}
+
+fn code_digits(code: &str, expired: On, t: Tokens) -> El {
+    let expired = expired == On::Yes;
+    let mut digits = row().items_center().gap(4.0);
+    for (i, digit) in code.chars().enumerate() {
+        if i == 3 {
+            digits = digits.child(el().w(2.0));
+        }
+        digits = digits.child(
+            el().size(26.0, 34.0)
+                .radius(7.0)
+                .center()
+                .border(1.0, t.wash(0.09))
+                .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+                .child(
+                    label(
+                        &digit.to_string(),
+                        19.0,
+                        500.0,
+                        if expired { t.dim(0.45) } else { t.text },
+                    )
+                    .font(font(19.0, 500.0).lh(24.0).mono()),
+                ),
+        );
+    }
+    digits
+}
+
+/// Root overlay for settings-owned modals: pair dialog,
+/// then the Tools server sheet.
+pub fn overlay(s: &State, t: Tokens) -> Option<El> {
+    if s.settings.pair.is_some() {
+        return Some(pair_dialog(s, t));
+    }
+    tools_sheet(s, t)
+}
+
+fn pair_dialog(s: &State, t: Tokens) -> El {
+    let st = &s.settings;
+    let Some(pair) = &st.pair else {
+        return el().size(0.0, 0.0);
+    };
+    let masking = st.mask_sensitive;
+    let writes = st.access_writes;
+    let machines = s.rest.machines.len();
+    let desc = if machines > 1 {
+        "Give a phone or another computer access to This computer and, through it, your other machines."
+    } else {
+        "Give a phone or another computer access to This computer."
+    };
+    let mut body = col().px(20.0).pb(20.0).gap(18.0);
+    // Connection group.
+    if let Some(exposure) = &st.exposure {
+        let mut rows = Vec::new();
+        let can_enable = can_enable_tailscale(exposure);
+        let switch_disabled = pair.exposure_busy || !writes || (!exposure.tailscale && !can_enable);
+        let tailscale = exposure.tailscale;
+        let mode_for_enable = default_enable_mode(exposure).to_owned();
+        rows.push(group_row(
+            &WIFI,
+            "Reachable over Tailscale",
+            &tailscale_summary(exposure),
+            switch(
+                "environment-tailscale",
+                tailscale.into(),
+                t,
+                move |s: &mut State| {
+                    if switch_disabled {
+                        return;
+                    }
+                    if let Some(pair) = &mut s.settings.pair {
+                        pair.exposure_busy = true;
+                        pair.error = None;
+                    }
+                    s.settings.queue_call(Call::ExposureSet {
+                        tailscale: !tailscale,
+                        mode: (!tailscale).then(|| mode_for_enable.clone()),
+                    });
+                },
+            )
+            .opacity(if switch_disabled { 0.5 } else { 1.0 }),
+            t,
+        ));
+        if supports_modes(exposure) && exposure.running == Some(true) {
+            let active = effective_mode(exposure);
+            let mut track = row()
+                .h(28.0)
+                .items_center()
+                .padding(2.0)
+                .gap(2.0)
+                .radius(11.0)
+                .fill(t.wash(if t.dark { 0.06 } else { 0.05 }));
+            for (mode, label_text, unavailable) in tailscale_modes(exposure) {
+                let on = mode == active;
+                let mode_owned = mode.to_owned();
+                track = track.child(
+                    row()
+                        .key(format!("environment-tailscale-mode-{mode}"))
+                        .role("button")
+                        .label(label_text.to_owned())
+                        .a11y_selected(on)
+                        .h(24.0)
+                        .grow(1.0)
+                        .center()
+                        .radius(9.0)
+                        .fill(if on {
+                            accent(t).alpha(if t.dark { 0.18 } else { 0.12 })
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .opacity(if unavailable.is_some() { 0.45 } else { 1.0 })
+                        .hover(t.wash(0.04))
+                        .on_press(move |s: &mut State| {
+                            if unavailable.is_some() || !s.settings.access_writes {
+                                return;
+                            }
+                            if let Some(pair) = &mut s.settings.pair {
+                                if pair.exposure_busy {
+                                    return;
+                                }
+                                pair.exposure_busy = true;
+                                pair.error = None;
+                            }
+                            s.settings.queue_call(Call::ExposureSet {
+                                tailscale: true,
+                                mode: Some(mode_owned.clone()),
+                            });
+                        })
+                        .child(label(
+                            label_text,
+                            12.0,
+                            500.0,
+                            if on { accent_fg(t) } else { t.dim(0.68) },
+                        )),
+                );
+            }
+            rows.push(
+                col()
+                    .gap(6.0)
+                    .child(track)
+                    .child(caption(&tailscale_mode_caption(exposure, active), t)),
+            );
+        }
+        if let Some((title, text, steps, warn)) = tailscale_onboarding(exposure) {
+            let mut block = col().gap(6.0).child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(el().size(7.0, 7.0).radius(4.0).fill(if warn == On::Yes {
+                        hue(0x00D9_7706)
+                    } else {
+                        t.dim(0.45)
+                    }))
+                    .child(label(title, 13.0, 600.0, t.text).grow(1.0).shrink().wrap()),
+            );
+            block = block.child(caption(text, t));
+            for (i, step) in steps.iter().enumerate() {
+                block = block.child(caption(&format!("{}. {step}", i + 1), t));
+            }
+            block = block.child(row().child(ghost_btn(
+                "tailscale-recheck",
+                "Check again",
+                t.dim(0.8),
+                t,
+                |s: &mut State| s.settings.queue_call(Call::Exposure),
+            )));
+            rows.push(block);
+        }
+        body = body.child(
+            col()
+                .gap(6.0)
+                .child(group_title("Connection", None, None, t))
+                .child(group_card(rows, t)),
+        );
+    }
+    // Access form or invitation.
+    if let Some(invitation) = &pair.invitation {
+        let role_label = PAIR_ROLES[pair.role.min(3)].1;
+        let expiry_label = PAIR_EXPIRY[pair.expiry.min(4)].1.to_lowercase();
+        let trailing = writes.then(|| {
+            ghost_btn(
+                "pairing-new",
+                "Change access",
+                t.dim(0.8),
+                t,
+                |s: &mut State| {
+                    if let Some(pair) = &mut s.settings.pair {
+                        pair.invitation = None;
+                        pair.error = None;
+                    }
+                },
+            )
+        });
+        let mut rows = Vec::new();
+        if masking {
+            rows.push(caption(
+                "Pairing details are hidden while sensitive details are masked. Turn masking off in Settings to show the code.",
+                t,
+            ));
+        } else {
+            let address = st.pair_address.text.trim().to_owned();
+            let link = pairing_link(&address, &invitation.code, &st.environment_id);
+            let loopback = !address.is_empty() && is_loopback_address(&address);
+            let qr_link = if invitation.expired || loopback {
+                None
+            } else {
+                link.clone()
+            };
+            let expires_at = invitation
+                .expires_at
+                .get(11..16)
+                .unwrap_or_default()
+                .to_owned();
+            let mut main = row().items_center().gap(14.0);
+            if let Some(qr_link) = &qr_link {
+                main = main.child(
+                    el().key("pairing-qr-open")
+                        .role("button")
+                        .label("Enlarge pairing QR code".to_owned())
+                        .on_press(|s: &mut State| {
+                            if let Some(pair) = &mut s.settings.pair {
+                                pair.zoom = true;
+                            }
+                        })
+                        .child(qr_tile(qr_link, 128.0)),
+                );
+            }
+            let mut side = col().gap(8.0).grow(1.0).shrink();
+            side = side.child(caption(
+                if qr_link.is_some() {
+                    "Scan with the Koko app, or enter the code"
+                } else {
+                    "Enter this code on the other device"
+                },
+                t,
+            ));
+            side = side.child(code_digits(&invitation.code, invitation.expired.into(), t));
+            side = side.child(
+                label(
+                    &if invitation.expired {
+                        "This code has expired.".to_owned()
+                    } else {
+                        format!("Single use, valid until {expires_at}")
+                    },
+                    12.0,
+                    400.0,
+                    if invitation.expired {
+                        t.red
+                    } else {
+                        t.dim(0.62)
+                    },
+                )
+                .font(font(12.0, 400.0).lh(16.5)),
+            );
+            if invitation.expired {
+                side = side.child(row().child(primary_btn(
+                    "pairing-create",
+                    if pair.busy { "Creating…" } else { "New code" },
+                    t,
+                    |s: &mut State| {
+                        if s.settings.access_writes {
+                            s.settings.create_invitation();
+                        }
+                    },
+                )));
+            } else {
+                let copy_link = link;
+                side = side.child(
+                    row().child(
+                        row()
+                            .key("pairing-copy")
+                            .role("button")
+                            .label("Copy invitation link".to_owned())
+                            .h(28.0)
+                            .items_center()
+                            .px(12.0)
+                            .radius(8.0)
+                            .fill(t.text)
+                            .hover(t.dim(0.85))
+                            .opacity(if copy_link.is_some() { 1.0 } else { 0.5 })
+                            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                if let Some(link) = &copy_link {
+                                    tx.copy(link.clone());
+                                    if let Some(pair) = &mut s.settings.pair {
+                                        pair.copied = true;
+                                    }
+                                }
+                            })
+                            .child(label(
+                                if pair.copied {
+                                    "Copied"
+                                } else {
+                                    "Copy invitation link"
+                                },
+                                13.0,
+                                500.0,
+                                t.content,
+                            )),
+                    ),
+                );
+            }
+            main = main.child(side);
+            rows.push(main);
+            let mut address_block = col()
+                .gap(4.0)
+                .child(caption("Address the other device connects to", t));
+            address_block = address_block.child(
+                row()
+                    .h(32.0)
+                    .items_center()
+                    .px(10.0)
+                    .radius(8.0)
+                    .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                    .border(
+                        1.0,
+                        if address.is_empty() || loopback {
+                            hue(0x00D9_7706).alpha(0.6)
+                        } else {
+                            t.wash(0.09)
+                        },
+                    )
+                    .child(
+                        text_input(&st.pair_address, font(13.0, 400.0).mono())
+                            .single_line()
+                            .key("pairing-address")
+                            .label("Connection address")
+                            .color(t.text)
+                            .placeholder("https://machine.example.ts.net".to_owned(), t.dim(0.4))
+                            .on_edit(|s: &mut State| &mut s.settings.pair_address)
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            );
+            if address.is_empty() {
+                address_block = address_block.child(
+                    label(
+                        "Enter an address the other device can reach, such as your Tailscale HTTPS address.",
+                        12.0,
+                        400.0,
+                        hue(0x00B4_5309),
+                    )
+                    .font(font(12.0, 400.0).lh(16.5))
+                    .wrap(),
+                );
+            }
+            if loopback {
+                let hint = if st
+                    .exposure
+                    .as_ref()
+                    .is_some_and(|e| e.tailscale_ip.is_some() && !e.tailscale)
+                {
+                    "This address only works on this machine. Turn on Reachable over Tailscale to get one other devices can use."
+                } else {
+                    "This address only works on this machine. Enter one the other device can reach."
+                };
+                address_block = address_block.child(
+                    label(hint, 12.0, 400.0, hue(0x00B4_5309))
+                        .font(font(12.0, 400.0).lh(16.5))
+                        .wrap(),
+                );
+            }
+            rows.push(address_block);
+        }
+        body = body.child(
+            col()
+                .gap(6.0)
+                .child(group_title(
+                    "Invitation",
+                    Some(format!("{role_label} · token expires {expiry_label}")),
+                    trailing,
+                    t,
+                ))
+                .child(group_card(rows, t)),
+        );
+    } else if writes {
+        let role = pair.role.min(3);
+        let needs_approval = pair_elevated(role) && !pair.allow_elevated;
+        let mut rows = vec![
+            col()
+                .gap(6.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(10.0)
+                        .child(label("Role", 13.0, 500.0, t.text).grow(1.0))
+                        .child(segmented(
+                            "pairing-role",
+                            &["Viewer", "Agent", "Operator", "Admin"],
+                            role,
+                            t,
+                            |s: &mut State, i: usize| {
+                                if let Some(pair) = &mut s.settings.pair {
+                                    pair.role = i;
+                                    if !pair_elevated(i) {
+                                        pair.allow_elevated = false;
+                                    }
+                                }
+                            },
+                        )),
+                )
+                .child(caption(PAIR_ROLES[role].2, t)),
+        ];
+        if pair_elevated(role) {
+            let allow = pair.allow_elevated;
+            rows.push(group_row(
+                &SHIELD,
+                "Approve elevated access",
+                &format!(
+                    "I understand this device can run terminal commands{}.",
+                    if role == 3 {
+                        " and administer accounts and the network"
+                    } else {
+                        ""
+                    }
+                ),
+                switch(
+                    "pairing-allow-elevated",
+                    allow.into(),
+                    t,
+                    |s: &mut State| {
+                        if let Some(pair) = &mut s.settings.pair {
+                            pair.allow_elevated = !pair.allow_elevated;
+                        }
+                    },
+                ),
+                t,
+            ));
+        }
+        rows.push(
+            row()
+                .items_center()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(1.0)
+                        .child(label("Access expires", 13.0, 500.0, t.text))
+                        .child(caption("When this device's access ends.", t)),
+                )
+                .child(select(
+                    "pairing-expiry",
+                    PAIR_EXPIRY[pair.expiry.min(4)].1,
+                    t,
+                    |s: &mut State| {
+                        if let Some(pair) = &mut s.settings.pair {
+                            pair.expiry = (pair.expiry + 1) % PAIR_EXPIRY.len();
+                        }
+                    },
+                )),
+        );
+        let mut access = col()
+            .gap(6.0)
+            .child(group_title("Access", None, None, t))
+            .child(group_card(rows, t))
+            .child(
+                row()
+                    .key("pairing-create")
+                    .role("button")
+                    .label("Create invitation".to_owned())
+                    .h(36.0)
+                    .mt(4.0)
+                    .center()
+                    .gap(6.0)
+                    .radius(9.0)
+                    .fill(t.text)
+                    .hover(t.dim(0.85))
+                    .opacity(if needs_approval || pair.busy {
+                        0.5
+                    } else {
+                        1.0
+                    })
+                    .on_press(|s: &mut State| {
+                        let ready = s.settings.pair.as_ref().is_some_and(|pair| {
+                            !pair.busy && !(pair_elevated(pair.role) && !pair.allow_elevated)
+                        });
+                        if ready {
+                            s.settings.create_invitation();
+                        }
+                    })
+                    .child(icon(&PLUS, 14.0).color(t.content))
+                    .child(label(
+                        if pair.busy {
+                            "Creating…"
+                        } else {
+                            "Create invitation"
+                        },
+                        14.0,
+                        500.0,
+                        t.content,
+                    )),
+            );
+        if needs_approval {
+            access = access.child(
+                label(
+                    "Approve elevated access above to create an invitation with this role.",
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .font(font(12.0, 400.0).lh(16.5))
+                .wrap(),
+            );
+        }
+        body = body.child(access);
+    }
+    if let Some(error) = &pair.error {
+        body = body.child(
+            label(error, 13.0, 400.0, t.red)
+                .key("environment-access-error")
+                .wrap(),
+        );
+    }
+    // Paired devices group.
+    let devices = st.devices.as_deref().unwrap_or(&[]);
+    let active: Vec<&DeviceRow> = devices.iter().filter(|d| !d.revoked).collect();
+    let revoked: Vec<&DeviceRow> = devices.iter().filter(|d| d.revoked).collect();
+    let trailing = (writes && active.len() > 1 && !masking).then(|| {
+        ghost_btn("revoke-all", "Revoke all", t.red, t, |s: &mut State| {
+            s.settings.queue_call(Call::RevokeAll);
+        })
+    });
+    let mut devices_block = col().gap(6.0).child(group_title(
+        "Paired devices",
+        (!active.is_empty()).then(|| active.len().to_string()),
+        trailing,
+        t,
+    ));
+    if active.is_empty() {
+        devices_block = devices_block.child(
+            caption(
+                "No devices yet. Create an invitation, then open it on the device you want to connect.",
+                t,
+            )
+            .pl(2.0),
+        );
+    } else {
+        let rows = active
+            .iter()
+            .map(|device| {
+                let id = device.id.clone();
+                let control = if writes && !masking {
+                    ghost_btn(
+                        &format!("revoke-{}", device.id),
+                        "Revoke",
+                        t.red,
+                        t,
+                        move |s: &mut State| {
+                            s.settings.queue_call(Call::Revoke(id.clone()));
+                        },
+                    )
+                } else {
+                    el().size(0.0, 0.0)
+                };
+                group_row(
+                    &PHONE,
+                    if masking {
+                        "Hidden device"
+                    } else {
+                        &device.label
+                    },
+                    &device.caption,
+                    control,
+                    t,
+                )
+            })
+            .collect();
+        devices_block = devices_block.child(group_card(rows, t));
+    }
+    if !writes {
+        devices_block = devices_block.child(caption(
+            "This connection can see paired devices but cannot change access. Manage paired devices on that computer.",
+            t,
+        ));
+    }
+    if !revoked.is_empty() {
+        devices_block = devices_block.child(
+            row()
+                .key("paired-devices-revoked")
+                .role("button")
+                .label(format!("{} revoked", revoked.len()))
+                .items_center()
+                .gap(6.0)
+                .on_press(|s: &mut State| {
+                    if let Some(pair) = &mut s.settings.pair {
+                        pair.show_revoked = !pair.show_revoked;
+                    }
+                })
+                .child(
+                    icon(if pair.show_revoked { &CHEV_D } else { &CHEV_R }, 12.0)
+                        .color(t.dim(0.62)),
+                )
+                .child(label(
+                    &format!("{} revoked", revoked.len()),
+                    13.0,
+                    500.0,
+                    t.dim(0.62),
+                )),
+        );
+        if pair.show_revoked {
+            let rows = revoked
+                .iter()
+                .map(|device| {
+                    let restore_id = device.id.clone();
+                    let delete_id = device.id.clone();
+                    let control = if writes && !masking {
+                        row()
+                            .gap(6.0)
+                            .child(ghost_btn(
+                                &format!("restore-{}", device.id),
+                                "Restore",
+                                t.dim(0.8),
+                                t,
+                                move |s: &mut State| {
+                                    s.settings.queue_call(Call::Restore(restore_id.clone()));
+                                },
+                            ))
+                            .child(ghost_btn(
+                                &format!("delete-{}", device.id),
+                                "Delete",
+                                t.red,
+                                t,
+                                move |s: &mut State| {
+                                    s.settings.queue_call(Call::DeleteToken(delete_id.clone()));
+                                },
+                            ))
+                    } else {
+                        row()
+                    };
+                    let role = PAIR_ROLES
+                        .iter()
+                        .find(|(wire, _, _)| *wire == device.role)
+                        .map_or(device.role.as_str(), |(_, label, _)| *label);
+                    group_row(
+                        &PHONE,
+                        if masking {
+                            "Hidden device"
+                        } else {
+                            &device.label
+                        },
+                        role,
+                        control,
+                        t,
+                    )
+                })
+                .collect();
+            devices_block = devices_block.child(group_card(rows, t));
+        }
+    }
+    body = body.child(devices_block);
+    // Zoom lightbox covers the dialog card (v1).
+    if pair.zoom
+        && !masking
+        && let Some(invitation) = &pair.invitation
+        && let Some(link) = pairing_link(
+            st.pair_address.text.trim(),
+            &invitation.code,
+            &st.environment_id,
+        )
+    {
+        let panel = col()
+            .key("pairing-qr-zoom")
+            .w(480.0)
+            .radius(22.0)
+            .fill(t.popover)
+            .border(1.0, t.wash(0.10))
+            .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
+            .items_center()
+            .py(28.0)
+            .gap(14.0)
+            .role("button")
+            .label("Pairing QR code, enlarged".to_owned())
+            .on_press(|s: &mut State| {
+                if let Some(pair) = &mut s.settings.pair {
+                    pair.zoom = false;
+                }
+            })
+            .child(qr_tile(&link, 320.0))
+            .child(code_digits(&invitation.code, invitation.expired.into(), t))
+            .child(caption("Click anywhere or press Esc to close", t));
+        return col()
+            .key("pair-dialog-scrim")
+            .w_full()
+            .h_full()
+            .center()
+            .fill(Color::BLACK.alpha(0.6))
+            .child(panel)
+            .absolute(0.0, 0.0);
+    }
+    let panel = col()
+        .key("environment-dialog")
+        .w(480.0)
+        .max_h(720.0)
+        .radius(22.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
+        .clip_rounded(22.0)
+        .child(
+            row()
+                .px(20.0)
+                .pt(18.0)
+                .pb(14.0)
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(6.0)
+                        .child(label("Pair a device", 18.0, 600.0, t.text))
+                        .child(label(desc, 14.0, 400.0, t.dim(0.62)).wrap()),
+                )
+                .child(
+                    el().key("pair-dialog-close")
+                        .role("button")
+                        .label("Close".to_owned())
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.05))
+                        .on_press(|s: &mut State| s.settings.pair = None)
+                        .child(label("×", 18.0, 400.0, t.dim(0.62))),
+                ),
+        )
+        .child(body.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+    col()
+        .key("pair-dialog-scrim")
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.6))
+        .child(panel)
+        .absolute(0.0, 0.0)
+}
+
+/// Tools pane (v1 settings/Tools.tsx at 12f9ba8): gateway
+/// switch, server rows that open their sheet on press
+/// (switch + one fix outside the press area), found rows
+/// that open the prefilled sheet switched off.
+fn tools_pane(s: &State, t: Tokens) -> Vec<El> {
+    let st = &s.settings;
+    let view = st.tools.as_ref();
+    let gateway_on = view.is_some_and(|view| view.enabled);
+    let busy = !st.tools_busy.is_empty();
+    let gateway_disabled = view.is_none() || st.tools_busy == "gateway";
+    let mut out = vec![section(
+        "MCP gateway",
+        vec![setting_row(
+            "Offer these servers to agents",
+            "Set up an MCP server once and Koko gives its tools to the threads you choose, through Koko’s own connection. Agents never see its sign-ins or secret values. Changes apply from each thread’s next turn.",
+            switch(
+                "tools-gateway-switch",
+                gateway_on.into(),
+                t,
+                move |s: &mut State| {
+                    if gateway_disabled {
+                        return;
+                    }
+                    s.settings.tools_busy = "gateway".to_owned();
+                    s.settings.tools_error = None;
+                    s.settings.queue_call(Call::ToolsSetEnabled(!gateway_on));
+                },
+            )
+            .opacity(if gateway_disabled { 0.5 } else { 1.0 }),
+            t,
+        )],
+        t,
+    )];
+    let full = view.is_some_and(|view| view.servers.len() >= view.max_servers);
+    let add_disabled = view.is_none() || full;
+    let mut rows = Vec::new();
+    if let Some(error) = &st.tools_error {
+        rows.push(
+            label(
+                &format!("Couldn't read the MCP gateway. {error}"),
+                14.0,
+                400.0,
+                t.red,
+            )
+            .px(18.0)
+            .py(16.0)
+            .wrap(),
+        );
+    }
+    match view {
+        None => {
+            if st.tools_error.is_none() {
+                rows.push(setting_row(
+                    "",
+                    "Reading the servers…",
+                    el().size(0.0, 0.0),
+                    t,
+                ));
+            }
+        }
+        Some(view) if view.servers.is_empty() => {
+            rows.push(setting_row(
+                "No servers yet",
+                "Add a server by the command that starts it, or by its web address.",
+                el().size(0.0, 0.0),
+                t,
+            ));
+        }
+        Some(view) => {
+            for entry in mcp_order(&view.servers) {
+                rows.push(mcp_server_row(s, &entry, gateway_on.into(), busy.into(), t));
+            }
+            if full {
+                rows.push(setting_row(
+                    "",
+                    &format!(
+                        "This machine has {} servers, the most it keeps. Remove one to add another.",
+                        view.max_servers
+                    ),
+                    el().size(0.0, 0.0),
+                    t,
+                ));
+            }
+        }
+    }
+    out.push(section_trailing(
+        "Servers",
+        Some(
+            button("tools-add-server", "Add server", t, move |s: &mut State| {
+                if !add_disabled {
+                    s.settings.open_tool_sheet(None, None);
+                }
+            })
+            .opacity(if add_disabled { 0.5 } else { 1.0 }),
+        ),
+        rows,
+        t,
+    ));
+    // Found in agents' settings.
+    let mut found_rows = Vec::new();
+    if let Some(error) = &st.tools_found_error {
+        found_rows.push(
+            label(
+                &format!("Couldn't read your agents’ MCP settings. {error}"),
+                14.0,
+                400.0,
+                t.red,
+            )
+            .px(18.0)
+            .py(16.0)
+            .wrap(),
+        );
+    }
+    match &st.tools_found {
+        None => {
+            if st.tools_found_error.is_none() {
+                found_rows.push(setting_row(
+                    "",
+                    "Reading your agents’ settings…",
+                    el().size(0.0, 0.0),
+                    t,
+                ));
+            }
+        }
+        Some(found) => {
+            let newly: Vec<&McpFound> = found.iter().filter(|entry| !entry.added).collect();
+            if newly.is_empty() {
+                found_rows.push(setting_row(
+                    "Nothing new",
+                    "Servers named in Claude Code, Codex, OpenCode, Omp or Pi settings show up here. Koko reads those files and changes nothing in them.",
+                    el().size(0.0, 0.0),
+                    t,
+                ));
+            }
+            for entry in newly {
+                let found = entry.clone();
+                let press_disabled = view.is_none() || full || busy;
+                found_rows.push(mcp_press_row(
+                    &format!("tools-found-open-{}-{}", entry.harness, entry.name),
+                    &format!("Add {}", entry.name),
+                    &entry.name,
+                    &format!(
+                        "{} · {}",
+                        provider_display_name(&entry.harness),
+                        mcp_transport_summary(&entry.server)
+                    ),
+                    "normal",
+                    None,
+                    press_disabled.into(),
+                    el().size(0.0, 0.0),
+                    move |s: &mut State| {
+                        if !press_disabled {
+                            s.settings.open_tool_sheet(None, Some(&found));
+                        }
+                    },
+                    t,
+                ));
+            }
+        }
+    }
+    out.push(section("Found in your agents’ settings", found_rows, t));
+    out
+}
+
+fn mcp_tile(t: Tokens) -> El {
+    el().size(32.0, 32.0)
+        .radius(8.0)
+        .center()
+        .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
+        .child(icon(&PUZZLE, 16.0).color(t.dim(0.62)))
+}
+
+/// Pressable settings row (v1 controls Row onPress): lead
+/// tile + title/status/status-2 form one button with hover
+/// fill; trailing controls stay outside the press area.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row paint inputs mirror v1 Row props"
+)]
+fn mcp_press_row(
+    key: &str,
+    press_label: &str,
+    title: &str,
+    status: &str,
+    tone: &str,
+    status2: Option<String>,
+    press_disabled: On,
+    trailing: El,
+    on_press: impl Fn(&mut State) + 'static,
+    t: Tokens,
+) -> El {
+    let disabled = press_disabled == On::Yes;
+    let status_color = match tone {
+        "danger" => t.red,
+        "warning" => hue(0x00B4_5309),
+        _ => t.dim(0.62),
+    };
+    let mut text_col = col()
+        .grow(1.0)
+        .shrink()
+        .gap(4.0)
+        .child(
+            label(
+                title,
+                14.0,
+                500.0,
+                if disabled { t.dim(0.45) } else { t.text },
+            )
+            .font(font(14.0, 500.0).lh(21.0))
+            .truncate(),
+        )
+        .child(
+            label(status, 14.0, 400.0, status_color)
+                .font(font(14.0, 400.0).lh(21.7))
+                .wrap()
+                .w(451.0)
+                .shrink(),
+        );
+    if let Some(status2) = status2 {
+        text_col = text_col.child(
+            label(&status2, 14.0, 400.0, t.dim(0.62))
+                .font(font(14.0, 400.0).lh(21.7))
+                .wrap()
+                .w(451.0)
+                .shrink()
+                .pt(4.0),
+        );
+    }
+    row()
+        .items_center()
+        .gap(20.0)
+        .px(18.0)
+        .py(16.0)
+        .child(
+            row()
+                .key(key.to_owned())
+                .role("button")
+                .label(press_label.to_owned())
+                .grow(1.0)
+                .shrink()
+                .items_center()
+                .gap(20.0)
+                .ml(-10.0)
+                .mr(-10.0)
+                .mt(-8.0)
+                .mb(-8.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .hover(t.wash(0.04))
+                .on_press(on_press)
+                .child(mcp_tile(t).opacity(if disabled { 0.64 } else { 1.0 }))
+                .child(text_col),
+        )
+        .child(trailing)
+}
+
+fn mcp_server_row(s: &State, entry: &McpEntry, gateway_on: On, busy: On, t: Tokens) -> El {
+    let gateway_on = gateway_on == On::Yes;
+    let busy = busy == On::Yes;
+    let name = entry.server.name.clone();
+    let (line, tone, fix) = mcp_status(entry, gateway_on.into());
+    let status2 = [
+        Some(mcp_transport_summary(&entry.server)),
+        mcp_process_summary(entry),
+        Some(mcp_scope_summary(&entry.server, |id| {
+            s.projects
+                .iter()
+                .find(|project| project.id == id)
+                .map(|project| project.name.clone())
+        })),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let entry_for_sheet = entry.clone();
+    let mut trailing = row().items_center().gap(8.0);
+    if fix == Some("add_token") {
+        let entry_for_fix = entry.clone();
+        trailing = trailing.child(button(
+            &format!("tools-fix-{name}"),
+            "Add token",
+            t,
+            move |s: &mut State| {
+                if s.settings.tools_busy.is_empty() {
+                    s.settings.open_tool_sheet(Some(&entry_for_fix), None);
+                }
+            },
+        ));
+    }
+    if fix == Some("check") && gateway_on && entry.server.enabled {
+        let check_name = name.clone();
+        let busy_here = s.settings.tools_busy == name;
+        trailing = trailing.child(ghost_btn(
+            &format!("tools-check-{name}"),
+            if busy_here {
+                "Starting…"
+            } else if entry.state == "failed" {
+                "Try again"
+            } else {
+                "Start now"
+            },
+            t.dim(0.8),
+            t,
+            move |s: &mut State| {
+                if s.settings.tools_busy.is_empty() {
+                    s.settings.tools_busy = check_name.clone();
+                    s.settings.tools_error = None;
+                    s.settings.queue_call(Call::ToolsCheck(check_name.clone()));
+                }
+            },
+        ));
+    }
+    let raw = entry.server.raw.clone();
+    let enabled = entry.server.enabled;
+    let toggle_name = name.clone();
+    trailing = trailing.child(
+        switch(
+            &format!("tools-enabled-{name}"),
+            enabled.into(),
+            t,
+            move |s: &mut State| {
+                if !s.settings.tools_busy.is_empty() {
+                    return;
+                }
+                let mut server = raw.clone();
+                server["enabled"] = serde_json::json!(!enabled);
+                s.settings.tools_busy = toggle_name.clone();
+                s.settings.tools_error = None;
+                s.settings.queue_call(Call::ToolsSave {
+                    server: server.to_string(),
+                    previous_name: None,
+                    found: None,
+                });
+            },
+        )
+        .opacity(if busy { 0.5 } else { 1.0 }),
+    );
+    mcp_press_row(
+        &format!("tools-open-{name}"),
+        &format!("Edit {name}"),
+        &name,
+        &line,
+        tone,
+        Some(status2),
+        busy.into(),
+        trailing,
+        move |s: &mut State| {
+            if s.settings.tools_busy.is_empty() {
+                s.settings.open_tool_sheet(Some(&entry_for_sheet), None);
+            }
+        },
+        t,
+    )
+}
+
+/// Segmented row with per-option press (sheet forms).
+fn seg_row(
+    key: &str,
+    options: &[&str],
+    selected: usize,
+    t: Tokens,
+    pick: impl Fn(&mut State, usize) + Clone + 'static,
+) -> El {
+    let mut track = row()
+        .key(key.to_owned())
+        .h(28.0)
+        .items_center()
+        .padding(2.0)
+        .gap(2.0)
+        .radius(11.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.05 }));
+    for (i, name) in options.iter().enumerate() {
+        let on = i == selected;
+        let pick = pick.clone();
+        track = track.child(
+            row()
+                .key(format!("{key}-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .a11y_selected(on)
+                .h(24.0)
+                .grow(1.0)
+                .center()
+                .radius(9.0)
+                .fill(if on {
+                    accent(t).alpha(if t.dark { 0.18 } else { 0.12 })
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.04))
+                .on_press(move |s: &mut State| pick(s, i))
+                .child(label(
+                    name,
+                    13.0,
+                    500.0,
+                    if on { accent_fg(t) } else { t.dim(0.68) },
+                )),
+        );
+    }
+    track
+}
+
+fn sheet_field(title: &str, hint: &str, control: El, t: Tokens) -> El {
+    let mut field = col()
+        .gap(6.0)
+        .child(label(title, 14.0, 500.0, t.text).font(font(14.0, 500.0).lh(21.0)))
+        .child(control);
+    if !hint.is_empty() {
+        field = field.child(
+            label(hint, 12.0, 400.0, t.dim(0.62))
+                .font(font(12.0, 400.0).lh(18.0))
+                .wrap(),
+        );
+    }
+    field
+}
+
+fn sheet_text(
+    s: &State,
+    slot: usize,
+    key: &str,
+    label_text: &str,
+    placeholder: &str,
+    t: Tokens,
+) -> El {
+    let edit = s
+        .settings
+        .tools_edits
+        .get(slot)
+        .cloned()
+        .unwrap_or_default();
+    // Leak-free slot borrow: the edit shown is a clone for
+    // paint; on_edit returns the live slot by index. The
+    // pool is sized when the sheet opens / rows are added.
+    row()
+        .w_full()
+        .h(32.0)
+        .items_center()
+        .px(10.0)
+        .radius(8.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+        .border(1.0, t.wash(0.09))
+        .child(
+            text_input(&edit, font(13.0, 400.0).mono())
+                .single_line()
+                .key(key.to_owned())
+                .label(label_text.to_owned())
+                .color(t.text)
+                .placeholder(placeholder.to_owned(), t.dim(0.4))
+                .on_edit(move |s: &mut State| {
+                    if slot >= s.settings.tools_edits.len() {
+                        s.settings.tools_edits.resize(slot + 1, TextEdit::default());
+                    }
+                    &mut s.settings.tools_edits[slot]
+                })
+                .grow(1.0)
+                .shrink(),
+        )
+}
+
+fn sheet_check(
+    key: &str,
+    label_text: &str,
+    checked: On,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let checked = checked == On::Yes;
+    row()
+        .key(key.to_owned())
+        .role("checkbox")
+        .label(label_text.to_owned())
+        .a11y_selected(checked)
+        .items_center()
+        .gap(8.0)
+        .on_press(on_press)
+        .child(
+            el().size(18.0, 18.0)
+                .radius(5.0)
+                .center()
+                .fill(if checked {
+                    accent(t)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(1.0, if checked { accent(t) } else { t.dim(0.35) })
+                .child(if checked {
+                    label("✓", 12.0, 700.0, t.on_accent())
+                } else {
+                    el().size(0.0, 0.0)
+                }),
+        )
+        .child(label(label_text, 14.0, 400.0, t.text))
+}
+
+/// Tools server sheet (v1 ServerSheet): right-docked 520
+/// panel over a scrim; remove confirm over it.
+fn tools_sheet(s: &State, t: Tokens) -> Option<El> {
+    let st = &s.settings;
+    let sheet = st.tools_sheet.as_ref()?;
+    let form = &sheet.form;
+    let agent = sheet
+        .found
+        .as_ref()
+        .map(|(harness, _)| provider_display_name(harness).to_owned())
+        .unwrap_or_default();
+    let (title, desc) = if let Some(name) = &sheet.entry_name {
+        (
+            format!("Edit {name}"),
+            "Saving restarts the server. Threads pick up the change on their next turn.".to_owned(),
+        )
+    } else if let Some((_, name)) = &sheet.found {
+        (
+            format!("Add {name} from {agent}"),
+            format!(
+                "Check what {agent}’s settings say, then add it. It stays off until you switch it on, and {agent}’s settings stay as they are."
+            ),
+        )
+    } else {
+        (
+            "Add server".to_owned(),
+            "Koko starts the server and lists its tools for the threads you choose.".to_owned(),
+        )
+    };
+    let mut body = col().px(24.0).pt(4.0).pb(24.0).gap(16.0);
+    body = body.child(sheet_field(
+        "Name",
+        "Agents see its tools as name__tool.",
+        sheet_text(s, 0, "tools-form-name", "Server name", "github", t),
+        t,
+    ));
+    body = body.child(seg_row(
+        "tools-form-kind",
+        &["Command", "Web address"],
+        form.kind,
+        t,
+        |s: &mut State, i: usize| {
+            if let Some(sheet) = &mut s.settings.tools_sheet
+                && sheet.form.kind != i
+            {
+                sheet.form.kind = i;
+                sheet.form.values.clear();
+                s.settings.tools_edits.truncate(5);
+            }
+        },
+    ));
+    if form.kind == 0 {
+        body = body.child(sheet_field(
+            "Command",
+            "A program on this computer’s PATH, or its full path. ${NAME} reads Koko’s environment.",
+            sheet_text(s, 1, "tools-form-command", "Command", "npx", t),
+            t,
+        ));
+        body = body.child(sheet_field(
+            "Arguments",
+            "One per line.",
+            sheet_text(s, 2, "tools-form-args", "Arguments", "-y", t),
+            t,
+        ));
+        body = body.child(sheet_field(
+            "Working folder",
+            "Optional. A full path.",
+            sheet_text(s, 3, "tools-form-cwd", "Working folder", "", t),
+            t,
+        ));
+        body = body.child(sheet_field(
+            "Processes",
+            "Automatic runs a browser server once per thread, so chats never share its tabs or sign-ins, and any other server once for every thread.",
+            seg_row(
+                "tools-form-process",
+                &["Automatic", "One shared", "One per thread"],
+                form.process,
+                t,
+                |s: &mut State, i: usize| {
+                    if let Some(sheet) = &mut s.settings.tools_sheet {
+                        sheet.form.process = i;
+                    }
+                },
+            ),
+            t,
+        ));
+        body = body.child(sheet_field(
+            "When idle",
+            "Off: stopped after 30 minutes with no thread using it, and started again when one does. On: kept running, for a server that holds state that must stay warm.",
+            row().child(switch(
+                "tools-form-keep-running",
+                form.keep_running.into(),
+                t,
+                |s: &mut State| {
+                    if let Some(sheet) = &mut s.settings.tools_sheet {
+                        sheet.form.keep_running = !sheet.form.keep_running;
+                    }
+                },
+            )),
+            t,
+        ));
+    } else {
+        body = body.child(sheet_field(
+            "Address",
+            "https://, or http:// for a server on this computer.",
+            sheet_text(
+                s,
+                4,
+                "tools-form-url",
+                "Address",
+                "https://example.com/mcp",
+                t,
+            ),
+            t,
+        ));
+    }
+    // Env / headers values.
+    let noun = if form.kind == 0 {
+        "Environment"
+    } else {
+        "Headers"
+    };
+    let mut values_block = col().gap(8.0);
+    for (i, (secret, saved)) in form.values.iter().enumerate() {
+        let key_slot = 5 + i * 2;
+        let placeholder = if *saved {
+            if sheet.found.is_some() {
+                format!("From {agent}; type to replace")
+            } else {
+                "Saved; type to replace".to_owned()
+            }
+        } else {
+            String::new()
+        };
+        values_block = values_block.child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(el().w(138.0).child(sheet_text(
+                    s,
+                    key_slot,
+                    &format!("tools-form-key-{i}"),
+                    &format!("{noun} name"),
+                    if form.kind == 0 {
+                        "GITHUB_TOKEN"
+                    } else {
+                        "Authorization"
+                    },
+                    t,
+                )))
+                .child(el().w(168.0).child(sheet_text(
+                    s,
+                    key_slot + 1,
+                    &format!("tools-form-value-{i}"),
+                    "Value",
+                    &placeholder,
+                    t,
+                )))
+                .child(sheet_check(
+                    &format!("tools-form-secret-{i}"),
+                    "Secret",
+                    (*secret).into(),
+                    t,
+                    move |s: &mut State| {
+                        if let Some(sheet) = &mut s.settings.tools_sheet
+                            && let Some(row) = sheet.form.values.get_mut(i)
+                        {
+                            row.0 = !row.0;
+                            row.1 = row.0 && row.1;
+                        }
+                    },
+                ))
+                .child(ghost_btn(
+                    &format!("tools-form-remove-{i}"),
+                    "Remove",
+                    t.dim(0.8),
+                    t,
+                    move |s: &mut State| {
+                        if let Some(sheet) = &mut s.settings.tools_sheet
+                            && i < sheet.form.values.len()
+                        {
+                            sheet.form.values.remove(i);
+                            let edits = &mut s.settings.tools_edits;
+                            if 6 + i * 2 < edits.len() {
+                                edits.remove(6 + i * 2);
+                                edits.remove(5 + i * 2);
+                            }
+                        }
+                    },
+                )),
+        );
+    }
+    let http = form.kind == 1;
+    values_block = values_block.child(row().child(ghost_btn(
+        "tools-form-add-value",
+        if http { "Add header" } else { "Add variable" },
+        t.dim(0.8),
+        t,
+        move |s: &mut State| {
+            if let Some(sheet) = &mut s.settings.tools_sheet {
+                sheet.form.values.push((http, false));
+                s.settings.tools_edits.push(TextEdit::default());
+                s.settings.tools_edits.push(TextEdit::default());
+            }
+        },
+    )));
+    body = body.child(sheet_field(
+        noun,
+        if form.kind == 0 {
+            "Mark tokens and keys secret: Koko keeps them in its encrypted store and never shows them again."
+        } else {
+            "Put a token in a secret header, such as Authorization."
+        },
+        values_block,
+        t,
+    ));
+    // Projects scope.
+    let mut projects_block = col().gap(0.0).child(seg_row(
+        "tools-form-projects",
+        &["Every project", "Only some"],
+        usize::from(form.projects.is_some()),
+        t,
+        |s: &mut State, i: usize| {
+            if let Some(sheet) = &mut s.settings.tools_sheet {
+                sheet.form.projects = if i == 0 {
+                    None
+                } else {
+                    Some(sheet.form.projects.clone().unwrap_or_default())
+                };
+            }
+        },
+    ));
+    if let Some(chosen) = &form.projects {
+        let mut list = col().gap(6.0).pt(8.0);
+        for project in &s.projects {
+            let id = project.id.clone();
+            let checked = chosen.contains(&id);
+            list = list.child(sheet_check(
+                &format!("tools-form-project-{id}"),
+                &project.name,
+                checked.into(),
+                t,
+                move |s: &mut State| {
+                    if let Some(sheet) = &mut s.settings.tools_sheet
+                        && let Some(projects) = &mut sheet.form.projects
+                    {
+                        if projects.contains(&id) {
+                            projects.retain(|p| p != &id);
+                        } else {
+                            projects.push(id.clone());
+                        }
+                    }
+                },
+            ));
+        }
+        projects_block = projects_block.child(list);
+    }
+    body = body.child(sheet_field(
+        "Projects",
+        "Threads in these projects can use it.",
+        projects_block,
+        t,
+    ));
+    // Agents scope.
+    let mut agents_block = col().gap(0.0).child(seg_row(
+        "tools-form-harnesses",
+        &["Every agent", "Only some"],
+        usize::from(form.harnesses.is_some()),
+        t,
+        |s: &mut State, i: usize| {
+            if let Some(sheet) = &mut s.settings.tools_sheet {
+                sheet.form.harnesses = if i == 0 {
+                    None
+                } else {
+                    Some(sheet.form.harnesses.clone().unwrap_or_default())
+                };
+            }
+        },
+    ));
+    if let Some(chosen) = &form.harnesses {
+        let mut list = col().gap(6.0).pt(8.0);
+        for kind in GATEWAY_HARNESSES {
+            let checked = chosen.iter().any(|h| h == kind);
+            list = list.child(sheet_check(
+                &format!("tools-form-harness-{kind}"),
+                provider_display_name(kind),
+                checked.into(),
+                t,
+                move |s: &mut State| {
+                    if let Some(sheet) = &mut s.settings.tools_sheet
+                        && let Some(harnesses) = &mut sheet.form.harnesses
+                    {
+                        if harnesses.iter().any(|h| h == kind) {
+                            harnesses.retain(|h| h != kind);
+                        } else {
+                            harnesses.push(kind.to_owned());
+                        }
+                    }
+                },
+            ));
+        }
+        agents_block = agents_block.child(list);
+    }
+    body = body.child(sheet_field(
+        "Agents",
+        "Pi and Antigravity can’t use gateway servers yet.",
+        agents_block,
+        t,
+    ));
+    if sheet.entry_name.is_some() {
+        let calls = match &sheet.operations {
+            Some(lines) if !lines.is_empty() => {
+                let mut list = col().gap(4.0);
+                for (line, tone) in lines {
+                    list = list.child(
+                        label(
+                            line,
+                            14.0,
+                            400.0,
+                            match tone.as_str() {
+                                "danger" => t.red,
+                                "warning" => hue(0x00B4_5309),
+                                _ => t.dim(0.62),
+                            },
+                        )
+                        .font(font(14.0, 400.0).lh(21.7))
+                        .wrap(),
+                    );
+                }
+                list
+            }
+            Some(_) => col().child(label("No calls yet.", 14.0, 400.0, t.dim(0.62))),
+            None => col().child(label("Reading…", 14.0, 400.0, t.dim(0.62))),
+        };
+        body = body.child(sheet_field(
+            "Recent calls",
+            "Each call is recorded before it is sent. A call cut off by a stop is never sent again.",
+            calls,
+            t,
+        ));
+    }
+    if let Some(problem) = &sheet.problem {
+        body = body.child(label(problem, 14.0, 400.0, t.red).wrap());
+    }
+    if let Some(error) = &sheet.error {
+        body = body.child(
+            label(error, 14.0, 400.0, t.red)
+                .key("tools-form-error")
+                .wrap(),
+        );
+    }
+    let save_label = if sheet.saving {
+        "Saving…"
+    } else if sheet.entry_name.is_some() {
+        "Save"
+    } else if sheet.found.is_some() {
+        "Add, switched off"
+    } else {
+        "Add"
+    };
+    let mut footer = row().items_center().gap(8.0).px(24.0).py(16.0);
+    if sheet.entry_name.is_some() {
+        footer = footer.child(
+            row()
+                .key("tools-remove")
+                .role("button")
+                .label("Remove".to_owned())
+                .h(32.0)
+                .items_center()
+                .px(14.0)
+                .radius(8.0)
+                .fill(t.red)
+                .hover(t.red.alpha(0.85))
+                .on_press(|s: &mut State| {
+                    if let Some(sheet) = &mut s.settings.tools_sheet
+                        && !sheet.saving
+                    {
+                        sheet.confirming_remove = true;
+                    }
+                })
+                .child(label("Remove", 13.5, 500.0, Color::WHITE)),
+        );
+    }
+    footer = footer
+        .child(el().grow(1.0))
+        .child(button("tools-cancel", "Cancel", t, |s: &mut State| {
+            s.settings.tools_sheet = None;
+        }))
+        .child(primary_btn("tools-save", save_label, t, |s: &mut State| {
+            s.settings.save_tool_sheet();
+        }));
+    let panel = col()
+        .key("tools-server-sheet")
+        .w(520.0)
+        .h_full()
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
+        .child(
+            row()
+                .px(24.0)
+                .pt(24.0)
+                .pb(12.0)
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(8.0)
+                        .child(label(&title, 20.0, 600.0, t.text))
+                        .child(label(&desc, 14.0, 400.0, t.dim(0.62)).wrap()),
+                )
+                .child(
+                    el().key("tools-sheet-close")
+                        .role("button")
+                        .label("Close".to_owned())
+                        .size(32.0, 32.0)
+                        .radius(8.0)
+                        .center()
+                        .hover(t.wash(0.05))
+                        .on_press(|s: &mut State| s.settings.tools_sheet = None)
+                        .child(label("×", 20.0, 400.0, t.dim(0.62))),
+                ),
+        )
+        .child(
+            body.scroll(ScrollSpec::default())
+                .shrink()
+                .min_h(0.0)
+                .grow(1.0),
+        )
+        .child(el().h(1.0).fill(t.wash(0.09)))
+        .child(footer);
+    let layer = row()
+        .key("tools-sheet-scrim")
+        .w_full()
+        .h_full()
+        .justify_end()
+        .fill(Color::BLACK.alpha(0.6))
+        .child(panel)
+        .absolute(0.0, 0.0);
+    if sheet.confirming_remove
+        && let Some(name) = &sheet.entry_name
+    {
+        let remove_name = name.clone();
+        let confirm = col()
+            .key("tools-remove-confirm")
+            .w(448.0)
+            .radius(22.0)
+            .fill(t.popover)
+            .border(1.0, t.wash(0.10))
+            .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
+            .clip_rounded(22.0)
+            .child(
+                col()
+                    .gap(6.0)
+                    .px(16.0)
+                    .pt(16.0)
+                    .pb(8.0)
+                    .child(label(&format!("Remove {name}?"), 18.0, 600.0, t.text).wrap())
+                    .child(
+                        label(
+                            "Koko stops the server and deletes its saved secrets. Your agents’ own settings stay as they are.",
+                            14.0,
+                            400.0,
+                            t.dim(0.68),
+                        )
+                        .wrap(),
+                    ),
+            )
+            .child(
+                row()
+                    .justify_end()
+                    .items_center()
+                    .gap(8.0)
+                    .px(16.0)
+                    .py(12.0)
+                    .child(button("tools-remove-cancel", "Cancel", t, |s: &mut State| {
+                        if let Some(sheet) = &mut s.settings.tools_sheet {
+                            sheet.confirming_remove = false;
+                        }
+                    }))
+                    .child(
+                        row()
+                            .key("tools-remove-yes")
+                            .role("button")
+                            .label(format!("Remove {name}"))
+                            .h(36.0)
+                            .items_center()
+                            .px(16.0)
+                            .radius(9.0)
+                            .fill(t.red)
+                            .hover(t.red.alpha(0.85))
+                            .on_press(move |s: &mut State| {
+                                if let Some(sheet) = &mut s.settings.tools_sheet {
+                                    sheet.saving = true;
+                                    sheet.confirming_remove = false;
+                                }
+                                s.settings
+                                    .queue_call(Call::ToolsRemove(remove_name.clone()));
+                            })
+                            .child(label(&format!("Remove {name}"), 14.0, 500.0, Color::WHITE)),
+                    ),
+            );
+        return Some(
+            col()
+                .w_full()
+                .h_full()
+                .child(layer)
+                .child(
+                    col()
+                        .w_full()
+                        .h_full()
+                        .center()
+                        .fill(Color::BLACK.alpha(0.6))
+                        .child(confirm)
+                        .absolute(0.0, 0.0),
+                )
+                .absolute(0.0, 0.0),
+        );
+    }
+    Some(layer)
 }
 
 /// Requests surface: queue slivers + the front card over the
@@ -5416,5 +8981,90 @@ mod tests {
             doc.pointer("/disabled_providers"),
             Some(&serde_json::json!([]))
         );
+    }
+    #[test]
+    fn pair_link_and_address_suggestion() {
+        assert_eq!(
+            pairing_link("https://studio.example.ts.net", "123456", "env-1").as_deref(),
+            Some(
+                "koko://pair?url=wss%3A%2F%2Fstudio.example.ts.net%2Fws&code=123456&environment=env-1"
+            )
+        );
+        assert_eq!(pairing_link("", "123456", "env-1"), None);
+        assert!(is_loopback_address("http://127.0.0.1:4173"));
+        assert!(!is_loopback_address("https://studio.example.ts.net"));
+        let exposure = ExposureInfo {
+            tailscale: true,
+            dns_name: Some("studio.example.ts.net".to_owned()),
+            mode: Some("magic_dns_ws".to_owned()),
+            ..ExposureInfo::default()
+        };
+        assert_eq!(
+            suggested_address(
+                &[
+                    "http://127.0.0.1:4173".to_owned(),
+                    "ws://studio.example.ts.net:4173/ws".to_owned(),
+                ],
+                Some(&exposure),
+            ),
+            "ws://studio.example.ts.net:4173/ws"
+        );
+    }
+
+    #[test]
+    fn tools_status_copy_and_order() {
+        let mut st = Settings::default();
+        st.seed_tools();
+        let view = st.tools.as_ref().unwrap();
+        let ordered = mcp_order(&view.servers);
+        // Missing token first, then the running server.
+        assert_eq!(ordered[0].server.name, "github");
+        let (line, tone, fix) = mcp_status(&ordered[0], On::Yes);
+        assert_eq!(
+            line,
+            "Needs Authorization. Use Add token to enter the value."
+        );
+        assert_eq!((tone, fix), ("warning", Some("add_token")));
+        let (line, _, fix) = mcp_status(&ordered[1], On::Yes);
+        assert_eq!(line, "Running, 14 tools.");
+        assert_eq!(fix, None);
+        // Variable-only: press-the-row copy, no fix button.
+        let mut entry = ordered[1].clone();
+        entry.missing_variables = vec!["API_URL".to_owned()];
+        let (line, _, fix) = mcp_status(&entry, On::Yes);
+        assert!(line.contains("press the row to add a default"), "{line}");
+        assert_eq!(fix, None);
+        assert_eq!(
+            mcp_name_problem("GitHub"),
+            Some("Start with a lowercase letter, then use lowercase letters, digits, - or _.")
+        );
+        assert_eq!(mcp_name_problem("github"), None);
+    }
+
+    #[test]
+    fn tools_form_builds_and_found_saves_off() {
+        let mut st = Settings::default();
+        st.seed_tools();
+        let found = st.tools_found.as_ref().unwrap()[0].clone();
+        st.open_tool_sheet(None, Some(&found));
+        st.save_tool_sheet();
+        let call = st.outbox.last().unwrap().clone();
+        assert!(
+            matches!(call, Out::Call(Call::ToolsSave { .. })),
+            "expected ToolsSave, got {call:?}"
+        );
+        let Out::Call(Call::ToolsSave {
+            server,
+            previous_name,
+            found,
+        }) = call
+        else {
+            return;
+        };
+        let server: serde_json::Value = serde_json::from_str(&server).unwrap();
+        assert_eq!(server["name"], "linear");
+        assert_eq!(server["enabled"], false);
+        assert_eq!(previous_name, None);
+        assert_eq!(found, Some(("claude-code".to_owned(), "linear".to_owned())));
     }
 }

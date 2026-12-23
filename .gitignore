@@ -5,3 +5,4 @@
 # v1 reference snaps are committed parity evidence, not build output
 !parity/**/reference-b482d8f/*.png
 !parity/**/reference-8e4c057/*.png
+!parity/**/reference-12f9ba8/*.png

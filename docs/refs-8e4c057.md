@@ -99,13 +99,19 @@ sidebar and settings-nav glyphs paint muted ink in outline
 form like the refs (`Tokens::pack` is muted ink except the
 selection fill).
 
-Local CpuPainter Δ8 whole-frame vs reference-8e4c057:
-transcript 92.72/92.97 (was 89.06), settings-agents
-94.71/94.95 (was 87.21), sidebar 96.49/96.36, palette
-91.91/93.48, dock-changes 89.31/89.42, settings-general
-93.68/93.58. Judged visually side-by-side: framing, cards,
-segmented and rows now match the refs; the remaining Δ8 is
-mostly text AA (LCD fringe in refs vs grayscale hinted,
-docs/text-aa.md ceiling) plus sidebar/composer glyph-shape
-detail. 95 whole-frame not reached on transcript; agents is
-at the AA ceiling. CI snap numbers supersede local ones.
+Δ8 whole-frame vs reference-8e4c057 (CI snaps identical to
+local CpuPainter, deterministic): transcript 92.72/92.97
+(was 89.06), settings-agents 94.71/94.95 (was 87.21),
+sidebar 96.49/96.36, palette 91.91/93.48, dock-changes
+89.31/89.42, settings-general 93.68/93.58. After merging
+origin/main (transcript-041/settings-041/delta-041 lanes:
+real provider/file marks, kit segmented alpha) and keeping
+the muted glyphs + card trailing icons + dim directory:
+transcript 93.81/93.15, settings-agents 95.45/95.17,
+palette 91.93/93.48, dock-changes 89.59/89.47, sidebar and
+settings-general unchanged. Judged visually side-by-side:
+framing, cards, segmented and rows match the refs; the
+remaining transcript Δ8 is mostly text AA (LCD fringe in
+refs vs grayscale hinted, docs/text-aa.md ceiling) plus
+sidebar glyph-shape detail. 95 reached on settings-agents,
+not on transcript.

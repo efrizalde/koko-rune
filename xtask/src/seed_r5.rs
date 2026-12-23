@@ -1,6 +1,6 @@
 //! R5 seed: rest/projects reference data for the `r5`
-//! fakedaemon profile (docs/v1-8e4c057-refs-plan.md). Shapes
-//! follow `packages/koko-client` types at 8e4c057:
+//! fakedaemon profile (docs/refs-12f9ba8.md). Shapes
+//! follow `packages/koko-client` types at 12f9ba8:
 //! `TaskItem` (tasks.items.list), `ThreadFindHit`
 //! (threads.find), `TerminalInfo` (terminals.list/create).
 //! The Rune seeded scenes (`src/rest.rs` `seed_scene`, find

@@ -146,6 +146,11 @@ pub struct ThreadRow {
     /// `machineId`"). This client dials one daemon, so rows
     /// stay `None` (local-owned) until federation lands.
     pub machine_id: Option<String>,
+    /// Worktree branch (wire `worktree.branch`), when the
+    /// thread runs in its own git worktree.
+    pub worktree_branch: Option<String>,
+    /// Last update (wire `updated_at`, ISO).
+    pub updated_at: String,
 }
 
 /// Initial/refresh lists, replace semantics.
@@ -328,6 +333,12 @@ pub enum Event {
     Info {
         /// Daemon machine hostname (may be empty).
         hostname: String,
+        /// `daemon.info.features` (ACP gate etc.).
+        features: Vec<String>,
+        /// `daemon.info.environment_id` (pairing link).
+        environment_id: String,
+        /// `daemon.info.scopes` (access_write gate).
+        scopes: Vec<String>,
     },
     /// Project/thread lists loaded or refreshed.
     Lists(Box<Lists>),
@@ -732,7 +743,7 @@ fn usable_authority(ws_url: &str) -> bool {
 
 /// Normalizes a daemon address to a `/ws` WebSocket URL:
 /// http→ws, https→wss, default port for bare hosts, `/ws` suffix.
-fn normalize_ws_url(raw: &str) -> String {
+pub(crate) fn normalize_ws_url(raw: &str) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
         return String::new();
@@ -1146,6 +1157,14 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                     // No wire machine_id in v1 Thread; the
                     // federation hub tags it client-side.
                     machine_id: None,
+                    worktree_branch: row
+                        .get("worktree")
+                        .and_then(|w| w.get("branch"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|branch| !branch.is_empty())
+                        .map(str::to_owned),
+                    updated_at: str_field(row, "updated_at").to_owned(),
                 })
                 .collect()
         })
@@ -2974,6 +2993,27 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
     }
     client.post(Event::Info {
         hostname: str_field(&info, "hostname").to_owned(),
+        features: info
+            .get("features")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        environment_id: str_field(&info, "environment_id").to_owned(),
+        scopes: info
+            .get("scopes")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
     })?;
     let lists = client.fetch_lists()?;
     client.last_seq = lists.head_seq;
@@ -3215,7 +3255,9 @@ mod tests {
             ]}),
             &json!({
                 "threads": [
-                    {"id": "t1", "project_id": "p1", "title": "Pin me", "pinned": true},
+                    {"id": "t1", "project_id": "p1", "title": "Pin me", "pinned": true,
+                     "worktree": {"path": "/wt/t1", "branch": "koko/t1"},
+                     "updated_at": "2026-11-02T09:00:00Z"},
                     {"id": "t2", "project_id": "p1", "title": "Broke", "status": "failed"},
                     {"id": "t3", "project_id": FREE_CHAT_PROJECT_ID, "title": "Free"},
                     {"id": "t4", "project_id": "p1", "title": "Kid", "subagent": {"x": 1}},
@@ -3228,6 +3270,9 @@ mod tests {
         assert_eq!(lists.projects.len(), 1);
         assert_eq!(lists.threads.len(), 5);
         assert!(lists.threads[0].pinned);
+        assert_eq!(lists.threads[0].worktree_branch.as_deref(), Some("koko/t1"));
+        assert_eq!(lists.threads[0].updated_at, "2026-11-02T09:00:00Z");
+        assert_eq!(lists.threads[1].worktree_branch, None);
         assert!(lists.threads[1].failed);
         assert!(lists.threads[3].child);
         assert!(lists.threads[4].archived);
@@ -4298,7 +4343,7 @@ mod tests {
                 .expect("client event within 10s")
         };
         assert!(matches!(next(&handle), Event::Conn(Conn::Connecting)));
-        assert!(matches!(next(&handle), Event::Info { hostname } if hostname == "fake"));
+        assert!(matches!(next(&handle), Event::Info { hostname, .. } if hostname == "fake"));
         let Event::Lists(lists) = next(&handle) else {
             assert!(matches!(next(&handle), Event::Lists(_)), "expected lists");
             return;
