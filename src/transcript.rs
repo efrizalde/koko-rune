@@ -668,7 +668,7 @@ fn parse_inline(src: &str, t: Tokens) -> (String, Vec<Span>, Vec<(usize, usize)>
             match kind {
                 0 => spans.push(Span::new(start, end).weight(700.0)),
                 1 => strikes.push((start, end)),
-                2 => spans.push(Span::new(start, end).mono().size(13.5).bg(t.code_bg, 5.0)),
+                2 => spans.push(Span::new(start, end).mono().size(14.0).bg(t.code_bg, 5.0)),
                 _ => spans.push(Span::new(start, end).italic()),
             }
             i = after + rel + marker.len();

@@ -3742,7 +3742,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     .pl(10.0)
                     .radius(8.0)
                     .hover(t.wash(0.037))
-                    .child(label("Recents", 14.0, 400.0, t.dim(0.52)))
+                    .child(label("Recents", 14.0, 400.0, t.dim(0.38)))
                     .child(icon(&CHEV_D, 12.0).color(t.dim(0.52))),
             );
             for th in &s.recents {
@@ -5041,7 +5041,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     })
                     .child(
                         col()
-                            .w(210.0)
+                            .w(185.0)
                             .shrink()
                             .child(
                                 row()
