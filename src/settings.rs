@@ -55,6 +55,14 @@ static SUN: Icon = glyph(
     "sun",
     r#"<circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2 19 19M19 5l-1.8 1.8M6.8 17.2 5 19" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
+static DOTS_S: Icon = glyph(
+    "dots",
+    r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#,
+);
+static CAL_LINES: Icon = glyph(
+    "calendar-lines",
+    r##"<rect x="3.5" y="5" width="17" height="15.5" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M3.5 10h17M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M7 14h6M7 17.5h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"##,
+);
 static MOON: Icon = glyph(
     "moon",
     r#"<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z" fill="currentColor"/>"#,
@@ -2316,7 +2324,7 @@ fn select_mark(
     }
     trigger
         .child(label(value, 13.5, 400.0, t.text).truncate())
-        .child(icon(&CHEV_D, 12.0).color(accent(t)))
+        .child(icon(&CHEV_D, 12.0).color(t.dim(0.5)))
 }
 
 /// v1 `Intl.NumberFormat()` grouping for the Storage
@@ -2815,7 +2823,7 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                     select_mark(
                         "settings-default-agent",
                         AGENTS[st.default_provider],
-                        Some((&SUN, hue(0x00D9_7757))),
+                        Some((&MARK_CLAUDE, hue(0x00D9_7757))),
                         t,
                         |s: &mut State| {
                             s.settings.default_provider =
@@ -2823,7 +2831,8 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                             let name = AGENTS[s.settings.default_provider];
                             s.settings.patch("default_provider", name);
                         },
-                    ),
+                    )
+                    .min_w(160.0),
                     t,
                 ),
                 setting_row(
@@ -2839,7 +2848,8 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                             let name = PERMISSION_LABELS[s.settings.default_permission];
                             s.settings.patch("default_permission_mode", name);
                         },
-                    ),
+                    )
+                    .min_w(160.0),
                     t,
                 ),
                 switch_row(
@@ -3038,7 +3048,7 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
             // in Rune; a rotated slab pivots on its corner).
             for strip in 0..28_u8 {
                 let y = f32::from(strip) * 4.0;
-                let x = 103.0 - 30.0 * (y / 112.0);
+                let x = 123.0 - 30.0 * (y / 112.0);
                 card = card.child(
                     el().w(217.0 - x)
                         .h(4.0)
@@ -3562,11 +3572,9 @@ static MARK_ANTIGRAVITY: Icon = Icon {
     body: "<path d=\"M4.5 19.5 12 4.5\" fill=\"none\" stroke=\"#4285f4\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><path d=\"M12 4.5 19.5 19.5\" fill=\"none\" stroke=\"#34a853\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><path d=\"M8.2 14.5h7.6\" fill=\"none\" stroke=\"#fbbc04\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>",
 };
 
-/// Agent tile (v1 kit AgentTile): app-icon tile, radius
-/// 26%, white/dark gradient approximated flat, hairline
-/// edge, brand mark at 56% for known kinds; unknown kinds
-/// keep the initial on a wash (registry agents).
-fn agent_tile(name: &str, kind: &str, size: f32, t: Tokens) -> El {
+/// Brand mark alone at `glyph` px, when the kind has one
+/// (accounts headers paint it without the tile).
+fn mark_inner(kind: &str, glyph: f32, t: Tokens) -> Option<El> {
     let mark: Option<(&'static Icon, Color)> = match kind {
         "claude-code" => Some((&MARK_CLAUDE, hue(0x00D9_7757))),
         "codex" => Some((&MARK_CODEX, t.text)),
@@ -3577,6 +3585,38 @@ fn agent_tile(name: &str, kind: &str, size: f32, t: Tokens) -> El {
     };
     let drawn = matches!(kind, "opencode" | "omp" | "antigravity");
     if mark.is_none() && !drawn {
+        return None;
+    }
+    Some(if let Some((mark, color)) = mark {
+        icon(mark, glyph).color(color)
+    } else if kind == "opencode" {
+        // Hollow frame (62b5248 ref: 4px walls, empty
+        // centre), ink flips with theme.
+        el().size(glyph, glyph).radius(3.0).fill(t.text).child(
+            el().size(glyph * 0.5, glyph * 0.62)
+                .fill(if t.dark {
+                    hue(0x0030_3030)
+                } else {
+                    Color::WHITE
+                })
+                .absolute(glyph * 0.25, glyph * 0.19),
+        )
+    } else if kind == "omp" {
+        // Ref π is magenta-pink, not violet.
+        label("\u{3c0}", glyph, 700.0, hue(0x00D6_336C))
+    } else {
+        // Antigravity: thin arc-A strokes (blue left,
+        // green right), not a bold letter.
+        icon(&MARK_ANTIGRAVITY, glyph).color(hue(0x0042_85F4))
+    })
+}
+
+/// Agent tile (v1 kit AgentTile): app-icon tile, radius
+/// 26%, white/dark gradient approximated flat, hairline
+/// edge, brand mark at 56% for known kinds; unknown kinds
+/// keep the initial on a wash (registry agents).
+fn agent_tile(name: &str, kind: &str, size: f32, t: Tokens) -> El {
+    if mark_inner(kind, 1.0, t).is_none() {
         let hue = match kind {
             "gemini" => hue(0x004B_A8F5),
             "github-copilot-cli" => t.text,
@@ -3593,29 +3633,7 @@ fn agent_tile(name: &str, kind: &str, size: f32, t: Tokens) -> El {
             .fill(t.wash(if t.dark { 0.07 } else { 0.055 }))
             .child(label(&initial, size * 0.42, 600.0, hue));
     }
-    let glyph = size * 0.56;
-    let inner = if let Some((mark, color)) = mark {
-        icon(mark, glyph).color(color)
-    } else if kind == "opencode" {
-        // Square with slot (v1 raster mark; ink flips
-        // with theme, slot is the tile surface).
-        el().size(glyph, glyph).radius(3.0).fill(t.text).child(
-            el().size(glyph * 0.34, glyph * 0.62)
-                .fill(if t.dark {
-                    hue(0x0030_3030)
-                } else {
-                    Color::WHITE
-                })
-                .absolute(glyph * 0.48, glyph * 0.19),
-        )
-    } else if kind == "omp" {
-        // Ref π is magenta-pink, not violet.
-        label("\u{3c0}", glyph, 700.0, hue(0x00D6_336C))
-    } else {
-        // Antigravity: thin arc-A strokes (blue left,
-        // green right), not a bold letter.
-        icon(&MARK_ANTIGRAVITY, glyph).color(hue(0x0042_85F4))
-    };
+    let inner = mark_inner(kind, size * 0.56, t).unwrap_or_else(|| el().size(0.0, 0.0));
     el().size(size, size)
         .radius(size * 0.26)
         .center()
@@ -4790,12 +4808,8 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
         ("Antigravity", "Not signed in", "Not signed in", false),
     ];
     let sel = st.account_sel.min(3);
-    // Provider mark hues (v1 brand marks paint in colour).
-    let mark = |i: usize| match i {
-        1 => hue(0x00D9_7757),
-        3 => hue(0x004B_A8F5),
-        _ => t.text,
-    };
+    // Provider brand marks (62b5248 ref), not placeholders.
+    let kinds = ["codex", "claude-code", "cursor", "antigravity"];
     let mut left = col().w(248.0).padding(12.0).gap(2.0);
     for (i, (provider, name, plan, _)) in groups.iter().enumerate() {
         let on = i == sel;
@@ -4807,7 +4821,7 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                     .px(8.0)
                     .pt(if i == 0 { 2.0 } else { 13.0 })
                     .pb(2.0)
-                    .child(icon(&GEAR, 13.0).color(mark(i)))
+                    .child(mark_inner(kinds[i], 13.0, t).unwrap_or_else(|| el().size(13.0, 13.0)))
                     .child(label(provider, 13.0, 600.0, t.dim(0.62))),
             )
             .child(
@@ -4830,13 +4844,7 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                     .on_press(move |s: &mut State| {
                         s.settings.account_sel = i;
                     })
-                    .child(
-                        el().size(32.0, 32.0)
-                            .radius(8.0)
-                            .center()
-                            .fill(t.wash(0.06))
-                            .child(icon(&GEAR, 16.0).color(mark(i))),
-                    )
+                    .child(agent_tile(provider, kinds[i], 32.0, t))
                     .child(
                         col()
                             .gap(1.0)
@@ -4851,13 +4859,7 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
         row()
             .items_center()
             .gap(12.0)
-            .child(
-                el().size(40.0, 40.0)
-                    .radius(10.0)
-                    .center()
-                    .fill(t.wash(0.06))
-                    .child(icon(&GEAR, 20.0).color(t.dim(0.62))),
-            )
+            .child(agent_tile(provider, kinds[sel], 40.0, t))
             .child(
                 col()
                     .gap(1.0)
@@ -4883,7 +4885,7 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                             .child(label("This computer", 13.0, 400.0, t.dim(0.45)).grow(1.0))
                             .child(el().size(7.0, 7.0).radius(4.0).fill(hue(0x0022_C55E)))
                             .child(label("Signed in", 13.0, 400.0, t.dim(0.62)))
-                            .child(icon(&GEAR, 14.0).color(accent(t))),
+                            .child(icon(&DOTS_S, 14.0).color(t.dim(0.55))),
                     ),
             )
             .child(
@@ -8526,14 +8528,15 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .min_h(22.0)
             .items_center()
             .gap(5.0)
-            .child(kbd("↑ ↓"))
+            .child(kbd("↑"))
+            .child(kbd("↓"))
             .child(hint("to move"))
             .child(hint("·"))
             .child(kbd("1"))
             .child(hint("–"))
             .child(kbd(&front.options.len().to_string()))
             .child(hint("or"))
-            .child(kbd("↵"))
+            .child(kbd("Enter"))
             .child(hint("to choose"))
             .child(el().grow(1.0))
             .child(
@@ -8818,14 +8821,32 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
             col()
                 .items_center()
                 .child(
+                    // Stacked tiles peeking behind (ref).
                     el().size(36.0, 36.0)
                         .mb(24.0)
-                        .radius(8.0)
-                        .center()
-                        .fill(t.card)
-                        .border(1.0, t.wash(0.10))
-                        .shadow(1.0, 3.0, Color::BLACK.alpha(0.05))
-                        .child(icon(&CALENDAR, 18.0).color(t.pack(0x00F8_9EBD))),
+                        .child(
+                            el().size(36.0, 36.0)
+                                .radius(8.0)
+                                .fill(t.card)
+                                .border(1.0, t.wash(0.10))
+                                .absolute(-7.0, 2.0),
+                        )
+                        .child(
+                            el().size(36.0, 36.0)
+                                .radius(8.0)
+                                .fill(t.card)
+                                .border(1.0, t.wash(0.10))
+                                .absolute(7.0, 2.0),
+                        )
+                        .child(
+                            el().size(36.0, 36.0)
+                                .radius(8.0)
+                                .center()
+                                .fill(t.card)
+                                .border(1.0, t.wash(0.10))
+                                .shadow(1.0, 3.0, Color::BLACK.alpha(0.05))
+                                .child(icon(&CAL_LINES, 18.0).color(t.dim(0.75))),
+                        ),
                 )
                 .child(label("Choose a schedule", 20.0, 600.0, t.text))
                 .child(

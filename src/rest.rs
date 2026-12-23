@@ -120,8 +120,9 @@ use crate::search_rpc::{
     PALETTE_DEBOUNCE, SearchData, SearchFetch, find_day, first_index_from, step_index, target_of,
 };
 use crate::{
-    ARCHIVE, ARROW_R, CHECK, CHEV_D, EDIT, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP, LOGO, MARK,
-    PANEL_R, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue, label, reconnect,
+    ARCHIVE, ARROW_R, CALENDAR, CHECK, CHEV_D, CHEV_R, EDIT, FEATHER, FOLDER, GEAR, HISTORY,
+    LAPTOP, LOGO, MARK, PANEL_R, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue,
+    label, reconnect,
 };
 
 static TERM: Icon = glyph(
@@ -170,15 +171,39 @@ static EXT_LINK: Icon = glyph(
 );
 static CIRCLE: Icon = glyph(
     "circle",
-    r#"<circle cx="12" cy="12" r="8" fill="currentColor" fill-opacity="0.25" stroke="currentColor" stroke-width="2.1"/>"#,
+    r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
 );
 static HALF: Icon = glyph(
     "circle-half",
     r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/>"#,
 );
-static EYE: Icon = glyph(
-    "eye",
-    r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
+static DASHED: Icon = glyph(
+    "circle-dashed",
+    r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.1" stroke-dasharray="3.2 3.4" stroke-linecap="round"/>"#,
+);
+static EYE_RING: Icon = glyph(
+    "needs-review",
+    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M12 6.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor"/>"#,
+);
+static CHECK_FILLED: Icon = glyph(
+    "done",
+    r##"<circle cx="12" cy="12" r="9" fill="currentColor"/><path d="m8.2 12.4 2.6 2.6 5-5.4" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+);
+static BARS: Icon = glyph(
+    "priority-bars",
+    r#"<path d="M5 19v-4M10 19V9M15 19V5M20 19V7" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#,
+);
+static SLIDERS_T: Icon = glyph(
+    "sliders",
+    r#"<path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="15" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9" cy="12" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="17" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+);
+static LIST_GLYPH: Icon = glyph(
+    "view-list",
+    r#"<path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#,
+);
+static BOARD_GLYPH: Icon = glyph(
+    "view-board",
+    r#"<rect x="3.5" y="4" width="7" height="16" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="13.5" y="4" width="7" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/>"#,
 );
 static SPLIT: Icon = glyph(
     "split-right",
@@ -1307,7 +1332,7 @@ impl Rest {
                 TaskStatus::Running,
                 2,
                 "Alpha Service",
-                "12m",
+                "2w",
             ),
             task(
                 "ALP-13",
@@ -1315,7 +1340,7 @@ impl Rest {
                 TaskStatus::NeedsReview,
                 1,
                 "Alpha Service",
-                "1h",
+                "2w",
             ),
             task(
                 "BET-7",
@@ -1323,7 +1348,7 @@ impl Rest {
                 TaskStatus::Todo,
                 2,
                 "Beta Mobile",
-                "3h",
+                "2w",
             ),
             task(
                 "BET-6",
@@ -1331,7 +1356,7 @@ impl Rest {
                 TaskStatus::Todo,
                 3,
                 "Beta Mobile",
-                "5h",
+                "2w",
             ),
             task(
                 "GAM-3",
@@ -1339,7 +1364,7 @@ impl Rest {
                 TaskStatus::Inbox,
                 0,
                 "Gamma Experiments",
-                "1d",
+                "2w",
             ),
             task(
                 "ALP-11",
@@ -1347,7 +1372,7 @@ impl Rest {
                 TaskStatus::Done,
                 4,
                 "Alpha Service",
-                "2d",
+                "2w",
             ),
         ];
         if let Some(first) = self.tasks.first_mut() {
@@ -3617,7 +3642,7 @@ fn palette(s: &State, t: Tokens) -> El {
         .radius(16.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.055))
-        .shadow(2.0, 16.0, Color::BLACK.alpha(0.18))
+        .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
         .clip_rounded(16.0)
         .child(
             row()
@@ -4126,16 +4151,11 @@ fn cta(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static
         .fill(t.text)
         .hover(t.dim(0.85))
         .press_fill(t.dim(0.75))
+        .shadow(6.0, 24.0, Color::BLACK.alpha(0.22))
         .on_press(on_press)
         .child(label(text, 15.0, 600.0, t.composer))
-        // v1 Cta arrow sits in a blue disc.
-        .child(
-            el().size(16.0, 16.0)
-                .radius(8.0)
-                .center()
-                .fill(hue(0x004B_A8F5))
-                .child(icon(&ARROW_R, 10.0).color(Color::WHITE)),
-        )
+        // 62b5248 ref: plain arrow glyph, no disc.
+        .child(icon(&ARROW_R, 16.0).color(t.composer))
 }
 
 fn onboard_hero(t: Tokens) -> El {
@@ -4638,7 +4658,7 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
             },
             14.0,
             500.0,
-            t.text,
+            t.dim(0.88),
         )
         .font(font(14.0, 500.0).lh(21.0)),
     );
@@ -5856,12 +5876,15 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
 
 /// Status glyph (v1 `tasks/Glyphs.tsx` shapes, mono tints).
 fn status_glyph(status: TaskStatus, t: Tokens) -> El {
+    // 62b5248 ref glyphs: dashed inbox, hollow todo,
+    // blue half-disc running, orange ring needs-review,
+    // green filled check done.
     let (glyph, color) = match status {
-        TaskStatus::Inbox => (&CIRCLE, t.dim(0.45)),
-        TaskStatus::Todo => (&CIRCLE, t.pack(0x0070_B8F3)),
-        TaskStatus::Running => (&HALF, t.pack(0x00F8_CC60)),
-        TaskStatus::NeedsReview => (&EYE, hue(0x008C_74CC)),
-        TaskStatus::Done => (&CHECK, t.green),
+        TaskStatus::Inbox => (&DASHED, t.dim(0.45)),
+        TaskStatus::Todo => (&CIRCLE, t.dim(0.45)),
+        TaskStatus::Running => (&HALF, hue(0x0027_6E_D2)),
+        TaskStatus::NeedsReview => (&EYE_RING, hue(0x00D4_8300)),
+        TaskStatus::Done => (&CHECK_FILLED, hue(0x0038_8E56)),
         TaskStatus::Canceled => (&X, t.dim(0.4)),
     };
     icon(glyph, 15.0).color(color)
@@ -5894,11 +5917,18 @@ pub fn tasks_view(s: &State, t: Tokens) -> El {
 }
 
 fn tasks_sidebar(s: &State, t: Tokens) -> El {
+    // v1 counts: All and project rows exclude done;
+    // Recently done counts only fresh done (the seeded
+    // done task is 2w old and counts 0 in the ref).
     let count = |filter: TaskFilter| {
         s.rest
             .tasks
             .iter()
-            .filter(|task| filter.matches(task))
+            .filter(|task| match filter {
+                TaskFilter::All => task.status != TaskStatus::Done,
+                TaskFilter::Done => task.status == TaskStatus::Done && !task.when.ends_with('w'),
+                _ => filter.matches(task),
+            })
             .count()
     };
     let mut side = col()
@@ -5918,7 +5948,7 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
                 .child(label("Tasks", 15.0, 600.0, t.text).grow(1.0))
                 .child(icon_btn(
                     "task-new",
-                    &PLUS,
+                    &SLIDERS_T,
                     "New task",
                     t,
                     t.dim(0.75),
@@ -6025,7 +6055,7 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
             .rest
             .tasks
             .iter()
-            .filter(|task| task.project == p.name)
+            .filter(|task| task.project == p.name && task.status != TaskStatus::Done)
             .count();
         side = side.child(
             col().px(8.0).child(
@@ -6039,7 +6069,7 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
                     .child(
                         el().w(16.0)
                             .center()
-                            .child(el().size(8.0, 8.0).radius(4.0).fill(t.pack(0x00F8_CC60))),
+                            .child(el().size(8.0, 8.0).radius(4.0).fill(project_color(&p.name))),
                     )
                     .child(label(&p.name, 13.0, 400.0, t.text).grow(1.0).truncate())
                     .child(label(&n.to_string(), 12.0, 400.0, t.dim(0.45))),
@@ -6082,28 +6112,49 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
 
 fn task_row(s: &State, i: usize, t: Tokens) -> El {
     let task = &s.rest.tasks[i];
+    // 62b5248 ref row: checkbox, priority slot (urgent
+    // badge / signal bars / dots), key, status glyph,
+    // title, project dot + name, age.
+    let priority = match task.priority {
+        1 => el()
+            .size(14.0, 14.0)
+            .radius(4.0)
+            .center()
+            .fill(hue(0x00D9_3A2B))
+            .child(label("!", 10.0, 700.0, Color::WHITE)),
+        2 | 3 => icon(&BARS, 14.0).color(t.dim(0.55)),
+        4 => icon(&BARS, 14.0).color(t.dim(0.35)),
+        _ => label("···", 12.0, 400.0, t.dim(0.4)),
+    };
     row()
         .key(format!("task-row-{i}"))
         .role("button")
         .label(task.title.clone())
         .h(40.0)
         .items_center()
-        .pl(8.0)
+        .pl(12.0)
         .pr(20.0)
         .hover(t.wash(0.035))
         .press_fill(t.wash(0.06))
         .on_press(move |s: &mut State| s.rest.task_open = Some(i))
+        .child(el().size(16.0, 16.0).radius(5.0).border(1.2, t.wash(0.22)))
+        .child(el().w(10.0))
+        .child(el().w(16.0).center().child(priority))
+        .child(el().w(12.0))
         .child(
             label(&task.key, 12.0, 400.0, t.dim(0.45))
-                .w(56.0)
+                .w(40.0)
                 .truncate(),
         )
+        .child(el().w(6.0))
         .child(
             el().w(26.0)
                 .h(30.0)
                 .items_center()
+                .center()
                 .child(status_glyph(task.status, t)),
         )
+        .child(el().w(8.0))
         .child(
             label(
                 &task.title,
@@ -6119,19 +6170,16 @@ fn task_row(s: &State, i: usize, t: Tokens) -> El {
             .shrink()
             .truncate(),
         )
-        .child(if task.priority == 1 {
-            label("Urgent", 11.0, 500.0, t.red).pr(10.0)
-        } else if task.priority == 2 {
-            label("High", 11.0, 500.0, hue(0x00E8_8A2B)).pr(10.0)
-        } else {
-            el().size(0.0, 0.0)
-        })
         .child(
             row()
-                .w(132.0)
+                .w(163.0)
                 .items_center()
                 .gap(8.0)
-                .pl(12.0)
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(4.0)
+                        .fill(project_color(&task.project)),
+                )
                 .child(
                     label(&task.project, 12.0, 400.0, t.dim(0.6))
                         .grow(1.0)
@@ -6331,44 +6379,115 @@ fn load_failure_desc(error: &str) -> &'static str {
     }
 }
 
+/// Titlebar label for the tasks page (filter name, or
+/// Search while querying).
+pub fn tasks_title(s: &State) -> &str {
+    if s.rest.task_query.text.trim().is_empty() {
+        s.rest.task_filter.label()
+    } else {
+        "Search"
+    }
+}
+
+/// Project dot colour: deterministic palette by name
+/// (v1 assigns each project a colour; the wire carries
+/// none yet).
+fn project_color(name: &str) -> Color {
+    const PALETTE: [u32; 6] = [
+        0x00C8_635D,
+        0x004B_A8F5,
+        0x00E8_8A2B,
+        0x008C_74CC,
+        0x0038_8E56,
+        0x0000_9E90,
+    ];
+    let sum: usize = name
+        .bytes()
+        .enumerate()
+        .map(|(i, b)| (i + 1) * usize::from(b))
+        .sum();
+    hue(PALETTE[sum % PALETTE.len()])
+}
+
+/// Tasks header controls in the titlebar row (62b5248
+/// ref): icon segmented List/Board + Display pill with
+/// sliders glyph and chevron.
+pub fn tasks_header_controls(s: &State, t: Tokens) -> El {
+    let seg = |key: &str, glyph: &'static Icon, name: &str, on: bool, board: bool| {
+        el().key(key.to_owned())
+            .role("button")
+            .label(name.to_owned())
+            .a11y_selected(on)
+            .size(28.0, 24.0)
+            .radius(6.0)
+            .center()
+            .fill(if on { t.composer } else { Color::TRANSPARENT })
+            .shadow(if on { 1.0 } else { 0.0 }, 3.0, Color::BLACK.alpha(0.10))
+            .hover(t.wash(0.04))
+            .on_press(move |s: &mut State| {
+                s.rest.task_view = if board {
+                    TaskView::Board
+                } else {
+                    TaskView::List
+                };
+            })
+            .child(icon(glyph, 15.0).color(if on { t.text } else { t.dim(0.6) }))
+    };
+    row()
+        .key("tasks-header-controls")
+        .items_center()
+        .gap(12.0)
+        .pr(30.0)
+        .child(
+            row()
+                .key("task-view")
+                .h(28.0)
+                .items_center()
+                .gap(2.0)
+                .padding(2.0)
+                .radius(8.0)
+                .fill(t.wash(0.07))
+                .child(seg(
+                    "task-view-0",
+                    &LIST_GLYPH,
+                    "List",
+                    s.rest.task_view == TaskView::List,
+                    false,
+                ))
+                .child(seg(
+                    "task-view-1",
+                    &BOARD_GLYPH,
+                    "Board",
+                    s.rest.task_view == TaskView::Board,
+                    true,
+                )),
+        )
+        .child(
+            row()
+                .key("task-display")
+                .role("button")
+                .label("Display")
+                .h(28.0)
+                .items_center()
+                .gap(6.0)
+                .px(10.0)
+                .radius(8.0)
+                .fill(t.wash(0.07))
+                .hover(t.wash(0.10))
+                .on_press(|s: &mut State| {
+                    s.rest.task_display_open = !s.rest.task_display_open;
+                })
+                .child(icon(&SLIDERS_T, 14.0).color(t.dim(0.75)))
+                .child(label("Display", 13.0, 500.0, t.text))
+                .child(icon(&CHEV_D, 11.0).color(t.dim(0.5))),
+        )
+}
+
 fn tasks_content(s: &State, t: Tokens) -> El {
     if let Some(i) = s.rest.task_open.filter(|i| *i < s.rest.tasks.len()) {
         return task_detail(s, i, t);
     }
     let visible = visible_tasks(s);
-    let header = row()
-        .h(48.0)
-        .items_center()
-        .gap(8.0)
-        .pl(20.0)
-        .pr(12.0)
-        .child(label(
-            if s.rest.task_query.text.trim().is_empty() {
-                s.rest.task_filter.label()
-            } else {
-                "Search"
-            },
-            13.0,
-            500.0,
-            t.text,
-        ))
-        .child(el().grow(1.0))
-        .child(segmented(
-            "task-view",
-            &["List".to_owned(), "Board".to_owned()],
-            usize::from(s.rest.task_view == TaskView::Board),
-            t,
-            |s: &mut State, i: usize| {
-                s.rest.task_view = if i == 1 {
-                    TaskView::Board
-                } else {
-                    TaskView::List
-                };
-            },
-        ))
-        .child(button("task-display", "Display", t, |s: &mut State| {
-            s.rest.task_display_open = !s.rest.task_display_open;
-        }));
     let mut body = col()
         .key("tasks-content")
         .grow(1.0)
@@ -6376,9 +6495,7 @@ fn tasks_content(s: &State, t: Tokens) -> El {
         .min_h(0.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
-        .border(0.6, t.card_edge)
-        .child(header)
-        .child(el().h(1.0).fill(t.wash(0.07)));
+        .border(0.6, t.card_edge);
     if s.rest.task_display_open {
         body = body.child(
             row()
@@ -6538,21 +6655,34 @@ fn tasks_content(s: &State, t: Tokens) -> El {
             if rows.is_empty() {
                 continue;
             }
-            list = list.child(
-                row()
-                    .h(if first { 40.0 } else { 50.0 })
-                    .items_center()
-                    .gap(10.0)
-                    .pl(30.0)
-                    .pr(20.0)
-                    .pt(if first { 4.0 } else { 14.0 })
-                    .child(status_glyph(status, t))
-                    .child(label(status.label(), 13.0, 500.0, t.text))
-                    .child(label(&rows.len().to_string(), 13.0, 400.0, t.dim(0.45))),
-            );
+            // Done group is collapsed in v1 (chevron,
+            // rows hidden until expanded); To do/Inbox
+            // headers carry a trailing calendar glyph.
+            let done = status == TaskStatus::Done;
+            let mut head = row()
+                .h(if first { 40.0 } else { 50.0 })
+                .items_center()
+                .gap(10.0)
+                .pl(30.0)
+                .pr(20.0)
+                .pt(if first { 4.0 } else { 14.0 })
+                .child(status_glyph(status, t))
+                .child(label(status.label(), 13.0, 500.0, t.text));
+            if done {
+                head = head.child(icon(&CHEV_R, 11.0).color(t.dim(0.45)));
+            }
+            head = head
+                .child(label(&rows.len().to_string(), 13.0, 400.0, t.dim(0.45)))
+                .child(el().grow(1.0));
+            if matches!(status, TaskStatus::Todo | TaskStatus::Inbox) {
+                head = head.child(icon(&CALENDAR, 14.0).color(t.dim(0.45)));
+            }
+            list = list.child(head);
             first = false;
-            for i in rows {
-                list = list.child(col().pl(22.0).child(task_row(s, i, t)));
+            if !done {
+                for i in rows {
+                    list = list.child(task_row(s, i, t));
+                }
             }
         }
         body = body.child(
@@ -6568,13 +6698,15 @@ fn tasks_content(s: &State, t: Tokens) -> El {
             .items_center()
             .gap(20.0)
             .px(20.0)
-            .child(kbd(&["↑↓"], t))
+            .child(kbd(&["↑", "↓"], t))
             .child(label("Move", 12.0, 400.0, t.dim(0.5)))
-            .child(kbd(&["↵"], t))
+            .child(kbd(&["Enter"], t))
             .child(label("Open", 12.0, 400.0, t.dim(0.5)))
             .child(kbd(&["S"], t))
             .child(label("Status", 12.0, 400.0, t.dim(0.5)))
-            .child(kbd(&["⌘", "↵"], t))
+            .child(kbd(&["P"], t))
+            .child(label("Priority", 12.0, 400.0, t.dim(0.5)))
+            .child(kbd(&["Ctrl", "Enter"], t))
             .child(label("Send to agent", 12.0, 400.0, t.dim(0.5)))
             .child(el().grow(1.0))
             .child(ghost(

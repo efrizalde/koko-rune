@@ -2087,7 +2087,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
     let right = row()
         .key("titlebar-right")
         .items_center()
-        .gap(13.0)
+        .gap(8.0)
         .pr(22.0)
         .child(
             row()
@@ -2109,6 +2109,11 @@ fn titlebar(s: &State, t: Tokens) -> El {
             format!("Settings  /  {}", s.settings.tab_label())
         } else if s.settings.schedules_open {
             "Schedules".to_owned()
+        } else if s.rest.page == rest::Page::Tasks {
+            // v1 tasks header lives in the titlebar row:
+            // filter label left, view/Display controls right
+            // (62b5248 ref), not inside the content card.
+            rest::tasks_title(s).to_owned()
         } else {
             "Tasks".to_owned()
         };
@@ -2157,7 +2162,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     ),
             )
         };
-        return row()
+        let mut bar = row()
             .key("titlebar")
             .h(46.0)
             .w_full()
@@ -2166,6 +2171,10 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .child(left)
             .child(crumb_el)
             .child(el().grow(1.0));
+        if s.rest.page == rest::Page::Tasks && !s.settings.open {
+            bar = bar.child(rest::tasks_header_controls(s, t));
+        }
+        return bar;
     }
     if s.new_chat {
         return row()
@@ -2189,8 +2198,8 @@ fn titlebar(s: &State, t: Tokens) -> El {
         let cluster = row()
             .key("titlebar-right")
             .items_center()
-            .gap(20.0)
-            .pr(48.0)
+            .gap(8.0)
+            .pr(21.0)
             .child(chrome_button("tb-swap", &SWAP, t, t.dim(0.72)))
             .child(chrome_button("tb-term", &WINDOW, t, t.dim(0.72)))
             .child(chrome_button("tb-split", &PANEL_R, t, t.dim(0.72)))
@@ -2224,8 +2233,8 @@ fn titlebar(s: &State, t: Tokens) -> El {
         let cluster = row()
             .key("titlebar-right")
             .items_center()
-            .gap(20.0)
-            .pr(48.0)
+            .gap(8.0)
+            .pr(20.0)
             .child(chrome_button("tb-swap", &SWAP, t, t.pack(0x0065_B1F0)))
             .child(chrome_button("tb-term", &DOTS, t, t.pack(0x00F8_CC60)))
             .child(chrome_button("tb-split", &PANEL, t, t.dim(0.72)))
@@ -3073,7 +3082,11 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 "add-project",
                 &projects::FOLDER_PLUS,
                 t,
-                t.pack(0x00FE_C844),
+                if t.dark && ui.menu == projects::Menu::Add {
+                    hue(0x00D5_F293)
+                } else {
+                    t.pack(0x00FE_C844)
+                },
                 |s: &mut State| {
                     s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Add {
                         projects::Menu::None
@@ -3083,7 +3096,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 },
             )
             .fill(if ui.menu == projects::Menu::Add {
-                hue(if t.dark { 0x0023_374A } else { 0x00CE_D9DE })
+                hue(if t.dark { 0x003B_4030 } else { 0x00CE_D9DE })
             } else {
                 Color::TRANSPARENT
             }),
@@ -3368,7 +3381,7 @@ fn chip(
         .child(if text.is_empty() {
             el().size(0.0, 0.0)
         } else {
-            icon(&CHEV_D, 11.0).color(t.pack(0x006C_B4EE))
+            icon(&CHEV_D, 11.0).color(t.dim(0.45))
         })
 }
 
@@ -3562,7 +3575,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         .pl(12.0)
         .pr(8.0)
         .mt(-1.0)
-        .corners([12.0, 0.0, 14.0, 14.0])
+        .corners([24.0, 0.0, 14.0, 14.0])
         .fill(t.composer)
         .border(1.0, t.wash(0.08))
         .child(el().size(13.0, 13.0).radius(6.5).border(1.5, t.dim(0.25)))
@@ -3756,11 +3769,14 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                                 .truncate()
                                 .w(220.0)
                         }),
-                    None => el().size(0.0, 0.0),
+                    // Negative margin cancels the strip gap
+                    // so the resting chat/keyboard pitch
+                    // matches the ref (34px centres).
+                    None => el().size(0.0, 0.0).ml(-14.0),
                 }
             })
             .child(if s.draft.text.trim().is_empty() || narrow {
-                el().size(0.0, 0.0)
+                el().size(0.0, 0.0).ml(-14.0)
             } else {
                 // Shareable prompt link for the current draft
                 // (v1 promptLinkHref): copy, never send.

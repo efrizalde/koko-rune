@@ -1264,15 +1264,8 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                     .child(label(base, 13.5, 400.0, t.text).truncate()),
             );
             if *generated {
-                row_ = row_.child(
-                    row()
-                        .h(18.0)
-                        .items_center()
-                        .px(7.0)
-                        .radius(9.0)
-                        .fill(t.wash(0.06))
-                        .child(label("generated", 11.0, 400.0, t.dim(0.55))),
-                );
+                // Plain dim word in the ref, no pill fill.
+                row_ = row_.child(label("generated", 11.5, 400.0, t.dim(0.5)).pl(2.0));
             }
             row_ = row_.child(el().grow(1.0));
         } else {
