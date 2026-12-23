@@ -1215,22 +1215,19 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             }
             row_ = row_.child(el().grow(1.0));
         } else {
-            row_ = row_
-                .child(
-                    row()
-                        .shrink()
-                        .child(label(narrow_dir, 13.5, 400.0, t.dim(0.55)).truncate())
-                        .child(
-                            label(
-                                narrow_base,
-                                13.5,
-                                400.0,
-                                if *generated { t.dim(0.55) } else { t.text },
-                            )
-                            .truncate(),
-                        ),
-                )
-                .child(el().grow(1.0));
+            row_ = row_.child(
+                row()
+                    .child(label(narrow_dir, 13.5, 400.0, t.dim(0.55)).truncate())
+                    .child(
+                        label(
+                            narrow_base,
+                            13.5,
+                            400.0,
+                            if *generated { t.dim(0.55) } else { t.text },
+                        )
+                        .truncate(),
+                    ),
+            );
         }
         row_ = row_
             .child(el().grow(1.0))
