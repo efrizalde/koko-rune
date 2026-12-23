@@ -3305,12 +3305,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         // the x58 border box); overlay it, contents unmoved.
         .border_sides([1.0, 1.0, 1.0, 0.0], t.wash(0.12))
         .child(header);
-    let hairline = || {
-        el().w(1.0)
-            .h_full()
-            .fill(t.wash(0.12))
-            .absolute(1.0, 0.0)
-    };
+    let hairline = || el().w(1.0).h_full().fill(t.wash(0.12)).absolute(1.0, 0.0);
     if p.collapsed && !s.projects_ui.filtering() {
         return block.child(hairline());
     }

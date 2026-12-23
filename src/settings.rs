@@ -4973,7 +4973,11 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                             )
                             // Ref marks are mono outline ink;
                             // only the selected System is accent.
-                            .color(if i == 2 { accent(t) } else { t.text }),
+                            .color(if i == 2 {
+                                accent(t)
+                            } else {
+                                t.text
+                            }),
                         )
                         .child(label(
                             name,
@@ -10467,7 +10471,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     let sliver = |width: f32, alpha: f32| {
         el().w(width)
             .h(5.0)
-            .mb(-1.0)
+            .mb(-2.0)
             .corners([10.0, 10.0, 0.0, 0.0])
             .fill(t.popover.alpha(alpha))
             // Border fades with the sheet (refs: sliver
@@ -10487,7 +10491,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
         .fill(t.popover)
         .border(1.0, t.wash(0.076))
         .child(
-            row().mt(6.0).mb(-2.0).mx(6.0).child(el().grow(1.0)).child(
+            row().mt(7.0).mb(-2.0).mx(6.0).child(el().grow(1.0)).child(
                 row()
                     .key("request-hide")
                     .role("button")
