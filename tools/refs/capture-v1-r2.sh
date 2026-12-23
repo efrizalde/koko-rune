@@ -41,16 +41,25 @@ if [ "$(uname)" = Linux ]; then
 fi
 
 repo=$(cd "$here/../.." && pwd)
-# Seeded fakedaemon + manifest verification are Rust xtask
-# (ported from the old Python); build once, reuse per group.
-# Prefer the v1 fork toolchain when installed (refs CI) so
-# the capture does not fetch the app's pinned toolchain.
+# Seeded fakedaemon + manifest verification are Rust xtask;
+# build once, standalone: a workspace build resolves the
+# app's git `rune` dependency, which the capture does not
+# need and refs CI cannot always fetch. Prefer the v1 fork
+# toolchain when installed (refs CI).
+rm -rf "$work/xtask-src"
+cp -r "$repo/xtask" "$work/xtask-src"
+printf '
+[workspace]
+' >>"$work/xtask-src/Cargo.toml"
+sed -i '/^\[lints\]/,/^workspace = true/d' "$work/xtask-src/Cargo.toml"
 if rustup toolchain list 2>/dev/null | grep -q '^1\.97\.1'; then
-  RUSTUP_TOOLCHAIN=1.97.1 cargo build --release -p xtask \
-    --manifest-path "$repo/Cargo.toml" --target-dir "$work/xtask-target"
+  RUSTUP_TOOLCHAIN=1.97.1 cargo build --release \
+    --manifest-path "$work/xtask-src/Cargo.toml" \
+    --target-dir "$work/xtask-target"
 else
-  cargo build --release -p xtask \
-    --manifest-path "$repo/Cargo.toml" --target-dir "$work/xtask-target"
+  cargo build --release \
+    --manifest-path "$work/xtask-src/Cargo.toml" \
+    --target-dir "$work/xtask-target"
 fi
 xtask="$work/xtask-target/release/xtask"
 
