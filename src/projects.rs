@@ -58,6 +58,10 @@ pub struct AddRequest {
     pub path: String,
     pub name: String,
     pub group: bool,
+    /// Active space the add lands in (v1
+    /// `addProjectToCurrentSpace`); `None` = no space
+    /// active, the daemon default decides.
+    pub space_id: Option<String>,
     /// Member paths relative to `path` (`.` = the folder
     /// itself), daemon order; group adds only.
     pub members: Vec<String>,
@@ -325,6 +329,7 @@ pub fn submit_create(s: &mut State) {
             path,
             name,
             group: true,
+            space_id: None,
             members: Vec::new(),
             scan: true,
         };
@@ -346,11 +351,13 @@ pub fn submit_create(s: &mut State) {
         settled_open: false,
         group,
         checkout_machines: Some(Vec::new()),
+        space_id: s.rest.active_space.clone(),
     });
     s.projects_ui.pending_adds.push(AddRequest {
         path,
         name,
         group,
+        space_id: s.rest.active_space.clone(),
         members: Vec::new(),
         scan: false,
     });
@@ -399,6 +406,7 @@ pub fn submit_sheet(s: &mut State) {
             .map_or_else(|| sheet.path.clone(), |scan| scan.path.clone()),
         name: sheet.name.text.trim().to_owned(),
         group: true,
+        space_id: s.rest.active_space.clone(),
         members: order_members(&sheet.selected),
         scan: false,
     };
@@ -414,6 +422,7 @@ pub fn submit_sheet(s: &mut State) {
         settled_open: false,
         group: true,
         checkout_machines: Some(Vec::new()),
+        space_id: s.rest.active_space.clone(),
     });
     s.projects_ui.view = View::Projects;
     s.projects_ui.hide_empty = false;
@@ -586,7 +595,10 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     };
     for p in &s.projects {
         for th in &p.threads {
-            if thread_visible(th.status, s.projects_ui.filter) && s.thread_on_machine(th) {
+            if s.project_in_space(p)
+                && thread_visible(th.status, s.projects_ui.filter)
+                && s.thread_on_machine(th)
+            {
                 push(idx, th, &p.name);
             }
             idx += 1;
@@ -639,9 +651,61 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
     let any_visible = s
         .projects
         .iter()
-        .any(|p| project_visible(p, ui) && s.project_on_machine(p));
+        .any(|p| project_visible(p, ui) && s.project_on_machine(p) && s.project_in_space(p));
     if any_visible {
         return None;
+    }
+    // Empty space (v1 `empty-space` row): the active space
+    // holds no project at all. Title, the drag hint when
+    // another space exists, and Add project (which lands
+    // in this space). Projects view only; Activity keeps
+    // its message rows.
+    if ui.view == View::Projects
+        && s.rest.active_space.is_some()
+        && !s
+            .projects
+            .iter()
+            .any(|p| p.id != crate::daemon::FREE_CHAT_PROJECT_ID && s.project_in_space(p))
+    {
+        let block = col()
+            .key("empty-space")
+            .items_start()
+            .gap(10.0)
+            .px(16.0)
+            .py(8.0)
+            .child(
+                col()
+                    .gap(2.0)
+                    .child(label("No projects yet", 13.0, 500.0, t.text))
+                    .child(if s.rest.spaces.len() >= 2 {
+                        label(
+                            "Drag a project onto this space in the rail to move it.",
+                            12.0,
+                            400.0,
+                            t.dim(0.62),
+                        )
+                        .wrap()
+                    } else {
+                        el().h(0.0)
+                    }),
+            )
+            .child(
+                row()
+                    .key("empty-space-add")
+                    .role("button")
+                    .label("Add project")
+                    .h(26.0)
+                    .px(8.0)
+                    .items_center()
+                    .radius(7.0)
+                    .fill(t.wash(0.06))
+                    .hover(t.wash(0.09))
+                    .on_press(|s: &mut State| {
+                        s.projects_ui.menu = Menu::Add;
+                    })
+                    .child(label("Add project", 13.0, 500.0, t.text)),
+            );
+        return Some(block);
     }
     let (text, action): (&str, EmptyAction) =
         if s.active_machine().is_some() && !s.projects.is_empty() && !ui.filtering() {
@@ -745,6 +809,7 @@ mod tests {
             settled_open: false,
             group: false,
             checkout_machines: Some(Vec::new()),
+            space_id: None,
         });
         let empty = s.projects.last().expect("pushed");
         assert!(project_visible(empty, &s.projects_ui));
@@ -770,6 +835,7 @@ mod tests {
                 path: "/home/grope/repos/".to_owned(),
                 name: "repos".to_owned(),
                 group: false,
+                space_id: None,
                 members: Vec::new(),
                 scan: false,
             }]
@@ -799,6 +865,27 @@ mod tests {
         s.projects_ui.create = Some(Create::default());
         submit_create(&mut s);
         assert_eq!(s.projects.len(), 4);
+    }
+
+    #[test]
+    fn add_lands_in_active_space() {
+        let mut s = State::default();
+        s.rest.active_space = Some("sp-work".to_owned());
+        s.projects_ui.create = Some(Create {
+            group: false,
+            path: TextEdit::new("/home/grope/repos"),
+            name: TextEdit::default(),
+        });
+        submit_create(&mut s);
+        // Optimistic card is in the active space (visible
+        // under the filter) and the wire request carries it
+        // (v1 `addProjectToCurrentSpace`).
+        assert_eq!(s.projects[3].space_id.as_deref(), Some("sp-work"));
+        assert!(s.project_in_space(&s.projects[3]));
+        assert_eq!(
+            s.projects_ui.pending_adds[0].space_id.as_deref(),
+            Some("sp-work")
+        );
     }
 
     #[test]
