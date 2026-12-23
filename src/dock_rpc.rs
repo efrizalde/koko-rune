@@ -233,6 +233,12 @@ pub struct GitRow {
     pub branch: Option<String>,
     /// Changed files (Commit trailing count).
     pub dirty_files: u64,
+    /// Files with staged changes (Commit subline); absent
+    /// from an older daemon.
+    pub staged_files: Option<u64>,
+    /// Files with unstaged/untracked changes (Commit
+    /// subline); absent from an older daemon.
+    pub unstaged_files: Option<u64>,
     /// Commits ahead of upstream.
     pub ahead: u64,
     /// Commits behind upstream.
@@ -570,6 +576,8 @@ pub fn parse_git(result: &Value) -> GitRow {
         is_git: bool_field(result, "is_git"),
         branch: opt_str(result, "branch"),
         dirty_files: u64_field(result, "dirty_files"),
+        staged_files: result.get("staged_files").and_then(Value::as_u64),
+        unstaged_files: result.get("unstaged_files").and_then(Value::as_u64),
         ahead: u64_field(result, "ahead"),
         behind: u64_field(result, "behind"),
         remote: opt_str(result, "remote"),
@@ -1225,12 +1233,19 @@ mod tests {
     fn parses_seed_shaped_changes_history_tree() {
         let git = parse_git(&json!({
             "is_git": true, "branch": "main", "dirty_files": 3,
+            "staged_files": 1, "unstaged_files": 2,
             "ahead": 1, "behind": 0, "remote": "origin",
             "remote_url": "https://github.com/efrizalde/alpha-service",
             "pull_request": null,
         }));
         assert_eq!(git.branch.as_deref(), Some("main"));
         assert_eq!(git.dirty_files, 3);
+        assert_eq!(git.staged_files, Some(1));
+        assert_eq!(git.unstaged_files, Some(2));
+        // Older daemon omits both: no subline, never faked.
+        let old = parse_git(&json!({"is_git": true, "dirty_files": 1}));
+        assert_eq!(old.staged_files, None);
+        assert_eq!(old.unstaged_files, None);
         assert_eq!(
             repo_label(git.remote_url.as_deref().unwrap()),
             "efrizalde/alpha-service"
