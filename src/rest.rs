@@ -132,10 +132,6 @@ static CHEV_U: Icon = glyph(
     "chevron-up",
     r#"<path d="m5.5 14.5 6.5-6.5 6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
-static CLOCK: Icon = glyph(
-    "clock",
-    r##"<circle cx="12" cy="12" r="8.5" fill="#FFF5EC" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##,
-);
 static MOON: Icon = glyph(
     "moon",
     r#"<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
@@ -178,23 +174,23 @@ static EYE: Icon = glyph(
 );
 static SPLIT: Icon = glyph(
     "split-right",
-    r#"<rect x="3.5" y="4.5" width="7" height="15" rx="1.5" fill="currentColor"/><rect x="13.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
+    r#"<rect x="3.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="13.5" y="4.5" width="7" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/>"#,
 );
 static UNDO: Icon = glyph(
     "go-back",
-    r#"<path d="M8.5 5.5 4 10l4.5 4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 10H14a6 6 0 0 1 0 12h-3" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+    r#"<path d="M19.5 12h-15M10 5.5 4.5 12l5.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static CHECK_CIRCLE: Icon = glyph(
     "settle",
-    r##"<circle cx="12" cy="12" r="9" fill="currentColor"/><path d="m8 12.5 2.7 2.7L16.5 9" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m8.5 12.5 2.5 2.5 4.5-5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static MAIL: Icon = glyph(
     "mark-unread",
-    r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 pub(crate) static FLAG: Icon = glyph(
     "attention",
-    r#"<path d="M5.5 21V4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M5.5 4.5c4-2.2 7 2 12.5 0v8c-5.5 2-8.5-2.2-12.5 0Z" fill="currentColor"/>"#,
+    r#"<path d="M8 6h13M8 12h13M8 18h13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#,
 );
 static COPY: Icon = glyph(
     "copy-surface",
@@ -2086,7 +2082,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         (
             "Resume session",
             &[],
-            &CLOCK,
+            &HISTORY,
             0x0070_B8F3,
             PaletteAction::ResumeSession,
         ),
@@ -3680,7 +3676,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
         let mut results = col()
             .key("thread-find-results")
             .max_h(320.0)
-            .mt(6.0)
+            .mt(4.0)
             .pr(3.0);
         for (i, hit) in rows.iter().take(shown).enumerate() {
             let active = i == s.rest.find_index.min(rows.len() - 1);

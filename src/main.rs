@@ -3952,7 +3952,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     })
                     .child(
                         col()
-                            .w(205.0)
+                            .w(192.0)
                             .shrink()
                             .child(
                                 row()
