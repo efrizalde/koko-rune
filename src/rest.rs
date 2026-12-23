@@ -1806,10 +1806,24 @@ fn segmented(
     row_
 }
 
+/// v1 `PALETTE_THREAD_BROWSE_LIMIT` (9d88482): with no
+/// query the palette lists this many active threads; a
+/// typed query searches the full active list.
+const PALETTE_THREAD_BROWSE_LIMIT: usize = 40;
+
 /// One palette row: group, label, meta, action kind.
 struct PaletteItem {
     group: &'static str,
     label: String,
+    /// Search text beyond the label (v1 keywords): for
+    /// thread rows title + project name, so a keyword-only
+    /// thread match is a project-name match; other groups
+    /// carry their label. See docs/palette-042.md.
+    keywords: String,
+    /// Label byte ranges to highlight, from the label
+    /// match only (never keywords); empty for a
+    /// project-only match or an empty query.
+    highlights: Vec<(usize, usize)>,
     meta: String,
     /// Shortcut caps (Suggested commands); empty = meta text.
     keys: &'static [&'static str],
@@ -1849,9 +1863,213 @@ enum PaletteAction {
     Task(usize),
 }
 
+/// Accent-fold one char into `out`, lowercased (v1
+/// `searchText.ts` folding, docs/palette-042.md): Latin
+/// diacritics drop to their base letter, combining marks
+/// drop, and the ligatures v1 folds expand. Deliberately
+/// palette-local: `search_rpc::find_ranges` keeps its
+/// documented lowercase-only find-bar semantics.
+fn fold_palette_char(ch: char, out: &mut String) {
+    const BASES: [(&str, &str); 17] = [
+        ("a", "àáâãäåāăąǎȁȃạảấầẩẫậắằẳẵặ"),
+        ("c", "çćĉċč"),
+        ("d", "ďđð"),
+        ("e", "èéêëēĕėęěȅȇẹẻẽếềểễệ"),
+        ("g", "ĝğġģ"),
+        ("h", "ĥħ"),
+        ("i", "ìíîïĩīĭįıǐȉȋịỉ"),
+        ("j", "ĵ"),
+        ("k", "ķ"),
+        ("l", "ĺļľŀł"),
+        ("n", "ñńņňŉŋ"),
+        ("o", "òóôõöøōŏőǒȍȏọỏốồổỗộớờởỡợơ"),
+        ("r", "ŕŗř"),
+        ("s", "śŝşšșſ"),
+        ("t", "ţťŧț"),
+        ("u", "ùúûüũūŭůűųǔȕȗụủứừửữựư"),
+        ("y", "ýÿŷỳỵỷỹ"),
+    ];
+    for lower in ch.to_lowercase() {
+        match lower {
+            '\u{300}'..='\u{36f}' => {}
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'ß' => out.push_str("ss"),
+            'þ' => out.push_str("th"),
+            'ź' | 'ż' | 'ž' => out.push('z'),
+            _ => match BASES.iter().find(|(_, from)| from.contains(lower)) {
+                Some((base, _)) => out.push_str(base),
+                None => out.push(lower),
+            },
+        }
+    }
+}
+
+/// Accent-folded, lowercased search form of `text`.
+fn fold_palette(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        fold_palette_char(ch, &mut folded);
+    }
+    folded
+}
+
+/// The prepared palette query: exact-accent (lowercase
+/// only) and accent-folded forms, both trimmed.
+struct PaletteQuery {
+    exact: String,
+    folded: String,
+}
+
+impl PaletteQuery {
+    fn new(raw: &str) -> Self {
+        let raw = raw.trim();
+        Self {
+            exact: raw.to_lowercase(),
+            folded: fold_palette(raw),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
+    /// Ranking tier of one row, or `None` for no match
+    /// (v1 `paletteSearch.ts`, 9d88482). Threads rank in
+    /// four tiers — exact-accent label, exact-accent
+    /// keyword-only (the project name), folded-only
+    /// label, folded-only keyword-only; every other
+    /// group keeps one tier for label and keyword
+    /// matches. An empty query matches everything at
+    /// tier 0 (browse order is the caller's).
+    fn tier(&self, label: &str, keywords: &str, group: &str) -> Option<u8> {
+        if self.is_empty() {
+            return Some(0);
+        }
+        let label_exact = label.to_lowercase().contains(&self.exact);
+        let keywords_exact = keywords.to_lowercase().contains(&self.exact);
+        if group != "Threads" {
+            return (label_exact
+                || keywords_exact
+                || fold_palette(label).contains(&self.folded)
+                || fold_palette(keywords).contains(&self.folded))
+            .then_some(0);
+        }
+        if label_exact {
+            Some(0)
+        } else if keywords_exact {
+            Some(1)
+        } else if fold_palette(label).contains(&self.folded) {
+            Some(2)
+        } else if fold_palette(keywords).contains(&self.folded) {
+            Some(3)
+        } else {
+            None
+        }
+    }
+
+    /// Highlight byte ranges in `label`, from the label
+    /// match only: exact-accent ranges when the label
+    /// matches exactly (keywords are not consulted
+    /// then), else folded ranges, else none — a
+    /// project-only match highlights nothing.
+    fn label_ranges(&self, label: &str) -> Vec<(usize, usize)> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let exact = palette_ranges(label, &self.exact, PaletteForm::Exact);
+        let ranges = if exact.is_empty() {
+            palette_ranges(label, &self.folded, PaletteForm::Folded)
+        } else {
+            exact
+        };
+        // A decomposed accent's combining marks ride the
+        // range they follow, never a plain segment.
+        ranges
+            .into_iter()
+            .map(|(start, mut end)| {
+                while label[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ('\u{300}'..='\u{36f}').contains(&ch))
+                {
+                    end += label[end..].chars().next().map_or(0, char::len_utf8);
+                }
+                (start, end)
+            })
+            .collect()
+    }
+}
+
+/// Which search form a label range is matched in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaletteForm {
+    Exact,
+    Folded,
+}
+
+/// Non-overlapping byte ranges of `needle` (already
+/// exact- or folded-form) in `label`, transforming the
+/// label the same way and mapping matches back to
+/// original bytes. A match touching part of a char's
+/// expansion (ß -> ss) highlights the whole char, and a
+/// decomposed accent's combining marks ride along.
+fn palette_ranges(label: &str, needle: &str, form: PaletteForm) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut haystack = String::new();
+    // (transformed start, transformed end, original
+    // start, original end) per transformed char.
+    let mut map: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (at, ch) in label.char_indices() {
+        let mut piece = String::new();
+        if form == PaletteForm::Folded {
+            fold_palette_char(ch, &mut piece);
+        } else {
+            piece.extend(ch.to_lowercase());
+        }
+        if piece.is_empty() {
+            // A dropped combining mark belongs to the
+            // char before it for highlight purposes.
+            if let Some(last) = map.last_mut() {
+                last.3 = at + ch.len_utf8();
+            }
+            continue;
+        }
+        for part in piece.chars() {
+            let start = haystack.len();
+            haystack.push(part);
+            map.push((start, haystack.len(), at, at + ch.len_utf8()));
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let first = map
+            .iter()
+            .find(|(lo, hi, _, _)| *lo <= start && start < *hi);
+        let last = map.iter().find(|(lo, hi, _, _)| *lo < end && end <= *hi);
+        if let (Some((_, _, orig_start, _)), Some((_, _, _, orig_end))) = (first, last) {
+            ranges.push((*orig_start, *orig_end));
+        }
+        from = end;
+    }
+    ranges
+}
+
+/// One built row with its ranking tier, or `None` when
+/// the query does not match it.
+fn palette_ranked(query: &PaletteQuery, item: PaletteItem) -> Option<(u8, PaletteItem)> {
+    query
+        .tier(&item.label, &item.keywords, item.group)
+        .map(|tier| (tier, item))
+}
+
 fn palette_items(s: &State) -> Vec<PaletteItem> {
-    let q = s.rest.palette_query.text.trim().to_lowercase();
-    let hits = |text: &str| q.is_empty() || text.to_lowercase().contains(&q);
+    let query = PaletteQuery::new(&s.rest.palette_query.text);
     let mut items = Vec::new();
     // v1 Suggested order (b482d8f ref): the first ten rows
     // paint above the fold, the rest scroll. Caps spell
@@ -2021,55 +2239,84 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         } else {
             (name, keys, glyph, action)
         };
-        if !archived_tab && hits(name) {
-            items.push(PaletteItem {
-                group: "Suggested",
-                label: name.to_owned(),
-                meta: String::new(),
-                keys,
-                glyph,
-                color,
-                action,
-            });
+        let item = PaletteItem {
+            group: "Suggested",
+            label: name.to_owned(),
+            keywords: name.to_owned(),
+            highlights: query.label_ranges(name),
+            meta: String::new(),
+            keys,
+            glyph,
+            color,
+            action,
+        };
+        if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
+            items.push(item);
         }
     }
     if s.rest.palette_tab != PaletteTab::Archived {
+        // Active threads rank by tier, input order inside
+        // a tier (v1 sorts newest-first first; the UI
+        // Thread model carries no updated_at yet, so input
+        // order is project order then recents —
+        // docs/palette-042.md). Browsing (no query) caps
+        // at PALETTE_THREAD_BROWSE_LIMIT; a query searches
+        // the full list, so a match past the browse slice
+        // still appears.
+        let mut threads: Vec<(u8, PaletteItem)> = Vec::new();
         let mut idx = 0;
         for p in &s.projects {
             for th in &p.threads {
-                if hits(&th.title) {
-                    items.push(PaletteItem {
-                        group: "Threads",
-                        label: th.title.clone(),
-                        meta: p.name.clone(),
-                        keys: &[],
-                        glyph: &MARK,
-                        color: 0x00D9_7757,
-                        action: PaletteAction::Thread(idx),
-                    });
+                let item = PaletteItem {
+                    group: "Threads",
+                    label: th.title.clone(),
+                    highlights: query.label_ranges(&th.title),
+                    keywords: format!("{} {}", th.title, p.name),
+                    meta: p.name.clone(),
+                    keys: &[],
+                    glyph: &MARK,
+                    color: 0x00D9_7757,
+                    action: PaletteAction::Thread(idx),
+                };
+                if let Some(ranked) = palette_ranked(&query, item) {
+                    threads.push(ranked);
                 }
                 idx += 1;
             }
         }
         for th in &s.recents {
-            if hits(&th.title) {
-                items.push(PaletteItem {
-                    group: "Threads",
-                    label: th.title.clone(),
-                    meta: "Recents".to_owned(),
-                    keys: &[],
-                    glyph: &MARK,
-                    color: 0x00D9_7757,
-                    action: PaletteAction::Thread(idx),
-                });
+            // Recents are free chats: no project name, so
+            // keywords are the title alone (meta "Recents"
+            // is a section label, not a project).
+            let item = PaletteItem {
+                group: "Threads",
+                label: th.title.clone(),
+                highlights: query.label_ranges(&th.title),
+                keywords: th.title.clone(),
+                meta: "Recents".to_owned(),
+                keys: &[],
+                glyph: &MARK,
+                color: 0x00D9_7757,
+                action: PaletteAction::Thread(idx),
+            };
+            if let Some(ranked) = palette_ranked(&query, item) {
+                threads.push(ranked);
             }
             idx += 1;
         }
+        // Stable sort: input order holds inside a tier.
+        threads.sort_by_key(|(tier, _)| *tier);
+        if query.is_empty() {
+            threads.truncate(PALETTE_THREAD_BROWSE_LIMIT);
+        }
+        items.extend(threads.into_iter().map(|(_, item)| item));
     }
     if s.rest.palette_tab != PaletteTab::Active {
         // Daemon-matched rows skip the label filter (v1:
         // titles and messages matched daemon-side); rows
         // for another query never paint (stale-drop).
+        // Ranking leaves them untouched; they only gain
+        // label highlight ranges (v1).
         let loaded = s.rest.archived_key.as_deref() == Some(s.rest.palette_query.text.trim());
         if loaded && let Some(rows) = s.rest.archived.data() {
             for row in rows {
@@ -2081,13 +2328,16 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                         .find(|p| p.id == row.project_id)
                         .map_or_else(String::new, |p| p.name.clone())
                 };
+                let label = if row.title.is_empty() {
+                    "Untitled".to_owned()
+                } else {
+                    row.title.clone()
+                };
                 items.push(PaletteItem {
                     group: "Threads",
-                    label: if row.title.is_empty() {
-                        "Untitled".to_owned()
-                    } else {
-                        row.title.clone()
-                    },
+                    highlights: query.label_ranges(&label),
+                    keywords: format!("{label} {meta}"),
+                    label,
                     meta,
                     keys: &[],
                     glyph: &ARCHIVE,
@@ -2098,29 +2348,35 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         }
     }
     for (i, task) in s.rest.tasks.iter().enumerate() {
-        if !archived_tab && hits(&task.title) {
-            items.push(PaletteItem {
-                group: "Tasks",
-                label: task.title.clone(),
-                meta: task.key.clone(),
-                keys: &[],
-                glyph: &TASKS,
-                color: 0x0069_AFEC,
-                action: PaletteAction::Task(i),
-            });
+        let item = PaletteItem {
+            group: "Tasks",
+            label: task.title.clone(),
+            keywords: task.title.clone(),
+            highlights: query.label_ranges(&task.title),
+            meta: task.key.clone(),
+            keys: &[],
+            glyph: &TASKS,
+            color: 0x0069_AFEC,
+            action: PaletteAction::Task(i),
+        };
+        if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
+            items.push(item);
         }
     }
     for (i, p) in s.projects.iter().enumerate() {
-        if !archived_tab && hits(&p.name) {
-            items.push(PaletteItem {
-                group: "Projects",
-                label: p.name.clone(),
-                meta: format!("{} threads", p.threads.len()),
-                keys: &[],
-                glyph: &FOLDER,
-                color: 0x00FE_C844,
-                action: PaletteAction::Project(i),
-            });
+        let item = PaletteItem {
+            group: "Projects",
+            label: p.name.clone(),
+            keywords: p.name.clone(),
+            highlights: query.label_ranges(&p.name),
+            meta: format!("{} threads", p.threads.len()),
+            keys: &[],
+            glyph: &FOLDER,
+            color: 0x00FE_C844,
+            action: PaletteAction::Project(i),
+        };
+        if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
+            items.push(item);
         }
     }
     items
@@ -2938,6 +3194,37 @@ fn palette_tabs(labels: &[String], active: usize, t: Tokens) -> El {
 
 /// Search palette (v1 `nav/Palette.tsx`), 672 wide at top
 /// 156 over a dark scrim (b482d8f refs).
+/// Palette row label with its match ranges washed
+/// (label match only; a project-only match paints
+/// plain). No ranges keeps the truncating single label
+/// the refs pin; segmented rows clip instead.
+fn palette_label(item: &PaletteItem, t: Tokens) -> El {
+    if item.highlights.is_empty() {
+        return label(&item.label, 14.0, 400.0, t.text)
+            .grow(1.0)
+            .shrink()
+            .truncate();
+    }
+    let mut row_ = row().grow(1.0).shrink().clip_rounded(0.0);
+    let mut at = 0;
+    for &(start, end) in &item.highlights {
+        if start > at {
+            row_ = row_.child(label(&item.label[at..start], 14.0, 400.0, t.text));
+        }
+        row_ = row_.child(el().radius(3.0).fill(t.wash(0.14)).child(label(
+            &item.label[start..end],
+            14.0,
+            500.0,
+            t.text,
+        )));
+        at = end;
+    }
+    if at < item.label.len() {
+        row_ = row_.child(label(&item.label[at..], 14.0, 400.0, t.text));
+    }
+    row_
+}
+
 fn palette(s: &State, t: Tokens) -> El {
     let items = palette_items(s);
     let tab = match s.rest.palette_tab {
@@ -3022,12 +3309,7 @@ fn palette(s: &State, t: Tokens) -> El {
                         .center()
                         .child(icon(item.glyph, 12.0).color(t.pack(item.color))),
                 )
-                .child(
-                    label(&item.label, 14.0, 400.0, t.text)
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
+                .child(palette_label(item, t))
                 .child(if item.keys.is_empty() {
                     label(&item.meta, 12.0, 400.0, t.dim(0.55)).truncate()
                 } else {
@@ -7329,6 +7611,144 @@ mod tests {
         run_palette(&mut state, PaletteAction::NewSpace);
         assert_eq!(state.rest.dialog, Some(Dialog::NewSpace));
         assert!(state.rest.intents.is_empty());
+    }
+
+    #[test]
+    fn palette_ranking_tiers_keywords_and_highlights() {
+        // v1 paletteSearch.test.ts shape (9d88482): title
+        // matches ahead of project-name matches, exact
+        // accents ahead of folded-only, input order
+        // inside a tier. Input is reverse tier order.
+        let mut state = State::default();
+        state.rest.open_palette();
+        let project = state.projects[0].clone();
+        let thread = state.projects[0].threads[0].clone();
+        let row = |title: &str, name: &str| {
+            let mut p = project.clone();
+            p.name = name.to_owned();
+            let mut th = thread.clone();
+            th.id = title.to_owned();
+            th.title = title.to_owned();
+            p.threads = vec![th];
+            p
+        };
+        state.projects = vec![
+            row("other", "Café"),
+            row("café notes", "Zed"),
+            row("plain", "Cafe"),
+            row("cafe notes", "Zed"),
+            row("cafe second", "Zed"),
+        ];
+        state.recents.clear();
+        state.rest.tasks.clear();
+        let threads = |state: &State| {
+            palette_items(state)
+                .into_iter()
+                .filter(|i| i.group == "Threads")
+                .collect::<Vec<_>>()
+        };
+        state.rest.palette_query.text = "cafe".to_owned();
+        let items = threads(&state);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["cafe notes", "cafe second", "plain", "café notes", "other"],
+            "exact label, exact project, folded label, folded project"
+        );
+        assert_eq!(items[0].keywords, "cafe notes Zed");
+        assert_eq!(items[0].highlights, [(0, 4)]);
+        assert!(items[2].highlights.is_empty(), "project-only: no highlight");
+        assert_eq!(items[3].highlights, [(0, 5)], "folded label range");
+        assert!(items[4].highlights.is_empty());
+        // Exact-accent query flips which rows are exact:
+        // the accented title/project lead, the plain
+        // spellings follow as folded-only.
+        state.rest.palette_query.text = "café".to_owned();
+        let items = threads(&state);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["café notes", "other", "cafe notes", "cafe second", "plain"]
+        );
+        assert_eq!(items[0].highlights, [(0, 5)]);
+        // Project-only matches list at all (pre-delta they
+        // did not): query the project name alone.
+        state.rest.palette_query.text = "zed".to_owned();
+        assert_eq!(threads(&state).len(), 3);
+    }
+
+    #[test]
+    fn palette_browse_limit_and_search_all() {
+        let mut state = State::default();
+        state.rest.open_palette();
+        let thread = state.projects[0].threads[0].clone();
+        state.projects[0].threads = (0..45)
+            .map(|i| {
+                let mut th = thread.clone();
+                th.id = format!("t{i}");
+                th.title = if i == 44 {
+                    "needle past slice".to_owned()
+                } else {
+                    format!("thread {i}")
+                };
+                th
+            })
+            .collect();
+        state.projects.truncate(1);
+        state.recents.clear();
+        state.rest.tasks.clear();
+        let count = |state: &State| {
+            palette_items(state)
+                .iter()
+                .filter(|i| i.group == "Threads")
+                .count()
+        };
+        assert_eq!(count(&state), PALETTE_THREAD_BROWSE_LIMIT, "browse caps");
+        state.rest.palette_query.text = "needle".to_owned();
+        let items = palette_items(&state);
+        let found: Vec<&str> = items
+            .iter()
+            .filter(|i| i.group == "Threads")
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(found, ["needle past slice"], "search sees past the slice");
+    }
+
+    #[test]
+    fn palette_fold_and_non_thread_single_tier() {
+        assert_eq!(fold_palette("Café Œuvre ß İ"), "cafe oeuvre ss i");
+        assert_eq!(fold_palette("cafe\u{301}"), "cafe", "decomposed accent");
+        assert_eq!(
+            PaletteQuery::new("cafe").label_ranges("cafe\u{301} x"),
+            [(0, 6)],
+            "combining mark rides the highlight"
+        );
+        assert!(
+            PaletteQuery::new("cafe").label_ranges("plain").is_empty(),
+            "no label match, no ranges (keywords never consulted)"
+        );
+        // Non-thread groups keep one tier: a folded-only
+        // task ahead of an exact one stays ahead.
+        let mut state = State::default();
+        state.rest.open_palette();
+        state.projects.clear();
+        state.recents.clear();
+        state.rest.tasks = vec![
+            live_task("a", 1, "2026-12-09T09:00:00Z"),
+            live_task("b", 1, "2026-12-09T09:00:00Z"),
+        ];
+        state.rest.tasks[0].title = "café task".to_owned();
+        state.rest.tasks[1].title = "cafe task".to_owned();
+        state.rest.palette_query.text = "cafe".to_owned();
+        let items = palette_items(&state);
+        let labels: Vec<&str> = items
+            .iter()
+            .filter(|i| i.group == "Tasks")
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(labels, ["café task", "cafe task"]);
+        let suggested = items.iter().find(|i| i.group == "Suggested");
+        assert!(suggested.is_none(), "no suggested row matches cafe");
     }
 
     #[test]
