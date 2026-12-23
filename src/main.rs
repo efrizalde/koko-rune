@@ -4408,10 +4408,14 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         .h(35.0)
         .items_center()
         .gap(2.0)
-        .pl(12.0)
+        // Ref tab left edge is straight (x898 wide /
+        // x558 narrow) with a square top-left under the
+        // pill; the extra left padding widens the tab
+        // leftwards without moving its contents.
+        .pl(if narrow { 18.0 } else { 30.0 })
         .pr(8.0)
         .mt(-1.0)
-        .corners([24.0, 0.0, 14.0, 14.0])
+        .corners([0.0, 0.0, 10.0, 10.0])
         .fill(t.composer)
         .border(1.0, t.wash(0.08))
         .child(el().size(13.0, 13.0).radius(6.5).border(1.5, t.dim(0.25)))
@@ -5040,7 +5044,8 @@ fn model_picker(s: &State, t: Tokens) -> El {
     row()
         .key("model-picker")
         .w(482.0)
-        .h(404.0)
+        // 406: ref panel border lands y413 (top y8).
+        .h(406.0)
         .radius(12.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.10))

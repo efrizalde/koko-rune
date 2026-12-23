@@ -1886,6 +1886,9 @@ fn find_btn(
 }
 
 /// Keyboard cap (v1 kit Kbd): 18 tall, radius 5, 11px.
+/// No fill in the 49fe014 refs (tasks hint row and the
+/// onboarding Enter cap paint the surface through),
+/// hairline border only, like `palette_kbd`.
 fn kbd(keys: &[&str], t: Tokens) -> El {
     let mut row_ = row().items_center().gap(3.0);
     for key in keys {
@@ -1894,7 +1897,6 @@ fn kbd(keys: &[&str], t: Tokens) -> El {
                 .px(5.0)
                 .center()
                 .radius(5.0)
-                .fill(t.wash(0.05))
                 .border(1.0, t.wash(0.10))
                 .child(label(key, 11.0, 500.0, t.dim(0.65))),
         );
@@ -3612,8 +3614,14 @@ fn palette(s: &State, t: Tokens) -> El {
         PaletteTab::Archived => 1,
         PaletteTab::All => 2,
     };
-    // Highlight outline: v1 brand accent; dark is Koko lime.
-    let brand = if t.dark { t.accent() } else { hue(0x0052_6D28) };
+    // Highlight outline: v1 brand accent, measured off the
+    // 49fe014 refs (#526d28 light, #a1b17f dark — the dark
+    // outline is muted, not the solid Koko lime accent).
+    let brand = if t.dark {
+        hue(0x00A1_B17F)
+    } else {
+        hue(0x0052_6D28)
+    };
     let mut list = col().key("palette-list").px(8.0);
     if items.is_empty() {
         // Archived rows still loading for this query read
@@ -4873,9 +4881,10 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
     );
     // Section header like the other settings panes: 14/600,
     // min-height 24 + margin-bottom 12, title pad-left 2.
+    // No top margin (generic `section` has none): the card
+    // top lands on the ref row y208, not 4px under it.
     let mut sections = vec![
         col()
-            .mt(4.0)
             .pb(30.0)
             .child(
                 row()
@@ -6817,22 +6826,27 @@ fn tasks_content(s: &State, t: Tokens) -> El {
                 .grow(1.0),
         );
     }
+    // Hint groups: cap-to-label 8, group-to-group 20
+    // (49fe014 ref word starts; a uniform 20 gap drifts
+    // every group right, Send to agent ending ~70px late).
+    let hint = |keys: &[&str], text: &str| {
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(kbd(keys, t))
+            .child(label(text, 12.0, 400.0, t.dim(0.5)))
+    };
     body.child(
         row()
             .h(36.0)
             .items_center()
             .gap(20.0)
             .px(20.0)
-            .child(kbd(&["↑", "↓"], t))
-            .child(label("Move", 12.0, 400.0, t.dim(0.5)))
-            .child(kbd(&["Enter"], t))
-            .child(label("Open", 12.0, 400.0, t.dim(0.5)))
-            .child(kbd(&["S"], t))
-            .child(label("Status", 12.0, 400.0, t.dim(0.5)))
-            .child(kbd(&["P"], t))
-            .child(label("Priority", 12.0, 400.0, t.dim(0.5)))
-            .child(kbd(&["Ctrl", "Enter"], t))
-            .child(label("Send to agent", 12.0, 400.0, t.dim(0.5)))
+            .child(hint(&["↑", "↓"], "Move"))
+            .child(hint(&["Enter"], "Open"))
+            .child(hint(&["S"], "Status"))
+            .child(hint(&["P"], "Priority"))
+            .child(hint(&["Ctrl", "Enter"], "Send to agent"))
             .child(el().grow(1.0))
             .child(ghost(
                 "task-hide-hints",

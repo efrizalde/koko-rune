@@ -7298,7 +7298,9 @@ fn agent_pages(s: &State, t: Tokens) -> El {
 /// Whole settings page inside the card (nav + content pane).
 pub fn view(s: &State, t: Tokens) -> El {
     let tab = &TABS[s.settings.tab.min(TABS.len() - 1)];
-    let mut column = col().w(680.0).pt(26.0);
+    // ml-2: centred 680 column rounds 1px right of the
+    // 49fe014 refs (card border x451 vs ref x450).
+    let mut column = col().w(680.0).pt(26.0).ml(-2.0);
     let mut title_row = row()
         .items_center()
         .child(label(tab.label, 28.0, 600.0, t.text).grow(1.0));
