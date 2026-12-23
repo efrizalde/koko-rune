@@ -93,6 +93,10 @@ pub struct ToolCall {
     pub complete: bool,
     /// Settled in error (v1 `is_error`).
     pub is_error: bool,
+    /// Daemon call id (v1 `call.id`); empty when unknown.
+    pub id: String,
+    /// Launching call id (v1 `call.parent_id`); empty = root.
+    pub parent_id: String,
 }
 
 /// One conversation turn: user bubble + assistant body.
@@ -142,6 +146,15 @@ pub struct Turn {
     pub end: bool,
     /// Turn ended in error; never paints working indicators.
     pub failed: bool,
+    /// Turn start, epoch ms (v1 `startedAt` else user `at`);
+    /// 0 when the wire carried no parseable stamp.
+    pub started_ms: i64,
+    /// Newest block stamp, epoch ms (v1 `lastActivityAt`);
+    /// 0 unknown. Silence is measured from here.
+    pub last_ms: i64,
+    /// Turn summary `stop_reason: interrupted` (v1 paints
+    /// "Stopped." under the answer).
+    pub stopped: bool,
 }
 
 /// One running-turn checklist step (#1590).
@@ -1083,6 +1096,301 @@ fn tool_icon(tool: &ToolCall, t: Tokens) -> El {
     icon(&FILE_ICON, 13.0).color(t.dim(0.58))
 }
 
+/// Member rows under a fold/run, nested by the work
+/// hierarchy: provider-owned calls sit under the call that
+/// launched them (v1 `buildWorkHierarchy`), unknown or
+/// cyclic parents stay at the root so work never hides.
+/// Settled members keep their daemon label (seeded snap);
+/// live members read as tense-aware activity lines.
+fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tense: Tense) -> El {
+    struct Ctx<'a> {
+        tools: &'a [ToolCall],
+        children: &'a std::collections::HashMap<String, Vec<usize>>,
+        t: Tokens,
+        tense: Tense,
+    }
+    fn walk(at: usize, depth: usize, ctx: &Ctx<'_>, find: &mut Option<FindPaint>, out: El) -> El {
+        let tool = &ctx.tools[at];
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "nesting depth is a handful of levels; f32 paint precision is enough"
+        )]
+        let indent = 19.0 + depth as f32 * 22.0;
+        let text = if ctx.tense == Tense::Live {
+            member_label(tool)
+        } else {
+            tool.label.clone()
+        };
+        let mut out = out.child(
+            row()
+                .h(24.0)
+                .items_center()
+                .gap(8.0)
+                .pl(indent)
+                .child(tool_icon(tool, ctx.t))
+                .child(
+                    label(
+                        &text,
+                        13.5,
+                        400.0,
+                        if tool.is_error {
+                            ctx.t.red
+                        } else {
+                            ctx.t.dim(0.78)
+                        },
+                    )
+                    .shrink()
+                    .truncate(),
+                ),
+        );
+        if let Some(diff) = &tool.diff {
+            out = out.child(
+                col()
+                    .pl(indent)
+                    .pb(4.0)
+                    .child(diff_block(diff, ctx.t, find)),
+            );
+        }
+        if let Some(kids) = ctx.children.get(&tool.id) {
+            for &kid in kids {
+                out = walk(kid, depth + 1, ctx, find, out);
+            }
+        }
+        out
+    }
+    let (roots, children) = work_hierarchy(tools);
+    let ctx = Ctx {
+        tools,
+        children: &children,
+        t,
+        tense,
+    };
+    let mut out = col().gap(2.0);
+    for at in roots {
+        out = walk(at, 0, &ctx, find, out);
+    }
+    out
+}
+
+/// v1 `MatrixLoader` orbit: 4x4 dots (2px, 2px gaps, corners
+/// hidden), ring delays order x cycle/8, inner four together,
+/// rest 22% pulsing to full at 15% and back by 45% of the
+/// 1200ms cycle. `phase_ms` is the frame clock; the header
+/// passes alpha 0.7 like v1 `WorkingHeader`.
+fn orbit_loader(phase_ms: f64, t: Tokens) -> El {
+    const RING: [usize; 8] = [1, 2, 7, 11, 14, 13, 8, 4];
+    let mut grid = col().key("orbit-loader").gap(2.0);
+    for r in 0..4 {
+        let mut line = row().gap(2.0);
+        for c in 0..4 {
+            let i = r * 4 + c;
+            let alpha = if [0, 3, 12, 15].contains(&i) {
+                0.0
+            } else {
+                let delay = RING.iter().position(|&dot| dot == i).map_or(0.0, |order| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "ring order is 0..8; f64 paint precision is enough"
+                    )]
+                    let order = order as f64;
+                    order * 150.0
+                });
+                0.7 * orbit_opacity(phase_ms - delay)
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "dot alpha in [0, 0.7]; f32 paint precision is enough"
+            )]
+            let dot = el().size(2.0, 2.0).radius(0.5).fill(t.dim(alpha as f32));
+            line = line.child(dot);
+        }
+        grid = grid.child(line);
+    }
+    grid
+}
+
+/// Live turn header (v1 `WorkingHeader`): orbit loader,
+/// "Working for {elapsed}" ticking once a second, and —
+/// when nothing has arrived for a minute and nothing is
+/// running — the silence notice with its Stop button
+/// (`threads.interrupt`, "Stopping…" until it settles).
+fn working_header(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
+    let now_ms = if s.live_epoch_ms > 0 {
+        s.live_epoch_ms
+    } else {
+        epoch_now_ms()
+    };
+    let elapsed = if turn.started_ms > 0 {
+        now_ms - turn.started_ms
+    } else {
+        0
+    };
+    let head = format!("Working for {}", clock_duration(elapsed));
+    let status = match live_work_label(turn) {
+        Some(live) => format!("{head} · {live}"),
+        None => head.clone(),
+    };
+    let silence = if has_live_work(turn) {
+        None
+    } else {
+        let last = if turn.last_ms > 0 {
+            turn.last_ms
+        } else {
+            turn.started_ms
+        };
+        // No parseable stamp: v1 `lastActivityAt` falls back
+        // to now, so the notice never fires on unknown time.
+        if last > 0 {
+            silence_notice(now_ms - last, agent_name(crate::agent_kind(s, s.agent)))
+        } else {
+            None
+        }
+    };
+    let mut header = row()
+        .key(format!("work-live-{idx}"))
+        .role("status")
+        .label(status)
+        .h(28.0)
+        .items_center()
+        .gap(8.0)
+        .child(
+            row()
+                .w(16.0)
+                .justify_center()
+                .child(orbit_loader(s.orbit_ms, t)),
+        )
+        .child(label(&head, 14.0, 400.0, t.dim(0.68)));
+    if let Some(silence) = silence {
+        let stopping = s.stopping;
+        header = header
+            .child(label(&format!("· {silence}"), 14.0, 400.0, t.dim(0.68)))
+            .child(
+                row()
+                    .key("silence-stop")
+                    .role("button")
+                    .label(if stopping { "Stopping…" } else { "Stop" })
+                    .h(22.0)
+                    .items_center()
+                    .px(8.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.037))
+                    .on_press(move |s: &mut State| {
+                        if s.stopping {
+                            return;
+                        }
+                        let thread_id = crate::current_thread_id(s);
+                        if thread_id.is_empty() {
+                            s.send_error = Some("No open thread to stop.".to_owned());
+                            return;
+                        }
+                        let sent = s.client.as_ref().is_some_and(|client| {
+                            client
+                                .commands
+                                .send(crate::daemon::Command::Interrupt { thread_id })
+                                .is_ok()
+                        });
+                        if sent {
+                            s.stopping = true;
+                            s.send_error = None;
+                        } else {
+                            s.send_error =
+                                Some("Not connected to kokod — stop not sent.".to_owned());
+                        }
+                    })
+                    .child(label(
+                        if stopping { "Stopping…" } else { "Stop" },
+                        13.0,
+                        500.0,
+                        t.dim(if stopping { 0.45 } else { 0.78 }),
+                    )),
+            );
+    }
+    header
+}
+
+/// The live run row under the header (v1 `WorkRunRow`):
+/// settled phrases, the live tail, failures apart; opens
+/// to the member rows. With no calls yet and nothing in
+/// flight, v1 paints its "Thinking" row instead.
+fn live_work(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<FindPaint>) -> El {
+    let mut col_el = col()
+        .key(format!("live-work-{idx}"))
+        .w_full()
+        .child(working_header(turn, idx, s, t));
+    if turn.tools.is_empty() {
+        if !has_live_work(turn) {
+            col_el = col_el.child(
+                row()
+                    .key(format!("thinking-{idx}"))
+                    .h(24.0)
+                    .items_center()
+                    .mt(6.0)
+                    .child(label("Thinking", 14.0, 400.0, t.dim(0.68))),
+            );
+        }
+        return col_el;
+    }
+    let summary = run_summary(
+        &turn.tools,
+        if has_live_work(turn) {
+            RunWait::Settled
+        } else {
+            RunWait::Waiting
+        },
+    );
+    let chevron: &'static Icon = if turn.work_open {
+        &crate::CHEV_D
+    } else {
+        &crate::CHEV_R
+    };
+    let mut line = row()
+        .key(format!("work-run-{idx}"))
+        .role("button")
+        .label(summary_text(&summary))
+        .h(26.0)
+        .items_center()
+        .gap(6.0)
+        .mt(4.0)
+        .hover(t.wash(0.037))
+        .radius(6.0)
+        .on_press(move |s: &mut State| {
+            if let Some(turn) = s.transcript.get_mut(idx) {
+                turn.work_open = !turn.work_open;
+            }
+        })
+        .child(
+            row()
+                .w(16.0)
+                .justify_center()
+                .child(icon(chevron, 12.0).color(t.dim(0.45))),
+        );
+    if !summary.label.is_empty() {
+        line = line.child(label(&summary.label, 13.0, 400.0, t.dim(0.68)));
+    }
+    if let Some(live) = &summary.live {
+        if !summary.label.is_empty() {
+            line = line.child(label("·", 13.0, 400.0, t.dim(0.45)));
+        }
+        line = line.child(label(live, 13.0, 400.0, t.dim(0.68)).shrink().truncate());
+    }
+    if let Some(failed) = &summary.failed {
+        if !summary.label.is_empty() || summary.live.is_some() {
+            line = line.child(label("·", 13.0, 400.0, t.dim(0.45)));
+        }
+        line = line.child(label(failed, 13.0, 400.0, t.red));
+    }
+    col_el = col_el.child(line);
+    if turn.work_open {
+        col_el = col_el.child(col().pl(6.0).pt(2.0).child(member_rows(
+            &turn.tools,
+            t,
+            find,
+            Tense::Live,
+        )));
+    }
+    col_el
+}
+
 fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -> El {
     let chevron: &'static Icon = if turn.work_open {
         &crate::CHEV_D
@@ -1130,20 +1438,7 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -
                 .child(icon(&crate::CHEV_R, 11.0).color(t.dim(0.45)))
                 .child(label(&turn.work_summary, 13.5, 400.0, t.dim(0.68))),
         );
-        for tool in &turn.tools {
-            members = members.child(
-                row()
-                    .h(24.0)
-                    .items_center()
-                    .gap(8.0)
-                    .pl(19.0)
-                    .child(tool_icon(tool, t))
-                    .child(label(&tool.label, 13.5, 400.0, t.dim(0.78))),
-            );
-            if let Some(diff) = &tool.diff {
-                members = members.child(col().pl(19.0).pb(4.0).child(diff_block(diff, t, find)));
-            }
-        }
+        members = members.child(member_rows(&turn.tools, t, find, Tense::Settled));
         fold = fold.child(members);
     }
     fold.child(el().h(1.0).w_full().fill(t.wash(0.08)).mt(6.0))
@@ -1377,24 +1672,11 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
     } else {
         ThreadRun::Settled
     };
-    if turn_is_live(&s.transcript, idx, thread) {
-        let live = live_work_label(turn).unwrap_or_else(|| "Thinking".to_owned());
-        col_el = col_el.child(el().h(14.0)).child(
-            row()
-                .key(format!("work-live-{idx}"))
-                .role("status")
-                .label(live.clone())
-                .h(28.0)
-                .items_center()
-                .gap(8.0)
-                .child(icon(&WRENCH, 13.0).color(t.dim(0.58)))
-                .child(
-                    label(&live, 14.0, 400.0, t.dim(0.68))
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                ),
-        );
+    let live = turn_is_live(&s.transcript, idx, thread);
+    if live {
+        col_el = col_el
+            .child(el().h(14.0))
+            .child(live_work(turn, idx, s, t, find));
     } else if !turn.worked.is_empty() || !turn.tools.is_empty() {
         col_el = col_el
             .child(el().h(14.0))
@@ -1408,7 +1690,11 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
     // (was 20 + 38, bubbles 6 low at the same 163 pitch).
     // Dock/palette framing was tuned separately (bubble only
     // 2 low in dock refs), so their pt/spacers stay.
-    let body_pt = if turn.user.is_empty() {
+    let body_pt = if live {
+        // The answer follows the live work (v1 live-work
+        // padding-bottom 8); no bubble-to-body seed pitch.
+        if turn.assistant.is_empty() { 0.0 } else { 12.0 }
+    } else if turn.user.is_empty() {
         16.0
     } else if s.slice == Slice::Tail {
         45.0
@@ -1424,6 +1710,16 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         body = body.child(block_el(block, t, find));
     }
     col_el = col_el.child(body);
+    if turn.stopped && !live {
+        // v1 TurnFooterPre: an interrupted turn says so
+        // under its answer, above the edited-files card.
+        col_el = col_el.child(row().key(format!("stopped-{idx}")).pt(4.0).child(label(
+            "Stopped.",
+            14.0,
+            400.0,
+            t.dim(0.68),
+        )));
+    }
     if turn.edited_card {
         // Rich-bottom card top 371 (body ink 323, box ends
         // 363); dock dividers sit at the ref 430/475/520/565
@@ -1880,26 +2176,59 @@ pub fn turn_is_live(turns: &[Turn], idx: usize, thread: ThreadRun) -> bool {
         && (turn.running || (thread == ThreadRun::Running && !turn.end))
 }
 
+/// Tense an activity line reads in (v1 `complete`):
+/// present in flight, past once settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tense {
+    Live,
+    Settled,
+}
+
+impl Tense {
+    fn complete(self) -> bool {
+        self == Self::Settled
+    }
+}
+
 /// What kind of work a tool call is, for live naming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivityKind {
+    Command,
     Read,
     Search,
-    Command,
-    Edit,
+    List,
     Write,
+    Edit,
+    Delete,
+    Move,
+    Fetch,
+    Delegate,
+    Plan,
+    Image,
     Other,
 }
 
-/// One live-work line: present-tense verb + detail.
+/// One activity line (v1 `ToolActivityLine`): tense-aware
+/// verb + detail. `image` marks a read of an image file:
+/// kind stays Read, the summary counts it apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Activity {
     kind: ActivityKind,
     verb: &'static str,
     detail: String,
+    image: bool,
 }
 
 impl Activity {
+    fn new(kind: ActivityKind, detail: String, tense: Tense) -> Self {
+        Self {
+            kind,
+            verb: activity_verb(kind, tense),
+            detail,
+            image: false,
+        }
+    }
+
     fn text(&self) -> String {
         if self.detail.is_empty() {
             self.verb.to_owned()
@@ -1907,6 +2236,238 @@ impl Activity {
             format!("{} {}", self.verb, self.detail)
         }
     }
+}
+
+/// v1 `activityVerb`: past once settled, present in flight.
+fn activity_verb(kind: ActivityKind, tense: Tense) -> &'static str {
+    match (kind, tense.complete()) {
+        (ActivityKind::Command, true) => "Ran",
+        (ActivityKind::Command, false) => "Running",
+        (ActivityKind::Read, true) => "Read",
+        (ActivityKind::Read, false) => "Reading",
+        (ActivityKind::Search, true) => "Searched",
+        (ActivityKind::Search, false) => "Searching",
+        (ActivityKind::List, true) => "Listed",
+        (ActivityKind::List, false) => "Listing",
+        (ActivityKind::Write, true) => "Wrote",
+        (ActivityKind::Write, false) => "Writing",
+        (ActivityKind::Edit, true) => "Edited",
+        (ActivityKind::Edit, false) => "Editing",
+        (ActivityKind::Delete, true) => "Deleted",
+        (ActivityKind::Delete, false) => "Deleting",
+        (ActivityKind::Move, true) => "Moved",
+        (ActivityKind::Move, false) => "Moving",
+        (ActivityKind::Fetch, true) => "Fetched",
+        (ActivityKind::Fetch, false) => "Fetching",
+        (ActivityKind::Delegate, true) => "Delegated",
+        (ActivityKind::Delegate, false) => "Delegating",
+        (ActivityKind::Plan, true) => "Updated the plan",
+        (ActivityKind::Plan, false) => "Updating the plan",
+        (ActivityKind::Image, true) => "Viewed",
+        (ActivityKind::Image, false) => "Viewing",
+        (ActivityKind::Other, true) => "Used",
+        (ActivityKind::Other, false) => "Using",
+    }
+}
+
+/// A raster image path (v1 `isImagePath`; svg opens as text).
+fn is_image_path(path: &str) -> bool {
+    let name = basename(path);
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && ["png", "jpg", "jpeg", "gif", "webp"]
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+/// A read row (v1 `readLine`): an image path says so.
+fn read_activity(detail: String, tense: Tense, path: &str) -> Activity {
+    let complete = tense.complete();
+    if is_image_path(path) {
+        Activity {
+            kind: ActivityKind::Read,
+            verb: if complete {
+                "Read image"
+            } else {
+                "Reading image"
+            },
+            detail,
+            image: true,
+        }
+    } else {
+        Activity::new(ActivityKind::Read, detail, tense)
+    }
+}
+
+fn title_case_words(value: &str) -> String {
+    value
+        .split([' ', '\t', ':', '_', '/', '-'])
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// v1 `humanizeToolName`: a provider namespace is context,
+/// its transport spelling is not. Agent-item/orchestration
+/// labels are their own surfaces (owed), not guessed here.
+fn humanize_tool_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower == "web__run" {
+        return "Web search".to_owned();
+    }
+    let namespaced: Vec<&str> = name.split("__").filter(|p| !p.is_empty()).collect();
+    let slash: Vec<&str> = if lower.starts_with("mcp:") {
+        name[4..].split('/').filter(|p| !p.is_empty()).collect()
+    } else {
+        Vec::new()
+    };
+    let parts = if namespaced.len() > 1 {
+        namespaced
+    } else {
+        slash
+    };
+    if parts.len() > 1 {
+        let tool = title_case_words(parts[parts.len() - 1]);
+        if lower.contains("github") {
+            return format!("GitHub · {tool}");
+        }
+        if lower.contains("browser") || lower.contains("playwright") {
+            return format!("Browser · {tool}");
+        }
+        let server_raw = parts[parts.len() - 2];
+        let server = title_case_words(if server_raw.starts_with("codex") {
+            "apps"
+        } else {
+            server_raw
+        });
+        return format!("{server} · {tool}");
+    }
+    let titled = title_case_words(name);
+    if titled.is_empty() {
+        "Tool".to_owned()
+    } else {
+        titled
+    }
+}
+
+/// ACP `locations: [{path, line}]` paths (v1 `locationPaths`).
+fn location_paths(input: &serde_json::Value) -> Vec<String> {
+    input
+        .get("locations")
+        .and_then(serde_json::Value::as_array)
+        .map(|locations| {
+            locations
+                .iter()
+                .filter_map(|loc| loc.get("path").and_then(serde_json::Value::as_str))
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Paths a `changes: [{path}]` input names (v1
+/// `changedFilePaths`).
+fn changed_file_paths(input: &serde_json::Value) -> Vec<String> {
+    input
+        .get("changes")
+        .and_then(serde_json::Value::as_array)
+        .map(|changes| {
+            changes
+                .iter()
+                .filter_map(|change| {
+                    ["path", "file_path", "filePath"]
+                        .iter()
+                        .find_map(|key| change.get(key).and_then(serde_json::Value::as_str))
+                })
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Changed paths, else ACP locations (v1 `changedPaths`
+/// without its patch-header arm; patch paths stay owed).
+fn changed_paths(input: &serde_json::Value) -> Vec<String> {
+    let paths = changed_file_paths(input);
+    if paths.is_empty() {
+        location_paths(input)
+    } else {
+        paths
+    }
+}
+
+/// Web-search query (v1 `inputQuery`): direct keys, then
+/// `search_query`/`image_query` entry lists.
+fn input_query(input: &serde_json::Value) -> Option<String> {
+    if let Some(query) = input_string(input, &["query", "q", "pattern"]) {
+        return Some(query);
+    }
+    for key in ["search_query", "image_query"] {
+        if let Some(entries) = input.get(key).and_then(serde_json::Value::as_array) {
+            for entry in entries {
+                if let Some(query) = input_string(entry, &["q", "query"]) {
+                    return Some(query);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A harness title that already names the work (v1
+/// `titleLine`): "Reading src/a.ts", "Ran bun test", …
+fn title_activity(title: Option<&str>, tense: Tense) -> Option<Activity> {
+    let title = title?;
+    let (word, rest) = match title.split_once(char::is_whitespace) {
+        Some((word, rest)) => (word, rest.trim()),
+        None => (title, ""),
+    };
+    let word = word.to_ascii_lowercase();
+    let kind = if word.starts_with("read") {
+        ActivityKind::Read
+    } else if word.starts_with("search") {
+        ActivityKind::Search
+    } else if word.starts_with("list") {
+        ActivityKind::List
+    } else if word == "running" || word == "ran" {
+        ActivityKind::Command
+    } else if word.starts_with("edit") {
+        ActivityKind::Edit
+    } else if word == "writing" || word == "wrote" {
+        ActivityKind::Write
+    } else if word.starts_with("fetch") {
+        ActivityKind::Fetch
+    } else if word.starts_with("delegat") {
+        ActivityKind::Delegate
+    } else if word == "viewing" || word == "viewed" {
+        ActivityKind::Image
+    } else {
+        return None;
+    };
+    if kind == ActivityKind::Read {
+        // A title may already say "image": keep the path.
+        if let Some(path) = rest.strip_prefix("image ").map(str::trim)
+            && is_image_path(path)
+        {
+            return Some(read_activity(path.to_owned(), tense, path));
+        }
+        return Some(read_activity(rest.to_owned(), tense, rest));
+    }
+    if kind == ActivityKind::Image && is_image_path(rest) {
+        return Some(read_activity(rest.to_owned(), tense, rest));
+    }
+    Some(Activity::new(kind, rest.to_owned(), tense))
 }
 
 fn normalized(value: &str) -> String {
@@ -2578,7 +3139,8 @@ fn search_detail(query: Option<&str>, path: &str) -> String {
 }
 
 /// Live line for a shell command (v1 commandLine, present tense).
-fn command_activity(raw_command: &str) -> Activity {
+fn command_activity(raw_command: &str, tense: Tense) -> Activity {
+    let complete = tense.complete();
     let segments = shell_segments(raw_command);
     let segment = segments
         .iter()
@@ -2602,11 +3164,8 @@ fn command_activity(raw_command: &str) -> Activity {
             .map(|path| compact_path(path))
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| "a file".to_owned());
-        return Activity {
-            kind: ActivityKind::Read,
-            verb: "Reading",
-            detail,
-        };
+        let path = positional.last().map_or("", String::as_str);
+        return read_activity(detail, tense, path);
     }
     if ["rg", "grep", "ag", "ack"].contains(&tool.as_str()) {
         let (glob, rest) = search_glob(&args);
@@ -2617,11 +3176,7 @@ fn command_activity(raw_command: &str) -> Activity {
         } else {
             glob.unwrap_or_default()
         };
-        return Activity {
-            kind: ActivityKind::Search,
-            verb: "Searching",
-            detail: search_detail(query, &path),
-        };
+        return Activity::new(ActivityKind::Search, search_detail(query, &path), tense);
     }
     if tool == "find" || tool == "fd" {
         let name_at = args
@@ -2642,11 +3197,7 @@ fn command_activity(raw_command: &str) -> Activity {
         } else {
             positional.get(1).map_or("", String::as_str)
         });
-        return Activity {
-            kind: ActivityKind::Search,
-            verb: "Searching",
-            detail: search_detail(query, &path),
-        };
+        return Activity::new(ActivityKind::Search, search_detail(query, &path), tense);
     }
     if tool == "ls" {
         let detail = positional
@@ -2654,17 +3205,16 @@ fn command_activity(raw_command: &str) -> Activity {
             .map(|path| compact_path(path))
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| "current directory".to_owned());
-        return Activity {
-            kind: ActivityKind::Other,
-            verb: "Listing",
-            detail,
-        };
+        return Activity::new(ActivityKind::List, detail, tense);
     }
     if tool == "git" {
-        let (verb, detail) = match args.first().map(String::as_str) {
-            Some("status") => ("Checking", "repository status"),
-            Some("diff") => ("Reviewing", "changes"),
-            Some("log" | "show") => ("Reading", "Git history"),
+        let (verb, detail) = match (args.first().map(String::as_str), complete) {
+            (Some("status"), true) => ("Checked", "repository status"),
+            (Some("status"), false) => ("Checking", "repository status"),
+            (Some("diff"), true) => ("Reviewed", "changes"),
+            (Some("diff"), false) => ("Reviewing", "changes"),
+            (Some("log" | "show"), true) => ("Read", "Git history"),
+            (Some("log" | "show"), false) => ("Reading", "Git history"),
             _ => ("", ""),
         };
         if !verb.is_empty() {
@@ -2672,97 +3222,149 @@ fn command_activity(raw_command: &str) -> Activity {
                 kind: ActivityKind::Read,
                 verb,
                 detail: detail.to_owned(),
+                image: false,
             };
         }
     }
-    Activity {
-        kind: ActivityKind::Command,
-        verb: "Running",
-        detail: compact_text(&strip_wrapper(&segment)),
-    }
+    Activity::new(
+        ActivityKind::Command,
+        compact_text(&strip_wrapper(&segment)),
+        tense,
+    )
 }
 
-/// Live line for one tool call (v1 toolLine, present tense,
-/// the kinds the live row names; the rest keep their label).
-fn tool_activity(call: &ToolCall) -> Activity {
+/// Activity line for one tool call (v1 `toolLine` at
+/// 62b5248, tense by `complete`). Agent-item, orchestration
+/// and preview-open labels are their own surfaces in v1
+/// and stay owed here; those calls read as humanized
+/// "Using …" rather than a guessed label.
+fn tool_activity(call: &ToolCall, tense: Tense) -> Activity {
+    let complete = tense.complete();
     let input = parse_input(&call.input);
     let tool = normalized(&call.name);
     let leaf = tool_leaf(&call.name);
+    let namespaced = call.name.contains("__") || call.name.starts_with("mcp:");
+    let readable = if namespaced {
+        humanize_tool_name(&call.name)
+    } else {
+        String::new()
+    };
     let matches = |set: &[&str]| set.contains(&tool.as_str()) || set.contains(&leaf.as_str());
-    if (matches(&[
-        "bash",
-        "shell",
-        "execute",
-        "exec",
-        "run",
-        "command",
-        "commandexecution",
-    ]) || leaf == "execcommand")
-        && let Some(command) = input_string(&input, &["command", "cmd"])
+    let path_of = |keys: &[&str]| input_string(&input, keys);
+    // Command tools first (web search also spells `run`).
+    if !matches(&["websearch", "searchweb", "webrun"])
+        && (matches(&[
+            "bash",
+            "shell",
+            "execute",
+            "exec",
+            "run",
+            "command",
+            "commandexecution",
+        ]) || leaf == "execcommand")
     {
-        return command_activity(&command);
+        if let Some(command) = path_of(&["command", "cmd"]) {
+            return command_activity(&command, tense);
+        }
+        if let Some(titled) = title_activity(path_of(&["title"]).as_deref(), tense) {
+            return titled;
+        }
+        let title = path_of(&["title"]).unwrap_or_default();
+        let target = ["run", "execute", "command", "terminal"]
+            .iter()
+            .find_map(|word| {
+                title.to_ascii_lowercase().strip_prefix(word).map(|rest| {
+                    title[title.len() - rest.len()..]
+                        .trim_start_matches([':', ' ', '-'])
+                        .trim()
+                        .to_owned()
+                })
+            })
+            .unwrap_or(title);
+        let detail = if normalized(&target) == "terminal" {
+            String::new()
+        } else {
+            target
+        };
+        return Activity::new(ActivityKind::Command, detail, tense);
     }
     if matches(&["read", "readfile", "viewfile", "openfile"])
         || leaf.starts_with("read")
         || leaf.starts_with("getfile")
         || leaf.starts_with("viewfile")
     {
-        let path = input_string(&input, &["file_path", "filePath", "path"]).unwrap_or_default();
-        return Activity {
-            kind: ActivityKind::Read,
-            verb: "Reading",
-            detail: if path.is_empty() {
-                call.label.clone()
-            } else {
-                file_label(&path)
-            },
-        };
+        let path = path_of(&["file_path", "filePath", "path"])
+            .or_else(|| location_paths(&input).into_iter().next());
+        let title = title_activity(path_of(&["title"]).as_deref(), tense);
+        if let Some(title) = &title
+            && title.image
+            && path.is_none()
+        {
+            return title.clone();
+        }
+        let detail = path
+            .as_deref()
+            .map(compact_path)
+            .filter(|path| !path.is_empty())
+            .or_else(|| title.map(|title| title.detail))
+            .unwrap_or(readable);
+        return read_activity(detail, tense, path.as_deref().unwrap_or(""));
     }
-    if matches(&["grep", "glob", "search", "ripgrep", "find", "findfiles"])
-        || leaf.starts_with("search")
-        || leaf.starts_with("find")
+    if tool == "delete"
+        || leaf.starts_with("deletefile")
+        || leaf.starts_with("removefile")
+        || leaf.starts_with("unlink")
     {
-        let query = input_string(&input, &["pattern", "query"]);
-        // A folder wins over the file pattern; with no folder
-        // the pattern names the scope (eb888ba).
-        let path = input_string(&input, &["path", "directory", "cwd"])
+        let paths: Vec<String> = changed_paths(&input)
+            .iter()
+            .map(|path| compact_path(path))
+            .collect();
+        let detail = if paths.is_empty() {
+            path_of(&["file_path", "filePath", "path"])
+                .map(|path| compact_path(&path))
+                .filter(|path| !path.is_empty())
+                .unwrap_or(readable)
+        } else {
+            paths.join(", ")
+        };
+        return Activity::new(ActivityKind::Delete, detail, tense);
+    }
+    if tool == "move"
+        || tool == "rename"
+        || leaf.starts_with("move")
+        || leaf.starts_with("renamefile")
+    {
+        let destination = path_of(&[
+            "destination",
+            "dest",
+            "target_path",
+            "targetPath",
+            "new_path",
+            "newPath",
+            "to",
+        ]);
+        let source = path_of(&["file_path", "filePath", "path", "source", "from"])
+            .or_else(|| location_paths(&input).into_iter().next());
+        let detail = match (source, destination) {
+            (Some(source), Some(destination)) => {
+                format!("{} → {}", compact_path(&source), compact_path(&destination))
+            }
+            (Some(path), None) | (None, Some(path)) => compact_path(&path),
+            (None, None) => readable,
+        };
+        return Activity::new(ActivityKind::Move, detail, tense);
+    }
+    if matches(&["write", "writefile", "createfile"])
+        || ((leaf.starts_with("write") || leaf.starts_with("createfile"))
+            && (path_of(&["file_path", "filePath", "path"]).is_some()
+                || !location_paths(&input).is_empty()))
+    {
+        let detail = path_of(&["file_path", "filePath", "path"])
+            .or_else(|| location_paths(&input).into_iter().next())
             .map(|path| compact_path(&path))
             .filter(|path| !path.is_empty())
-            .or_else(|| input_string(&input, &["glob", "include"]))
-            .unwrap_or_default();
-        let scope = if path.contains('*') {
-            path
-        } else {
-            basename(&path).to_owned()
-        };
-        return Activity {
-            kind: ActivityKind::Search,
-            verb: "Searching",
-            detail: search_detail(query.as_deref(), &scope),
-        };
-    }
-    if matches(&["websearch", "searchweb", "webrun"]) {
-        let query = input_string(&input, &["query", "pattern"]);
-        return Activity {
-            kind: ActivityKind::Search,
-            verb: "Searching",
-            detail: query.map_or_else(
-                || "the web".to_owned(),
-                |query| format!("the web for {query}"),
-            ),
-        };
-    }
-    if matches(&["write", "writefile", "createfile"]) || leaf.starts_with("write") {
-        let path = input_string(&input, &["file_path", "filePath", "path"]).unwrap_or_default();
-        return Activity {
-            kind: ActivityKind::Write,
-            verb: "Writing",
-            detail: if path.is_empty() {
-                call.label.clone()
-            } else {
-                file_label(&path)
-            },
-        };
+            .unwrap_or(readable);
+        return Activity::new(ActivityKind::Write, detail, tense);
     }
     if matches(&[
         "edit",
@@ -2773,18 +3375,87 @@ fn tool_activity(call: &ToolCall) -> Activity {
         "patch",
         "filechange",
     ]) || leaf.starts_with("edit")
+        || leaf.starts_with("updatefile")
         || leaf.starts_with("applypatch")
     {
-        let path = input_string(&input, &["file_path", "filePath", "path"]).unwrap_or_default();
-        return Activity {
-            kind: ActivityKind::Edit,
-            verb: "Editing",
-            detail: if path.is_empty() {
-                call.label.clone()
-            } else {
-                file_label(&path)
-            },
+        let paths: Vec<String> = changed_paths(&input)
+            .iter()
+            .map(|path| compact_path(path))
+            .collect();
+        let detail = if paths.is_empty() {
+            path_of(&["file_path", "filePath", "path"])
+                .map(|path| compact_path(&path))
+                .filter(|path| !path.is_empty())
+                .unwrap_or(readable)
+        } else {
+            paths.join(", ")
         };
+        return Activity::new(ActivityKind::Edit, detail, tense);
+    }
+    if matches(&["websearch", "searchweb", "webrun"]) {
+        let detail = match input_query(&input) {
+            Some(query) => format!("the web for {query}"),
+            None => "the web".to_owned(),
+        };
+        return Activity::new(ActivityKind::Search, detail, tense);
+    }
+    if matches(&["grep", "glob", "search", "ripgrep", "find", "findfiles"])
+        || leaf.starts_with("search")
+        || leaf.starts_with("find")
+    {
+        let query = path_of(&["pattern", "query"]);
+        // A folder wins over the file pattern; with no folder
+        // the pattern names the scope (eb888ba).
+        let path = path_of(&["path", "directory", "cwd"])
+            .map(|path| compact_path(&path))
+            .filter(|path| !path.is_empty())
+            .or_else(|| path_of(&["glob", "include"]))
+            .unwrap_or_default();
+        let scope = if path.contains('*') {
+            path
+        } else {
+            basename(&path).to_owned()
+        };
+        let detail = if call.name.to_ascii_lowercase().contains("github")
+            && let Some(query) = &query
+        {
+            format!("GitHub for {query}")
+        } else {
+            search_detail(query.as_deref(), &scope)
+        };
+        let detail = if detail.is_empty() { readable } else { detail };
+        return Activity::new(ActivityKind::Search, detail, tense);
+    }
+    if matches(&["list", "listfiles", "ls"]) || leaf.starts_with("list") {
+        let detail = path_of(&["path", "directory", "cwd"])
+            .map(|path| compact_path(&path))
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| {
+                if readable.is_empty() {
+                    "current directory".to_owned()
+                } else {
+                    readable.clone()
+                }
+            });
+        return Activity::new(ActivityKind::List, detail, tense);
+    }
+    if matches(&["webfetch", "fetch", "urlfetch", "httpfetch"]) {
+        let detail = path_of(&["url", "uri", "query"]).unwrap_or_default();
+        return Activity::new(ActivityKind::Fetch, detail, tense);
+    }
+    if matches(&[
+        "task",
+        "agent",
+        "subagent",
+        "delegate",
+        "spawnagent",
+        "sendmessagetoagent",
+        "followuptask",
+        "waitagent",
+        "listagents",
+    ]) {
+        let detail = path_of(&["description", "prompt", "title"]).unwrap_or_default();
+        return Activity::new(ActivityKind::Delegate, detail, tense);
     }
     if matches(&[
         "todowrite",
@@ -2794,21 +3465,80 @@ fn tool_activity(call: &ToolCall) -> Activity {
         "taskcreate",
         "taskupdate",
     ]) {
+        return Activity::new(ActivityKind::Plan, String::new(), tense);
+    }
+    if matches(&["imageview", "viewimage"]) {
+        let path = path_of(&["path", "file_path", "filePath"])
+            .or_else(|| location_paths(&input).into_iter().next());
+        if let Some(path) = path {
+            let mut activity = read_activity(compact_path(&path), tense, &path);
+            activity.image = true;
+            activity.verb = if complete {
+                "Read image"
+            } else {
+                "Reading image"
+            };
+            return activity;
+        }
+        let title = path_of(&["title"]);
         return Activity {
-            kind: ActivityKind::Other,
-            verb: "Updating the plan",
-            detail: String::new(),
+            kind: ActivityKind::Read,
+            verb: if title.is_some() {
+                if complete {
+                    "Read image"
+                } else {
+                    "Reading image"
+                }
+            } else if complete {
+                "Read"
+            } else {
+                "Reading"
+            },
+            detail: match title {
+                Some(title) if is_image_path(&title) => compact_path(&title),
+                Some(title) => title,
+                None => "an image".to_owned(),
+            },
+            image: true,
         };
     }
-    Activity {
-        kind: ActivityKind::Other,
-        verb: "Using",
-        detail: if call.name.is_empty() {
-            call.label.clone()
-        } else {
-            call.name.clone()
-        },
+    if matches(&["imagegeneration", "generateimage", "imagegen"]) || leaf == "imagegen" {
+        let detail = path_of(&["path", "file_path", "filePath", "title"])
+            .unwrap_or_else(|| "an image".to_owned());
+        return Activity::new(ActivityKind::Image, detail, tense);
     }
+    if ["skill", "useskill", "loadskill"]
+        .iter()
+        .any(|known| *known == tool || *known == leaf)
+        && let Some(skill) = path_of(&["skill", "skill_name", "skillName", "name"])
+    {
+        return Activity {
+            kind: ActivityKind::Other,
+            verb: if complete {
+                "Used skill"
+            } else {
+                "Using skill"
+            },
+            detail: skill,
+            image: false,
+        };
+    }
+    if let Some(titled) = title_activity(path_of(&["title"]).as_deref(), tense) {
+        return titled;
+    }
+    if let Some(command) = path_of(&["command", "cmd"]) {
+        return command_activity(&command, tense);
+    }
+    let detail = path_of(&["title", "query", "path", "file_path", "filePath"]).unwrap_or_default();
+    let label = humanize_tool_name(&call.name);
+    let detail = if namespaced && !detail.is_empty() {
+        format!("{label} — {}", compact_text(&detail))
+    } else if detail.is_empty() {
+        label
+    } else {
+        detail
+    };
+    Activity::new(ActivityKind::Other, detail, tense)
 }
 
 /// The live tail naming the running work (eb888ba): the
@@ -2819,20 +3549,607 @@ fn tool_activity(call: &ToolCall) -> Activity {
 pub fn live_work_label(turn: &Turn) -> Option<String> {
     let newest = turn.tools.iter().rev().find(|call| !call.complete)?;
     let mut call = newest;
-    let kind = tool_activity(call).kind;
+    let kind = tool_activity(call, Tense::Live).kind;
     if matches!(kind, ActivityKind::Read | ActivityKind::Search) {
         for other in turn.tools.iter().rev() {
             if other.complete || std::ptr::eq(other, newest) {
                 continue;
             }
-            let other_kind = tool_activity(other).kind;
+            let other_kind = tool_activity(other, Tense::Live).kind;
             if !matches!(other_kind, ActivityKind::Read | ActivityKind::Search) {
                 call = other;
                 break;
             }
         }
     }
-    Some(tool_activity(call).text())
+    Some(live_action(call))
+}
+
+/// What a call acted on (v1 `toolTarget`, the arms the run
+/// summary names): files, the command, or the query+scope.
+enum ToolTarget {
+    Files(Vec<String>),
+    Command(String),
+    Query { query: String, scope: String },
+}
+
+fn tool_target(call: &ToolCall, activity: &Activity) -> Option<ToolTarget> {
+    let input = parse_input(&call.input);
+    let command = input_string(&input, &["command", "cmd"]);
+    match activity.kind {
+        ActivityKind::Read
+        | ActivityKind::Edit
+        | ActivityKind::Write
+        | ActivityKind::Delete
+        | ActivityKind::Move => {
+            let changed = changed_paths(&input);
+            if !changed.is_empty() {
+                return Some(ToolTarget::Files(changed));
+            }
+            if let Some(direct) =
+                input_string(&input, &["file_path", "filePath", "path", "source", "from"])
+                    .or_else(|| location_paths(&input).into_iter().next())
+            {
+                return Some(ToolTarget::Files(vec![direct]));
+            }
+            // Shell read: the operand path (`cat src/a.ts`).
+            let command = command?;
+            let segments = shell_segments(&command);
+            let segment = segments.iter().find(|candidate| {
+                let tool = executable(
+                    meaningful_command_tokens(candidate)
+                        .first()
+                        .map_or("", String::as_str),
+                );
+                tool != "cd" && tool != "pushd"
+            })?;
+            let tokens = meaningful_command_tokens(segment);
+            let tool = executable(tokens.first().map_or("", String::as_str));
+            if !["cat", "nl", "head", "tail", "sed", "less", "more"].contains(&tool.as_str()) {
+                return None;
+            }
+            let args: Vec<String> = tokens.iter().skip(1).cloned().collect();
+            positional_args(&args)
+                .last()
+                .map(|path| ToolTarget::Files(vec![path.clone()]))
+        }
+        ActivityKind::Command => {
+            // The activity detail already names the wrapped
+            // program (`time bun test` -> `bun test`).
+            if activity.detail.is_empty() {
+                None
+            } else {
+                Some(ToolTarget::Command(activity.detail.clone()))
+            }
+        }
+        ActivityKind::Search => {
+            if ["websearch", "searchweb", "webrun"].contains(&normalized(&call.name).as_str()) {
+                return input_query(&input).map(|query| ToolTarget::Query {
+                    query,
+                    scope: "the web".to_owned(),
+                });
+            }
+            if let Some(query) = input_string(&input, &["pattern", "query"]) {
+                let scope = input_string(&input, &["path", "directory", "cwd"])
+                    .or_else(|| input_string(&input, &["glob", "include"]))
+                    .unwrap_or_default();
+                return Some(ToolTarget::Query { query, scope });
+            }
+            let command = command?;
+            let segments = shell_segments(&command);
+            let segment = segments.iter().find(|candidate| {
+                let tool = executable(
+                    meaningful_command_tokens(candidate)
+                        .first()
+                        .map_or("", String::as_str),
+                );
+                tool != "cd" && tool != "pushd"
+            })?;
+            let tokens = meaningful_command_tokens(segment);
+            let tool = executable(tokens.first().map_or("", String::as_str));
+            let args: Vec<String> = tokens.iter().skip(1).cloned().collect();
+            if ["rg", "grep", "ag", "ack"].contains(&tool.as_str()) {
+                let (glob, rest) = search_glob(&args);
+                let operands = positional_args(&rest);
+                let query = operands.first()?.clone();
+                let scope = if operands.len() > 1 {
+                    operands.last().cloned().unwrap_or_default()
+                } else {
+                    glob.unwrap_or_default()
+                };
+                return Some(ToolTarget::Query { query, scope });
+            }
+            let name_at = args
+                .iter()
+                .position(|arg| arg == "-name" || arg == "-iname");
+            let query = name_at
+                .and_then(|at| args.get(at + 1))
+                .cloned()
+                .or_else(|| {
+                    if tool == "fd" {
+                        positional_args(&args).first().cloned()
+                    } else {
+                        None
+                    }
+                })?;
+            Some(ToolTarget::Query {
+                query,
+                scope: String::new(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A call's action with its target (v1 workRun `action`),
+/// cut to `max` chars so a summary stays one line.
+fn call_action(call: &ToolCall, tense: Tense, max: usize) -> Option<String> {
+    let activity = tool_activity(call, tense);
+    let cut = |text: &str| {
+        if text.chars().count() > max {
+            let head: String = text.chars().take(max - 1).collect();
+            format!("{}…", head.trim_end())
+        } else {
+            text.to_owned()
+        }
+    };
+    match tool_target(call, &activity)? {
+        ToolTarget::Files(paths) => {
+            let first = paths.first()?;
+            let more = if paths.len() > 1 {
+                format!(" and {} more", paths.len() - 1)
+            } else {
+                String::new()
+            };
+            Some(format!("{} {}{more}", activity.verb, file_label(first)))
+        }
+        ToolTarget::Command(command) => Some(format!("{} {}", activity.verb, cut(&command))),
+        ToolTarget::Query { query, scope } => {
+            let scope = if scope.is_empty() || scope == "the web" {
+                String::new()
+            } else if scope.contains('*') {
+                scope
+            } else {
+                basename(&scope).to_owned()
+            };
+            let tail = if scope.is_empty() {
+                String::new()
+            } else {
+                format!(" in {}", cut(&scope))
+            };
+            Some(format!("{} for {}{tail}", activity.verb, cut(&query)))
+        }
+    }
+}
+
+/// The call in flight, present tense (v1 `liveAction`).
+fn live_action(call: &ToolCall) -> String {
+    if let Some(named) = call_action(call, Tense::Live, usize::MAX) {
+        return named;
+    }
+    tool_activity(call, Tense::Live).text()
+}
+
+/// Settled summary phrases (v1 `toolSummaryPhrases`):
+/// counted by category in importance order, reads/edits by
+/// distinct file. Agent-item/computer categories are their
+/// own surfaces (owed); those calls count as tools here.
+fn summary_phrases(tools: &[&ToolCall]) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Category {
+        Edit,
+        Command,
+        Read,
+        ImageRead,
+        Search,
+        Agent,
+        Tool,
+    }
+    let mut counts: std::collections::BTreeMap<Category, usize> = std::collections::BTreeMap::new();
+    let mut file_keys: std::collections::BTreeMap<Category, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for call in tools {
+        let activity = tool_activity(call, Tense::Settled);
+        let category = if activity.image {
+            Category::ImageRead
+        } else {
+            match activity.kind {
+                ActivityKind::Command => Category::Command,
+                ActivityKind::Edit
+                | ActivityKind::Write
+                | ActivityKind::Delete
+                | ActivityKind::Move => Category::Edit,
+                ActivityKind::Read => Category::Read,
+                ActivityKind::Search | ActivityKind::List | ActivityKind::Fetch => Category::Search,
+                ActivityKind::Delegate => Category::Agent,
+                _ => Category::Tool,
+            }
+        };
+        if matches!(
+            category,
+            Category::Read | Category::ImageRead | Category::Edit
+        ) {
+            let input = parse_input(&call.input);
+            let mut keys = changed_paths(&input);
+            if keys.is_empty()
+                && let Some(direct) = input_string(&input, &["file_path", "filePath", "path"])
+            {
+                keys.push(direct);
+            }
+            if keys.is_empty() {
+                let detail = activity.detail.trim();
+                if !detail.is_empty() && detail != "a file" && detail != "an image" {
+                    keys = detail
+                        .split(", ")
+                        .filter(|key| !key.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+            }
+            if !keys.is_empty() {
+                file_keys.entry(category).or_default().extend(keys);
+                continue;
+            }
+        }
+        *counts.entry(category).or_default() += 1;
+    }
+    for (category, paths) in file_keys {
+        *counts.entry(category).or_default() += paths.len();
+    }
+    let phrase = |category: Category, count: usize| {
+        let plural = |one: &str| {
+            if count == 1 {
+                one.to_owned()
+            } else {
+                format!("{one}s")
+            }
+        };
+        match category {
+            Category::Command => {
+                format!("ran {count} {}", plural("command"))
+            }
+            Category::Edit => format!("edited {count} {}", plural("file")),
+            Category::Read => format!("read {count} {}", plural("file")),
+            Category::ImageRead => {
+                format!("read {count} {}", plural("image"))
+            }
+            Category::Search => {
+                format!("searched {count} {}", plural("time"))
+            }
+            Category::Agent => {
+                format!("delegated {count} {}", plural("task"))
+            }
+            Category::Tool => format!("used {count} {}", plural("tool")),
+        }
+    };
+    // BTreeMap order is the enum order = v1 SUMMARY_ORDER.
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(category, count)| phrase(category, count))
+        .collect()
+}
+
+/// "Edited 2 files · ran 3 commands" (v1
+/// `joinSummaryPhrases`): only the first letter lifted.
+fn join_summary_phrases(phrases: &[String]) -> String {
+    if phrases.is_empty() {
+        return "Used tools".to_owned();
+    }
+    let text = phrases.join(" · ");
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => text,
+    }
+}
+
+/// One run's summary (v1 `runSummary` over tool blocks;
+/// runtime-task/thought blocks are not in this fold yet).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunSummary {
+    /// Settled work, sentence case; empty while nothing
+    /// has finished yet.
+    pub label: String,
+    /// What is happening now: lower case after a label.
+    pub live: Option<String>,
+    /// "1 failed" / "1 call failed", counted apart.
+    pub failed: Option<String>,
+}
+
+fn summary_text(summary: &RunSummary) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if !summary.label.is_empty() {
+        parts.push(&summary.label);
+    }
+    if let Some(live) = &summary.live {
+        parts.push(live);
+    }
+    if let Some(failed) = &summary.failed {
+        parts.push(failed);
+    }
+    parts.join(" · ")
+}
+
+/// Whether the live tail reads "thinking" when nothing
+/// is in flight (v1 `waiting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunWait {
+    /// Live turn, newest run, nothing in flight.
+    Waiting,
+    /// Settled, or work still in flight names itself.
+    Settled,
+}
+
+/// Summary of a turn's calls: settled counted (a sole
+/// repeated action names itself), the newest in flight is
+/// the live tail — a queued read/search yields to other
+/// work — failures apart. `waiting`: live turn, nothing
+/// in flight, tail reads "thinking".
+#[must_use]
+pub fn run_summary(tools: &[ToolCall], waiting: RunWait) -> RunSummary {
+    let settled: Vec<&ToolCall> = tools
+        .iter()
+        .filter(|call| call.complete && !call.is_error)
+        .collect();
+    let failed = tools.iter().filter(|call| call.is_error).count();
+    let mut live: Option<String> = None;
+    if let Some(newest) = tools.iter().rev().find(|call| !call.complete) {
+        let mut call = newest;
+        let kind = tool_activity(call, Tense::Live).kind;
+        if matches!(kind, ActivityKind::Read | ActivityKind::Search) {
+            for other in tools.iter().rev() {
+                if other.complete || std::ptr::eq(other, newest) {
+                    continue;
+                }
+                let other_kind = tool_activity(other, Tense::Live).kind;
+                if !matches!(other_kind, ActivityKind::Read | ActivityKind::Search) {
+                    call = other;
+                    break;
+                }
+            }
+        }
+        live = Some(live_action(call));
+    }
+    if live.is_none() && waiting == RunWait::Waiting {
+        live = Some("Thinking".to_owned());
+    }
+    // Settled calls that all did one thing name it in past
+    // tense; a count only reads well from two.
+    let sole = settled.first().and_then(|first| {
+        let action = call_action(first, Tense::Settled, 48)?;
+        settled
+            .iter()
+            .all(|call| call_action(call, Tense::Settled, 48).as_deref() == Some(&action))
+            .then_some(action)
+    });
+    let phrases = match sole {
+        Some(action) => vec![action],
+        None => summary_phrases(&settled),
+    };
+    let label = if phrases.is_empty() {
+        if live.is_none() && failed == 0 && !tools.is_empty() {
+            "Used tools".to_owned()
+        } else {
+            String::new()
+        }
+    } else {
+        join_summary_phrases(&phrases)
+    };
+    let live = live.map(|live| {
+        let mut chars = live.chars();
+        match chars.next() {
+            Some(first) if !label.is_empty() => {
+                first.to_ascii_lowercase().to_string() + chars.as_str()
+            }
+            Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+            None => live,
+        }
+    });
+    let failed = if failed == 0 {
+        None
+    } else if !label.is_empty() || live.is_some() {
+        Some(format!("{failed} failed"))
+    } else {
+        Some(format!(
+            "{failed} {} failed",
+            if failed == 1 { "call" } else { "calls" }
+        ))
+    };
+    RunSummary {
+        label,
+        live,
+        failed,
+    }
+}
+
+/// Work hierarchy (v1 `buildWorkHierarchy`, tool blocks):
+/// root indices in order + children by parent call id.
+/// Unknown/self/cyclic parents stay at the root.
+fn work_hierarchy(
+    tools: &[ToolCall],
+) -> (Vec<usize>, std::collections::HashMap<String, Vec<usize>>) {
+    let ids: std::collections::HashSet<&str> = tools.iter().map(|call| call.id.as_str()).collect();
+    let parent_of: std::collections::HashMap<&str, &str> = tools
+        .iter()
+        .filter(|call| {
+            !call.parent_id.is_empty()
+                && call.parent_id != call.id
+                && ids.contains(call.parent_id.as_str())
+        })
+        .map(|call| (call.id.as_str(), call.parent_id.as_str()))
+        .collect();
+    let mut roots = Vec::new();
+    let mut children: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (at, call) in tools.iter().enumerate() {
+        // Cycle walk: revisiting an ancestor roots the call.
+        let mut seen: std::collections::HashSet<&str> =
+            std::collections::HashSet::from([call.id.as_str()]);
+        let mut ancestor = parent_of.get(call.id.as_str()).copied();
+        while let Some(id) = ancestor {
+            if !seen.insert(id) {
+                break;
+            }
+            ancestor = parent_of.get(id).copied();
+        }
+        let cyclic = ancestor.is_some();
+        match parent_of.get(call.id.as_str()) {
+            Some(parent) if !cyclic => {
+                children.entry((*parent).to_owned()).or_default().push(at);
+            }
+            _ => roots.push(at),
+        }
+    }
+    (roots, children)
+}
+
+/// Whether anything in the turn is visibly in flight (v1
+/// `hasLiveWork`, tool/assistant arms): an incomplete call,
+/// or streaming answer text. Runtime tasks and undecided
+/// approvals are not in this fold yet.
+#[must_use]
+pub fn has_live_work(turn: &Turn) -> bool {
+    turn.tools.iter().any(|call| !call.complete)
+        || (turn.running && !turn.assistant.trim().is_empty())
+}
+
+/// A live member row's words (v1 `memberVerb`): tense by
+/// state, "Failed to …" for the kinds that name it.
+fn member_label(call: &ToolCall) -> String {
+    let activity = tool_activity(
+        call,
+        if call.complete {
+            Tense::Settled
+        } else {
+            Tense::Live
+        },
+    );
+    if call.is_error {
+        let failed = match activity.kind {
+            ActivityKind::Read => Some("Failed to read"),
+            ActivityKind::Edit => Some("Failed to edit"),
+            ActivityKind::Write => Some("Failed to write"),
+            ActivityKind::Command => Some("Failed to run"),
+            ActivityKind::Search => Some("Failed to search for"),
+            _ => None,
+        };
+        if let Some(verb) = failed {
+            // Search detail already carries its "for".
+            let detail = activity
+                .detail
+                .strip_prefix("for ")
+                .unwrap_or(&activity.detail);
+            return if detail.is_empty() {
+                verb.to_owned()
+            } else {
+                format!("{verb} {detail}")
+            };
+        }
+    }
+    activity.text()
+}
+
+/// v1 `clockDuration`: "18s", "1m 12s", "2m", "1h 5m", "1h".
+#[must_use]
+pub fn clock_duration(ms: i64) -> String {
+    let secs = (ms.max(0) + 500) / 1000;
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    let rest = secs % 60;
+    if mins < 60 {
+        return if rest > 0 {
+            format!("{mins}m {rest}s")
+        } else {
+            format!("{mins}m")
+        };
+    }
+    let hours = mins / 60;
+    let rest = mins % 60;
+    if rest > 0 {
+        format!("{hours}h {rest}m")
+    } else {
+        format!("{hours}h")
+    }
+}
+
+/// How long an agent may stay silent before the transcript
+/// says so (v1 `SILENCE_AFTER_MS`).
+pub const SILENCE_AFTER_MS: i64 = 60_000;
+
+/// "No response from Claude for 72 s" / "… for 3 min", or
+/// `None` while the silence is still short (v1
+/// `silenceNotice`).
+#[must_use]
+pub fn silence_notice(silent_ms: i64, agent: &str) -> Option<String> {
+    if silent_ms < SILENCE_AFTER_MS {
+        return None;
+    }
+    let secs = silent_ms / 1000;
+    let text = if secs < 120 {
+        format!("{secs} s")
+    } else {
+        format!("{} min", secs / 60)
+    };
+    Some(format!("No response from {agent} for {text}"))
+}
+
+/// The harness's name in card copy (v1 `agentName`).
+#[must_use]
+pub fn agent_name(kind: &str) -> &'static str {
+    match kind {
+        "claude-code" => "Claude",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        "pi" | "omp" => "Pi",
+        "cursor" => "Cursor",
+        "grok-build" => "Grok",
+        _ => "the agent",
+    }
+}
+
+/// CSS ease-in-out, cubic-bezier(0.42, 0, 0.58, 1) (v1
+/// MatrixLoader `easeInOut`, same bisection).
+fn ease_in_out(x: f64) -> f64 {
+    let bez = |t: f64, a: f64, b: f64| {
+        3.0 * a * t * (1.0 - t).powi(2) + 3.0 * b * t * t * (1.0 - t) + t.powi(3)
+    };
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..20 {
+        let mid = f64::midpoint(lo, hi);
+        if bez(mid, 0.42, 0.58) < x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    bez(f64::midpoint(lo, hi), 0.0, 1.0)
+}
+
+/// Orbit dot opacity at a phase in the 1200ms cycle (v1
+/// `pulseOpacity`): rest 22%, full at 15%, rest by 45%.
+fn orbit_opacity(phase_ms: f64) -> f64 {
+    const REST: f64 = 0.22;
+    let phase = phase_ms.rem_euclid(1200.0) / 1200.0;
+    if phase < 0.15 {
+        REST + (1.0 - REST) * ease_in_out(phase / 0.15)
+    } else if phase < 0.45 {
+        1.0 - (1.0 - REST) * ease_in_out((phase - 0.15) / 0.3)
+    } else {
+        REST
+    }
+}
+
+/// Epoch ms now; the header's fallback before the first
+/// poll tick stamps `State::live_epoch_ms`.
+fn epoch_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 // ------------------------------------------------------------ daemon fold
@@ -2846,7 +4163,9 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
     for entry in entries {
         let role = entry.get("role").and_then(serde_json::Value::as_str);
-        let at = clock(entry.get("at").and_then(serde_json::Value::as_str));
+        let at_raw = entry.get("at").and_then(serde_json::Value::as_str);
+        let at = clock(at_raw);
+        let at_ms = at_raw.map_or(0, epoch_ms);
         // Find jump identity (v1 `FindTarget.seq`).
         let seq = entry
             .get("seq")
@@ -2895,6 +4214,8 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                         .get("steered")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
+                    started_ms: at_ms,
+                    last_ms: at_ms,
                     ..Turn::default()
                 });
             }
@@ -2908,6 +4229,10 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 if turn.assistant_seq == 0 {
                     turn.assistant_seq = seq;
                 }
+                if turn.started_ms == 0 {
+                    turn.started_ms = at_ms;
+                }
+                turn.last_ms = turn.last_ms.max(at_ms);
                 if let Some(text) = entry.get("text").and_then(serde_json::Value::as_str) {
                     turn.assistant = text.to_owned();
                     if let Some(plan) = parse_checklist_text(text) {
@@ -2965,6 +4290,16 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                                         .get("is_error")
                                         .and_then(serde_json::Value::as_bool)
                                         .unwrap_or(false),
+                                    id: part
+                                        .get("id")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    parent_id: part
+                                        .get("parent_id")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
                                 });
                             }
                             _ => {}
@@ -2988,6 +4323,10 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 let Some(turn) = turns.last_mut() else {
                     continue;
                 };
+                if turn.started_ms == 0 {
+                    turn.started_ms = at_ms;
+                }
+                turn.last_ms = turn.last_ms.max(at_ms);
                 let call = entry.get("call").unwrap_or(&serde_json::Value::Null);
                 let name = call
                     .get("name")
@@ -3015,21 +4354,32 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                         .get("is_error")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
+                    id: call
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    parent_id: call
+                        .get("parent_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
                 });
             }
             Some("turn_summary") => {
                 if let Some(turn) = turns.last_mut() {
                     turn.end = true;
                     turn.running = false;
-                    turn.failed = entry.get("stop_reason").and_then(serde_json::Value::as_str)
-                        == Some("error");
+                    let stop = entry.get("stop_reason").and_then(serde_json::Value::as_str);
+                    turn.failed = stop == Some("error");
+                    turn.stopped = stop == Some("interrupted");
+                    turn.last_ms = turn.last_ms.max(at_ms);
                     if !turn.tools.is_empty() {
-                        let secs = entry
+                        let duration = entry
                             .get("duration_ms")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0)
-                            / 1000;
-                        turn.worked = format!("Worked for {secs}s");
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0);
+                        turn.worked = format!("Worked for {}", clock_duration(duration));
                         turn.work_summary = work_summary(&turn.tools);
                     }
                 }
@@ -3041,6 +4391,15 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
 }
 
 fn work_summary(tools: &[ToolCall]) -> String {
+    // Named calls read as the v1 run summary (sole action,
+    // distinct-file phrases); title-only parts keep the
+    // counted fallback their shape can support.
+    if tools.iter().all(|tool| !tool.name.is_empty()) {
+        let label = run_summary(tools, RunWait::Settled).label;
+        if !label.is_empty() {
+            return label;
+        }
+    }
     let edits = tools.iter().filter(|t| !t.command).count();
     let commands = tools.iter().filter(|t| t.command).count();
     let mut parts = Vec::new();
@@ -3057,6 +4416,74 @@ fn work_summary(tools: &[ToolCall]) -> String {
         ));
     }
     parts.join(" · ")
+}
+
+/// ISO-8601 stamp -> epoch ms (v1 `Date.parse` for the
+/// shapes the daemon sends: `YYYY-MM-DDTHH:MM:SS(.fff)?`
+/// with `Z` or a `±HH:MM` offset). 0 when unparseable, so
+/// elapsed/silence read as unknown, never invented.
+fn epoch_ms(at: &str) -> i64 {
+    let Some((date, time)) = at.split_once('T') else {
+        return 0;
+    };
+    let mut date_parts = date.split('-');
+    let (Some(year), Some(month), Some(day)) = (
+        date_parts.next().and_then(|v| v.parse::<i64>().ok()),
+        date_parts.next().and_then(|v| v.parse::<i64>().ok()),
+        date_parts.next().and_then(|v| v.parse::<i64>().ok()),
+    ) else {
+        return 0;
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return 0;
+    }
+    // Offset suffix: Z, or ±HH:MM after the seconds.
+    let (time, offset_ms) = if let Some(time) = time.strip_suffix('Z') {
+        (time, 0)
+    } else if let Some(at) = time.rfind(['+', '-']) {
+        let (time, offset) = time.split_at(at);
+        let sign = if offset.starts_with('-') { -1 } else { 1 };
+        let mut parts = offset[1..].split(':');
+        let hours = parts.next().and_then(|v| v.parse::<i64>().ok());
+        let mins = parts.next().and_then(|v| v.parse::<i64>().ok());
+        match (hours, mins) {
+            (Some(hours), Some(mins)) => (time, sign * (hours * 60 + mins) * 60_000),
+            _ => return 0,
+        }
+    } else {
+        (time, 0)
+    };
+    let (time, frac_ms) = match time.split_once('.') {
+        Some((time, frac)) => {
+            let digits: String = frac.chars().take_while(char::is_ascii_digit).collect();
+            let ms = format!("{digits:0<3}")
+                .get(..3)
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            (time, ms)
+        }
+        None => (time, 0),
+    };
+    let mut time_parts = time.split(':');
+    let (Some(hour), Some(min), Some(sec)) = (
+        time_parts.next().and_then(|v| v.parse::<i64>().ok()),
+        time_parts.next().and_then(|v| v.parse::<i64>().ok()),
+        time_parts.next().and_then(|v| v.parse::<i64>().ok()),
+    ) else {
+        return 0;
+    };
+    if hour > 23 || min > 59 || sec > 60 {
+        return 0;
+    }
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    ((days * 24 + hour) * 60 + min) * 60_000 + sec * 1000 + frac_ms - offset_ms
 }
 
 /// ISO timestamp -> footer clock. Seed stamps are UTC and the
@@ -3392,20 +4819,31 @@ mod tests {
             )]),
             Some("Running sudo bun test".to_owned())
         );
-        // Kind follows the program: a timed read/search is one.
+        // Kind follows the program: a timed read/search is
+        // one. The live tail names the file (v1 liveAction
+        // fileLabel); the activity line keeps the path
+        // (v1 toolLine detail "src/a.ts").
         assert_eq!(
             live_label(vec![live_call(
                 "Bash",
                 json!({"command": "time cat src/a.ts"})
             )]),
-            Some("Reading src/a.ts".to_owned())
+            Some("Reading a.ts".to_owned())
         );
         assert_eq!(
             live_label(vec![live_call(
                 "Bash",
                 json!({"command": "sudo time cat src/a.ts"})
             )]),
-            Some("Reading src/a.ts".to_owned())
+            Some("Reading a.ts".to_owned())
+        );
+        assert_eq!(
+            tool_activity(
+                &live_call("Bash", json!({"command": "time cat src/a.ts"})),
+                Tense::Live
+            )
+            .text(),
+            "Reading src/a.ts"
         );
         assert_eq!(
             live_label(vec![live_call(
@@ -3561,6 +4999,197 @@ mod tests {
             !turn_is_live(&live, 1, ThreadRun::Running),
             "failed never works"
         );
+    }
+
+    #[test]
+    fn clock_silence_and_agent_names_match_v1() {
+        assert_eq!(clock_duration(0), "0s");
+        assert_eq!(clock_duration(18_400), "18s");
+        assert_eq!(clock_duration(72_000), "1m 12s");
+        assert_eq!(clock_duration(120_000), "2m");
+        assert_eq!(clock_duration(3_900_000), "1h 5m");
+        assert_eq!(clock_duration(3_600_000), "1h");
+        assert_eq!(clock_duration(-5), "0s");
+        assert_eq!(silence_notice(59_999, "Claude"), None);
+        assert_eq!(
+            silence_notice(72_000, "Claude").as_deref(),
+            Some("No response from Claude for 72 s")
+        );
+        assert_eq!(
+            silence_notice(180_000, "Codex").as_deref(),
+            Some("No response from Codex for 3 min")
+        );
+        assert_eq!(agent_name("claude-code"), "Claude");
+        assert_eq!(agent_name("omp"), "Pi");
+        assert_eq!(agent_name("antigravity"), "the agent");
+        // Orbit pulse: rest, full at 15%, rest by 45%.
+        assert!((orbit_opacity(0.0) - 0.22).abs() < 1e-9);
+        assert!((orbit_opacity(180.0) - 1.0).abs() < 1e-9);
+        assert!((orbit_opacity(540.0) - 0.22).abs() < 1e-9);
+        assert!((orbit_opacity(1200.0) - 0.22).abs() < 1e-9);
+    }
+
+    fn settled_call(name: &str, input: serde_json::Value) -> ToolCall {
+        ToolCall {
+            complete: true,
+            ..live_call(name, input)
+        }
+    }
+
+    #[test]
+    fn run_summary_phrases_sole_live_and_failed() {
+        // Distinct files, importance order, live tail lower.
+        let tools = vec![
+            settled_call("Read", json!({"file_path": "/w/a.ts"})),
+            settled_call("Read", json!({"file_path": "/w/a.ts"})),
+            settled_call("Edit", json!({"file_path": "/w/b.ts"})),
+            settled_call("Bash", json!({"command": "bun test"})),
+            live_call("Grep", json!({"pattern": "x"})),
+        ];
+        let summary = run_summary(&tools, RunWait::Settled);
+        assert_eq!(summary.label, "Edited 1 file · ran 1 command · read 1 file");
+        assert_eq!(summary.live.as_deref(), Some("searching for x"));
+        assert_eq!(summary.failed, None);
+        // Sole repeated action names itself, past tense.
+        let tools = vec![
+            settled_call("Read", json!({"file_path": "/w/a.ts"})),
+            settled_call("Read", json!({"file_path": "/w/a.ts"})),
+        ];
+        assert_eq!(run_summary(&tools, RunWait::Settled).label, "Read a.ts");
+        // Failures apart; alone they name the call.
+        let mut failed = settled_call("Bash", json!({"command": "bun test"}));
+        failed.is_error = true;
+        let summary = run_summary(std::slice::from_ref(&failed), RunWait::Settled);
+        assert_eq!(summary.label, "");
+        assert_eq!(summary.failed.as_deref(), Some("1 call failed"));
+        let tools = vec![settled_call("Bash", json!({"command": "bun test"})), failed];
+        let summary = run_summary(&tools, RunWait::Settled);
+        assert_eq!(summary.label, "Ran bun test");
+        assert_eq!(summary.failed.as_deref(), Some("1 failed"));
+        // Waiting tail, and image reads counted apart.
+        let tools = vec![settled_call("Read", json!({"file_path": "/w/shot.png"}))];
+        let summary = run_summary(&tools, RunWait::Waiting);
+        assert_eq!(summary.label, "Read image shot.png");
+        assert_eq!(summary.live.as_deref(), Some("thinking"));
+    }
+
+    #[test]
+    fn tool_activity_rest_of_kinds_and_tense() {
+        let text = |name: &str, input: serde_json::Value, tense: Tense| {
+            tool_activity(&live_call(name, input), tense).text()
+        };
+        assert_eq!(
+            text("ListFiles", json!({"path": "src"}), Tense::Live),
+            "Listing src"
+        );
+        assert_eq!(
+            text("WebFetch", json!({"url": "https://x.dev"}), Tense::Settled),
+            "Fetched https://x.dev"
+        );
+        assert_eq!(
+            text("Task", json!({"description": "audit"}), Tense::Live),
+            "Delegating audit"
+        );
+        assert_eq!(
+            text("DeleteFile", json!({"path": "a.ts"}), Tense::Settled),
+            "Deleted a.ts"
+        );
+        assert_eq!(
+            text(
+                "Move",
+                json!({"path": "a.ts", "destination": "b.ts"}),
+                Tense::Live
+            ),
+            "Moving a.ts → b.ts"
+        );
+        assert_eq!(text("ImageGen", json!({}), Tense::Live), "Viewing an image");
+        assert_eq!(
+            text("Skill", json!({"skill": "review"}), Tense::Settled),
+            "Used skill review"
+        );
+        assert_eq!(
+            text("TodoWrite", json!({}), Tense::Settled),
+            "Updated the plan"
+        );
+        // Title lines and humanized namespaces (v1 titleLine).
+        assert_eq!(
+            text(
+                "mcp__fs__thing",
+                json!({"title": "Reading src/a.ts"}),
+                Tense::Live
+            ),
+            "Reading src/a.ts"
+        );
+        assert_eq!(
+            text("mcp__github__list_prs", json!({}), Tense::Live),
+            "Using GitHub · List Prs"
+        );
+        // Past tense once settled.
+        assert_eq!(
+            text("Bash", json!({"command": "bun test"}), Tense::Settled),
+            "Ran bun test"
+        );
+        assert_eq!(
+            member_label(&ToolCall {
+                is_error: true,
+                complete: true,
+                ..live_call("Read", json!({"file_path": "/w/a.ts"}))
+            }),
+            "Failed to read w/a.ts"
+        );
+    }
+
+    #[test]
+    fn hierarchy_nests_children_and_roots_cycles() {
+        let call = |id: &str, parent: &str| ToolCall {
+            id: id.to_owned(),
+            parent_id: parent.to_owned(),
+            complete: true,
+            ..ToolCall::default()
+        };
+        let tools = vec![
+            call("a", ""),
+            call("b", "a"),
+            call("c", "b"),
+            call("d", "missing"),
+            call("e", "f"),
+            call("f", "e"),
+            call("g", "g"),
+        ];
+        let (roots, children) = work_hierarchy(&tools);
+        assert_eq!(roots, vec![0, 3, 4, 5, 6]);
+        assert_eq!(children["a"], vec![1]);
+        assert_eq!(children["b"], vec![2]);
+    }
+
+    #[test]
+    fn fold_records_live_stamps_stopped_and_parents() {
+        let turns = fold_entries(&[
+            json!({"role":"user","at":"2026-12-09T09:15:00.500Z",
+                   "message":{"parts":[{"type":"text","text":"hi"}]}}),
+            json!({"role":"tool_call","at":"2026-12-09T09:16:00Z","complete":true,
+                   "call":{"id":"c1","name":"Task","input":{}}}),
+            json!({"role":"tool_call","at":"2026-12-09T09:16:30+00:00","complete":true,
+                   "call":{"id":"c2","parent_id":"c1","name":"Read",
+                           "input":{"file_path":"a.ts"}}}),
+            json!({"role":"turn_summary","at":"2026-12-09T09:17:00Z",
+                   "stop_reason":"interrupted","duration_ms":90000}),
+        ]);
+        let turn = &turns[0];
+        assert!(turn.stopped && turn.end && !turn.failed);
+        assert_eq!(turn.worked, "Worked for 1m 30s");
+        assert_eq!(turn.last_ms - turn.started_ms, 119_500);
+        assert_eq!(turn.tools[1].parent_id, "c1");
+        // Offset stamps land on the same instant as Z.
+        assert_eq!(
+            epoch_ms("2026-12-09T16:15:00+07:00"),
+            epoch_ms("2026-12-09T09:15:00Z")
+        );
+        assert_eq!(epoch_ms("not a stamp"), 0);
+        assert!(!has_live_work(turn));
+        let mut live = turn.clone();
+        live.tools[0].complete = false;
+        assert!(has_live_work(&live));
     }
 
     #[test]
