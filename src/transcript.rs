@@ -1522,7 +1522,12 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                 .items_center()
                 .gap(8.0)
                 .pl(15.0)
-                .pr(10.0)
+                // pr19: chevron ink x1129-1136 in the
+                // 49fe014 refs (pr10 painted x1138+).
+                .pr(19.0)
+                // Header band fill: 237 light / 23 dark
+                // on the 241/21 content surface.
+                .fill(t.wash(if t.dark { 0.009 } else { 0.018 }))
                 .child(icon(&FILE_ICON, 14.0).color(t.dim(0.55)))
                 .child(
                     col()
@@ -1540,20 +1545,24 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                 .child(icon(&UNDO_ARROW, 13.0).color(t.dim(0.55)))
                 .child(
                     row()
-                        .h(26.0)
+                        // Ref pill x1056-1112 y389-412:
+                        // h24, px9 (px14/h26 overpainted
+                        // the header band by ~9px a side).
+                        .h(24.0)
                         .items_center()
-                        // px14: pill lands x1056-1128 (refs).
-                        .px(14.0)
+                        .px(9.0)
                         .radius(8.0)
-                        .fill(t.wash(0.06))
+                        .fill(t.wash(if t.dark { 0.078 } else { 0.05 }))
                         .child(label("Review", 13.0, 500.0, t.text)),
                 )
                 .child(icon(&crate::CHEV_D, 12.0).color(t.dim(0.55))),
         );
+        // Header divider is darker than row dividers:
+        // 224 light / 28 dark in the 49fe014 refs.
         card = card.child(
             el().h(1.0)
                 .w_full()
-                .fill(t.wash(if t.dark { 0.026 } else { 0.057 })),
+                .fill(t.wash(if t.dark { 0.032 } else { 0.077 })),
         );
     }
     let last = rows.end - 1;
