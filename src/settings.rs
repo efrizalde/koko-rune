@@ -47,14 +47,13 @@
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 
 use crate::{
-    AGENT_KINDS, AGENTS, BELL, CALENDAR, CHEV_D, CHEV_R, FOLDER, GEAR, KEYBOARD, Mode,
-    PERMISSION_MODES, PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State, Tokens, font, glyph, hue,
-    label,
+    AGENT_KINDS, AGENTS, BELL, CALENDAR, CHEV_D, CHEV_R, FOLDER, GEAR, Mode, PERMISSION_MODES,
+    PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State, Tokens, font, glyph, hue, label,
 };
 
 static SUN: Icon = glyph(
     "sun",
-    r#"<circle cx="12" cy="12" r="4.5" fill="currentColor" stroke="currentColor" stroke-width="2.1"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2 19 19M19 5l-1.8 1.8M6.8 17.2 5 19" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+    r#"<circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2 19 19M19 5l-1.8 1.8M6.8 17.2 5 19" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
 static MOON: Icon = glyph(
     "moon",
@@ -66,35 +65,54 @@ static HALF: Icon = glyph(
 );
 static USERS: Icon = glyph(
     "users",
-    r##"<circle cx="9" cy="8.5" r="3.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M3 20c.6-3.2 3-5 6-5s5.4 1.8 6 5Z" fill="currentColor" fill-opacity="0.35" fill-opacity="0.7" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M16 5.6a3.5 3.5 0 0 1 0 5.9M17.8 15.4c1.7.7 2.8 2.2 3.2 4.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
+    r##"<circle cx="9" cy="8.5" r="3.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M3 20c.6-3.2 3-5 6-5s5.4 1.8 6 5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M16 5.6a3.5 3.5 0 0 1 0 5.9M17.8 15.4c1.7.7 2.8 2.2 3.2 4.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
 static ROBOT: Icon = glyph(
     "robot",
-    r##"<rect x="4.5" y="8" width="15" height="11" rx="2.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M12 8V4.5M9 4.5h6" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="9.5" cy="13" r="1.1" fill="currentColor"/><circle cx="14.5" cy="13" r="1.1" fill="currentColor"/><path d="M9.5 16.5h5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
+    r##"<rect x="4.5" y="8" width="15" height="11" rx="2.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 8V4.5M9 4.5h6" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="9.5" cy="13" r="1.1" fill="currentColor"/><circle cx="14.5" cy="13" r="1.1" fill="currentColor"/><path d="M9.5 16.5h5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
 static PLUG: Icon = glyph(
     "plug",
-    r#"<path d="M9 3v5M15 3v5M6.5 8h11v3a5.5 5.5 0 0 1-11 0Z" fill="currentColor" fill-opacity="0.6" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 16.5V21" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+    r#"<path d="M9 3v5M15 3v5M6.5 8h11v3a5.5 5.5 0 0 1-11 0Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 16.5V21" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
 static PUZZLE: Icon = glyph(
     "puzzle",
-    r#"<path d="M10 4.5a2.2 2.2 0 1 1 4 0h4.5v5a2.2 2.2 0 1 0 0 4v5h-5a2.2 2.2 0 1 1-4 0H5v-5a2.2 2.2 0 1 0 0-4v-5Z" fill="currentColor" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
+    r#"<path d="M10 4.5a2.2 2.2 0 1 1 4 0h4.5v5a2.2 2.2 0 1 0 0 4v5h-5a2.2 2.2 0 1 1-4 0H5v-5a2.2 2.2 0 1 0 0-4v-5Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
 static BOOK: Icon = glyph(
     "book",
     r##"<path d="M12 6c-1.8-1.6-4.2-2.2-7.5-2.2v14c3.3 0 5.7.6 7.5 2.2 1.8-1.6 4.2-2.2 7.5-2.2v-14C16.2 3.8 13.8 4.4 12 6Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 6v13.8" stroke="currentColor" stroke-width="2.1"/>"##,
 );
+/// Computer-use nav mark: monitor outline (v1 ref), not a
+/// filled mouse body.
 static MOUSE: Icon = glyph(
-    "mouse",
-    r#"<rect x="7" y="3" width="10" height="18" rx="5" fill="currentColor" stroke="currentColor" stroke-width="2.1"/><path d="M12 7v3.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+    "monitor",
+    r#"<rect x="3" y="4" width="18" height="12.5" rx="2" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M9.5 20.5h5M12 16.5v4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+);
+/// General nav mark: gear outline (v1 ref); the shared
+/// filled GEAR stays for in-pane rows.
+static NAV_GEAR: Icon = glyph(
+    "gear-outline",
+    r##"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.9"/>"##,
+);
+/// Keyboard nav mark: command symbol (v1 ref).
+static COMMAND: Icon = glyph(
+    "command",
+    r#"<path d="M9 9V5.5a2.5 2.5 0 1 0-2.5 2.5H9Zm0 0h6m-6 6H6.5A2.5 2.5 0 1 0 9 18.5V15Zm6-6h2.5A2.5 2.5 0 1 0 15 5.5V9Zm0 6v3.5a2.5 2.5 0 1 0 2.5-2.5H15Zm-6-6v6h6V9Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
+);
+/// Tools nav mark: wrench outline (v1 ref; Plugins keeps
+/// the puzzle piece).
+static WRENCH: Icon = glyph(
+    "wrench",
+    r#"<path d="M14.7 6.3a4.2 4.2 0 0 0-5.6 5L3 17.4a2.1 2.1 0 0 0 3 3l6.1-6.1a4.2 4.2 0 0 0 5-5.6l-2.8 2.8-2.4-.7-.7-2.4Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
 static SERVER: Icon = glyph(
     "server",
-    r#"<rect x="3.5" y="4" width="17" height="7" rx="2" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1"/><rect x="3.5" y="13" width="17" height="7" rx="2" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1"/><circle cx="7" cy="7.5" r="1" fill="currentColor"/><circle cx="7" cy="16.5" r="1" fill="currentColor"/>"#,
+    r#"<rect x="3.5" y="4" width="17" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2.1"/><rect x="3.5" y="13" width="17" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="7" cy="7.5" r="1" fill="currentColor"/><circle cx="7" cy="16.5" r="1" fill="currentColor"/>"#,
 );
 static PHONE: Icon = glyph(
     "phone",
-    r#"<rect x="7" y="2.5" width="10" height="19" rx="2.5" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1"/><path d="M10.5 18.8h3" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+    r#"<rect x="7" y="2.5" width="10" height="19" rx="2.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M10.5 18.8h3" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
 static WIFI: Icon = glyph(
     "wifi",
@@ -110,7 +128,7 @@ static DISK: Icon = glyph(
 );
 static INFO: Icon = glyph(
     "info",
-    r#"<circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M12 11v5.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="7.8" r="1.1" fill="currentColor"/>"#,
+    r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 11v5.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="7.8" r="1.1" fill="currentColor"/>"#,
 );
 static TERM: Icon = glyph(
     "term",
@@ -145,7 +163,7 @@ const TABS: &[Tab] = &[
         label: "General",
         desc: "Defaults for new threads and workspace behavior.",
         group: "Personal",
-        glyph: &GEAR,
+        glyph: &NAV_GEAR,
         keywords: "defaults workspace behavior",
     },
     Tab {
@@ -169,7 +187,7 @@ const TABS: &[Tab] = &[
         label: "Keyboard",
         desc: "Record, unassign, and reset keyboard shortcuts.",
         group: "Personal",
-        glyph: &KEYBOARD,
+        glyph: &COMMAND,
         keywords: "shortcuts keybindings hotkeys",
     },
     Tab {
@@ -201,7 +219,7 @@ const TABS: &[Tab] = &[
         label: "Tools",
         desc: "MCP servers set up once on this machine and offered to the threads you choose.",
         group: "Coding",
-        glyph: &PUZZLE,
+        glyph: &WRENCH,
         keywords: "mcp gateway servers connectors",
     },
     Tab {
@@ -3536,6 +3554,13 @@ static MARK_PI: Icon = Icon {
     view: 800.0,
     body: "<path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"M165.29 165.29H517.36V400H400V517.36H282.65V634.72H165.29V165.29ZM282.65 282.65V400H400V282.65H282.65Z\" clip-rule=\"evenodd\"></path><path fill=\"currentColor\" d=\"M517.36 400H634.72V634.72H517.36V400Z\"></path>",
 };
+/// Antigravity arc-A approximation of the v1 colour
+/// raster: blue left stroke, green right stroke.
+static MARK_ANTIGRAVITY: Icon = Icon {
+    name: "antigravity",
+    view: 24.0,
+    body: "<path d=\"M4.5 19.5 12 4.5\" fill=\"none\" stroke=\"#4285f4\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><path d=\"M12 4.5 19.5 19.5\" fill=\"none\" stroke=\"#34a853\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><path d=\"M8.2 14.5h7.6\" fill=\"none\" stroke=\"#fbbc04\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>",
+};
 
 /// Agent tile (v1 kit AgentTile): app-icon tile, radius
 /// 26%, white/dark gradient approximated flat, hairline
@@ -3572,7 +3597,8 @@ fn agent_tile(name: &str, kind: &str, size: f32, t: Tokens) -> El {
     let inner = if let Some((mark, color)) = mark {
         icon(mark, glyph).color(color)
     } else if kind == "opencode" {
-        // Black square, white slot (v1 raster mark).
+        // Square with slot (v1 raster mark; ink flips
+        // with theme, slot is the tile surface).
         el().size(glyph, glyph).radius(3.0).fill(t.text).child(
             el().size(glyph * 0.34, glyph * 0.62)
                 .fill(if t.dark {
@@ -3583,9 +3609,12 @@ fn agent_tile(name: &str, kind: &str, size: f32, t: Tokens) -> El {
                 .absolute(glyph * 0.48, glyph * 0.19),
         )
     } else if kind == "omp" {
-        label("\u{3c0}", glyph, 700.0, hue(0x007C_3AED))
+        // Ref π is magenta-pink, not violet.
+        label("\u{3c0}", glyph, 700.0, hue(0x00D6_336C))
     } else {
-        label("A", glyph, 700.0, hue(0x0042_85F4))
+        // Antigravity: thin arc-A strokes (blue left,
+        // green right), not a bold letter.
+        icon(&MARK_ANTIGRAVITY, glyph).color(hue(0x0042_85F4))
     };
     el().size(size, size)
         .radius(size * 0.26)
@@ -8851,6 +8880,18 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nav_glyphs_match_ref_marks() {
+        // 62b5248 ref nav: outline gear/command/wrench,
+        // puzzle only for Plugins.
+        let name = |id: &str| TABS.iter().find(|t| t.id == id).map(|t| t.glyph.name);
+        assert_eq!(name("general"), Some("gear-outline"));
+        assert_eq!(name("keyboard"), Some("command"));
+        assert_eq!(name("tools"), Some("wrench"));
+        assert_eq!(name("plugins"), Some("puzzle"));
+        assert_eq!(name("computer"), Some("monitor"));
+    }
 
     #[test]
     fn queue_answers_in_order_decline_last() {
