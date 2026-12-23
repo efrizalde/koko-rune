@@ -179,6 +179,22 @@ impl Tokens {
         self.ink.alpha(a)
     }
 
+    /// v1 `borderLight` hairline (dock left edge, section
+    /// dividers): ink at ~6% light / ~4% dark over the
+    /// content surface, measured off the 62b5248 refs
+    /// (#e4e3dd on #f1f0ea, #1f1f1f on #151515). The outer
+    /// card edge stays `card_edge`, a step darker.
+    pub(crate) fn border_light(self) -> Color {
+        // Opaque, not alpha: the dock divider column sits
+        // over the frame, where an alpha ink would composite
+        // a step too dark.
+        if self.dark {
+            Color::srgb(0x001F_1F1F)
+        } else {
+            Color::srgb(0x00E4_E3DD)
+        }
+    }
+
     /// Glyph ink by its old icon-pack colour value: the
     /// 8e4c057 refs paint chrome/sidebar/composer glyphs
     /// muted ink, not pack colour (brand marks keep their
@@ -4288,6 +4304,19 @@ fn permission_menu(s: &State, t: Tokens) -> El {
     menu.absolute(742.0, 553.0)
 }
 
+/// Content card border widths [top, right, bottom, left].
+/// With the dock open the right edge is the dock's own
+/// `borderLight` divider column (painted in `view`), not
+/// the darker card edge — v1 DockShell `borderLeftWidth:
+/// 0.6, borderColor: t.borderLight` inside one card.
+fn content_border(s: &State) -> [f32; 4] {
+    if s.dock.open && !s.rest.terminal_open && s.rest.panes.len() != 2 {
+        [0.6, 0.0, 0.6, 0.6]
+    } else {
+        [0.6, 0.6, 0.6, 0.6]
+    }
+}
+
 /// Empty-thread content + composer. Connection phases
 /// replace/overlay it per the v1 shell.
 fn content(s: &State, t: Tokens) -> El {
@@ -4299,7 +4328,7 @@ fn content(s: &State, t: Tokens) -> El {
                 .h_full()
                 .fill(t.content)
                 .corners([0.0, 12.0, 12.0, 0.0])
-                .border(0.6, t.card_edge)
+                .border_sides(content_border(s), t.card_edge)
                 .child(connecting(s, t));
         }
         daemon::Conn::Unavailable { reason } => {
@@ -4309,7 +4338,7 @@ fn content(s: &State, t: Tokens) -> El {
                 .h_full()
                 .fill(t.content)
                 .corners([0.0, 12.0, 12.0, 0.0])
-                .border(0.6, t.card_edge)
+                .border_sides(content_border(s), t.card_edge)
                 .child(unavailable(t, reason));
         }
         daemon::Conn::NeedsPairing => {
@@ -4319,7 +4348,7 @@ fn content(s: &State, t: Tokens) -> El {
                 .h_full()
                 .fill(t.content)
                 .corners([0.0, 12.0, 12.0, 0.0])
-                .border(0.6, t.card_edge)
+                .border_sides(content_border(s), t.card_edge)
                 .child(unavailable(t, "This device is not paired with the daemon."));
         }
         daemon::Conn::Connected | daemon::Conn::Reconnecting { .. } => {}
@@ -4335,7 +4364,7 @@ fn content(s: &State, t: Tokens) -> El {
             .pb(18.0)
             .fill(t.content)
             .corners([0.0, 12.0, 12.0, 0.0])
-            .border(0.6, t.card_edge)
+            .border_sides(content_border(s), t.card_edge)
             .child(
                 label(
                     "Send a message to start the conversation.",
@@ -4359,7 +4388,7 @@ fn content(s: &State, t: Tokens) -> El {
             .min_h(0.0)
             .fill(t.content)
             .corners([0.0, 12.0, 12.0, 0.0])
-            .border(0.6, t.card_edge)
+            .border_sides(content_border(s), t.card_edge)
             .child(transcript::view(s, t));
         return body;
     }
@@ -4375,7 +4404,7 @@ fn content(s: &State, t: Tokens) -> El {
         .pb(18.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
-        .border(0.6, t.card_edge);
+        .border_sides(content_border(s), t.card_edge);
     if s.new_chat {
         body = body
             .child(el().grow(0.59))
@@ -5691,6 +5720,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         if s.rest.terminal_open {
             card = card.child(rest::terminal_view(s, t));
         } else if s.dock.open {
+            if s.rest.panes.len() != 2 {
+                // The dock's left hairline as its own column
+                // so it lands on the content card's old right
+                // border pixel (v1 borderLight, not card edge).
+                card = card.child(el().key("dock-divider").w(1.0).fill(t.border_light()));
+            }
             card = card.child(dock::view(&s.dock, &s.features.follow, t));
         }
     }
