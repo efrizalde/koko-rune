@@ -17,12 +17,16 @@ use rune::{Color, El, Icon, ScrollSpec, Span, col, el, icon, rich, row, text};
 
 use crate::{State, Tokens, font, glyph, hue, label};
 
-// Footer glyphs are filled/chunky in v1 (rich-bottom refs:
-// solid blue retry/copy, pink bookmark/pin at 11px ink), not
-// thin outlines.
+// Footer glyphs measured off the rich-bottom refs: blue
+// retry, slate/blue copy docs, green fork nodes, pink
+// bookmark outline, saturated diagonal pin, ~11px ink.
 static COPY: Icon = glyph(
     "copy",
-    r#"<path fill="currentColor" fill-rule="evenodd" d="M8 3h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm0 4v7h7V7H8Z"/><path d="M4 16V6a2 2 0 0 1 2-2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+    r#"<rect x="8.5" y="8.5" width="11" height="11" rx="2" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+);
+static PIN_DIAG: Icon = glyph(
+    "pin-diag",
+    r#"<path d="M15.5 2.5 21.5 8.5l-2.8 1.2-4.6 4.6-3.4.4-.4-3.4 4.6-4.6Z" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m10.3 14.7-5.8 5.8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#,
 );
 static FORK: Icon = glyph(
     "fork",
@@ -40,7 +44,7 @@ static REGEN: Icon = glyph(
 );
 static BOOKMARK: Icon = glyph(
     "bookmark",
-    r#"<path d="M6 3h12v18l-6-4.4L6 21Z" fill="currentColor" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
+    r#"<path d="M5 3.5h14V21l-7-4.6L5 21Z" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
 static WRENCH: Icon = glyph(
     "wrench",
@@ -400,7 +404,7 @@ fn parse_inline(src: &str, t: Tokens) -> (String, Vec<Span>, Vec<(usize, usize)>
             match kind {
                 0 => spans.push(Span::new(start, end).weight(700.0)),
                 1 => strikes.push((start, end)),
-                2 => spans.push(Span::new(start, end).mono().size(13.0).bg(t.code_bg, 4.0)),
+                2 => spans.push(Span::new(start, end).mono().size(13.5).bg(t.code_bg, 5.0)),
                 _ => spans.push(Span::new(start, end).italic()),
             }
             i = after + rel + marker.len();
@@ -643,17 +647,17 @@ fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
     let mut row = row()
         .key(key.to_owned())
         .h(20.0)
-        .pt(1.0)
+        .pt(2.0)
         .items_center()
         .gap(18.0)
         .child(icon(&RETRY, 13.0).color(t.pack(0x0070_B8F3)));
     if kind == FooterKind::Last {
         row = row.child(icon(&REGEN, 13.0).color(t.pack(0x0070_B8F3)));
     }
-    row.child(icon(&COPY, 13.0).color(t.pack(0x0083_BEEE)))
-        .child(icon(&FORK, 13.0).color(t.pack(0x00FC_A3C1)))
+    row.child(icon(&COPY, 13.0).color(t.pack(0x0070_B8F3)))
+        .child(icon(&FORK, 13.0).color(t.pack(0x007F_D7A0)))
         .child(icon(&BOOKMARK, 13.0).color(t.pack(0x00FC_A3C1)))
-        .child(icon(&crate::PIN, 13.0).color(t.pack(0x00F4_B4C9)))
+        .child(icon(&PIN_DIAG, 13.0).color(t.pack(0x00FC_7E92)))
         .child(label(at, 12.5, 400.0, t.dim(0.58)))
 }
 
@@ -920,7 +924,7 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
                     .max_w(560.0)
                     .min_h(37.0)
                     .items_center()
-                    .px(14.0)
+                    .px(13.0)
                     .py(8.0)
                     .radius(14.0)
                     .fill(t.bubble)
@@ -985,14 +989,14 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens) -> El {
     col_el
 }
 
-/// Prompt-rail ticks left of the column (v1 minimap dashes).
+/// Prompt-rail ticks left of the column (v1 minimap dashes:
+/// 1px tall, widths 7/11/16/11/7, active full ink, rest 0.6).
 fn prompt_rail(t: Tokens) -> El {
-    let mut rail = col().key("prompt-rail").gap(12.0);
-    for i in 0..5 {
+    let mut rail = col().key("prompt-rail").gap(13.0);
+    for (i, w) in [7.0, 11.0, 16.0, 11.0, 7.0].into_iter().enumerate() {
         rail = rail.child(
-            el().size(if i == 2 { 16.0 } else { 9.0 }, 2.0)
-                .radius(1.0)
-                .fill(t.dim(if i == 2 { 0.68 } else { 0.35 })),
+            el().size(w, 1.0)
+                .fill(t.dim(if i == 2 { 1.0 } else { 0.6 })),
         );
     }
     rail.absolute(21.0, 300.0)
