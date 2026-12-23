@@ -327,6 +327,12 @@ pub enum Event {
     Info {
         /// Daemon machine hostname (may be empty).
         hostname: String,
+        /// `daemon.info.features` (ACP gate etc.).
+        features: Vec<String>,
+        /// `daemon.info.environment_id` (pairing link).
+        environment_id: String,
+        /// `daemon.info.scopes` (access_write gate).
+        scopes: Vec<String>,
     },
     /// Project/thread lists loaded or refreshed.
     Lists(Box<Lists>),
@@ -731,7 +737,7 @@ fn usable_authority(ws_url: &str) -> bool {
 
 /// Normalizes a daemon address to a `/ws` WebSocket URL:
 /// http→ws, https→wss, default port for bare hosts, `/ws` suffix.
-fn normalize_ws_url(raw: &str) -> String {
+pub(crate) fn normalize_ws_url(raw: &str) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
         return String::new();
@@ -2946,6 +2952,27 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
     }
     client.post(Event::Info {
         hostname: str_field(&info, "hostname").to_owned(),
+        features: info
+            .get("features")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        environment_id: str_field(&info, "environment_id").to_owned(),
+        scopes: info
+            .get("scopes")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
     })?;
     let lists = client.fetch_lists()?;
     client.last_seq = lists.head_seq;
@@ -4213,7 +4240,7 @@ mod tests {
                 .expect("client event within 10s")
         };
         assert!(matches!(next(&handle), Event::Conn(Conn::Connecting)));
-        assert!(matches!(next(&handle), Event::Info { hostname } if hostname == "fake"));
+        assert!(matches!(next(&handle), Event::Info { hostname, .. } if hostname == "fake"));
         let Event::Lists(lists) = next(&handle) else {
             assert!(matches!(next(&handle), Event::Lists(_)), "expected lists");
             return;
