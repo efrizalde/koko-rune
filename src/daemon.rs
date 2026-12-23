@@ -433,6 +433,12 @@ pub enum Event {
     /// `usage.limits.changed`: re-ask pooled limits cached
     /// while the Limits tab is open (v1 UsagePage effect).
     LimitsChanged,
+    /// A queue/hold-relevant thread event arrived; the
+    /// open thread's queue re-reads (v1 onThreadEvent).
+    QueueChanged {
+        /// Thread whose queue may have changed.
+        thread_id: String,
+    },
     /// `tasks.items.list` settled (bootstrap or retry):
     /// rows replace, or the failure line (v1 LoadFailure /
     /// problem line; prior rows stay on a refresh failure).
@@ -1707,6 +1713,23 @@ impl Client<'_> {
                         thread_id: thread_id.to_owned(),
                     })?;
                 }
+                if matches!(
+                    kind.as_str(),
+                    "message_queued"
+                        | "message_removed"
+                        | "message_queue_updated"
+                        | "message_queue_moved"
+                        | "message_queue_merged"
+                        | "turn_completed"
+                        | "turn_failed"
+                        | "turn_started"
+                        | "turn_resumed"
+                ) && let Some(thread_id) = event.get("thread_id").and_then(Value::as_str)
+                {
+                    self.post(Event::QueueChanged {
+                        thread_id: thread_id.to_owned(),
+                    })?;
+                }
             }
             "notes.changed" => {
                 self.post(Event::NotesChanged)?;
@@ -2291,6 +2314,28 @@ impl Client<'_> {
                             Ok(Ok(result))
                         }
                     }
+                    other => other,
+                }
+            }
+            Call::QueueSteer {
+                thread_id,
+                id,
+                message,
+            } => {
+                // Leaves the queue first, so the turn's end
+                // cannot deliver it too (v1 steerQueued).
+                let removed =
+                    self.call_rpc("queue.remove", json!({ "thread_id": thread_id, "id": id }));
+                match removed {
+                    Ok(Ok(_)) => self.call_rpc(
+                        "threads.steer",
+                        json!({
+                            "thread_id": thread_id,
+                            "id": id,
+                            "message": serde_json::from_str::<Value>(message)
+                                .unwrap_or_else(|_| json!({ "parts": [] })),
+                        }),
+                    ),
                     other => other,
                 }
             }

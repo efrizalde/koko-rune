@@ -674,6 +674,8 @@ pub struct ProviderLimits {
     pub plan: Option<String>,
     /// Why the last live read left values as they were.
     pub stale: Option<String>,
+    /// Reading source (`stored` = last daemon run, stale).
+    pub source: Option<String>,
     /// Throttled: next read may run at (ISO).
     pub retry_at: Option<String>,
     /// Per-account instance; unset on the global default.
@@ -795,6 +797,7 @@ fn parse_provider_limits(value: &Value) -> Option<ProviderLimits> {
         updated_at: opt_str(value, "updated_at"),
         plan: opt_str(value, "plan"),
         stale: opt_str(value, "stale"),
+        source: opt_str(value, "source"),
         retry_at: opt_str(value, "retry_at"),
         instance: opt_str(value, "instance"),
         account_key: opt_str(value, "account_key"),
@@ -1213,6 +1216,212 @@ pub fn limit_usage_label(window: &LimitWindow, now_unix: i64) -> String {
     }
 }
 
+/// Which half of a rail ring a window paints (v1 593bf23):
+/// 5h above the logo, Weekly below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailHalf {
+    /// Top arc (5h, 40% of the drawable circumference).
+    Top,
+    /// Bottom arc (Weekly, 60%).
+    Bottom,
+}
+
+/// One rail-ring window: half, spoken label, tightest used.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RailWindow {
+    /// Arc half; `None` = one full ring (other quotas).
+    pub half: Option<RailHalf>,
+    /// "5h" / "Weekly" / "" for the full ring.
+    pub label: &'static str,
+    /// Tightest valid used percent in the group.
+    pub used: Option<f64>,
+}
+
+/// Window-only label (v1 `windowLabel`): reported duration
+/// first (300m reads 5h, a week reads Weekly), then the
+/// name forms; bare primary/secondary/session keep their
+/// name, so they never join a rail half without a length.
+pub fn window_label(window: &LimitWindow) -> String {
+    if let Some(label) = window_duration(window.window_minutes) {
+        return label;
+    }
+    let name = window.name.trim();
+    let lower = name.to_lowercase();
+    if ["primary", "secondary", "session", "current session"].contains(&lower.as_str()) {
+        return name.to_owned();
+    }
+    if PRIMARY_SESSION.contains(&lower.as_str()) {
+        return "5h".to_owned();
+    }
+    if PRIMARY_WEEKLY.contains(&lower.as_str()) || model_weekly_name(name).is_some() {
+        return "Weekly".to_owned();
+    }
+    if let Some(cut) = name.rfind(" \u{b7} ") {
+        return window_label(&LimitWindow {
+            name: name[cut + 4..].to_owned(),
+            used_percent: f64::NAN,
+            window_minutes: None,
+            resets_at: None,
+            resets_text: None,
+        });
+    }
+    // Machine ids naming a window (v1 splitWindow).
+    let machine = (name.contains('_') || name.contains('-'))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        || (name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            && name.chars().any(|c| c.is_ascii_uppercase())
+            && name.chars().all(|c| c.is_ascii_alphanumeric()));
+    if machine {
+        let mut spaced = String::new();
+        for c in name.chars() {
+            if c.is_ascii_uppercase() && !spaced.is_empty() {
+                spaced.push(' ');
+            }
+            spaced.push(if c == '_' || c == '-' { ' ' } else { c });
+        }
+        let words: Vec<String> = spaced.split_whitespace().map(str::to_lowercase).collect();
+        let joined = words.join(" ");
+        for (forms, word) in [
+            (vec!["five hour", "5 hour", "session"], "session"),
+            (vec!["seven day", "7 day", "weekly", "week"], "weekly"),
+            (vec!["monthly", "month"], "monthly"),
+        ] {
+            if forms.iter().any(|f| {
+                joined
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(f.split_whitespace().count())
+                    .any(|w| w.join(" ") == *f)
+            }) {
+                return match word {
+                    "session" if !words.iter().any(|w| w == "session") => "5h".into(),
+                    "session" => "Session".into(),
+                    "weekly" => "Weekly".into(),
+                    _ => "Monthly".into(),
+                };
+            }
+        }
+        return title_words(&joined);
+    }
+    if name.is_empty() {
+        "Usage limit".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Tightest (closest to running out) valid used percent
+/// (v1 `bindingLimit`).
+pub fn binding_used(limits: &[LimitWindow], now_unix: i64) -> Option<f64> {
+    limits
+        .iter()
+        .filter_map(|w| limit_used(w, now_unix))
+        .reduce(f64::max)
+}
+
+/// Rail windows for one entry (v1 `railWindows`, 593bf23):
+/// split 5h/Weekly when either exists, else one full ring
+/// for other quotas.
+pub fn rail_windows(entry: &ProviderLimits, now_unix: i64) -> Vec<RailWindow> {
+    let session: Vec<LimitWindow> = entry
+        .limits
+        .iter()
+        .filter(|w| window_label(w) == "5h")
+        .cloned()
+        .collect();
+    let weekly: Vec<LimitWindow> = entry
+        .limits
+        .iter()
+        .filter(|w| window_label(w) == "Weekly")
+        .cloned()
+        .collect();
+    if session.is_empty() && weekly.is_empty() {
+        return vec![RailWindow {
+            half: None,
+            label: "",
+            used: binding_used(&entry.limits, now_unix),
+        }];
+    }
+    vec![
+        RailWindow {
+            half: Some(RailHalf::Top),
+            label: "5h",
+            used: binding_used(&session, now_unix),
+        },
+        RailWindow {
+            half: Some(RailHalf::Bottom),
+            label: "Weekly",
+            used: binding_used(&weekly, now_unix),
+        },
+    ]
+}
+
+/// Values possibly out of date (v1 `limitsStale`): a stale
+/// reason, stored from the last run, no/old timestamp
+/// (>10 min). Stale rings dim, never hide.
+pub fn limits_stale(entry: &ProviderLimits, now_unix: i64) -> bool {
+    if entry.stale.is_some() || entry.source.as_deref() == Some("stored") {
+        return true;
+    }
+    match entry.updated_at.as_deref().and_then(parse_iso_unix) {
+        Some(at) => now_unix - at > 600,
+        None => true,
+    }
+}
+
+/// "38 percent used, 62 percent left" (v1
+/// `limitScreenReaderText`).
+pub fn limit_screen_reader_text(used: f64) -> String {
+    #[expect(clippy::cast_possible_truncation, reason = "percent 0..=100")]
+    let rounded = used.clamp(0.0, 100.0).round() as i64;
+    format!("{rounded} percent used, {} percent left", 100 - rounded)
+}
+
+/// SVG path for one ring arc (v1 `ringArc` at 2986c5c):
+/// 24 box, radius 10.25, stroke 2. A half leaves room for
+/// round caps + a gap each side and splits the drawable
+/// circumference 40% (5h, centred at top) / 60% (Weekly,
+/// centred at bottom); weekly fills past 180 degrees take
+/// the large-arc flag. Full ring starts at 12 o'clock.
+pub fn ring_arc_path(half: Option<RailHalf>, fraction: f64) -> String {
+    let f = fraction.clamp(0.0, 1.0);
+    let (size, radius, stroke) = (24.0_f64, 10.25_f64, 2.0_f64);
+    let c = size / 2.0;
+    let point = |a: f64| format!("{:.3} {:.3}", c + radius * a.sin(), c - radius * a.cos());
+    match half {
+        Some(half) => {
+            let available = 2.0 * std::f64::consts::PI - 4.0 * stroke / radius;
+            let span = available * if half == RailHalf::Top { 0.4 } else { 0.6 };
+            let start = (if half == RailHalf::Top {
+                0.0
+            } else {
+                std::f64::consts::PI
+            }) - span / 2.0;
+            let sweep = f * span;
+            format!(
+                "M {} A {radius} {radius} 0 {} 1 {}",
+                point(start),
+                u8::from(sweep > std::f64::consts::PI),
+                point(start + sweep)
+            )
+        }
+        None if f >= 0.9999 => format!(
+            "M {} A {radius} {radius} 0 1 1 {} A {radius} {radius} 0 1 1 {}",
+            point(0.0),
+            point(std::f64::consts::PI),
+            point(0.0)
+        ),
+        None => format!(
+            "M {} A {radius} {radius} 0 {} 1 {}",
+            point(0.0),
+            u8::from(f > 0.5),
+            point(f * 2.0 * std::f64::consts::PI)
+        ),
+    }
+}
+
 /// Which share a limit bar fills by (v1 LimitFillMode;
 /// desktop default Remaining).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1425,6 +1634,229 @@ pub fn stale_caption(entry: &ProviderLimits, now_unix: i64) -> Option<String> {
     })
 }
 
+// ---------------------------------------------------------------- queued follow-ups
+//
+// v1 composer tray queued section (ComposerTray.tsx at
+// 141fec4, incl. 8f381e6 Steer at rest): `queue.list`
+// rows for the open thread, hold from `holds`, blocked
+// reasons from `blocked`. Subagent/task/helper tray
+// sections are pre-existing owed surfaces, not this lane.
+
+/// One queued follow-up (v1 `QueuedMessage`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedItem {
+    /// Message id.
+    pub id: String,
+    /// Owning thread.
+    pub thread_id: String,
+    /// `UserMessage` JSON, verbatim for steer/update.
+    pub message: String,
+    /// Paused on its own (dispatch skips it).
+    pub paused: bool,
+    /// Held reason from `queue.list` `blocked`.
+    pub blocked_reason: Option<String>,
+}
+
+/// Whole-queue pause (v1 `QueueHold`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueHold {
+    /// Turn whose settlement paused the queue.
+    pub turn_id: String,
+    /// stopped / failed / usage_limit.
+    pub reason: String,
+}
+
+/// Agents whose running turn accepts steering (v1
+/// `STEERABLE`); others only queue.
+pub fn can_steer(kind: &str) -> bool {
+    matches!(
+        kind,
+        "claude-code" | "codex" | "cursor" | "pi" | "omp" | "antigravity"
+    )
+}
+
+/// "3 queued" / "3 queued \u{b7} 1 paused" / "3 queued
+/// \u{b7} paused" (v1 `queuedSummary`).
+pub fn queued_summary(count: usize, paused: usize, hold: Option<&QueueHold>) -> String {
+    if count > 0 && (hold.is_some() || paused >= count) {
+        format!("{count} queued \u{b7} paused")
+    } else if paused > 0 {
+        format!("{count} queued \u{b7} {paused} paused")
+    } else {
+        format!("{count} queued")
+    }
+}
+
+/// Short hold label (v1 `queueHoldLabel`).
+pub fn queue_hold_label(reason: &str) -> &'static str {
+    match reason {
+        "stopped" => "Paused \u{b7} turn stopped",
+        "failed" => "Paused \u{b7} turn failed",
+        "usage_limit" => "Paused \u{b7} usage limit",
+        _ => "Paused",
+    }
+}
+
+/// Row preview (v1 `queuedPreview`, prompt arm): words,
+/// else part labels, else Image/N images, else the
+/// generic line. Returns (text, image_count, images_only).
+/// Structured update/result messages paint their text
+/// parts here; the structured summary is owed.
+pub fn queued_preview(message_json: &str) -> (String, usize, bool) {
+    let value: Value = serde_json::from_str(message_json).unwrap_or(Value::Null);
+    let parts = value
+        .get("parts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut images = 0_usize;
+    let mut words: Vec<&str> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    for part in &parts {
+        match part.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" => {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    words.push(text);
+                }
+            }
+            "image" => images += 1,
+            "attachment" => {
+                let media = part.get("media_type").and_then(Value::as_str).unwrap_or("");
+                if media.starts_with("image/") {
+                    images += 1;
+                } else if let Some(name) = part.get("name").and_then(Value::as_str) {
+                    labels.push(name.to_owned());
+                }
+            }
+            "file_mention" => {
+                if let Some(path) = part.get("path").and_then(Value::as_str) {
+                    labels.push(format!("@{path}"));
+                }
+            }
+            "skill" => {
+                if let Some(name) = part.get("name").and_then(Value::as_str) {
+                    labels.push(format!("${name}"));
+                }
+            }
+            "mention" => {
+                if let Some(name) = part
+                    .get("display_name")
+                    .or_else(|| part.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    labels.push(format!("@{name}"));
+                }
+            }
+            "thread_reference" => {
+                if let Some(title) = part.get("title").and_then(Value::as_str) {
+                    labels.push(format!("@{title}"));
+                }
+            }
+            "pull_request_reference" => {
+                let number = part.get("number").and_then(Value::as_u64).unwrap_or(0);
+                let title = part.get("title").and_then(Value::as_str).unwrap_or("");
+                labels.push(format!("#{number} {title}"));
+            }
+            _ => {}
+        }
+    }
+    let text = words.join(" ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !text.is_empty() {
+        return (text, images, false);
+    }
+    if !labels.is_empty() {
+        return (labels.join(" "), images, false);
+    }
+    if images > 0 {
+        return (
+            if images == 1 {
+                "Image".to_owned()
+            } else {
+                format!("{images} images")
+            },
+            images,
+            true,
+        );
+    }
+    ("Queued follow-up".to_owned(), 0, false)
+}
+
+/// Plain text of a queued message when it is text-only
+/// (the editable shape here); `None` otherwise.
+pub fn queued_text(message_json: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(message_json).ok()?;
+    let parts = value.get("parts")?.as_array()?;
+    if parts
+        .iter()
+        .any(|p| p.get("type").and_then(Value::as_str) != Some("text"))
+    {
+        return None;
+    }
+    Some(
+        parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// Parses `queue.list` for one thread: (rows, hold).
+pub fn parse_queue(value: &Value, thread_id: &str) -> (Vec<QueuedItem>, Option<QueueHold>) {
+    let blocked: Vec<(String, String)> = value
+        .get("blocked")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some((
+                        opt_str(row, "message_id")?,
+                        opt_str(row, "reason").unwrap_or_default(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let rows = value
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| opt_str(row, "thread_id").as_deref() == Some(thread_id))
+                .filter_map(|row| {
+                    let id = opt_str(row, "id")?;
+                    Some(QueuedItem {
+                        blocked_reason: blocked
+                            .iter()
+                            .find(|(mid, _)| *mid == id)
+                            .map(|(_, reason)| reason.clone()),
+                        id,
+                        thread_id: thread_id.to_owned(),
+                        message: row
+                            .get("message")
+                            .map_or_else(|| "{}".to_owned(), Value::to_string),
+                        paused: row.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let hold = value
+        .get("holds")
+        .and_then(Value::as_array)
+        .and_then(|holds| {
+            holds
+                .iter()
+                .find(|h| opt_str(h, "thread_id").as_deref() == Some(thread_id))
+        })
+        .map(|h| QueueHold {
+            turn_id: opt_str(h, "turn_id").unwrap_or_default(),
+            reason: opt_str(h, "reason").unwrap_or_default(),
+        });
+    (rows, hold)
+}
+
 // ---------------------------------------------------------------- wire calls
 
 /// One lane-C daemon call. Settled via
@@ -1479,6 +1911,72 @@ pub enum Call {
     Limits {
         /// Re-read every provider now (v1 Refresh).
         refresh: bool,
+    },
+    /// `queue.list {thread_id}` for the open thread.
+    QueueList {
+        /// Thread whose queue loads.
+        thread_id: String,
+    },
+    /// `queue.remove {thread_id, id}`.
+    QueueRemove {
+        /// Owning thread.
+        thread_id: String,
+        /// Queued message id.
+        id: String,
+    },
+    /// `queue.move {thread_id, id, anchor_id}`.
+    QueueMove {
+        /// Owning thread.
+        thread_id: String,
+        /// Queued message id.
+        id: String,
+        /// Neighbor it crosses.
+        anchor_id: String,
+    },
+    /// `queue.merge {thread_id, id, into_id}`.
+    QueueMerge {
+        /// Owning thread.
+        thread_id: String,
+        /// Queued message id.
+        id: String,
+        /// Previous follow-up it folds into.
+        into_id: String,
+    },
+    /// `queue.set_paused {thread_id, id, paused}`.
+    QueueSetPaused {
+        /// Owning thread.
+        thread_id: String,
+        /// Queued message id.
+        id: String,
+        /// New paused state.
+        paused: bool,
+    },
+    /// `queue.resume {thread_id, turn_id}`.
+    QueueResume {
+        /// Owning thread.
+        thread_id: String,
+        /// Hold acknowledgement key.
+        turn_id: String,
+    },
+    /// `queue.update` one edited follow-up in place.
+    QueueUpdate {
+        /// Owning thread.
+        thread_id: String,
+        /// Queued message id.
+        id: String,
+        /// Replacement `UserMessage` JSON.
+        message: String,
+    },
+    /// Steer one queued follow-up now: `queue.remove`
+    /// then `threads.steer`, sequenced by the client
+    /// (v1 `steerQueued`).
+    QueueSteer {
+        /// Owning thread.
+        thread_id: String,
+        /// Queued message id.
+        id: String,
+        /// `UserMessage` JSON to steer with.
+        message: String,
     },
     /// Migrate: `threads.create` in the target project
     /// seeded with the conversation, then optionally
@@ -1572,6 +2070,54 @@ impl Call {
                     obj.insert("refresh".into(), json!(true));
                 }
                 ("usage.limits", params)
+            }
+            Self::QueueList { thread_id } => ("queue.list", json!({ "thread_id": thread_id })),
+            Self::QueueRemove { thread_id, id } => {
+                ("queue.remove", json!({ "thread_id": thread_id, "id": id }))
+            }
+            Self::QueueMove {
+                thread_id,
+                id,
+                anchor_id,
+            } => (
+                "queue.move",
+                json!({ "thread_id": thread_id, "id": id, "anchor_id": anchor_id }),
+            ),
+            Self::QueueMerge {
+                thread_id,
+                id,
+                into_id,
+            } => (
+                "queue.merge",
+                json!({ "thread_id": thread_id, "id": id, "into_id": into_id }),
+            ),
+            Self::QueueSetPaused {
+                thread_id,
+                id,
+                paused,
+            } => (
+                "queue.set_paused",
+                json!({ "thread_id": thread_id, "id": id, "paused": paused }),
+            ),
+            Self::QueueResume { thread_id, turn_id } => (
+                "queue.resume",
+                json!({ "thread_id": thread_id, "turn_id": turn_id }),
+            ),
+            Self::QueueUpdate {
+                thread_id,
+                id,
+                message,
+            } => (
+                "queue.update",
+                json!({
+                    "id": id,
+                    "thread_id": thread_id,
+                    "message": serde_json::from_str::<Value>(message)
+                        .unwrap_or_else(|_| json!({ "parts": [] })),
+                }),
+            ),
+            Self::QueueSteer { thread_id, id, .. } => {
+                ("queue.remove", json!({ "thread_id": thread_id, "id": id }))
             }
             Self::Migrate { .. } => ("threads.create", self.migrate_create_params()),
             Self::PullDetail { target } => {
@@ -1683,6 +2229,27 @@ pub struct Features {
     pub migrate_busy: Option<String>,
     /// Migrate error line.
     pub migrate_error: Option<String>,
+    /// Queued follow-ups of `queued_thread`.
+    pub queued: Vec<QueuedItem>,
+    /// Thread `queued` belongs to.
+    pub queued_thread: String,
+    /// Whole-queue hold, when the daemon reports one.
+    pub queued_hold: Option<QueueHold>,
+    /// Queue fetch requested for the open thread.
+    pub queue_requested: bool,
+    /// Last queue action failure, named above the tray.
+    pub queue_error: Option<String>,
+    /// Reader's tray open choice; `None` = v1 default
+    /// (open while <= 7 rows).
+    pub tray_open: Option<bool>,
+    /// Hovered queued row (actions reveal).
+    pub queue_hover: Option<String>,
+    /// Keyboard-focused queued row (actions reveal).
+    pub queue_focus: Option<String>,
+    /// Queued follow-up being edited in the composer.
+    pub queued_editing: Option<String>,
+    /// Daemon carries `queue.pause.v1`.
+    pub queue_pause_supported: bool,
     /// Pull-follow poller (records + schedule).
     pub follow: crate::pull_follow::Follow,
     /// Queued calls for poll to drain.
@@ -1718,6 +2285,16 @@ impl Default for Features {
             migrate_archive: true,
             migrate_busy: None,
             migrate_error: None,
+            queued: Vec::new(),
+            queued_thread: String::new(),
+            queued_hold: None,
+            queue_requested: false,
+            queue_error: None,
+            tray_open: None,
+            queue_hover: None,
+            queue_focus: None,
+            queued_editing: None,
+            queue_pause_supported: false,
             follow: crate::pull_follow::Follow::default(),
             outbox: Vec::new(),
         }
@@ -1878,6 +2455,55 @@ impl Features {
             (Call::Limits { .. }, Err(reason)) => {
                 self.limits_loading = false;
                 self.limits_error = Some(format!("Couldn't load limits. {reason}"));
+                None
+            }
+            (Call::QueueList { thread_id }, Ok(value)) => {
+                if *thread_id == self.queued_thread {
+                    let (rows, hold) = parse_queue(&value, thread_id);
+                    self.queued = rows;
+                    self.queued_hold = hold;
+                }
+                None
+            }
+            (Call::QueueList { .. }, Err(_)) => {
+                // Older daemons have no queue (v1 loadQueue
+                // catch): rows stay as painted, no error line.
+                None
+            }
+            (
+                Call::QueueRemove { .. }
+                | Call::QueueMove { .. }
+                | Call::QueueMerge { .. }
+                | Call::QueueSetPaused { .. }
+                | Call::QueueResume { .. }
+                | Call::QueueUpdate { .. }
+                | Call::QueueSteer { .. },
+                Ok(_),
+            ) => {
+                self.queue_error = None;
+                // Re-read either way: the tray shows the
+                // daemon's truth, never the optimistic guess.
+                self.queue_requested = false;
+                None
+            }
+            (Call::QueueSteer { .. }, Err(reason)) => {
+                self.queue_error = Some(format!(
+                    "Couldn\u{2019}t steer with this follow-up. If the turn just ended it was already sent; otherwise try again. {reason}"
+                ));
+                self.queue_requested = false;
+                None
+            }
+            (
+                Call::QueueRemove { .. }
+                | Call::QueueMove { .. }
+                | Call::QueueMerge { .. }
+                | Call::QueueSetPaused { .. }
+                | Call::QueueResume { .. }
+                | Call::QueueUpdate { .. },
+                Err(reason),
+            ) => {
+                self.queue_error = Some(format!("Queue update failed. {reason}"));
+                self.queue_requested = false;
                 None
             }
             (Call::Migrate { .. }, Ok(value)) => {
@@ -2050,6 +2676,131 @@ mod tests {
             last.state,
             AsideState::Answered { running: true, .. }
         ));
+    }
+
+    #[test]
+    fn queue_parse_preview_summary_and_steer_gate() {
+        let value = json!({
+            "messages": [
+                { "id": "a", "thread_id": "t1", "message": { "parts": [
+                    { "type": "text", "text": "first  follow-up" } ] } },
+                { "id": "b", "thread_id": "t1", "paused": true, "message": { "parts": [
+                    { "type": "image", "media_type": "image/png", "data": "x" } ] } },
+                { "id": "c", "thread_id": "other", "message": { "parts": [] } },
+            ],
+            "blocked": [{ "message_id": "a", "reason": "model cannot see images" }],
+            "holds": [{ "thread_id": "t1", "turn_id": "turn9", "reason": "stopped" }],
+        });
+        let (rows, hold) = parse_queue(&value, "t1");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].blocked_reason.as_deref(),
+            Some("model cannot see images")
+        );
+        assert!(rows[1].paused);
+        assert_eq!(hold.as_ref().map(|h| h.turn_id.as_str()), Some("turn9"));
+        assert_eq!(queue_hold_label("stopped"), "Paused \u{b7} turn stopped");
+        assert_eq!(
+            queued_preview(&rows[0].message),
+            ("first follow-up".to_owned(), 0, false)
+        );
+        assert_eq!(
+            queued_preview(&rows[1].message),
+            ("Image".to_owned(), 1, true)
+        );
+        assert_eq!(
+            queued_text(&rows[0].message).as_deref(),
+            Some("first  follow-up")
+        );
+        assert_eq!(queued_text(&rows[1].message), None);
+        assert_eq!(queued_summary(3, 0, None), "3 queued");
+        assert_eq!(queued_summary(3, 1, None), "3 queued \u{b7} 1 paused");
+        assert_eq!(queued_summary(3, 3, None), "3 queued \u{b7} paused");
+        assert_eq!(
+            queued_summary(2, 0, hold.as_ref()),
+            "2 queued \u{b7} paused"
+        );
+        assert!(can_steer("claude-code"));
+        assert!(!can_steer("opencode"));
+        assert!(!can_steer("grok-build"));
+        // Wire shapes (v1 store.ts).
+        let (method, params) = Call::QueueMove {
+            thread_id: "t1".into(),
+            id: "b".into(),
+            anchor_id: "a".into(),
+        }
+        .rpc();
+        assert_eq!(method, "queue.move");
+        assert_eq!(params["anchor_id"], "a");
+        let (method, _) = Call::QueueSteer {
+            thread_id: "t1".into(),
+            id: "a".into(),
+            message: "{}".into(),
+        }
+        .rpc();
+        assert_eq!(method, "queue.remove", "steer leaves queue first");
+    }
+
+    #[test]
+    fn rail_windows_split_5h_weekly_and_ring_arcs() {
+        let now = 1_800_000_000;
+        let win = |name: &str, used: f64, minutes: Option<i64>| LimitWindow {
+            name: name.into(),
+            used_percent: used,
+            window_minutes: minutes,
+            resets_at: None,
+            resets_text: None,
+        };
+        let entry = ProviderLimits {
+            provider: "claude-code".into(),
+            limits: vec![
+                win("five_hour", 30.0, Some(300)),
+                win("Opus this week", 80.0, None),
+                win("seven_day", 55.0, Some(10_080)),
+                win("monthly", 99.0, Some(43_200)),
+            ],
+            updated_at: Some("2026-12-23T00:00:00Z".into()),
+            plan: None,
+            stale: None,
+            source: None,
+            retry_at: None,
+            instance: None,
+            account_key: None,
+            machine_name: None,
+            pooled_from: Vec::new(),
+            reset_credits: None,
+        };
+        let windows = rail_windows(&entry, now);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].label, "5h");
+        assert_eq!(windows[0].used, Some(30.0));
+        // Weekly takes the tightest weekly reading (Opus).
+        assert_eq!(windows[1].label, "Weekly");
+        assert_eq!(windows[1].used, Some(80.0));
+        // Other quotas alone keep one full ring.
+        let other = ProviderLimits {
+            limits: vec![win("monthly", 40.0, Some(43_200))],
+            ..entry
+        };
+        let windows = rail_windows(&other, now);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].half, None);
+        assert_eq!(windows[0].used, Some(40.0));
+        // Bare primary without a length is not a 5h window.
+        assert_eq!(window_label(&win("primary", 1.0, None)), "primary");
+        assert_eq!(window_label(&win("primary", 1.0, Some(300))), "5h");
+        // Arc geometry: 5h track is the shorter top arc,
+        // weekly the longer bottom one; full weekly fill
+        // past 180 degrees uses the large-arc flag.
+        let top = ring_arc_path(Some(RailHalf::Top), 1.0);
+        let bottom = ring_arc_path(Some(RailHalf::Bottom), 1.0);
+        assert!(top.starts_with("M 2.863 7.356"), "{top}");
+        assert!(bottom.contains(" 0 1 1 "), "{bottom}");
+        assert!(ring_arc_path(None, 1.0).matches('A').count() == 2);
+        assert_eq!(
+            limit_screen_reader_text(38.4),
+            "38 percent used, 62 percent left"
+        );
     }
 
     #[test]
