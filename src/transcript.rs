@@ -93,6 +93,11 @@ pub struct ToolCall {
     pub complete: bool,
     /// Settled in error (v1 `is_error`).
     pub is_error: bool,
+    /// The call never returned a result (v1 `result_unknown`,
+    /// ec7d774): the agent exited, the daemon stopped, or the
+    /// turn ended first, so whether it ran is unknown. Painted
+    /// muted with a "Result unknown" mark, never failed red.
+    pub result_unknown: bool,
     /// Daemon call id (v1 `call.id`); empty when unknown.
     pub id: String,
     /// Launching call id (v1 `call.parent_id`); empty = root.
@@ -1116,33 +1121,39 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
             reason = "nesting depth is a handful of levels; f32 paint precision is enough"
         )]
         let indent = 19.0 + depth as f32 * 22.0;
-        let text = if ctx.tense == Tense::Live {
+        // A result-unknown call keeps the plain verb (v1
+        // 2156f0e): never "Failed to …", in either tense.
+        let text = if ctx.tense == Tense::Live || tool.result_unknown {
             member_label(tool)
         } else {
             tool.label.clone()
         };
-        let mut out = out.child(
-            row()
-                .h(24.0)
-                .items_center()
-                .gap(8.0)
-                .pl(indent)
-                .child(tool_icon(tool, ctx.t))
-                .child(
-                    label(
-                        &text,
-                        13.5,
-                        400.0,
-                        if tool.is_error {
-                            ctx.t.red
-                        } else {
-                            ctx.t.dim(0.78)
-                        },
-                    )
-                    .shrink()
-                    .truncate(),
-                ),
-        );
+        let mut line = row()
+            .h(24.0)
+            .items_center()
+            .gap(8.0)
+            .pl(indent)
+            .child(tool_icon(tool, ctx.t))
+            .child(
+                label(
+                    &text,
+                    13.5,
+                    400.0,
+                    if tool.is_error && !tool.result_unknown {
+                        ctx.t.red
+                    } else {
+                        ctx.t.dim(0.78)
+                    },
+                )
+                .shrink()
+                .truncate(),
+            );
+        if tool.result_unknown {
+            // Non-shrinking trailing mark (v1 2156f0e): a long
+            // command truncates, the mark never ellipsizes away.
+            line = line.child(label("Result unknown", 12.0, 400.0, ctx.t.dim(0.68)));
+        }
+        let mut out = out.child(line);
         if let Some(diff) = &tool.diff {
             out = out.child(
                 col()
@@ -1378,6 +1389,12 @@ fn live_work(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Fi
             line = line.child(label("·", 13.0, 400.0, t.dim(0.45)));
         }
         line = line.child(label(failed, 13.0, 400.0, t.red));
+    }
+    if let Some(unknown) = &summary.unknown {
+        if !summary.label.is_empty() || summary.live.is_some() || summary.failed.is_some() {
+            line = line.child(label("·", 13.0, 400.0, t.dim(0.45)));
+        }
+        line = line.child(label(unknown, 13.0, 400.0, t.dim(0.68)));
     }
     col_el = col_el.child(line);
     if turn.work_open {
@@ -3855,6 +3872,8 @@ pub struct RunSummary {
     pub live: Option<String>,
     /// "1 failed" / "1 call failed", counted apart.
     pub failed: Option<String>,
+    /// "1 result unknown": calls that never returned.
+    pub unknown: Option<String>,
 }
 
 fn summary_text(summary: &RunSummary) -> String {
@@ -3867,6 +3886,9 @@ fn summary_text(summary: &RunSummary) -> String {
     }
     if let Some(failed) = &summary.failed {
         parts.push(failed);
+    }
+    if let Some(unknown) = &summary.unknown {
+        parts.push(unknown);
     }
     parts.join(" · ")
 }
@@ -3890,9 +3912,15 @@ pub enum RunWait {
 pub fn run_summary(tools: &[ToolCall], waiting: RunWait) -> RunSummary {
     let settled: Vec<&ToolCall> = tools
         .iter()
-        .filter(|call| call.complete && !call.is_error)
+        .filter(|call| call.complete && !call.is_error && !call.result_unknown)
         .collect();
-    let failed = tools.iter().filter(|call| call.is_error).count();
+    // Result-unknown counts apart from failures (v1 ec7d774):
+    // a call that never returned is not a confirmed failure.
+    let unknown = tools.iter().filter(|call| call.result_unknown).count();
+    let failed = tools
+        .iter()
+        .filter(|call| call.is_error && !call.result_unknown)
+        .count();
     let mut live: Option<String> = None;
     if let Some(newest) = tools.iter().rev().find(|call| !call.complete) {
         let mut call = newest;
@@ -3928,7 +3956,7 @@ pub fn run_summary(tools: &[ToolCall], waiting: RunWait) -> RunSummary {
         None => summary_phrases(&settled),
     };
     let label = if phrases.is_empty() {
-        if live.is_none() && failed == 0 && !tools.is_empty() {
+        if live.is_none() && failed == 0 && unknown == 0 && !tools.is_empty() {
             "Used tools".to_owned()
         } else {
             String::new()
@@ -3960,6 +3988,7 @@ pub fn run_summary(tools: &[ToolCall], waiting: RunWait) -> RunSummary {
         label,
         live,
         failed,
+        unknown: (unknown > 0).then(|| format!("{unknown} result unknown")),
     }
 }
 
@@ -4025,7 +4054,7 @@ fn member_label(call: &ToolCall) -> String {
             Tense::Live
         },
     );
-    if call.is_error {
+    if call.is_error && !call.result_unknown {
         let failed = match activity.kind {
             ActivityKind::Read => Some("Failed to read"),
             ActivityKind::Edit => Some("Failed to edit"),
@@ -4290,6 +4319,10 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                                         .get("is_error")
                                         .and_then(serde_json::Value::as_bool)
                                         .unwrap_or(false),
+                                    result_unknown: part
+                                        .get("result_unknown")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(false),
                                     id: part
                                         .get("id")
                                         .and_then(serde_json::Value::as_str)
@@ -4354,6 +4387,13 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                         .get("is_error")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
+                    // Absent on ordinary results and older
+                    // daemons; a later real result replaces
+                    // the mark in the next projection fold.
+                    result_unknown: entry
+                        .get("result_unknown")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
                     id: call
                         .get("id")
                         .and_then(serde_json::Value::as_str)
@@ -4395,9 +4435,16 @@ fn work_summary(tools: &[ToolCall]) -> String {
     // distinct-file phrases); title-only parts keep the
     // counted fallback their shape can support.
     if tools.iter().all(|tool| !tool.name.is_empty()) {
-        let label = run_summary(tools, RunWait::Settled).label;
-        if !label.is_empty() {
-            return label;
+        let summary = run_summary(tools, RunWait::Settled);
+        // The unknown segment rides the settled summary too
+        // (v1 collapsed work line), even with no settled label.
+        let text = match (&summary.label, &summary.unknown) {
+            (label, Some(unknown)) if !label.is_empty() => format!("{label} · {unknown}"),
+            (_, Some(unknown)) => unknown.clone(),
+            (label, None) => label.clone(),
+        };
+        if !text.is_empty() {
+            return text;
         }
     }
     let edits = tools.iter().filter(|t| !t.command).count();
@@ -5071,6 +5118,41 @@ mod tests {
         let summary = run_summary(&tools, RunWait::Waiting);
         assert_eq!(summary.label, "Read image shot.png");
         assert_eq!(summary.live.as_deref(), Some("thinking"));
+    }
+
+    #[test]
+    fn result_unknown_counts_apart_and_keeps_plain_verb() {
+        // v1 ec7d774/e02b0ad/2156f0e: unknown is not failed.
+        let mut unknown = settled_call("Bash", json!({ "command": "x" }));
+        unknown.is_error = true;
+        unknown.result_unknown = true;
+        let tools = vec![settled_call("Read", json!({ "file_path": "a" })), unknown];
+        let summary = run_summary(&tools, RunWait::Settled);
+        assert_eq!(summary.label, "Read a");
+        assert_eq!(summary.failed, None);
+        assert_eq!(summary.unknown.as_deref(), Some("1 result unknown"));
+        assert_eq!(summary_text(&summary), "Read a · 1 result unknown");
+        assert_eq!(work_summary(&tools), "Read a · 1 result unknown");
+        // Alone: no "Used tools" label, the mark names itself.
+        let summary = run_summary(&tools[1..], RunWait::Settled);
+        assert_eq!(summary.label, "");
+        assert_eq!(summary.unknown.as_deref(), Some("1 result unknown"));
+        // Plain verb, never "Failed to …".
+        assert_eq!(member_label(&tools[1]), "Ran x");
+        // Fold: projection mark seeds; absent means false, so a
+        // later real result clears it on the next fold.
+        let turns = fold_entries(&[
+            json!({"role":"user","at":"2026-12-23T09:15:00Z",
+                   "message":{"parts":[{"type":"text","text":"hi"}]}}),
+            json!({"role":"tool_call","at":"2026-12-23T09:16:00Z","complete":true,
+                   "is_error":true,"result_unknown":true,
+                   "call":{"id":"c1","name":"Bash","input":{"command":"x"}}}),
+            json!({"role":"tool_call","at":"2026-12-23T09:16:30Z","complete":true,
+                   "is_error":false,
+                   "call":{"id":"c2","name":"Read","input":{"file_path":"a"}}}),
+        ]);
+        assert!(turns[0].tools[0].result_unknown);
+        assert!(!turns[0].tools[1].result_unknown);
     }
 
     #[test]
