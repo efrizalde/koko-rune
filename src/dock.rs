@@ -416,6 +416,10 @@ pub struct Dock {
     expanded: Vec<String>,
     tree_selected: String,
     file_search: TextEdit,
+    /// Changes-tab path filter (v1 f6b138f `pathFilter`):
+    /// narrows the visible list only, never stage/discard/
+    /// commit/copy-patch (those act on the full tree).
+    changes_filter: TextEdit,
     history_search: TextEdit,
     links_search: TextEdit,
     links_kind: usize,
@@ -513,6 +517,7 @@ impl Default for Dock {
             expanded: Vec::new(),
             tree_selected: String::new(),
             file_search: TextEdit::default(),
+            changes_filter: TextEdit::default(),
             history_search: TextEdit::default(),
             links_search: TextEdit::default(),
             links_kind: 0,
@@ -2862,7 +2867,7 @@ fn change_row(path: &str, additions: u64, deletions: u64, generated: On, t: Toke
 }
 
 fn files_header(
-    count: usize,
+    title: &str,
     additions: u64,
     deletions: u64,
     first: Option<String>,
@@ -2875,19 +2880,7 @@ fn files_header(
         .pl(14.0)
         .pr(6.0)
         .child(icon(&PENCIL, 14.0).color(t.text))
-        .child(
-            label(
-                &format!(
-                    "{} {} changed",
-                    count,
-                    if count == 1 { "file" } else { "files" }
-                ),
-                14.0,
-                400.0,
-                t.text,
-            )
-            .grow(1.0),
-        )
+        .child(label(title, 14.0, 400.0, t.text).grow(1.0))
         .child(label(&format!("+{additions}"), 11.0, 400.0, t.green))
         .child(label(&format!("\u{2212}{deletions}"), 11.0, 400.0, t.red))
         .child(button(
@@ -3229,6 +3222,143 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
     pane
 }
 
+/// Search key for the changes filter (v1 `filterFiles`):
+/// case-folded, Unicode-normalized so a composed name
+/// matches a decomposed query and back. No normalization
+/// crate in the tree, so common Latin combining marks
+/// compose onto their base letter; other scripts compare
+/// case-folded as written.
+fn filter_key(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.trim().chars().flat_map(char::to_lowercase) {
+        if ('\u{300}'..='\u{36f}').contains(&c) {
+            if let Some(base) = out.pop() {
+                out.push(compose_latin(base, c).unwrap_or(base));
+                if compose_latin(base, c).is_none() {
+                    out.push(c);
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Precomposed Latin letter for base + combining mark, for
+/// the marks file names actually carry (grave, acute,
+/// circumflex, tilde, diaeresis, ring, cedilla, macron,
+/// breve, ogonek, caron, double acute, dot above).
+fn compose_latin(base: char, mark: char) -> Option<char> {
+    let table: &str = match (base, mark) {
+        ('a', '\u{300}') => "\u{e0}",
+        ('a', '\u{301}') => "\u{e1}",
+        ('a', '\u{302}') => "\u{e2}",
+        ('a', '\u{303}') => "\u{e3}",
+        ('a', '\u{304}') => "\u{101}",
+        ('a', '\u{306}') => "\u{103}",
+        ('a', '\u{308}') => "\u{e4}",
+        ('a', '\u{30a}') => "\u{e5}",
+        ('a', '\u{328}') => "\u{105}",
+        ('a', '\u{30c}') => "\u{1ce}",
+        ('c', '\u{301}') => "\u{107}",
+        ('c', '\u{302}') => "\u{109}",
+        ('c', '\u{307}') => "\u{10b}",
+        ('c', '\u{30c}') => "\u{10d}",
+        ('c', '\u{327}') => "\u{e7}",
+        ('d', '\u{30c}') => "\u{10f}",
+        ('e', '\u{300}') => "\u{e8}",
+        ('e', '\u{301}') => "\u{e9}",
+        ('e', '\u{302}') => "\u{ea}",
+        ('e', '\u{304}') => "\u{113}",
+        ('e', '\u{306}') => "\u{115}",
+        ('e', '\u{307}') => "\u{117}",
+        ('e', '\u{308}') => "\u{eb}",
+        ('e', '\u{328}') => "\u{119}",
+        ('e', '\u{30c}') => "\u{11b}",
+        ('g', '\u{306}') => "\u{11f}",
+        ('g', '\u{307}') => "\u{121}",
+        ('g', '\u{327}') => "\u{123}",
+        ('h', '\u{302}') => "\u{125}",
+        ('i', '\u{300}') => "\u{ec}",
+        ('i', '\u{301}') => "\u{ed}",
+        ('i', '\u{302}') => "\u{ee}",
+        ('i', '\u{303}') => "\u{129}",
+        ('i', '\u{304}') => "\u{12b}",
+        ('i', '\u{306}') => "\u{12d}",
+        ('i', '\u{308}') => "\u{ef}",
+        ('i', '\u{328}') => "\u{12f}",
+        ('i', '\u{30c}') => "\u{1d0}",
+        ('j', '\u{302}') => "\u{135}",
+        ('k', '\u{327}') => "\u{137}",
+        ('l', '\u{301}') => "\u{13a}",
+        ('l', '\u{327}') => "\u{13c}",
+        ('l', '\u{30c}') => "\u{13e}",
+        ('n', '\u{301}') => "\u{144}",
+        ('n', '\u{303}') => "\u{f1}",
+        ('n', '\u{327}') => "\u{146}",
+        ('n', '\u{30c}') => "\u{148}",
+        ('o', '\u{300}') => "\u{f2}",
+        ('o', '\u{301}') => "\u{f3}",
+        ('o', '\u{302}') => "\u{f4}",
+        ('o', '\u{303}') => "\u{f5}",
+        ('o', '\u{304}') => "\u{14d}",
+        ('o', '\u{306}') => "\u{14f}",
+        ('o', '\u{308}') => "\u{f6}",
+        ('o', '\u{30b}') => "\u{151}",
+        ('o', '\u{328}') => "\u{1eb}",
+        ('o', '\u{30c}') => "\u{1d2}",
+        ('r', '\u{301}') => "\u{155}",
+        ('r', '\u{327}') => "\u{157}",
+        ('r', '\u{30c}') => "\u{159}",
+        ('s', '\u{301}') => "\u{15b}",
+        ('s', '\u{302}') => "\u{15d}",
+        ('s', '\u{327}') => "\u{15f}",
+        ('s', '\u{30c}') => "\u{161}",
+        ('t', '\u{327}') => "\u{163}",
+        ('t', '\u{30c}') => "\u{165}",
+        ('u', '\u{300}') => "\u{f9}",
+        ('u', '\u{301}') => "\u{fa}",
+        ('u', '\u{302}') => "\u{fb}",
+        ('u', '\u{303}') => "\u{169}",
+        ('u', '\u{304}') => "\u{16b}",
+        ('u', '\u{306}') => "\u{16d}",
+        ('u', '\u{30a}') => "\u{16f}",
+        ('u', '\u{308}') => "\u{fc}",
+        ('u', '\u{30b}') => "\u{171}",
+        ('u', '\u{328}') => "\u{173}",
+        ('u', '\u{30c}') => "\u{1d4}",
+        ('y', '\u{301}') => "\u{fd}",
+        ('y', '\u{308}') => "\u{ff}",
+        ('z', '\u{301}') => "\u{17a}",
+        ('z', '\u{307}') => "\u{17c}",
+        ('z', '\u{30c}') => "\u{17e}",
+        _ => return None,
+    };
+    table.chars().next()
+}
+
+/// v1 `filterFiles`: path text anywhere, case-insensitive,
+/// old (pre-rename) paths match too; a blank query keeps
+/// every file, order untouched.
+fn filter_files<'a, T>(
+    files: &'a [T],
+    query: &str,
+    path: impl Fn(&T) -> (&str, Option<&str>),
+) -> Vec<&'a T> {
+    let q = filter_key(query);
+    if q.is_empty() {
+        return files.iter().collect();
+    }
+    files
+        .iter()
+        .filter(|file| {
+            let (path, old) = path(file);
+            filter_key(path).contains(&q) || old.is_some_and(|old| filter_key(old).contains(&q))
+        })
+        .collect()
+}
+
 fn changes_pane(dock: &Dock, t: Tokens) -> El {
     let sources = [
         Source::Thread,
@@ -3353,23 +3483,77 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             |s: &mut State| s.dock.cycle_turn(),
         ));
     }
+    // Path filter (v1 f6b138f): field above the list, shown
+    // vs total beside it only when nothing matches (the
+    // header carries the count otherwise); aria announces
+    // both. Stage/discard/commit/copy act on the full
+    // tree, so nothing here feeds those paths.
+    let filtering = !dock.changes_filter.text.trim().is_empty();
+    let (shown, total) = if dock.seeded {
+        let all = changes_for(dock.source);
+        (
+            filter_files(all, &dock.changes_filter.text, |c| (c.path, None)).len(),
+            all.len(),
+        )
+    } else {
+        match dock.changes.data().and_then(|d| d.files.as_ref().ok()) {
+            Some(all) => (
+                filter_files(all, &dock.changes_filter.text, |f| {
+                    (f.path.as_str(), f.old_path.as_deref())
+                })
+                .len(),
+                all.len(),
+            ),
+            None => (0, 0),
+        }
+    };
+    let mut filter_row = row().items_center().gap(6.0).child(search(
+        "diff-files-filter",
+        &dock.changes_filter,
+        "Filter files",
+        24.0,
+        t,
+        |s: &mut State| &mut s.dock.changes_filter,
+    ));
+    if filtering && shown == 0 && total > 0 {
+        filter_row = filter_row.child(
+            label(&format!("{shown} of {total}"), 11.0, 400.0, t.dim(0.45))
+                .key("diff-files-filter-count"),
+        );
+    }
     pane = pane.child(
         col()
             .px(8.0)
             .pt(1.0)
             .gap(7.0)
             .child(source_row)
-            .child(caption),
+            .child(caption)
+            .child(filter_row),
     );
     if dock.source == Source::Commit {
         pane = pane.child(history_pane(dock, t));
     }
     if dock.seeded {
-        let files = changes_for(dock.source);
+        let all = changes_for(dock.source);
+        let files = filter_files(all, &dock.changes_filter.text, |c| (c.path, None));
+        if filtering && files.is_empty() && !all.is_empty() {
+            return pane.child(
+                col()
+                    .key("dock-diff-empty")
+                    .grow(1.0)
+                    .center()
+                    .px(20.0)
+                    .child(
+                        label("No files match this filter.", 12.0, 400.0, t.dim(0.62))
+                            .wrap()
+                            .center(),
+                    ),
+            );
+        }
         let adds: u64 = files.iter().map(|c| u64::from(c.additions)).sum();
         let dels: u64 = files.iter().map(|c| u64::from(c.deletions)).sum();
         let mut list = col().key("dock-diff-list").w_full();
-        for change in files {
+        for change in &files {
             list = list.child(change_row(
                 change.path,
                 u64::from(change.additions),
@@ -3378,8 +3562,17 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 t,
             ));
         }
+        let title = if filtering {
+            format!("{} of {} files", files.len(), all.len())
+        } else {
+            format!(
+                "{} {} changed",
+                files.len(),
+                if files.len() == 1 { "file" } else { "files" }
+            )
+        };
         return pane
-            .child(files_header(files.len(), adds, dels, None, t).mt(1.0))
+            .child(files_header(&title, adds, dels, None, t).mt(1.0))
             .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     }
     match dock
@@ -3387,11 +3580,28 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
         .data()
         .and_then(|data| data.files.as_ref().ok())
     {
-        Some(files) if !files.is_empty() => {
+        Some(all) if !all.is_empty() => {
+            let files = filter_files(all, &dock.changes_filter.text, |f| {
+                (f.path.as_str(), f.old_path.as_deref())
+            });
+            if filtering && files.is_empty() {
+                return pane.child(
+                    col()
+                        .key("dock-diff-empty")
+                        .grow(1.0)
+                        .center()
+                        .px(20.0)
+                        .child(
+                            label("No files match this filter.", 12.0, 400.0, t.dim(0.62))
+                                .wrap()
+                                .center(),
+                        ),
+                );
+            }
             let adds: u64 = files.iter().map(|f| f.additions).sum();
             let dels: u64 = files.iter().map(|f| f.deletions).sum();
             let mut list = col().key("dock-diff-list").w_full();
-            for change in files {
+            for change in &files {
                 list = list.child(change_row(
                     &change.path,
                     change.additions,
@@ -3400,11 +3610,22 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                     t,
                 ));
             }
+            let title = if filtering {
+                format!("{} of {} files", files.len(), all.len())
+            } else {
+                format!(
+                    "{} {} changed",
+                    files.len(),
+                    if files.len() == 1 { "file" } else { "files" }
+                )
+            };
             pane.child(files_header(
-                files.len(),
+                &title,
                 adds,
                 dels,
-                files.first().map(|f| f.path.clone()),
+                // Open all opens the tree's first file, not
+                // the filter's (full-tree actions, f6b138f).
+                all.first().map(|f| f.path.clone()),
                 t,
             ))
             .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
@@ -5802,6 +6023,38 @@ mod tests {
         // let/self/get coloured; await plain.
         let body = "let order = self.orders.get(event.order_id).await?;";
         assert_eq!(highlight(body, t).len(), 3);
+    }
+
+    #[test]
+    fn changes_filter_matches_path_and_old_path() {
+        // v1 f6b138f model test, ported: anywhere,
+        // case-insensitive, old paths, blank restores all.
+        let local = [
+            ("src/Auth/Login.tsx", None),
+            ("docs/auth.md", Some("docs/signin.md")),
+            ("src/api.ts", None),
+        ];
+        let paths = |q: &str| {
+            filter_files(&local, q, |f| (f.0, f.1))
+                .iter()
+                .map(|f| f.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths("AUTH"), ["src/Auth/Login.tsx", "docs/auth.md"]);
+        assert_eq!(paths("signin"), ["docs/auth.md"]);
+        assert_eq!(paths("  ").len(), 3);
+        assert!(paths("missing").is_empty());
+        // Composed name, decomposed query (and back).
+        let accented = [("src/caf\u{e9}.ts", None)];
+        assert_eq!(
+            filter_files(&accented, "cafe\u{301}", |f| (f.0, f.1)).len(),
+            1
+        );
+        let decomposed = [("src/cafe\u{301}.ts", None)];
+        assert_eq!(
+            filter_files(&decomposed, "caf\u{e9}", |f| (f.0, f.1)).len(),
+            1
+        );
     }
 
     #[test]

@@ -258,6 +258,9 @@ pub struct GitRow {
 pub struct ChangeRow {
     /// Path relative to the workspace.
     pub path: String,
+    /// Previous path for a rename (v1 `old_path`); the
+    /// changes filter matches it too (f6b138f).
+    pub old_path: Option<String>,
     /// Added lines.
     pub additions: u64,
     /// Deleted lines.
@@ -610,6 +613,7 @@ pub fn parse_diff(result: &Value) -> (Vec<ChangeRow>, Option<String>) {
                 .filter(|row| !str_field(row, "path").is_empty())
                 .map(|row| ChangeRow {
                     path: str_field(row, "path").to_owned(),
+                    old_path: opt_str(row, "old_path"),
                     additions: u64_field(row, "additions"),
                     deletions: u64_field(row, "deletions"),
                     generated: bool_field(row, "generated"),
