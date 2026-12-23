@@ -1979,14 +1979,15 @@ pub(crate) fn label(s: &str, size: f32, weight: f32, color: Color) -> El {
     text(s.to_owned()).font(font(size, weight)).color(color)
 }
 
-/// 24px icon-button, glyph 17 (v1 icon-pack ink ~15px).
+/// 24px icon-button, glyph 15 (v1 sm icon-button,
+/// audit §2.1/§2.3: 24px buttons, glyph 15).
 fn icon_button(key: &str, glyph: &'static Icon, t: Tokens, color: Color) -> El {
     el().key(key.to_owned())
         .size(24.0, 24.0)
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(glyph, 17.0).color(color))
+        .child(icon(glyph, 15.0).color(color))
 }
 
 /// Icon button with a press handler (projects org controls).
@@ -2488,7 +2489,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .w_full()
             .items_center()
             .gap(4.0)
-            .pl(2.0 + depth * 8.0)
+            .pl(10.0 + depth * 6.0)
             .pr(4.0)
             .radius(8.0)
             .fill(t.wash(0.037))
@@ -2558,12 +2559,10 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .w_full()
         .items_center()
         .gap(4.0)
-        .pl(2.0 + depth * 8.0)
-        .pr(if th.status == Status::Idle && !th.unread {
-            14.0
-        } else {
-            8.0
-        })
+        .pl(10.0 + depth * 6.0)
+        // Ref trailing status ink ends ~14px shy of the
+        // card edge, idle rows included.
+        .pr(14.0)
         .radius(8.0)
         .fill(if selected {
             t.wash(0.037)
@@ -2652,24 +2651,31 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .shrink()
                 .truncate(),
         )
-        .child(icon_button(
-            &format!("project-{pi}-coordinator"),
-            &BRANCH,
-            t,
-            t.pack(0x00F8_9FBE),
-        ))
-        .child(icon_button(
-            &format!("project-{pi}-new"),
-            &EDIT,
-            t,
-            t.pack(0x006C_B4EE),
-        ))
-        .child(icon_button(
-            &format!("project-{pi}-open"),
-            if p.collapsed { &CHEV_R } else { &CHEV_D },
-            t,
-            t.pack(0x006C_B4EE),
-        ));
+        // Trailing cluster: 24px buttons at 24px pitch
+        // (62b5248 ref ink centres 24 apart); the header
+        // row's 4px gap is folder-to-name only.
+        .child(
+            row()
+                .items_center()
+                .child(icon_button(
+                    &format!("project-{pi}-coordinator"),
+                    &BRANCH,
+                    t,
+                    t.pack(0x00F8_9FBE),
+                ))
+                .child(icon_button(
+                    &format!("project-{pi}-new"),
+                    &EDIT,
+                    t,
+                    t.pack(0x006C_B4EE),
+                ))
+                .child(icon_button(
+                    &format!("project-{pi}-open"),
+                    if p.collapsed { &CHEV_R } else { &CHEV_D },
+                    t,
+                    t.pack(0x006C_B4EE),
+                )),
+        );
     let mut block = col()
         .key(format!("project-block-{pi}"))
         .mx(6.0)
@@ -2691,7 +2697,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .key(format!("project-{pi}-empty"))
                 .h(28.0)
                 .items_center()
-                .pl(30.0)
+                .pl(36.0)
                 .child(label("No threads yet", 14.0, 400.0, t.dim(0.52))),
         );
     }
@@ -2731,7 +2737,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .h(28.0)
                 .items_center()
                 .gap(4.0)
-                .pl(10.0)
+                .pl(16.0)
                 .pr(8.0)
                 .radius(8.0)
                 .hover(t.wash(0.037))
@@ -2769,14 +2775,14 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .h(28.0)
                 .items_center()
                 .gap(4.0)
-                .pl(10.0)
+                .pl(16.0)
                 .pr(8.0)
                 .radius(8.0)
                 .hover(t.wash(0.037))
                 .child(
                     el().size(16.0, 16.0)
                         .center()
-                        .child(icon(&ARCHIVE, 14.0).color(t.pack(0x0083_BEEE))),
+                        .child(icon(&ARCHIVE, 12.0).color(t.pack(0x0083_BEEE))),
                 )
                 .child(label("Archived", 14.0, 400.0, t.dim(0.52))),
         );
@@ -2998,9 +3004,12 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 .truncate(),
         );
     }
-    let mut section = section.child(el().grow(1.0));
+    let section = section.child(el().grow(1.0));
+    // Trailing cluster at 24px pitch like the project
+    // header (ref ink centres 239/263/287).
+    let mut trailing = row().items_center();
     if ui.view == projects::View::Activity {
-        section = section.child(press_button(
+        trailing = trailing.child(press_button(
             "activity-new-thread",
             &EDIT,
             t,
@@ -3012,7 +3021,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
             },
         ));
     }
-    let section = section
+    let trailing = trailing
         .child(press_button(
             "mark-all-read",
             &CHECKS,
@@ -3060,7 +3069,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 Color::TRANSPARENT
             }),
         );
-
+    let section = section.child(trailing);
     let list = if ui.view == projects::View::Activity {
         projects::activity_list(s, t)
     } else {

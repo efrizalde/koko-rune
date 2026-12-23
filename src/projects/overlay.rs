@@ -35,7 +35,7 @@ pub static FOLDER_FILLED: Icon = glyph(
 );
 pub static FOLDERS_FILLED: Icon = glyph(
     "folders-filled",
-    r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9"/> stroke-linejoin="round"/>"##,
+    r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##,
 );
 
 static FOLDER_PLUS: Icon = glyph(
