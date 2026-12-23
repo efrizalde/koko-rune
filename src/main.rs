@@ -43,8 +43,10 @@ mod dock;
 mod dock_rpc;
 mod features;
 mod file_icons;
+mod front_matter;
 mod machines_rpc;
 mod projects;
+mod pull_follow;
 mod rest;
 mod search_rpc;
 mod settings;
@@ -1723,6 +1725,21 @@ impl State {
             }
             daemon::Event::Dock { fetch, result } => {
                 self.dock.apply(&fetch, result);
+                // A pull request opened from a thread is
+                // followed on its own (v1 autoFollowPull),
+                // unless auto-follow is off.
+                if let Some((project_id, number, title, url)) = self.dock.take_created_pr() {
+                    self.features.follow.auto_follow(
+                        &self.settings.notify,
+                        pull_follow::Target {
+                            project_id,
+                            number,
+                            repo: None,
+                        },
+                        title,
+                        url,
+                    );
+                }
             }
             daemon::Event::Search { fetch, result } => {
                 self.rest.apply(&fetch, result);
@@ -1826,7 +1843,9 @@ impl State {
                 self.settings.apply_call(&call, result);
             }
             daemon::Event::Feature { call, result } => {
-                if let Some(notice) = self.features.apply(&call, result) {
+                let mut prefs = self.settings.notify.clone();
+                prefs.master = self.settings.notifications;
+                if let Some(notice) = self.features.apply(&call, result, &prefs) {
                     self.rest.notice = Some(notice);
                 }
             }
@@ -5625,7 +5644,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         if s.rest.terminal_open {
             card = card.child(rest::terminal_view(s, t));
         } else if s.dock.open {
-            card = card.child(dock::view(&s.dock, t));
+            card = card.child(dock::view(&s.dock, &s.features.follow, t));
         }
     }
     // Popovers overlay the whole window (picker covers the
@@ -5693,6 +5712,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Local notification prefs (quiet hours etc.) load
     // live only; seeded scenes keep the defaults.
     s.settings.notify = features::NotifyPrefs::load();
+    s.features.follow.load();
     if let Some(href) = PENDING_PROMPT_LINK.get()
         && let Some(link) = features::parse_prompt_link(href)
     {
@@ -5989,13 +6009,45 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             });
         }
     }
+    // Pull-follow poller (v1 follow.ts): due records read
+    // `github.pr.detail` through the feature lane; quiet
+    // hours park the reads themselves. Local hour from
+    // Rune's OS time zone.
+    if s.client.is_some() && !s.features.follow.records.is_empty() {
+        let now_unix = daemon::now_unix();
+        let local = rune::LocalTime::at(now_unix.saturating_mul(1000));
+        let prefs = s.settings.notify.clone();
+        let due = s.features.follow.due_now(
+            &prefs,
+            now_unix,
+            (
+                u8::try_from(local.hour).unwrap_or(0),
+                u8::try_from(local.minute).unwrap_or(0),
+                u8::try_from(local.second).unwrap_or(0),
+            ),
+            if s.conn == daemon::Conn::Connected {
+                dock::Link::Online
+            } else {
+                dock::Link::Offline
+            },
+        );
+        for record in due {
+            s.features.outbox.push(features::Call::PullDetail {
+                target: record.target,
+            });
+        }
+        tx.request_poll();
+    }
     if !s.features.outbox.is_empty() {
         let outbox = std::mem::take(&mut s.features.outbox);
         for call in outbox {
             if s.conn != daemon::Conn::Connected {
+                let mut prefs = s.settings.notify.clone();
+                prefs.master = s.settings.notifications;
                 if let Some(notice) = s.features.apply(
                     &call,
                     Err("Not connected to kokod — change not sent.".to_owned()),
+                    &prefs,
                 ) {
                     s.rest.notice = Some(notice);
                 }
@@ -6013,9 +6065,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.conn = daemon::Conn::Unavailable {
                     reason: "daemon client stopped".to_owned(),
                 };
-                if let Some(notice) = s
-                    .features
-                    .apply(&call, Err("daemon client stopped".to_owned()))
+                let mut prefs = s.settings.notify.clone();
+                prefs.master = s.settings.notifications;
+                if let Some(notice) =
+                    s.features
+                        .apply(&call, Err("daemon client stopped".to_owned()), &prefs)
                 {
                     s.rest.notice = Some(notice);
                 }
@@ -6571,6 +6625,15 @@ fn main() {
     }
     if args.iter().any(|a| a == "--check-bundle") {
         std::process::exit(bundle::check_bundle());
+    }
+    if args.iter().any(|a| a == "--register-protocol") {
+        std::process::exit(bundle::register_protocol_cli());
+    }
+    // Prompt-link handler: shipped builds point `koko://`
+    // at this exe (installer writes the same keys; the
+    // single-exe zip self-registers). Snap runs never do.
+    if !args.iter().any(|a| a == "--snap") {
+        bundle::register_protocol();
     }
     // Bundled kokod auto-start (src/bundle.rs): a different
     // app from v1, own data dir/port/token, no external

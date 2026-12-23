@@ -276,6 +276,12 @@ jobs:
           $exe = "$app\koko-rune.exe"
           if (-not (Test-Path $exe)) { throw "installed koko-rune.exe missing" }
           if (-not (Test-Path "$app\kokod.exe")) { throw "installed kokod.exe sidecar missing" }
+          # Prompt-link protocol handler (koko://): installer
+          # registers HKCU pointing at the installed exe.
+          $handler = (Get-ItemProperty 'HKCU:\Software\Classes\koko\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
+          if ($handler -ne "`"$exe`" `"%1`"") { throw "koko:// handler wrong after install: $handler" }
+          $proto = (Get-ItemProperty 'HKCU:\Software\Classes\koko' -ErrorAction SilentlyContinue).'URL Protocol'
+          if ($null -eq $proto) { throw "koko:// URL Protocol value missing" }
           # Upgrade install over itself (the device path when
           # a newer build lands): must succeed in place.
           $p2 = Start-Process dist/koko-rune-setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait -PassThru
@@ -291,6 +297,17 @@ jobs:
           if ($u.ExitCode -ne 0) { throw "uninstall exit $($u.ExitCode)" }
           if (Test-Path $exe) { throw "koko-rune.exe remains after uninstall" }
           if (Test-Path "$app\kokod.exe") { throw "kokod.exe remains after uninstall" }
+          if (Test-Path 'HKCU:\Software\Classes\koko') { throw "koko:// handler remains after uninstall" }
+          # Single-exe self-registration: the shipped exe
+          # points the handler at itself on demand/launch.
+          $single = "$env:RUNNER_TEMP\koko-single-proto"
+          New-Item -ItemType Directory -Force $single | Out-Null
+          Copy-Item dist/koko-rune.exe $single/
+          $r = Start-Process "$single\koko-rune.exe" -ArgumentList '--register-protocol' -Wait -PassThru
+          if ($r.ExitCode -ne 0) { throw "register-protocol exit $($r.ExitCode)" }
+          $handler2 = (Get-ItemProperty 'HKCU:\Software\Classes\koko\shell\open\command').'(default)'
+          if ($handler2 -ne "`"$single\koko-rune.exe`" `"%1`"") { throw "single-exe handler wrong: $handler2" }
+          Remove-Item 'HKCU:\Software\Classes\koko' -Recurse -Force
       - uses: actions/upload-artifact@v4
         with:
           name: koko-windows

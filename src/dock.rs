@@ -26,6 +26,7 @@ use crate::dock_rpc::{
     GitAction, GitRow, LinksData, LinksKind, NoteRow, ReasonTone, TurnRow, commit_date,
     relative_time, repo_label, save_conflicted, save_convert_encoding,
 };
+use crate::front_matter::{self, EntryKind as FmKind};
 use crate::{State, Tokens, font, glyph, hue, label};
 
 /// Dock width at the 1280x820 parity size (v1 default 538,
@@ -361,6 +362,49 @@ impl FileBuffer {
     }
 }
 
+/// Whether the properties table edits or only reads
+/// (read-only files paint the same table as plain text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FmAccess {
+    Editable,
+    ReadOnly,
+}
+
+/// Which properties-table field a draft edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FmField {
+    Key,
+    Value,
+    Item,
+}
+
+/// One in-progress properties edit, anchored to its
+/// entry's raw text (v1 `FmDraft` + the field's edit).
+#[derive(Debug, Clone)]
+struct FmDraft {
+    entry_raw: String,
+    field: FmField,
+    item: Option<usize>,
+    edit: TextEdit,
+}
+
+impl FmDraft {
+    fn id(&self) -> String {
+        format!(
+            "{}\0{:?}\0{}",
+            self.entry_raw,
+            self.field,
+            self.item.map_or_else(String::new, |i| i.to_string())
+        )
+    }
+}
+
+/// Markdown files open in preview (v1 `previewKind`).
+fn is_markdown(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".mdx") || lower.ends_with(".markdown")
+}
+
 pub struct Dock {
     pub open: bool,
     tabs: Vec<Tab>,
@@ -424,6 +468,28 @@ pub struct Dock {
     note_saving: bool,
     note_error: Option<String>,
     busy: Option<GitAction>,
+    /// PR just opened from a thread, for auto-follow:
+    /// (project_id, number, title, url).
+    created_pr: Option<(String, u64, String, String)>,
+    /// Markdown file shows Preview (vs Source).
+    file_preview: bool,
+    /// File the Properties fold state belongs to (v1 keys
+    /// the panel by file).
+    fm_file: String,
+    /// Properties panel open (folded past two, #1609).
+    fm_open: bool,
+    /// Fold starting state decided for `fm_file`.
+    fm_open_set: bool,
+    /// In-progress properties drafts (kept while folded).
+    fm_drafts: Vec<FmDraft>,
+    /// Inline properties errors by draft id / row.
+    fm_errors: HashMap<String, String>,
+    /// Add-property row fields + error.
+    fm_new_key: TextEdit,
+    fm_new_value: TextEdit,
+    fm_new_error: Option<String>,
+    /// Add-item row: (entry raw, draft).
+    fm_adding: Option<(String, TextEdit)>,
     notice: Option<String>,
     action_error: Option<String>,
     // Debounce bookkeeping for tick() (frame-clock seconds).
@@ -490,6 +556,17 @@ impl Default for Dock {
             note_saving: false,
             note_error: None,
             busy: None,
+            created_pr: None,
+            file_preview: false,
+            fm_file: String::new(),
+            fm_open: true,
+            fm_open_set: false,
+            fm_drafts: Vec::new(),
+            fm_errors: HashMap::new(),
+            fm_new_key: TextEdit::default(),
+            fm_new_value: TextEdit::default(),
+            fm_new_error: None,
+            fm_adding: None,
             notice: None,
             action_error: None,
             seen_history_query: String::new(),
@@ -718,8 +795,176 @@ impl Dock {
         self.note_error = None;
         self.seen_note.clear();
         self.busy = None;
+        self.created_pr = None;
+        self.file_preview = false;
+        self.fm_file.clear();
+        self.fm_open_set = false;
+        self.fm_drafts.clear();
+        self.fm_errors.clear();
+        self.fm_new_key = TextEdit::default();
+        self.fm_new_value = TextEdit::default();
+        self.fm_new_error = None;
+        self.fm_adding = None;
         self.notice = None;
         self.action_error = None;
+    }
+
+    /// Drain a just-opened PR for auto-follow.
+    pub fn take_created_pr(&mut self) -> Option<(String, u64, String, String)> {
+        self.created_pr.take()
+    }
+
+    /// Current editor source text (buffer when editable,
+    /// else the painted read).
+    fn file_source(&self) -> Option<String> {
+        if let Some(buffer) = &self.buffer {
+            return Some(buffer.edit.text.clone());
+        }
+        self.file.data().map(|data| data.content.clone())
+    }
+
+    /// Properties draft sync (v1 `reconcileDrafts`): drafts
+    /// survive while their entry's raw text is unchanged,
+    /// drop when the entry itself changed; missing fields
+    /// seed from current values. Also decides the fold's
+    /// starting state once per file (#1609).
+    fn sync_fm(&mut self) {
+        if self.seeded || !self.file_preview || !is_markdown(&self.file_path) {
+            return;
+        }
+        let Some(source) = self.file_source() else {
+            return;
+        };
+        let Some(doc) = front_matter::split(&source) else {
+            self.fm_drafts.clear();
+            return;
+        };
+        if self.fm_file != self.file_path {
+            self.fm_file.clone_from(&self.file_path);
+            self.fm_open_set = false;
+            self.fm_drafts.clear();
+            self.fm_errors.clear();
+            self.fm_new_key = TextEdit::default();
+            self.fm_new_value = TextEdit::default();
+            self.fm_new_error = None;
+            self.fm_adding = None;
+        }
+        if !self.fm_open_set {
+            self.fm_open = front_matter::starts_open(doc.entries.len());
+            self.fm_open_set = true;
+        }
+        let raws: Vec<&str> = doc.entries.iter().map(|e| e.raw.as_str()).collect();
+        self.fm_drafts
+            .retain(|draft| raws.contains(&draft.entry_raw.as_str()));
+        for entry in &doc.entries {
+            let mut want: Vec<(FmField, Option<usize>, String)> =
+                vec![(FmField::Key, None, entry.key.clone())];
+            match &entry.kind {
+                FmKind::Scalar(scalar) => {
+                    want.push((FmField::Value, None, scalar.value.clone()));
+                }
+                FmKind::List { items, .. } => {
+                    for (i, item) in items.iter().enumerate() {
+                        want.push((FmField::Item, Some(i), item.scalar.value.clone()));
+                    }
+                }
+                FmKind::Readonly(_) => {}
+            }
+            for (field, item, current) in want {
+                if !self
+                    .fm_drafts
+                    .iter()
+                    .any(|d| d.entry_raw == entry.raw && d.field == field && d.item == item)
+                {
+                    self.fm_drafts.push(FmDraft {
+                        entry_raw: entry.raw.clone(),
+                        field,
+                        item,
+                        edit: TextEdit::new(&current),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Apply a properties edit to the buffer (dirty until
+    /// Save, like typing in Source). Errors paint inline.
+    fn fm_apply(&mut self, edit: &front_matter::Edit, error_key: &str) {
+        let Some(source) = self.file_source() else {
+            return;
+        };
+        let Some(doc) = front_matter::split(&source) else {
+            self.fm_errors.insert(
+                error_key.to_owned(),
+                "The front matter changed; reopen the preview to edit it.".to_owned(),
+            );
+            return;
+        };
+        match front_matter::apply_edit(&doc, edit) {
+            Ok(next) => {
+                if let Some(buffer) = &mut self.buffer {
+                    buffer.edit.text = next;
+                }
+                self.fm_errors.remove(error_key);
+                self.fm_drafts.clear();
+                self.sync_fm();
+            }
+            Err(reason) => {
+                self.fm_errors.insert(error_key.to_owned(), reason);
+            }
+        }
+    }
+
+    /// Commit one draft field (Enter/blur, v1): unchanged
+    /// text just clears; a changed entry drops the draft
+    /// instead of clobbering.
+    fn fm_commit(&mut self, entry_index: usize, field: FmField, item: Option<usize>) {
+        let Some(source) = self.file_source() else {
+            return;
+        };
+        let Some(doc) = front_matter::split(&source) else {
+            return;
+        };
+        let Some(entry) = doc.entries.get(entry_index) else {
+            return;
+        };
+        let Some(draft) = self
+            .fm_drafts
+            .iter()
+            .find(|d| d.entry_raw == entry.raw && d.field == field && d.item == item)
+            .cloned()
+        else {
+            return;
+        };
+        let current = match (field, &entry.kind) {
+            (FmField::Key, _) => entry.key.clone(),
+            (FmField::Value, FmKind::Scalar(scalar)) => scalar.value.clone(),
+            (FmField::Item, FmKind::List { items, .. }) => item
+                .and_then(|i| items.get(i))
+                .map_or_else(String::new, |it| it.scalar.value.clone()),
+            _ => return,
+        };
+        if draft.edit.text == current {
+            self.fm_errors.remove(&draft.id());
+            return;
+        }
+        let edit = match field {
+            FmField::Key => front_matter::Edit::RenameKey {
+                entry: entry_index,
+                key: draft.edit.text.clone(),
+            },
+            FmField::Value => front_matter::Edit::SetScalar {
+                entry: entry_index,
+                value: draft.edit.text.clone(),
+            },
+            FmField::Item => front_matter::Edit::SetListItem {
+                entry: entry_index,
+                item: item.unwrap_or(usize::MAX),
+                value: draft.edit.text.clone(),
+            },
+        };
+        let id = draft.id();
+        self.fm_apply(&edit, &id);
     }
 
     /// Queues the fetch a pane needs when it opens (or
@@ -961,6 +1206,7 @@ impl Dock {
         if self.seeded {
             return false;
         }
+        self.sync_fm();
         let before = self.pending.len();
         if self.history_search.text != self.seen_history_query {
             self.seen_history_query = self.history_search.text.clone();
@@ -1317,6 +1563,32 @@ impl Dock {
                     self.queue_history(0, Refresh::Force);
                 }
             }
+            (
+                DockFetch::Git { thread_id, .. },
+                Ok(DockData::PrCreated {
+                    number,
+                    title,
+                    url,
+                    state,
+                }),
+            ) if *thread_id == self.thread_id => {
+                self.busy = None;
+                self.notice = Some(format!("Pull request opened \u{b7} #{number} {title}"));
+                self.action_error = None;
+                // Auto-follow unless it already closed
+                // (v1 autoFollowPull state guard).
+                if number > 0
+                    && state
+                        .as_deref()
+                        .is_none_or(|state| state.eq_ignore_ascii_case("OPEN"))
+                {
+                    self.created_pr = Some((self.project_id.clone(), number, title, url));
+                }
+                self.queue_changes(Refresh::Force);
+                if self.source == Source::Commit {
+                    self.queue_history(0, Refresh::Force);
+                }
+            }
             (DockFetch::Git { thread_id, .. }, Err(reason)) if *thread_id == self.thread_id => {
                 self.busy = None;
                 self.action_error = Some(reason);
@@ -1392,6 +1664,7 @@ impl Dock {
     fn open_file(&mut self, path: String) {
         if path != self.file_path {
             self.stash_buffer();
+            self.file_preview = is_markdown(&path);
             self.file_path = path;
             self.file = Load::Idle;
             self.conflict_read = false;
@@ -3551,6 +3824,22 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 .shrink()
                 .truncate(),
         );
+    if !dock.seeded && is_markdown(&dock.file_path) {
+        header = header.child(button(
+            "dock-file-preview-toggle",
+            if dock.file_preview {
+                "Source"
+            } else {
+                "Preview"
+            },
+            t,
+            ButtonKind::Ghost,
+            |s: &mut State| {
+                s.dock.file_preview = !s.dock.file_preview;
+                s.dock.sync_fm();
+            },
+        ));
+    }
     if let Some(encoding) = buffer.and_then(|b| b.encoding.as_deref()) {
         header = header.child(label(encoding, 11.0, 400.0, t.dim(0.34)));
     }
@@ -3704,6 +3993,19 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
             t,
         ));
     }
+    if dock.file_preview
+        && is_markdown(&dock.file_path)
+        && let Some(data) = dock.file.data()
+        && !data.binary
+    {
+        let source = buffer.map_or_else(|| data.content.clone(), |b| b.edit.text.clone());
+        let access = if buffer.is_some() && data.editable() {
+            FmAccess::Editable
+        } else {
+            FmAccess::ReadOnly
+        };
+        return pane.child(markdown_preview(dock, &source, access, t));
+    }
     match dock.file.data() {
         Some(data) if data.binary => pane.child(
             col()
@@ -3826,6 +4128,538 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
     }
 }
 
+/// Markdown file preview (v1 `MarkdownPreview`): the
+/// front-matter Properties panel over the rendered body.
+/// Outline rail / task toggles / selection claim are not
+/// ported yet (docs/owed-round3.md); the body renders with
+/// the transcript block subset, nothing dropped silently
+/// beyond that subset's own rules.
+fn markdown_preview(dock: &Dock, source: &str, access: FmAccess, t: Tokens) -> El {
+    let doc = front_matter::split(source);
+    let body = doc.as_ref().map_or(source, |doc| doc.body.as_str());
+    let mut col_el = col()
+        .key("dock-file-content")
+        .w_full()
+        .padding(12.0)
+        .gap(10.0);
+    if let Some(doc) = &doc {
+        col_el = col_el.child(properties_panel(dock, doc, access, t));
+    }
+    col_el
+        .child(crate::transcript::markdown_el(body, t))
+        .scroll(ScrollSpec::default())
+        .grow(1.0)
+        .min_h(0.0)
+}
+
+/// One properties field (v1 kit TextField sm): h28 wash,
+/// commit on Enter/blur. (v1 Escape-to-clear has no
+/// field-local key seam here yet; named in
+/// docs/owed-round3.md.)
+#[expect(
+    clippy::too_many_arguments,
+    reason = "field identity + geometry travel together"
+)]
+fn fm_field(
+    dock: &Dock,
+    key: String,
+    entry_index: usize,
+    entry_raw: &str,
+    field: FmField,
+    item: Option<usize>,
+    placeholder: &str,
+    t: Tokens,
+) -> El {
+    let Some(draft) = dock
+        .fm_drafts
+        .iter()
+        .find(|d| d.entry_raw == entry_raw && d.field == field && d.item == item)
+    else {
+        // Draft sync runs in tick; a field without one
+        // paints its placeholder, never a fake edit target.
+        return label(placeholder, 13.0, 400.0, t.dim(0.45));
+    };
+    let raw_edit = entry_raw.to_owned();
+    text_input(
+        &draft.edit,
+        if field == FmField::Key {
+            font(12.5, 400.0).mono()
+        } else {
+            font(13.0, 400.0)
+        },
+    )
+    .key(key)
+    .label(placeholder.to_owned())
+    .color(t.text)
+    .placeholder(placeholder.to_owned(), t.dim(0.45))
+    .on_edit(move |s: &mut State| {
+        // The draft slot sync_fm seeded; if it vanished
+        // (entry changed), edit a scratch slot that the
+        // next sync prunes — never the buffer directly.
+        let pos = s
+            .dock
+            .fm_drafts
+            .iter()
+            .position(|d| d.entry_raw == raw_edit && d.field == field && d.item == item);
+        match pos {
+            Some(pos) => &mut s.dock.fm_drafts[pos].edit,
+            None => {
+                s.dock.fm_drafts.push(FmDraft {
+                    entry_raw: raw_edit.clone(),
+                    field,
+                    item,
+                    edit: TextEdit::default(),
+                });
+                let last = s.dock.fm_drafts.len() - 1;
+                &mut s.dock.fm_drafts[last].edit
+            }
+        }
+    })
+    .on_submit(move |s: &mut State, _: &mut rune::Tx| {
+        s.dock.fm_commit(entry_index, field, item);
+    })
+    .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
+        if !focused {
+            // Blur commits (v1); the draft lookup inside
+            // is anchored by entry raw.
+            s.dock.fm_commit(entry_index, field, item);
+        }
+    })
+    .grow(1.0)
+    .shrink()
+}
+
+/// Field chrome around `fm_field`.
+fn fm_field_box(field: El, t: Tokens) -> El {
+    row()
+        .h(28.0)
+        .items_center()
+        .px(8.0)
+        .radius(8.0)
+        .fill(if t.dark {
+            hue(0x0023_2323)
+        } else {
+            t.wash(0.04)
+        })
+        .child(field)
+}
+
+/// The front-matter Properties panel (v1
+/// `FrontMatterProperties`, #1609 fold): header carries
+/// count + status/type/created summary while folded; one
+/// press opens the editable table. Drafts/errors/add row
+/// keep state while folded (they live on `Dock`).
+fn properties_panel(dock: &Dock, doc: &front_matter::Doc, access: FmAccess, t: Tokens) -> El {
+    let open = dock.fm_open;
+    let count = doc.entries.len();
+    let summary = front_matter::summary(doc);
+    let mut panel = col()
+        .key("fm-properties")
+        .w_full()
+        .radius(10.0)
+        .border(0.6, t.dim(0.10));
+    let mut header = row()
+        .key("fm-properties-header")
+        .role("button")
+        .label(format!(
+            "Properties, {count} {}{}",
+            if count == 1 { "property" } else { "properties" },
+            if !open && !summary.is_empty() {
+                format!(", {summary}")
+            } else {
+                String::new()
+            }
+        ))
+        .items_center()
+        .gap(6.0)
+        .px(12.0)
+        .py(8.0)
+        .hover(t.wash(0.05))
+        .on_press(|s: &mut State| {
+            s.dock.fm_open = !s.dock.fm_open;
+            s.dock.fm_open_set = true;
+        })
+        .child(icon(if open { &CHEV_D } else { &CHEV_R }, 12.0).color(t.dim(0.45)))
+        .child(label("Properties", 11.0, 600.0, t.dim(0.45)));
+    if !open && !summary.is_empty() {
+        header = header.child(
+            label(&summary, 12.0, 400.0, t.dim(0.62))
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    } else {
+        header = header.child(el().grow(1.0));
+    }
+    header = header.child(label(&count.to_string(), 11.0, 400.0, t.dim(0.45)));
+    if open {
+        header = header.border_sides([0.0, 0.0, 0.6, 0.0], t.dim(0.10));
+    }
+    panel = panel.child(header);
+    if !open {
+        return panel;
+    }
+    for (entry_index, entry) in doc.entries.iter().enumerate() {
+        panel = panel.child(fm_row(dock, entry_index, entry, access, t));
+    }
+    if access == FmAccess::Editable {
+        panel = panel.child(fm_add_row(dock, doc, t));
+    }
+    panel
+}
+
+/// One properties table row.
+fn fm_row(
+    dock: &Dock,
+    entry_index: usize,
+    entry: &front_matter::Entry,
+    access: FmAccess,
+    t: Tokens,
+) -> El {
+    let editable = access == FmAccess::Editable;
+    let mut value_col = col().grow(1.0).shrink().gap(4.0);
+    match &entry.kind {
+        FmKind::Scalar(scalar) => {
+            value_col = value_col.child(if editable {
+                fm_field_box(
+                    fm_field(
+                        dock,
+                        format!("fm-value-{entry_index}"),
+                        entry_index,
+                        &entry.raw,
+                        FmField::Value,
+                        None,
+                        if scalar.value.is_empty() {
+                            "Empty"
+                        } else {
+                            "Value"
+                        },
+                        t,
+                    ),
+                    t,
+                )
+            } else {
+                label(
+                    if scalar.value.is_empty() {
+                        "\u{2014}"
+                    } else {
+                        &scalar.value
+                    },
+                    13.0,
+                    400.0,
+                    t.text,
+                )
+                .wrap()
+            });
+        }
+        FmKind::List { items, .. } => {
+            for (item_index, item) in items.iter().enumerate() {
+                if editable {
+                    value_col = value_col.child(
+                        row()
+                            .items_center()
+                            .gap(4.0)
+                            .child(
+                                fm_field_box(
+                                    fm_field(
+                                        dock,
+                                        format!("fm-item-{entry_index}-{item_index}"),
+                                        entry_index,
+                                        &entry.raw,
+                                        FmField::Item,
+                                        Some(item_index),
+                                        "Item",
+                                        t,
+                                    ),
+                                    t,
+                                )
+                                .grow(1.0)
+                                .shrink(),
+                            )
+                            .child(button(
+                                &format!("fm-remove-item-{entry_index}-{item_index}"),
+                                "\u{2212}",
+                                t,
+                                ButtonKind::Ghost,
+                                move |s: &mut State| {
+                                    s.dock.fm_apply(
+                                        &front_matter::Edit::RemoveListItem {
+                                            entry: entry_index,
+                                            item: item_index,
+                                        },
+                                        &format!("row-{entry_index}"),
+                                    );
+                                },
+                            )),
+                    );
+                } else {
+                    value_col = value_col.child(
+                        label(
+                            &format!("\u{2022} {}", item.scalar.value),
+                            13.0,
+                            400.0,
+                            t.text,
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            if editable {
+                value_col = value_col.child(fm_add_item(dock, entry_index, entry, t));
+            }
+        }
+        FmKind::Readonly(display) => {
+            for line in display.lines() {
+                value_col = value_col.child(
+                    label(
+                        if line.is_empty() { " " } else { line },
+                        12.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .font(font(12.0, 400.0).mono())
+                    .wrap(),
+                );
+            }
+            if editable {
+                value_col = value_col.child(label(
+                    "Edit this value in Source.",
+                    11.0,
+                    400.0,
+                    t.dim(0.45),
+                ));
+            }
+        }
+    }
+    let mut row_el = row()
+        .items_start()
+        .gap(8.0)
+        .child(col().w(160.0).child(if editable {
+            fm_field_box(
+                fm_field(
+                    dock,
+                    format!("fm-key-{entry_index}"),
+                    entry_index,
+                    &entry.raw,
+                    FmField::Key,
+                    None,
+                    "Property",
+                    t,
+                ),
+                t,
+            )
+        } else {
+            label(&entry.key, 13.0, 400.0, t.text)
+                .font(font(12.5, 400.0).mono())
+                .truncate()
+        }))
+        .child(value_col);
+    if editable {
+        row_el = row_el.child(button(
+            &format!("fm-remove-key-{entry_index}"),
+            "\u{2212}",
+            t,
+            ButtonKind::Ghost,
+            move |s: &mut State| {
+                s.dock.fm_apply(
+                    &front_matter::Edit::RemoveKey { entry: entry_index },
+                    &format!("row-{entry_index}"),
+                );
+            },
+        ));
+    }
+    let mut col_el = col()
+        .key(format!("fm-row-{entry_index}"))
+        .gap(4.0)
+        .pl(12.0)
+        .pr(8.0)
+        .py(8.0)
+        .border_sides([0.0, 0.0, 0.6, 0.0], t.dim(0.10))
+        .child(row_el);
+    // Inline errors: key validation first (v1), then the
+    // draft/row error the last commit named.
+    let key_error = dock
+        .fm_drafts
+        .iter()
+        .find(|d| d.entry_raw == entry.raw && d.field == FmField::Key)
+        .and_then(|draft| {
+            // Re-validate against the painted doc shape:
+            // duplicate/empty keys name themselves live.
+            let trimmed = draft.edit.text.trim();
+            if trimmed.is_empty() {
+                Some("A key cannot be empty.".to_owned())
+            } else {
+                None
+            }
+        });
+    let mut errors: Vec<String> = Vec::new();
+    if let Some(error) = key_error {
+        errors.push(error);
+    }
+    for (key, error) in &dock.fm_errors {
+        if (key.starts_with(&entry.raw) || *key == format!("row-{entry_index}"))
+            && !errors.contains(error)
+        {
+            errors.push(error.clone());
+        }
+    }
+    for error in errors {
+        col_el = col_el.child(label(&error, 12.0, 400.0, t.red).wrap());
+    }
+    col_el
+}
+
+/// Add-item row under a list (v1): button, then field +
+/// Add/Cancel.
+fn fm_add_item(dock: &Dock, entry_index: usize, entry: &front_matter::Entry, t: Tokens) -> El {
+    match &dock.fm_adding {
+        Some((raw, edit)) if *raw == entry.raw => row()
+            .items_center()
+            .gap(4.0)
+            .child(
+                fm_field_box(
+                    text_input(edit, font(13.0, 400.0))
+                        .key(format!("fm-new-item-{entry_index}"))
+                        .label(format!("New item of {}", entry.key))
+                        .color(t.text)
+                        .placeholder("New item".to_owned(), t.dim(0.45))
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .dock
+                                .fm_adding
+                                .get_or_insert_with(|| (String::new(), TextEdit::default()))
+                                .1
+                        })
+                        .on_submit(move |s: &mut State, _: &mut rune::Tx| {
+                            fm_add_item_commit(s, entry_index);
+                        })
+                        .grow(1.0)
+                        .shrink(),
+                    t,
+                )
+                .grow(1.0)
+                .shrink(),
+            )
+            .child(button(
+                &format!("fm-add-item-confirm-{entry_index}"),
+                "Add",
+                t,
+                ButtonKind::Secondary,
+                move |s: &mut State| fm_add_item_commit(s, entry_index),
+            ))
+            .child(button(
+                &format!("fm-add-item-cancel-{entry_index}"),
+                "Cancel",
+                t,
+                ButtonKind::Ghost,
+                |s: &mut State| s.dock.fm_adding = None,
+            )),
+        _ => {
+            let raw = entry.raw.clone();
+            row().child(button(
+                &format!("fm-add-item-{entry_index}"),
+                "Add item",
+                t,
+                ButtonKind::Ghost,
+                move |s: &mut State| {
+                    s.dock.fm_adding = Some((raw.clone(), TextEdit::default()));
+                },
+            ))
+        }
+    }
+}
+
+fn fm_add_item_commit(s: &mut State, entry_index: usize) {
+    let Some((_, edit)) = s.dock.fm_adding.clone() else {
+        return;
+    };
+    s.dock.fm_apply(
+        &front_matter::Edit::AddListItem {
+            entry: entry_index,
+            value: edit.text.clone(),
+        },
+        &format!("row-{entry_index}"),
+    );
+    if !s.dock.fm_errors.contains_key(&format!("row-{entry_index}")) {
+        s.dock.fm_adding = None;
+    }
+}
+
+/// Add-property row (v1): key + value + Add, live key
+/// validation.
+fn fm_add_row(dock: &Dock, doc: &front_matter::Doc, t: Tokens) -> El {
+    let live_error = if dock.fm_new_key.text.trim().is_empty() {
+        None
+    } else {
+        front_matter::validate_key(doc, &dock.fm_new_key.text, None)
+    };
+    let error = dock.fm_new_error.clone().or(live_error);
+    let mut col_el = col().gap(4.0).px(12.0).py(10.0).child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(
+                col().w(160.0).child(fm_field_box(
+                    text_input(&dock.fm_new_key, font(12.5, 400.0).mono())
+                        .key("fm-add-key")
+                        .label("New property name".to_owned())
+                        .color(t.text)
+                        .placeholder("Property".to_owned(), t.dim(0.45))
+                        .on_edit(|s: &mut State| {
+                            s.dock.fm_new_error = None;
+                            &mut s.dock.fm_new_key
+                        })
+                        .on_submit(|s: &mut State, _: &mut rune::Tx| fm_add_key(s))
+                        .grow(1.0)
+                        .shrink(),
+                    t,
+                )),
+            )
+            .child(
+                fm_field_box(
+                    text_input(&dock.fm_new_value, font(13.0, 400.0))
+                        .key("fm-add-value")
+                        .label("New property value".to_owned())
+                        .color(t.text)
+                        .placeholder("Value".to_owned(), t.dim(0.45))
+                        .on_edit(|s: &mut State| &mut s.dock.fm_new_value)
+                        .on_submit(|s: &mut State, _: &mut rune::Tx| fm_add_key(s))
+                        .grow(1.0)
+                        .shrink(),
+                    t,
+                )
+                .grow(1.0)
+                .shrink(),
+            )
+            .child(button(
+                "fm-add-button",
+                "Add",
+                t,
+                ButtonKind::Secondary,
+                |s: &mut State| fm_add_key(s),
+            )),
+    );
+    if let Some(error) = error {
+        col_el = col_el.child(label(&error, 12.0, 400.0, t.red).wrap());
+    }
+    col_el
+}
+
+fn fm_add_key(s: &mut State) {
+    let key = s.dock.fm_new_key.text.clone();
+    let value = s.dock.fm_new_value.text.clone();
+    s.dock
+        .fm_apply(&front_matter::Edit::AddKey { key, value }, "fm-add");
+    match s.dock.fm_errors.get("fm-add").cloned() {
+        Some(error) => s.dock.fm_new_error = Some(error),
+        None => {
+            s.dock.fm_new_key = TextEdit::default();
+            s.dock.fm_new_value = TextEdit::default();
+            s.dock.fm_new_error = None;
+        }
+    }
+}
+
 fn code_line(index: usize, line: &str, t: Tokens) -> El {
     row()
         .h(20.0)
@@ -3899,6 +4733,7 @@ fn pull_row(
     additions: Option<u64>,
     deletions: Option<u64>,
     project: &str,
+    follow: Option<(bool, String, String)>,
     t: Tokens,
 ) -> El {
     let (glyph, color) = reason_style(reason, tone, t);
@@ -3960,6 +4795,38 @@ fn pull_row(
                 ),
         )
         .child(stats)
+        .child(match follow {
+            // Follow/Following (v1 detail menu + row mark,
+            // folded onto the row here: no PR detail surface
+            // yet). Pressing toggles the persisted follow;
+            // the first poll baselines, announcing nothing old.
+            Some((following, project_id, url)) => {
+                let title = title.to_owned();
+                button(
+                    &format!("pr-follow-{number}"),
+                    if following { "Following" } else { "Follow" },
+                    t,
+                    if following {
+                        ButtonKind::Secondary
+                    } else {
+                        ButtonKind::Ghost
+                    },
+                    move |s: &mut State| {
+                        let target = crate::pull_follow::Target {
+                            project_id: project_id.clone(),
+                            number,
+                            repo: None,
+                        };
+                        if s.features.follow.is_following(&target) {
+                            s.features.follow.unfollow(&target);
+                        } else {
+                            s.features.follow.follow(target, title.clone(), url.clone());
+                        }
+                    },
+                )
+            }
+            None => el(),
+        })
 }
 
 fn issue_row(
@@ -4029,7 +4896,7 @@ fn issue_row(
         .child(label(&format!("#{number}"), 12.0, 400.0, t.dim(0.34)))
 }
 
-fn links_pane(dock: &Dock, t: Tokens) -> El {
+fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
     let project = &dock.project_name;
     let noun = if dock.links_kind == 0 {
         "pull requests"
@@ -4061,6 +4928,7 @@ fn links_pane(dock: &Dock, t: Tokens) -> El {
                 Some(u64::from(pull.additions)),
                 Some(u64::from(pull.deletions)),
                 project,
+                None,
                 t,
             ));
         }
@@ -4148,6 +5016,11 @@ fn links_pane(dock: &Dock, t: Tokens) -> El {
                 }
                 if dock.links_kind == 0 {
                     for pull in pulls {
+                        let target = crate::pull_follow::Target {
+                            project_id: dock.project_id.clone(),
+                            number: pull.number,
+                            repo: None,
+                        };
                         list = list.child(pull_row(
                             pull.number,
                             &pull.title,
@@ -4156,6 +5029,11 @@ fn links_pane(dock: &Dock, t: Tokens) -> El {
                             pull.additions,
                             pull.deletions,
                             project,
+                            Some((
+                                follow.is_following(&target),
+                                dock.project_id.clone(),
+                                pull.url.clone(),
+                            )),
                             t,
                         ));
                     }
@@ -4824,13 +5702,13 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
 
 /// The dock column: tab strip + active pane, 538 wide, content
 /// fill, left hairline, right card radius (v1 DockShell).
-pub fn view(dock: &Dock, t: Tokens) -> El {
+pub fn view(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
     let pane = match dock.active {
         None => empty_pane(dock, t),
         Some(Tab::Changes) => changes_pane(dock, t),
         Some(Tab::Explorer) => explorer_pane(dock, t),
         Some(Tab::File) => editor_pane(dock, t),
-        Some(Tab::Links) => links_pane(dock, t),
+        Some(Tab::Links) => links_pane(dock, follow, t),
         Some(Tab::Artifacts) => artifacts_pane(dock, t),
         Some(Tab::Notes) => notes_pane(dock, t),
     };

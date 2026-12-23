@@ -526,6 +526,18 @@ pub enum DockData {
     },
     /// Environment write / publish notice line (v1 toast copy).
     Notice(String),
+    /// `github.pr.create` answer: the opened pull request
+    /// (auto-followed, v1 `autoFollowPull`).
+    PrCreated {
+        /// PR number.
+        number: u64,
+        /// PR title.
+        title: String,
+        /// Web URL.
+        url: String,
+        /// State word when reported (`OPEN` follows).
+        state: Option<String>,
+    },
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {

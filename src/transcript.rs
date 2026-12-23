@@ -924,6 +924,18 @@ fn table(rows: &[Vec<String>], t: Tokens, find: &mut Option<FindPaint>) -> El {
     block
 }
 
+/// Markdown document body for the dock file preview
+/// (v1 `MarkdownPreview` rows, GAP 10): same block subset
+/// as transcript prose, no find painting.
+pub(crate) fn markdown_el(src: &str, t: Tokens) -> El {
+    let mut body = col().key("dock-md-body").gap(10.0).w_full();
+    let mut find = None;
+    for block in parse_blocks(src) {
+        body = body.child(block_el(&block, t, &mut find));
+    }
+    body
+}
+
 fn block_el(block: &Block, t: Tokens, find: &mut Option<FindPaint>) -> El {
     match block {
         Block::Para(src) => prose(src, t, 14.0, t.text, find),
