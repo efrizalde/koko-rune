@@ -170,6 +170,28 @@ unchanged.
   hits sit in unpainted turns, snap unchanged by
   construction (not re-measured this lane).
 
+## Landed (feat/palette-order-062)
+
+Recorded from v1 `62b5248` `nav/Palette.tsx` +
+`nav/paletteSearch.ts` + `nav/paletteTabs.ts`:
+threads sort `updated_at` descending before tier
+ranking (input order inside a tier is newest-first;
+the 40-row browse slice is the 40 most recent, a
+query ranks the full list), the All tab mixes active
++ archived by activity (`byPaletteActivity`, stable,
+browse bounded 40), group order is Suggested /
+Threads / Notes / Tasks / Projects / Themes, task
+rows are newest-first bounded 50 with
+key/spaced-key/status keywords, Notes carries v1's
+New note / Capture note… (Ctrl+Shift+N caps) / Open
+Notes commands with v1 keywords, Themes carries the
+Toggle theme row (meta names the destination
+variant, sun in dark / moon in light, flips mode +
+settings theme slot). The UI `Thread` model already
+carried `updated_at` (seeded rows empty, stable), so
+no `main.rs` change was needed and the seeded
+palette snap is unchanged by construction.
+
 ## Deviations / owed
 
 - Archived-hit jump call-site still owed: archived row
@@ -208,11 +230,18 @@ unchanged.
   this build, so a day range can be off by the local
   offset. Same for find row dates (ISO date part, not
   the local day).
-- All-tab Threads order: local rows then archived rows;
-  v1 mixes by `updated_at`, which local rows do not
-  carry in this app's model yet.
 - Palette machine scope is still the single local
-  daemon (machines lane); notes group still owed.
+  daemon (machines lane). Notes group rows (note
+  titles newest-first, 50, open-note) still owed:
+  the notes list + Notes-tab selection are private
+  to `src/dock.rs` and there is no notes page, so
+  the palette commands open the dock destination
+  and New note / Capture note… record an intent +
+  notice instead of opening v1's editor/quick-note
+  overlays. A dock seam (`open_notes` + rows) or a
+  notes page closes it. Space scoping (`inSpace`)
+  of threads/notes/tasks/projects is likewise not
+  ported in the palette.
 - F2 rename, tasks j/k/c/s/p keys still owed. Find
   field focus/select-all on ⌘F owed (no focus API
   used yet).
