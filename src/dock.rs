@@ -25,9 +25,10 @@ use rune::{
 };
 
 use crate::dock_rpc::{
-    ArtifactRow, ChangesData, CommitRow, DiffSource, DockData, DockFetch, EntryRow, FileData,
-    FileVerb, GitAction, GitFileStatus, GitRow, LinksData, LinksKind, NoteRow, ReasonTone,
-    SelectionClick, TurnRow, batch_verb_label, commit_date, discard_batch_warning, discard_warning,
+    ArtifactRow, ChangeRow, ChangesData, CommitRow, DiffSource, DockData, DockFetch, EntryRow,
+    FIND_FILE_CAP, FileData, FileVerb, FindMatch, GitAction, GitFileStatus, GitRow, LinksData,
+    LinksKind, NoteRow, ReasonTone, SelectionClick, Truncated, TurnRow, batch_verb_label,
+    commit_date, discard_batch_warning, discard_warning, find_count_text, find_in_visible_patches,
     git_write_blocker, next_file_selection, prune_file_selection, relative_time, repo_label,
     save_conflicted, save_convert_encoding, selected_batch_paths, selection_blocker_line,
     staging_blocker,
@@ -428,6 +429,25 @@ pub struct Dock {
     /// narrows the visible list only, never stage/discard/
     /// commit/copy-patch (those act on the full tree).
     changes_filter: TextEdit,
+    /// Find in diff query (v1 `findQuery`, DiffPane mode
+    /// `all`; here the Changes pane is the diff view, so the
+    /// field sits under Filter files, live only — the seeded
+    /// list scene paints no find row, as v1 list mode).
+    find_query: TextEdit,
+    /// Loaded find patches by path (v1 `findPatches`): they
+    /// outlive a path-filter change; only visible files
+    /// count (e98b792).
+    find_patches: Vec<(String, String)>,
+    /// Files whose patch load failed (v1 `findFailed`): a
+    /// failed file simply has no matches.
+    find_failed: Vec<String>,
+    /// Some loaded patch was truncated (v1 `findTruncated`).
+    find_truncated: Truncated,
+    /// (thread, source) the loaded patches belong to; stale
+    /// settles for another source drop.
+    find_key: Option<(String, DiffSource)>,
+    /// Patch load in flight (v1 loads one file at a time).
+    find_in_flight: Option<String>,
     history_search: TextEdit,
     links_search: TextEdit,
     links_kind: usize,
@@ -556,6 +576,12 @@ impl Default for Dock {
             tree_selected: String::new(),
             file_search: TextEdit::default(),
             changes_filter: TextEdit::default(),
+            find_query: TextEdit::default(),
+            find_patches: Vec::new(),
+            find_failed: Vec::new(),
+            find_truncated: Truncated::No,
+            find_key: None,
+            find_in_flight: None,
             history_search: TextEdit::default(),
             links_search: TextEdit::default(),
             links_kind: 0,
@@ -866,6 +892,7 @@ impl Dock {
         self.note_error = None;
         self.seen_note.clear();
         self.busy = None;
+        self.clear_find();
         self.clear_selection();
         self.confirming_discard = None;
         self.file_busy = None;
@@ -1159,6 +1186,12 @@ impl Dock {
 
     fn queue_changes(&mut self, refresh: Refresh) {
         let force = refresh == Refresh::Force;
+        if force {
+            // A refresh/source change reloads the diff; loaded
+            // find patches describe the old one (v1 clears on
+            // generation and on every source pick).
+            self.clear_find();
+        }
         if self.thread_id.is_empty() {
             return;
         }
@@ -1406,6 +1439,7 @@ impl Dock {
                 body: self.note.text.clone(),
             });
         }
+        self.queue_find();
         self.pending.len() != before
     }
 
@@ -1419,6 +1453,9 @@ impl Dock {
                     != Some(self.history_search.text.trim()))
                 || (!self.file_search.text.trim().is_empty()
                     && self.search_key.as_deref() != Some(self.file_search.text.trim()))
+                || (self.searching()
+                    && self.find_in_flight.is_none()
+                    && self.find_wanted_path().is_some())
                 || (!self.note.text.trim().is_empty()
                     && self.note_saved.is_none()
                     && !self.note_saving
@@ -1441,19 +1478,61 @@ impl Dock {
                 // (v1 prune on visible order change).
                 let order = self.visible_change_paths();
                 self.selected_paths = prune_file_selection(&self.selected_paths, &order);
+                let mut rediffing = false;
                 if self.source == Source::Turn && self.turn_id.is_none() {
                     // First checkpoint read: land on the newest
                     // turn and diff it (v1 picker default).
                     self.turn_id = self.turns.last().map(|turn| turn.turn_id.clone());
                     if self.turn_id.is_some() {
                         self.queue_changes(Refresh::Force);
+                        rediffing = true;
                     }
+                }
+                if !rediffing {
+                    self.queue_find();
                 }
             }
             (DockFetch::Changes { thread_id, source }, Err(reason))
                 if self.changes_key.as_ref() == Some(&(thread_id.clone(), source.clone())) =>
             {
                 self.changes.fail(reason);
+            }
+            (
+                DockFetch::FindPatch {
+                    thread_id,
+                    source,
+                    path,
+                },
+                Ok(DockData::FindPatch { patch, truncated }),
+            ) if self.find_key.as_ref() == Some(&(thread_id.clone(), source.clone())) => {
+                if self.find_in_flight.as_deref() == Some(path.as_str()) {
+                    self.find_in_flight = None;
+                }
+                if !self.find_patches.iter().any(|(p, _)| p == path) {
+                    self.find_patches.push((path.clone(), patch));
+                }
+                if truncated == Truncated::Yes {
+                    self.find_truncated = Truncated::Yes;
+                }
+                self.queue_find();
+            }
+            (
+                DockFetch::FindPatch {
+                    thread_id,
+                    source,
+                    path,
+                },
+                Err(_),
+            ) if self.find_key.as_ref() == Some(&(thread_id.clone(), source.clone())) => {
+                // A file that fails to load simply has no
+                // matches (v1); the next file still loads.
+                if self.find_in_flight.as_deref() == Some(path.as_str()) {
+                    self.find_in_flight = None;
+                }
+                if !self.find_failed.contains(path) {
+                    self.find_failed.push(path.clone());
+                }
+                self.queue_find();
             }
             (
                 DockFetch::History {
@@ -1795,6 +1874,93 @@ impl Dock {
         self.selected_paths.clear();
         self.selection_anchor = None;
         self.confirming_batch_discard = false;
+    }
+
+    /// Drops loaded find patches (v1 source pick / refresh).
+    /// The query stays, so the count reloads against the new
+    /// diff instead of vanishing.
+    fn clear_find(&mut self) {
+        self.find_patches.clear();
+        self.find_failed.clear();
+        self.find_truncated = Truncated::No;
+        self.find_key = None;
+        self.find_in_flight = None;
+    }
+
+    /// Find in diff is live (v1 `searching`): a non-blank
+    /// query on the live pane. Seeded scenes never search.
+    fn searching(&self) -> bool {
+        !self.seeded && !self.find_query.text.trim().is_empty()
+    }
+
+    /// Visible changed files in paint order (path filter
+    /// applied, as v1 `files`): find counts and loads read
+    /// these only, never the full tree.
+    fn visible_files(&self) -> Vec<&ChangeRow> {
+        match self
+            .changes
+            .data()
+            .and_then(|data| data.files.as_ref().ok())
+        {
+            Some(all) => filter_files(all, &self.changes_filter.text, |f| {
+                (f.path.as_str(), f.old_path.as_deref())
+            }),
+            None => Vec::new(),
+        }
+    }
+
+    /// Next patch to load (v1 find effect): the first of the
+    /// first `FIND_FILE_CAP` visible text files with no
+    /// loaded or failed patch yet.
+    fn find_wanted_path(&self) -> Option<String> {
+        self.visible_files()
+            .into_iter()
+            .filter(|file| !file.binary)
+            .take(FIND_FILE_CAP)
+            .find(|file| {
+                !self.find_patches.iter().any(|(p, _)| p == &file.path)
+                    && !self.find_failed.contains(&file.path)
+            })
+            .map(|file| file.path.clone())
+    }
+
+    /// Queues the next find patch load, one file at a time
+    /// (v1 sequential `threads.diff` per file). Returns
+    /// whether a load queued.
+    fn queue_find(&mut self) -> bool {
+        if !self.searching() || self.find_in_flight.is_some() || self.thread_id.is_empty() {
+            return false;
+        }
+        let Some(source) = self.source.diff_source(self) else {
+            return false;
+        };
+        let Some(path) = self.find_wanted_path() else {
+            return false;
+        };
+        self.find_key = Some((self.thread_id.clone(), source.clone()));
+        self.find_in_flight = Some(path.clone());
+        self.queue(DockFetch::FindPatch {
+            thread_id: self.thread_id.clone(),
+            source,
+            path,
+        });
+        true
+    }
+
+    /// Matches over the visible files only (v1
+    /// `findInVisiblePatches`, e98b792) plus the visible
+    /// text-file count the cap note bases on.
+    fn find_matches(&self) -> (Vec<(String, FindMatch)>, usize) {
+        let files = self.visible_files();
+        let visible_text = files.iter().filter(|file| !file.binary).count();
+        if !self.searching() {
+            return (Vec::new(), visible_text);
+        }
+        let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+        (
+            find_in_visible_patches(&self.find_patches, &paths, &self.find_query.text),
+            visible_text,
+        )
     }
 
     /// Visible changed-file paths in paint order (live list).
@@ -4063,6 +4229,42 @@ fn filter_files<'a, T>(
         .collect()
 }
 
+/// Match summary under a matched file (v1 FileDiff block):
+/// `N matches in this file` + the first five matching lines
+/// signed and trimmed.
+fn find_match_summary(path: &str, found: &FindMatch, t: Tokens) -> El {
+    let mut block = col()
+        .key(format!("diff-find-match-{path}"))
+        .mx(6.0)
+        .px(8.0)
+        .pt(2.0)
+        .pb(6.0)
+        .gap(1.0)
+        .child(label(
+            &format!(
+                "{} {} in this file",
+                found.count,
+                if found.count == 1 { "match" } else { "matches" }
+            ),
+            11.0,
+            400.0,
+            t.dim(0.45),
+        ));
+    for line in found.lines.iter().take(5) {
+        block = block.child(
+            label(
+                &format!("{} {}", line.kind.sign(), line.text.trim()),
+                11.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .shrink()
+            .truncate(),
+        );
+    }
+    block
+}
+
 fn changes_pane(dock: &Dock, t: Tokens) -> El {
     let sources = [
         Source::Thread,
@@ -4225,15 +4427,42 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 .key("diff-files-filter-count"),
         );
     }
-    pane = pane.child(
-        col()
-            .px(8.0)
-            .pt(1.0)
-            .gap(7.0)
-            .child(source_row)
-            .child(caption)
-            .child(filter_row),
-    );
+    // Find in diff (v1 DiffPane `all` mode row under Filter
+    // files): field + live count beside it. Live only — the
+    // seeded list scene is v1 list mode, which has no find
+    // row, so seeded snaps stay unchanged by construction.
+    let (find_matches, find_visible_text) = dock.find_matches();
+    let mut header = col()
+        .px(8.0)
+        .pt(1.0)
+        .gap(7.0)
+        .child(source_row)
+        .child(caption)
+        .child(filter_row);
+    if !dock.seeded {
+        let mut find_row = row().items_center().gap(6.0).child(search(
+            "diff-find",
+            &dock.find_query,
+            "Find in diff",
+            24.0,
+            t,
+            |s: &mut State| &mut s.dock.find_query,
+        ));
+        if dock.searching() {
+            let total: usize = find_matches.iter().map(|(_, m)| m.count).sum();
+            find_row = find_row.child(
+                label(
+                    &find_count_text(total, find_visible_text, dock.find_truncated),
+                    11.0,
+                    400.0,
+                    t.dim(0.45),
+                )
+                .key("diff-find-count"),
+            );
+        }
+        header = header.child(find_row);
+    }
+    pane = pane.child(header);
     if dock.source == Source::Commit {
         pane = pane.child(history_pane(dock, t));
     }
@@ -4364,6 +4593,13 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                     && let Some(status) = status_of(&change.path)
                 {
                     list = list.child(file_action_row(dock, status, t));
+                }
+                // Matches unfold their file (v1): the summary
+                // block under the row, first five lines.
+                if let Some((_, found)) = find_matches.iter().find(|(path, _)| path == &change.path)
+                    && found.count > 0
+                {
+                    list = list.child(find_match_summary(&change.path, found, t));
                 }
             }
             pane.child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
@@ -7511,6 +7747,96 @@ mod tests {
         dock.click_change("a.txt", SelectionClick::Plain);
         dock.pick_source(Source::Staged);
         assert!(dock.selected_paths.is_empty());
+    }
+
+    #[test]
+    fn find_in_diff_loads_patches_and_counts_visible_only() {
+        use crate::dock_rpc::{ChangeRow, ChangesData, DockData, DockFetch, GitRow};
+
+        let mut dock = live_dock();
+        dock.choose(Tab::Changes);
+        let _ = dock.take_pending();
+        let file = |path: &str, binary: bool| ChangeRow {
+            path: path.into(),
+            old_path: None,
+            additions: 1,
+            deletions: 0,
+            generated: false,
+            binary,
+        };
+        dock.apply(
+            &DockFetch::Changes {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+            },
+            Ok(DockData::Changes(Box::new(ChangesData {
+                git: Ok(GitRow::default()),
+                files: Ok(vec![
+                    file("a.txt", false),
+                    file("b.txt", false),
+                    file("logo.png", true),
+                ]),
+                base: None,
+                turns: Vec::new(),
+            }))),
+        );
+        // Typing queues one patch load at a time (v1), text
+        // files only: binary never loads.
+        dock.find_query.text = "needle".into();
+        assert!(dock.tick(0.0));
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::FindPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "a.txt".into(),
+            }]
+        );
+        dock.apply(
+            &DockFetch::FindPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "a.txt".into(),
+            },
+            Ok(DockData::FindPatch {
+                patch: "@@ -1,2 +1,2 @@\n-old needle\n+new needle\n".into(),
+                truncated: Truncated::Yes,
+            }),
+        );
+        assert_eq!(dock.find_truncated, Truncated::Yes);
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::FindPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "b.txt".into(),
+            }],
+            "next file loads after the first settles"
+        );
+        // A failed load simply has no matches; nothing queues.
+        dock.apply(
+            &DockFetch::FindPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "b.txt".into(),
+            },
+            Err("gone".into()),
+        );
+        assert!(dock.take_pending().is_empty());
+        let (matches, visible_text) = dock.find_matches();
+        assert_eq!(visible_text, 2);
+        assert_eq!(matches.iter().map(|(_, m)| m.count).sum::<usize>(), 2);
+        // Filtering b.txt out keeps a.txt counted; filtering
+        // a.txt out drops its loaded patch from the count
+        // (e98b792 visible-only).
+        dock.changes_filter.text = "b.txt".into();
+        let (matches, _) = dock.find_matches();
+        assert_eq!(matches.iter().map(|(_, m)| m.count).sum::<usize>(), 0);
+        // Source change clears loaded patches; the query
+        // stays and reloads against the new diff.
+        dock.pick_source(Source::Staged);
+        assert!(dock.find_patches.is_empty());
+        assert_eq!(dock.find_query.text, "needle");
     }
 
     #[test]
