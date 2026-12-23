@@ -5696,12 +5696,35 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         }
         Some(session) => {
             for (i, line) in session.lines.iter().enumerate() {
-                screen = screen.child(
-                    label(line, 12.0, 400.0, t.dim(0.70))
-                        .key(format!("terminal-line-{i}"))
+                // A finished command's exit mark sits in the
+                // left padding, clear of the text grid (v1
+                // fa2733d: left -19, width 14, 11px check/cross
+                // in the theme success/failure colours, display
+                // only, named for assistive tools).
+                let mut row_el = row().key(format!("terminal-line-{i}")).h(21.0).child(
+                    label(&line.text, 12.0, 400.0, t.dim(0.70))
                         .font(mono)
+                        .grow(1.0)
+                        .shrink()
                         .truncate(),
                 );
+                if let Some(code) = line.exit_code {
+                    row_el = row_el.child(
+                        el().key(format!("terminal-exit-mark-{i}"))
+                            .role("img")
+                            .label(format!("Exit code {code}"))
+                            .size(14.0, 21.0)
+                            .center()
+                            .absolute(-19.0, 0.0)
+                            .child(label(
+                                if code == 0 { "✓" } else { "✕" },
+                                11.0,
+                                400.0,
+                                if code == 0 { t.green } else { t.red },
+                            )),
+                    );
+                }
+                screen = screen.child(row_el);
             }
             if !session.partial.is_empty() {
                 screen = screen.child(
