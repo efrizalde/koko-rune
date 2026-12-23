@@ -12287,6 +12287,9 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                     );
                 })
                 .grow(1.0)
+                // Ref template cards are 128 tall
+                // (y481-609); content alone paints 121.
+                .min_h(128.0)
                 .gap(2.0)
                 .padding(11.0)
                 .radius(12.0)

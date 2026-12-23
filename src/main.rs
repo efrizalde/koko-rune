@@ -5014,7 +5014,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
             col()
                 .key("picker-effort")
                 .px(13.0)
-                .pt(9.0)
+                // pt5: effort label/slider land on the ref
+                // rows (slider track y372-403, not +4 low).
+                .pt(5.0)
                 .pb(6.0)
                 .gap(8.0)
                 .child(
