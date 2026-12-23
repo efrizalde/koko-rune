@@ -490,10 +490,41 @@ pub fn settle_add(s: &mut State, request: &AddRequest, result: Result<Outcome, S
     }
 }
 
-/// Activity row: 46px two-line form, title over project name
-/// (audit §2.6; settle/reopen affordance not yet wired).
+/// Activity row: 46px two-line form (fc51519): title +
+/// relative timestamp on the top line, project name on
+/// the bottom line with the unsent-draft pencil and
+/// worktree fork at the bottom-right under the
+/// timestamp, each with its tooltip. Projects rows keep
+/// the markers on the top line instead.
 fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tokens) -> El {
     let selected = idx == s.selected && !s.new_chat;
+    let when = crate::rest::relative_when(&th.updated_at, now_secs());
+    let mut bottom = row().items_center().gap(4.0).child(
+        label(project, 12.0, 400.0, t.dim(0.52))
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+    );
+    if th.has_draft(crate::live_draft(s, idx)) {
+        bottom = bottom.child(crate::draft_marker(crate::MarkerSide::Right, t));
+    }
+    if let Some(branch) = &th.worktree_branch {
+        bottom = bottom.child(crate::worktree_marker(branch, crate::MarkerSide::Right, t));
+    }
+    let mut top = row().items_center().gap(4.0).child(
+        label(
+            &th.title,
+            14.0,
+            400.0,
+            if selected { t.text } else { t.dim(0.95) },
+        )
+        .grow(1.0)
+        .shrink()
+        .truncate(),
+    );
+    if !when.is_empty() {
+        top = top.child(label(&when, 12.0, 400.0, t.dim(0.52)));
+    }
     row()
         .key(format!("thread-{idx}"))
         .role("button")
@@ -519,22 +550,13 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
                 .center()
                 .child(icon(&MARK, 13.0).color(crate::CLAUDE)),
         )
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(1.0)
-                .child(
-                    label(
-                        &th.title,
-                        14.0,
-                        400.0,
-                        if selected { t.text } else { t.dim(0.95) },
-                    )
-                    .truncate(),
-                )
-                .child(label(project, 12.0, 400.0, t.dim(0.52)).truncate()),
-        )
+        .child(col().grow(1.0).shrink().child(top).child(bottom))
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0))
 }
 
 /// Activity grouping: Pinned / Active / Working / Settled,

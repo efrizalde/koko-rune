@@ -88,8 +88,6 @@ glyphs! {
     CHECK_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="m8.5 12.5 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="m9.5 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     FOLDER_FILL = r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor"/>"#;
-    RUST = r#"<circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-dasharray="3.4 2.2"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/>"#;
-    MD = r#"<rect x="3" y="6" width="18" height="12" rx="2" fill="currentColor" opacity="0.75"/><path d="M7 15V9l2.5 3L12 9v6M15 9v6m0 0 2-2m-2 2-2-2" stroke="white" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#;
     WARN = r#"<path d="M12 4 21 20H3Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor"/>"#;
     LIST_TREE = r##"<path d="M8 6h13M8 12h13M8 18h13" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01" stroke="#4B4462" stroke-width="3.2" stroke-linecap="round"/>"##;
     FILE_DOC = r##"<path d="M6 3h8l4 4v14H6Z" fill="#FFF5EC" stroke="#4B4462" stroke-width="1.4" stroke-linejoin="round"/><path d="M14 3v4h4" fill="none" stroke="#4B4462" stroke-width="1.4" stroke-linejoin="round"/>"##;
@@ -2184,7 +2182,11 @@ fn change_row(path: &str, additions: u64, deletions: u64, generated: On, t: Toke
                 s.dock.open_file(owned.clone());
             }
         })
-        .child(icon(&RUST, 15.0).color(t.dim(0.6)))
+        .child({
+            // Registry mark + colour (00aa03d), 14px.
+            let (glyph, color) = crate::file_icons::paint_for_path(path, t);
+            icon(glyph, 14.0).color(color)
+        })
         .child(label(name, 13.0, 400.0, t.text).shrink().truncate());
     if !folder.is_empty() {
         row_ = row_.child(label(folder, 12.0, 400.0, t.dim(0.45)).shrink().truncate());
@@ -2812,12 +2814,14 @@ fn tree_visible(dock: &Dock, path: &str, depth: usize) -> bool {
 /// One Explorer tree row (seeded + live share geometry).
 fn tree_row(path: &str, name: &str, depth: usize, is_dir: On, selected: On, t: Tokens) -> El {
     let (is_dir, selected) = (is_dir == On::Yes, selected == On::Yes);
+    // Files paint their registry mark + colour
+    // (00aa03d: Cargo.lock is the rust mark, a bare
+    // `.lock` the lock glyph, .md the markdown mark);
+    // folders keep the pack folder.
     let (glyph, glyph_color) = if is_dir {
         (&FOLDER_FILL, t.pack(0x00FE_C844))
-    } else if name.ends_with(".md") {
-        (&MD, hue(0x004B_A8F5))
     } else {
-        (&RUST, t.dim(0.6))
+        crate::file_icons::paint_for_path(path, t)
     };
     let owned = path.to_owned();
     row()
@@ -2851,7 +2855,7 @@ fn tree_row(path: &str, name: &str, depth: usize, is_dir: On, selected: On, t: T
         .child(
             el().size(16.0, 16.0)
                 .center()
-                .child(icon(glyph, 16.0).color(glyph_color)),
+                .child(icon(glyph, if is_dir { 16.0 } else { 14.0 }).color(glyph_color)),
         )
         .child(
             label(

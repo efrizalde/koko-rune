@@ -58,10 +58,6 @@ static FILE_ICON: Icon = glyph(
     "file",
     r##"<path d="M6 3h8l4 4v14H6Z" fill="#FFF5EC" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M14 3v4h4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##,
 );
-static GEAR_ICON: Icon = glyph(
-    "gear-file",
-    r#"<circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-dasharray="3.4 2.2"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
-);
 static TERM: Icon = glyph(
     "term",
     r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="currentColor" fill-opacity="0.3" stroke="currentColor" stroke-width="2.1"/><path d="m7 9 3 3-3 3M12.5 15.5H17" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -863,6 +859,23 @@ fn attachment_tile(t: Tokens) -> El {
     )
 }
 
+/// Work-fold row glyph: terminal for commands, the
+/// registry mark when the label names a known file
+/// ("Edited src/orders.ts", v1 WorkRun file chip
+/// identity), else the generic file glyph.
+fn tool_icon(tool: &ToolCall, t: Tokens) -> El {
+    if tool.command {
+        return icon(&TERM, 13.0).color(t.dim(0.58));
+    }
+    if let Some(path) = tool.label.rsplit(' ').next()
+        && crate::file_icons::path_looks_like_known_file(path)
+    {
+        let (glyph, color) = crate::file_icons::paint_for_path(path, t);
+        return icon(glyph, 13.0).color(color);
+    }
+    icon(&FILE_ICON, 13.0).color(t.dim(0.58))
+}
+
 fn work_fold(turn: &Turn, idx: usize, t: Tokens) -> El {
     let chevron: &'static Icon = if turn.work_open {
         &crate::CHEV_D
@@ -910,10 +923,7 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens) -> El {
                     .items_center()
                     .gap(8.0)
                     .pl(19.0)
-                    .child(
-                        icon(if tool.command { &TERM } else { &FILE_ICON }, 13.0)
-                            .color(t.dim(0.58)),
-                    )
+                    .child(tool_icon(tool, t))
                     .child(label(&tool.label, 13.5, 400.0, t.dim(0.78))),
             );
             if let Some(diff) = &tool.diff {
@@ -1003,13 +1013,11 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             .pl(12.0)
             .pr(12.0)
             .child(icon(&crate::CHEV_R, 11.0).color(t.pack(0x0070_B8F3)))
-            .child(if slice == Slice::Dock {
-                icon(&GEAR_ICON, 15.0).color(t.dim(0.55))
-            } else {
-                el().size(16.0, 16.0)
-                    .radius(8.0)
-                    .fill(hue(0x00C9_6A45).alpha(0.0))
-                    .border(1.4, hue(0x00C9_6A45).alpha(0.8))
+            .child({
+                // Registry mark + colour at 16px
+                // (00aa03d EditedFiles row).
+                let (glyph, color) = crate::file_icons::paint_for_path(wide_name, t);
+                icon(glyph, 16.0).color(color)
             });
         if wide {
             row_ = row_.child(
