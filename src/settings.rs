@@ -2556,6 +2556,30 @@ impl Settings {
         self.doc = Some(doc);
     }
 
+    /// Tracked-providers write (v1 `updateSettings({
+    /// usage: { ...usage, untracked_providers } })`):
+    /// whole-document update from the held doc, sibling
+    /// usage keys kept. False when no document is held
+    /// (v1 menu items disabled without settings).
+    pub fn set_untracked_providers(&mut self, untracked: &[String]) -> bool {
+        let Some(doc) = &mut self.doc else {
+            return false;
+        };
+        if let Some(obj) = doc.as_object_mut() {
+            let usage = obj
+                .entry("usage".to_owned())
+                .or_insert_with(|| serde_json::json!({}));
+            if !usage.is_object() {
+                *usage = serde_json::json!({});
+            }
+            if let Some(usage) = usage.as_object_mut() {
+                usage.insert("untracked_providers".into(), serde_json::json!(untracked));
+            }
+        }
+        self.outbox.push(Out::SettingsDoc);
+        true
+    }
+
     /// Queues one settings-pane call for `poll` to drain.
     pub fn queue_call(&mut self, call: Call) {
         self.outbox.push(Out::Call(call));

@@ -111,7 +111,10 @@
 //! disk; behaviour recorded from koko-v2's v1-judged core
 //! (attention/org/spaces) + the audit in docs/.
 
-use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, col, el, icon, row, text_input};
+use rune::{
+    Color, El, Icon, Key, KeyEvent, ScrollSpec, Span, TextEdit, col, el, icon, rich, row,
+    text_input,
+};
 
 use crate::dock::{Link, Load};
 use crate::machines_rpc::{FoundRow, MachineAction, MachineOutcome};
@@ -5796,20 +5799,75 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             screen = screen.child(label(note, 12.0, 400.0, t.dim(0.5)).font(mono));
         }
         Some(session) => {
-            for (i, line) in session.lines.iter().enumerate() {
-                // A finished command's exit mark sits in the
-                // left padding, clear of the text grid (v1
-                // fa2733d: left -19, width 14, 11px check/cross
-                // in the theme success/failure colours, display
-                // only, named for assistive tools).
-                let mut row_el = row().key(format!("terminal-line-{i}")).h(21.0).child(
-                    label(&line.text, 12.0, 400.0, t.dim(0.70))
-                        .font(mono)
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                );
-                if let Some(code) = line.exit_code {
+            // Styled grid rows (v1 vt.ts runs): SGR pens
+            // paint as rich spans over the mono base ink;
+            // seeded scenes are plain runs, unchanged.
+            let cursor = session.cursor_paint();
+            for (i, paint_row) in session.paint_rows().iter().enumerate() {
+                let mut text = String::new();
+                let mut spans: Vec<Span> = Vec::new();
+                let mut strikes: Vec<(usize, usize)> = Vec::new();
+                for run in &paint_row.runs {
+                    let start = text.len();
+                    text.push_str(&run.text);
+                    let end = text.len();
+                    let pen = &run.pen;
+                    if *pen == crate::terminal::Pen::default() {
+                        continue;
+                    }
+                    let rgb = |color: crate::terminal::TermColor| {
+                        let (r, g, b) = session.resolve_color(color);
+                        Color::srgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
+                    };
+                    let mut span = Span::new(start, end);
+                    let fg = if pen.hidden {
+                        Some(Color::TRANSPARENT)
+                    } else if pen.inverse {
+                        Some(pen.bg.map_or(t.content, rgb))
+                    } else {
+                        pen.fg.map(rgb)
+                    };
+                    if let Some(color) = fg {
+                        span = span.color(if pen.dim { color.alpha(0.55) } else { color });
+                    } else if pen.dim {
+                        span = span.color(t.dim(0.42));
+                    }
+                    let bg = if pen.inverse {
+                        Some(pen.fg.map_or(t.text, rgb))
+                    } else {
+                        pen.bg.map(rgb)
+                    };
+                    if let Some(color) = bg {
+                        span = span.bg(color, 0.0);
+                    }
+                    if pen.bold {
+                        span = span.weight(700.0);
+                    }
+                    if pen.italic {
+                        span = span.italic();
+                    }
+                    if pen.underline || pen.link.is_some() {
+                        span = span.underline(fg.unwrap_or(t.dim(0.70)));
+                    }
+                    if pen.strike {
+                        strikes.push((start, end));
+                    }
+                    spans.push(span);
+                }
+                let mut line_el = rich(text, spans)
+                    .font(mono)
+                    .color(t.dim(0.70))
+                    .grow(1.0)
+                    .shrink()
+                    .truncate();
+                for (start, end) in strikes {
+                    line_el = line_el.strike(start, end, None);
+                }
+                let mut row_el = row()
+                    .key(format!("terminal-line-{i}"))
+                    .h(21.0)
+                    .child(line_el);
+                if let Some(code) = paint_row.exit_code {
                     row_el = row_el.child(
                         el().key(format!("terminal-exit-mark-{i}"))
                             .role("img")
@@ -5818,22 +5876,33 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                             .center()
                             .absolute(-19.0, 0.0)
                             .child(label(
-                                if code == 0 { "✓" } else { "✕" },
+                                if code == 0 { "\u{2713}" } else { "\u{2715}" },
                                 11.0,
                                 400.0,
                                 if code == 0 { t.green } else { t.red },
                             )),
                     );
                 }
+                if let Some((cursor_row, cursor_col, shape)) = cursor
+                    && cursor_row == i
+                    && session.info.alive
+                {
+                    // Mono cell ~7.2px at 12px (pane math).
+                    #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
+                    let x = cursor_col as f32 * 7.2;
+                    let (w, h, y) = match shape {
+                        crate::terminal::CursorShape::Block => (7.2, 17.0, 2.0),
+                        crate::terminal::CursorShape::Underline => (7.2, 2.0, 17.0),
+                        _ => (2.0, 17.0, 2.0),
+                    };
+                    row_el = row_el.child(
+                        el().key("terminal-cursor")
+                            .size(w, h)
+                            .absolute(x, y)
+                            .fill(t.dim(0.55)),
+                    );
+                }
                 screen = screen.child(row_el);
-            }
-            if !session.partial.is_empty() {
-                screen = screen.child(
-                    label(&session.partial, 12.0, 400.0, t.dim(0.70))
-                        .key("terminal-partial")
-                        .font(mono)
-                        .truncate(),
-                );
             }
             // v1 has no input bar — typing lands in the
             // terminal (raw keys preview on the screen,

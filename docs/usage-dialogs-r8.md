@@ -25,9 +25,10 @@ shapes in `src/features.rs` / `src/terminal.rs`, paint in
   Done), close refused while busy, success re-reads
   limits (v1 onDone = refreshAll). Transport loss settles
   through `feature_in_flight` like every feature call.
-- Still owed: pricing + quota-source dialogs, tracked-
-  providers menu, forecast section, sign-in action,
-  fill/tab persistence, provider marks.
+- Pricing + quota-source dialogs, tracked-providers menu
+  and forecast landed round9 (docs/usage-r9.md). Still
+  owed: sign-in action, fill/tab persistence, provider
+  marks.
 
 ## Terminal VT landed
 
@@ -51,10 +52,9 @@ shapes in `src/features.rs` / `src/terminal.rs`, paint in
 - Soft reset `CSI !p` (v1 `softReset`): application
   cursor + bracketed paste off, wrap on, focus reporting
   kept. RIS also clears the new modes + title.
-- Still owed: full VT emulator (cell grid, SGR, cursor
-  addressing, scroll regions, mouse modes/reporting,
-  synchronized output), selection/copy/find surfaces,
-  visibility/activity votes. Seeded terminal scene
+- Full VT grid landed round9 (docs/usage-r9.md). Still
+  owed: selection/copy/find surfaces, mouse click
+  wiring, visibility/activity votes. Seeded terminal scene
   unchanged by construction (no modes set, title `zsh`).
 
 No v1 reference PNG for these dialogs, so no Δ8 is

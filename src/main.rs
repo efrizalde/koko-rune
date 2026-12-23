@@ -1901,7 +1901,10 @@ impl State {
                     }
                 }
             }
-            daemon::Event::SettingsDoc(doc) => self.settings.apply_doc(doc),
+            daemon::Event::SettingsDoc(doc) => {
+                self.features.untracked = untracked_of(&doc);
+                self.settings.apply_doc(doc);
+            }
             daemon::Event::Schedules { rows, time_zone } => {
                 // Name the project in each line once lists
                 // know it (listLine: timing · project), then
@@ -2204,6 +2207,12 @@ impl State {
                 prefs.master = self.settings.notifications;
                 if let Some(announce) = self.features.apply(&call, result, &prefs) {
                     announce_notice(self, announce);
+                }
+                // Pricing save returned the saved document
+                // (v1 setSettings): adopt it whole.
+                if let Some(doc) = self.features.saved_settings.take() {
+                    self.features.untracked = untracked_of(&doc);
+                    self.settings.apply_doc(doc);
                 }
             }
             daemon::Event::Agent(event) => {
@@ -6099,14 +6108,98 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
-/// Pooled / redeem dialogs (v1 `usage/PooledDialogs.tsx`
+/// `usage.untracked_providers` out of a settings doc.
+fn untracked_of(doc: &serde_json::Value) -> Vec<String> {
+    doc.pointer("/usage/untracked_providers")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Ghost text button (v1 kit Button ghost, dialog rows).
+fn usage_ghost_button(
+    key: String,
+    text: &str,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .px(10.0)
+        .radius(7.0)
+        .hover(t.wash(0.05))
+        .on_press(on_press)
+        .child(label(text, 13.0, 500.0, t.text))
+}
+
+/// Labelled dialog text field (v1 kit TextField).
+fn usage_text_field(
+    key: &str,
+    name: &str,
+    edit: &TextEdit,
+    placeholder: &str,
+    width: Option<f32>,
+    t: Tokens,
+    on_edit: fn(&mut State) -> &mut TextEdit,
+) -> El {
+    let mut field = text_input(edit, font(13.5, 400.0))
+        .single_line()
+        .key(key.to_owned())
+        .label(name.to_owned())
+        .color(t.text)
+        .placeholder(placeholder.to_owned(), t.dim(0.36))
+        .on_edit(on_edit)
+        .padding(9.0)
+        .radius(9.0)
+        .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+        .border(1.0, t.wash(0.10));
+    field = match width {
+        Some(width) => field.w(width),
+        None => field.grow(1.0).shrink(),
+    };
+    col()
+        .gap(4.0)
+        .child(label(name, 11.0, 400.0, t.dim(0.62)))
+        .child(field)
+}
+
+fn pricing_edit(at: usize) -> fn(&mut State) -> &mut TextEdit {
+    match at {
+        0 => |s: &mut State| &mut s.features.pricing_edits[0],
+        1 => |s: &mut State| &mut s.features.pricing_edits[1],
+        2 => |s: &mut State| &mut s.features.pricing_edits[2],
+        3 => |s: &mut State| &mut s.features.pricing_edits[3],
+        4 => |s: &mut State| &mut s.features.pricing_edits[4],
+        5 => |s: &mut State| &mut s.features.pricing_edits[5],
+        _ => |s: &mut State| &mut s.features.pricing_edits[6],
+    }
+}
+
+fn quota_edit(at: usize) -> fn(&mut State) -> &mut TextEdit {
+    match at {
+        0 => |s: &mut State| &mut s.features.quota_edits[0],
+        1 => |s: &mut State| &mut s.features.quota_edits[1],
+        _ => |s: &mut State| &mut s.features.quota_edits[2],
+    }
+}
+
+/// Usage dialogs (pooled/redeem/pricing/quota; v1 `usage/PooledDialogs.tsx` (v1 `usage/PooledDialogs.tsx`
 /// at 49fe014): 512 dialog, header 18/600 + description,
 /// body px16, footer right. Redeem spends a banked credit
 /// only from its confirm; close is refused while busy.
 fn usage_dialog_overlay(s: &State, t: Tokens) -> Option<El> {
     let dialog = s.features.usage_dialog.as_ref()?;
     let now = daemon::now_unix();
-    let (key, title, description, mut body, footer) = match dialog {
+    let (key, title, description, mut body, footer, width) = match dialog {
         features::UsageDialog::Pooled {
             entry,
             account_name,
@@ -6182,6 +6275,7 @@ fn usage_dialog_overlay(s: &State, t: Tokens) -> Option<El> {
                 "This account is signed in on more than one machine. Each window shows the freshest reading; the machines below contributed.".to_owned(),
                 body,
                 footer,
+                512.0,
             )
         }
         features::UsageDialog::Redeem {
@@ -6301,12 +6395,532 @@ fn usage_dialog_overlay(s: &State, t: Tokens) -> Option<El> {
                 ),
                 body,
                 footer,
+                512.0,
+            )
+        }
+        features::UsageDialog::Pricing {
+            doc,
+            prices,
+            mappings,
+            models,
+            busy,
+            error,
+        } => {
+            let mut body = col().gap(12.0).px(16.0).pt(4.0).pb(8.0);
+            if let Some(error) = error {
+                body = body.child(
+                    label(error, 12.0, 400.0, t.red)
+                        .font(font(12.0, 400.0).lh(18.0))
+                        .wrap(),
+                );
+            }
+            if !prices.is_empty() {
+                let mut list = col().gap(8.0);
+                for price in prices {
+                    let model = price.model.clone();
+                    let mut line = format!(
+                        "${} in \u{b7} ${} out",
+                        price.input_per_million, price.output_per_million
+                    );
+                    if let Some(read) = price.cache_read_per_million {
+                        line.push_str(&format!(" \u{b7} ${read} cache read"));
+                    }
+                    if let Some(write) = price.cache_write_per_million {
+                        line.push_str(&format!(" \u{b7} ${write} cache write"));
+                    }
+                    list = list.child(
+                        row()
+                            .items_center()
+                            .gap(12.0)
+                            .child(
+                                label(&price.model, 13.0, 400.0, t.text)
+                                    .grow(1.0)
+                                    .shrink()
+                                    .truncate(),
+                            )
+                            .child(label(&line, 12.0, 400.0, t.dim(0.62)))
+                            .child(usage_ghost_button(
+                                format!("usage-price-remove-{}", price.model),
+                                "Remove",
+                                t,
+                                move |s: &mut State| {
+                                    if let Some(features::UsageDialog::Pricing { prices, .. }) =
+                                        &mut s.features.usage_dialog
+                                    {
+                                        prices.retain(|entry| entry.model != model);
+                                    }
+                                },
+                            )),
+                    );
+                }
+                body = body.child(list);
+            }
+            let mut add = col()
+                .gap(8.0)
+                .child(label("Add a price", 13.0, 600.0, t.text));
+            let unpriced: Vec<&String> = models
+                .iter()
+                .filter(|candidate| !prices.iter().any(|price| &price.model == *candidate))
+                .take(6)
+                .collect();
+            if !unpriced.is_empty() {
+                let mut chips = row().gap(6.0);
+                for candidate in unpriced {
+                    let candidate = candidate.clone();
+                    let active = s.features.pricing_edits[0].text == candidate;
+                    let value = candidate.clone();
+                    chips = chips.child(
+                        row()
+                            .key(format!("usage-price-candidate-{candidate}"))
+                            .role("button")
+                            .label(candidate.clone())
+                            .h(28.0)
+                            .items_center()
+                            .px(10.0)
+                            .radius(8.0)
+                            .fill(if active {
+                                t.text
+                            } else {
+                                t.wash(if t.dark { 0.075 } else { 0.05 })
+                            })
+                            .on_press(move |s: &mut State| {
+                                s.features.pricing_edits[0] = TextEdit::new(&value);
+                            })
+                            .child(label(
+                                &candidate,
+                                12.5,
+                                500.0,
+                                if active { t.content } else { t.text },
+                            )),
+                    );
+                }
+                add = add.child(chips);
+            }
+            add = add
+                .child(usage_text_field(
+                    "usage-price-model",
+                    "Model",
+                    &s.features.pricing_edits[0],
+                    "model-id",
+                    None,
+                    t,
+                    pricing_edit(0),
+                ))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(usage_text_field(
+                            "usage-price-input",
+                            "Input / 1M",
+                            &s.features.pricing_edits[1],
+                            "0.00",
+                            Some(110.0),
+                            t,
+                            pricing_edit(1),
+                        ))
+                        .child(usage_text_field(
+                            "usage-price-output",
+                            "Output / 1M",
+                            &s.features.pricing_edits[2],
+                            "0.00",
+                            Some(110.0),
+                            t,
+                            pricing_edit(2),
+                        ))
+                        .child(usage_text_field(
+                            "usage-price-cache-read",
+                            "Cache read / 1M",
+                            &s.features.pricing_edits[3],
+                            "Input price",
+                            Some(130.0),
+                            t,
+                            pricing_edit(3),
+                        ))
+                        .child(usage_text_field(
+                            "usage-price-cache-write",
+                            "Cache write / 1M",
+                            &s.features.pricing_edits[4],
+                            "Input price",
+                            Some(130.0),
+                            t,
+                            pricing_edit(4),
+                        )),
+                )
+                .child(row().child(dialog_button(
+                    "usage-price-add",
+                    "Add price",
+                    DialogButton::Secondary,
+                    settings::On::Yes,
+                    t,
+                    |s: &mut State| s.features.add_price(),
+                )));
+            body = body.child(add);
+            if !mappings.is_empty() {
+                let mut list = col().gap(8.0);
+                for mapping in mappings {
+                    let from = mapping.from.clone();
+                    list = list.child(
+                        row()
+                            .items_center()
+                            .gap(12.0)
+                            .child(
+                                label(
+                                    &format!("{} \u{2192} {}", mapping.from, mapping.to),
+                                    13.0,
+                                    400.0,
+                                    t.text,
+                                )
+                                .grow(1.0),
+                            )
+                            .child(usage_ghost_button(
+                                format!("usage-mapping-remove-{}", mapping.from),
+                                "Remove",
+                                t,
+                                move |s: &mut State| {
+                                    if let Some(features::UsageDialog::Pricing {
+                                        mappings, ..
+                                    }) = &mut s.features.usage_dialog
+                                    {
+                                        mappings.retain(|entry| entry.from != from);
+                                    }
+                                },
+                            )),
+                    );
+                }
+                body = body.child(list);
+            }
+            body = body.child(
+                col()
+                    .gap(8.0)
+                    .child(label("Map a model", 13.0, 600.0, t.text))
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .child(usage_text_field(
+                                "usage-mapping-from",
+                                "From model",
+                                &s.features.pricing_edits[5],
+                                "preview-model",
+                                Some(200.0),
+                                t,
+                                pricing_edit(5),
+                            ))
+                            .child(usage_text_field(
+                                "usage-mapping-to",
+                                "Count as",
+                                &s.features.pricing_edits[6],
+                                "release-model",
+                                Some(200.0),
+                                t,
+                                pricing_edit(6),
+                            ))
+                            .child(col().pt(15.0).child(dialog_button(
+                                "usage-mapping-add",
+                                "Add mapping",
+                                DialogButton::Secondary,
+                                settings::On::Yes,
+                                t,
+                                |s: &mut State| s.features.add_mapping(),
+                            ))),
+                    ),
+            );
+            let footer = row()
+                .items_center()
+                .gap(8.0)
+                .px(16.0)
+                .py(12.0)
+                .child(el().grow(1.0))
+                .child(dialog_button(
+                    "usage-pricing-cancel",
+                    "Cancel",
+                    DialogButton::Secondary,
+                    settings::On::Yes,
+                    t,
+                    |s: &mut State| s.features.usage_dialog = None,
+                ))
+                .child(dialog_button(
+                    "usage-pricing-save",
+                    if *busy {
+                        "Saving\u{2026}"
+                    } else {
+                        "Save prices"
+                    },
+                    DialogButton::Primary,
+                    (!busy && doc.is_some()).into(),
+                    t,
+                    |s: &mut State| s.features.save_pricing(),
+                ));
+            (
+                "usage-pricing",
+                "Model prices".to_owned(),
+                "Prices are USD per million tokens. Totals priced this way are API-equivalent estimates. A mapping counts one model's usage toward another's totals.".to_owned(),
+                body,
+                footer,
+                560.0,
+            )
+        }
+        features::UsageDialog::Quota {
+            sources,
+            status,
+            editing,
+            busy,
+            error,
+        } => {
+            let mut body = col().gap(12.0).px(16.0).pt(4.0).pb(8.0);
+            if let Some(error) = error {
+                body = body.child(
+                    label(error, 12.0, 400.0, t.red)
+                        .font(font(12.0, 400.0).lh(18.0))
+                        .wrap(),
+                );
+            }
+            if sources.is_empty() && editing.is_none() {
+                body = body.child(
+                    label(
+                        "No quota sources yet. Add one to fold another service's limits into an account card.",
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .font(font(13.0, 400.0).lh(19.0))
+                    .wrap(),
+                );
+            }
+            for source in sources {
+                let health = status.iter().find(|entry| entry.id == source.id);
+                let edit_source = source.clone();
+                let remove_id = source.id.clone();
+                let mut block = col()
+                    .gap(4.0)
+                    .py(8.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], t.wash(0.09))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(12.0)
+                            .child(label(&source.name, 13.0, 500.0, t.text).grow(1.0))
+                            .child(usage_ghost_button(
+                                format!("usage-quota-edit-{}", source.id),
+                                "Edit",
+                                t,
+                                move |s: &mut State| {
+                                    s.features.edit_quota_source(Some(&edit_source));
+                                },
+                            ))
+                            .child(usage_ghost_button(
+                                format!("usage-quota-remove-{}", source.id),
+                                "Remove",
+                                t,
+                                move |s: &mut State| {
+                                    s.features.remove_quota_source(&remove_id);
+                                },
+                            )),
+                    )
+                    .child(label(
+                        &format!(
+                            "{}{} \u{b7} {}",
+                            features::provider_name(&source.provider),
+                            source
+                                .instance
+                                .as_deref()
+                                .map(|instance| format!(" \u{b7} {instance}"))
+                                .unwrap_or_default(),
+                            source.url
+                        ),
+                        12.0,
+                        400.0,
+                        t.dim(0.62),
+                    ));
+                if let Some(health) = health {
+                    let (text, color) = if health.ok {
+                        (
+                            format!(
+                                "Reading windows{}",
+                                features::updated_ago(health.updated_at.as_deref(), now)
+                                    .map(|ago| format!(" \u{b7} updated {ago}"))
+                                    .unwrap_or_default()
+                            ),
+                            t.dim(0.62),
+                        )
+                    } else {
+                        (
+                            health
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "Could not read this source.".to_owned()),
+                            t.red,
+                        )
+                    };
+                    block = block.child(label(&text, 12.0, 400.0, color).wrap());
+                }
+                body = body.child(block);
+            }
+            if let Some(editing) = editing {
+                let mut providers = row().key("usage-quota-provider").gap(6.0);
+                for kind in features::QUOTA_PROVIDERS {
+                    let active = editing.provider == kind;
+                    providers = providers.child(
+                        row()
+                            .key(format!("usage-quota-provider-{kind}"))
+                            .role("button")
+                            .label(features::provider_name(kind).to_owned())
+                            .a11y_selected(active)
+                            .h(28.0)
+                            .items_center()
+                            .px(10.0)
+                            .radius(8.0)
+                            .fill(if active {
+                                t.wash(0.105)
+                            } else {
+                                Color::TRANSPARENT
+                            })
+                            .hover(t.wash(0.05))
+                            .on_press(move |s: &mut State| {
+                                if let Some(features::UsageDialog::Quota {
+                                    editing: Some(editing),
+                                    ..
+                                }) = &mut s.features.usage_dialog
+                                {
+                                    editing.provider = kind.to_owned();
+                                }
+                            })
+                            .child(label(features::provider_name(kind), 12.5, 500.0, t.text)),
+                    );
+                }
+                body = body.child(
+                    col()
+                        .gap(8.0)
+                        .pt(8.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], t.wash(0.09))
+                        .child(usage_text_field(
+                            "usage-quota-name",
+                            "Name",
+                            &s.features.quota_edits[0],
+                            "Team quota",
+                            None,
+                            t,
+                            quota_edit(0),
+                        ))
+                        .child(usage_text_field(
+                            "usage-quota-url",
+                            "URL",
+                            &s.features.quota_edits[1],
+                            "https://example.com/quota",
+                            None,
+                            t,
+                            quota_edit(1),
+                        ))
+                        .child(
+                            col()
+                                .gap(4.0)
+                                .child(label("Provider", 11.0, 400.0, t.dim(0.62)))
+                                .child(providers),
+                        )
+                        .child(usage_text_field(
+                            "usage-quota-instance",
+                            "Account instance (optional)",
+                            &s.features.quota_edits[2],
+                            "Default account",
+                            Some(200.0),
+                            t,
+                            quota_edit(2),
+                        ))
+                        .child(usage_text_field(
+                            "usage-quota-bearer",
+                            "Bearer token (optional)",
+                            &s.features.quota_bearer.0,
+                            if editing.has_bearer {
+                                "Stored, type to replace"
+                            } else {
+                                "None"
+                            },
+                            None,
+                            t,
+                            |s: &mut State| {
+                                if let Some(features::UsageDialog::Quota {
+                                    editing: Some(editing),
+                                    ..
+                                }) = &mut s.features.usage_dialog
+                                {
+                                    editing.bearer_touched = true;
+                                }
+                                &mut s.features.quota_bearer.0
+                            },
+                        ))
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .child(dialog_button(
+                                    "usage-quota-save",
+                                    if *busy {
+                                        "Saving\u{2026}"
+                                    } else {
+                                        "Save source"
+                                    },
+                                    DialogButton::Primary,
+                                    (!busy).into(),
+                                    t,
+                                    |s: &mut State| s.features.save_quota_source(),
+                                ))
+                                .child(usage_ghost_button(
+                                    "usage-quota-cancel-edit".to_owned(),
+                                    "Cancel",
+                                    t,
+                                    |s: &mut State| {
+                                        if let Some(features::UsageDialog::Quota {
+                                            editing, ..
+                                        }) = &mut s.features.usage_dialog
+                                        {
+                                            *editing = None;
+                                        }
+                                        s.features.quota_bearer = features::BearerEdit::default();
+                                    },
+                                )),
+                        ),
+                );
+            }
+            let mut footer = row()
+                .items_center()
+                .gap(8.0)
+                .px(16.0)
+                .py(12.0)
+                .child(el().grow(1.0));
+            if editing.is_none() {
+                footer = footer.child(dialog_button(
+                    "usage-quota-add",
+                    "Add source",
+                    DialogButton::Secondary,
+                    settings::On::Yes,
+                    t,
+                    |s: &mut State| s.features.edit_quota_source(None),
+                ));
+            }
+            footer = footer.child(dialog_button(
+                "usage-quota-close",
+                "Done",
+                DialogButton::Secondary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| s.features.usage_dialog = None,
+            ));
+            (
+                "usage-quota-sources",
+                "Quota sources".to_owned(),
+                "An HTTPS or HTTP endpoint returning versioned account windows. Its windows join the bound account's card.".to_owned(),
+                body,
+                footer,
+                560.0,
             )
         }
     };
     // Header close (v1 DialogHeader X): refused while a
     // redeem is in flight, like the scrim close in v1.
-    let busy = matches!(dialog, features::UsageDialog::Redeem { busy: true, .. });
+    let busy = matches!(
+        dialog,
+        features::UsageDialog::Redeem { busy: true, .. }
+            | features::UsageDialog::Pricing { busy: true, .. }
+            | features::UsageDialog::Quota { busy: true, .. }
+    );
     let mut header = col()
         .gap(6.0)
         .pl(16.0)
@@ -6334,7 +6948,7 @@ fn usage_dialog_overlay(s: &State, t: Tokens) -> Option<El> {
                 .hover(t.wash(0.06))
                 .on_press(|s: &mut State| s.features.usage_dialog = None)
                 .child(label("×", 16.0, 400.0, t.dim(0.62)))
-                .absolute(472.0, 8.0),
+                .absolute(width - 40.0, 8.0),
         );
     }
     body = col().child(header).child(body).child(footer);
@@ -6348,7 +6962,7 @@ fn usage_dialog_overlay(s: &State, t: Tokens) -> Option<El> {
             .fill(Color::BLACK.alpha(0.32))
             .child(
                 body.key(key.to_owned())
-                    .w(512.0)
+                    .w(width)
                     .radius(14.0)
                     .fill(t.content)
                     .border(1.0, t.wash(0.10))
@@ -6638,6 +7252,16 @@ fn limits_view(s: &State, t: Tokens) -> El {
     }
     toolbar = toolbar
         .child(dialog_button(
+            "tracking-menu-button",
+            "Tracked providers",
+            DialogButton::Secondary,
+            settings::On::Yes,
+            t,
+            |s: &mut State| {
+                s.features.tracking_open = !s.features.tracking_open;
+            },
+        ))
+        .child(dialog_button(
             "usage-refresh",
             if f.limits_loading {
                 "Loading…"
@@ -6650,9 +7274,7 @@ fn limits_view(s: &State, t: Tokens) -> El {
             |s: &mut State| {
                 s.features.limits_requested = true;
                 s.features.limits_loading = true;
-                s.features
-                    .outbox
-                    .push(features::Call::Limits { refresh: true });
+                s.features.outbox.push(s.features.limits_call(true));
             },
         ))
         .child(usage_tabs(s, t));
@@ -6670,6 +7292,60 @@ fn limits_view(s: &State, t: Tokens) -> El {
         .border(0.6, t.card_edge)
         .child(toolbar);
     let mut sections = col().key("usage-limits").gap(28.0);
+    if f.tracking_open {
+        // v1 tracking menu: checked = tracked, keep-open
+        // toggles write settings.usage.untracked_providers;
+        // disabled until the settings document lands.
+        let have_doc = s.settings.doc.is_some();
+        let mut menu = col()
+            .key("tracking-menu")
+            .gap(2.0)
+            .padding(8.0)
+            .radius(12.0)
+            .border(1.0, t.wash(0.09));
+        for kind in features::TRACKABLE {
+            let tracked = !f.untracked.iter().any(|entry| entry == kind);
+            let mut item = row()
+                .key(format!("tracking-{kind}"))
+                .role("menuitemcheckbox")
+                .label(features::provider_name(kind).to_owned())
+                .a11y_selected(tracked)
+                .items_center()
+                .gap(8.0)
+                .px(10.0)
+                .py(6.0)
+                .radius(8.0)
+                .child(
+                    label(
+                        if tracked { "\u{2713}" } else { "" },
+                        12.0,
+                        600.0,
+                        if have_doc { t.text } else { t.dim(0.4) },
+                    )
+                    .w(16.0),
+                )
+                .child(label(
+                    features::provider_name(kind),
+                    13.0,
+                    400.0,
+                    if have_doc { t.text } else { t.dim(0.4) },
+                ));
+            if have_doc {
+                item = item.hover(t.wash(0.05)).on_press(move |s: &mut State| {
+                    let untracked = s.features.toggle_tracked(kind);
+                    if !s.settings.set_untracked_providers(&untracked) {
+                        s.features.tracking_error =
+                            Some("Could not save provider tracking. Try again.".to_owned());
+                    }
+                });
+            }
+            menu = menu.child(item);
+        }
+        sections = sections.child(menu);
+    }
+    if let Some(error) = &f.tracking_error {
+        sections = sections.child(label(error, 13.0, 400.0, t.red).wrap());
+    }
     if s.conn != daemon::Conn::Connected {
         sections = sections.child(label(
             "Not connected to kokod — limits load when the daemon answers.",
@@ -6689,7 +7365,10 @@ fn limits_view(s: &State, t: Tokens) -> El {
             ));
         }
     }
-    let groups = f.limits.as_ref().map(features::UsageLimits::groups);
+    let groups = f
+        .limits
+        .as_ref()
+        .map(|limits| limits.groups_excluding(&f.untracked));
     match (&f.limits, &groups) {
         (None, _) => {
             if f.limits_loading || s.conn == daemon::Conn::Connected {
@@ -6698,6 +7377,16 @@ fn limits_view(s: &State, t: Tokens) -> El {
                         .key("usage-limits-loading"),
                 );
             }
+        }
+        (Some(_), Some(groups))
+            if groups.is_empty() && f.untracked.len() >= features::TRACKABLE.len() =>
+        {
+            sections = sections.child(label(
+                "Select a tracked provider to see its limits.",
+                13.0,
+                400.0,
+                t.dim(0.62),
+            ));
         }
         (Some(limits), Some(groups)) if groups.is_empty() => {
             if f.limits_loading || !limits.refreshing.is_empty() {
@@ -6728,9 +7417,18 @@ fn limits_view(s: &State, t: Tokens) -> El {
             let detail = if f.limits_loading || !limits.refreshing.is_empty() {
                 "Updating…".to_owned()
             } else {
-                features::updated_ago(limits.newest_updated(), now)
-                    .map(|ago| format!("Updated {ago}"))
-                    .unwrap_or_default()
+                features::updated_ago(
+                    limits
+                        .providers
+                        .iter()
+                        .chain(&limits.accounts)
+                        .filter(|entry| !f.untracked.contains(&entry.provider))
+                        .filter_map(|entry| entry.updated_at.as_deref())
+                        .max(),
+                    now,
+                )
+                .map(|ago| format!("Updated {ago}"))
+                .unwrap_or_default()
             };
             sections = sections.child(
                 row()
@@ -6789,16 +7487,231 @@ fn limits_view(s: &State, t: Tokens) -> El {
                 }
                 sections = sections.child(group);
             }
+            // Cross-account forecast (v1 ForecastSection),
+            // behind its toggle, untracked folded out.
+            let forecast_providers =
+                features::forecast_providers(limits.forecast.as_ref(), &f.untracked);
+            let hint = features::use_before_reset_label(
+                limits.forecast.as_ref(),
+                &f.untracked,
+                &limits.summaries,
+                now,
+            );
+            if !forecast_providers.is_empty() || hint.is_some() {
+                let mut forecast = col().gap(10.0).child(usage_ghost_button(
+                    "usage-forecast-toggle".to_owned(),
+                    if f.forecast_open {
+                        "Hide cross-account forecast"
+                    } else {
+                        "Show cross-account forecast"
+                    },
+                    t,
+                    |s: &mut State| {
+                        s.features.forecast_open = !s.features.forecast_open;
+                    },
+                ));
+                if f.forecast_open {
+                    let mut section = col().key("usage-forecast").gap(12.0).child(
+                        row()
+                            .items_center()
+                            .gap(12.0)
+                            .child(label("Across accounts", 14.0, 600.0, t.text).grow(1.0))
+                            .child(label(
+                                "Forecasts assume nothing else is used",
+                                12.0,
+                                400.0,
+                                t.dim(0.62),
+                            )),
+                    );
+                    if let Some(hint) = &hint {
+                        section = section.child(
+                            label(hint, 12.0, 400.0, t.text)
+                                .font(font(12.0, 400.0).lh(18.0))
+                                .wrap(),
+                        );
+                    }
+                    for target in &forecast_providers {
+                        let name = features::provider_name(target.provider);
+                        let by_model = f
+                            .forecast_views
+                            .iter()
+                            .find(|(kind, _)| kind == target.provider)
+                            .is_some_and(|(_, by_model)| *by_model);
+                        let mut head = row()
+                            .items_center()
+                            .gap(8.0)
+                            .child(label(name, 13.0, 600.0, t.text).grow(1.0));
+                        if target.split {
+                            let mut segmented = row()
+                                .key(format!("usage-forecast-view-{}", target.provider))
+                                .items_center()
+                                .gap(4.0);
+                            for (value, text) in [(false, "All models"), (true, "By model")] {
+                                let active = by_model == value;
+                                let provider = target.provider.to_owned();
+                                segmented = segmented.child(
+                                    row()
+                                        .key(format!(
+                                            "usage-forecast-view-{}-{}",
+                                            target.provider,
+                                            if value { "by_model" } else { "all_models" }
+                                        ))
+                                        .role("button")
+                                        .label(text.to_owned())
+                                        .a11y_selected(active)
+                                        .h(26.0)
+                                        .items_center()
+                                        .px(10.0)
+                                        .radius(7.0)
+                                        .fill(if active {
+                                            t.wash(0.105)
+                                        } else {
+                                            Color::TRANSPARENT
+                                        })
+                                        .hover(t.wash(0.05))
+                                        .on_press(move |s: &mut State| {
+                                            s.features
+                                                .forecast_views
+                                                .retain(|(kind, _)| kind != &provider);
+                                            s.features
+                                                .forecast_views
+                                                .push((provider.clone(), value));
+                                        })
+                                        .child(label(text, 12.5, 500.0, t.text)),
+                                );
+                            }
+                            head = head.child(segmented);
+                        }
+                        let mut block = col()
+                            .key(format!("usage-forecast-{}", target.provider))
+                            .gap(10.0)
+                            .child(head);
+                        if let Some(headline) = target.headline {
+                            let mut lines = col()
+                                .key(format!("usage-headline-{}", target.provider))
+                                .gap(4.0)
+                                .child(label(
+                                    &features::headline_label(headline),
+                                    13.0,
+                                    400.0,
+                                    t.text,
+                                ));
+                            if let Some(next) = features::headline_next_label(headline, now) {
+                                lines = lines.child(label(&next, 12.0, 400.0, t.dim(0.62)));
+                            }
+                            block = block.child(lines);
+                        }
+                        let pools = features::provider_pools(target, by_model);
+                        for pair in pools.chunks(2) {
+                            let mut line = row().gap(14.0);
+                            for pool in pair {
+                                let remaining = pool.remaining_percent.clamp(0.0, 100.0);
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    reason = "bar proportion"
+                                )]
+                                let bar = row()
+                                    .h(4.0)
+                                    .radius(2.0)
+                                    .fill(t.wash(0.10))
+                                    .child(
+                                        el().grow(remaining as f32)
+                                            .h(4.0)
+                                            .radius(2.0)
+                                            .fill(t.dim(if pool.estimated { 0.4 } else { 0.65 })),
+                                    )
+                                    .child(el().grow((100.0 - remaining) as f32).h(4.0));
+                                let mut card = col()
+                                    .key(format!(
+                                        "usage-pool-{}-{}",
+                                        pool.provider, pool.window_minutes
+                                    ))
+                                    .grow(1.0)
+                                    .shrink()
+                                    .gap(8.0)
+                                    .padding(16.0)
+                                    .radius(12.0)
+                                    .border(1.0, t.wash(0.09))
+                                    .child(
+                                        label(&features::pool_label(pool), 13.0, 500.0, t.text)
+                                            .truncate(),
+                                    )
+                                    .child(label(
+                                        &features::pool_level_label(pool),
+                                        13.0,
+                                        400.0,
+                                        t.text,
+                                    ))
+                                    .child(bar)
+                                    .child(label(
+                                        features::pool_basis_label(pool),
+                                        11.0,
+                                        400.0,
+                                        t.dim(0.62),
+                                    ));
+                                if let Some(unlock) = &pool.unlock {
+                                    card = card.child(label(
+                                        &features::unlock_label(unlock, pool.estimated, now),
+                                        12.0,
+                                        400.0,
+                                        Color::srgb(0x00B7_791F),
+                                    ));
+                                }
+                                for wave in pool.waves.iter().take(4) {
+                                    card = card.child(label(
+                                        &features::wave_label(wave, pool.estimated, now),
+                                        12.0,
+                                        400.0,
+                                        t.dim(0.62),
+                                    ));
+                                }
+                                if let Some(note) = features::exhausted_note(pool) {
+                                    card = card.child(
+                                        label(&note, 11.0, 400.0, t.dim(0.62))
+                                            .font(font(11.0, 400.0).lh(16.0))
+                                            .wrap(),
+                                    );
+                                }
+                                line = line.child(card);
+                            }
+                            if pair.len() == 1 {
+                                line = line.child(el().grow(1.0));
+                            }
+                            block = block.child(line);
+                        }
+                        section = section.child(block);
+                    }
+                    forecast = forecast.child(section);
+                }
+                sections = sections.child(forecast);
+            }
         }
         _ => {}
     }
-    if let Some(limits) = &f.limits {
-        let mut quota =
-            col()
-                .key("usage-quota")
-                .gap(10.0)
-                .child(label("Quota sources", 14.0, 600.0, t.text));
-        if limits.quota_sources.is_empty() {
+    {
+        let limits = f.limits.as_ref();
+        let quota_sources: Vec<&features::QuotaSource> = limits
+            .map(|limits| {
+                limits
+                    .quota_sources
+                    .iter()
+                    .filter(|source| !f.untracked.contains(&source.provider))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut quota = col().key("usage-quota").gap(10.0).child(
+            row()
+                .items_center()
+                .gap(12.0)
+                .child(label("Quota sources", 14.0, 600.0, t.text).grow(1.0))
+                .child(usage_ghost_button(
+                    "usage-quota-manage".to_owned(),
+                    "Manage",
+                    t,
+                    |s: &mut State| s.features.open_quota(),
+                )),
+        );
+        if quota_sources.is_empty() {
             quota = quota.child(label(
                 "Extra limit windows from your own endpoint can join an account card.",
                 12.0,
@@ -6806,7 +7719,7 @@ fn limits_view(s: &State, t: Tokens) -> El {
                 t.dim(0.62),
             ));
         } else {
-            for source in &limits.quota_sources {
+            for source in quota_sources {
                 let (text, color) = if source.ok {
                     (
                         format!(
@@ -6880,18 +7793,43 @@ fn usage_view(s: &State, t: Tokens) -> El {
                 .child(label(name, 13.0, 500.0, t.text)),
         );
     }
-    toolbar = toolbar.child(dialog_button(
-        "usage-refresh",
-        if f.usage_loading {
-            "Loading…"
-        } else {
-            "Refresh"
-        },
-        DialogButton::Secondary,
-        (!f.usage_loading).into(),
-        t,
-        |s: &mut State| s.features.usage_requested = false,
-    ));
+    toolbar = toolbar
+        .child(usage_ghost_button(
+            "usage-prices".to_owned(),
+            "Prices",
+            t,
+            |s: &mut State| {
+                let models = if s.features.usage_group == 1 {
+                    s.features
+                        .usage
+                        .as_ref()
+                        .map(|summary| {
+                            summary
+                                .rows
+                                .iter()
+                                .filter(|row| row.unpriced)
+                                .map(|row| row.key.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                s.features.open_pricing(None, models);
+            },
+        ))
+        .child(dialog_button(
+            "usage-refresh",
+            if f.usage_loading {
+                "Loading…"
+            } else {
+                "Refresh"
+            },
+            DialogButton::Secondary,
+            (!f.usage_loading).into(),
+            t,
+            |s: &mut State| s.features.usage_requested = false,
+        ));
     let mut groups = row().key("usage-group").items_center().gap(4.0);
     for (i, (_, name)) in features::USAGE_GROUPS.iter().enumerate() {
         let active = i == f.usage_group;
@@ -7052,6 +7990,30 @@ fn usage_view(s: &State, t: Tokens) -> El {
                             .shrink()
                             .truncate(),
                         );
+                    if f.usage_group == 1 && usage_row.unpriced {
+                        let model = usage_row.key.clone();
+                        line = line.child(usage_ghost_button(
+                            format!("usage-set-price-{}", usage_row.key),
+                            "Set price",
+                            t,
+                            move |s: &mut State| {
+                                let models = s
+                                    .features
+                                    .usage
+                                    .as_ref()
+                                    .map(|summary| {
+                                        summary
+                                            .rows
+                                            .iter()
+                                            .filter(|row| row.unpriced)
+                                            .map(|row| row.key.clone())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                s.features.open_pricing(Some(model.clone()), models);
+                            },
+                        ));
+                    }
                     for value in [
                         usage_row.turns.to_string(),
                         features::format_tokens(usage_row.input),
@@ -7554,9 +8516,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if !s.features.limits_requested && !s.features.limits_loading {
             s.features.limits_requested = true;
             s.features.limits_loading = true;
-            s.features
-                .outbox
-                .push(features::Call::Limits { refresh: false });
+            s.features.outbox.push(s.features.limits_call(false));
         } else if s.rest.page == rest::Page::Usage
             && !s.features.limits_tab
             && !s.features.usage_requested
@@ -8927,6 +9887,7 @@ mod tests {
         };
         state.rest.page = rest::Page::Usage;
         state.features.limits_tab = true;
+        state.settings.apply_doc(serde_json::json!({ "usage": {} }));
         state.features.limits = features::parse_limits(&serde_json::json!({
             "providers": [],
             "accounts": [{ "provider": "claude-code", "instance": "work",
@@ -8946,6 +9907,23 @@ mod tests {
             "account_summaries": [{ "key": "claude-code:a@example.com",
                 "provider": { "kind": "claude-code", "instance": "work" },
                 "name": "Work", "is_default": true }],
+            "quota_sources": [{ "id": "q1", "name": "Team quota",
+                "provider": "claude-code", "ok": true }],
+            "forecast": { "pools": [{ "provider": "claude-code",
+                "window": "weekly", "window_minutes": 10080,
+                "short": false, "remaining_percent": 52.0,
+                "estimated": true,
+                "members": [
+                    { "instance": "work", "capacity": "plan",
+                      "used_percent": 40.0, "share": 0.5,
+                      "exhausted": false },
+                    { "instance": "home", "capacity": "plan",
+                      "used_percent": 56.0, "share": 0.5,
+                      "exhausted": true }] }],
+                "headlines": [{ "provider": "claude-code",
+                    "window": "weekly", "window_minutes": 10080,
+                    "remaining_percent": 52.0, "estimated": true,
+                    "accounts": 2, "pools_compared": 1 }] },
         }));
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
@@ -8996,6 +9974,73 @@ mod tests {
         assert!(matches!(
             rt.state.features.usage_dialog,
             Some(features::UsageDialog::Redeem { busy: true, .. })
+        ));
+        // Forecast toggle paints the pool; tracking menu
+        // untracks a provider and re-asks limits; quota
+        // Manage and Prices open their dialogs (round9).
+        rt.state.features.usage_dialog = None;
+        rt.frame(6.0 / 60.0);
+        let (fx, fy) = rt
+            .find("usage-forecast-toggle")
+            .expect("forecast toggle paints");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(7.0 / 60.0);
+        assert!(rt.find("usage-forecast").is_some(), "forecast paints");
+        assert!(rt.find("usage-pool-claude-code-10080").is_some());
+        let (tx, ty) = rt
+            .find("tracking-menu-button")
+            .expect("tracked providers paints");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(8.0 / 60.0);
+        assert!(rt.find("tracking-menu").is_some(), "tracking menu paints");
+        let (cx, cy) = rt.find("tracking-codex").expect("codex row paints");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(9.0 / 60.0);
+        assert_eq!(rt.state.features.untracked, ["codex"]);
+        assert!(matches!(
+            rt.state.features.outbox.last(),
+            Some(features::Call::Limits { untracked, .. })
+                if untracked == &["codex".to_owned()]
+        ));
+        rt.state.features.tracking_open = false;
+        rt.state.features.forecast_open = false;
+        rt.frame(19.0 / 60.0);
+        // Manage sits below the fold in this fixture;
+        // open through the same call its press makes,
+        // then a real press repaints with the overlay.
+        assert!(rt.find("usage-quota-manage").is_some());
+        rt.state.features.open_quota();
+        let (tx, ty) = rt.find("tracking-menu-button").expect("toolbar paints");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(20.0 / 60.0);
+        assert!(
+            rt.find("usage-quota-sources").is_some(),
+            "quota dialog paints"
+        );
+        assert!(matches!(
+            rt.state.features.outbox.last(),
+            Some(features::Call::QuotaLoad)
+        ));
+        let (dx, dy) = rt.find("usage-quota-close").expect("done paints");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(21.0 / 60.0);
+        let (ux, uy) = rt.find("usage-tab-Usage").expect("usage tab paints");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(22.0 / 60.0);
+        let (px, py) = rt.find("usage-prices").expect("prices paints");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(23.0 / 60.0);
+        assert!(rt.find("usage-pricing").is_some(), "pricing dialog paints");
+        assert!(matches!(
+            rt.state.features.outbox.last(),
+            Some(features::Call::PricingLoad)
         ));
         // Dialog surfaces paint from a preset state (first
         // frame), like the seeded picker scene.

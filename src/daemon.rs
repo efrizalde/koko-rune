@@ -543,7 +543,7 @@ pub enum Event {
 
 /// UI → client commands, checked between read ticks. Dropping
 /// the handle stops the client thread (channel disconnect).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Drop the socket / cut the backoff and retry now.
     Reconnect,
@@ -5913,6 +5913,7 @@ mod tests {
                         assert_eq!(params["all_accounts"], json!(true));
                         assert_eq!(params["pooled"], json!(true));
                         assert!(params.get("refresh").is_none());
+                        assert_eq!(params["untracked_providers"], json!(["pi"]));
                         json!({"providers": [{ "provider": "codex",
                             "limits": [{ "name": "primary",
                                 "used_percent": 38.0,
@@ -5927,6 +5928,32 @@ mod tests {
                             "window": "primary", "confirm": true })
                         );
                         json!({"message": "Reset applied."})
+                    }
+                    "settings.update" => {
+                        assert_eq!(
+                            params["settings"]["usage"]["model_prices"][0]["model"],
+                            json!("m1")
+                        );
+                        assert_eq!(
+                            params["base"]["usage"]["untracked_providers"],
+                            json!(["pi"])
+                        );
+                        params["settings"].clone()
+                    }
+                    "usage.quota_sources.get" => {
+                        assert_eq!(params, &json!({}));
+                        json!({"sources": [{"id": "q1", "name": "Team",
+                            "url": "https://example.com/quota",
+                            "provider": "codex", "has_bearer": true}],
+                            "status": [{"id": "q1", "ok": true}]})
+                    }
+                    "usage.quota_sources.set" => {
+                        assert_eq!(params["sources"][0]["name"], json!("Team"));
+                        assert!(
+                            params["sources"][0].get("bearer").is_none(),
+                            "untouched bearer stays off the wire"
+                        );
+                        json!({"ok": true})
                     }
                     "usage.summary" => {
                         assert_eq!(params["group_by"], json!("provider"));
@@ -6021,7 +6048,14 @@ mod tests {
             },
         )
         .unwrap();
-        let limits = run(&handle, crate::features::Call::Limits { refresh: false }).unwrap();
+        let limits = run(
+            &handle,
+            crate::features::Call::Limits {
+                refresh: false,
+                untracked: vec!["pi".into()],
+            },
+        )
+        .unwrap();
         assert_eq!(limits["providers"][0]["provider"], json!("codex"));
         assert_eq!(
             limits["account_summaries"][0]["name"],
@@ -6038,6 +6072,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(redeemed["message"], json!("Reset applied."));
+        let pricing = run(&handle, crate::features::Call::PricingLoad).unwrap();
+        assert_eq!(pricing, json!({}));
+        let saved = run(
+            &handle,
+            crate::features::Call::PricingSave {
+                settings: crate::features::DocValue(json!({"usage": {
+                    "model_prices": [{"model": "m1", "input_per_million": 1.0,
+                        "output_per_million": 2.0}],
+                    "model_mappings": [], "untracked_providers": ["pi"]}})),
+                base: crate::features::DocValue(json!({"usage": {
+                    "untracked_providers": ["pi"]}})),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved["usage"]["model_prices"][0]["model"], json!("m1"));
+        let quota = run(&handle, crate::features::Call::QuotaLoad).unwrap();
+        assert_eq!(quota["sources"][0]["id"], json!("q1"));
+        run(
+            &handle,
+            crate::features::Call::QuotaSave {
+                sources: vec![crate::features::QuotaSourceInput {
+                    id: Some("q1".into()),
+                    name: "Team".into(),
+                    url: "https://example.com/quota".into(),
+                    provider: "codex".into(),
+                    instance: None,
+                    bearer: None,
+                }],
+            },
+        )
+        .unwrap();
         let migrated = run(
             &handle,
             crate::features::Call::Migrate {

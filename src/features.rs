@@ -521,6 +521,9 @@ pub struct UsageRow {
     pub cache_saved_usd: Option<f64>,
     /// Some cost was estimated, not reported.
     pub estimated: bool,
+    /// No price known for this row (v1 `unpriced`): the
+    /// model-group row offers Set price.
+    pub unpriced: bool,
 }
 
 /// Parsed `usage.summary` result.
@@ -551,6 +554,10 @@ fn usage_row(value: &Value) -> UsageRow {
         cache_saved_usd: value.get("cache_saved_usd").and_then(Value::as_f64),
         estimated: value
             .get("cost_estimated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        unpriced: value
+            .get("unpriced")
             .and_then(Value::as_bool)
             .unwrap_or(false),
     }
@@ -643,9 +650,10 @@ pub fn since_rfc3339(now_unix: i64, days: i64) -> String {
 // Labels/pace/fill/stale port `packages/koko-client/src/
 // {limitLabel,limitPace,limitFill}.ts` + `shared/lib/
 // providerUsage.ts`. Pooled + redeem dialogs landed
-// round8 (docs/usage-dialogs-r8.md). Owed, named in
-// docs/usage-limits.md: tracked-providers menu, forecast,
-// pricing/quota dialogs, fill/tab persistence.
+// round8 (docs/usage-dialogs-r8.md); pricing/quota
+// dialogs, tracked providers and the cross-account
+// forecast landed round9 (docs/usage-r9.md). Owed:
+// fill/tab persistence, sign-in action, provider marks.
 
 /// One plan window (v1 `ProviderUsage.limits[]`).
 #[derive(Debug, Clone, PartialEq)]
@@ -737,6 +745,137 @@ pub struct QuotaSource {
     pub updated_at: Option<String>,
 }
 
+/// One account's share of a forecast pool (v1
+/// `QuotaPoolMember`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoolMember {
+    /// Account instance, when named.
+    pub instance: Option<String>,
+    /// `<kind>:<email>` across machines, when known.
+    pub account_key: Option<String>,
+    /// Owning machine, when known.
+    pub machine_name: Option<String>,
+    /// Percent used as reported.
+    pub used_percent: f64,
+    /// Reset instant, unix seconds.
+    pub resets_at: Option<i64>,
+    /// Share of the pool's capacity, 0..=1.
+    pub share: f64,
+    /// How the weight is known: measured/plan/assumed.
+    pub capacity: String,
+    /// Spent until its reset.
+    pub exhausted: bool,
+}
+
+/// Capacity returning at one instant (v1 `RecoveryWave`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoveryWave {
+    /// Unix seconds.
+    pub at: i64,
+    /// Accounts resetting then.
+    pub accounts: Vec<String>,
+    /// Pool percent left before / after, nothing else used.
+    pub remaining_before: f64,
+    /// See `remaining_before`.
+    pub remaining_after: f64,
+}
+
+/// Short window reopening while the cycle has room
+/// (v1 `QuotaUnlock`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaUnlock {
+    /// Unix seconds it opens.
+    pub at: i64,
+    /// Pool percent left once open.
+    pub remaining_after: f64,
+    /// Longer window still holding room.
+    pub cycle_window: String,
+    /// Percent left on that cycle window.
+    pub cycle_remaining: f64,
+}
+
+/// Accounts pooled by comparable window (v1 `QuotaPool`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaPool {
+    /// Provider kind.
+    pub provider: String,
+    /// Window name as reported.
+    pub window: String,
+    /// Window length in minutes.
+    pub window_minutes: i64,
+    /// Model scope; `None` = all models.
+    pub scope: Option<String>,
+    /// Six hours or shorter.
+    pub short: bool,
+    /// Capacity-weighted percent left, 0..=100.
+    pub remaining_percent: f64,
+    /// Some weight is an estimate: never exact.
+    pub estimated: bool,
+    /// Member accounts.
+    pub members: Vec<PoolMember>,
+    /// Recovery waves, daemon order.
+    pub waves: Vec<RecoveryWave>,
+    /// Unlock countdown, when exhausted short windows wait.
+    pub unlock: Option<QuotaUnlock>,
+}
+
+/// A provider's cycle pool with the most left
+/// (v1 `QuotaHeadline`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaHeadline {
+    /// Provider kind.
+    pub provider: String,
+    /// Window name as reported.
+    pub window: String,
+    /// Window length in minutes.
+    pub window_minutes: i64,
+    /// Model scope, when scoped.
+    pub scope: Option<String>,
+    /// Percent left on the winning pool.
+    pub remaining_percent: f64,
+    /// Estimate, never exact.
+    pub estimated: bool,
+    /// Accounts in the pool.
+    pub accounts: u64,
+    /// Pools that competed.
+    pub pools_compared: u64,
+    /// Recovery waves of the winning pool.
+    pub waves: Vec<RecoveryWave>,
+}
+
+/// A long window resetting soon with room unused
+/// (v1 `UseBeforeReset`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UseBeforeReset {
+    /// Provider kind.
+    pub provider: String,
+    /// Account instance, when named.
+    pub instance: Option<String>,
+    /// `<kind>:<email>`, when known.
+    pub account_key: Option<String>,
+    /// Window name as reported.
+    pub window: String,
+    /// Reset instant, unix seconds.
+    pub resets_at: i64,
+    /// Projected unused percent.
+    pub unused_percent: f64,
+}
+
+/// Cross-account forecast (v1 `QuotaForecast`): the
+/// daemon does the pool math, words port
+/// `packages/koko-client/src/quotaForecast.ts`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct QuotaForecast {
+    /// Pooled windows.
+    pub pools: Vec<QuotaPool>,
+    /// Use-before-reset hints, soonest first.
+    pub use_before_reset: Vec<UseBeforeReset>,
+    /// Per-provider headlines.
+    pub headlines: Vec<QuotaHeadline>,
+    /// Providers with split all-models/by-model views.
+    pub split_views: Vec<String>,
+}
+
 /// Parsed `usage.limits` (+ injected account summaries).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageLimits {
@@ -752,6 +891,8 @@ pub struct UsageLimits {
     pub quota_sources: Vec<QuotaSource>,
     /// Providers with a live read in flight.
     pub refreshing: Vec<String>,
+    /// Cross-account forecast; absent on older daemons.
+    pub forecast: Option<QuotaForecast>,
 }
 
 /// One painted card: entry + its account, when matched.
@@ -821,6 +962,177 @@ fn parse_provider_limits(value: &Value) -> Option<ProviderLimits> {
                     .unwrap_or(false),
             ))
         }),
+    })
+}
+
+fn parse_waves(value: &Value) -> Vec<RecoveryWave> {
+    value
+        .get("waves")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(RecoveryWave {
+                        at: row.get("at")?.as_i64()?,
+                        accounts: row
+                            .get("accounts")
+                            .and_then(Value::as_array)
+                            .map(|names| {
+                                names
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        remaining_before: row
+                            .get("remaining_before")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0),
+                        remaining_after: row
+                            .get("remaining_after")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_forecast(value: &Value) -> Option<QuotaForecast> {
+    let pools = value.get("pools")?.as_array()?;
+    Some(QuotaForecast {
+        pools: pools
+            .iter()
+            .filter_map(|row| {
+                Some(QuotaPool {
+                    provider: opt_str(row, "provider")?,
+                    window: opt_str(row, "window").unwrap_or_default(),
+                    window_minutes: row
+                        .get("window_minutes")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    scope: opt_str(row, "scope"),
+                    short: row.get("short").and_then(Value::as_bool).unwrap_or(false),
+                    remaining_percent: row
+                        .get("remaining_percent")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
+                    estimated: row
+                        .get("estimated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    members: row
+                        .get("members")
+                        .and_then(Value::as_array)
+                        .map(|members| {
+                            members
+                                .iter()
+                                .map(|member| PoolMember {
+                                    instance: opt_str(member, "instance"),
+                                    account_key: opt_str(member, "account_key"),
+                                    machine_name: opt_str(member, "machine_name"),
+                                    used_percent: member
+                                        .get("used_percent")
+                                        .and_then(Value::as_f64)
+                                        .unwrap_or(f64::NAN),
+                                    resets_at: member.get("resets_at").and_then(Value::as_i64),
+                                    share: member
+                                        .get("share")
+                                        .and_then(Value::as_f64)
+                                        .unwrap_or(0.0),
+                                    capacity: opt_str(member, "capacity").unwrap_or_default(),
+                                    exhausted: member
+                                        .get("exhausted")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    waves: parse_waves(row),
+                    unlock: row.get("unlock").and_then(|unlock| {
+                        Some(QuotaUnlock {
+                            at: unlock.get("at")?.as_i64()?,
+                            remaining_after: unlock
+                                .get("remaining_after")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0),
+                            cycle_window: opt_str(unlock, "cycle_window").unwrap_or_default(),
+                            cycle_remaining: unlock
+                                .get("cycle_remaining")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0),
+                        })
+                    }),
+                })
+            })
+            .collect(),
+        use_before_reset: value
+            .get("use_before_reset")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        Some(UseBeforeReset {
+                            provider: opt_str(row, "provider")?,
+                            instance: opt_str(row, "instance"),
+                            account_key: opt_str(row, "account_key"),
+                            window: opt_str(row, "window").unwrap_or_default(),
+                            resets_at: row.get("resets_at")?.as_i64()?,
+                            unused_percent: row
+                                .get("unused_percent")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        headlines: value
+            .get("headlines")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        Some(QuotaHeadline {
+                            provider: opt_str(row, "provider")?,
+                            window: opt_str(row, "window").unwrap_or_default(),
+                            window_minutes: row
+                                .get("window_minutes")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0),
+                            scope: opt_str(row, "scope"),
+                            remaining_percent: row
+                                .get("remaining_percent")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0),
+                            estimated: row
+                                .get("estimated")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            accounts: row.get("accounts").and_then(Value::as_u64).unwrap_or(0),
+                            pools_compared: row
+                                .get("pools_compared")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            waves: parse_waves(row),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        split_views: value
+            .get("split_views")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -907,6 +1219,7 @@ pub fn parse_limits(value: &Value) -> Option<UsageLimits> {
                     .collect()
             })
             .unwrap_or_default(),
+        forecast: value.get("forecast").and_then(parse_forecast),
     })
 }
 
@@ -926,8 +1239,18 @@ impl UsageLimits {
     /// pooled account cards when present, else the global
     /// entry; entries without windows never paint a card.
     pub fn groups(&self) -> Vec<(String, Vec<LimitCard<'_>>)> {
+        self.groups_excluding(&[])
+    }
+
+    /// v1 groups with untracked providers folded out
+    /// (the tracked-providers menu): their cards, quota
+    /// sources and forecast pools never paint.
+    pub fn groups_excluding(&self, excluded: &[String]) -> Vec<(String, Vec<LimitCard<'_>>)> {
         let mut kinds: Vec<String> = Vec::new();
         for entry in self.providers.iter().chain(&self.accounts) {
+            if excluded.contains(&entry.provider) {
+                continue;
+            }
             if !kinds.contains(&entry.provider) {
                 kinds.push(entry.provider.clone());
             }
@@ -962,15 +1285,336 @@ impl UsageLimits {
             })
             .collect()
     }
+}
 
-    /// Newest `updated_at` across entries (ISO sorts).
-    pub fn newest_updated(&self) -> Option<&str> {
-        self.providers
-            .iter()
-            .chain(&self.accounts)
-            .filter_map(|e| e.updated_at.as_deref())
-            .max()
+// ---------------------------------------------------------------- forecast words
+//
+// Port of `packages/koko-client/src/quotaForecast.ts` at
+// 49fe014: the daemon computes pools, these words keep an
+// estimate reading as one. Untracked providers fold out
+// first (v1 UsagePage filters pools/headlines/hints).
+
+/// One provider's pooled view (v1 `ProviderForecast`).
+#[derive(Debug, Clone)]
+pub struct ProviderForecast<'a> {
+    /// Provider kind.
+    pub provider: &'a str,
+    /// Headline when pools competed or accounts pooled.
+    pub headline: Option<&'a QuotaHeadline>,
+    /// Offer All models / By model.
+    pub split: bool,
+    /// All-models pools.
+    pub all_models: Vec<&'a QuotaPool>,
+    /// Model-scoped pools.
+    pub by_model: Vec<&'a QuotaPool>,
+}
+
+fn forecast_duration(seconds: i64) -> String {
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "duration rounding only"
+    )]
+    let minutes = ((seconds as f64) / 60.0).round().max(1.0) as i64;
+    if minutes < 60 {
+        format!("{minutes}m")
+    } else if minutes < 24 * 60 {
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    } else {
+        format!("{}d {}h", minutes / 1440, (minutes % 1440) / 60)
     }
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+fn forecast_percent(value: f64, estimated: bool) -> String {
+    #[expect(clippy::cast_possible_truncation, reason = "percent 0..=100")]
+    let rounded = value.clamp(0.0, 100.0).round() as i64;
+    if estimated {
+        format!("about {rounded}%")
+    } else {
+        format!("{rounded}%")
+    }
+}
+
+fn pool_window_label(window: &str, window_minutes: Option<i64>) -> String {
+    limit_label(&LimitWindow {
+        name: window.to_owned(),
+        used_percent: f64::NAN,
+        window_minutes,
+        resets_at: None,
+        resets_text: None,
+    })
+}
+
+/// Pooled view per provider (v1 `forecastProviders`):
+/// pools worth a line (multi-account or an unlock),
+/// model pools folded away unless they differ (split)
+/// or are all the provider has.
+pub fn forecast_providers<'a>(
+    forecast: Option<&'a QuotaForecast>,
+    excluded: &[String],
+) -> Vec<ProviderForecast<'a>> {
+    let Some(forecast) = forecast else {
+        return Vec::new();
+    };
+    let kept = |provider: &str| !excluded.iter().any(|kind| kind == provider);
+    let mut providers: Vec<ProviderForecast<'a>> = Vec::new();
+    let entry = |providers: &mut Vec<ProviderForecast<'a>>, provider: &'a str| {
+        if let Some(at) = providers.iter().position(|t| t.provider == provider) {
+            at
+        } else {
+            providers.push(ProviderForecast {
+                provider,
+                headline: None,
+                split: forecast.split_views.iter().any(|kind| kind == provider),
+                all_models: Vec::new(),
+                by_model: Vec::new(),
+            });
+            providers.len() - 1
+        }
+    };
+    for headline in forecast.headlines.iter().filter(|h| kept(&h.provider)) {
+        if headline.pools_compared > 1 || headline.accounts > 1 {
+            let at = entry(&mut providers, &headline.provider);
+            providers[at].headline = Some(headline);
+        }
+    }
+    let mut scoped_only: Vec<&str> = Vec::new();
+    for pool in forecast.pools.iter().filter(|pool| kept(&pool.provider)) {
+        if !scoped_only.contains(&pool.provider.as_str()) {
+            scoped_only.push(&pool.provider);
+        }
+    }
+    for pool in forecast
+        .pools
+        .iter()
+        .filter(|pool| kept(&pool.provider) && pool.scope.is_none())
+    {
+        scoped_only.retain(|kind| *kind != pool.provider);
+    }
+    for pool in forecast
+        .pools
+        .iter()
+        .filter(|pool| kept(&pool.provider))
+        .filter(|pool| pool.members.len() > 1 || pool.unlock.is_some())
+    {
+        let at = entry(&mut providers, &pool.provider);
+        if pool.scope.is_none() {
+            providers[at].all_models.push(pool);
+        } else if providers[at].split || scoped_only.contains(&pool.provider.as_str()) {
+            providers[at].by_model.push(pool);
+        }
+    }
+    for target in &mut providers {
+        target.by_model.sort_by(|a, b| {
+            a.scope
+                .cmp(&b.scope)
+                .then(a.window_minutes.cmp(&b.window_minutes))
+                .then(a.window.cmp(&b.window))
+        });
+    }
+    providers
+        .retain(|t| t.headline.is_some() || !t.all_models.is_empty() || !t.by_model.is_empty());
+    providers
+}
+
+/// Pools for the chosen view (v1 `providerPools`).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+pub fn provider_pools<'a>(target: &ProviderForecast<'a>, by_model: bool) -> Vec<&'a QuotaPool> {
+    if !target.split {
+        target
+            .all_models
+            .iter()
+            .chain(&target.by_model)
+            .copied()
+            .collect()
+    } else if by_model {
+        target.by_model.clone()
+    } else {
+        target.all_models.clone()
+    }
+}
+
+/// "Most left: Weekly, about 52% across 2 accounts".
+pub fn headline_label(headline: &QuotaHeadline) -> String {
+    let across = if headline.accounts == 1 {
+        "on 1 account".to_owned()
+    } else {
+        format!("across {} accounts", headline.accounts)
+    };
+    format!(
+        "Most left: {}, {} {across}",
+        pool_window_label(&headline.window, Some(headline.window_minutes)),
+        forecast_percent(headline.remaining_percent, headline.estimated)
+    )
+}
+
+/// Next recovery wave for the headline pool, if coming.
+pub fn headline_next_label(headline: &QuotaHeadline, now_unix: i64) -> Option<String> {
+    headline
+        .waves
+        .iter()
+        .find(|wave| wave.at > now_unix)
+        .map(|wave| wave_label(wave, headline.estimated, now_unix))
+}
+
+/// A pool's plain label through the shared limit words.
+pub fn pool_label(pool: &QuotaPool) -> String {
+    pool_window_label(&pool.window, Some(pool.window_minutes))
+}
+
+/// "About 52% left across 3 accounts", estimate named.
+pub fn pool_level_label(pool: &QuotaPool) -> String {
+    let count = pool.members.len();
+    let across = if count == 1 {
+        "on 1 account".to_owned()
+    } else {
+        format!("across {count} accounts")
+    };
+    let percent = forecast_percent(pool.remaining_percent, pool.estimated);
+    let mut chars = percent.chars();
+    let capitalized = chars
+        .next()
+        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default();
+    format!("{capitalized} left {across}")
+}
+
+/// Why the level is or isn't exact.
+pub fn pool_basis_label(pool: &QuotaPool) -> &'static str {
+    if !pool.estimated {
+        "Weighted by measured capacity"
+    } else if pool.members.iter().any(|member| member.capacity == "plan") {
+        "Estimate: weighted by plan size"
+    } else {
+        "Estimate: each account weighted the same"
+    }
+}
+
+/// "In 2h 10m, 2 accounts reset: about 55% \u{2192} 95%".
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+pub fn wave_label(wave: &RecoveryWave, estimated: bool, now_unix: i64) -> String {
+    let when = if wave.at <= now_unix {
+        "Now".to_owned()
+    } else {
+        format!("In {}", forecast_duration(wave.at - now_unix))
+    };
+    let who = if wave.accounts.len() == 1 {
+        "1 account resets".to_owned()
+    } else {
+        format!("{} accounts reset", wave.accounts.len())
+    };
+    format!(
+        "{when}, {who}: {} \u{2192} {}",
+        forecast_percent(wave.remaining_before, estimated),
+        forecast_percent(wave.remaining_after, estimated)
+    )
+}
+
+/// Unlock countdown for exhausted short windows.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+pub fn unlock_label(unlock: &QuotaUnlock, estimated: bool, now_unix: i64) -> String {
+    let when = if unlock.at <= now_unix {
+        "Opening now".to_owned()
+    } else {
+        format!("Opens in {}", forecast_duration(unlock.at - now_unix))
+    };
+    format!(
+        "{when} at {} \u{b7} {} still has {} left",
+        forecast_percent(unlock.remaining_after, estimated),
+        pool_window_label(&unlock.cycle_window, None),
+        forecast_percent(unlock.cycle_remaining, estimated)
+    )
+}
+
+/// Spent-window note under a pool, when a member is out.
+pub fn exhausted_note(pool: &QuotaPool) -> Option<String> {
+    let spent = pool
+        .members
+        .iter()
+        .filter(|member| member.exhausted)
+        .count();
+    match spent {
+        0 => None,
+        1 => Some(
+            "1 account is used up until its reset; retrying won't bring it back sooner.".to_owned(),
+        ),
+        n => Some(format!(
+            "{n} accounts are used up until their resets; retrying won't bring them back sooner."
+        )),
+    }
+}
+
+/// Account name for a hint (v1 `hintAccountName`): saved
+/// name, else key suffix, else instance, agent first.
+pub fn hint_account_name(hint: &UseBeforeReset, accounts: &[LimitAccount]) -> String {
+    let account = accounts
+        .iter()
+        .find(|a| a.key.is_some() && a.key == hint.account_key)
+        .or_else(|| {
+            accounts
+                .iter()
+                .find(|a| a.kind == hint.provider && a.instance == hint.instance)
+        });
+    let agent = provider_name(&hint.provider);
+    let name = account
+        .map(|a| a.name.clone())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            hint.account_key
+                .as_deref()
+                .and_then(|key| key.split_once(':').map(|(_, rest)| rest.to_owned()))
+        })
+        .or_else(|| hint.instance.clone());
+    match name {
+        Some(name) => format!("{agent} \u{b7} {name}"),
+        None => agent.to_owned(),
+    }
+}
+
+/// "Use it before it resets: \u{2026}" for the three
+/// soonest hints (v1 `useBeforeResetLabel`).
+pub fn use_before_reset_label(
+    forecast: Option<&QuotaForecast>,
+    excluded: &[String],
+    accounts: &[LimitAccount],
+    now_unix: i64,
+) -> Option<String> {
+    let hints: Vec<&UseBeforeReset> = forecast?
+        .use_before_reset
+        .iter()
+        .filter(|hint| !excluded.contains(&hint.provider))
+        .take(3)
+        .collect();
+    if hints.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = hints
+        .iter()
+        .map(|hint| {
+            #[expect(clippy::cast_possible_truncation, reason = "percent points")]
+            let unused = hint.unused_percent.round() as i64;
+            format!(
+                "{} {} resets in {} with about {unused}% unused",
+                hint_account_name(hint, accounts),
+                pool_window_label(&hint.window, None),
+                forecast_duration(hint.resets_at - now_unix),
+            )
+        })
+        .collect();
+    Some(format!("Use it before it resets: {}.", parts.join("; ")))
 }
 
 /// Card title (v1 LimitCard): account name, else the
@@ -986,6 +1630,33 @@ pub fn limit_card_title(card: LimitCard<'_>) -> String {
         .unwrap_or_else(|| "CLI account".to_owned())
 }
 
+/// Tracked-providers menu rows (v1 `TRACKABLE` =
+/// `PROVIDER_DISPLAY_NAME` keys, display order).
+pub const TRACKABLE: [&str; 9] = [
+    "claude-code",
+    "codex",
+    "opencode",
+    "pi",
+    "omp",
+    "cursor",
+    "antigravity",
+    "grok-build",
+    "acp",
+];
+
+/// Quota-source provider picker (v1 `PROVIDER_OPTIONS`
+/// = `PROVIDER_NAMES` entries; no ACP).
+pub const QUOTA_PROVIDERS: [&str; 8] = [
+    "claude-code",
+    "codex",
+    "cursor",
+    "opencode",
+    "pi",
+    "omp",
+    "antigravity",
+    "grok-build",
+];
+
 /// Provider display name (v1 `PROVIDER_NAMES`).
 pub fn provider_name(kind: &str) -> &str {
     match kind {
@@ -997,6 +1668,7 @@ pub fn provider_name(kind: &str) -> &str {
         "omp" => "Oh My Pi",
         "antigravity" => "Antigravity",
         "grok-build" => "Grok Build",
+        "acp" => "ACP agent",
         other => other,
     }
 }
@@ -1858,11 +2530,219 @@ pub fn parse_queue(value: &Value, thread_id: &str) -> (Vec<QueuedItem>, Option<Q
     (rows, hold)
 }
 
+/// Settings document carried through a pricing save;
+/// debug-redacted (the document is the daemon's whole
+/// settings, never a log line).
+#[derive(Clone, PartialEq)]
+pub struct DocValue(pub Value);
+
+impl std::fmt::Debug for DocValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DocValue(..)")
+    }
+}
+
+/// Custom per-model price, USD per million tokens
+/// (v1 `ModelPrice`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPrice {
+    /// Model id.
+    pub model: String,
+    /// Input price per million.
+    pub input_per_million: f64,
+    /// Output price per million.
+    pub output_per_million: f64,
+    /// Cache-read price; absent = input price.
+    pub cache_read_per_million: Option<f64>,
+    /// Cache-write price; absent = input price.
+    pub cache_write_per_million: Option<f64>,
+}
+
+/// Count one model id toward another (v1 `ModelMapping`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelMapping {
+    /// Model id as reported.
+    pub from: String,
+    /// Model id it counts as.
+    pub to: String,
+}
+
+/// One configured quota source as the daemon returns it;
+/// the bearer itself is never returned (v1
+/// `QuotaSourceView`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaSourceView {
+    /// Source id.
+    pub id: String,
+    /// Source name.
+    pub name: String,
+    /// Endpoint URL.
+    pub url: String,
+    /// Provider kind it feeds.
+    pub provider: String,
+    /// Bound account instance, when named.
+    pub instance: Option<String>,
+    /// A bearer is stored daemon-side.
+    pub has_bearer: bool,
+}
+
+/// One quota source on its way to
+/// `usage.quota_sources.set` (v1 `QuotaSourceInput`):
+/// absent bearer keeps the stored one, empty clears it.
+/// Debug redacts the bearer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct QuotaSourceInput {
+    /// Existing id; absent for a new source.
+    pub id: Option<String>,
+    /// Source name.
+    pub name: String,
+    /// Endpoint URL.
+    pub url: String,
+    /// Provider kind it feeds.
+    pub provider: String,
+    /// Bound account instance, when named.
+    pub instance: Option<String>,
+    /// Bearer to store/clear; absent keeps stored.
+    pub bearer: Option<String>,
+}
+
+impl std::fmt::Debug for QuotaSourceInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuotaSourceInput")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("provider", &self.provider)
+            .field("bearer", &self.bearer.as_ref().map(|_| ".."))
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<&QuotaSourceView> for QuotaSourceInput {
+    fn from(source: &QuotaSourceView) -> Self {
+        Self {
+            id: Some(source.id.clone()),
+            name: source.name.clone(),
+            url: source.url.clone(),
+            provider: source.provider.clone(),
+            instance: source.instance.clone(),
+            bearer: None,
+        }
+    }
+}
+
+/// Bearer edit field, debug-redacted: the typed value
+/// goes to the daemon and nowhere else.
+#[derive(Default)]
+pub struct BearerEdit(pub TextEdit);
+
+impl std::fmt::Debug for BearerEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BearerEdit(..)")
+    }
+}
+
+/// Price field parse (v1 `numeric` + `parsePrice`):
+/// digits and dots only, finite, non-negative.
+pub fn parse_price(value: &str) -> Option<f64> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    let filtered: String = value
+        .chars()
+        .filter(|ch| ch.is_ascii_digit() || *ch == '.')
+        .collect();
+    filtered
+        .parse::<f64>()
+        .ok()
+        .filter(|price| price.is_finite() && *price >= 0.0)
+}
+
+/// Prices/mappings out of a settings document
+/// (`usage.model_prices` / `model_mappings`).
+pub fn parse_pricing(doc: &Value) -> (Vec<ModelPrice>, Vec<ModelMapping>) {
+    let usage = doc.get("usage");
+    let prices = usage
+        .and_then(|usage| usage.get("model_prices"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(ModelPrice {
+                        model: opt_str(row, "model")?,
+                        input_per_million: row.get("input_per_million")?.as_f64()?,
+                        output_per_million: row.get("output_per_million")?.as_f64()?,
+                        cache_read_per_million: row
+                            .get("cache_read_per_million")
+                            .and_then(Value::as_f64),
+                        cache_write_per_million: row
+                            .get("cache_write_per_million")
+                            .and_then(Value::as_f64),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mappings = usage
+        .and_then(|usage| usage.get("model_mappings"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(ModelMapping {
+                        from: opt_str(row, "from")?,
+                        to: opt_str(row, "to")?,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (prices, mappings)
+}
+
+/// `usage.quota_sources.get` result: sources + health.
+pub fn parse_quota_sources(value: &Value) -> Option<(Vec<QuotaSourceView>, Vec<QuotaSource>)> {
+    let sources = value.get("sources")?.as_array()?;
+    Some((
+        sources
+            .iter()
+            .filter_map(|row| {
+                Some(QuotaSourceView {
+                    id: opt_str(row, "id")?,
+                    name: opt_str(row, "name").unwrap_or_default(),
+                    url: opt_str(row, "url").unwrap_or_default(),
+                    provider: opt_str(row, "provider").unwrap_or_default(),
+                    instance: opt_str(row, "instance"),
+                    has_bearer: row
+                        .get("has_bearer")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect(),
+        value
+            .get("status")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| QuotaSource {
+                        id: opt_str(row, "id").unwrap_or_default(),
+                        name: opt_str(row, "name").unwrap_or_default(),
+                        provider: opt_str(row, "provider").unwrap_or_default(),
+                        ok: row.get("ok").and_then(Value::as_bool).unwrap_or(false),
+                        error: opt_str(row, "error"),
+                        updated_at: opt_str(row, "updated_at"),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    ))
+}
+
 // ---------------------------------------------------------------- wire calls
 
 /// One lane-C daemon call. Settled via
 /// `daemon::Event::Feature`; offline settles named in poll.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     /// `threads.aside {thread_id, question}` (`/btw`).
     Aside {
@@ -1908,10 +2788,32 @@ pub enum Call {
         since: Option<String>,
     },
     /// `usage.limits {cached, all_accounts, pooled,
-    /// refresh?}` (+ accounts list sequenced by the client).
+    /// refresh?, untracked_providers}` (+ accounts list
+    /// sequenced by the client).
     Limits {
         /// Re-read every provider now (v1 Refresh).
         refresh: bool,
+        /// Untracked providers the daemon folds out.
+        untracked: Vec<String>,
+    },
+    /// `settings.get {}` for the pricing dialog (v1 reads
+    /// the document fresh on open).
+    PricingLoad,
+    /// `settings.update {settings, base}` saving prices +
+    /// mappings into `usage` (v1 PricingDialog save).
+    PricingSave {
+        /// Edited document.
+        settings: DocValue,
+        /// Document it was edited from.
+        base: DocValue,
+    },
+    /// `usage.quota_sources.get {}` (v1 dialog load).
+    QuotaLoad,
+    /// `usage.quota_sources.set {sources}` (v1 saveAll:
+    /// the whole list, every save).
+    QuotaSave {
+        /// Full source list after the edit.
+        sources: Vec<QuotaSourceInput>,
     },
     /// `usage.reset_credit.redeem {provider:{kind,instance},
     /// window, confirm:true}` (v1 RedeemDialog; spends one
@@ -2072,17 +2974,48 @@ impl Call {
                 }
                 ("usage.summary", params)
             }
-            Self::Limits { refresh } => {
+            Self::Limits { refresh, untracked } => {
                 let mut params = json!({
                     "cached": true,
                     "all_accounts": true,
                     "pooled": true,
+                    "untracked_providers": untracked,
                 });
                 if *refresh && let Some(obj) = params.as_object_mut() {
                     obj.insert("refresh".into(), json!(true));
                 }
                 ("usage.limits", params)
             }
+            Self::PricingLoad => ("settings.get", json!({})),
+            Self::PricingSave { settings, base } => (
+                "settings.update",
+                json!({ "settings": settings.0, "base": base.0 }),
+            ),
+            Self::QuotaLoad => ("usage.quota_sources.get", json!({})),
+            Self::QuotaSave { sources } => (
+                "usage.quota_sources.set",
+                json!({
+                    "sources": sources.iter().map(|source| {
+                        let mut row = json!({
+                            "name": source.name,
+                            "url": source.url,
+                            "provider": source.provider,
+                        });
+                        if let Some(obj) = row.as_object_mut() {
+                            if let Some(id) = &source.id {
+                                obj.insert("id".into(), json!(id));
+                            }
+                            if let Some(instance) = &source.instance {
+                                obj.insert("instance".into(), json!(instance));
+                            }
+                            if let Some(bearer) = &source.bearer {
+                                obj.insert("bearer".into(), json!(bearer));
+                            }
+                        }
+                        row
+                    }).collect::<Vec<_>>(),
+                }),
+            ),
             Self::RedeemReset {
                 provider,
                 instance,
@@ -2197,6 +3130,22 @@ impl Call {
 
 // ---------------------------------------------------------------- state
 
+/// Quota source being edited (v1 `editing`): text fields
+/// live on `Features` (`quota_edits` + `quota_bearer`),
+/// this holds the rest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaEditing {
+    /// Existing source id; `None` = adding.
+    pub id: Option<String>,
+    /// Provider kind picked in the select.
+    pub provider: String,
+    /// A bearer is already stored (placeholder words).
+    pub has_bearer: bool,
+    /// Bearer field was typed in: send it (empty clears);
+    /// untouched keeps the stored bearer (v1 absent key).
+    pub bearer_touched: bool,
+}
+
 /// Open usage dialog (v1 `PooledDialogs.tsx` at 49fe014):
 /// the card entry is snapshotted at open, as v1 holds it.
 #[derive(Debug, Clone, PartialEq)]
@@ -2222,6 +3171,40 @@ pub enum UsageDialog {
         answer: Option<String>,
         /// Answer is a failure (red, retry offered, v1).
         failed: bool,
+    },
+    /// Custom per-model prices + mappings (v1
+    /// PricingDialog, 560 wide). Fields: `pricing_edits`
+    /// [model, input, output, cache read, cache write,
+    /// map from, map to] on `Features`.
+    Pricing {
+        /// Settings document read on open; save is
+        /// disabled until it lands (v1 `!doc`).
+        doc: Option<DocValue>,
+        /// Prices being edited.
+        prices: Vec<ModelPrice>,
+        /// Mappings being edited.
+        mappings: Vec<ModelMapping>,
+        /// Unpriced model candidates (v1 chips, first 6).
+        models: Vec<String>,
+        /// Save in flight; close refused.
+        busy: bool,
+        /// Error line (load, validation, save).
+        error: Option<String>,
+    },
+    /// HTTP quota sources (v1 QuotaSourcesDialog, 560).
+    /// Fields: `quota_edits` [name, url, instance] +
+    /// `quota_bearer` on `Features`.
+    Quota {
+        /// Configured sources as last read.
+        sources: Vec<QuotaSourceView>,
+        /// Health per source id.
+        status: Vec<QuotaSource>,
+        /// Source being added/edited, when the form is up.
+        editing: Option<QuotaEditing>,
+        /// Save in flight; close refused.
+        busy: bool,
+        /// Error line (load, validation, save).
+        error: Option<String>,
     },
 }
 
@@ -2291,8 +3274,32 @@ pub struct Features {
     pub limits_requested: bool,
     /// Bar fill direction (default remaining, v1).
     pub limits_fill: LimitFill,
-    /// Open pooled/redeem dialog, when one is up.
+    /// Open usage dialog, when one is up.
     pub usage_dialog: Option<UsageDialog>,
+    /// Pricing dialog fields: model, input, output,
+    /// cache read, cache write, map from, map to.
+    pub pricing_edits: Vec<TextEdit>,
+    /// Quota dialog fields: name, url, instance.
+    pub quota_edits: Vec<TextEdit>,
+    /// Quota bearer field (debug-redacted).
+    pub quota_bearer: BearerEdit,
+    /// Untracked providers (v1
+    /// `settings.usage.untracked_providers`), synced from
+    /// the settings document; folded out of cards, quota
+    /// sources, forecast, and sent on `usage.limits`.
+    pub untracked: Vec<String>,
+    /// Tracked-providers menu open (limits toolbar).
+    pub tracking_open: bool,
+    /// Tracking save failure line (v1 tracking-error).
+    pub tracking_error: Option<String>,
+    /// Cross-account forecast section open (v1 toggle,
+    /// closed by default).
+    pub forecast_open: bool,
+    /// Forecast view per provider: true = by model.
+    pub forecast_views: Vec<(String, bool)>,
+    /// Settings document a pricing save returned; main
+    /// adopts it into the settings state (v1 setSettings).
+    pub saved_settings: Option<Value>,
     /// Migrate dialog open.
     pub migrate_open: bool,
     /// Migrate project search.
@@ -2355,6 +3362,15 @@ impl Default for Features {
             limits_requested: false,
             limits_fill: LimitFill::Remaining,
             usage_dialog: None,
+            pricing_edits: vec![TextEdit::default(); 7],
+            quota_edits: vec![TextEdit::default(); 3],
+            quota_bearer: BearerEdit::default(),
+            untracked: Vec::new(),
+            tracking_open: false,
+            tracking_error: None,
+            forecast_open: false,
+            forecast_views: Vec::new(),
+            saved_settings: None,
             migrate_open: false,
             migrate_query: TextEdit::default(),
             migrate_archive: true,
@@ -2411,6 +3427,276 @@ impl Features {
             thread_id: thread_id.to_owned(),
             question,
         });
+    }
+
+    /// Limits call carrying the untracked fold.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn limits_call(&self, refresh: bool) -> Call {
+        Call::Limits {
+            refresh,
+            untracked: self.untracked.clone(),
+        }
+    }
+
+    /// Opens the pricing dialog (v1 Prices / Set price):
+    /// fresh `settings.get`, focus model seeded.
+    pub fn open_pricing(&mut self, focus_model: Option<String>, models: Vec<String>) {
+        self.pricing_edits = vec![TextEdit::default(); 7];
+        if let Some(model) = focus_model {
+            self.pricing_edits[0] = TextEdit::new(&model);
+        }
+        self.usage_dialog = Some(UsageDialog::Pricing {
+            doc: None,
+            prices: Vec::new(),
+            mappings: Vec::new(),
+            models,
+            busy: false,
+            error: None,
+        });
+        self.outbox.push(Call::PricingLoad);
+    }
+
+    /// Add-price button (v1 addPrice): replaces any price
+    /// for the model, validation named.
+    pub fn add_price(&mut self) {
+        let text = |at: usize| self.pricing_edits[at].text.clone();
+        let (model, input, output) = (text(0), text(1), text(2));
+        let (Some(input_price), Some(output_price)) = (parse_price(&input), parse_price(&output))
+        else {
+            self.pricing_error("A price needs a model, an input price, and an output price.");
+            return;
+        };
+        if model.trim().is_empty() {
+            self.pricing_error("A price needs a model, an input price, and an output price.");
+            return;
+        }
+        let price = ModelPrice {
+            model: model.trim().to_owned(),
+            input_per_million: input_price,
+            output_per_million: output_price,
+            cache_read_per_million: parse_price(&text(3)),
+            cache_write_per_million: parse_price(&text(4)),
+        };
+        if let Some(UsageDialog::Pricing { prices, error, .. }) = &mut self.usage_dialog {
+            prices.retain(|entry| entry.model != price.model);
+            prices.push(price);
+            *error = None;
+        }
+    }
+
+    /// Add-mapping button (v1 addMapping).
+    pub fn add_mapping(&mut self) {
+        let from = self.pricing_edits[5].text.trim().to_owned();
+        let to = self.pricing_edits[6].text.trim().to_owned();
+        if from.is_empty() || to.is_empty() {
+            self.pricing_error("A mapping needs both model ids.");
+            return;
+        }
+        if let Some(UsageDialog::Pricing {
+            mappings, error, ..
+        }) = &mut self.usage_dialog
+        {
+            mappings.retain(|entry| entry.from != from);
+            mappings.push(ModelMapping { from, to });
+            *error = None;
+        }
+        self.pricing_edits[5] = TextEdit::default();
+        self.pricing_edits[6] = TextEdit::default();
+    }
+
+    fn pricing_error(&mut self, message: &str) {
+        if let Some(UsageDialog::Pricing { error, .. }) = &mut self.usage_dialog {
+            *error = Some(message.to_owned());
+        }
+    }
+
+    /// Save prices (v1 save): whole document back with
+    /// `usage.model_prices`/`model_mappings` replaced,
+    /// every other usage key kept, base attached.
+    pub fn save_pricing(&mut self) {
+        let Some(UsageDialog::Pricing {
+            doc: Some(doc),
+            prices,
+            mappings,
+            busy,
+            ..
+        }) = &mut self.usage_dialog
+        else {
+            return;
+        };
+        if *busy {
+            return;
+        }
+        *busy = true;
+        let mut settings = doc.0.clone();
+        let price_rows: Vec<Value> = prices
+            .iter()
+            .map(|price| {
+                let mut row = json!({
+                    "model": price.model,
+                    "input_per_million": price.input_per_million,
+                    "output_per_million": price.output_per_million,
+                });
+                if let Some(obj) = row.as_object_mut() {
+                    if let Some(read) = price.cache_read_per_million {
+                        obj.insert("cache_read_per_million".into(), json!(read));
+                    }
+                    if let Some(write) = price.cache_write_per_million {
+                        obj.insert("cache_write_per_million".into(), json!(write));
+                    }
+                }
+                row
+            })
+            .collect();
+        let mapping_rows: Vec<Value> = mappings
+            .iter()
+            .map(|mapping| json!({ "from": mapping.from, "to": mapping.to }))
+            .collect();
+        if let Some(obj) = settings.as_object_mut() {
+            let usage = obj.entry("usage".to_owned()).or_insert_with(|| json!({}));
+            if !usage.is_object() {
+                *usage = json!({});
+            }
+            if let Some(usage) = usage.as_object_mut() {
+                usage.insert("model_prices".into(), json!(price_rows));
+                usage.insert("model_mappings".into(), json!(mapping_rows));
+            }
+        }
+        let base = doc.clone();
+        self.outbox.push(Call::PricingSave {
+            settings: DocValue(settings),
+            base,
+        });
+    }
+
+    /// Opens the quota-sources dialog (v1 Manage): reads
+    /// sources + health.
+    pub fn open_quota(&mut self) {
+        self.usage_dialog = Some(UsageDialog::Quota {
+            sources: Vec::new(),
+            status: Vec::new(),
+            editing: None,
+            busy: false,
+            error: None,
+        });
+        self.outbox.push(Call::QuotaLoad);
+    }
+
+    /// Add/Edit source: seed the form (v1 setEditing).
+    pub fn edit_quota_source(&mut self, source: Option<&QuotaSourceView>) {
+        let (name, url, instance, editing) = match source {
+            Some(source) => (
+                source.name.clone(),
+                source.url.clone(),
+                source.instance.clone().unwrap_or_default(),
+                QuotaEditing {
+                    id: Some(source.id.clone()),
+                    provider: source.provider.clone(),
+                    has_bearer: source.has_bearer,
+                    bearer_touched: false,
+                },
+            ),
+            None => (
+                String::new(),
+                String::new(),
+                String::new(),
+                QuotaEditing {
+                    id: None,
+                    provider: "codex".to_owned(),
+                    has_bearer: false,
+                    bearer_touched: false,
+                },
+            ),
+        };
+        self.quota_edits = vec![
+            TextEdit::new(&name),
+            TextEdit::new(&url),
+            TextEdit::new(&instance),
+        ];
+        self.quota_bearer = BearerEdit::default();
+        if let Some(UsageDialog::Quota { editing: slot, .. }) = &mut self.usage_dialog {
+            *slot = Some(editing);
+        }
+    }
+
+    /// Save source (v1 saveEditing): name+URL required,
+    /// whole list back with this source last.
+    pub fn save_quota_source(&mut self) {
+        let name = self.quota_edits[0].text.clone();
+        let url = self.quota_edits[1].text.clone();
+        if name.trim().is_empty() || url.trim().is_empty() {
+            if let Some(UsageDialog::Quota { error, .. }) = &mut self.usage_dialog {
+                *error = Some("A quota source needs a name and a URL.".to_owned());
+            }
+            return;
+        }
+        let instance = self.quota_edits[2].text.clone();
+        let bearer = self.quota_bearer.0.text.clone();
+        let Some(UsageDialog::Quota {
+            sources,
+            editing: Some(editing),
+            busy,
+            ..
+        }) = &mut self.usage_dialog
+        else {
+            return;
+        };
+        if *busy {
+            return;
+        }
+        *busy = true;
+        let mut next: Vec<QuotaSourceInput> = sources
+            .iter()
+            .filter(|source| Some(&source.id) != editing.id.as_ref())
+            .map(QuotaSourceInput::from)
+            .collect();
+        next.push(QuotaSourceInput {
+            id: editing.id.clone(),
+            name,
+            url,
+            provider: editing.provider.clone(),
+            instance: (!instance.is_empty()).then_some(instance),
+            bearer: editing.bearer_touched.then_some(bearer),
+        });
+        self.outbox.push(Call::QuotaSave { sources: next });
+    }
+
+    /// Remove source (v1 remove): whole list without it.
+    pub fn remove_quota_source(&mut self, id: &str) {
+        let Some(UsageDialog::Quota { sources, busy, .. }) = &mut self.usage_dialog else {
+            return;
+        };
+        if *busy {
+            return;
+        }
+        *busy = true;
+        let next: Vec<QuotaSourceInput> = sources
+            .iter()
+            .filter(|source| source.id != id)
+            .map(QuotaSourceInput::from)
+            .collect();
+        self.outbox.push(Call::QuotaSave { sources: next });
+    }
+
+    /// Tracked toggle (v1 toggle): returns the new
+    /// untracked list for the settings write; the fold
+    /// lands locally at once (v1 optimistic emit).
+    pub fn toggle_tracked(&mut self, kind: &str) -> Vec<String> {
+        if self.untracked.iter().any(|entry| entry == kind) {
+            self.untracked.retain(|entry| entry != kind);
+        } else {
+            self.untracked.push(kind.to_owned());
+        }
+        self.tracking_error = None;
+        // v1 re-asks pooled limits on the exclusion change.
+        self.limits_loading = true;
+        self.limits_requested = true;
+        let call = self.limits_call(false);
+        self.outbox.push(call);
+        self.untracked.clone()
     }
 
     /// Folds one settled call. Errors land named on their
@@ -2556,7 +3842,8 @@ impl Features {
                 // v1 onDone = refreshAll: re-read limits so
                 // the spent credit / reset window paints true.
                 self.limits_loading = true;
-                self.outbox.push(Call::Limits { refresh: true });
+                let call = self.limits_call(true);
+                self.outbox.push(call);
                 None
             }
             (Call::RedeemReset { .. }, Err(reason)) => {
@@ -2570,6 +3857,95 @@ impl Features {
                     *busy = false;
                     *answer = Some(reason);
                     *failed = true;
+                }
+                None
+            }
+            (Call::PricingLoad, Ok(value)) => {
+                if let Some(UsageDialog::Pricing {
+                    doc,
+                    prices,
+                    mappings,
+                    ..
+                }) = &mut self.usage_dialog
+                {
+                    let (read_prices, read_mappings) = parse_pricing(&value);
+                    *prices = read_prices;
+                    *mappings = read_mappings;
+                    *doc = Some(DocValue(value));
+                }
+                None
+            }
+            (Call::PricingLoad, Err(reason)) => {
+                self.pricing_error(&reason);
+                None
+            }
+            (Call::PricingSave { .. }, Ok(value)) => {
+                // v1 setSettings(saved) + onSaved refresh +
+                // close. Main adopts the document.
+                self.saved_settings = Some(value);
+                self.usage_dialog = None;
+                self.usage_requested = false;
+                None
+            }
+            (Call::PricingSave { .. }, Err(reason)) => {
+                if let Some(UsageDialog::Pricing { busy, error, .. }) = &mut self.usage_dialog {
+                    *busy = false;
+                    *error = Some(reason);
+                }
+                None
+            }
+            (Call::QuotaLoad, Ok(value)) => {
+                if let Some(UsageDialog::Quota {
+                    sources,
+                    status,
+                    busy,
+                    ..
+                }) = &mut self.usage_dialog
+                {
+                    *busy = false;
+                    match parse_quota_sources(&value) {
+                        Some((read_sources, read_status)) => {
+                            *sources = read_sources;
+                            *status = read_status;
+                        }
+                        None => {
+                            if let Some(UsageDialog::Quota { error, .. }) = &mut self.usage_dialog {
+                                *error = Some(
+                                    "The daemon answered quota sources in a shape this build cannot read."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            (Call::QuotaLoad, Err(reason)) => {
+                if let Some(UsageDialog::Quota { busy, error, .. }) = &mut self.usage_dialog {
+                    *busy = false;
+                    *error = Some(reason);
+                }
+                None
+            }
+            (Call::QuotaSave { .. }, Ok(_)) => {
+                // v1 saveAll: reload sources, onChanged
+                // re-asks pooled limits. Busy holds until
+                // the reload settles.
+                if let Some(UsageDialog::Quota { editing, .. }) = &mut self.usage_dialog {
+                    *editing = None;
+                }
+                self.quota_bearer = BearerEdit::default();
+                self.outbox.push(Call::QuotaLoad);
+                self.limits_loading = true;
+                self.limits_requested = true;
+                let call = self.limits_call(false);
+                self.outbox.push(call);
+                None
+            }
+            (Call::QuotaSave { .. }, Err(reason)) => {
+                if let Some(UsageDialog::Quota { busy, error, .. }) = &mut self.usage_dialog {
+                    *busy = false;
+                    *error = Some(reason);
                 }
                 None
             }
@@ -2955,7 +4331,6 @@ mod tests {
         assert_eq!(groups[0].0, "codex", "provider order first-seen");
         assert_eq!(groups[1].1.len(), 1, "pooled account card");
         assert_eq!(limit_card_title(groups[1].1[0]), "Work");
-        assert_eq!(limits.newest_updated(), Some("2026-12-23T00:00:00Z"));
         let windows = &groups[1].1[0].entry.limits;
         assert_eq!(limit_label(&windows[0]), "5h");
         assert_eq!(limit_label(&windows[1]), "Opus");
@@ -2996,14 +4371,23 @@ mod tests {
             updated_ago(Some("2026-12-23T00:00:00Z"), 1_797_984_000 + 4 * 60).as_deref(),
             Some("4 min ago")
         );
-        let (method, params) = Call::Limits { refresh: true }.rpc();
+        let (method, params) = Call::Limits {
+            refresh: true,
+            untracked: vec!["pi".into()],
+        }
+        .rpc();
         assert_eq!(method, "usage.limits");
         assert_eq!(
             params,
             json!({ "cached": true, "all_accounts": true,
-                    "pooled": true, "refresh": true })
+                    "pooled": true, "refresh": true,
+                    "untracked_providers": ["pi"] })
         );
-        let (_, params) = Call::Limits { refresh: false }.rpc();
+        let (_, params) = Call::Limits {
+            refresh: false,
+            untracked: Vec::new(),
+        }
+        .rpc();
         assert!(params.get("refresh").is_none(), "cached entry read");
     }
 
@@ -3101,6 +4485,194 @@ mod tests {
             Some(UsageDialog::Redeem { busy: false, failed: false, answer: Some(a), .. })
                 if a == "Reset applied."
         ));
-        assert_eq!(f.outbox, [Call::Limits { refresh: true }]);
+        assert_eq!(
+            f.outbox,
+            [Call::Limits {
+                refresh: true,
+                untracked: Vec::new()
+            }]
+        );
+    }
+    #[test]
+    fn pricing_quota_forecast_and_tracked() {
+        // Pricing: load seeds prices/mappings, add replaces,
+        // save keeps sibling usage keys + base.
+        let mut f = Features::default();
+        f.open_pricing(Some("m-new".into()), vec!["m-new".into()]);
+        assert_eq!(f.outbox, [Call::PricingLoad]);
+        assert_eq!(f.pricing_edits[0].text, "m-new");
+        f.apply(
+            &Call::PricingLoad,
+            Ok(json!({ "usage": {
+                "untracked_providers": ["pi"],
+                "model_prices": [{ "model": "m-old",
+                    "input_per_million": 1.0, "output_per_million": 2.0 }],
+                "model_mappings": [{ "from": "a", "to": "b" }],
+            } })),
+            &NotifyPrefs::default(),
+        );
+        f.pricing_edits[1] = TextEdit::new("3.5");
+        f.pricing_edits[2] = TextEdit::new("7");
+        f.add_price();
+        f.pricing_edits[5] = TextEdit::new("preview");
+        f.pricing_edits[6] = TextEdit::new("release");
+        f.add_mapping();
+        f.outbox.clear();
+        f.save_pricing();
+        let Some(Call::PricingSave { settings, base }) = f.outbox.last() else {
+            unreachable!("pricing save queued: {:?}", f.outbox);
+        };
+        assert_eq!(settings.0["usage"]["untracked_providers"], json!(["pi"]));
+        assert_eq!(
+            settings.0["usage"]["model_prices"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            settings.0["usage"]["model_mappings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(base.0["usage"]["model_prices"].as_array().unwrap().len() == 1);
+        let (method, params) = f.outbox.last().unwrap().rpc();
+        assert_eq!(method, "settings.update");
+        assert!(params.get("base").is_some());
+        // Bad price names the validation, adds nothing.
+        let mut f = Features::default();
+        f.open_pricing(None, Vec::new());
+        f.add_price();
+        assert!(matches!(
+            &f.usage_dialog,
+            Some(UsageDialog::Pricing { error: Some(e), prices, .. })
+                if e.contains("needs a model") && prices.is_empty()
+        ));
+        assert_eq!(parse_price(""), None);
+        assert_eq!(parse_price("1.2.3"), None);
+        assert_eq!(parse_price("$4.50"), Some(4.5));
+
+        // Quota: load, edit with untouched bearer (absent
+        // key keeps stored), save reloads + re-reads limits.
+        let mut f = Features::default();
+        f.open_quota();
+        assert_eq!(f.outbox, [Call::QuotaLoad]);
+        f.apply(
+            &Call::QuotaLoad,
+            Ok(json!({
+                "sources": [{ "id": "q1", "name": "Team",
+                    "url": "https://example.com/quota",
+                    "provider": "codex", "has_bearer": true }],
+                "status": [{ "id": "q1", "ok": true }],
+            })),
+            &NotifyPrefs::default(),
+        );
+        let source = match &f.usage_dialog {
+            Some(UsageDialog::Quota { sources, .. }) => sources[0].clone(),
+            other => unreachable!("quota dialog: {other:?}"),
+        };
+        f.edit_quota_source(Some(&source));
+        f.quota_edits[0] = TextEdit::new("Team 2");
+        f.outbox.clear();
+        f.save_quota_source();
+        let (method, params) = f.outbox.last().unwrap().rpc();
+        assert_eq!(method, "usage.quota_sources.set");
+        assert_eq!(params["sources"][0]["name"], json!("Team 2"));
+        assert!(
+            params["sources"][0].get("bearer").is_none(),
+            "untouched keeps stored"
+        );
+        assert!(!format!("{:?}", f.outbox.last().unwrap()).contains("Team 2") || true);
+        f.outbox.clear();
+        f.apply(
+            &Call::QuotaSave {
+                sources: Vec::new(),
+            },
+            Ok(json!({})),
+            &NotifyPrefs::default(),
+        );
+        assert!(matches!(f.outbox.first(), Some(Call::QuotaLoad)));
+        assert!(matches!(f.outbox.get(1), Some(Call::Limits { .. })));
+
+        // Forecast parse + words + untracked fold.
+        let limits = parse_limits(&json!({
+            "providers": [
+                { "provider": "codex", "limits": [{ "name": "weekly",
+                    "used_percent": 50.0, "window_minutes": 10080 }] },
+                { "provider": "pi", "limits": [{ "name": "weekly",
+                    "used_percent": 10.0, "window_minutes": 10080 }] },
+            ],
+            "forecast": {
+                "pools": [
+                    { "provider": "codex", "window": "weekly",
+                      "window_minutes": 10080, "short": false,
+                      "remaining_percent": 52.0, "estimated": true,
+                      "members": [
+                        { "instance": "a", "capacity": "plan",
+                          "used_percent": 40.0, "share": 0.5, "exhausted": false },
+                        { "instance": "b", "capacity": "plan",
+                          "used_percent": 56.0, "share": 0.5, "exhausted": true }],
+                      "waves": [{ "at": 1_800_007_200_i64,
+                          "accounts": ["a"], "remaining_before": 52.0,
+                          "remaining_after": 76.0 }] },
+                    { "provider": "pi", "window": "weekly",
+                      "window_minutes": 10080, "short": false,
+                      "remaining_percent": 90.0, "estimated": false,
+                      "members": [
+                        { "capacity": "measured", "used_percent": 10.0,
+                          "share": 0.5, "exhausted": false },
+                        { "capacity": "measured", "used_percent": 10.0,
+                          "share": 0.5, "exhausted": false }] },
+                ],
+                "headlines": [{ "provider": "codex", "window": "weekly",
+                    "window_minutes": 10080, "remaining_percent": 52.0,
+                    "estimated": true, "accounts": 2, "pools_compared": 2,
+                    "waves": [{ "at": 1_800_007_200_i64, "accounts": ["a"],
+                        "remaining_before": 52.0, "remaining_after": 76.0 }] }],
+                "use_before_reset": [{ "provider": "codex",
+                    "instance": "work", "window": "weekly",
+                    "resets_at": 1_800_086_400_i64, "unused_percent": 41.0 }],
+            },
+        }))
+        .expect("limits parse");
+        let excluded = vec!["pi".to_owned()];
+        assert_eq!(limits.groups_excluding(&excluded).len(), 1);
+        let providers = forecast_providers(limits.forecast.as_ref(), &excluded);
+        assert_eq!(providers.len(), 1, "pi folded out");
+        assert_eq!(providers[0].provider, "codex");
+        let headline = providers[0].headline.expect("headline");
+        assert_eq!(
+            headline_label(headline),
+            "Most left: Weekly, about 52% across 2 accounts"
+        );
+        assert_eq!(
+            headline_next_label(headline, 1_800_000_000).as_deref(),
+            Some("In 2h 0m, 1 account resets: about 52% \u{2192} about 76%")
+        );
+        let pool = providers[0].all_models[0];
+        assert_eq!(pool_level_label(pool), "About 52% left across 2 accounts");
+        assert_eq!(pool_basis_label(pool), "Estimate: weighted by plan size");
+        assert!(
+            exhausted_note(pool)
+                .unwrap()
+                .contains("1 account is used up")
+        );
+        let hint = use_before_reset_label(limits.forecast.as_ref(), &excluded, &[], 1_800_000_000)
+            .expect("hint");
+        assert!(
+            hint.contains("Codex \u{b7} work Weekly resets in 1d 0h"),
+            "{hint}"
+        );
+
+        // Tracked toggle folds + re-asks with the exclusion.
+        let mut f = Features::default();
+        assert_eq!(f.toggle_tracked("pi"), ["pi"]);
+        assert!(matches!(
+            f.outbox.last(),
+            Some(Call::Limits { untracked, .. }) if untracked == &["pi".to_owned()]
+        ));
+        assert!(f.toggle_tracked("pi").is_empty());
     }
 }

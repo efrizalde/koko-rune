@@ -50,26 +50,19 @@
 //! confirm button makes — the pane itself has no clear
 //! button in v1, and that row is still settings-lane work.
 //!
-//! Honesty: this is a line fold, not VT emulation — ANSI
-//! escapes are stripped, `\r` restarts the partial line,
-//! backspace pops a char. DECCKM (`CSI ?1h/l`, the
-//! application-cursor mode raw arrows encode against),
-//! bracketed paste (`?2004`), focus reporting (`?1004`,
-//! with the enable reply), OSC 0/2 tab titles, escape
-//! sequences split across output chunks (carried, like
-//! split UTF-8), the alternate screen, OSC 133 shell
-//! marks (v1 fa2733d: a
-//! finished command's exit code stamps its command line,
-//! painted as a quiet check/cross in the left padding),
-//! soft-wrap rows at the PTY width (a wrapped command marks
-//! its first row; reflow to the pane width keeps it there),
-//! and erase-display/line mark removal (`CSI 2J` blanks the
-//! screen rows and their marks, history above the screen
-//! keeps both; `CSI 3J` drops history only; `CSI 2K` clears
-//! the cursor row's text but not its mark, as in v1) are
-//! tracked. There is no cursor addressing or screen/history
-//! split beyond that window, so full-screen programs will
-//! not paint faithfully (owed, docs/terminal-r5.md).
+//! VT: a full cell grid (v1 `terminal/vt.ts` at
+//! 49fe014): cursor addressing, scroll regions, SGR
+//! pens (indexed/RGB, attributes, OSC 8 links), insert/
+//! delete/erase, tab stops, DEC charsets, alternate
+//! screen with save/restore, mouse/focus/bracketed/
+//! synchronized modes, OSC titles/palette/colour
+//! queries, DA/DSR/DECRQM replies, OSC 133 shell marks
+//! tracked by row identity through scroll/reflow.
+//! `lines`/`partial` stay as a synced legacy view;
+//! paint reads styled runs. Owed: selection/copy/find
+//! surfaces, mouse click wiring (pane handlers carry no
+//! pointer coordinates yet), synchronized-output frame
+//! hold, blink/overline paint (docs/terminal-r5.md).
 
 use serde_json::{Value, json};
 
@@ -410,13 +403,244 @@ impl PartialEq<&str> for Line {
     }
 }
 
-/// The command line awaiting its OSC 133 finish mark.
+/// Terminal colour (v1 `Pen.fg/bg`): palette index or RGB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingCommand {
-    /// Still the partial line (mark before the newline).
-    Partial,
-    /// Completed line index (mark on the blank output row).
-    Line(usize),
+pub enum TermColor {
+    /// 256-colour palette index.
+    Indexed(u8),
+    /// Truecolour.
+    Rgb(u8, u8, u8),
+}
+
+/// Cell pen (v1 `Pen`): SGR attributes + OSC 8 link.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pen {
+    /// Foreground colour.
+    pub fg: Option<TermColor>,
+    /// Background colour.
+    pub bg: Option<TermColor>,
+    /// Bold (SGR 1).
+    pub bold: bool,
+    /// Dim (SGR 2).
+    pub dim: bool,
+    /// Italic (SGR 3).
+    pub italic: bool,
+    /// Underline (SGR 4/21).
+    pub underline: bool,
+    /// Blink (SGR 5; tracked, paint does not blink).
+    pub blink: bool,
+    /// Inverse video (SGR 7).
+    pub inverse: bool,
+    /// Hidden (SGR 8).
+    pub hidden: bool,
+    /// Strikethrough (SGR 9).
+    pub strike: bool,
+    /// Overline (SGR 53; tracked, no paint rule yet).
+    pub overline: bool,
+    /// OSC 8 link target.
+    pub link: Option<String>,
+}
+
+/// One grid cell. Empty text is a blank (never written)
+/// or a wide glyph's second half (`width` 0 there).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cell {
+    text: String,
+    pen: Pen,
+    width: u8,
+}
+
+impl Cell {
+    fn blank(pen: Pen) -> Self {
+        Self {
+            text: String::new(),
+            pen,
+            width: 1,
+        }
+    }
+}
+
+/// One screen/history row (v1 `Line`): identity survives
+/// scroll/reflow so OSC 133 marks track their row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GridRow {
+    id: u64,
+    cells: Vec<Cell>,
+    wrapped: bool,
+    exit_code: Option<i32>,
+}
+
+impl GridRow {
+    fn text(&self) -> String {
+        // Legacy lines view: leading unwritten blanks are
+        // cursor positioning, not content (LF keeps the
+        // column in the grid; paint_rows keeps them).
+        let mut out = String::new();
+        let mut started = false;
+        for cell in &self.cells {
+            if !started && cell.text.is_empty() && cell.width == 1 {
+                continue;
+            }
+            started = true;
+            if cell.text.is_empty() {
+                if cell.width == 1 {
+                    out.push(' ');
+                }
+            } else {
+                out.push_str(&cell.text);
+            }
+        }
+        out
+    }
+
+    fn has_content(&self) -> bool {
+        self.cells
+            .iter()
+            .any(|cell| !cell.text.is_empty() && cell.text != " ")
+    }
+
+    fn is_blank(&self) -> bool {
+        self.exit_code.is_none()
+            && self
+                .cells
+                .iter()
+                .all(|cell| cell.text.is_empty() || cell.text == " ")
+    }
+}
+
+/// Saved cursor (DECSC / CSI s).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SavedCursor {
+    x: usize,
+    y: usize,
+    pen: Pen,
+    dec_charset: bool,
+}
+
+/// One buffer (normal/alternate): screen + scroll region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Buffer {
+    screen: Vec<GridRow>,
+    top: usize,
+    bottom: usize,
+    saved: SavedCursor,
+    tabs: Vec<bool>,
+}
+
+/// Cursor shape (DECSCUSR `CSI Ps SP q`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorShape {
+    /// Terminal default (bar in the pane paint).
+    #[default]
+    Default,
+    /// Block.
+    Block,
+    /// Underline.
+    Underline,
+    /// Bar.
+    Bar,
+}
+
+/// The VT grid (v1 `terminal/vt.ts` at 49fe014, ported
+/// behaviour): cell screen + scrollback history, cursor
+/// addressing, scroll regions, SGR pens, alternate
+/// screen, insert/delete, erase, tab stops, charsets,
+/// mouse/focus/bracketed/synchronized modes, OSC titles/
+/// links/palette, DA/DSR/DECRQM replies. Selection/copy/
+/// find surfaces and mouse click wiring (no pointer
+/// coordinates in the pane handler API) stay owed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Grid {
+    cols: usize,
+    rows: usize,
+    history: Vec<GridRow>,
+    normal: Buffer,
+    alt: Buffer,
+    alternate: bool,
+    x: usize,
+    y: usize,
+    pen: Pen,
+    wrap: bool,
+    insert: bool,
+    origin: bool,
+    newline: bool,
+    reverse_wrap: bool,
+    cursor_visible: bool,
+    cursor_shape: CursorShape,
+    mouse_tracking: u16,
+    mouse_sgr: bool,
+    synchronized: bool,
+    application_keypad: bool,
+    dec_g0: bool,
+    dec_g1: bool,
+    gl1: bool,
+    next_id: u64,
+    pending_command: Option<u64>,
+    normal_cursor: (usize, usize),
+    title_stack: Vec<String>,
+    palette_overrides: Vec<(u8, (u8, u8, u8))>,
+    fg_override: Option<(u8, u8, u8)>,
+    bg_override: Option<(u8, u8, u8)>,
+    cursor_override: Option<(u8, u8, u8)>,
+    last_char: Option<char>,
+}
+
+/// One styled paint run (v1 `Run`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaintRun {
+    /// Run text (blanks as spaces).
+    pub text: String,
+    /// Pen the cells carry.
+    pub pen: Pen,
+    /// Columns the run spans.
+    pub columns: usize,
+}
+
+/// One painted terminal row: styled runs + exit mark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaintRow {
+    /// Styled runs, left to right.
+    pub runs: Vec<PaintRun>,
+    /// OSC 133 exit mark, when stamped.
+    pub exit_code: Option<i32>,
+}
+
+/// xterm 256 palette (v1 `paletteColor` + XTERM_ANSI).
+pub fn palette_rgb(index: u8) -> (u8, u8, u8) {
+    const ANSI: [(u8, u8, u8); 16] = [
+        (0x2e, 0x34, 0x36),
+        (0xcc, 0x00, 0x00),
+        (0x4e, 0x9a, 0x06),
+        (0xc4, 0xa0, 0x00),
+        (0x34, 0x65, 0xa4),
+        (0x75, 0x50, 0x7b),
+        (0x06, 0x98, 0x9a),
+        (0xd3, 0xd7, 0xcf),
+        (0x55, 0x57, 0x53),
+        (0xef, 0x29, 0x29),
+        (0x8a, 0xe2, 0x34),
+        (0xfc, 0xe9, 0x4f),
+        (0x72, 0x9f, 0xcf),
+        (0xad, 0x7f, 0xa8),
+        (0x34, 0xe2, 0xe2),
+        (0xee, 0xee, 0xec),
+    ];
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    match index {
+        0..=15 => ANSI[usize::from(index)],
+        232..=255 => {
+            let c = 8 + (index - 232) * 10;
+            (c, c, c)
+        }
+        _ => {
+            let i = index - 16;
+            (
+                CUBE[usize::from(i / 36)],
+                CUBE[usize::from(i / 6 % 6)],
+                CUBE[usize::from(i % 6)],
+            )
+        }
+    }
 }
 
 /// One live (or seeded) terminal session's paint state.
@@ -451,14 +675,8 @@ pub struct Session {
     /// OSC 0/2 title the program set (v1 `titleChanged`,
     /// shortened for the tab); wins over the daemon title.
     title_override: Option<String>,
-    /// Alternate screen active (`CSI ?1049h`): shell marks
-    /// inside it are ignored (v1 fa2733d).
-    alternate: bool,
-    /// DECAWM (`CSI ?7h/l`, default on): printing past the
-    /// last column wraps instead of overwriting it.
-    wrap_mode: bool,
-    /// Command awaiting its OSC 133 finish mark, if any.
-    pending_command: Option<PendingCommand>,
+    /// The VT grid: screen, history, cursor, modes.
+    grid: Grid,
     /// Incomplete UTF-8 tail carried across output chunks.
     carry: Vec<u8>,
     /// Incomplete escape sequence carried across output
@@ -471,9 +689,6 @@ pub struct Session {
     /// Pane focus as last told by the view (the `?1004h`
     /// enable reply names it, v1 `model.focused`).
     focused: bool,
-    /// A trailing `\r` whose meaning (CRLF vs redraw) the
-    /// next chunk decides.
-    pending_cr: bool,
 }
 
 /// Friendly shell name when `raw` is just a shell
@@ -546,6 +761,7 @@ fn short_title(raw: &str) -> String {
 
 impl Session {
     fn new(info: Info) -> Self {
+        let grid = Grid::new(info.cols, info.rows);
         Self {
             info,
             lines: Vec::new(),
@@ -557,14 +773,11 @@ impl Session {
             bracketed_paste: false,
             focus_reporting: false,
             title_override: None,
-            alternate: false,
-            wrap_mode: true,
-            pending_command: None,
+            grid,
             carry: Vec::new(),
             pending_escape: String::new(),
             pending_reply: Vec::new(),
             focused: false,
-            pending_cr: false,
         }
     }
 
@@ -628,189 +841,162 @@ impl Session {
         self.push_text(&text);
     }
 
-    fn complete_line(&mut self) {
-        self.lines.push(Line {
-            text: std::mem::take(&mut self.partial),
-            exit_code: self.partial_exit_code.take(),
-            wrapped: self.partial_wrapped,
-        });
-        self.partial_wrapped = false;
-        if self.pending_command == Some(PendingCommand::Partial) {
-            self.pending_command = Some(PendingCommand::Line(self.lines.len() - 1));
+    /// Syncs the legacy lines/partial view from the grid:
+    /// history + screen above cursor are completed lines,
+    /// cursor row is the partial (alternate screen hides
+    /// history, as v1 paints only its screen).
+    fn sync_lines(&mut self) {
+        let mut lines: Vec<Line> = Vec::new();
+        if !self.grid.alternate {
+            lines.extend(self.grid.history.iter().map(|row| Line {
+                text: row.text(),
+                exit_code: row.exit_code,
+                wrapped: row.wrapped,
+            }));
         }
-        if self.lines.len() > MAX_LINES {
-            let drop = self.lines.len() - MAX_LINES;
-            self.lines.drain(..drop);
-            if let Some(PendingCommand::Line(at)) = self.pending_command {
-                self.pending_command = at.checked_sub(drop).map(PendingCommand::Line);
-            }
-        }
+        let screen = &self.grid.buf().screen;
+        lines.extend(screen[..self.grid.y].iter().map(|row| Line {
+            text: row.text(),
+            exit_code: row.exit_code,
+            wrapped: row.wrapped,
+        }));
+        let cursor = &screen[self.grid.y];
+        self.partial = cursor.text();
+        self.partial_exit_code = cursor.exit_code;
+        self.partial_wrapped = cursor.wrapped;
+        self.lines = lines;
     }
 
-    /// First row of the wrapped group ending at `at` (v1
-    /// `shellMark` walks `wrapped` rows up to the command's
-    /// first row, the one that carries the exit mark).
-    fn first_row(&self, mut at: usize) -> usize {
-        while at > 0 && self.lines.get(at).is_some_and(|line| line.wrapped) {
-            at -= 1;
-        }
-        at
-    }
-
-    /// Re-splits completed lines at a new PTY width (v1
-    /// reflow): wrapped groups rejoin, then re-wrap, and a
-    /// group's exit mark stays on its first row. The partial
-    /// (cursor) row is left as it stands, as v1 leaves the
-    /// cursor row out of reflow. Pane resize is the caller.
-    fn reflow(&mut self, cols: u16) {
-        let cols = usize::from(cols.max(1));
-        let old = std::mem::take(&mut self.lines);
-        let mut lines: Vec<Line> = Vec::with_capacity(old.len());
-        let mut pending = self.pending_command;
-        let mut at = 0;
-        while at < old.len() {
-            let start = at;
-            let mut text = old[at].text.clone();
-            let mut exit_code = old[at].exit_code;
-            at += 1;
-            while at < old.len() && old[at].wrapped {
-                text.push_str(&old[at].text);
-                exit_code = exit_code.or(old[at].exit_code);
-                at += 1;
-            }
-            if let Some(PendingCommand::Line(pending_at)) = pending
-                && (start..at).contains(&pending_at)
-            {
-                pending = Some(PendingCommand::Line(lines.len()));
-            }
-            for (index, chunk) in wrap_chunks(&text, cols).into_iter().enumerate() {
-                lines.push(Line {
-                    text: chunk,
-                    exit_code: (index == 0).then_some(exit_code).flatten(),
-                    wrapped: index > 0,
+    /// Paint rows: history + screen from the grid, or the
+    /// seeded lines when no output ever landed (seeded
+    /// scenes paint exactly as before).
+    pub fn paint_rows(&self) -> Vec<PaintRow> {
+        let seeded = self.grid.history.is_empty()
+            && self.grid.buf().screen.iter().all(GridRow::is_blank)
+            && !self.lines.is_empty();
+        if seeded {
+            let mut rows: Vec<PaintRow> = self
+                .lines
+                .iter()
+                .map(|line| PaintRow {
+                    runs: vec![PaintRun {
+                        text: line.text.clone(),
+                        pen: Pen::default(),
+                        columns: line.text.chars().count(),
+                    }],
+                    exit_code: line.exit_code,
+                })
+                .collect();
+            if !self.partial.is_empty() {
+                rows.push(PaintRow {
+                    runs: vec![PaintRun {
+                        text: self.partial.clone(),
+                        pen: Pen::default(),
+                        columns: self.partial.chars().count(),
+                    }],
+                    exit_code: self.partial_exit_code,
                 });
             }
+            return rows;
         }
-        self.lines = lines;
-        self.pending_command = pending;
+        self.grid.paint_rows()
     }
 
-    /// Screen rows are the last `rows - 1` completed lines
-    /// plus the partial (cursor) row: the fold's stand-in
-    /// for v1's screen/history split. Returns how many
-    /// completed lines are history, above the screen.
-    fn history_len(&self) -> usize {
-        let screen = usize::from(self.info.rows.max(1)) - 1;
-        self.lines.len().saturating_sub(screen)
+    /// Cursor paint position (row index into paint_rows,
+    /// column, shape), when visible on a live grid.
+    pub fn cursor_paint(&self) -> Option<(usize, usize, CursorShape)> {
+        if !self.grid.cursor_visible || self.info.id.is_empty() {
+            return None;
+        }
+        let seeded = self.grid.history.is_empty()
+            && self.grid.buf().screen.iter().all(GridRow::is_blank)
+            && !self.lines.is_empty();
+        if seeded {
+            return None;
+        }
+        let base = if self.grid.alternate {
+            0
+        } else {
+            self.grid.history.len()
+        };
+        Some((
+            base + self.grid.y,
+            self.grid.x.min(self.grid.cols - 1),
+            self.grid.cursor_shape,
+        ))
     }
 
-    /// Drops completed lines `[start, end)`, keeping the
-    /// pending-command index honest: a pending row that is
-    /// erased drops the pending mark with it (v1 keeps the
-    /// blanked row object, so a later finish can stamp a
-    /// blank or retyped row; the fold has no such row).
-    fn drop_lines(&mut self, start: usize, end: usize) {
-        if start >= end {
-            return;
-        }
-        self.lines.drain(start..end);
-        if let Some(PendingCommand::Line(at)) = self.pending_command {
-            self.pending_command = if at < start {
-                Some(PendingCommand::Line(at))
-            } else if at >= end {
-                Some(PendingCommand::Line(at - (end - start)))
-            } else {
-                None
-            };
-        }
+    /// Resolves a pen colour through palette overrides.
+    pub fn resolve_color(&self, color: TermColor) -> (u8, u8, u8) {
+        self.grid.resolve(color)
     }
 
-    /// `CSI J` erase in display (v1 `eraseDisplay`): mode 2
-    /// blanks every screen row and deletes its exit mark
-    /// (`resetLine`), history above the screen keeps text
-    /// and marks; mode 3 drops history only, screen marks
-    /// stay; mode 1 blanks screen rows above the cursor and
-    /// the cursor row's text, whose mark survives
-    /// (`replaceCells`); mode 0 erases from the cursor,
-    /// which the fold holds at the partial's end, so it is
-    /// a no-op here. Inside the alternate screen the erase
-    /// lands on that screen, never on scrollback marks.
-    /// Cleared rows collapse instead of staying blank: the
-    /// fold has no cursor row to hold their place.
-    fn erase_display(&mut self, mode: u32) {
-        if self.alternate {
-            return;
-        }
-        let history = self.history_len();
-        match mode {
-            1 => {
-                let end = self.lines.len();
-                self.drop_lines(history, end);
-                self.partial.clear();
-                self.partial_wrapped = false;
-            }
-            2 => {
-                let end = self.lines.len();
-                self.drop_lines(history, end);
-                self.partial.clear();
-                self.partial_exit_code = None;
-                self.partial_wrapped = false;
-                if self.pending_command == Some(PendingCommand::Partial) {
-                    self.pending_command = None;
-                }
-            }
-            3 => self.drop_lines(0, history),
-            _ => {}
-        }
+    /// Whether the alternate screen is up.
+    #[cfg(test)]
+    pub fn alternate_screen(&self) -> bool {
+        self.grid.alternate
     }
 
-    /// `CSI K` erase in line (v1 `eraseLine`): unlike `2J`,
-    /// erasing the cursor row keeps its exit mark in v1, so
-    /// only the text (and, for mode 2, the wrap flag) goes.
-    /// Mode 0 erases from the cursor at the partial's end.
-    fn erase_line(&mut self, mode: u32) {
-        if self.alternate {
-            return;
-        }
-        match mode {
-            1 => self.partial.clear(),
-            2 => {
-                self.partial.clear();
-                self.partial_wrapped = false;
-            }
-            _ => {}
+    /// Whether synchronized output (CSI ?2026) is held.
+    #[cfg(test)]
+    pub fn synchronized_output(&self) -> bool {
+        self.grid.synchronized
+    }
+
+    /// Mouse report bytes when tracking is on.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn mouse_report(
+        &self,
+        button: u8,
+        col: usize,
+        row: usize,
+        pressed: bool,
+        motion: bool,
+        mods: u8,
+    ) -> Option<Vec<u8>> {
+        self.grid
+            .mouse_report(button, col, row, pressed, motion, mods)
+    }
+
+    /// Reflows completed rows to a new width (pane resize).
+    #[cfg(test)]
+    fn reflow(&mut self, cols: u16) {
+        let rows = u16::try_from(self.grid.rows).unwrap_or(ROWS);
+        self.resize_grid(cols, rows);
+    }
+
+    /// Resizes the grid (pane size / daemon size).
+    fn resize_grid(&mut self, cols: u16, rows: u16) {
+        self.grid.resize(cols, rows);
+        if !self.info.id.is_empty() {
+            self.sync_lines();
         }
     }
 
-    /// Prints one char at the PTY width: past the last
-    /// column it soft-wraps onto a continuation row (v1
-    /// `print`), or overwrites the last cell with DECAWM
-    /// off. Zero-width marks join the row as they stand.
-    fn push_char(&mut self, ch: char) {
-        let width = char_width(ch);
-        if width == 0 {
-            self.partial.push(ch);
-            return;
+    /// Writes the process-exit line into the grid.
+    fn exit_line(&mut self, code: Option<i32>) {
+        let row = &self.grid.buf().screen[self.grid.y];
+        if row.has_content() || self.grid.x > 0 {
+            self.grid.control('\r');
+            self.grid.control('\n');
         }
-        let cols = usize::from(self.info.cols.max(1));
-        let used: usize = self.partial.chars().map(char_width).sum();
-        if used + width > cols {
-            if !self.wrap_mode {
-                self.partial.pop();
-                self.partial.push(ch);
-                return;
-            }
-            self.complete_line();
-            self.partial_wrapped = true;
+        let text = match code {
+            Some(code) => format!("[process exited with code {code}]"),
+            None => "[process exited]".to_string(),
+        };
+        for ch in text.chars() {
+            self.grid.print_char(ch);
         }
-        self.partial.push(ch);
+        self.grid.control('\r');
+        self.grid.control('\n');
+        self.sync_lines();
     }
 
-    /// Line fold: ANSI escapes stripped, `\n` completes a
-    /// line, `\r` restarts the partial (progress redraws),
-    /// backspace pops, other controls drop, printing wraps
-    /// at the PTY width. An escape sequence split across
-    /// output chunks is carried whole to the next chunk.
+    /// Folds decoded output text into the grid: printable
+    /// chars print, controls act, escapes dispatch.
     fn push_text(&mut self, text: &str) {
         let combined;
         let mut rest = if self.pending_escape.is_empty() {
@@ -820,54 +1006,30 @@ impl Session {
             &combined
         };
         while let Some(ch) = rest.chars().next() {
-            if self.pending_cr {
-                self.pending_cr = false;
-                if ch == '\n' {
-                    // CRLF: the \r was half the line ending.
-                    self.complete_line();
-                    rest = &rest[ch.len_utf8()..];
-                    continue;
-                }
-                // Bare \r: redraw restarts the partial line.
-                self.partial.clear();
-                self.partial_exit_code = None;
-            }
-            match ch {
-                '\u{1b}' => match escape_len(rest) {
+            if ch == '\u{1b}' {
+                match escape_len(rest) {
                     Some(len) => {
                         let sequence = rest[..len].to_owned();
                         rest = &rest[len..];
                         self.apply_escape(&sequence);
                     }
                     None => {
-                        // Split by the chunk boundary: carry
-                        // it, unless it grows past any real
-                        // sequence (a program that never
-                        // terminates its OSC must not wedge
-                        // the fold or eat memory).
                         if rest.len() <= MAX_ESCAPE_CARRY {
                             self.pending_escape = rest.to_owned();
                         }
-                        return;
-                    }
-                },
-                '\n' => self.complete_line(),
-                '\r' => self.pending_cr = true,
-                '\u{8}' => {
-                    self.partial.pop();
-                }
-                '\t' => {
-                    for _ in 0..4 {
-                        self.push_char(' ');
+                        break;
                     }
                 }
-                ch if ch.is_control() => {}
-                ch => self.push_char(ch),
-            }
-            if ch != '\u{1b}' {
+            } else {
+                if ch.is_control() {
+                    self.grid.control(ch);
+                } else {
+                    self.grid.print_char(ch);
+                }
                 rest = &rest[ch.len_utf8()..];
             }
         }
+        self.sync_lines();
     }
 }
 
@@ -919,163 +1081,1550 @@ fn escape_len(text: &str) -> Option<usize> {
     }
 }
 
-impl Session {
-    /// Applies one complete escape sequence. Modes the fold
-    /// keeps: DECCKM (`CSI ?1h/l`), DECAWM (`?7`), focus
-    /// reporting (`?1004`, enable answers with the current
-    /// focus as v1 does), bracketed paste (`?2004`), the
-    /// alternate screen (`?1049h/l` and kin), erase
-    /// display/line (`CSI J`/`K`), soft reset (`CSI !p`,
-    /// v1 `softReset`: cursor/bracketed/wrap reset, focus
-    /// reporting kept), OSC 0/2 titles, and OSC 133 shell
-    /// marks. RIS (`ESC c`) resets everything, scrollback
-    /// included (v1 full reset).
-    fn apply_escape(&mut self, sequence: &str) {
-        let mut chars = sequence.chars();
-        chars.next(); // ESC
-        match chars.next() {
-            Some('[') => {
-                let inner = &sequence[2..];
-                let (params, final_byte) = inner.split_at(inner.len() - 1);
-                if params.starts_with('?') && (final_byte == "h" || final_byte == "l") {
-                    let on = final_byte == "h";
-                    // Private modes may arrive batched (`?1;25h`).
-                    for mode in params[1..].split(';') {
-                        match mode {
-                            "1" => self.application_cursor = on,
-                            "7" => self.wrap_mode = on,
-                            "47" | "1047" | "1049" => self.alternate = on,
-                            "1004" => {
-                                self.focus_reporting = on;
-                                if on {
-                                    self.pending_reply.extend_from_slice(if self.focused {
-                                        b"\x1b[I"
-                                    } else {
-                                        b"\x1b[O"
-                                    });
-                                }
-                            }
-                            "2004" => self.bracketed_paste = on,
-                            _ => {}
-                        }
-                    }
-                } else if final_byte == "J" || final_byte == "K" {
-                    // Erase display/line, selective (`?J`/`?K`)
-                    // included, as in v1.
-                    let mode = params
-                        .trim_start_matches('?')
-                        .split(';')
-                        .next()
-                        .and_then(|first| first.parse::<u32>().ok())
-                        .unwrap_or(0);
-                    if final_byte == "J" {
-                        self.erase_display(mode);
-                    } else {
-                        self.erase_line(mode);
-                    }
-                } else if params == "!" && final_byte == "p" {
-                    self.application_cursor = false;
-                    self.bracketed_paste = false;
-                    self.wrap_mode = true;
+impl Grid {
+    fn new(cols: u16, rows: u16) -> Self {
+        let cols = usize::from(cols).clamp(2, 512);
+        let rows = usize::from(rows).clamp(2, 200);
+        let mut grid = Self {
+            cols,
+            rows,
+            history: Vec::new(),
+            normal: Buffer {
+                screen: Vec::new(),
+                top: 0,
+                bottom: rows - 1,
+                saved: SavedCursor::default(),
+                tabs: Vec::new(),
+            },
+            alt: Buffer {
+                screen: Vec::new(),
+                top: 0,
+                bottom: rows - 1,
+                saved: SavedCursor::default(),
+                tabs: Vec::new(),
+            },
+            alternate: false,
+            x: 0,
+            y: 0,
+            pen: Pen::default(),
+            wrap: true,
+            insert: false,
+            origin: false,
+            newline: false,
+            reverse_wrap: false,
+            cursor_visible: true,
+            cursor_shape: CursorShape::Default,
+            mouse_tracking: 0,
+            mouse_sgr: false,
+            synchronized: false,
+            application_keypad: false,
+            dec_g0: false,
+            dec_g1: false,
+            gl1: false,
+            next_id: 1,
+            pending_command: None,
+            normal_cursor: (0, 0),
+            title_stack: Vec::new(),
+            palette_overrides: Vec::new(),
+            fg_override: None,
+            bg_override: None,
+            cursor_override: None,
+            last_char: None,
+        };
+        grid.normal = grid.new_buffer();
+        grid.alt = grid.new_buffer();
+        grid
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    fn blank_row(&mut self, wrapped: bool) -> GridRow {
+        let id = self.next_id;
+        self.next_id += 1;
+        GridRow {
+            id,
+            cells: Vec::new(),
+            wrapped,
+            exit_code: None,
+        }
+    }
+
+    fn new_buffer(&mut self) -> Buffer {
+        let screen = (0..self.rows).map(|_| self.blank_row(false)).collect();
+        Buffer {
+            screen,
+            top: 0,
+            bottom: self.rows - 1,
+            saved: SavedCursor::default(),
+            tabs: (0..self.cols).map(|i| i % 8 == 0).collect(),
+        }
+    }
+
+    fn buf(&self) -> &Buffer {
+        if self.alternate {
+            &self.alt
+        } else {
+            &self.normal
+        }
+    }
+
+    fn buf_mut(&mut self) -> &mut Buffer {
+        if self.alternate {
+            &mut self.alt
+        } else {
+            &mut self.normal
+        }
+    }
+
+    fn top(&self) -> usize {
+        self.buf().top
+    }
+
+    fn bottom(&self) -> usize {
+        self.buf().bottom
+    }
+
+    fn erase_pen(&self) -> Pen {
+        Pen {
+            bg: self.pen.bg,
+            ..Pen::default()
+        }
+    }
+
+    fn restrict_cursor(&mut self) {
+        self.x = self.x.min(self.cols - 1);
+        self.y = if self.origin {
+            self.y.clamp(self.top(), self.bottom())
+        } else {
+            self.y.min(self.rows - 1)
+        };
+    }
+
+    fn set_cursor(&mut self, x: usize, y: usize) {
+        self.x = x;
+        self.y = if self.origin { self.top() + y } else { y };
+        self.restrict_cursor();
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    fn scroll_region(&mut self, wrapped: bool) {
+        let (top, bottom) = (self.top(), self.bottom());
+        let blank = self.blank_row(wrapped);
+        if top == 0 {
+            let removed = self.buf_mut().screen.remove(0);
+            self.buf_mut().screen.insert(bottom, blank);
+            if !self.alternate {
+                self.history.push(removed);
+                if self.history.len() > MAX_LINES {
+                    let drop = self.history.len() - MAX_LINES;
+                    self.history.drain(..drop);
                 }
             }
-            Some(']') => {
-                let payload = sequence[2..]
-                    .trim_end_matches('\u{7}')
-                    .trim_end_matches("\u{1b}\\");
-                if let Some(rest) = payload.strip_prefix("133;") {
-                    self.shell_mark(rest);
-                } else if payload == "133" {
-                    self.shell_mark("");
-                } else if let Some(title) = payload
-                    .strip_prefix("0;")
-                    .or_else(|| payload.strip_prefix("2;"))
-                {
-                    // v1 caps the stored title at 200 chars
-                    // and only paints a non-empty shortening.
-                    let title: String = title.chars().take(200).collect();
-                    if !short_title(&title).is_empty() {
-                        self.title_override = Some(title);
+        } else {
+            self.buf_mut().screen.remove(top);
+            self.buf_mut().screen.insert(bottom, blank);
+        }
+    }
+
+    fn line_feed(&mut self) {
+        if self.newline {
+            self.x = 0;
+        }
+        self.y += 1;
+        if self.y == self.bottom() + 1 {
+            self.y -= 1;
+            self.scroll_region(false);
+        } else if self.y >= self.rows {
+            self.y = self.rows - 1;
+        } else {
+            let y = self.y;
+            self.buf_mut().screen[y].wrapped = false;
+        }
+        if self.x >= self.cols {
+            self.x = self.cols - 1;
+        }
+    }
+
+    fn index_down(&mut self) {
+        self.restrict_cursor();
+        self.y += 1;
+        if self.y == self.bottom() + 1 {
+            self.y -= 1;
+            self.scroll_region(false);
+        } else if self.y >= self.rows {
+            self.y = self.rows - 1;
+        }
+        self.restrict_cursor();
+    }
+
+    fn reverse_index(&mut self) {
+        self.restrict_cursor();
+        if self.y == self.top() {
+            let (top, bottom) = (self.top(), self.bottom());
+            let blank = self.blank_row(false);
+            self.buf_mut().screen.remove(bottom);
+            self.buf_mut().screen.insert(top, blank);
+        } else {
+            self.y = self.y.saturating_sub(1);
+            self.restrict_cursor();
+        }
+    }
+
+    fn scroll_down_region(&mut self) {
+        let (top, bottom) = (self.top(), self.bottom());
+        let blank = self.blank_row(false);
+        self.buf_mut().screen.remove(bottom);
+        self.buf_mut().screen.insert(top, blank);
+    }
+
+    fn save_cursor(&mut self) {
+        let saved = SavedCursor {
+            x: self.x,
+            y: self.y,
+            pen: self.pen.clone(),
+            dec_charset: if self.gl1 { self.dec_g1 } else { self.dec_g0 },
+        };
+        self.buf_mut().saved = saved;
+    }
+
+    fn restore_cursor(&mut self) {
+        let saved = self.buf().saved.clone();
+        self.x = saved.x;
+        self.y = saved.y;
+        self.pen = saved.pen;
+        if self.gl1 {
+            self.dec_g1 = saved.dec_charset;
+        } else {
+            self.dec_g0 = saved.dec_charset;
+        }
+        self.restrict_cursor();
+    }
+
+    fn dec_active(&self) -> bool {
+        if self.gl1 { self.dec_g1 } else { self.dec_g0 }
+    }
+
+    fn print_char(&mut self, raw: char) {
+        let ch = if self.dec_active() {
+            dec_graphics(raw)
+        } else {
+            raw
+        };
+        let width = char_width(ch);
+        if width == 0 {
+            // Combining mark joins the previous cell.
+            let (x, y) = (self.x, self.y);
+            let row = &mut self.buf_mut().screen[y];
+            let at = if x > 0 && row.cells.get(x - 1).is_some_and(|c| c.width == 0) {
+                x.checked_sub(2)
+            } else {
+                x.checked_sub(1)
+            };
+            if let Some(at) = at
+                && let Some(cell) = row.cells.get_mut(at)
+                && !cell.text.is_empty()
+                && cell.text.len() < 64
+            {
+                cell.text.push(ch);
+            }
+            return;
+        }
+        self.last_char = Some(raw);
+        if self.x + width > self.cols {
+            if self.wrap {
+                self.x = 0;
+                self.y += 1;
+                if self.y == self.bottom() + 1 {
+                    self.y -= 1;
+                    self.scroll_region(true);
+                } else {
+                    if self.y >= self.rows {
+                        self.y = self.rows - 1;
                     }
+                    let y = self.y;
+                    self.buf_mut().screen[y].wrapped = true;
+                }
+            } else {
+                self.x = self.cols - 1;
+                if width == 2 {
+                    return;
                 }
             }
-            Some('c') => {
-                self.application_cursor = false;
-                self.bracketed_paste = false;
-                self.focus_reporting = false;
-                self.title_override = None;
-                self.alternate = false;
-                self.wrap_mode = true;
-                self.pending_command = None;
-                self.lines.clear();
-                self.partial.clear();
-                self.partial_exit_code = None;
-                self.partial_wrapped = false;
+        }
+        let (x, y) = (self.x, self.y);
+        if self.insert {
+            self.insert_cells(y, x, width);
+        }
+        let pen = self.pen.clone();
+        let row = &mut self.buf_mut().screen[y];
+        // Overwriting half of a wide glyph blanks the other.
+        if x > 0 && row.cells.get(x - 1).is_some_and(|c| c.width == 2) {
+            row.cells[x - 1] = Cell::blank(pen.clone());
+        }
+        if row.cells.get(x).is_some_and(|c| c.width == 0)
+            && x > 0
+            && row.cells.get(x - 1).is_some_and(|c| c.width == 2)
+        {
+            row.cells[x - 1] = Cell::blank(pen.clone());
+        }
+        while row.cells.len() <= x {
+            row.cells.push(Cell::blank(Pen::default()));
+        }
+        row.cells[x] = Cell {
+            text: ch.to_string(),
+            pen: pen.clone(),
+            width: u8::try_from(width).unwrap_or(1),
+        };
+        if width == 2 {
+            if row.cells.len() <= x + 1 {
+                row.cells.push(Cell::blank(Pen::default()));
+            }
+            row.cells[x + 1] = Cell {
+                text: String::new(),
+                pen,
+                width: 0,
+            };
+        }
+        self.x += width;
+        // Orphaned second half under the cursor blanks.
+        let (x, y) = (self.x, self.y);
+        if x < self.cols {
+            let row = &mut self.buf_mut().screen[y];
+            if row.cells.get(x).is_some_and(|c| c.width == 0) {
+                row.cells[x] = Cell::blank(Pen::default());
+            }
+        }
+    }
+
+    fn insert_cells(&mut self, y: usize, x: usize, n: usize) {
+        let pen = self.erase_pen();
+        let cols = self.cols;
+        let row = &mut self.buf_mut().screen[y];
+        if x > 0 && row.cells.get(x - 1).is_some_and(|c| c.width == 2) {
+            row.cells[x - 1] = Cell::blank(pen.clone());
+        }
+        while row.cells.len() < x {
+            row.cells.push(Cell::blank(Pen::default()));
+        }
+        for _ in 0..n {
+            row.cells.insert(x, Cell::blank(pen.clone()));
+        }
+        row.cells.truncate(cols);
+        if row.cells.len() == cols
+            && row.cells.last().is_some_and(|c| c.width == 2)
+            && let Some(last) = row.cells.last_mut()
+        {
+            *last = Cell::blank(pen);
+        }
+    }
+
+    fn delete_cells(&mut self, y: usize, x: usize, n: usize) {
+        if x >= self.cols {
+            return;
+        }
+        let n = n.min(self.cols - x);
+        let pen = self.erase_pen();
+        let cols = self.cols;
+        let row = &mut self.buf_mut().screen[y];
+        if x > 0 && row.cells.get(x - 1).is_some_and(|c| c.width == 2) {
+            row.cells[x - 1] = Cell::blank(pen.clone());
+        }
+        if x < row.cells.len() {
+            let end = (x + n).min(row.cells.len());
+            row.cells.drain(x..end);
+            if row.cells.get(x).is_some_and(|c| c.width == 0) {
+                row.cells[x] = Cell::blank(pen.clone());
+            }
+        }
+        if pen.bg.is_some() {
+            while row.cells.len() < cols {
+                row.cells.push(Cell::blank(pen.clone()));
+            }
+        }
+    }
+
+    fn replace_cells(&mut self, y: usize, start: usize, end: usize) {
+        let pen = self.erase_pen();
+        let cols = self.cols;
+        let end = end.min(cols);
+        let row = &mut self.buf_mut().screen[y];
+        if start > 0 && row.cells.get(start - 1).is_some_and(|c| c.width == 2) {
+            row.cells[start - 1] = Cell::blank(pen.clone());
+        }
+        if end < cols && end > 0 && row.cells.get(end - 1).is_some_and(|c| c.width == 2) {
+            while row.cells.len() <= end {
+                row.cells.push(Cell::blank(Pen::default()));
+            }
+            row.cells[end] = Cell::blank(pen.clone());
+        }
+        if pen.bg.is_none() && end >= row.cells.len() {
+            row.cells.truncate(start);
+        } else {
+            for at in start..end {
+                while row.cells.len() <= at {
+                    row.cells.push(Cell::blank(Pen::default()));
+                }
+                row.cells[at] = Cell::blank(pen.clone());
+            }
+        }
+    }
+
+    fn reset_row(&mut self, y: usize) {
+        // Identity survives (v1 resetLine); mark clears.
+        let pen = self.erase_pen();
+        let cols = self.cols;
+        let row = &mut self.buf_mut().screen[y];
+        row.cells = if pen.bg.is_some() {
+            vec![Cell::blank(pen); cols]
+        } else {
+            Vec::new()
+        };
+        row.wrapped = false;
+        row.exit_code = None;
+    }
+
+    fn erase_display(&mut self, mode: i64) {
+        if self.x > self.cols {
+            self.x = self.cols;
+        }
+        match mode {
+            0 => {
+                let (x, y) = (self.x.min(self.cols), self.y);
+                self.replace_cells(y, x, self.cols);
+                if x == 0 {
+                    self.buf_mut().screen[y].wrapped = false;
+                }
+                for r in y + 1..self.rows {
+                    self.reset_row(r);
+                }
+            }
+            1 => {
+                let (x, y) = (self.x.min(self.cols - 1), self.y);
+                self.replace_cells(y, 0, x + 1);
+                self.buf_mut().screen[y].wrapped = false;
+                for r in 0..y {
+                    self.reset_row(r);
+                }
+            }
+            2 => {
+                for r in 0..self.rows {
+                    self.reset_row(r);
+                }
+            }
+            3 if !self.alternate => {
+                self.history.clear();
             }
             _ => {}
         }
     }
 
-    /// OSC 133 shell marks (v1 `shellMark`, fa2733d): `C`
-    /// starts a command, `D` finishes it with an exit code
-    /// stamped on the command's own line, so the mark rides
-    /// scrollback trimming. A finish with no start (first
-    /// prompt, empty Enter, Ctrl+C at the prompt) marks
-    /// nothing, and marks inside the alternate screen are
-    /// ignored so a full-screen program cannot stamp the
-    /// scrollback. A wrapped command marks its first row:
-    /// `C` on the blank output row walks the wrapped rows
-    /// above it up to the first, and `C` on a wrapped
-    /// partial row does the same, so the mark never lands
-    /// on a continuation row.
+    fn erase_line(&mut self, mode: i64) {
+        let (x, y) = (self.x.min(self.cols), self.y);
+        match mode {
+            0 => {
+                self.replace_cells(y, x, self.cols);
+                if x == 0 {
+                    self.buf_mut().screen[y].wrapped = false;
+                }
+            }
+            1 => self.replace_cells(y, 0, x.min(self.cols - 1) + 1),
+            2 => {
+                self.replace_cells(y, 0, self.cols);
+                self.buf_mut().screen[y].wrapped = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn next_tab(&self, mut x: usize) -> usize {
+        let tabs = &self.buf().tabs;
+        loop {
+            x += 1;
+            if x >= self.cols {
+                return self.cols - 1;
+            }
+            if tabs.get(x).copied().unwrap_or(false) {
+                return x;
+            }
+        }
+    }
+
+    fn prev_tab(&self, mut x: usize) -> usize {
+        let tabs = &self.buf().tabs;
+        loop {
+            if x == 0 {
+                return 0;
+            }
+            x -= 1;
+            if tabs.get(x).copied().unwrap_or(false) {
+                return x;
+            }
+        }
+    }
+
+    fn control(&mut self, ch: char) {
+        match ch {
+            '\u{8}' => {
+                if self.x > 0 {
+                    self.x -= 1;
+                } else if self.reverse_wrap
+                    && self.y > self.top()
+                    && self.y <= self.bottom()
+                    && self.buf().screen[self.y].wrapped
+                {
+                    let y = self.y;
+                    self.buf_mut().screen[y].wrapped = false;
+                    self.y -= 1;
+                    self.x = self.cols - 1;
+                }
+                self.restrict_cursor();
+            }
+            '\t' => {
+                if self.x < self.cols {
+                    self.x = self.next_tab(self.x);
+                }
+            }
+            '\n' | '\u{b}' | '\u{c}' => self.line_feed(),
+            '\r' => self.x = 0,
+            '\u{e}' => self.gl1 = true,
+            '\u{f}' => self.gl1 = false,
+            '\u{84}' => self.index_down(),
+            '\u{85}' => {
+                self.x = 0;
+                self.index_down();
+            }
+            '\u{88}' => {
+                let x = self.x.min(self.cols - 1);
+                if let Some(tab) = self.buf_mut().tabs.get_mut(x) {
+                    *tab = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// DEC special graphics charset (ESC ( 0).
+fn dec_graphics(ch: char) -> char {
+    match ch {
+        '`' => '\u{25c6}',
+        'a' => '\u{2592}',
+        'f' => '\u{b0}',
+        'g' => '\u{b1}',
+        'j' => '\u{2518}',
+        'k' => '\u{2510}',
+        'l' => '\u{250c}',
+        'm' => '\u{2514}',
+        'n' => '\u{253c}',
+        'o' => '\u{23ba}',
+        'p' => '\u{23bb}',
+        'q' => '\u{2500}',
+        'r' => '\u{23bc}',
+        's' => '\u{23bd}',
+        't' => '\u{251c}',
+        'u' => '\u{2524}',
+        'v' => '\u{2534}',
+        'w' => '\u{252c}',
+        'x' => '\u{2502}',
+        'y' => '\u{2264}',
+        'z' => '\u{2265}',
+        '{' => '\u{3c0}',
+        '|' => '\u{2260}',
+        '}' => '\u{a3}',
+        '~' => '\u{b7}',
+        _ => ch,
+    }
+}
+
+impl Grid {
+    fn resize(&mut self, cols: u16, rows: u16) {
+        let cols = usize::from(cols).clamp(2, 512);
+        let rows = usize::from(rows).clamp(2, 200);
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        if self.alternate {
+            self.cols = cols;
+            self.rows = rows;
+            for buf in [&mut self.normal, &mut self.alt] {
+                buf.screen.truncate(rows);
+                while buf.screen.len() < rows {
+                    buf.screen.push(GridRow {
+                        id: 0,
+                        cells: Vec::new(),
+                        wrapped: false,
+                        exit_code: None,
+                    });
+                }
+                for row in &mut buf.screen {
+                    row.cells.truncate(cols);
+                }
+                buf.top = 0;
+                buf.bottom = rows - 1;
+                buf.tabs = (0..cols).map(|i| i % 8 == 0).collect();
+            }
+            self.restrict_cursor();
+            return;
+        }
+        // Rewrap completed rows (history + above cursor) at
+        // the new width; cursor row and below keep their
+        // cells truncated (v1 resizeBuffer).
+        let mut completed: Vec<GridRow> = std::mem::take(&mut self.history);
+        completed.extend(self.normal.screen.drain(..self.y));
+        let cursor_row = if self.normal.screen.is_empty() {
+            self.blank_row(false)
+        } else {
+            self.normal.screen.remove(0)
+        };
+        let mut below: Vec<GridRow> = std::mem::take(&mut self.normal.screen);
+        for row in &mut below {
+            row.cells.truncate(cols);
+        }
+        let mut rewrapped: Vec<GridRow> = Vec::new();
+        let mut group: Vec<GridRow> = Vec::new();
+        let flush = |group: &mut Vec<GridRow>, out: &mut Vec<GridRow>, next_id: &mut u64| {
+            if group.is_empty() {
+                return;
+            }
+            let exit_code = group.first().and_then(|row| row.exit_code);
+            let first_id = group.first().map_or(0, |row| row.id);
+            let mut cells: Vec<Cell> = Vec::new();
+            for row in group.drain(..) {
+                cells.extend(row.cells);
+            }
+            while cells
+                .last()
+                .is_some_and(|c| c.text.is_empty() && c.width == 1)
+            {
+                cells.pop();
+            }
+            let mut at = 0;
+            let mut first = true;
+            loop {
+                let mut chunk: Vec<Cell> = Vec::new();
+                let mut used = 0;
+                while at < cells.len() {
+                    let width = usize::from(cells[at].width.max(1));
+                    if used + width > cols {
+                        break;
+                    }
+                    chunk.push(cells[at].clone());
+                    used += width;
+                    at += 1;
+                }
+                let wrapped = at < cells.len();
+                let id = if first {
+                    first_id
+                } else {
+                    *next_id += 1;
+                    *next_id
+                };
+                out.push(GridRow {
+                    id,
+                    cells: chunk,
+                    wrapped,
+                    exit_code: if first { exit_code } else { None },
+                });
+                first = false;
+                if at >= cells.len() {
+                    break;
+                }
+            }
+        };
+        let mut completed = completed.into_iter().peekable();
+        while let Some(row) = completed.next() {
+            group.push(row);
+            if !completed.peek().is_some_and(|next| next.wrapped) {
+                flush(&mut group, &mut rewrapped, &mut self.next_id);
+            }
+        }
+        flush(&mut group, &mut rewrapped, &mut self.next_id);
+        // Wrapped flags point backward (row continues the
+        // one above): rewrite from the forward marks.
+        for i in (1..rewrapped.len()).rev() {
+            let continues = rewrapped[i - 1].wrapped;
+            rewrapped[i].wrapped = continues;
+        }
+        if let Some(first) = rewrapped.first_mut() {
+            first.wrapped = false;
+        }
+        let cursor_index = rewrapped.len();
+        let mut total = rewrapped;
+        total.push(cursor_row);
+        total.extend(below);
+        self.cols = cols;
+        self.rows = rows;
+        let history_len = if total.len() > rows {
+            cursor_index
+                .saturating_sub(rows - 1)
+                .min(total.len() - rows)
+        } else {
+            0
+        };
+        self.history = total.drain(..history_len).collect();
+        if self.history.len() > MAX_LINES {
+            let drop = self.history.len() - MAX_LINES;
+            self.history.drain(..drop);
+        }
+        total.truncate(rows);
+        while total.len() < rows {
+            total.push(self.blank_row(false));
+        }
+        self.y = cursor_index - history_len;
+        self.x = self.x.min(cols - 1);
+        self.normal.screen = total;
+        self.normal.top = 0;
+        self.normal.bottom = rows - 1;
+        self.normal.tabs = (0..cols).map(|i| i % 8 == 0).collect();
+        self.alt = self.new_buffer();
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    fn enter_alt(&mut self, save_cursor: bool) {
+        if self.alternate {
+            return;
+        }
+        if save_cursor {
+            self.save_cursor();
+        }
+        self.normal_cursor = (self.x, self.y);
+        self.alt = self.new_buffer();
+        self.alternate = true;
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    fn leave_alt(&mut self, restore_cursor: bool) {
+        if !self.alternate {
+            return;
+        }
+        self.alternate = false;
+        self.alt = self.new_buffer();
+        if restore_cursor {
+            self.restore_cursor();
+        } else {
+            let (x, y) = self.normal_cursor;
+            self.x = x;
+            self.y = y;
+            self.restrict_cursor();
+        }
+    }
+
+    fn soft_reset(&mut self) {
+        self.cursor_visible = true;
+        self.cursor_shape = CursorShape::Default;
+        self.buf_mut().top = 0;
+        self.buf_mut().bottom = self.rows - 1;
+        self.pen = Pen::default();
+        self.insert = false;
+        self.origin = false;
+        self.newline = false;
+        self.reverse_wrap = false;
+        self.wrap = true;
+        self.synchronized = false;
+        self.application_keypad = false;
+        self.dec_g0 = false;
+        self.dec_g1 = false;
+        self.gl1 = false;
+        self.buf_mut().saved = SavedCursor::default();
+    }
+
+    fn full_reset(&mut self) {
+        let (cols, rows) = (self.cols, self.rows);
+        let next_id = self.next_id;
+        *self = Self::new(
+            u16::try_from(cols).unwrap_or(COLS),
+            u16::try_from(rows).unwrap_or(ROWS),
+        );
+        self.next_id = next_id;
+    }
+
+    /// Private mode set/reset (CSI ? Pm h/l). Returns a
+    /// reply to write back, when the mode asks for one.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    fn private_mode(&mut self, mode: i64, on: bool, focused: bool) -> Option<String> {
+        match mode {
+            6 => {
+                self.origin = on;
+                self.set_cursor(0, 0);
+            }
+            7 => self.wrap = on,
+            9 => self.mouse_tracking = if on { 9 } else { 0 },
+            12 => {}
+            25 => self.cursor_visible = on,
+            45 => self.reverse_wrap = on,
+            47 | 1047 => {
+                if on {
+                    self.enter_alt(false);
+                } else {
+                    self.leave_alt(false);
+                }
+            }
+            66 => self.application_keypad = on,
+            1000 => self.mouse_tracking = if on { 1000 } else { 0 },
+            1002 => self.mouse_tracking = if on { 1002 } else { 0 },
+            1003 => self.mouse_tracking = if on { 1003 } else { 0 },
+            1006 | 1016 => self.mouse_sgr = on,
+            1004 => {
+                // Focus reporting flag lives on the session;
+                // enabling while focused replies at once.
+                if on && focused {
+                    return Some("\u{1b}[I".to_string());
+                }
+            }
+            1048 => {
+                if on {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
+            1049 => {
+                if on {
+                    self.enter_alt(true);
+                } else {
+                    self.leave_alt(true);
+                }
+            }
+            2026 => self.synchronized = on,
+            _ => {}
+        }
+        None
+    }
+
+    fn sgr(&mut self, params: &[i64]) {
+        let params: &[i64] = if params.is_empty() { &[0] } else { params };
+        let mut i = 0;
+        while i < params.len() {
+            let code = params[i];
+            match code {
+                0 => self.pen = Pen::default(),
+                1 => self.pen.bold = true,
+                2 => self.pen.dim = true,
+                3 => self.pen.italic = true,
+                4 => self.pen.underline = true,
+                5 | 6 => self.pen.blink = true,
+                7 => self.pen.inverse = true,
+                8 => self.pen.hidden = true,
+                9 => self.pen.strike = true,
+                21 => self.pen.underline = true,
+                22 => {
+                    self.pen.bold = false;
+                    self.pen.dim = false;
+                }
+                23 => self.pen.italic = false,
+                24 => self.pen.underline = false,
+                25 => self.pen.blink = false,
+                27 => self.pen.inverse = false,
+                28 => self.pen.hidden = false,
+                29 => self.pen.strike = false,
+                30..=37 => {
+                    self.pen.fg = Some(TermColor::Indexed(u8::try_from(code - 30).unwrap_or(0)));
+                }
+                38 | 48 | 58 => {
+                    let (color, used) = extended_color(&params[i + 1..]);
+                    match code {
+                        38 => self.pen.fg = color,
+                        48 => self.pen.bg = color,
+                        _ => {}
+                    }
+                    i += used;
+                }
+                39 => self.pen.fg = None,
+                40..=47 => {
+                    self.pen.bg = Some(TermColor::Indexed(u8::try_from(code - 40).unwrap_or(0)));
+                }
+                49 => self.pen.bg = None,
+                53 => self.pen.overline = true,
+                55 => self.pen.overline = false,
+                90..=97 => {
+                    self.pen.fg =
+                        Some(TermColor::Indexed(u8::try_from(code - 90 + 8).unwrap_or(8)));
+                }
+                100..=107 => {
+                    self.pen.bg = Some(TermColor::Indexed(
+                        u8::try_from(code - 100 + 8).unwrap_or(8),
+                    ));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
     fn shell_mark(&mut self, rest: &str) {
         if self.alternate {
             return;
         }
-        let (kind, arg) = match rest.split_once(';') {
-            Some((kind, arg)) => (kind, Some(arg)),
-            None => (rest, None),
-        };
-        match kind {
-            "C" => {
-                self.pending_command = if self.partial.chars().any(|ch| ch != ' ') {
-                    if self.partial_wrapped && !self.lines.is_empty() {
-                        Some(PendingCommand::Line(self.first_row(self.lines.len() - 1)))
+        let mut parts = rest.split(';');
+        match parts.next() {
+            Some("C") => {
+                // Command row: cursor row when it holds the
+                // command, else the row above; walk wrapped
+                // rows up to the first.
+                let screen_len = self.normal.screen.len();
+                let total = self.history.len() + screen_len;
+                let cursor_at = self.history.len() + self.y;
+                fn row_at(at: usize, grid: &Grid) -> Option<&GridRow> {
+                    if at < grid.history.len() {
+                        grid.history.get(at)
                     } else {
-                        Some(PendingCommand::Partial)
+                        grid.normal.screen.get(at - grid.history.len())
                     }
-                } else if self.lines.is_empty() {
-                    None
-                } else {
-                    Some(PendingCommand::Line(self.first_row(self.lines.len() - 1)))
-                };
+                }
+                let mut at = cursor_at.min(total.saturating_sub(1));
+                if !row_at(at, self).is_some_and(GridRow::has_content) && at > 0 {
+                    at -= 1;
+                }
+                while at > 0 && row_at(at, self).is_some_and(|row| row.wrapped) {
+                    at -= 1;
+                }
+                self.pending_command = row_at(at, self).map(|row| row.id);
             }
-            "D" => {
-                let pending = self.pending_command.take();
-                let (Some(pending), Some(arg)) = (pending, arg) else {
+            Some("D") => {
+                let Some(id) = self.pending_command.take() else {
                     return;
                 };
-                // v1 `Number(arg)`: empty reads 0, junk is NaN
-                // and stamps nothing.
-                let code = arg.split(';').next().unwrap_or_default().trim();
-                let code = if code.is_empty() {
-                    Some(0)
-                } else {
-                    code.parse::<i32>().ok()
+                let code = match parts.next() {
+                    None | Some("") => Some(0),
+                    Some(raw) => raw.parse::<i32>().ok(),
                 };
                 let Some(code) = code else { return };
-                match pending {
-                    PendingCommand::Partial => self.partial_exit_code = Some(code),
-                    PendingCommand::Line(at) => {
-                        if let Some(line) = self.lines.get_mut(at) {
-                            line.exit_code = Some(code);
-                        }
+                for row in self.history.iter_mut().chain(self.normal.screen.iter_mut()) {
+                    if row.id == id {
+                        row.exit_code = Some(code);
+                        return;
                     }
                 }
             }
             _ => {}
         }
     }
+
+    /// Mouse report bytes for one pointer event, when the
+    /// program enabled tracking (v1 `mouse.ts` modes).
+    /// `button` is the xterm code (0/1/2, 64/65 wheel).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    fn mouse_report(
+        &self,
+        button: u8,
+        col: usize,
+        row: usize,
+        pressed: bool,
+        motion: bool,
+        mods: u8,
+    ) -> Option<Vec<u8>> {
+        let tracking = self.mouse_tracking;
+        if tracking == 0 {
+            return None;
+        }
+        if motion && tracking != 1002 && tracking != 1003 {
+            return None;
+        }
+        if !pressed && !motion && tracking == 9 {
+            return None;
+        }
+        let mut code = button;
+        if motion {
+            code += 32;
+        }
+        code += mods;
+        let x = col + 1;
+        let y = row + 1;
+        if self.mouse_sgr {
+            let end = if pressed || motion { 'M' } else { 'm' };
+            Some(format!("\u{1b}[<{code};{x};{y}{end}").into_bytes())
+        } else {
+            let cap = |v: usize| u8::try_from((v + 32).min(255)).unwrap_or(255);
+            Some(vec![0x1b, b'[', b'M', code + 32, cap(x), cap(y)])
+        }
+    }
+
+    fn paint_rows(&self) -> Vec<PaintRow> {
+        let mut rows: Vec<&GridRow> = Vec::new();
+        if !self.alternate {
+            rows.extend(self.history.iter());
+        }
+        let screen = &self.buf().screen;
+        let mut last = screen.len();
+        while last > 0 {
+            let row = &screen[last - 1];
+            if !row.is_blank() || last - 1 == self.y {
+                break;
+            }
+            last -= 1;
+        }
+        rows.extend(screen[..last].iter());
+        rows.iter()
+            .map(|row| {
+                let mut runs: Vec<PaintRun> = Vec::new();
+                for cell in &row.cells {
+                    if cell.width == 0 {
+                        if let Some(run) = runs.last_mut() {
+                            run.columns += 1;
+                        }
+                        continue;
+                    }
+                    let text = if cell.text.is_empty() {
+                        " ".to_string()
+                    } else {
+                        cell.text.clone()
+                    };
+                    match runs.last_mut() {
+                        Some(run) if run.pen == cell.pen => {
+                            run.text.push_str(&text);
+                            run.columns += usize::from(cell.width);
+                        }
+                        _ => runs.push(PaintRun {
+                            text,
+                            pen: cell.pen.clone(),
+                            columns: usize::from(cell.width),
+                        }),
+                    }
+                }
+                PaintRow {
+                    runs,
+                    exit_code: row.exit_code,
+                }
+            })
+            .collect()
+    }
+
+    fn resolve(&self, color: TermColor) -> (u8, u8, u8) {
+        match color {
+            TermColor::Rgb(r, g, b) => (r, g, b),
+            TermColor::Indexed(index) => self
+                .palette_overrides
+                .iter()
+                .find(|(at, _)| *at == index)
+                .map_or_else(|| palette_rgb(index), |(_, rgb)| *rgb),
+        }
+    }
+}
+
+/// SGR extended colour tail: `5;n` or `2;r;g;b`.
+fn extended_color(params: &[i64]) -> (Option<TermColor>, usize) {
+    let byte = |v: i64| u8::try_from(v.clamp(0, 255)).unwrap_or(0);
+    match params {
+        [5, n, ..] => (Some(TermColor::Indexed(byte(*n))), 2),
+        [2, r, g, b, ..] => (Some(TermColor::Rgb(byte(*r), byte(*g), byte(*b))), 4),
+        [5] => (None, 1),
+        [2, ..] => (None, params.len().min(4)),
+        _ => (None, 0),
+    }
+}
+
+/// CSI parameter list: `;` separated, empty = default 0
+/// for SGR / 1 elsewhere handled by callers via `at`.
+fn csi_params(raw: &str) -> Vec<i64> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.split(';')
+        .map(|part| {
+            part.split(':')
+                .next()
+                .and_then(|head| head.parse::<i64>().ok())
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+fn param_at(params: &[i64], at: usize, default: i64) -> i64 {
+    match params.get(at) {
+        Some(0) | None => default,
+        Some(value) => *value,
+    }
+}
+
+/// SGR params with colon colour forms (`38:2::r:g:b`,
+/// `38:5:n`) flattened; other colon subparams keep head.
+fn sgr_params(raw: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    for part in raw.split(';') {
+        let subs: Vec<&str> = part.split(':').collect();
+        let head = subs
+            .first()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if matches!(head, 38 | 48 | 58) && subs.len() > 1 {
+            out.push(head);
+            let nums: Vec<i64> = subs[1..]
+                .iter()
+                .map(|s| s.parse::<i64>().unwrap_or(0))
+                .collect();
+            match nums.first() {
+                Some(5) => {
+                    out.push(5);
+                    out.push(nums.get(1).copied().unwrap_or(0));
+                }
+                Some(2) => {
+                    out.push(2);
+                    let rgb = if nums.len() >= 5 {
+                        &nums[2..5]
+                    } else {
+                        &nums[1..]
+                    };
+                    for at in 0..3 {
+                        out.push(rgb.get(at).copied().unwrap_or(0));
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(head);
+        }
+    }
+    out
+}
+
+impl Session {
+    fn reply(&mut self, text: &str) {
+        self.pending_reply.extend_from_slice(text.as_bytes());
+    }
+
+    /// Applies one complete escape sequence (without the
+    /// leading ESC) to the grid (v1 `vt.ts` dispatch).
+    fn apply_escape(&mut self, sequence: &str) {
+        if let Some(rest) = sequence.strip_prefix("\u{1b}[") {
+            self.apply_csi(rest);
+            return;
+        }
+        if let Some(rest) = sequence.strip_prefix("\u{1b}]") {
+            self.apply_osc(rest);
+            return;
+        }
+        let mut chars = sequence.chars();
+        chars.next(); // ESC
+        match chars.next() {
+            Some('7') => self.grid.save_cursor(),
+            Some('8') => self.grid.restore_cursor(),
+            Some('=') => self.grid.application_keypad = true,
+            Some('>') => self.grid.application_keypad = false,
+            Some('c') => {
+                self.grid.full_reset();
+                self.application_cursor = false;
+                self.bracketed_paste = false;
+                self.focus_reporting = false;
+                self.title_override = None;
+            }
+            Some('D') => self.grid.index_down(),
+            Some('E') => {
+                self.grid.x = 0;
+                self.grid.index_down();
+            }
+            Some('H') => {
+                let x = self.grid.x.min(self.grid.cols - 1);
+                if let Some(tab) = self.grid.buf_mut().tabs.get_mut(x) {
+                    *tab = true;
+                }
+            }
+            Some('M') => self.grid.reverse_index(),
+            Some('Z') => {
+                let x = self.grid.x.min(self.grid.cols - 1);
+                self.grid.x = self.grid.prev_tab(x);
+            }
+            Some('(') => self.grid.dec_g0 = chars.next() == Some('0'),
+            Some(')') => self.grid.dec_g1 = chars.next() == Some('0'),
+            Some('#') if chars.next() == Some('8') => {
+                // DECALN: fill screen with E.
+                for y in 0..self.grid.rows {
+                    for _ in 0..self.grid.cols {
+                        self.grid.x = self.grid.x.min(self.grid.cols - 1);
+                        let at = self.grid.x;
+                        self.grid.y = y;
+                        self.grid.x = at;
+                        self.grid.print_char('E');
+                    }
+                    self.grid.x = 0;
+                }
+                self.grid.set_cursor(0, 0);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_csi(&mut self, rest: &str) {
+        let Some(final_byte) = rest.chars().last() else {
+            return;
+        };
+        let body = &rest[..rest.len() - final_byte.len_utf8()];
+        let (prefix, raw) = match body.strip_prefix(['?', '>', '!', ' ', '$']) {
+            Some(stripped) => (body.chars().next().unwrap_or('\0'), stripped),
+            None => ('\0', body),
+        };
+        let (raw, decrqm) = match raw.strip_suffix('$') {
+            Some(stripped) if final_byte == 'p' && prefix == '?' => (stripped, true),
+            _ => (raw, false),
+        };
+        let params = csi_params(raw);
+        if decrqm {
+            let mode = param_at(&params, 0, 0);
+            let state = match mode {
+                1 => i64::from(self.application_cursor),
+                6 => i64::from(self.grid.origin),
+                7 => i64::from(self.grid.wrap),
+                25 => i64::from(self.grid.cursor_visible),
+                47 | 1047 | 1049 => i64::from(self.grid.alternate),
+                1004 => i64::from(self.focus_reporting),
+                2004 => i64::from(self.bracketed_paste),
+                2026 => i64::from(self.grid.synchronized),
+                _ => 0,
+            };
+            self.reply(&format!("\u{1b}[?{mode};{state}$y"));
+            return;
+        }
+        match (prefix, final_byte) {
+            ('?', 'h') | ('?', 'l') => {
+                let on = final_byte == 'h';
+                for mode in &params {
+                    match mode {
+                        1 => self.application_cursor = on,
+                        2004 => self.bracketed_paste = on,
+                        1004 => {
+                            self.focus_reporting = on;
+                            if on {
+                                self.reply(if self.focused { "\u{1b}[I" } else { "\u{1b}[O" });
+                            }
+                        }
+                        _ => {
+                            if let Some(reply) = self.grid.private_mode(*mode, on, self.focused) {
+                                self.reply(&reply);
+                            }
+                        }
+                    }
+                }
+            }
+            ('!', 'p') => {
+                self.grid.soft_reset();
+                self.application_cursor = false;
+                self.bracketed_paste = false;
+            }
+            (' ', 'q') => {
+                self.grid.cursor_shape = match param_at(&params, 0, 0) {
+                    1 | 2 => CursorShape::Block,
+                    3 | 4 => CursorShape::Underline,
+                    5 | 6 => CursorShape::Bar,
+                    _ => CursorShape::Default,
+                };
+            }
+            ('$', 'p') => {
+                let mode = param_at(&params, 0, 0);
+                let state = match mode {
+                    4 => i64::from(self.grid.insert),
+                    20 => i64::from(self.grid.newline),
+                    _ => 0,
+                };
+                self.reply(&format!("\u{1b}[{mode};{state}$y"));
+            }
+            ('?', '$') => {}
+            ('>', 'c') => self.reply("\u{1b}[>0;276;0c"),
+            ('\0', 'c') => self.reply("\u{1b}[?1;2c"),
+            ('\0', '@') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                let (x, y) = (self.grid.x.min(self.grid.cols - 1), self.grid.y);
+                self.grid.insert_cells(y, x, n);
+            }
+            ('\0', 'A') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                let floor = if self.grid.origin { self.grid.top() } else { 0 };
+                self.grid.y = self.grid.y.saturating_sub(n).max(floor);
+            }
+            ('\0', 'B') | ('\0', 'e') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                let ceil = if self.grid.origin {
+                    self.grid.bottom()
+                } else {
+                    self.grid.rows - 1
+                };
+                self.grid.y = (self.grid.y + n).min(ceil);
+            }
+            ('\0', 'C') | ('\0', 'a') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                self.grid.x = (self.grid.x + n).min(self.grid.cols - 1);
+            }
+            ('\0', 'D') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                self.grid.x = self.grid.x.saturating_sub(n);
+            }
+            ('\0', 'E') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                self.grid.x = 0;
+                self.grid.y = (self.grid.y + n).min(self.grid.rows - 1);
+            }
+            ('\0', 'F') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                self.grid.x = 0;
+                self.grid.y = self.grid.y.saturating_sub(n);
+            }
+            ('\0', 'G') | ('\0', '`') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                self.grid.x = n.saturating_sub(1).min(self.grid.cols - 1);
+            }
+            ('\0', 'H') | ('\0', 'f') => {
+                let row = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                let col = usize::try_from(param_at(&params, 1, 1)).unwrap_or(1);
+                self.grid
+                    .set_cursor(col.saturating_sub(1), row.saturating_sub(1));
+            }
+            ('\0', 'I') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                for _ in 0..n {
+                    if self.grid.x < self.grid.cols {
+                        self.grid.x = self.grid.next_tab(self.grid.x);
+                    }
+                }
+            }
+            ('\0', 'Z') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                for _ in 0..n {
+                    let x = self.grid.x.min(self.grid.cols - 1);
+                    self.grid.x = self.grid.prev_tab(x);
+                }
+            }
+            ('\0', 'J') => self
+                .grid
+                .erase_display(params.first().copied().unwrap_or(0)),
+            ('\0', 'K') => self.grid.erase_line(params.first().copied().unwrap_or(0)),
+            ('\0', 'L') => {
+                if self.grid.y >= self.grid.top() && self.grid.y <= self.grid.bottom() {
+                    let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                    let bottom = self.grid.bottom();
+                    for _ in 0..n {
+                        let blank = self.grid.blank_row(false);
+                        self.grid.buf_mut().screen.remove(bottom);
+                        let y = self.grid.y;
+                        self.grid.buf_mut().screen.insert(y, blank);
+                    }
+                }
+            }
+            ('\0', 'M') => {
+                if self.grid.y >= self.grid.top() && self.grid.y <= self.grid.bottom() {
+                    let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                    let bottom = self.grid.bottom();
+                    for _ in 0..n {
+                        let blank = self.grid.blank_row(false);
+                        let y = self.grid.y;
+                        self.grid.buf_mut().screen.remove(y);
+                        self.grid.buf_mut().screen.insert(bottom, blank);
+                    }
+                }
+            }
+            ('\0', 'P') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                let (x, y) = (self.grid.x.min(self.grid.cols - 1), self.grid.y);
+                self.grid.delete_cells(y, x, n);
+            }
+            ('\0', 'S') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                for _ in 0..n {
+                    self.grid.scroll_region(false);
+                }
+            }
+            ('\0', 'T') => {
+                if params.len() < 2 {
+                    let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                    for _ in 0..n {
+                        self.grid.scroll_down_region();
+                    }
+                }
+            }
+            ('\0', 'X') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                let (x, y) = (self.grid.x.min(self.grid.cols), self.grid.y);
+                self.grid.replace_cells(y, x, x + n);
+            }
+            ('\0', 'b') => {
+                if let Some(ch) = self.grid.last_char {
+                    let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                    for _ in 0..n {
+                        self.grid.print_char(ch);
+                    }
+                }
+            }
+            ('\0', 'd') => {
+                let n = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                let y = if self.grid.origin {
+                    self.grid.top() + n.saturating_sub(1)
+                } else {
+                    n.saturating_sub(1)
+                };
+                self.grid.y = y.min(self.grid.rows - 1);
+                self.grid.restrict_cursor();
+            }
+            ('\0', 'g') => match params.first().copied().unwrap_or(0) {
+                0 => {
+                    let x = self.grid.x.min(self.grid.cols - 1);
+                    if let Some(tab) = self.grid.buf_mut().tabs.get_mut(x) {
+                        *tab = false;
+                    }
+                }
+                3 => {
+                    self.grid.buf_mut().tabs.fill(false);
+                }
+                _ => {}
+            },
+            ('\0', 'h') | ('\0', 'l') => {
+                let on = final_byte == 'h';
+                for mode in &params {
+                    match mode {
+                        4 => self.grid.insert = on,
+                        20 => self.grid.newline = on,
+                        _ => {}
+                    }
+                }
+            }
+            ('\0', 'm') => self.grid.sgr(&sgr_params(raw)),
+            ('\0', 'n') => match params.first().copied().unwrap_or(0) {
+                5 => self.reply("\u{1b}[0n"),
+                6 => {
+                    let (row, col) = if self.grid.origin {
+                        (self.grid.y + 1 - self.grid.top(), self.grid.x + 1)
+                    } else {
+                        (self.grid.y + 1, self.grid.x + 1)
+                    };
+                    self.reply(&format!("\u{1b}[{row};{col}R"));
+                }
+                _ => {}
+            },
+            ('\0', 'r') => {
+                let top = usize::try_from(param_at(&params, 0, 1)).unwrap_or(1);
+                let bottom = usize::try_from(param_at(
+                    &params,
+                    1,
+                    i64::try_from(self.grid.rows).unwrap_or(24),
+                ))
+                .unwrap_or(self.grid.rows);
+                if top < bottom && bottom <= self.grid.rows {
+                    self.grid.buf_mut().top = top - 1;
+                    self.grid.buf_mut().bottom = bottom - 1;
+                    self.grid.set_cursor(0, 0);
+                }
+            }
+            ('\0', 's') => self.grid.save_cursor(),
+            ('\0', 'u') => self.grid.restore_cursor(),
+            ('\0', 't') => match params.first().copied().unwrap_or(0) {
+                22 => {
+                    if let Some(title) = &self.title_override {
+                        self.grid.title_stack.push(title.clone());
+                    }
+                }
+                23 => {
+                    self.title_override = self.grid.title_stack.pop();
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn apply_osc(&mut self, rest: &str) {
+        let rest = rest.strip_suffix('\u{7}').unwrap_or(rest);
+        let rest = rest.strip_suffix("\u{1b}\\").unwrap_or(rest);
+        let (code, arg) = match rest.split_once(';') {
+            Some((code, arg)) => (code, arg),
+            None => (rest, ""),
+        };
+        match code {
+            "0" | "2" => {
+                self.title_override = Some(arg.chars().take(200).collect());
+            }
+            "4" => {
+                let mut parts = arg.split(';');
+                if let (Some(index), Some(spec)) = (parts.next(), parts.next())
+                    && let Ok(index) = index.parse::<u8>()
+                {
+                    if spec == "?" {
+                        let (r, g, b) = self.grid.resolve(TermColor::Indexed(index));
+                        self.reply(&format!(
+                            "\u{1b}]4;{index};rgb:{r:02x}/{g:02x}/{b:02x}\u{7}"
+                        ));
+                    } else if let Some(rgb) = parse_xcolor(spec) {
+                        self.grid.palette_overrides.retain(|(at, _)| *at != index);
+                        self.grid.palette_overrides.push((index, rgb));
+                    }
+                }
+            }
+            "8" => {
+                // OSC 8 ; params ; URI — empty URI clears.
+                let uri = arg.split_once(';').map_or("", |(_, uri)| uri);
+                self.grid.pen.link = if uri.is_empty() {
+                    None
+                } else {
+                    Some(uri.chars().take(2048).collect())
+                };
+            }
+            "10" | "11" | "12" => {
+                let slot = match code {
+                    "10" => &mut self.grid.fg_override,
+                    "11" => &mut self.grid.bg_override,
+                    _ => &mut self.grid.cursor_override,
+                };
+                if arg == "?" {
+                    let (r, g, b) = slot.unwrap_or(match code {
+                        "11" => (0, 0, 0),
+                        _ => (255, 255, 255),
+                    });
+                    self.reply(&format!("\u{1b}]{code};rgb:{r:02x}/{g:02x}/{b:02x}\u{7}"));
+                } else if let Some(rgb) = parse_xcolor(arg) {
+                    *slot = Some(rgb);
+                }
+            }
+            "104" => {
+                if arg.is_empty() {
+                    self.grid.palette_overrides.clear();
+                } else if let Ok(index) = arg.parse::<u8>() {
+                    self.grid.palette_overrides.retain(|(at, _)| *at != index);
+                }
+            }
+            "110" => self.grid.fg_override = None,
+            "111" => self.grid.bg_override = None,
+            "112" => self.grid.cursor_override = None,
+            "133" => self.grid.shell_mark(arg),
+            _ => {}
+        }
+    }
+}
+
+/// X11 colour spec `rgb:r/g/b` or `#rrggbb`.
+fn parse_xcolor(spec: &str) -> Option<(u8, u8, u8)> {
+    if let Some(hex) = spec.strip_prefix('#') {
+        if hex.len() == 6 {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            return Some((
+                u8::try_from(v >> 16).ok()?,
+                u8::try_from(v >> 8 & 0xff).ok()?,
+                u8::try_from(v & 0xff).ok()?,
+            ));
+        }
+        return None;
+    }
+    let body = spec.strip_prefix("rgb:")?;
+    let mut parts = body.split('/');
+    let mut out = [0u8; 3];
+    for slot in &mut out {
+        let part = parts.next()?;
+        let value = u32::from_str_radix(part, 16).ok()?;
+        let max = (1u32 << (part.len() * 4)) - 1;
+        *slot = u8::try_from(value * 255 / max.max(1)).unwrap_or(0);
+    }
+    Some((out[0], out[1], out[2]))
 }
 
 /// Cell width of one char (v1 `width.ts`, xterm.js
@@ -1122,27 +2671,6 @@ fn char_width(ch: char) -> usize {
     } else {
         1
     }
-}
-
-/// Splits one logical line into soft-wrap rows of at most
-/// `cols` cells; a wide char that would straddle the edge
-/// starts the next row, as in v1 `print`. An empty line is
-/// one empty row.
-fn wrap_chunks(text: &str, cols: usize) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut chunk = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let width = char_width(ch);
-        if width > 0 && used + width > cols && !chunk.is_empty() {
-            chunks.push(std::mem::take(&mut chunk));
-            used = 0;
-        }
-        chunk.push(ch);
-        used += width;
-    }
-    chunks.push(chunk);
-    chunks
 }
 
 /// Terminal pane state, owned by `crate::rest::Rest`.
@@ -1208,14 +2736,11 @@ impl Terminals {
             bracketed_paste: false,
             focus_reporting: false,
             title_override: None,
-            alternate: false,
-            wrap_mode: true,
-            pending_command: None,
+            grid: Grid::new(COLS, ROWS),
             carry: Vec::new(),
             pending_escape: String::new(),
             pending_reply: Vec::new(),
             focused: false,
-            pending_cr: false,
         }];
         self.active = Some(String::new());
     }
@@ -1357,6 +2882,37 @@ impl Terminals {
         };
         self.queue_input(&active, bytes, None);
         true
+    }
+
+    /// One pointer event against the active session,
+    /// encoded when the program enabled mouse tracking
+    /// (v1 `mouse.ts`). The pane has no pointer-coordinate
+    /// handler API yet, so click wiring is owed; encoding
+    /// and mode tracking are live here.
+    #[expect(
+        dead_code,
+        reason = "mouse click wiring owed: no pointer coordinates in pane handlers yet"
+    )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn send_mouse(
+        &mut self,
+        button: u8,
+        col: usize,
+        row: usize,
+        pressed: bool,
+        motion: bool,
+        mods: u8,
+    ) -> bool {
+        let Some(bytes) = self
+            .active_session()
+            .and_then(|session| session.mouse_report(button, col, row, pressed, motion, mods))
+        else {
+            return false;
+        };
+        self.send_raw(&bytes)
     }
 
     /// Screen focus changed (v1 onFocus/onBlur): when the
@@ -1530,7 +3086,7 @@ impl Terminals {
             && !session.info.id.is_empty()
             && (session.info.cols != COLS || session.info.rows != ROWS)
         {
-            session.reflow(COLS);
+            session.resize_grid(COLS, ROWS);
             session.info.cols = COLS;
             session.info.rows = ROWS;
             self.outbox.push(Out::Resize {
@@ -1560,7 +3116,9 @@ impl Terminals {
                     match self.sessions.iter().position(|s| s.info.id == info.id) {
                         Some(at) => {
                             let mut session = self.sessions.remove(at);
+                            let (cols, rows) = (info.cols, info.rows);
                             session.info = info;
+                            session.resize_grid(cols, rows);
                             sessions.push(session);
                         }
                         None => sessions.push(Session::new(info)),
@@ -1700,17 +3258,7 @@ impl Terminals {
                 {
                     session.info.alive = false;
                     session.info.exit_code = exit_code;
-                    if !session.partial.is_empty() {
-                        session.lines.push(Line {
-                            text: std::mem::take(&mut session.partial),
-                            exit_code: session.partial_exit_code.take(),
-                            wrapped: session.partial_wrapped,
-                        });
-                    }
-                    session.lines.push(Line::from(match exit_code {
-                        Some(code) => format!("[process exited with code {code}]"),
-                        None => "[process exited]".to_owned(),
-                    }));
+                    session.exit_line(exit_code);
                 }
                 None
             }
@@ -2829,5 +4377,133 @@ mod tests {
         assert_eq!(short_title("Administrator: pwsh.exe"), "PowerShell");
         assert_eq!(short_title("foo cmd.exe"), "foo cmd.exe");
         assert_eq!(short_title("vim"), "vim");
+    }
+    #[test]
+    fn vt_grid_cursor_sgr_scroll_alt_mouse() {
+        let mut term = Terminals::default();
+        term.apply(In::Listed(Ok(vec![info("term-1")])));
+        term.outbox.clear();
+        let out = |term: &mut Terminals, bytes: &[u8]| {
+            term.apply(In::Output {
+                terminal_id: "term-1".into(),
+                bytes: bytes.to_vec(),
+            });
+        };
+        let sent = |term: &Terminals| -> Vec<u8> {
+            term.outbox
+                .iter()
+                .filter_map(|queued| match queued {
+                    Out::Input { bytes, .. } => Some(bytes.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+        // Cursor addressing overwrites in place.
+        out(&mut term, b"hello\r\nworld\x1b[1;2HX\x1b[2;6H!");
+        let session = term.active_session().unwrap();
+        assert_eq!(session.lines[0], "hXllo");
+        assert_eq!(session.partial, "world!");
+        // SGR runs carry pens; reset clears.
+        out(
+            &mut term,
+            b"\r\n\x1b[1;31mred\x1b[0m plain \x1b[38;2;1;2;3mtrue\x1b[m",
+        );
+        let rows = term.active_session().unwrap().paint_rows();
+        let row = rows.last().unwrap();
+        assert_eq!(row.runs[0].text, "red");
+        assert!(row.runs[0].pen.bold);
+        assert_eq!(row.runs[0].pen.fg, Some(TermColor::Indexed(1)));
+        assert_eq!(row.runs[1].text, " plain ");
+        assert_eq!(row.runs[1].pen, Pen::default());
+        assert_eq!(row.runs[2].pen.fg, Some(TermColor::Rgb(1, 2, 3)));
+        // Insert/delete chars and erase-to-end.
+        out(&mut term, b"\r\nabcdef\x1b[3D\x1b[@\x1b[2P\x1b[K");
+        assert_eq!(term.active_session().unwrap().partial, "abc");
+        // Scroll region: LF inside scrolls region only.
+        out(
+            &mut term,
+            b"\x1b[2J\x1b[2;4r\x1b[2;1Hone\r\ntwo\r\nthree\r\nfour",
+        );
+        let session = term.active_session().unwrap();
+        let texts: Vec<String> = session
+            .paint_rows()
+            .iter()
+            .map(|row| row.runs.iter().map(|run| run.text.as_str()).collect())
+            .collect();
+        assert_eq!(texts[1], "two");
+        assert_eq!(texts[2], "three");
+        assert_eq!(texts[3], "four");
+        // Alternate screen saves/restores content + cursor.
+        out(&mut term, b"\x1b[r\x1b[1;1Hmain\x1b[?1049h\x1b[1;1Heditor");
+        let session = term.active_session().unwrap();
+        assert!(session.alternate_screen());
+        assert_eq!(session.partial, "editor");
+        out(&mut term, b"\x1b[?1049l");
+        let session = term.active_session().unwrap();
+        assert!(!session.alternate_screen());
+        assert!(
+            session.lines.iter().any(|line| line == "main") || session.partial.starts_with("main")
+        );
+        // Save/restore cursor + pen.
+        out(&mut term, b"\x1b[2J\x1b[1;1H\x1b[32mA\x1b7\x1b[31mB\x1b8C");
+        let rows = term.active_session().unwrap().paint_rows();
+        assert_eq!(rows[0].runs[0].text, "AC");
+        // DEC charset line drawing + tab stop.
+        out(&mut term, b"\r\n\x1b(0lqk\x1b(B\tend");
+        assert_eq!(
+            term.active_session().unwrap().partial,
+            "\u{250c}\u{2500}\u{2510}     end"
+        );
+        // DA / DSR replies ride the input stream.
+        term.outbox.clear();
+        out(&mut term, b"\x1b[c\x1b[6n");
+        let sent_bytes = sent(&term);
+        assert!(sent_bytes.starts_with(b"\x1b[?1;2c\x1b["), "{sent_bytes:?}");
+        assert!(sent_bytes.ends_with(b"R"), "{sent_bytes:?}");
+        // Mouse: SGR press/release, legacy, mode gates.
+        out(&mut term, b"\x1b[?1000h\x1b[?1006h");
+        let session = term.active_session().unwrap();
+        assert_eq!(
+            session.mouse_report(0, 4, 2, true, false, 0),
+            Some(b"\x1b[<0;5;3M".to_vec())
+        );
+        assert_eq!(
+            session.mouse_report(0, 4, 2, false, false, 0),
+            Some(b"\x1b[<0;5;3m".to_vec())
+        );
+        out(&mut term, b"\x1b[?1006l");
+        let session = term.active_session().unwrap();
+        assert_eq!(
+            session.mouse_report(0, 4, 2, true, false, 0),
+            Some(vec![0x1b, b'[', b'M', 32, 37, 35])
+        );
+        out(&mut term, b"\x1b[?1000l");
+        assert_eq!(
+            term.active_session()
+                .unwrap()
+                .mouse_report(0, 0, 0, true, false, 0),
+            None
+        );
+        // Synchronized + cursor visibility modes.
+        out(&mut term, b"\x1b[?2026h\x1b[?25l");
+        let session = term.active_session().unwrap();
+        assert!(session.synchronized_output());
+        assert_eq!(session.cursor_paint(), None);
+        out(&mut term, b"\x1b[?2026l\x1b[?25h");
+        assert!(!term.active_session().unwrap().synchronized_output());
+        // OSC 8 link pen + palette override query.
+        out(
+            &mut term,
+            b"\r\n\x1b]8;;https://example.com\x07link\x1b]8;;\x07",
+        );
+        let rows = term.active_session().unwrap().paint_rows();
+        assert_eq!(
+            rows.last().unwrap().runs[0].pen.link.as_deref(),
+            Some("https://example.com")
+        );
+        term.outbox.clear();
+        out(&mut term, b"\x1b]4;1;rgb:ff/00/00\x07\x1b]4;1;?\x07");
+        assert_eq!(sent(&term), b"\x1b]4;1;rgb:ff/00/00\x07");
     }
 }
