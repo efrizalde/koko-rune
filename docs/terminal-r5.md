@@ -160,17 +160,16 @@ above. v1 `Terminal.tsx`/`keys.ts`/`history.ts` at
   v1 empty copy (`No commands match.` under a filter).
   Entry meta fields (`project_name/cwd/secret_like/
   started_at/finished_at`) now parse in `parse_history`.
-- The `dead_code` expects marking this seam are gone;
-  only `clear_history`/`Out::HistoryClear` keep theirs —
-  the Settings > Storage clear row is settings-lane work.
+- The `dead_code` expects marking this seam are gone,
+  including `clear_history`/`Out::HistoryClear`: the
+  Settings > Storage clear row landed feat/r5-setdepth
+  and calls `clear_history` from `src/settings.rs`.
 - Seeded terminal scene unchanged by construction (panel
   closed, screen unfocused, same geometry): snap Δ8 vs
   b482d8f refs not re-measured this lane.
 
 ## Owed / leftovers
 
-- Settings > Storage clear row (`clear_history` state +
-  wire landed; UI is `src/settings.rs`, parallel lane).
 - Copy/find/latest/explain/fix/select-all surfaces:
   chords claimed in the pane, nothing behind them yet —
   selection/copy and scrollback find wait on the VT

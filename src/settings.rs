@@ -278,6 +278,11 @@ const TABS: &[Tab] = &[
 /// machines surface is this settings pane, not a page.
 pub const MACHINES_TAB: usize = 12;
 
+/// Index of the Storage tab in `TABS` (v1 order); entering
+/// it re-asks the terminal-history total (v1 Storage.tsx
+/// `useResource('terminals.history.list', { limit: 1 })`).
+pub const STORAGE_TAB: usize = 15;
+
 /// One queued request card (v1 approval/question shapes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -827,6 +832,19 @@ pub struct Settings {
     /// explicitly off); `None` where the document has no
     /// network section (the row stays hidden).
     pub keep_network_data: Option<bool>,
+    /// `network.status.follow_updates` (v1 Machines >
+    /// Updates "Keep all machines on the same version");
+    /// `None` until a status answer is folded into this
+    /// slot — the switch paints disabled meanwhile, as v1
+    /// does while `following` is undefined. Seam owed in
+    /// the status fold (docs/machines-rpc.md).
+    pub follow_updates: Option<bool>,
+    /// Storage > Terminal command history: the clear
+    /// confirm is showing (v1 `confirming`).
+    pub history_confirming: bool,
+    /// A `terminals.history.clear` press is awaiting its
+    /// settle (v1 `clearing` busy guard).
+    pub history_clearing: bool,
     /// Agent-providers sub-page (v1 AGENT_PAGES): 0 Agents
     /// (opens here), 1 Models, 2 Behavior, 3 Coordinator,
     /// 4 Updates.
@@ -926,6 +944,9 @@ impl Default for Settings {
             machine_filter: None,
             keep_reachable: None,
             keep_network_data: None,
+            follow_updates: None,
+            history_confirming: false,
+            history_clearing: false,
             agent_page: 0,
             expanded_path: None,
             disabled_providers: None,
@@ -1548,6 +1569,129 @@ fn select_mark(
         .child(icon(&CHEV_D, 12.0).color(accent(t)))
 }
 
+/// v1 `Intl.NumberFormat()` grouping for the Storage
+/// history counts ("1,234 of 5,000 kept").
+fn format_count(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Storage > Terminal command history description (v1
+/// Storage.tsx `CommandHistory`): the kept-count line once
+/// `terminals.history.list` has answered, the plain line
+/// while it has not.
+fn history_desc(total: Option<(u32, u32)>) -> String {
+    match total {
+        Some((total, cap)) => format!(
+            "{} of {} kept on this computer. Commands run in Koko terminals, with their exit status; secret-looking commands are masked in lists.",
+            format_count(total),
+            format_count(cap),
+        ),
+        None => {
+            "Commands run in Koko terminals, with their exit status. They stay on this computer."
+                .to_owned()
+        }
+    }
+}
+
+/// Whether the clear press is still awaiting its settle:
+/// busy from the press until the fold reports zero kept or
+/// a named failure (v1 `clearing`, cleared in `finally`).
+fn history_clear_busy(clearing: On, total: Option<(u32, u32)>, failed: On) -> bool {
+    clearing == On::Yes && failed == On::No && total.is_none_or(|(total, _)| total > 0)
+}
+
+impl Settings {
+    /// "Clear all" pressed: true when the caller should
+    /// queue `terminals.history.clear` (v1 guard: no client
+    /// or already clearing = no call).
+    fn press_clear_history(&mut self, connected: On) -> bool {
+        if connected == On::No || self.history_clearing {
+            return false;
+        }
+        self.history_clearing = true;
+        true
+    }
+}
+
+/// Destructive button (v1 kit Button `destructive`: red
+/// tint fill, red 600 label; busy drops to the disabled
+/// paint and never reacts).
+fn destructive_button(
+    key: &str,
+    text: &str,
+    busy: On,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let busy = busy == On::Yes;
+    let (fill, fg) = if busy {
+        (t.wash(0.035), t.dim(0.45))
+    } else if t.dark {
+        (hue(0x00FF_5C54).alpha(0.18), hue(0x00FF_8A83))
+    } else {
+        (hue(0x00E0_2E2A).alpha(0.10), hue(0x00C4_2520))
+    };
+    let mut el = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .px(12.0)
+        .radius(8.0)
+        .fill(fill)
+        .child(label(text, 13.0, 600.0, fg));
+    if !busy {
+        el = el
+            .hover(if t.dark {
+                hue(0x00FF_5C54).alpha(0.25)
+            } else {
+                hue(0x00E0_2E2A).alpha(0.15)
+            })
+            .on_press(on_press);
+    }
+    el
+}
+
+/// Ghost button (v1 kit Button `ghost`: no fill until
+/// hover, secondary label).
+fn ghost_button(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .px(12.0)
+        .radius(8.0)
+        .hover(t.wash(0.06))
+        .on_press(on_press)
+        .child(label(text, 13.0, 500.0, t.dim(0.68)))
+}
+
+/// Disabled secondary button (v1 kit Button `disabled`:
+/// disabled fill + tertiary label, never reacts).
+fn disabled_button(key: &str, text: &str, t: Tokens) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .px(12.0)
+        .radius(8.0)
+        .fill(t.wash(0.035))
+        .child(label(text, 13.0, 500.0, t.dim(0.45)))
+}
+
 /// Small secondary button (v1 kit Button sm, secondary fill).
 fn button(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
     row()
@@ -1856,6 +2000,27 @@ fn nav(s: &State, t: Tokens) -> El {
                         // v1 machines-tab fetch on entry.
                         s.rest
                             .queue_machine(crate::machines_rpc::MachineAction::Refresh);
+                    }
+                    if i == STORAGE_TAB {
+                        // v1 Storage mounts CommandHistory:
+                        // fresh confirm state + the kept-count
+                        // ask (unscoped; the panel re-asks its
+                        // own scope when it opens).
+                        s.settings.history_confirming = false;
+                        s.settings.history_clearing = false;
+                        let asked = s
+                            .rest
+                            .term
+                            .outbox
+                            .iter()
+                            .any(|out| matches!(out, crate::terminal::Out::History { .. }));
+                        if s.client.is_some() && !asked {
+                            s.rest.term.outbox.push(crate::terminal::Out::History {
+                                thread_id: None,
+                                query: None,
+                                failures_only: false,
+                            });
+                        }
                     }
                 })
                 .child(
@@ -3990,35 +4155,8 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
             ],
             t,
         )],
-        "storage" => vec![
-            section(
-                "Storage",
-                vec![
-                    value_row("Database", "Threads, their history and settings.", "—", t),
-                    value_row("Images and files", "Attachments threads keep.", "—", t),
-                    setting_row(
-                        "Reclaim space",
-                        "Vacuum the database and drop unreferenced files.",
-                        button("storage-reclaim", "Reclaim", t, |s: &mut State| {
-                            s.settings.patch("storage_reclaim", "run")
-                        }),
-                        t,
-                    ),
-                ],
-                t,
-            ),
-            section(
-                "Terminal command history",
-                vec![extra_row(
-                    8,
-                    "Record terminal commands",
-                    "Recorded commands stay on this machine.",
-                    st,
-                    t,
-                )],
-                t,
-            ),
-        ],
+        // Storage paints from `storage_pane` (pane dispatch).
+        "storage" => Vec::new(),
         _ => vec![
             // About
             section(
@@ -4056,21 +4194,183 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
     }
 }
 
+/// Settings > Storage (v1 settings/Storage.tsx): the
+/// sizes card in its loading state — `storage.stats` /
+/// `storage.reclaim` have no daemon command seam yet, so
+/// no sizes or reclaim action are faked (v1 loading paints
+/// "…" values, "Reading sizes…", and no button) — then
+/// Terminal command history, wired for real: entering the
+/// tab asks `terminals.history.list` for the kept count,
+/// "Clear history" (disabled at zero/unanswered) swaps to
+/// the destructive "Clear all" + ghost "Keep" confirm,
+/// and Clear all queues `terminals.history.clear` on the
+/// terminal outbox the poll already drains. A refused
+/// clear names itself under the description (v1 toasts;
+/// no toast surface here) and the confirm stays up.
+fn storage_pane(s: &State, t: Tokens) -> Vec<El> {
+    let st = &s.settings;
+    let total = s.rest.term.history_total;
+    let kept = total.map_or(0, |(total, _)| total);
+    let failed = s.rest.term.history_error.clone();
+    let busy = history_clear_busy(st.history_clearing.into(), total, failed.is_some().into());
+    let control = if st.history_confirming && kept > 0 {
+        row()
+            .gap(6.0)
+            .child(destructive_button(
+                "history-clear-confirm",
+                "Clear all",
+                busy.into(),
+                t,
+                |s: &mut State| {
+                    if s.settings.press_clear_history(s.client.is_some().into()) {
+                        s.rest.term.clear_history();
+                    }
+                },
+            ))
+            .child(ghost_button(
+                "history-clear-keep",
+                "Keep",
+                t,
+                |s: &mut State| {
+                    s.settings.history_confirming = false;
+                    s.settings.history_clearing = false;
+                },
+            ))
+    } else if kept > 0 {
+        button("history-clear", "Clear history", t, |s: &mut State| {
+            s.settings.history_confirming = true;
+        })
+    } else {
+        disabled_button("history-clear", "Clear history", t)
+    };
+    let mut history_text = col()
+        .grow(1.0)
+        .shrink()
+        .gap(4.0)
+        .child(
+            label("Recorded commands", 14.0, 500.0, t.text)
+                .font(font(14.0, 500.0).lh(21.0))
+                .wrap(),
+        )
+        .child(
+            label(&history_desc(total), 14.0, 400.0, t.dim(0.62))
+                .font(font(14.0, 400.0).lh(22.4))
+                .wrap()
+                .w(451.0)
+                .shrink(),
+        );
+    if let Some(error) = &failed {
+        history_text = history_text.child(
+            label(
+                error,
+                13.0,
+                400.0,
+                if t.dark {
+                    hue(0x00FF_8A83)
+                } else {
+                    hue(0x00C4_2520)
+                },
+            )
+            .wrap()
+            .w(451.0)
+            .shrink(),
+        );
+    }
+    vec![
+        section(
+            "Storage",
+            vec![
+                value_row("Database", "Threads, their history and settings.", "…", t),
+                value_row(
+                    "Images and files",
+                    "Screenshots, pasted images and documents agents read.",
+                    "…",
+                    t,
+                ),
+                setting_row("Reclaim space", "Reading sizes…", el(), t),
+            ],
+            t,
+        ),
+        section(
+            "Terminal command history",
+            vec![
+                row()
+                    .items_center()
+                    .gap(20.0)
+                    .px(18.0)
+                    .py(16.0)
+                    .child(history_text)
+                    .child(control),
+            ],
+            t,
+        ),
+    ]
+}
+
 /// Settings > Machines: the network card + member list
-/// (`crate::rest::machines_pane`), then v1's "Your network"
-/// depth rows that have a daemon call behind them —
-/// keep-reachable (`network.keep_reachable.set`, answers
-/// fresh status) and keep-network-data (whole-document
-/// `settings.update`, v1 `updateSettings`). Painted only
-/// once a live status has landed and the settings document
-/// reports the rows, so the seeded missing-Tailscale card
-/// (the parity ref) is unchanged. Doctor/outbox/SSH-add
-/// stay owed: their answers are not a status, so they need
-/// a new outcome arm in rest's fold (docs/machines-rpc.md).
+/// (`crate::rest::machines_pane`), then the v1 depth rows
+/// with a daemon call behind them, live-only so the seeded
+/// missing-Tailscale card (the parity ref) is unchanged:
+/// Updates follow row (`network.follow_updates.set`),
+/// Your-network keep-reachable (`network.keep_reachable.set`)
+/// and keep-network-data (whole-document `settings.update`).
+/// Doctor/outbox/update-all/SSH-add stay owed: their
+/// answers are not a status (docs/machines-rpc.md).
 fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
     let mut sections = crate::rest::machines_pane(s, t);
     let st = &s.settings;
-    if !s.rest.machines_live || (st.keep_reachable.is_none() && st.keep_network_data.is_none()) {
+    if !s.rest.machines_live {
+        return sections;
+    }
+    // Updates (v1 settings/Updates.tsx follow row): the
+    // switch is disabled until a status answer reports
+    // `follow_updates` (v1 `following === undefined`), then
+    // queues `network.follow_updates.set`, single-flight
+    // like keep-reachable. Update-all / per-machine rows
+    // stay owed: their answers are not a status.
+    let follow_control = match st.follow_updates {
+        Some(on) => switch(
+            "machines-follow-updates",
+            on.into(),
+            t,
+            move |s: &mut State| {
+                let next = !on;
+                if s.rest
+                    .queue_machine(crate::machines_rpc::MachineAction::SetFollowUpdates(next))
+                {
+                    s.settings.follow_updates = Some(next);
+                }
+            },
+        ),
+        None => el()
+            .key("machines-follow-updates".to_owned())
+            .role("switch")
+            .label("machines-follow-updates".to_owned())
+            .size(32.0, 20.0)
+            .radius(10.0)
+            .fill(if t.dark {
+                hue(0x004A_4A4A)
+            } else {
+                hue(0x00D4_D4D4)
+            })
+            .child(
+                el().size(16.0, 16.0)
+                    .radius(8.0)
+                    .fill(Color::WHITE.alpha(0.55))
+                    .absolute(2.0, 2.0),
+            ),
+    };
+    sections.push(section(
+        "Updates",
+        vec![setting_row(
+            "Keep all machines on the same version",
+            "A machine updates itself, once it is idle, when another one runs a newer version. A deb or rpm install shows the command to run instead.",
+            follow_control,
+            t,
+        )],
+        t,
+    ));
+    if st.keep_reachable.is_none() && st.keep_network_data.is_none() {
         return sections;
     }
     let mut rows = Vec::new();
@@ -4154,6 +4454,7 @@ fn pane(s: &State, t: Tokens) -> Vec<El> {
         "devices" => devices_pane(s, t),
         "accounts" => accounts_pane(s, t),
         "machines" => machines_sections(s, t),
+        "storage" => storage_pane(s, t),
         id => generic_pane(s, t, id),
     }
 }
@@ -4976,6 +5277,39 @@ mod tests {
             Some(&serde_json::json!(true))
         );
         assert_eq!(st.outbox.last(), Some(&Out::SettingsDoc));
+    }
+
+    #[test]
+    fn storage_tab_index_and_history_copy_match_v1() {
+        assert_eq!(TABS[STORAGE_TAB].id, "storage");
+        // Unanswered: v1 plain line, button disabled.
+        assert_eq!(
+            history_desc(None),
+            "Commands run in Koko terminals, with their exit status. They stay on this computer."
+        );
+        assert_eq!(
+            history_desc(Some((0, 5000))),
+            "0 of 5,000 kept on this computer. Commands run in Koko terminals, with their exit status; secret-looking commands are masked in lists."
+        );
+        assert_eq!(format_count(1_234_567), "1,234,567");
+        assert_eq!(format_count(999), "999");
+    }
+
+    #[test]
+    fn clear_history_press_guards_like_v1() {
+        let mut st = Settings::default();
+        // No client: no call, no busy latch (v1 guard).
+        assert!(!st.press_clear_history(On::No));
+        assert!(!st.history_clearing);
+        assert!(st.press_clear_history(On::Yes));
+        // Already clearing: twin press dropped.
+        assert!(!st.press_clear_history(On::Yes));
+        // Busy until the fold reports zero kept or a failure.
+        assert!(history_clear_busy(On::Yes, Some((12, 5000)), On::No));
+        assert!(history_clear_busy(On::Yes, None, On::No));
+        assert!(!history_clear_busy(On::Yes, Some((0, 5000)), On::No));
+        assert!(!history_clear_busy(On::Yes, Some((12, 5000)), On::Yes));
+        assert!(!history_clear_busy(On::No, Some((12, 5000)), On::No));
     }
 
     #[test]
