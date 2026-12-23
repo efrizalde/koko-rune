@@ -1505,20 +1505,11 @@ const RECENT_NOTES: [Note; 3] = [
 // --- shared kit pieces (v1 kit geometry) ----------------------
 
 fn accent(t: Tokens) -> Color {
-    // kit tab accent: light rgba(1,105,204) dark rgba(51,134,214)
-    if t.dark {
-        hue(0x0033_86D6)
-    } else {
-        hue(0x0001_69CC)
-    }
+    t.accent()
 }
 
 fn accent_fg(t: Tokens) -> Color {
-    if t.dark {
-        hue(0x008C_C1F4)
-    } else {
-        hue(0x0001_60BD)
-    }
+    t.accent_fg()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1614,8 +1605,8 @@ fn segmented(
         let thumb = if neutral {
             if t.dark { t.wash(0.12) } else { Color::WHITE }
         } else if t.dark {
-            // Dark accent thumb reads #273d51 over the track.
-            accent(t).alpha(0.25)
+            // Dark lime tint at 16% over the track (#1583).
+            accent(t).alpha(0.16)
         } else {
             accent(t).alpha(0.12)
         };
@@ -3287,7 +3278,15 @@ fn reason_style(reason: &str, tone: ReasonTone, t: Tokens) -> (&'static Icon, Co
             }
         }
         ReasonTone::Warning => (&WARN, t.pack(0x00FA_CE63)),
-        ReasonTone::Info => (&CLOCK, accent_fg(t)),
+        ReasonTone::Info => (
+            &CLOCK,
+            // Info colour unchanged by the lime theme.
+            if t.dark {
+                hue(0x008C_C1F4)
+            } else {
+                hue(0x0001_60BD)
+            },
+        ),
         ReasonTone::Neutral => {
             if reason == "Draft" {
                 (&PENCIL, t.dim(0.45))

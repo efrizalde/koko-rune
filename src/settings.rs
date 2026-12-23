@@ -18,7 +18,7 @@
 //!   rows pad 18/16, gap 20, title 14/21/500, description
 //!   14/21.7 secondary max-width 451; sections stack with
 //!   30 bottom pad.
-//! - Switch: 32x20 track radius 10, on `#0169cc`/`#3386d6`,
+//! - Switch: 32x20 track radius 10, on `#0169cc`/lime `#d8f795`,
 //!   off `#d4d4d4`/`#4a4a4a`, white 16 thumb travelling 12
 //!   (kit/Switch.tsx, kit/controls.ts).
 //! - Requests: only the front pending approval paints, over
@@ -819,14 +819,14 @@ fn card_fill(t: Tokens) -> Color {
 }
 
 fn accent(t: Tokens) -> Color {
-    if t.dark {
-        hue(0x0033_86D6)
-    } else {
-        hue(0x0001_69CC)
-    }
+    t.accent()
 }
 
-/// v1 kit Switch: 32x20, white 16 thumb, travel 12.
+fn accent_fg(t: Tokens) -> Color {
+    t.accent_fg()
+}
+
+/// v1 kit Switch: 32x20, 16 thumb (dark on lime), travel 12.
 /// Switch position (clippy: no raw bool params in this crate).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum On {
@@ -861,7 +861,7 @@ fn switch(key: &str, on: On, t: Tokens, on_press: impl Fn(&mut State) + 'static)
         .child(
             el().size(16.0, 16.0)
                 .radius(8.0)
-                .fill(Color::WHITE)
+                .fill(if on { t.on_accent() } else { Color::WHITE })
                 .border(0.5, Color::BLACK.alpha(0.12))
                 .shadow(1.0, 2.0, Color::BLACK.alpha(0.18))
                 .absolute(if on { 14.0 } else { 2.0 }, 2.0),
@@ -1389,7 +1389,7 @@ fn segmented(
                 .px(11.0)
                 .radius(12.0)
                 .fill(if on {
-                    accent(t).alpha(if t.dark { 0.26 } else { 0.12 })
+                    accent(t).alpha(if t.dark { 0.16 } else { 0.12 })
                 } else {
                     Color::TRANSPARENT
                 })
@@ -1399,15 +1399,7 @@ fn segmented(
                     name,
                     12.5,
                     500.0,
-                    if on {
-                        if t.dark {
-                            hue(0x008C_C1F4)
-                        } else {
-                            hue(0x0001_60BD)
-                        }
-                    } else {
-                        t.dim(0.68)
-                    },
+                    if on { accent_fg(t) } else { t.dim(0.68) },
                 )),
         );
     }
@@ -2606,16 +2598,12 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 .items_center()
                 .px(7.0)
                 .radius(10.0)
-                .fill(accent(t).alpha(if t.dark { 0.20 } else { 0.10 }))
+                .fill(accent(t).alpha(if t.dark { 0.16 } else { 0.10 }))
                 .child(label(
                     &format!("1 of {}", st.requests.len()),
                     11.5,
                     600.0,
-                    if t.dark {
-                        hue(0x008C_C1F4)
-                    } else {
-                        hue(0x0001_60BD)
-                    },
+                    accent_fg(t),
                 )),
         );
     }
@@ -2672,15 +2660,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     let mut rows = col().mt(10.0).mx(-8.0).gap(2.0);
     for (i, (name, _kind)) in front.options.iter().enumerate() {
         let highlighted = i == 0;
-        let fg = if highlighted {
-            if t.dark {
-                hue(0x008C_C1F4)
-            } else {
-                hue(0x0001_60BD)
-            }
-        } else {
-            t.text
-        };
+        let fg = if highlighted { accent_fg(t) } else { t.text };
         rows = rows.child(
             row()
                 .key(format!("request-option-{i}"))
@@ -2693,7 +2673,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 .py(7.0)
                 .radius(10.0)
                 .fill(if highlighted {
-                    accent(t).alpha(if t.dark { 0.17 } else { 0.09 })
+                    accent(t).alpha(if t.dark { 0.16 } else { 0.09 })
                 } else {
                     Color::TRANSPARENT
                 })
