@@ -99,8 +99,10 @@ concurrently; this audit records, it does not duplicate.
 
 ## Owed after this chase
 
-Desktop delta port (sibling lanes above), refs re-capture
-at 49fe014 + parity re-measure (numbers until then are vs
-141fec4 only, `docs/refs-141fec4.md`: 18-surface mean
-94.65), then delete `reference-141fec4/` dirs in a separate
-commit once the new gate is accepted.
+Desktop delta port (sibling lanes above). Refs re-capture
+at 49fe014 + parity re-measure done 2026-12-24
+(`docs/refs-49fe014.md`: 18-surface mean 94.66 vs
+49fe014; 47/48 frames byte-identical to 141fec4, so the
+desktop delta is unmeasured by the seeded frames). Delete
+`reference-141fec4/` dirs in a separate commit once the
+new gate is accepted.
