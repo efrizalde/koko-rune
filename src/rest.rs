@@ -37,8 +37,10 @@
 //! with the couldn't-find-Tailscale row + Get Tailscale pill
 //! and the T/W/L turn-on row; live member cards with status,
 //! Rename / Pause / Remove / Add a machine extend below it.
-//! Sidebar machine row opens the filter menu (This
-//! computer / All machines); Manage machines opens the pane.
+//! Sidebar machine row opens the filter menu (All
+//! machines + each member, checked = active filter,
+//! writing `Settings::machine_filter` so the sidebar
+//! lists actually filter); Manage machines opens the pane.
 //! Terminal (`terminal/Terminal.tsx`): dock pane, tab strip
 //! min-height 36 pad 6/4, new/history/agent-CLI/close
 //! trailing; mono 12, row 16.2 (1.35), text starts 24 from
@@ -4242,25 +4244,59 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
     sections
 }
 
-/// Sidebar machine filter menu (v1 `MachineFilter.tsx`).
+/// Sidebar machine filter menu (v1 `MachineFilter.tsx`):
+/// "All machines" (checked when no filter is active), then
+/// each member — local named "{name} (this computer)",
+/// status word trailing, checked when it is the filter —
+/// writing `Settings::machine_filter`, which the sidebar
+/// lists fold through (`State::thread_on_machine` /
+/// `project_on_machine`). Manage/Add/Reconnect stay below
+/// the separator (this app's existing entries; v1's menu
+/// is filter-only and its single-machine row opens
+/// Settings > Machines directly).
 fn machine_menu(s: &State, t: Tokens) -> El {
-    let item =
-        |key: &str, glyph: &'static Icon, name: &str, meta: &str, on_press: fn(&mut State)| {
-            row()
-                .key(key.to_owned())
-                .role("button")
-                .label(name.to_owned())
-                .h(30.0)
-                .items_center()
-                .gap(8.0)
-                .px(8.0)
-                .radius(8.0)
-                .hover(t.wash(0.05))
-                .on_press(on_press)
-                .child(icon(glyph, 15.0).color(t.dim(0.8)))
-                .child(label(name, 14.0, 400.0, t.text).grow(1.0).truncate())
-                .child(label(meta, 12.0, 400.0, t.dim(0.5)))
-        };
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Check {
+        Checked,
+        Unchecked,
+    }
+    fn item(
+        key: String,
+        glyph: &'static Icon,
+        name: String,
+        meta: &str,
+        check: Check,
+        t: Tokens,
+        on_press: impl Fn(&mut State) + 'static,
+    ) -> El {
+        let checked = check == Check::Checked;
+        row()
+            .key(key)
+            .role("button")
+            .label(name.clone())
+            .a11y_selected(checked)
+            .h(30.0)
+            .items_center()
+            .gap(8.0)
+            .px(8.0)
+            .radius(8.0)
+            .hover(t.wash(0.05))
+            .on_press(on_press)
+            .child(icon(glyph, 15.0).color(t.dim(0.8)))
+            .child(
+                label(&name, 14.0, 400.0, t.text)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(label(meta, 12.0, 400.0, t.dim(0.5)))
+            .child(el().size(14.0, 14.0).center().child(if checked {
+                icon(&CHECK, 13.0).color(t.text)
+            } else {
+                el().size(0.0, 0.0)
+            }))
+    }
+    let active = s.active_machine().map(str::to_owned);
     let mut menu = col()
         .key("machine-menu")
         .w(248.0)
@@ -4270,59 +4306,83 @@ fn machine_menu(s: &State, t: Tokens) -> El {
         .border(1.0, t.wash(0.10))
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
         .child(item(
-            "machine-this",
+            "machine-filter-all".to_owned(),
             &LAPTOP,
-            "This computer",
-            "Connected",
+            "All machines".to_owned(),
+            "",
+            if active.is_none() {
+                Check::Checked
+            } else {
+                Check::Unchecked
+            },
+            t,
             |s: &mut State| {
                 s.rest.machine_menu_open = false;
+                s.settings.machine_filter = None;
             },
-        ))
-        .child(item(
-            "machine-all",
+        ));
+    for machine in &s.rest.machines {
+        let id = machine.id.clone();
+        let name = if machine.local {
+            format!("{} (this computer)", machine.name)
+        } else {
+            machine.name.clone()
+        };
+        menu = menu.child(item(
+            format!("machine-filter-{id}"),
             &SERVER,
-            "All machines",
-            "",
-            |s: &mut State| {
-                s.rest.machine_menu_open = false;
-                s.rest
-                    .intent("machines.filter { machine_id: null }".to_owned());
+            name,
+            &machine.status,
+            if active.as_deref() == Some(id.as_str()) {
+                Check::Checked
+            } else {
+                Check::Unchecked
             },
-        ))
-        .child(el().h(1.0).mx(8.0).my(4.0).fill(t.wash(0.09)))
+            t,
+            move |s: &mut State| {
+                s.rest.machine_menu_open = false;
+                s.settings.machine_filter = Some(id.clone());
+            },
+        ));
+    }
+    menu.child(el().h(1.0).mx(8.0).my(4.0).fill(t.wash(0.09)))
         .child(item(
-            "machine-manage",
+            "machine-manage".to_owned(),
             &GEAR,
-            "Manage machines…",
+            "Manage machines…".to_owned(),
             "",
+            Check::Unchecked,
+            t,
             |s: &mut State| {
                 s.rest.machine_menu_open = false;
                 open_machines(s);
             },
         ))
         .child(item(
-            "machine-add-menu",
+            "machine-add-menu".to_owned(),
             &PLUS,
-            "Add a machine…",
+            "Add a machine…".to_owned(),
             "",
+            Check::Unchecked,
+            t,
             |s: &mut State| {
                 s.rest.machine_menu_open = false;
                 open_add_machine(s);
             },
         ))
         .child(item(
-            "machine-reconnect",
+            "machine-reconnect".to_owned(),
             &HISTORY,
-            "Reconnect",
+            "Reconnect".to_owned(),
             "",
+            Check::Unchecked,
+            t,
             |s: &mut State| {
                 s.rest.machine_menu_open = false;
                 reconnect(s);
             },
-        ));
-    let _ = s;
-    menu = menu.absolute(58.0, 92.0);
-    menu
+        ))
+        .absolute(58.0, 92.0)
 }
 
 /// Runs the typed terminal line against the active PTY

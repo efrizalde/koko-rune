@@ -343,6 +343,7 @@ pub fn submit_create(s: &mut State) {
         archived: false,
         collapsed: false,
         group,
+        checkout_machines: Some(Vec::new()),
     });
     s.projects_ui.pending_adds.push(AddRequest {
         path,
@@ -408,6 +409,7 @@ pub fn submit_sheet(s: &mut State) {
         archived: false,
         collapsed: false,
         group: true,
+        checkout_machines: Some(Vec::new()),
     });
     s.projects_ui.view = View::Projects;
     s.projects_ui.hide_empty = false;
@@ -558,14 +560,14 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     };
     for p in &s.projects {
         for th in &p.threads {
-            if thread_visible(th.status, s.projects_ui.filter) {
+            if thread_visible(th.status, s.projects_ui.filter) && s.thread_on_machine(th) {
                 push(idx, th, &p.name);
             }
             idx += 1;
         }
     }
     for th in &s.recents {
-        if thread_visible(th.status, s.projects_ui.filter) {
+        if thread_visible(th.status, s.projects_ui.filter) && s.thread_on_machine(th) {
             push(idx, th, "Free chat");
         }
         idx += 1;
@@ -608,33 +610,47 @@ type EmptyAction = Option<(&'static str, fn(&mut State))>;
 /// v1 MessageRow empty states under the Projects header.
 pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
     let ui = &s.projects_ui;
-    let any_visible = s.projects.iter().any(|p| project_visible(p, ui));
+    let any_visible = s
+        .projects
+        .iter()
+        .any(|p| project_visible(p, ui) && s.project_on_machine(p));
     if any_visible {
         return None;
     }
-    let (text, action): (&str, EmptyAction) = if ui.filtering() {
-        (
-            match ui.filter {
-                Filter::Pinned => "No pinned threads",
-                Filter::Working => "No threads are working",
-                Filter::All => "No threads",
-            },
-            Some((
-                "Show all threads",
-                (|s: &mut State| s.projects_ui.filter = Filter::All) as fn(&mut State),
-            )),
-        )
-    } else if ui.hide_empty && !s.projects.is_empty() {
-        (
-            "All projects are empty",
-            Some((
-                "Show empty projects",
-                (|s: &mut State| s.projects_ui.hide_empty = false) as fn(&mut State),
-            )),
-        )
-    } else {
-        ("No projects yet", None)
-    };
+    let (text, action): (&str, EmptyAction) =
+        if s.active_machine().is_some() && !s.projects.is_empty() && !ui.filtering() {
+            // Machine filter hid every project (none has a
+            // checkout there yet); clearing it is the way back.
+            (
+                "No projects on this machine",
+                Some((
+                    "All machines",
+                    (|s: &mut State| s.settings.machine_filter = None) as fn(&mut State),
+                )),
+            )
+        } else if ui.filtering() {
+            (
+                match ui.filter {
+                    Filter::Pinned => "No pinned threads",
+                    Filter::Working => "No threads are working",
+                    Filter::All => "No threads",
+                },
+                Some((
+                    "Show all threads",
+                    (|s: &mut State| s.projects_ui.filter = Filter::All) as fn(&mut State),
+                )),
+            )
+        } else if ui.hide_empty && !s.projects.is_empty() {
+            (
+                "All projects are empty",
+                Some((
+                    "Show empty projects",
+                    (|s: &mut State| s.projects_ui.hide_empty = false) as fn(&mut State),
+                )),
+            )
+        } else {
+            ("No projects yet", None)
+        };
     let mut row_ = row()
         .key("projects-empty")
         .items_center()
@@ -700,6 +716,7 @@ mod tests {
             archived: false,
             collapsed: false,
             group: false,
+            checkout_machines: Some(Vec::new()),
         });
         let empty = s.projects.last().expect("pushed");
         assert!(project_visible(empty, &s.projects_ui));

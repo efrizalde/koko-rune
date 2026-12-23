@@ -94,6 +94,19 @@ pub struct ProjectRow {
     pub id: String,
     /// Display name.
     pub name: String,
+    /// Machines with a checkout of this project, for the
+    /// sidebar machine filter (v1 `machinesOfProject`):
+    /// `None` = free chat (always shown), `Some([])` = none
+    /// recorded (local only), `Some(ids)` = known checkouts.
+    /// Client-side federation data, not a wire field: v1
+    /// `Project` (b482d8f `packages/koko-client/src/types.ts`)
+    /// carries no machine/checkout-machine field; the v1 hub
+    /// merge (`machineMerge.ts`) knows checkouts from each
+    /// machine's own `projects.list`. This client dials one
+    /// daemon, so its projects record no checkout machines
+    /// yet and a remote filter hides them, as v1 does for a
+    /// project with no checkout there.
+    pub checkout_machines: Option<Vec<String>>,
 }
 
 /// One thread row from `threads.list` (sidebar subset).
@@ -119,6 +132,16 @@ pub struct ThreadRow {
     pub archived: bool,
     /// Subagent/delegated child: hidden from top-level lists.
     pub child: bool,
+    /// Owning machine for the sidebar machine filter; `None`
+    /// = the local machine (v1 `filterByMachine` owner rule).
+    /// Client-side federation tag, not a wire field: v1
+    /// `Thread` (b482d8f types.ts) has no `machine_id`; the
+    /// v1 hub merge tags threads from other machines'
+    /// daemons with `machineId` (`machineMerge.ts`,
+    /// `state.ts`: "threads of other machines carry
+    /// `machineId`"). This client dials one daemon, so rows
+    /// stay `None` (local-owned) until federation lands.
+    pub machine_id: Option<String>,
 }
 
 /// Initial/refresh lists, replace semantics.
@@ -993,6 +1016,11 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
             rows.iter()
                 .filter(|row| !str_field(row, "id").is_empty())
                 .map(|row| ProjectRow {
+                    checkout_machines: if str_field(row, "id") == FREE_CHAT_PROJECT_ID {
+                        None
+                    } else {
+                        Some(Vec::new())
+                    },
                     id: str_field(row, "id").to_owned(),
                     name: str_field(row, "name").to_owned(),
                 })
@@ -1017,6 +1045,9 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                     archived: str_field(row, "status").trim() == "archived",
                     child: row.get("subagent").is_some_and(|v| !v.is_null())
                         || row.get("delegation").is_some_and(|v| !v.is_null()),
+                    // No wire machine_id in v1 Thread; the
+                    // federation hub tags it client-side.
+                    machine_id: None,
                 })
                 .collect()
         })
@@ -3034,6 +3065,10 @@ mod tests {
         assert!(lists.threads[3].child);
         assert!(lists.threads[4].archived);
         assert_eq!(lists.archived_projects, ["p1"]);
+        // No wire machine_id/checkout machines in v1 rows:
+        // threads are local-owned, projects record none.
+        assert!(lists.threads.iter().all(|t| t.machine_id.is_none()));
+        assert_eq!(lists.projects[0].checkout_machines, Some(Vec::new()));
         assert_eq!(lists.head_seq, 41);
         // Malformed heads clamp/saturate, never replay blindly.
         assert_eq!(head_seq_of(&json!({"head_seq": -3})), 0);

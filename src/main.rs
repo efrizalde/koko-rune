@@ -289,6 +289,11 @@ struct Thread {
     /// Settled into Older/Settled (daemon `older_at`, or the
     /// palette Settle command before its RPC settles).
     settled: bool,
+    /// Owning machine (sidebar machine filter); `None` =
+    /// local. Client-side federation tag from
+    /// `daemon::ThreadRow`, never a wire field (v1 Thread
+    /// has no `machine_id`; docs/machines-rpc.md).
+    machine_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,6 +307,12 @@ struct Project {
     collapsed: bool,
     /// Group of repositories (v1 group project).
     group: bool,
+    /// Machines with a checkout here (sidebar machine
+    /// filter): `None` = free chat, `Some([])` = none
+    /// recorded (local only). From
+    /// `daemon::ProjectRow`; client-side federation data,
+    /// not a wire field (docs/machines-rpc.md).
+    checkout_machines: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -329,6 +340,7 @@ impl From<&SeedThread> for Thread {
             status: seed.status,
             unread: false,
             settled: false,
+            machine_id: None,
         }
     }
 }
@@ -1084,6 +1096,7 @@ impl Default for State {
                     archived: p.archived,
                     collapsed: false,
                     group: false,
+                    checkout_machines: Some(Vec::new()),
                 })
                 .collect(),
             recents: SEED_RECENTS.iter().map(Thread::from).collect(),
@@ -1135,6 +1148,47 @@ impl Default for State {
 impl State {
     fn thread_count(&self) -> usize {
         self.projects.iter().map(|p| p.threads.len()).sum::<usize>() + self.recents.len()
+    }
+
+    /// Machine the sidebar filter names (v1
+    /// `activeMachineFilter`): the chosen filter only while
+    /// that machine is still a member and several exist; a
+    /// gone machine (or a lone one) filters nothing.
+    pub(crate) fn active_machine(&self) -> Option<&str> {
+        let ids: Vec<&str> = self.rest.machines.iter().map(|m| m.id.as_str()).collect();
+        machines_rpc::active_filter_id(&ids, self.settings.machine_filter.as_deref())
+    }
+
+    /// This machine's member id, once `network.status` has
+    /// landed; `None` before that (rows still paint: no
+    /// filter can be active without members either).
+    pub(crate) fn local_machine(&self) -> Option<&str> {
+        self.rest
+            .machines
+            .iter()
+            .find(|m| m.local)
+            .map(|m| m.id.as_str())
+    }
+
+    /// Thread stays under the machine filter (v1
+    /// `filterByMachine`: owner is its machine, else local).
+    pub(crate) fn thread_on_machine(&self, th: &Thread) -> bool {
+        machines_rpc::thread_visible(
+            self.active_machine(),
+            th.machine_id.as_deref(),
+            self.local_machine(),
+        )
+    }
+
+    /// Project stays under the machine filter (v1
+    /// `filterByMachine`: free chat always, known checkouts
+    /// where it has one, none recorded = local only).
+    pub(crate) fn project_on_machine(&self, p: &Project) -> bool {
+        machines_rpc::project_visible(
+            self.active_machine(),
+            p.checkout_machines.as_deref(),
+            self.local_machine(),
+        )
     }
 
     /// Flat thread by sidebar index (projects then recents).
@@ -1528,6 +1582,7 @@ impl State {
                 },
                 unread: kept.is_some_and(|(_, unread, _)| *unread),
                 settled: t.settled || kept.is_some_and(|(_, _, settled)| *settled),
+                machine_id: t.machine_id.clone(),
             }
         };
         let visible = |t: &daemon::ThreadRow| !t.child && !t.archived;
@@ -1546,6 +1601,7 @@ impl State {
                 archived: lists.archived_projects.contains(&p.id),
                 collapsed: false,
                 group: false,
+                checkout_machines: p.checkout_machines.clone(),
             })
             .collect();
         self.recents = lists
@@ -2255,7 +2311,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         );
     }
     for (i, th) in p.threads.iter().enumerate() {
-        if !projects::thread_visible(th.status, s.projects_ui.filter) {
+        if !projects::thread_visible(th.status, s.projects_ui.filter) || !s.thread_on_machine(th) {
             continue;
         }
         block = block
@@ -2333,10 +2389,29 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)));
     // Audit 2.1 header row: machine filter (flex-grow) + search + bell,
     // padding 8/4/6/8. App-menu lives in the titlebar (see titlebar()).
+    // Trigger label (v1 MachineFilter): the chosen machine,
+    // else "All machines" once a live status names several,
+    // else this machine's name. Seeded scenes have no live
+    // status, so they keep the ref's "This computer".
+    let machine_label: String = match s.active_machine() {
+        Some(active) => s
+            .rest
+            .machines
+            .iter()
+            .find(|m| m.id == active)
+            .map_or_else(|| "All machines".to_owned(), |m| m.name.clone()),
+        None if s.rest.machines_live && s.rest.machines.len() > 1 => "All machines".to_owned(),
+        None => s
+            .rest
+            .machines
+            .iter()
+            .find(|m| m.local)
+            .map_or_else(|| "This computer".to_owned(), |m| m.name.clone()),
+    };
     let machine = row()
         .key("machine")
         .role("button")
-        .label("This computer")
+        .label(machine_label.clone())
         .h(28.0)
         .grow(1.0)
         .items_center()
@@ -2367,7 +2442,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 ),
         )
         .child(
-            label("This computer", 14.0, 400.0, t.text)
+            label(&machine_label, 14.0, 400.0, t.text)
                 .grow(1.0)
                 .shrink()
                 .truncate(),
@@ -2544,7 +2619,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         let mut idx = 0;
         let mut shown = 0;
         for (pi, p) in s.projects.iter().enumerate() {
-            if projects::project_visible(p, ui) {
+            if projects::project_visible(p, ui) && s.project_on_machine(p) {
                 if shown > 0 {
                     list = list.child(el().h(12.0).key(format!("project-gap-{pi}")));
                 }
@@ -2559,7 +2634,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         let recents: Vec<&Thread> = s
             .recents
             .iter()
-            .filter(|th| projects::thread_visible(th.status, ui.filter))
+            .filter(|th| projects::thread_visible(th.status, ui.filter) && s.thread_on_machine(th))
             .collect();
         if !recents.is_empty() {
             list = list.child(
@@ -2579,7 +2654,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     .child(icon(&CHEV_R, 12.0).color(t.pack(0x006C_B4EE))),
             );
             for th in &s.recents {
-                if projects::thread_visible(th.status, ui.filter) {
+                if projects::thread_visible(th.status, ui.filter) && s.thread_on_machine(th) {
                     list = list
                         .child(el().h(2.0).key(format!("recent-gap-{idx}")))
                         .child(
@@ -4149,6 +4224,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             status: *status,
             unread: false,
             settled: false,
+            machine_id: None,
         })
         .collect();
 }
@@ -5029,6 +5105,7 @@ mod tests {
             projects: vec![daemon::ProjectRow {
                 id: "p1".to_owned(),
                 name: "Live".to_owned(),
+                checkout_machines: Some(vec!["m-studio".to_owned()]),
             }],
             threads: vec![
                 daemon::ThreadRow {
@@ -5042,6 +5119,7 @@ mod tests {
                     settled: false,
                     archived: false,
                     child: false,
+                    machine_id: Some("m-studio".to_owned()),
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -5054,6 +5132,7 @@ mod tests {
                     settled: false,
                     archived: false,
                     child: false,
+                    machine_id: None,
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -5066,6 +5145,7 @@ mod tests {
                     settled: false,
                     archived: false,
                     child: true,
+                    machine_id: None,
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -5073,6 +5153,17 @@ mod tests {
         })));
         assert_eq!(s.projects.len(), 1);
         assert!(s.projects[0].archived);
+        // Federation tags ride the daemon rows into the
+        // sidebar rows (machine filter input).
+        assert_eq!(
+            s.projects[0].checkout_machines,
+            Some(vec!["m-studio".to_owned()])
+        );
+        assert_eq!(
+            s.projects[0].threads[0].machine_id.as_deref(),
+            Some("m-studio")
+        );
+        assert_eq!(s.recents[0].machine_id, None);
         assert_eq!(s.thread_count(), 2);
         assert_eq!(s.selected, 1, "seed selection clamped into live rows");
         assert_eq!(selected_title(&s), "Free chat");
@@ -5250,6 +5341,65 @@ mod tests {
         click(&mut rt, "palette-item-0");
         assert_eq!(rt.state.selected, 4);
         assert!(!rt.state.rest.palette_open);
+    }
+
+    #[test]
+    fn machine_filter_menu_filters_sidebar_lists() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        // Seeded members: seed-self (local) + seed-studio.
+        // Seed threads/projects are local-owned, so the
+        // remote filter hides them (v1 filterByMachine).
+        state.rest.seed_scene();
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        let mut tick = 0.0;
+        let mut click = |rt: &mut Runtime<State>, key: &str| {
+            tick += 0.5;
+            let (x, y) = rt.find(key).expect("click target present");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(tick);
+        };
+        rt.frame(0.0);
+        assert!(rt.find("project-block-0").is_some());
+        assert!(rt.find("recents").is_some());
+        // Remote machine: projects, threads and recents hide.
+        click(&mut rt, "machine");
+        assert!(rt.find("machine-filter-all").is_some());
+        assert!(rt.find("machine-filter-seed-studio").is_some());
+        click(&mut rt, "machine-filter-seed-studio");
+        assert_eq!(
+            rt.state.settings.machine_filter.as_deref(),
+            Some("seed-studio")
+        );
+        assert_eq!(rt.state.active_machine(), Some("seed-studio"));
+        assert!(rt.find("project-block-0").is_none(), "no checkout there");
+        assert!(rt.find("thread-0").is_none(), "local thread hidden");
+        assert!(rt.find("recents").is_none(), "local free chats hidden");
+        assert!(rt.find("projects-empty").is_some());
+        // The empty state's way back clears the filter.
+        click(&mut rt, "projects-empty-action");
+        assert_eq!(rt.state.settings.machine_filter, None);
+        assert!(rt.find("project-block-0").is_some());
+        // Local machine: everything local stays.
+        click(&mut rt, "machine");
+        click(&mut rt, "machine-filter-seed-self");
+        assert_eq!(rt.state.active_machine(), Some("seed-self"));
+        assert!(rt.find("project-block-0").is_some());
+        assert!(rt.find("thread-0").is_some());
+        assert!(rt.find("recents").is_some());
+        // All machines clears back to unfiltered.
+        click(&mut rt, "machine");
+        click(&mut rt, "machine-filter-all");
+        assert_eq!(rt.state.settings.machine_filter, None);
+        assert_eq!(rt.state.active_machine(), None);
+        assert!(rt.find("project-block-0").is_some());
     }
 
     #[test]
