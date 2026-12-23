@@ -72,3 +72,10 @@ four surfaces is text AA/LCD fringe (ink counts
 ~88-90% of ref, shift tests lose) plus glyph
 shapes. Not release-ready: unsigned, no device
 test.
+
+Merged with round9 sweep + pin lanes (origin/main
+`2189705`, mean 95.7969): editor 92.86/92.59
+(sweep9 alone 92.85/92.56), history 93.55/93.28,
+projects 94.83/94.67, terminal 94.68/94.48,
+files 94.91, changes 93.98 — every lane surface
+at/above both bases.
