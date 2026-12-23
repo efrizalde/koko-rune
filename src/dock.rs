@@ -71,7 +71,8 @@ macro_rules! glyphs {
 glyphs! {
     DIFF = r##"<path d="M6 3.5h8L19 8.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V5A1.5 1.5 0 0 1 6.5 3.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8.5 12h7M8.5 15.5h7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"##;
     FOLDER = r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#;
-    PR = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    PR = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 8.1v7.8M18 15.9V9.5M15 12l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    BOOK = r#"<path d="M5 3.5h13.5v17H5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M5 17.5h13.5M9 3.5v17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#;
     PANEL_R = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/>"##;
@@ -80,14 +81,13 @@ glyphs! {
     LAPTOP = r##"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 19h18l-1.5-3h-15Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
     BRANCH = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
     COMMIT = r##"<circle cx="12" cy="12" r="3.4" fill="currentColor" stroke="currentColor" stroke-width="1"/><path d="M3 12h5.6M15.4 12H21" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
-    ARROW_UP = r##"<path d="M12 3.5 19.5 11h-4.8v9.5H9.3V11H4.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
+    ARROW_UP = r#"<path d="M12 20V4.5M5.5 11 12 4.5 18.5 11" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SLIDERS = r#"<path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="10" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="18" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/>"#;
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     PENCIL = r##"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
     CLOCK = r##"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
     CHECK_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="m8.5 12.5 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="m9.5 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
-    FOLDER_FILL = r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor"/>"#;
     WARN = r#"<path d="M12 4 21 20H3Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor"/>"#;
     LIST_TREE = r##"<path d="M8 6h13M8 12h13M8 18h13" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>"##;
     X = r#"<path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
@@ -95,7 +95,6 @@ glyphs! {
     CHEV_D = r#"<path d="m6 9.5 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     FEATHER = r#"<path d="M20 4c-6 0-12 6-13.5 13.5L4 20l2.5-2.5C14 16 20 10 20 4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M20 4C14 10 9 15 4 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
     NOTE_ADD = r#"<path d="M6 3h8l4 4v14H6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M14 3v4h4M12 11v6M9 14h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    GIT_COMPARE = r#"<circle cx="6" cy="6" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="18" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 8.6V15a3 3 0 0 0 3 3h6.4M18 15.4V9a3 3 0 0 0-3-3H8.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
 }
 
 /// One dock tab. `File` is the seeded webhook.rs document tab
@@ -141,7 +140,7 @@ impl Tab {
 
     fn icon(self) -> &'static Icon {
         match self {
-            Self::Changes => &GIT_COMPARE,
+            Self::Changes => &DIFF,
             Self::Explorer | Self::File => &LIST_TREE,
             Self::Links => &PR,
             Self::Artifacts => &CUBE,
@@ -177,7 +176,7 @@ impl Source {
     /// keep the reference wording (Turn 2, branch main).
     fn label(self, dock: &Dock) -> String {
         match self {
-            Self::Thread => "Thread changes \u{2014} everything since this thread started".into(),
+            Self::Thread => "Thread changes: everything since this thread started".into(),
             Self::Turn => {
                 if dock.seeded {
                     "Turn 2 \u{2014} only what that turn changed".into()
@@ -380,7 +379,7 @@ pub struct Dock {
     artifact_path: TextEdit,
     note: TextEdit,
     /// Parity scene: paint the seeded consts, never fetch.
-    seeded: bool,
+    pub seeded: bool,
     /// Project name painted in panes (seeded: Alpha Service).
     project_name: String,
     // Live context + daemon state (unused when seeded).
@@ -2271,7 +2270,7 @@ fn empty_pane(dock: &Dock, t: Tokens) -> El {
                 .fill(t.wash(0.045))
                 .hover(t.wash(0.075))
                 .on_press(move |s: &mut State| s.dock.choose(panel))
-                .child(icon(panel.icon(), 16.0).color(tab_color(panel, t)))
+                .child(icon(panel.icon(), 16.0).color(t.dim(0.62)))
                 .child(label(&panel.label(dock), 13.0, 400.0, t.dim(0.9))),
         );
     }
@@ -2484,7 +2483,7 @@ fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
             section = section
                 .child(el().h(1.0).my(4.0).fill(t.dim(0.08)))
                 .child(section_label("Repository", 13.0, t))
-                .child(env_row("env-repo", &BRANCH, repo, None, t, None));
+                .child(env_row("env-repo", &BOOK, repo, None, t, None));
         }
         section = section
             .child(el().h(1.0).my(4.0).fill(t.dim(0.08)))
@@ -2543,15 +2542,7 @@ fn change_row(path: &str, additions: u64, deletions: u64, generated: On, t: Toke
         row_ = row_.child(label(folder, 12.0, 400.0, t.dim(0.45)).shrink().truncate());
     }
     if generated {
-        row_ = row_.child(
-            row()
-                .h(16.0)
-                .items_center()
-                .px(6.0)
-                .radius(8.0)
-                .fill(t.wash(0.06))
-                .child(label("generated", 10.0, 400.0, t.dim(0.62))),
-        );
+        row_ = row_.child(label("generated", 11.0, 400.0, t.dim(0.45)));
     }
     row_ = row_.child(el().grow(1.0));
     if additions > 0 {
@@ -3157,14 +3148,23 @@ fn tree_visible(dock: &Dock, path: &str, depth: usize) -> bool {
 }
 
 /// One Explorer tree row (seeded + live share geometry).
-fn tree_row(path: &str, name: &str, depth: usize, is_dir: On, selected: On, t: Tokens) -> El {
-    let (is_dir, selected) = (is_dir == On::Yes, selected == On::Yes);
+fn tree_row(
+    path: &str,
+    name: &str,
+    depth: usize,
+    is_dir: On,
+    selected: On,
+    expanded: On,
+    t: Tokens,
+) -> El {
+    let (is_dir, selected, expanded) =
+        (is_dir == On::Yes, selected == On::Yes, expanded == On::Yes);
     // Files paint their registry mark + colour
     // (00aa03d: Cargo.lock is the rust mark, a bare
     // `.lock` the lock glyph, .md the markdown mark);
     // folders keep the pack folder.
     let (glyph, glyph_color) = if is_dir {
-        (&FOLDER_FILL, t.pack(0x00FE_C844))
+        (&FOLDER, t.dim(0.85))
     } else {
         crate::file_icons::paint_for_path(path, t)
     };
@@ -3193,7 +3193,7 @@ fn tree_row(path: &str, name: &str, depth: usize, is_dir: On, selected: On, t: T
         .hover(t.wash(0.08))
         .on_press(move |s: &mut State| s.dock.tree_press(owned.clone(), is_dir.into()))
         .child(el().size(16.0, 16.0).center().child(if is_dir {
-            icon(&CHEV_R, 14.0).color(t.dim(0.68))
+            icon(if expanded { &CHEV_D } else { &CHEV_R }, 12.0).color(t.dim(0.68))
         } else {
             el().size(14.0, 14.0)
         }))
@@ -3279,6 +3279,7 @@ fn live_tree_rows(dock: &Dock, dir: &str, depth: usize, t: Tokens, out: &mut Vec
             depth,
             entry.is_dir.into(),
             (entry.path == dock.tree_selected).into(),
+            dock.expanded.contains(&entry.path).into(),
             t,
         ));
         if entry.is_dir && dock.expanded.contains(&entry.path) {
@@ -3305,6 +3306,7 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
                 depth,
                 is_dir.into(),
                 (path == dock.tree_selected).into(),
+                dock.expanded.iter().any(|dir| dir == path).into(),
                 t,
             ));
         }
@@ -3336,6 +3338,7 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
                         0,
                         On::No,
                         (*path == dock.tree_selected).into(),
+                        On::No,
                         t,
                     ));
                 }

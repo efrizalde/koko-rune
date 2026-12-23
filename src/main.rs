@@ -2222,12 +2222,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .pr(48.0)
             .child(chrome_button("tb-swap", &SWAP, t, t.pack(0x0065_B1F0)))
             .child(chrome_button("tb-term", &DOTS, t, t.pack(0x00F8_CC60)))
-            .child(chrome_button(
-                "tb-split",
-                &SPLIT_PLUS,
-                t,
-                t.pack(0x007B_D39C),
-            ))
+            .child(chrome_button("tb-split", &PANEL, t, t.dim(0.72)))
             .child(
                 el().key("tb-dock")
                     .role("button")
@@ -2238,7 +2233,11 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     .fill(t.pack(0x00D7_E3E8))
                     .hover(t.wash(0.08))
                     .on_press(|s: &mut State| s.dock.toggle())
-                    .child(icon(&PANEL_R, 18.0).color(t.pack(0x006C_B4EE))),
+                    .child(icon(&PANEL_R, 18.0).color(hue(if t.dark {
+                        0x00B3_CB7E
+                    } else {
+                        0x0041_84C4
+                    }))),
             );
         return row()
             .key("titlebar")
@@ -5153,6 +5152,23 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| rest::key(s, ev, tx))
         .child(titlebar(s, t))
         .child(row().grow(1.0).w_full().child(rail(s, t)).child(card));
+    if s.dock.open && s.dock.seeded {
+        // Dock reference captures carry the title-tab hover
+        // tooltip (62b5248 refs, all 14 dock frames); the
+        // seeded scene paints that hover state.
+        root = root.child(
+            row()
+                .key("titlebar-tooltip")
+                .h(25.0)
+                .items_center()
+                .px(10.0)
+                .radius(8.0)
+                .fill(hue(if t.dark { 0x002E_2E2E } else { 0x00F2_F1EC }))
+                .border(1.0, t.wash(0.08))
+                .child(label(selected_title(s), 12.5, 400.0, t.text))
+                .absolute(248.0, 42.0),
+        );
+    }
     if s.picker_open {
         root = root.child(model_picker(s, t));
     }
