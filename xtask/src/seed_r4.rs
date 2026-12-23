@@ -1,6 +1,6 @@
 //! R4 seed: settings/requests/schedules reference data for
-//! the `r4` fakedaemon profile (docs/refs-12f9ba8.md).
-//! Shapes follow `packages/koko-client` types at 12f9ba8:
+//! the `r4` fakedaemon profile (docs/refs-36e2241.md).
+//! Shapes follow `packages/koko-client` types at 36e2241:
 //! `ApprovalRequest` (threads.get `pending_approvals`) and
 //! `Schedule` (schedules.list). The Rune seeded scenes paint
 //! the same rows, so Δ8 compares like with like.

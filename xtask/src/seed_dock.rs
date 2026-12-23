@@ -1,4 +1,4 @@
-//! R3 dock seed for the fakedaemon (docs/refs-12f9ba8.md):
+//! R3 dock seed for the fakedaemon (docs/refs-36e2241.md):
 //! one coherent Alpha workspace behind the transcript fixture
 //! thread tid(13), so every dock scene views the same repo.
 

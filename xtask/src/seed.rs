@@ -493,7 +493,7 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
         "providers.list" => json!({
             "providers": AGENT_KINDS.iter().map(|k| provider_status(k)).collect::<Vec<_>>(),
         }),
-        // AccountSummary shape at 12f9ba8: projects/managed/
+        // AccountSummary shape at 36e2241: projects/managed/
         // can_sign_out are required; missing them crashes the
         // Accounts pane. Claude + Codex signed in (the R4
         // accounts reference), the rest need sign-in.
@@ -576,7 +576,7 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
         | "terminals.close" => json!({}),
         "terminals.history.list" => json!({"entries": []}),
         "sessions.scan_projects" => json!({"projects": []}),
-        // Required Settings fields at 12f9ba8; {} crashes the
+        // Required Settings fields at 36e2241; {} crashes the
         // composer on settings.providers[kind].
         "settings.get" => json!({
             "default_provider": "claude-code",
@@ -601,9 +601,9 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
             },
             "tell_agents_about_koko": true,
         }),
-        // 12f9ba8 boot RPCs the reference-era seed predates.
+        // 36e2241 boot RPCs the reference-era seed predates.
         // Generic {} crashes the client; answer the empty
-        // shapes from packages/koko-client types at 12f9ba8.
+        // shapes from packages/koko-client types at 36e2241.
         "usage.limits" => json!({"providers": [], "accounts": []}),
         "threads.unread.list" => json!([]),
         "requests.progress" => json!({"items": []}),
