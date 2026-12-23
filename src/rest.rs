@@ -1863,6 +1863,28 @@ fn icon_btn(
     }
 }
 
+/// Find-bar icon button (v1 kit IconButton md): 28 square,
+/// radius 9, glyph 16, ghost hover/press ink washes.
+fn find_btn(
+    key: &str,
+    glyph: &'static Icon,
+    name: &str,
+    t: Tokens,
+    color: Color,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .size(28.0, 28.0)
+        .radius(9.0)
+        .center()
+        .hover(t.wash(0.06))
+        .press_fill(t.wash(0.09))
+        .on_press(on_press)
+        .child(icon(glyph, 16.0).color(color))
+}
+
 /// Keyboard cap (v1 kit Kbd): 18 tall, radius 5, 11px.
 fn kbd(keys: &[&str], t: Tokens) -> El {
     let mut row_ = row().items_center().gap(3.0);
@@ -3844,11 +3866,11 @@ fn find_bar(s: &State, t: Tokens) -> El {
             let invalid = !edit.text.is_empty() && find_day(&edit.text).is_none();
             row()
                 .key(key.to_owned())
-                .w(112.0)
+                .w(104.0)
                 .h(24.0)
                 .items_center()
                 .px(8.0)
-                .radius(7.0)
+                .radius(8.0)
                 .fill(field)
                 .border(1.0, if invalid { t.red } else { Color::TRANSPARENT })
                 .child(
@@ -3857,7 +3879,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         .key(format!("{key}-input"))
                         .label(name.to_owned())
                         .color(t.text)
-                        .placeholder("YYYY-MM-DD", t.dim(0.28))
+                        .placeholder("YYYY-MM-DD", t.dim(0.40))
                         .on_edit(pick)
                         .grow(1.0)
                         .shrink(),
@@ -3866,17 +3888,22 @@ fn find_bar(s: &State, t: Tokens) -> El {
     let mut panel = col()
         .key("thread-find-bar")
         .w(440.0)
-        .pt(7.0)
+        .pt(5.0)
         .pb(5.0)
-        .pl(6.0)
+        .pl(7.0)
         .pr(5.0)
+        .gap(4.0)
         .radius(12.0)
         .fill(t.popover)
-        .border(1.0, t.wash(0.10))
-        .shadow(2.0, 12.0, Color::BLACK.alpha(0.08))
+        .border(1.0, t.wash(0.07))
+        .shadow(
+            2.0,
+            8.0,
+            Color::BLACK.alpha(if t.dark { 0.4 } else { 0.12 }),
+        )
         .child(
             row()
-                .h(28.0)
+                .h(32.0)
                 .items_center()
                 .gap(4.0)
                 .child(
@@ -3884,13 +3911,13 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         .w(220.0)
                         .h(28.0)
                         .items_center()
-                        .gap(10.0)
-                        .px(8.0)
-                        .radius(8.0)
+                        .gap(6.0)
+                        .px(10.0)
+                        .radius(9.0)
                         .fill(field)
-                        .child(icon(&SEARCH, 13.0).color(t.pack(0x00FA_CE63)))
+                        .child(icon(&SEARCH, 14.0).color(t.dim(0.34)))
                         .child(
-                            text_input(&s.rest.find_query, font(13.5, 400.0))
+                            text_input(&s.rest.find_query, font(13.0, 400.0).lh(16.0))
                                 .single_line()
                                 .key("thread-find-field")
                                 .label("Find in thread")
@@ -3914,74 +3941,81 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 .size(16.0, 16.0)
                                 .radius(8.0)
                                 .center()
-                                .mr(2.0)
-                                .fill(hue(if t.dark { 0x0052_5252 } else { 0x00D0_CFCA }))
+                                .fill(t.wash(0.12))
                                 .on_press(|s: &mut State| {
                                     s.rest.find_query = TextEdit::default();
                                     s.rest.find_index = 0;
                                     s.rest.find_searched.clear();
                                     s.rest.find_target = None;
                                 })
-                                .child(icon(&X, 9.0).color(t.dim(0.72)))
+                                .child(icon(&X, 9.0).color(if t.dark {
+                                    hue(0x0018_1818)
+                                } else {
+                                    Color::WHITE
+                                }))
                         }),
                 )
                 .child(
-                    label(&count, 12.0, 400.0, if failed { t.red } else { t.dim(0.6) })
-                        .key("thread-find-count")
-                        .pl(4.0)
-                        .grow(1.0)
-                        .truncate(),
+                    label(
+                        &count,
+                        12.0,
+                        400.0,
+                        if failed { t.red } else { t.dim(0.55) },
+                    )
+                    .key("thread-find-count")
+                    .pl(4.0)
+                    .pr(2.0)
+                    .min_w(72.0)
+                    .max_w(200.0)
+                    .grow(1.0)
+                    .truncate(),
                 )
-                .child(el().w(28.0).center().child(icon_btn(
+                .child(find_btn(
                     "thread-find-previous",
                     &CHEV_U,
                     "Previous match",
                     t,
-                    t.pack(0x0070_B8F3),
-                    None,
+                    t.dim(if rows.is_empty() { 0.34 } else { 0.55 }),
                     |s: &mut State, tx: &mut rune::Tx| {
                         let local = find_hits(s).len();
                         s.rest.step_find(Step::Prev, local);
                         reveal_find(s, tx);
                     },
-                )))
-                .child(el().w(28.0).center().child(icon_btn(
+                ))
+                .child(find_btn(
                     "thread-find-next",
                     &CHEV_D,
                     "Next match",
                     t,
-                    t.pack(0x0070_B8F3),
-                    None,
+                    t.dim(if rows.is_empty() { 0.34 } else { 0.55 }),
                     |s: &mut State, tx: &mut rune::Tx| {
                         let local = find_hits(s).len();
                         s.rest.step_find(Step::Next, local);
                         reveal_find(s, tx);
                     },
-                )))
-                .child(el().w(28.0).center().child(icon_btn(
+                ))
+                .child(find_btn(
                     "thread-find-close",
                     &X,
                     "Close find",
                     t,
-                    t.dim(0.72),
-                    None,
+                    t.dim(0.55),
                     |s: &mut State, _: &mut rune::Tx| s.rest.close_find(),
-                ))),
+                )),
         )
         .child(
             row()
                 .items_center()
                 .gap(6.0)
-                .mt(6.0)
                 .pl(2.0)
-                .child(label("From", 11.0, 400.0, t.dim(0.5)))
+                .child(label("From", 11.0, 400.0, t.dim(0.34)))
                 .child(date_field(
                     "thread-find-from",
                     "Find from date",
                     &s.rest.find_from,
                     |s: &mut State| &mut s.rest.find_from,
                 ))
-                .child(label("To", 11.0, 400.0, t.dim(0.5)))
+                .child(label("To", 11.0, 400.0, t.dim(0.34)))
                 .child(date_field(
                     "thread-find-to",
                     "Find to date",
@@ -3996,15 +4030,17 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         || format!("{}{}", rows.len(), if more_loaded { "+" } else { "" }),
                         |total| total.to_string(),
                     );
-                    label(&format!("Showing {shown} of {of}"), 11.0, 400.0, t.dim(0.5)).truncate()
+                    label(
+                        &format!("Showing {shown} of {of}"),
+                        11.0,
+                        400.0,
+                        t.dim(0.34),
+                    )
+                    .truncate()
                 }),
         );
     if !rows.is_empty() {
-        let mut results = col()
-            .key("thread-find-results")
-            .max_h(320.0)
-            .mt(4.0)
-            .pr(3.0);
+        let mut results = col().key("thread-find-results").max_h(320.0).pr(2.0);
         for (i, hit) in rows.iter().take(shown).enumerate() {
             let active = i == s.rest.find_index.min(rows.len() - 1);
             results = results.child(
@@ -4012,8 +4048,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     .key(format!("thread-find-result-{i}"))
                     .role("button")
                     .label(format!("{}: {}", hit.role, hit.snippet))
-                    .gap(2.0)
-                    .py(6.5)
+                    .gap(1.0)
+                    .py(5.0)
                     .px(8.0)
                     .radius(8.0)
                     .fill(if active {
@@ -4029,11 +4065,17 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     .child(
                         row()
                             .gap(6.0)
-                            .child(label(&hit.role, 11.0, 500.0, t.dim(0.6)))
-                            .child(label(&hit.when, 11.0, 400.0, t.dim(0.42))),
+                            .child(
+                                label(&hit.role, 11.0, 500.0, t.dim(0.55))
+                                    .font(font(11.0, 500.0).lh(18.0)),
+                            )
+                            .child(
+                                label(&hit.when, 11.0, 400.0, t.dim(0.34))
+                                    .font(font(11.0, 400.0).lh(18.0)),
+                            ),
                     )
                     .child(
-                        label(&hit.snippet, 12.0, 400.0, t.dim(0.88))
+                        label(&hit.snippet, 12.0, 400.0, t.text)
                             .font(font(12.0, 400.0).lh(16.0))
                             .truncate(),
                     ),
@@ -4069,7 +4111,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                             s.rest.queue_find(offset);
                         }
                     })
-                    .child(label(&more_label, 12.0, 400.0, t.text)),
+                    .child(label(&more_label, 12.0, 400.0, t.accent_fg())),
             );
         }
         panel = panel.child(results.scroll(ScrollSpec::default()).shrink().min_h(0.0));
