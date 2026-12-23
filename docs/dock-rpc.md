@@ -4,6 +4,10 @@ Recorded from v1 `efrizalde/koko` `b482d8f` (v0.3.2):
 `packages/koko-client/src/types.ts`, `artifacts.ts`,
 `pullRequests.ts` (`rowReason`), and the dock panes
 `apps/gpuix/src/dock/{Diff,CommitHistory,Explorer,LinkedItems,Artifacts,Notes,parts,loading}.tsx`.
+Editor save recorded R5 from `fileBuffers.ts`
+(`saveBuffer`/`adoptRead`), `Explorer.tsx` (`FileViewer`
+header/conflict/convert bars), `leaveGuard.ts`
+(`leaveNotice` copy) and `autosave.ts` at the same pin.
 Shapes live in `src/dock_rpc.rs`; the daemon client
 (`src/daemon.rs`, `task::serve`) runs them; `src/dock.rs`
 renders. Seeded parity scenes (`Dock::seeded`) never fetch
@@ -16,7 +20,7 @@ and paint the same consts as before this lane.
 | Changes | `git.status`, `threads.diff`, `threads.checkpoints` | `{thread_id}`; `{thread_id, source, include_patch:false}`; `{thread_id}` |
 | History | `git.log` | `{thread_id, limit:100, offset, all_branches, query?}` (250ms search debounce) |
 | Explorer | `files.list`, `files.search` | `{project_id, path}` per expanded dir; `{project_id, query, limit:80}` (200ms debounce) |
-| Editor | `files.read` | `{project_id, path, max_bytes:2MiB}` (v1 `EDITABLE_BYTES`) |
+| Editor | `files.read`, `files.write` | `{project_id, path, max_bytes:2MiB}` (v1 `EDITABLE_BYTES`); save `{project_id, path, content, expected_version?, encoding?, convert_to_utf8?}` (absent optionals omitted, v1 `?? undefined`) -> `{version, size}` |
 | PRs & issues | `github.pr.list`, `github.issue.list` | `{project_id, state, limit:100}`; issues add `offset:0` |
 | Artifacts | `threads.artifacts.list` | `{thread_id, before_seq?}` for older pages |
 | Notes | `notes.list`, `notes.update`, `notes.create` | `{}`; thread-note save `{thread_id, expected_revision:0, body}` after 500ms idle; new note `{scope, project_id, title:"", body:""}` |
@@ -67,9 +71,34 @@ publishing / failed / completed).
 - Diff patch view / Open all diff tab, per-file
   stage/unstage/discard, diff display menu: not ported;
   change rows and Open all open the file editor tab.
-- Editor is read-only (no save/autosave/conflict bar);
-  worktree threads read the project root (`files.read`),
-  not `threads.files.read`. Paint cap 1000 lines.
+- Editor save landed R5 (feat/r5-docksave): editable
+  buffer (v1 `editable` = text, untruncated, writable,
+  <=2MiB; else v1 ReadOnlyNote + painted rows), dirty =
+  text != base, header `Unsaved`/`Saving…` + encoding
+  label, file-tab dirty dot, Save button, `files.write`
+  with `expected_version` (typed-during-save stays dirty),
+  conflict bar (Overwrite saves at once against the new
+  version; Reload arms then Discard edits; copy is v1
+  `leaveNotice`), convert-to-UTF-8 bar for legacy
+  encodings, save error line (`Couldn't save {name}.` +
+  Try again), dirty buffers stashed per path across file
+  switches/tab close, clean buffer follows disk on
+  refresh (`adoptRead`). Seeded editor scene unchanged.
+  Owed, honestly: ⌘S (keyboard routing is rest.rs
+  `rest::key`; seam: call `dock.save_file(On::No)` on
+  primary+s while the file tab is active — the Save
+  button is the reachable save until then), autosave
+  (v1 opt-in per-device pref, default off; settings seam),
+  file-actions menu (Save/Wrap/Reopen-as/Open-in),
+  2s disk poll + gone/deleted bar, close-dirty dialog,
+  multi-buffer tabs, syntax spans inside the live field
+  (Rune field paints plain mono ink; seeded rows keep the
+  tint), find-in-file, worktree threads still read/write
+  the project root (`files.*`), not `threads.files.*`.
+  Paint caps: read-only 1000 lines, gutter 5000.
+  CONFLICT code `-32004` is dropped by the daemon
+  client's message-only error settle, so conflict
+  detection uses v1's own `/changed on disk/` fallback.
 - PR/issue detail views not ported (rows are inert);
   sort cycles daemon/number/title instead of v1's sort menu;
   issues load the first page only.
