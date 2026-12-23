@@ -442,15 +442,50 @@ fn parse_checklist_text(text: &str) -> Option<Vec<PlanStep>> {
 
 // ------------------------------------------------------------ markdown
 
+/// v1 `transcriptMarkdownStyle` (62b5248, 3f2a802):
+/// `listIndent: 2.5 * textSize` = 35 at 14px text,
+/// `listMarkerGap: 5` — the marker wraps inside the
+/// 30px indent-minus-gap box, item text starts at 35.
+/// Shared by ordered and unordered lists.
+const LIST_INDENT: f32 = 2.5 * 14.0;
+const LIST_MARKER_GAP: f32 = 5.0;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Block {
     Para(String),
     Heading(String),
-    List(Vec<String>),
+    /// Items; `start` is the first ordered number, `None`
+    /// for a bullet list. Later source numbers are dropped:
+    /// v1's native renderer renumbers from the start.
+    List {
+        start: Option<u32>,
+        items: Vec<String>,
+    },
     Quote(String),
-    Code { lang: String, body: String },
+    Code {
+        lang: String,
+        body: String,
+    },
     Table(Vec<Vec<String>>),
     Rule,
+}
+
+/// One list item line: `- `/`* ` bullet (`None` start) or
+/// `N. `/`N) ` ordered (1-9 digits, CommonMark), returning
+/// the start number and the item text.
+fn list_item(line: &str) -> Option<(Option<u32>, &str)> {
+    if let Some(item) = line.strip_prefix("- ").or(line.strip_prefix("* ")) {
+        return Some((None, item.trim()));
+    }
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits) {
+        let rest = &line[digits..];
+        if let Some(item) = rest.strip_prefix(". ").or(rest.strip_prefix(") ")) {
+            // 1-9 digits always fit a u32.
+            return Some((line[..digits].parse().ok(), item.trim()));
+        }
+    }
+    None
 }
 
 /// Block-level markdown subset v1 transcripts use. Unknown
@@ -502,19 +537,27 @@ fn parse_blocks(md: &str) -> Vec<Block> {
                 }
             }
             blocks.push(Block::Quote(text));
-        } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        } else if let Some((start, first)) = list_item(trimmed)
+            // CommonMark: an ordered list only interrupts a
+            // paragraph when it starts at 1 ("…in 2026. Next"
+            // style lines stay prose).
+            && (para.is_empty() || start.is_none_or(|n| n == 1))
+        {
             flush(&mut para, &mut blocks);
-            let mut items = vec![trimmed[2..].trim().to_owned()];
+            let mut items = vec![first.to_owned()];
             while let Some(next) = lines.peek() {
-                let next = next.trim();
-                if next.starts_with("- ") || next.starts_with("* ") {
-                    items.push(next[2..].trim().to_owned());
-                    lines.next();
-                } else {
-                    break;
+                match list_item(next.trim()) {
+                    // Same kind continues the list; a bullet
+                    // after numbers (or vice versa) is a new
+                    // block, parsed on the next pass.
+                    Some((next_start, item)) if next_start.is_some() == start.is_some() => {
+                        items.push(item.to_owned());
+                        lines.next();
+                    }
+                    _ => break,
                 }
             }
-            blocks.push(Block::List(items));
+            blocks.push(Block::List { start, items });
         } else if trimmed.starts_with('|') {
             flush(&mut para, &mut blocks);
             let mut rows = vec![table_row(trimmed)];
@@ -895,13 +938,31 @@ fn block_el(block: &Block, t: Tokens, find: &mut Option<FindPaint>) -> El {
                 find,
             )
         }
-        Block::List(items) => {
+        Block::List { start, items } => {
+            // v1 listItemGap 4; marker right-aligned in the
+            // indent-minus-gap box so 9./10./100. share one
+            // right edge 5px from the text (3f2a802), and
+            // bullets sit in the same column.
             let mut list = col().gap(4.0);
+            let mut number = *start;
             for item in items {
+                let marker = match number {
+                    Some(n) => {
+                        number = Some(n.saturating_add(1));
+                        format!("{n}.")
+                    }
+                    None => "•".to_owned(),
+                };
                 list = list.child(
                     row()
                         .items_start()
-                        .child(label("•", 14.0, 400.0, t.text).w(18.0).pl(4.0))
+                        .child(
+                            row()
+                                .w(LIST_INDENT)
+                                .pr(LIST_MARKER_GAP)
+                                .justify_end()
+                                .child(label(&marker, 14.0, 400.0, t.text)),
+                        )
                         .child(prose(item, t, 14.0, t.text, find).grow(1.0).shrink()),
                 );
             }
@@ -3047,9 +3108,47 @@ mod tests {
         );
         assert_eq!(blocks.len(), 6);
         assert!(matches!(blocks[0], Block::Heading(_)));
-        assert!(matches!(blocks[2], Block::List(ref items) if items.len() == 2));
+        assert!(matches!(blocks[2], Block::List { start: None, ref items } if items.len() == 2));
         assert!(matches!(blocks[4], Block::Table(ref rows) if rows.len() == 2));
         assert!(matches!(blocks[5], Block::Code { ref lang, .. } if lang == "rust"));
+    }
+
+    #[test]
+    fn ordered_lists_parse_numbers_and_wide_indent() {
+        // 9/10/100 keep their numbers (v1 3f2a802: three
+        // digits + period fit the marker box on one line).
+        let blocks = parse_blocks("9. nine\n10. ten\n100. hundred");
+        assert!(matches!(
+            blocks[..],
+            [Block::List {
+                start: Some(9),
+                ref items
+            }] if items == &["nine", "ten", "hundred"]
+        ));
+        // Start is honoured, `)` delimiter works, and a
+        // bullet after numbers starts its own block.
+        let blocks = parse_blocks("3) three\n4) four\n\n- bullet");
+        assert!(matches!(
+            blocks[..],
+            [
+                Block::List { start: Some(3), .. },
+                Block::List { start: None, .. }
+            ]
+        ));
+        // Non-1 ordered lines do not interrupt a paragraph;
+        // 1. does. Ten digits is not a marker.
+        let blocks = parse_blocks("shipped in 2026\n2. not a list");
+        assert!(matches!(blocks[..], [Block::Para(_)]));
+        let blocks = parse_blocks("steps:\n1. first\n2. second");
+        assert!(matches!(
+            blocks[..],
+            [Block::Para(_), Block::List { start: Some(1), .. }]
+        ));
+        let blocks = parse_blocks("1234567890. too many digits");
+        assert!(matches!(blocks[..], [Block::Para(_)]));
+        // Marker column pinned to v1: indent 2.5*14, gap 5.
+        assert_eq!(LIST_INDENT, 35.0);
+        assert_eq!(LIST_MARKER_GAP, 5.0);
     }
 
     #[test]
