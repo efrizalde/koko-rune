@@ -2,10 +2,27 @@
 //! dialog, search palette (v1 `nav/overlay.tsx` MenuItem
 //! geometry, docs/projects-r3.md).
 
-use rune::{Color, El, Icon, TextEdit, col, el, icon, row, text_input};
+use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text, text_input};
 
-use super::{Create, Filter, Menu, View, derive_name, submit_create};
-use crate::{CHECK, MARK, SEARCH, State, Tokens, font, glyph, label};
+use super::{
+    Candidate, Create, Filter, Menu, Sheet, View, derive_name, selection_helper, submit_create,
+    submit_sheet, toggle_candidate,
+};
+use crate::{CHECK, MARK, SEARCH, State, Tokens, font, glyph, hue, label};
+
+static BRANCH: Icon = glyph(
+    "branch",
+    r#"<circle cx="6" cy="6" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="18" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="8" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 8.5v7M18 10.5c0 4-5 3.5-8.5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+);
+
+/// v1 kit accent (recorded in dock.rs): checkbox fill.
+fn accent(t: Tokens) -> Color {
+    if t.dark {
+        hue(0x0033_86D6)
+    } else {
+        hue(0x0001_69CC)
+    }
+}
 
 static ACTIVITY: Icon = glyph(
     "activity",
@@ -349,7 +366,11 @@ fn create_dialog(s: &State, t: Tokens) -> El {
                     row()
                         .key("create-submit")
                         .role("button")
-                        .label("Add project")
+                        .label(if create.group {
+                            "Continue"
+                        } else {
+                            "Add project"
+                        })
                         .h(32.0)
                         .px(14.0)
                         .items_center()
@@ -358,7 +379,11 @@ fn create_dialog(s: &State, t: Tokens) -> El {
                         .hover(if ready { t.dim(0.85) } else { t.wash(0.06) })
                         .on_press(submit_create)
                         .child(label(
-                            "Add project",
+                            if create.group {
+                                "Continue"
+                            } else {
+                                "Add project"
+                            },
                             14.0,
                             500.0,
                             if ready { t.composer } else { t.dim(0.45) },
@@ -367,6 +392,487 @@ fn create_dialog(s: &State, t: Tokens) -> El {
         );
     col()
         .key("create-project-scrim")
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.18))
+        .child(panel)
+        .absolute(0.0, 0.0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Off,
+    On,
+    Disabled,
+}
+
+/// v1 Checkbox: 16px, radius 5; off is a 1.5px ink ring,
+/// on is the accent with a white tick.
+fn checkbox(check: Check, t: Tokens) -> El {
+    let checked = check == Check::On;
+    let ring = t.dim(if check == Check::Disabled { 0.18 } else { 0.35 });
+    el().size(16.0, 16.0)
+        .radius(5.0)
+        .center()
+        .fill(if checked {
+            accent(t)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(1.5, if checked { Color::TRANSPARENT } else { ring })
+        .child(if checked {
+            icon(&CHECK, 11.0).color(Color::WHITE)
+        } else {
+            el().size(11.0, 11.0)
+        })
+}
+
+fn badge(text_: &str, t: Tokens) -> El {
+    row()
+        .h(18.0)
+        .px(6.0)
+        .items_center()
+        .radius(5.0)
+        .fill(t.wash(0.06))
+        .child(label(text_, 11.0, 500.0, t.dim(0.62)).truncate())
+}
+
+/// One checklist row (v1 CandidateRow): whole row is the hit
+/// area; submodules dimmed and not selectable.
+fn candidate_row(candidate: &Candidate, check: Check, t: Tokens) -> El {
+    let checked = check == Check::On;
+    let selectable = candidate.selectable();
+    let hint = if candidate.path == "." {
+        Some("the group folder itself".to_owned())
+    } else if candidate.path != candidate.name {
+        Some(candidate.path.clone())
+    } else {
+        None
+    };
+    let path = candidate.path.clone();
+    let mut row_ = row()
+        .key(format!("group-candidate-{}", candidate.path))
+        .role("checkbox")
+        .label(candidate.name.clone())
+        .a11y_selected(checked)
+        .h(32.0)
+        .items_center()
+        .gap(10.0)
+        .pl(8.0)
+        .pr(10.0)
+        .radius(8.0)
+        .hover(if selectable {
+            t.wash(0.04)
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut State| toggle_candidate(s, &path))
+        .child(checkbox(check, t));
+    if candidate.path == "." {
+        row_ = row_.child(icon(&FOLDERS, 14.0).color(t.dim(0.55)));
+    }
+    row_ = row_.child(
+        label(
+            &candidate.name,
+            13.0,
+            500.0,
+            if selectable { t.text } else { t.dim(0.45) },
+        )
+        .truncate(),
+    );
+    if let Some(hint) = hint {
+        row_ = row_.child(
+            text(hint)
+                .font(font(11.5, 400.0).mono())
+                .color(t.dim(0.45))
+                .shrink()
+                .truncate(),
+        );
+    }
+    row_ = row_.child(el().grow(1.0));
+    if candidate.added {
+        row_ = row_.child(badge("Added", t));
+    }
+    if let Some(parent) = &candidate.submodule_of {
+        row_ = row_.child(badge(&format!("Submodule of {parent}"), t));
+    } else if let Some(branch) = &candidate.branch {
+        row_ = row_.child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .child(icon(&BRANCH, 12.0).color(t.dim(0.45)))
+                .child(
+                    text(branch.clone())
+                        .font(if candidate.detached {
+                            font(12.0, 400.0).mono()
+                        } else {
+                            font(12.0, 400.0)
+                        })
+                        .color(t.dim(0.45))
+                        .truncate(),
+                ),
+        );
+    }
+    row_
+}
+
+fn sheet_field(caption: &str, body: El, t: Tokens) -> El {
+    col()
+        .gap(6.0)
+        .child(label(caption, 12.0, 500.0, t.dim(0.62)).pl(2.0))
+        .child(body)
+}
+
+/// The v1 "New group project" sheet (512 wide): group
+/// folder, name, repository checklist, helper, buttons.
+fn group_sheet(s: &State, t: Tokens) -> El {
+    let Some(sheet) = &s.projects_ui.sheet else {
+        return el();
+    };
+    let group = sheet
+        .scan
+        .as_ref()
+        .map_or_else(|| derive_name(&sheet.path), |scan| scan.name.clone());
+    let folder = sheet
+        .scan
+        .as_ref()
+        .map_or_else(|| sheet.path.clone(), |scan| scan.path.clone());
+    let existing = sheet
+        .scan
+        .as_ref()
+        .and_then(|scan| scan.existing_project_id.clone());
+    let can_add = sheet.can_add();
+
+    let folder_field = row()
+        .key("group-folder")
+        .h(34.0)
+        .items_center()
+        .gap(8.0)
+        .pl(10.0)
+        .pr(4.0)
+        .radius(8.0)
+        .fill(t.popover_field)
+        .border(1.0, t.wash(0.08))
+        .child(icon(&FOLDERS, 14.0).color(t.dim(0.55)))
+        .child(
+            label(&folder, 13.0, 400.0, t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            row()
+                .key("group-folder-change")
+                .role("button")
+                .label("Change\u{2026}")
+                .h(26.0)
+                .px(8.0)
+                .items_center()
+                .radius(7.0)
+                .hover(t.wash(0.05))
+                .on_press(|s: &mut State| {
+                    // No system folder panel yet: Change
+                    // returns to the path dialog, prefilled.
+                    if let Some(sheet) = s.projects_ui.sheet.take() {
+                        s.projects_ui.create = Some(Create {
+                            group: true,
+                            path: TextEdit::new(sheet.path),
+                            name: sheet.name,
+                        });
+                    }
+                })
+                .child(label("Change\u{2026}", 13.0, 500.0, t.dim(0.85))),
+        );
+    let name_field = row()
+        .key("group-name")
+        .h(34.0)
+        .items_center()
+        .px(10.0)
+        .radius(8.0)
+        .fill(t.popover_field)
+        .border(1.0, t.wash(0.08))
+        .child(
+            text_input(&sheet.name, font(14.0, 400.0))
+                .key("group-name-input")
+                .label("Name")
+                .color(t.text)
+                .placeholder("Folder name".to_owned(), t.dim(0.4))
+                .on_edit(|s: &mut State| {
+                    &mut s
+                        .projects_ui
+                        .sheet
+                        .get_or_insert_with(|| Sheet {
+                            path: String::new(),
+                            name: TextEdit::default(),
+                            scan: None,
+                            selected: Vec::new(),
+                            loading: false,
+                            error: None,
+                            busy: false,
+                        })
+                        .name
+                })
+                .grow(1.0)
+                .shrink(),
+        );
+
+    // Checklist header + well (v1 ChecklistHeader/Checklist).
+    let mut checklist = col().gap(8.0).child(
+        row()
+            .items_center()
+            .px(2.0)
+            .child(label("Repositories", 13.0, 500.0, t.dim(0.62)))
+            .child(el().grow(1.0))
+            .child(if sheet.loading {
+                el()
+            } else {
+                label(
+                    &format!(
+                        "{} of {} selected",
+                        sheet.selected.len(),
+                        sheet.scan.as_ref().map_or(0, |scan| scan.candidates.len())
+                    ),
+                    12.0,
+                    400.0,
+                    t.dim(0.45),
+                )
+            }),
+    );
+    let well = col()
+        .key("group-checklist")
+        .gap(2.0)
+        .padding(4.0)
+        .radius(12.0)
+        .border(1.0, t.wash(0.08))
+        .fill(t.wash(0.015));
+    let well = if sheet.loading {
+        let mut well = well.key("group-checklist-loading");
+        for (i, width) in [190.0, 135.0, 215.0].into_iter().enumerate() {
+            well = well.child(
+                row()
+                    .key(format!("group-skeleton-{i}"))
+                    .h(32.0)
+                    .items_center()
+                    .gap(10.0)
+                    .pl(8.0)
+                    .pr(10.0)
+                    .child(checkbox(Check::Disabled, t))
+                    .child(el().w(width).h(8.0).radius(4.0).fill(t.wash(0.07)))
+                    .child(el().grow(1.0))
+                    .child(el().w(44.0).h(8.0).radius(4.0).fill(t.wash(0.07))),
+            );
+        }
+        well
+    } else if sheet
+        .scan
+        .as_ref()
+        .is_some_and(|scan| scan.candidates.is_empty())
+    {
+        well.key("group-checklist-empty")
+            .items_center()
+            .gap(4.0)
+            .py(18.0)
+            .px(24.0)
+            .child(label(
+                &format!("No git repositories in {group}"),
+                13.0,
+                500.0,
+                t.text,
+            ))
+            .child(
+                label(
+                    "Koko looked two folders deep. Add a deeper folder, or pick another group folder.",
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .wrap(),
+            )
+    } else {
+        let mut rows = col().gap(2.0);
+        if let Some(scan) = &sheet.scan {
+            for candidate in &scan.candidates {
+                let check = if !candidate.selectable() {
+                    Check::Disabled
+                } else if sheet.selected.contains(&candidate.path) {
+                    Check::On
+                } else {
+                    Check::Off
+                };
+                rows = rows.child(candidate_row(candidate, check, t));
+            }
+        }
+        well.child(rows.scroll(ScrollSpec::default()).max_h(336.0))
+    };
+    checklist = checklist.child(well);
+    if sheet.loading {
+        checklist = checklist.child(
+            label(
+                &format!("Looking for git repositories in {group}\u{2026}"),
+                12.0,
+                400.0,
+                t.dim(0.45),
+            )
+            .pl(2.0),
+        );
+    }
+
+    // Helper / existing / error + buttons (v1 sheet footer).
+    let mut footer = col().gap(12.0);
+    if let Some(existing_id) = existing {
+        footer = footer.child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .pl(2.0)
+                .child(label(
+                    &format!("{group} is already a project."),
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                ))
+                .child(
+                    row()
+                        .key("group-open-existing")
+                        .role("button")
+                        .label("Open it")
+                        .h(26.0)
+                        .px(8.0)
+                        .items_center()
+                        .radius(7.0)
+                        .hover(t.wash(0.05))
+                        .on_press(move |s: &mut State| {
+                            s.projects_ui.sheet = None;
+                            s.projects_ui.view = View::Projects;
+                            if let Some(pi) = s.projects.iter().position(|p| p.id == existing_id) {
+                                s.projects[pi].collapsed = false;
+                                if !s.projects[pi].threads.is_empty() {
+                                    s.selected =
+                                        s.projects[..pi].iter().map(|p| p.threads.len()).sum();
+                                    s.new_chat = false;
+                                    s.request_open();
+                                }
+                            }
+                        })
+                        .child(label("Open it", 13.0, 500.0, t.text)),
+                ),
+        );
+    } else if !sheet.loading {
+        let helper = selection_helper(&sheet.selected);
+        let invalid = super::selection_error(&sheet.selected).is_some();
+        footer = footer.child(
+            label(
+                &helper,
+                12.0,
+                400.0,
+                if invalid { t.dim(0.45) } else { t.dim(0.62) },
+            )
+            .pl(2.0)
+            .wrap(),
+        );
+    }
+    if let Some(error) = &sheet.error {
+        footer = footer.child(label(error, 12.0, 400.0, t.red).pl(2.0).wrap());
+    }
+    footer = footer.child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(el().grow(1.0))
+            .child(
+                row()
+                    .key("group-cancel")
+                    .role("button")
+                    .label("Cancel")
+                    .h(32.0)
+                    .px(14.0)
+                    .items_center()
+                    .radius(8.0)
+                    .border(1.0, t.wash(0.10))
+                    .hover(t.wash(0.05))
+                    .on_press(|s: &mut State| {
+                        if !s.projects_ui.sheet.as_ref().is_some_and(|sh| sh.busy) {
+                            s.projects_ui.sheet = None;
+                        }
+                    })
+                    .child(label(
+                        "Cancel",
+                        14.0,
+                        500.0,
+                        if sheet.busy { t.dim(0.4) } else { t.text },
+                    )),
+            )
+            .child(
+                row()
+                    .key("group-add")
+                    .role("button")
+                    .label("Add group")
+                    .h(32.0)
+                    .px(14.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(if can_add || sheet.busy {
+                        t.text
+                    } else {
+                        t.wash(0.06)
+                    })
+                    .hover(if can_add {
+                        t.dim(0.85)
+                    } else if sheet.busy {
+                        t.text
+                    } else {
+                        t.wash(0.06)
+                    })
+                    .on_press(submit_sheet)
+                    .child(label(
+                        if sheet.busy {
+                            "Adding\u{2026}"
+                        } else {
+                            "Add group"
+                        },
+                        14.0,
+                        500.0,
+                        if can_add || sheet.busy {
+                            t.composer
+                        } else {
+                            t.dim(0.45)
+                        },
+                    )),
+            ),
+    );
+
+    let panel = col()
+        .key("group-sheet")
+        .w(512.0)
+        .px(20.0)
+        .pt(20.0)
+        .pb(16.0)
+        .gap(16.0)
+        .radius(14.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(6.0, 32.0, Color::BLACK.alpha(0.18))
+        .child(
+            col()
+                .gap(4.0)
+                .child(label("New group project", 17.0, 600.0, t.text))
+                .child(
+                    label(
+                        "Agents work in the group folder and can change any repository you select.",
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                ),
+        )
+        .child(sheet_field("Group folder", folder_field, t))
+        .child(sheet_field("Name", name_field, t))
+        .child(checklist)
+        .child(footer);
+    col()
+        .key("group-sheet-scrim")
         .w_full()
         .h_full()
         .center()
@@ -541,8 +1047,12 @@ fn panel_is_empty(s: &State, query: &str) -> bool {
         })
 }
 
-/// Root overlay: create dialog > search palette > menus.
+/// Root overlay: group sheet > create dialog > search
+/// palette > menus.
 pub fn overlay(s: &State, t: Tokens) -> Option<El> {
+    if s.projects_ui.sheet.is_some() {
+        return Some(group_sheet(s, t));
+    }
     if s.projects_ui.create.is_some() {
         return Some(create_dialog(s, t));
     }

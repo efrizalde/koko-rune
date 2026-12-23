@@ -2,13 +2,19 @@
 //! v1 record: docs/projects-r3.md (b482d8f `sidebar/rows.tsx`
 //! SectionLabel/AddProjectButton, `sidebar/model.ts` filter,
 //! `sidebar/activity.ts` sections, `groups/add.ts` create).
-//! Create appends an optimistic card and queues the
-//! `projects.add { path, name }` request; the daemon client
-//! delivers it and [`settle_add`] adopts the daemon id or
-//! removes the card naming the failure. Group creates stay
-//! recorded only: v1 needs `projects.scan_repos` members
-//! from the repo checklist, not ported yet. Menus, the
-//! create dialog, and the search palette live in `overlay`.
+//! Repository create appends an optimistic card and queues
+//! the `projects.add { path, name }` request for poll; group
+//! create opens the v1 checklist sheet (`dialogs/
+//! GroupProject.tsx` + `groups/Checklist.tsx`): the sheet
+//! sends `projects.scan_repos { path }`, nothing ticked, and
+//! `Add group` (enabled at 2+ members) appends the optimistic
+//! card and sends `projects.add { path, name, kind: "group",
+//! members }`. Both settles fold through [`settle_add`]:
+//! success adopts the daemon id (and closes the sheet),
+//! failure removes the card and names the error in the sheet
+//! (group) or under the section header (repository). Menus,
+//! the create dialog, the sheet, and the search palette live
+//! in `overlay`.
 
 mod overlay;
 
@@ -43,12 +49,94 @@ pub enum Menu {
     Add,
 }
 
-/// Daemon-shaped create request (`projects.add` params).
+/// Daemon-shaped create request. `scan` runs
+/// `projects.scan_repos { path }` for the checklist sheet;
+/// otherwise `projects.add { path, name }`, plus
+/// `kind: "group"` and `members` when `group`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddRequest {
     pub path: String,
     pub name: String,
     pub group: bool,
+    /// Member paths relative to `path` (`.` = the folder
+    /// itself), daemon order; group adds only.
+    pub members: Vec<String>,
+    pub scan: bool,
+}
+
+/// One repository the scan found (v1 `RepoCandidate`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// Relative to the group folder; `.` for itself.
+    pub path: String,
+    pub name: String,
+    /// Current branch, or the short SHA when detached.
+    pub branch: Option<String>,
+    pub detached: bool,
+    /// A submodule of this candidate path: listed dimmed,
+    /// not selectable (v1 `isSelectable`).
+    pub submodule_of: Option<String>,
+    /// Came from "Add folder…" rather than the scan.
+    pub added: bool,
+}
+
+impl Candidate {
+    pub fn selectable(&self) -> bool {
+        self.submodule_of.is_none()
+    }
+}
+
+/// A settled `projects.scan_repos` (v1
+/// `ProjectsScanReposResult`, fields the sheet paints).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scan {
+    pub path: String,
+    /// Folder name, the default project name.
+    pub name: String,
+    /// `.` first, then by path (daemon order).
+    pub candidates: Vec<Candidate>,
+    /// Set when the folder is already a project.
+    pub existing_project_id: Option<String>,
+}
+
+/// What a settled [`AddRequest`] carries back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// `projects.add` answered: the daemon project id.
+    Added(String),
+    /// `projects.scan_repos` answered for the sheet.
+    Scanned(Box<Scan>),
+}
+
+/// The v1 "New group project" checklist sheet state.
+#[derive(Debug)]
+pub struct Sheet {
+    pub path: String,
+    pub name: TextEdit,
+    pub scan: Option<Scan>,
+    /// Ticked member paths, daemon order; starts empty —
+    /// nothing is ticked until the user ticks it.
+    pub selected: Vec<String>,
+    pub loading: bool,
+    /// Scan/add failure line, painted in the sheet (v1
+    /// `error`); toggling a row clears it.
+    pub error: Option<String>,
+    /// `projects.add` is out: "Adding…", cancel/add disabled,
+    /// the sheet stays until the project exists.
+    pub busy: bool,
+}
+
+impl Sheet {
+    /// v1 `canAdd`: scanned, 2+ members, not already a
+    /// project, named, not busy.
+    pub fn can_add(&self) -> bool {
+        self.scan
+            .as_ref()
+            .is_some_and(|scan| scan.existing_project_id.is_none())
+            && selection_error(&self.selected).is_none()
+            && !self.busy
+            && !self.name.text.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -67,9 +155,12 @@ pub struct Ui {
     pub search_open: bool,
     pub query: TextEdit,
     pub create: Option<Create>,
-    /// Queued `projects.add` requests; poll drains the
-    /// repository ones to the daemon client when one exists
-    /// (group ones stay recorded, checklist owed).
+    /// The group checklist sheet, over the create dialog.
+    pub sheet: Option<Sheet>,
+    /// Queued repository `projects.add` requests; poll
+    /// drains them to the daemon client when one exists.
+    /// Group scan/add send directly from the sheet (v1
+    /// throws "Not connected" instead of queueing).
     pub pending_adds: Vec<AddRequest>,
     /// Last failed add, painted under the section header
     /// until the next create attempt.
@@ -127,9 +218,79 @@ pub fn derive_name(path: &str) -> String {
         .to_owned()
 }
 
-/// Commits the create dialog: appends the empty project card
-/// and records the daemon-shaped request. Empty path is a
-/// no-op (the Add button paints disabled in that state).
+/// Members in the daemon's order: `.` first, then by path;
+/// duplicates dropped (v1 `orderMemberPaths`).
+pub fn order_members(paths: &[String]) -> Vec<String> {
+    let mut ordered: Vec<String> = Vec::new();
+    for path in paths {
+        if !ordered.contains(path) {
+            ordered.push(path.clone());
+        }
+    }
+    ordered.sort_by(|a, b| match (a == ".", b == ".") {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.cmp(b),
+    });
+    ordered
+}
+
+/// Why the selection can't be a group yet (v1
+/// `memberSelectionError`; `.` counts as a member).
+pub fn selection_error(selected: &[String]) -> Option<String> {
+    match order_members(selected).len() {
+        0 => Some("Select at least 2 repositories.".to_owned()),
+        1 => Some("Select 1 more repository.".to_owned()),
+        _ => None,
+    }
+}
+
+/// The helper line above the sheet buttons (v1
+/// `memberSelectionHelper`).
+pub fn selection_helper(selected: &[String]) -> String {
+    if let Some(error) = selection_error(selected) {
+        return error;
+    }
+    let count = order_members(selected).len();
+    if selected.iter().any(|path| path == ".") {
+        format!(
+            "{count} repositories, including the group folder. \
+             Koko leaves the other repositories\u{2019} folders out of its snapshots."
+        )
+    } else {
+        format!("{count} repositories. Each keeps its own branches, commits and pull requests.")
+    }
+}
+
+/// Sends one scan/add request straight to the daemon client
+/// (the sheet's calls, like v1's `client.call`); the settle
+/// returns as `daemon::Event::ProjectAdded`. No client or a
+/// stopped one is a named error, never a silent queue.
+fn send(s: &mut State, request: &AddRequest) -> Result<(), String> {
+    let Some(client) = &s.client else {
+        return Err("Not connected to kokod.".to_owned());
+    };
+    if client
+        .commands
+        .send(crate::daemon::Command::AddProject(Box::new(
+            request.clone(),
+        )))
+        .is_err()
+    {
+        s.client = None;
+        s.conn = crate::daemon::Conn::Unavailable {
+            reason: "daemon client stopped".to_owned(),
+        };
+        return Err("daemon client stopped".to_owned());
+    }
+    Ok(())
+}
+
+/// Commits the create dialog. Repository: appends the empty
+/// project card and queues the daemon-shaped request for
+/// poll. Group: opens the checklist sheet and scans the
+/// folder. Empty path is a no-op (the button paints
+/// disabled in that state).
 pub fn submit_create(s: &mut State) {
     let Some(create) = &s.projects_ui.create else {
         return;
@@ -149,6 +310,31 @@ pub fn submit_create(s: &mut State) {
     }
     let group = create.group;
     s.projects_ui.add_error = None;
+    s.projects_ui.create = None;
+    if group {
+        let mut sheet = Sheet {
+            path: path.clone(),
+            name: TextEdit::new(name.clone()),
+            scan: None,
+            selected: Vec::new(),
+            loading: true,
+            error: None,
+            busy: false,
+        };
+        let request = AddRequest {
+            path,
+            name,
+            group: true,
+            members: Vec::new(),
+            scan: true,
+        };
+        if let Err(reason) = send(s, &request) {
+            sheet.loading = false;
+            sheet.error = Some(format!("Couldn\u{2019}t look for repositories: {reason}"));
+        }
+        s.projects_ui.sheet = Some(sheet);
+        return;
+    }
     s.projects.push(crate::Project {
         // Optimistic card; settle_add adopts the daemon id.
         id: String::new(),
@@ -158,22 +344,119 @@ pub fn submit_create(s: &mut State) {
         collapsed: false,
         group,
     });
-    s.projects_ui
-        .pending_adds
-        .push(AddRequest { path, name, group });
-    s.projects_ui.create = None;
+    s.projects_ui.pending_adds.push(AddRequest {
+        path,
+        name,
+        group,
+        members: Vec::new(),
+        scan: false,
+    });
     s.projects_ui.view = View::Projects;
     s.projects_ui.hide_empty = false;
 }
 
-/// Folds a settled `projects.add`: success adopts the
-/// daemon id into the optimistic card (the lists refresh
-/// then owns it); failure removes that card and names the
-/// error — a project the daemon refused never lingers as
-/// if added.
-pub fn settle_add(s: &mut State, request: &AddRequest, result: Result<String, String>) {
+/// Ticks or unticks one candidate row (v1 `toggled`):
+/// submodules never tick, the selection keeps daemon order,
+/// and any sheet error clears.
+pub fn toggle_candidate(s: &mut State, path: &str) {
+    let Some(sheet) = &mut s.projects_ui.sheet else {
+        return;
+    };
+    let selectable = sheet.scan.as_ref().is_some_and(|scan| {
+        scan.candidates
+            .iter()
+            .any(|c| c.path == path && c.selectable())
+    });
+    if !selectable || sheet.busy {
+        return;
+    }
+    if sheet.selected.iter().any(|p| p == path) {
+        sheet.selected.retain(|p| p != path);
+    } else {
+        sheet.selected.push(path.to_owned());
+        sheet.selected = order_members(&sheet.selected);
+    }
+    sheet.error = None;
+}
+
+/// "Add group": appends the optimistic card and sends
+/// `projects.add { kind: "group", members }`; the sheet
+/// stays busy until the settle (v1 `submit`).
+pub fn submit_sheet(s: &mut State) {
+    let Some(sheet) = &s.projects_ui.sheet else {
+        return;
+    };
+    if !sheet.can_add() {
+        return;
+    }
+    let request = AddRequest {
+        path: sheet
+            .scan
+            .as_ref()
+            .map_or_else(|| sheet.path.clone(), |scan| scan.path.clone()),
+        name: sheet.name.text.trim().to_owned(),
+        group: true,
+        members: order_members(&sheet.selected),
+        scan: false,
+    };
+    s.projects_ui.add_error = None;
+    s.projects.push(crate::Project {
+        // Optimistic card; settle_add adopts the daemon id.
+        id: String::new(),
+        name: request.name.clone(),
+        threads: Vec::new(),
+        archived: false,
+        collapsed: false,
+        group: true,
+    });
+    s.projects_ui.view = View::Projects;
+    s.projects_ui.hide_empty = false;
+    if let Some(sheet) = &mut s.projects_ui.sheet {
+        sheet.busy = true;
+        sheet.error = None;
+    }
+    if let Err(reason) = send(s, &request) {
+        settle_add(s, &request, Err(reason));
+    }
+}
+
+/// Folds a settled scan/add. Scan: the sheet takes the
+/// candidates (and the default name, unless edited) or
+/// names the failure. Add: success adopts the daemon id
+/// into the optimistic card (the lists refresh then owns
+/// it) and closes the sheet; failure removes that card and
+/// names the error — a project the daemon refused never
+/// lingers as if added.
+pub fn settle_add(s: &mut State, request: &AddRequest, result: Result<Outcome, String>) {
+    if request.scan {
+        if let Some(sheet) = &mut s.projects_ui.sheet
+            && sheet.path == request.path
+        {
+            sheet.loading = false;
+            match result {
+                Ok(Outcome::Scanned(scan)) => {
+                    // The scan's default name lands unless the
+                    // user already typed their own (v1
+                    // `nameEdited`).
+                    let untouched = sheet.name.text.trim() == derive_name(&request.path)
+                        || sheet.name.text.trim().is_empty();
+                    if untouched && !scan.name.is_empty() {
+                        sheet.name = TextEdit::new(scan.name.clone());
+                    }
+                    sheet.path = scan.path.clone();
+                    sheet.scan = Some(*scan);
+                    sheet.error = None;
+                }
+                Ok(Outcome::Added(_)) => {}
+                Err(reason) => {
+                    sheet.error = Some(format!("Couldn\u{2019}t look for repositories: {reason}"));
+                }
+            }
+        }
+        return;
+    }
     match result {
-        Ok(id) => {
+        Ok(Outcome::Added(id)) => {
             if let Some(p) = s
                 .projects
                 .iter_mut()
@@ -182,12 +465,23 @@ pub fn settle_add(s: &mut State, request: &AddRequest, result: Result<String, St
                 p.id = id;
             }
             s.projects_ui.add_error = None;
+            if request.group {
+                s.projects_ui.sheet = None;
+            }
         }
+        Ok(Outcome::Scanned(_)) => {}
         Err(reason) => {
             s.projects.retain(|p| {
                 !(p.id.is_empty() && p.name == request.name && p.group == request.group)
             });
-            s.projects_ui.add_error = Some(format!("Add project failed: {reason}"));
+            if request.group
+                && let Some(sheet) = &mut s.projects_ui.sheet
+            {
+                sheet.busy = false;
+                sheet.error = Some(format!("Couldn\u{2019}t create the group: {reason}"));
+            } else {
+                s.projects_ui.add_error = Some(format!("Add project failed: {reason}"));
+            }
         }
     }
 }
@@ -417,26 +711,28 @@ mod tests {
     fn submit_create_appends_and_records_daemon_shape() {
         let mut s = State::default();
         s.projects_ui.create = Some(Create {
-            group: true,
+            group: false,
             path: TextEdit::new("/home/grope/repos/"),
             name: TextEdit::default(),
         });
         submit_create(&mut s);
         assert_eq!(s.projects.len(), 4);
         assert_eq!(s.projects[3].name, "repos");
-        assert!(s.projects[3].group);
+        assert!(!s.projects[3].group);
         assert_eq!(
             s.projects_ui.pending_adds,
             vec![AddRequest {
                 path: "/home/grope/repos/".to_owned(),
                 name: "repos".to_owned(),
-                group: true,
+                group: false,
+                members: Vec::new(),
+                scan: false,
             }]
         );
         assert!(s.projects_ui.create.is_none());
         // Settle success adopts the daemon id.
         let req = s.projects_ui.pending_adds[0].clone();
-        settle_add(&mut s, &req, Ok("p-repos".to_owned()));
+        settle_add(&mut s, &req, Ok(Outcome::Added("p-repos".to_owned())));
         assert_eq!(s.projects[3].id, "p-repos");
         assert!(s.projects_ui.add_error.is_none());
         // Settle failure removes the optimistic card, named.
@@ -458,5 +754,214 @@ mod tests {
         s.projects_ui.create = Some(Create::default());
         submit_create(&mut s);
         assert_eq!(s.projects.len(), 4);
+    }
+
+    #[test]
+    fn member_order_and_selection_copy_match_v1() {
+        assert_eq!(
+            order_members(&["web".into(), ".".into(), "api".into(), "web".into()]),
+            [".", "api", "web"]
+        );
+        assert_eq!(
+            selection_error(&[]).as_deref(),
+            Some("Select at least 2 repositories.")
+        );
+        assert_eq!(
+            selection_error(&["api".into()]).as_deref(),
+            Some("Select 1 more repository.")
+        );
+        assert_eq!(
+            selection_helper(&["api".into(), "web".into()]),
+            "2 repositories. Each keeps its own branches, commits and pull requests."
+        );
+        assert!(selection_helper(&[".".into(), "api".into()]).contains("including the group"));
+    }
+
+    fn candidate(path: &str, submodule_of: Option<&str>) -> Candidate {
+        Candidate {
+            path: path.to_owned(),
+            name: derive_name(path),
+            branch: Some("main".to_owned()),
+            detached: false,
+            submodule_of: submodule_of.map(str::to_owned),
+            added: false,
+        }
+    }
+
+    /// Frame test, fake daemon handle: group create sends
+    /// the scan, the settle paints the checklist, ticking
+    /// two rows enables Add group, submit appends the
+    /// optimistic card and sends kind=group members, the
+    /// error settle removes the card naming the failure in
+    /// the sheet, and a retry settle adopts the id and
+    /// closes the sheet.
+    #[test]
+    fn group_sheet_scan_pick_add_and_error_settle_frames() {
+        use rune::{Env, Runtime};
+        use std::sync::mpsc::channel;
+
+        let (events_tx, events_rx) = channel();
+        let (commands_tx, commands_rx) = channel();
+        let state = State {
+            client: Some(crate::daemon::Handle {
+                events: events_rx,
+                commands: commands_tx,
+            }),
+            ..State::default()
+        };
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 820.0), env);
+        let mut tick = 0.0;
+        let mut click = |rt: &mut Runtime<State>, key: &str| {
+            tick += 0.5;
+            let (x, y) = rt.find(key).expect("click target present");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(tick);
+        };
+        rt.frame(0.0);
+        click(&mut rt, "add-project");
+        click(&mut rt, "add-group");
+        assert!(rt.find("create-project-dialog").is_some());
+        if let Some(create) = &mut rt.state.projects_ui.create {
+            create.path = TextEdit::new("/home/grope/acme");
+        }
+        rt.frame(50.0);
+        click(&mut rt, "create-submit");
+        // Sheet opens scanning; the scan request went out.
+        assert!(rt.find("group-sheet").is_some());
+        assert!(rt.find("group-checklist-loading").is_some());
+        let sent = commands_rx.try_recv().expect("scan command sent");
+        let crate::daemon::Command::AddProject(scan_req) = sent else {
+            unreachable!("expected AddProject scan command");
+        };
+        assert!(scan_req.scan && scan_req.group);
+        assert_eq!(scan_req.path, "/home/grope/acme");
+        // Scan settle: candidates paint, nothing ticked,
+        // submodule row present but never ticks.
+        settle_add(
+            &mut rt.state,
+            &scan_req,
+            Ok(Outcome::Scanned(Box::new(Scan {
+                path: "/home/grope/acme".to_owned(),
+                name: "acme".to_owned(),
+                candidates: vec![
+                    candidate(".", None),
+                    candidate("api", None),
+                    candidate("api/vendor", Some("api")),
+                    candidate("web", None),
+                ],
+                existing_project_id: None,
+            }))),
+        );
+        // Direct settle mutation doesn't mark the view
+        // dirty; a no-op press on the disabled Add group
+        // rebuilds the frame with the candidates.
+        click(&mut rt, "group-add");
+        assert!(rt.find("group-candidate-api").is_some());
+        assert!(rt.find("group-candidate-web").is_some());
+        click(&mut rt, "group-candidate-api/vendor");
+        assert!(
+            rt.state
+                .projects_ui
+                .sheet
+                .as_ref()
+                .is_some_and(|sh| sh.selected.is_empty())
+        );
+        // One tick: still can't add. Two ticks: can.
+        click(&mut rt, "group-candidate-web");
+        assert!(
+            !rt.state
+                .projects_ui
+                .sheet
+                .as_ref()
+                .is_some_and(Sheet::can_add)
+        );
+        click(&mut rt, "group-candidate-api");
+        assert!(
+            rt.state
+                .projects_ui
+                .sheet
+                .as_ref()
+                .is_some_and(Sheet::can_add)
+        );
+        assert_eq!(
+            rt.state
+                .projects_ui
+                .sheet
+                .as_ref()
+                .map(|sh| sh.selected.clone()),
+            Some(vec!["api".to_owned(), "web".to_owned()]),
+            "daemon member order"
+        );
+        // Add: optimistic group card + kind=group request.
+        click(&mut rt, "group-add");
+        assert_eq!(rt.state.projects.len(), 4);
+        assert_eq!(rt.state.projects[3].name, "acme");
+        assert!(rt.state.projects[3].group);
+        assert!(
+            rt.state
+                .projects_ui
+                .sheet
+                .as_ref()
+                .is_some_and(|sh| sh.busy)
+        );
+        let sent = commands_rx.try_recv().expect("add command sent");
+        let crate::daemon::Command::AddProject(add_req) = sent else {
+            unreachable!("expected AddProject add command");
+        };
+        assert!(!add_req.scan && add_req.group);
+        assert_eq!(add_req.members, ["api", "web"]);
+        // Error settle: card removed, failure named in sheet.
+        settle_add(
+            &mut rt.state,
+            &add_req,
+            Err("api is not a git repository".to_owned()),
+        );
+        assert_eq!(rt.state.projects.len(), 3);
+        let sheet = rt.state.projects_ui.sheet.as_ref().expect("sheet stays");
+        assert!(!sheet.busy);
+        assert_eq!(
+            sheet.error.as_deref(),
+            Some("Couldn\u{2019}t create the group: api is not a git repository")
+        );
+        // Retry settle success: id adopted, sheet closes.
+        click(&mut rt, "group-add");
+        let sent = commands_rx.try_recv().expect("retry command sent");
+        let crate::daemon::Command::AddProject(retry_req) = sent else {
+            unreachable!("expected AddProject retry command");
+        };
+        settle_add(
+            &mut rt.state,
+            &retry_req,
+            Ok(Outcome::Added("p-acme".to_owned())),
+        );
+        assert_eq!(rt.state.projects.len(), 4);
+        assert_eq!(rt.state.projects[3].id, "p-acme");
+        assert!(rt.state.projects_ui.sheet.is_none());
+        drop(events_tx);
+    }
+
+    /// Scan failure settles named in the sheet; no client
+    /// names the disconnect instead of queueing silently.
+    #[test]
+    fn group_scan_error_settles_named() {
+        let mut s = State::default();
+        s.projects_ui.create = Some(Create {
+            group: true,
+            path: TextEdit::new("/home/grope/acme"),
+            name: TextEdit::default(),
+        });
+        submit_create(&mut s);
+        let sheet = s.projects_ui.sheet.as_ref().expect("sheet opens");
+        assert!(!sheet.loading);
+        assert_eq!(
+            sheet.error.as_deref(),
+            Some("Couldn\u{2019}t look for repositories: Not connected to kokod.")
+        );
+        assert_eq!(s.projects.len(), 3, "no optimistic card before members");
     }
 }
