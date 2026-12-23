@@ -257,7 +257,8 @@ jobs:
           if ($c.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\check-upgrade.err" | Write-Host; throw "upgrade check-bundle exit $($c.ExitCode)" }
           $text = Get-Content $out -Raw
           if ($text -notmatch 'check-bundle ok') { throw "upgrade: no ok line" }
-          if ($text -notmatch 'kokod_pin=8e4c057') { throw "upgrade: unexpected kokod pin" }
+          if ($text -notmatch 'kokod_pin=[0-9a-f]{40}') { throw "upgrade: no kokod pin reported" }
+          if ($text -match 'kokod_pin=b482d8f') { throw "upgrade: still on old kokod pin" }
           $tokenAfter = (Get-Content "$data\daemon.token" -Raw).Trim()
           if ($tokenAfter -ne $tokenBefore) { throw "upgrade: daemon token changed (identity lost)" }
           $filesAfter = @(Get-ChildItem $data -File | Select-Object -ExpandProperty Name)

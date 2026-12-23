@@ -41,12 +41,12 @@ by the settings-041 lane, not a lime-token problem.
 
 - kokod upgrade path: previous shipped kokod
   (`b482d8f`, v0.3.2) seeds a real KokoRune data dir,
-  then the new build (`8e4c057` pin) opens the same dir
+  then the new build (bundled pin, since moved past `8e4c057`) opens the same dir
   via `--check-bundle`; asserts health, pin, daemon
   token preserved (device identity), no data file lost.
 - Installer: silent install, reinstall-over itself (the
   newer-build device path), installed `--check-bundle`,
   silent uninstall removes both exes.
 - Still honest: unsigned (SmartScreen may warn), no
-  Grope device test yet, bundled pin is 8e4c057 while
+  Grope device test yet, bundled pin moves with v1 while
   v1 main has moved past 12f9ba8 (refs/pin lanes).
