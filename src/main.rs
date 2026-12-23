@@ -273,11 +273,11 @@ glyphs! {
     CHAT = r#"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#;
     KEYBOARD = r#"<rect x="2.5" y="6" width="19" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     SHIELD = r#"<path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m9 11.5 2.2 2.2L15.5 9.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    ARROW_L = r#"<path d="M9 5 4.5 10 9 15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 10h9a5.5 5.5 0 0 1 0 11h-2.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
+    ARROW_L = r#"<path d="M19.5 12h-15M10 5.5 4.5 12l5.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_R = r#"<path d="M4 12h15.5M14 5.5l6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    PANEL_R = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/><circle cx="17.8" cy="9" r="1" fill="none"/><circle cx="17.8" cy="13" r="1" fill="none"/>"##;
+    PANEL_R = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4v16" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
     SPLIT_PLUS = r#"<rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8.5v7M8.5 12h7" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
-    WINDOW = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/><circle cx="17.8" cy="9" r="1" fill="none"/><circle cx="17.8" cy="13" r="1" fill="none"/>"##;
+    WINDOW = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4v16" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
     STAR_O = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     BOLT = r#"<path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     SPARKLE = r#"<path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M19 16.5l.8 2.2 2.2.8-2.2.8L19 22.5l-.8-2.2-2.2-.8 2.2-.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>"#;
@@ -2066,20 +2066,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .label("Go back")
                 .on_press(|s: &mut State| rest::go_back(s)),
         )
-        .child(
-            el().key("tb-forward")
-                .size(28.0, 28.0)
-                .radius(7.0)
-                .center()
-                .hover(t.wash(0.037))
-                .child(
-                    el().size(17.0, 17.0)
-                        .radius(9.0)
-                        .center()
-                        .fill(t.pack(0x00B0_CDE0))
-                        .child(icon(&ARROW_R, 11.0).color(Color::WHITE)),
-                ),
-        );
+        .child(chrome_button("tb-forward", &ARROW_R, t, t.dim(0.45)));
     let divider = el()
         .key("titlebar-divider")
         .size(1.0, 20.0)
@@ -2105,7 +2092,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
         )
         .child(chrome_button("tb-more", &DOTS, t, t.pack(0x00F8_CC60)))
         .child(
-            chrome_button("tb-dock", &SPLIT_PLUS, t, t.pack(0x007B_D39C))
+            chrome_button("tb-dock", &PANEL_R, t, t.dim(0.72))
                 .role("button")
                 .label("Toggle right sidebar")
                 .on_press(|s: &mut State| s.dock.toggle()),
