@@ -181,6 +181,54 @@ refreshed; pane eye-checked v1-like vs ref, remaining
 whole-frame delta is mostly transcript wrap/sidebar
 glyphs outside the pane.
 
+## Wrap + clear-screen marks (feat/terminal-vt-marks)
+
+Exit marks landed feat/delta-49f-rest (OSC 133 C/D stamped
+on the command line, alternate-screen marks ignored); the
+owed remainder was wrapped-command first-row/reflow and
+cleared-line mark removal. Recorded from v1 `49fe014`
+`terminal/vt.ts` + `vt.test.ts` + `width.ts` via `gh api`
+contents, ported into the line fold (`src/terminal.rs`),
+marks only, no VT emulator:
+
+- Soft-wrap rows at the PTY width (`Line.wrapped`, v1
+  `wrapped`): printing past the last column continues on
+  a continuation row, wide chars (v1 double-width ranges)
+  straddling the edge wrap whole, DECAWM (`CSI ?7h/l`)
+  off overwrites the last cell. `C` walks wrapped rows up
+  so a wrapped command marks its first row, whether `C`
+  lands on the blank output row or on a wrapped partial
+  row; continuation rows never carry the mark. Reflow to
+  a new width rejoins wrapped groups and re-wraps with
+  the mark staying on the first row (v1 resize case
+  10 -> 20 -> 8 mirrored in tests); the pane-size resize
+  of a foreign-sized listed terminal is the caller, the
+  partial (cursor) row is left out as in v1.
+- Erase display/line mark removal (v1 `eraseDisplay` /
+  `eraseLine` / `resetLine`): the fold's screen window is
+  the last `rows - 1` completed lines plus the partial
+  row, history above it. `CSI 2J` (selective `?2J` too)
+  clears the screen rows' text and exit marks, history
+  keeps both; `CSI 3J` drops history only, screen marks
+  stay; `CSI 1J` clears screen rows above the cursor and
+  the cursor row's text, its mark surviving; `CSI 0J`
+  erases from the cursor at the partial's end, a no-op
+  in the fold. `CSI 2K`/`1K` clear the cursor row's text
+  but keep its mark, unlike `2J` — v1's distinction.
+  Erases inside the alternate screen never touch
+  scrollback. A pending command erased by `2J` stamps
+  nothing (v1 keeps the blanked row object, so a finish
+  can stamp a blank/retyped row; the fold drops it).
+  RIS (`ESC c`) now also clears scrollback/marks, v1
+  full reset.
+- Seeded terminal scene unchanged by construction (seed
+  lines under the 69-col wrap, no marks, no erases);
+  local CPU-painter snap Δ8 vs `reference-49fe014`
+  terminal refs 94.00 light / 93.78 dark, the same as
+  the pre-lane worst5 numbers — no regression. Committed
+  `parity/terminal{,-dark}.png` not refreshed (local
+  painter differs from the CI snaps).
+
 ## Owed / leftovers
 
 - Copy/find/latest/explain/fix/select-all surfaces:
@@ -196,7 +244,13 @@ glyphs outside the pane.
   reporting, bracketed paste, focus reporting, synchronized
   output, title/OSC). Not small, not ported: the fold
   strips ANSI, `\r` restarts the partial line, backspace
-  pops, only DECCKM is tracked — full-screen programs
+  pops, and tracks only DECCKM/DECAWM, the alternate
+  screen, OSC 133 marks, soft-wrap rows, and erase
+  display/line within a screen-window approximation
+  (cleared rows collapse instead of staying blank, no
+  cursor addressing, so `0J`/`0K` erase nothing and a
+  redraw after cursor-up repaints as new lines) —
+  full-screen programs
   (vim, TUIs) will not paint faithfully, and escape
   sequences split across output chunks are not carried
   (only split UTF-8 is). Paste bracketing, mouse reporting,

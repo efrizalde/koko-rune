@@ -53,11 +53,18 @@
 //! escapes are stripped, `\r` restarts the partial line,
 //! backspace pops a char. DECCKM (`CSI ?1h/l`, the
 //! application-cursor mode raw arrows encode against), the
-//! alternate screen, and OSC 133 shell marks (v1 fa2733d:
-//! a finished command's exit code stamps its command line,
-//! painted as a quiet check/cross in the left padding) are
-//! tracked. Full-screen programs will not paint faithfully
-//! (owed, docs/terminal-r5.md).
+//! alternate screen, OSC 133 shell marks (v1 fa2733d: a
+//! finished command's exit code stamps its command line,
+//! painted as a quiet check/cross in the left padding),
+//! soft-wrap rows at the PTY width (a wrapped command marks
+//! its first row; reflow to the pane width keeps it there),
+//! and erase-display/line mark removal (`CSI 2J` blanks the
+//! screen rows and their marks, history above the screen
+//! keeps both; `CSI 3J` drops history only; `CSI 2K` clears
+//! the cursor row's text but not its mark, as in v1) are
+//! tracked. There is no cursor addressing or screen/history
+//! split beyond that window, so full-screen programs will
+//! not paint faithfully (owed, docs/terminal-r5.md).
 
 use serde_json::{Value, json};
 
@@ -370,7 +377,10 @@ pub struct Line {
     /// Line text, escapes stripped.
     pub text: String,
     /// Exit code of the command on this line, when marked.
+    /// Only the first row of a wrapped command carries it.
     pub exit_code: Option<i32>,
+    /// Continues the line above (soft wrap, v1 `wrapped`).
+    pub wrapped: bool,
 }
 
 impl From<String> for Line {
@@ -378,6 +388,7 @@ impl From<String> for Line {
         Self {
             text,
             exit_code: None,
+            wrapped: false,
         }
     }
 }
@@ -415,6 +426,9 @@ pub struct Session {
     /// Exit mark stamped on the partial line before it
     /// completed; rides into the completed line.
     pub partial_exit_code: Option<i32>,
+    /// The partial line continues the last completed line
+    /// (soft wrap): its first row is already in `lines`.
+    pub partial_wrapped: bool,
     /// A subscribe ask is out or answered ok: output is
     /// expected. Cleared on refusal/disconnect so the next
     /// list re-asks instead of leaving a silent tab.
@@ -426,6 +440,9 @@ pub struct Session {
     /// Alternate screen active (`CSI ?1049h`): shell marks
     /// inside it are ignored (v1 fa2733d).
     alternate: bool,
+    /// DECAWM (`CSI ?7h/l`, default on): printing past the
+    /// last column wraps instead of overwriting it.
+    wrap_mode: bool,
     /// Command awaiting its OSC 133 finish mark, if any.
     pending_command: Option<PendingCommand>,
     /// Incomplete UTF-8 tail carried across output chunks.
@@ -442,9 +459,11 @@ impl Session {
             lines: Vec::new(),
             partial: String::new(),
             partial_exit_code: None,
+            partial_wrapped: false,
             subscribed: false,
             application_cursor: false,
             alternate: false,
+            wrap_mode: true,
             pending_command: None,
             carry: Vec::new(),
             pending_cr: false,
@@ -509,7 +528,9 @@ impl Session {
         self.lines.push(Line {
             text: std::mem::take(&mut self.partial),
             exit_code: self.partial_exit_code.take(),
+            wrapped: self.partial_wrapped,
         });
+        self.partial_wrapped = false;
         if self.pending_command == Some(PendingCommand::Partial) {
             self.pending_command = Some(PendingCommand::Line(self.lines.len() - 1));
         }
@@ -522,9 +543,169 @@ impl Session {
         }
     }
 
+    /// First row of the wrapped group ending at `at` (v1
+    /// `shellMark` walks `wrapped` rows up to the command's
+    /// first row, the one that carries the exit mark).
+    fn first_row(&self, mut at: usize) -> usize {
+        while at > 0 && self.lines.get(at).is_some_and(|line| line.wrapped) {
+            at -= 1;
+        }
+        at
+    }
+
+    /// Re-splits completed lines at a new PTY width (v1
+    /// reflow): wrapped groups rejoin, then re-wrap, and a
+    /// group's exit mark stays on its first row. The partial
+    /// (cursor) row is left as it stands, as v1 leaves the
+    /// cursor row out of reflow. Pane resize is the caller.
+    fn reflow(&mut self, cols: u16) {
+        let cols = usize::from(cols.max(1));
+        let old = std::mem::take(&mut self.lines);
+        let mut lines: Vec<Line> = Vec::with_capacity(old.len());
+        let mut pending = self.pending_command;
+        let mut at = 0;
+        while at < old.len() {
+            let start = at;
+            let mut text = old[at].text.clone();
+            let mut exit_code = old[at].exit_code;
+            at += 1;
+            while at < old.len() && old[at].wrapped {
+                text.push_str(&old[at].text);
+                exit_code = exit_code.or(old[at].exit_code);
+                at += 1;
+            }
+            if let Some(PendingCommand::Line(pending_at)) = pending
+                && (start..at).contains(&pending_at)
+            {
+                pending = Some(PendingCommand::Line(lines.len()));
+            }
+            for (index, chunk) in wrap_chunks(&text, cols).into_iter().enumerate() {
+                lines.push(Line {
+                    text: chunk,
+                    exit_code: (index == 0).then_some(exit_code).flatten(),
+                    wrapped: index > 0,
+                });
+            }
+        }
+        self.lines = lines;
+        self.pending_command = pending;
+    }
+
+    /// Screen rows are the last `rows - 1` completed lines
+    /// plus the partial (cursor) row: the fold's stand-in
+    /// for v1's screen/history split. Returns how many
+    /// completed lines are history, above the screen.
+    fn history_len(&self) -> usize {
+        let screen = usize::from(self.info.rows.max(1)) - 1;
+        self.lines.len().saturating_sub(screen)
+    }
+
+    /// Drops completed lines `[start, end)`, keeping the
+    /// pending-command index honest: a pending row that is
+    /// erased drops the pending mark with it (v1 keeps the
+    /// blanked row object, so a later finish can stamp a
+    /// blank or retyped row; the fold has no such row).
+    fn drop_lines(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        self.lines.drain(start..end);
+        if let Some(PendingCommand::Line(at)) = self.pending_command {
+            self.pending_command = if at < start {
+                Some(PendingCommand::Line(at))
+            } else if at >= end {
+                Some(PendingCommand::Line(at - (end - start)))
+            } else {
+                None
+            };
+        }
+    }
+
+    /// `CSI J` erase in display (v1 `eraseDisplay`): mode 2
+    /// blanks every screen row and deletes its exit mark
+    /// (`resetLine`), history above the screen keeps text
+    /// and marks; mode 3 drops history only, screen marks
+    /// stay; mode 1 blanks screen rows above the cursor and
+    /// the cursor row's text, whose mark survives
+    /// (`replaceCells`); mode 0 erases from the cursor,
+    /// which the fold holds at the partial's end, so it is
+    /// a no-op here. Inside the alternate screen the erase
+    /// lands on that screen, never on scrollback marks.
+    /// Cleared rows collapse instead of staying blank: the
+    /// fold has no cursor row to hold their place.
+    fn erase_display(&mut self, mode: u32) {
+        if self.alternate {
+            return;
+        }
+        let history = self.history_len();
+        match mode {
+            1 => {
+                let end = self.lines.len();
+                self.drop_lines(history, end);
+                self.partial.clear();
+                self.partial_wrapped = false;
+            }
+            2 => {
+                let end = self.lines.len();
+                self.drop_lines(history, end);
+                self.partial.clear();
+                self.partial_exit_code = None;
+                self.partial_wrapped = false;
+                if self.pending_command == Some(PendingCommand::Partial) {
+                    self.pending_command = None;
+                }
+            }
+            3 => self.drop_lines(0, history),
+            _ => {}
+        }
+    }
+
+    /// `CSI K` erase in line (v1 `eraseLine`): unlike `2J`,
+    /// erasing the cursor row keeps its exit mark in v1, so
+    /// only the text (and, for mode 2, the wrap flag) goes.
+    /// Mode 0 erases from the cursor at the partial's end.
+    fn erase_line(&mut self, mode: u32) {
+        if self.alternate {
+            return;
+        }
+        match mode {
+            1 => self.partial.clear(),
+            2 => {
+                self.partial.clear();
+                self.partial_wrapped = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Prints one char at the PTY width: past the last
+    /// column it soft-wraps onto a continuation row (v1
+    /// `print`), or overwrites the last cell with DECAWM
+    /// off. Zero-width marks join the row as they stand.
+    fn push_char(&mut self, ch: char) {
+        let width = char_width(ch);
+        if width == 0 {
+            self.partial.push(ch);
+            return;
+        }
+        let cols = usize::from(self.info.cols.max(1));
+        let used: usize = self.partial.chars().map(char_width).sum();
+        if used + width > cols {
+            if !self.wrap_mode {
+                self.partial.pop();
+                self.partial.push(ch);
+                return;
+            }
+            self.complete_line();
+            self.partial_wrapped = true;
+        }
+        self.partial.push(ch);
+    }
+
     /// Line fold: ANSI escapes stripped, `\n` completes a
     /// line, `\r` restarts the partial (progress redraws),
-    /// backspace pops, other controls drop.
+    /// backspace pops, other controls drop, printing wraps
+    /// at the PTY width.
     fn push_text(&mut self, text: &str) {
         let mut chars = text.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -546,9 +727,13 @@ impl Session {
                 '\u{8}' => {
                     self.partial.pop();
                 }
-                '\t' => self.partial.push_str("    "),
+                '\t' => {
+                    for _ in 0..4 {
+                        self.push_char(' ');
+                    }
+                }
                 ch if ch.is_control() => {}
-                ch => self.partial.push(ch),
+                ch => self.push_char(ch),
             }
         }
     }
@@ -558,9 +743,11 @@ impl Session {
     /// Skips one escape sequence after ESC: CSI (`[..final`),
     /// OSC (`]..BEL` or `]..ESC\`), or a two-char sequence.
     /// Modes the fold keeps: DECCKM (`CSI ?1h/l`, raw arrows
-    /// encode against it), the alternate screen
-    /// (`CSI ?1049h/l` and kin), and OSC 133 shell marks.
-    /// RIS (`ESC c`) resets them with everything else.
+    /// encode against it), DECAWM (`CSI ?7h/l`), the
+    /// alternate screen (`CSI ?1049h/l` and kin), erase
+    /// display/line (`CSI J`/`K`, mark removal), and OSC 133
+    /// shell marks. RIS (`ESC c`) resets them with
+    /// everything else, scrollback included (v1 full reset).
     fn skip_escape(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
         match chars.next() {
             Some('[') => {
@@ -569,16 +756,31 @@ impl Session {
                     if ('\u{40}'..='\u{7e}').contains(&ch) {
                         if params.starts_with('?') && (ch == 'h' || ch == 'l') {
                             // Private modes may arrive batched
-                            // (`?1;25h`); ?1 and the alternate
-                            // screen modes are tracked.
+                            // (`?1;25h`); ?1, ?7 and the
+                            // alternate screen modes are tracked.
                             for mode in params[1..].split(';') {
                                 match mode {
                                     "1" => self.application_cursor = ch == 'h',
+                                    "7" => self.wrap_mode = ch == 'h',
                                     "47" | "1047" | "1049" => {
                                         self.alternate = ch == 'h';
                                     }
                                     _ => {}
                                 }
+                            }
+                        } else if ch == 'J' || ch == 'K' {
+                            // Erase display/line, selective
+                            // (`?J`/`?K`) included, as in v1.
+                            let mode = params
+                                .trim_start_matches('?')
+                                .split(';')
+                                .next()
+                                .and_then(|first| first.parse::<u32>().ok())
+                                .unwrap_or(0);
+                            if ch == 'J' {
+                                self.erase_display(mode);
+                            } else {
+                                self.erase_line(mode);
                             }
                         }
                         break;
@@ -610,7 +812,12 @@ impl Session {
             Some('c') => {
                 self.application_cursor = false;
                 self.alternate = false;
+                self.wrap_mode = true;
                 self.pending_command = None;
+                self.lines.clear();
+                self.partial.clear();
+                self.partial_exit_code = None;
+                self.partial_wrapped = false;
             }
             _ => {}
         }
@@ -623,10 +830,11 @@ impl Session {
     /// prompt, empty Enter, Ctrl+C at the prompt) marks
     /// nothing, and marks inside the alternate screen are
     /// ignored so a full-screen program cannot stamp the
-    /// scrollback. The line fold has no soft-wrap rows, so
-    /// the command line is the partial line when the mark
-    /// lands before its newline, else the last completed
-    /// line (the blank output row case).
+    /// scrollback. A wrapped command marks its first row:
+    /// `C` on the blank output row walks the wrapped rows
+    /// above it up to the first, and `C` on a wrapped
+    /// partial row does the same, so the mark never lands
+    /// on a continuation row.
     fn shell_mark(&mut self, rest: &str) {
         if self.alternate {
             return;
@@ -638,11 +846,15 @@ impl Session {
         match kind {
             "C" => {
                 self.pending_command = if self.partial.chars().any(|ch| ch != ' ') {
-                    Some(PendingCommand::Partial)
+                    if self.partial_wrapped && !self.lines.is_empty() {
+                        Some(PendingCommand::Line(self.first_row(self.lines.len() - 1)))
+                    } else {
+                        Some(PendingCommand::Partial)
+                    }
                 } else if self.lines.is_empty() {
                     None
                 } else {
-                    Some(PendingCommand::Line(self.lines.len() - 1))
+                    Some(PendingCommand::Line(self.first_row(self.lines.len() - 1)))
                 };
             }
             "D" => {
@@ -671,6 +883,73 @@ impl Session {
             _ => {}
         }
     }
+}
+
+/// Cell width of one char (v1 `width.ts`, xterm.js
+/// Unicode 6 table): the double-width ranges verbatim, the
+/// common zero-width combining ranges; everything else is
+/// one cell. Wrap points only; paint is the mono label.
+fn char_width(ch: char) -> usize {
+    let code = ch as u32;
+    if matches!(
+        code,
+        0x300..=0x36f
+            | 0x483..=0x489
+            | 0x591..=0x5c7
+            | 0x610..=0x61a
+            | 0x64b..=0x65f
+            | 0x1160..=0x11ff
+            | 0x1ab0..=0x1aff
+            | 0x1dc0..=0x1dff
+            | 0x200b..=0x200f
+            | 0x20d0..=0x20ff
+            | 0x3099..=0x309a
+            | 0xfe00..=0xfe0f
+            | 0xfe20..=0xfe2f
+    ) {
+        0
+    } else if matches!(
+        code,
+        0x1100..=0x115f
+            | 0x2329..=0x232a
+            | 0x2e80..=0x3029
+            | 0x3030..=0x303e
+            | 0x3040..=0x3098
+            | 0x309b..=0xa4cf
+            | 0xac00..=0xd7a3
+            | 0xf900..=0xfaff
+            | 0xfe10..=0xfe19
+            | 0xfe30..=0xfe6f
+            | 0xff00..=0xff60
+            | 0xffe0..=0xffe6
+            | 0x20000..=0x2fffd
+            | 0x30000..=0x3fffd
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Splits one logical line into soft-wrap rows of at most
+/// `cols` cells; a wide char that would straddle the edge
+/// starts the next row, as in v1 `print`. An empty line is
+/// one empty row.
+fn wrap_chunks(text: &str, cols: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut chunk = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = char_width(ch);
+        if width > 0 && used + width > cols && !chunk.is_empty() {
+            chunks.push(std::mem::take(&mut chunk));
+            used = 0;
+        }
+        chunk.push(ch);
+        used += width;
+    }
+    chunks.push(chunk);
+    chunks
 }
 
 /// Terminal pane state, owned by `crate::rest::Rest`.
@@ -727,9 +1006,11 @@ impl Terminals {
             lines: lines.into_iter().map(Line::from).collect(),
             partial: String::new(),
             partial_exit_code: None,
+            partial_wrapped: false,
             subscribed: true,
             application_cursor: false,
             alternate: false,
+            wrap_mode: true,
             pending_command: None,
             carry: Vec::new(),
             pending_cr: false,
@@ -1022,6 +1303,7 @@ impl Terminals {
             && !session.info.id.is_empty()
             && (session.info.cols != COLS || session.info.rows != ROWS)
         {
+            session.reflow(COLS);
             session.info.cols = COLS;
             session.info.rows = ROWS;
             self.outbox.push(Out::Resize {
@@ -1184,6 +1466,7 @@ impl Terminals {
                         session.lines.push(Line {
                             text: std::mem::take(&mut session.partial),
                             exit_code: session.partial_exit_code.take(),
+                            wrapped: session.partial_wrapped,
                         });
                     }
                     session.lines.push(Line::from(match exit_code {
@@ -1751,6 +2034,144 @@ mod tests {
         let mut session = Session::new(info("term-1"));
         session.push_bytes(b"$ false\x1b]133;C\x1b\\\x1b]133;D;2\x1b\\\r\n$ ");
         assert_eq!(marked(&session), [("$ false".to_owned(), 2)]);
+    }
+
+    #[test]
+    fn wrapped_command_marks_first_row_through_reflow() {
+        // v1 vt.test.ts "a wrapped command marks its first
+        // row and keeps it through reflow", VT(10, 6) then
+        // resize 20 then 8, line-fold shape.
+        let marked = |session: &Session| {
+            session
+                .lines
+                .iter()
+                .filter_map(|line| line.exit_code.map(|code| (line.text.clone(), code)))
+                .collect::<Vec<_>>()
+        };
+        let mut session = Session::new(Info {
+            cols: 10,
+            rows: 6,
+            ..info("term-1")
+        });
+        session.push_bytes(b"$ echo aaaa bbbb\r\n\x1b]133;C\x07aaaa bbbb\r\n\x1b]133;D;2\x07$ ");
+        assert_eq!(marked(&session), [("$ echo aaa".to_owned(), 2)]);
+        let rows: Vec<(&str, bool)> = session
+            .lines
+            .iter()
+            .map(|line| (line.text.as_str(), line.wrapped))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("$ echo aaa", false),
+                ("a bbbb", true),
+                ("aaaa bbbb", false)
+            ]
+        );
+        session.reflow(20);
+        assert_eq!(marked(&session), [("$ echo aaaa bbbb".to_owned(), 2)]);
+        session.reflow(8);
+        assert_eq!(marked(&session), [("$ echo a".to_owned(), 2)]);
+        // Mark before the newline on a wrapped partial row
+        // stamps the first row, never the continuation.
+        let mut session = Session::new(Info {
+            cols: 10,
+            rows: 6,
+            ..info("term-1")
+        });
+        session.push_bytes(b"$ echo aaaa bbbb\x1b]133;C\x07\x1b]133;D;1\x07\r\n$ ");
+        assert_eq!(marked(&session), [("$ echo aaa".to_owned(), 1)]);
+        // DECAWM off overwrites the last cell instead of
+        // wrapping; a wide char straddling the edge wraps.
+        let mut session = Session::new(Info {
+            cols: 4,
+            rows: 6,
+            ..info("term-1")
+        });
+        session.push_bytes("\x1b[?7labcdef\r\n\x1b[?7hab\u{754c}e\r\nabc\u{754c}\r\n".as_bytes());
+        let rows: Vec<(&str, bool)> = session
+            .lines
+            .iter()
+            .map(|line| (line.text.as_str(), line.wrapped))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("abcf", false),
+                ("ab\u{754c}", false),
+                ("e", true),
+                ("abc", false),
+                ("\u{754c}", true)
+            ]
+        );
+    }
+
+    #[test]
+    fn cleared_screen_loses_marks_history_keeps_them() {
+        // v1 vt.test.ts "a cleared line loses its mark",
+        // VT(40, 4): 2J blanks the screen rows. The fold
+        // collapses them; history above the screen is v1's
+        // untouched scrollback.
+        let marked = |session: &Session| {
+            session
+                .lines
+                .iter()
+                .filter_map(|line| line.exit_code.map(|code| (line.text.clone(), code)))
+                .collect::<Vec<_>>()
+        };
+        let mut session = Session::new(Info {
+            cols: 40,
+            rows: 4,
+            ..info("term-1")
+        });
+        session.push_bytes(b"$ old\r\noutput\r\n$ ");
+        assert!(marked(&session).is_empty());
+        session.push_bytes(b"true\r\n\x1b]133;C\x07\x1b]133;D;0\x07$ ");
+        assert_eq!(marked(&session), [("$ true".to_owned(), 0)]);
+        session.push_bytes(b"\x1b[2J\x1b[H$ ");
+        assert!(marked(&session).is_empty());
+        assert!(session.lines.is_empty());
+        assert_eq!(session.partial, "$ ");
+        // Screen/history split: with more rows than the
+        // screen holds, 2J clears only the screen window;
+        // the older mark in history survives, 3J then drops
+        // history and keeps the screen mark.
+        let mut session = Session::new(Info {
+            cols: 40,
+            rows: 4,
+            ..info("term-1")
+        });
+        session.push_bytes(
+            b"$ old\r\n\x1b]133;C\x07\x1b]133;D;0\x07a\r\nb\r\nc\r\n$ new\r\n\x1b]133;C\x07\x1b]133;D;1\x07$ ",
+        );
+        assert_eq!(
+            marked(&session),
+            [("$ old".to_owned(), 0), ("$ new".to_owned(), 1)]
+        );
+        session.push_bytes(b"\x1b[2J\x1b[H$ ");
+        assert_eq!(marked(&session), [("$ old".to_owned(), 0)]);
+        session.push_bytes(b"x\r\ny\r\nz\r\n$ true\r\n\x1b]133;C\x07\x1b]133;D;0\x07$ \x1b[3J");
+        assert_eq!(marked(&session), [("$ true".to_owned(), 0)]);
+        // 2J inside the alternate screen never touches
+        // scrollback; 2K clears the cursor row's text but,
+        // unlike 2J, keeps its mark (v1 eraseLine).
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(
+            b"$ make\r\n\x1b]133;C\x07\x1b]133;D;0\x07$ \x1b[?1049h\x1b[2Jeditor\x1b[?1049l",
+        );
+        assert_eq!(marked(&session), [("$ make".to_owned(), 0)]);
+        let mut session = Session::new(info("term-1"));
+        session.push_bytes(b"$ true\x1b]133;C\x07\x1b]133;D;0\x07\x1b[2K$ \r\n");
+        assert_eq!(marked(&session), [("$ ".to_owned(), 0)]);
+        // A pending command erased by 2J stamps nothing
+        // when its finish arrives after the clear.
+        let mut session = Session::new(Info {
+            cols: 40,
+            rows: 4,
+            ..info("term-1")
+        });
+        session.push_bytes(b"$ make\r\n\x1b]133;C\x07\x1b[2J\x1b[H\x1b]133;D;0\x07$ ");
+        assert!(marked(&session).is_empty());
     }
 
     #[test]
