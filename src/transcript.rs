@@ -41,19 +41,11 @@ static FORK: Icon = glyph(
     "fork",
     r#"<circle cx="6" cy="5" r="3" fill="currentColor"/><circle cx="18" cy="5" r="3" fill="currentColor"/><circle cx="12" cy="19" r="3" fill="currentColor"/><path d="M6 7.6v2.9a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7.6M12 12.5v3.9" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
 );
-static RETRY: Icon = glyph(
-    "retry",
-    r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4.4h-4.4" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
-);
 // Last-turn-only regenerate (rich-bottom footer 4 carries a
 // sixth icon; earlier footers carry five).
 static REGEN: Icon = glyph(
     "regen",
     r#"<path d="M20.5 12a8.5 8.5 0 0 1-14.9 5.7M3.5 12a8.5 8.5 0 0 1 14.9-5.7M18.6 2.8v3.9h-3.9M5.4 21.2v-3.9h3.9" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
-);
-static BOOKMARK: Icon = glyph(
-    "bookmark",
-    r#"<path d="M5 3.5h14V21l-7-4.6L5 21Z" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
 static WRENCH: Icon = glyph(
     "wrench",
