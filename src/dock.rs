@@ -433,6 +433,11 @@ pub struct Dock {
     // Live context + daemon state (unused when seeded).
     thread_id: String,
     project_id: String,
+    /// Project folder on this computer (v1 project.path):
+    /// Copy file resolves relative rows against it.
+    project_path: String,
+    /// Editor file-actions menu open (v1 FileViewer menu).
+    file_menu: bool,
     connected: bool,
     pending: Vec<DockFetch>,
     turns: Vec<TurnRow>,
@@ -528,6 +533,8 @@ impl Default for Dock {
             project_name: String::new(),
             thread_id: String::new(),
             project_id: String::new(),
+            project_path: String::new(),
+            file_menu: false,
             connected: false,
             pending: Vec::new(),
             turns: Vec::new(),
@@ -740,6 +747,7 @@ impl Dock {
         thread_id: &str,
         project_id: &str,
         project_name: &str,
+        project_path: &str,
         connected: Link,
     ) -> bool {
         let connected = connected == Link::Online;
@@ -758,6 +766,10 @@ impl Dock {
         }
         if project_name != self.project_name {
             self.project_name = project_name.to_owned();
+            changed = true;
+        }
+        if project_path != self.project_path {
+            self.project_path = project_path.to_owned();
             changed = true;
         }
         if connected && !self.connected {
@@ -788,6 +800,7 @@ impl Dock {
         self.search = Load::Idle;
         self.search_key = None;
         self.file_path.clear();
+        self.file_menu = false;
         self.file = Load::Idle;
         self.buffer = None;
         self.stash.clear();
@@ -3922,14 +3935,35 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
         .grow(1.0)
         .w_full()
         .min_h(0.0)
-        .child(row().h(44.0).items_center().padding(8.0).child(search(
-            "dock-file-search",
-            &dock.file_search,
-            "Search files\u{2026}",
-            28.0,
-            t,
-            |s: &mut State| &mut s.dock.file_search,
-        )))
+        .child({
+            let mut head = row()
+                .h(44.0)
+                .items_center()
+                .gap(8.0)
+                .padding(8.0)
+                .child(search(
+                    "dock-file-search",
+                    &dock.file_search,
+                    "Search files\u{2026}",
+                    28.0,
+                    t,
+                    |s: &mut State| &mut s.dock.file_search,
+                ));
+            // Copy file (v1 Explorer row menu item, a267c76):
+            // the row menu is not ported, so the selected live
+            // file copies from the pane header.
+            if !dock.seeded && !dock.tree_selected.is_empty() {
+                let selected = dock.tree_selected.clone();
+                head = head.child(button(
+                    "dock-file-copy-file",
+                    "Copy file",
+                    t,
+                    ButtonKind::Secondary,
+                    move |s: &mut State| copy_dock_file(s, &selected),
+                ));
+            }
+            head
+        })
         .child(tree.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
@@ -4070,6 +4104,97 @@ fn editor_bar(key: &str, text: &str, t: Tokens, actions: Vec<El>) -> El {
     bar
 }
 
+/// Copy file / path outcome into the notice pill (v1
+/// toast.success / toastProblem, one line here).
+fn copy_notice(s: &mut State, result: Result<String, String>) {
+    s.rest.notice = Some(match result {
+        Ok(line) => line,
+        Err(reason) => reason,
+    });
+}
+
+/// Copy the file itself for a project-relative path (v1
+/// `actOnThreadFile` copy arm, local project root).
+fn copy_dock_file(s: &mut State, relative: &str) {
+    let result = match crate::copy_file::absolute_file(&s.dock.project_path, relative) {
+        Some(absolute) => crate::copy_file::copy_file(&absolute),
+        None => Err("Open the conversation again, then retry.".to_owned()),
+    };
+    copy_notice(s, result);
+}
+
+/// Editor file-actions menu (v1 FileViewer menu subset:
+/// Copy file, Copy relative path, Copy absolute path;
+/// Open/Reveal/Send-to/contents menus are not ported yet,
+/// docs/delta-141-b.md). Paints in flow under the header
+/// while open; seeded scenes keep it closed.
+fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
+    let relative = dock.file_path.clone();
+    let absolute = crate::copy_file::absolute_file(&dock.project_path, &relative);
+    let item = |key: &str, text: &str, enabled: bool, on_press: Box<dyn Fn(&mut State)>| {
+        let mut row_ = row()
+            .key(key.to_owned())
+            .role("button")
+            .label(text.to_owned())
+            .h(28.0)
+            .items_center()
+            .px(8.0)
+            .radius(6.0)
+            .child(label(
+                text,
+                13.0,
+                400.0,
+                if enabled { t.text } else { t.dim(0.45) },
+            ));
+        if enabled {
+            row_ = row_.hover(t.wash(0.05)).on_press(move |s: &mut State| {
+                s.dock.file_menu = false;
+                on_press(s);
+            });
+        }
+        row_
+    };
+    let copy_relative = relative.clone();
+    let menu = col()
+        .key("dock-file-menu")
+        .w(220.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .child(item(
+            "file-action-copy-file",
+            "Copy file",
+            !relative.is_empty(),
+            Box::new(move |s: &mut State| copy_dock_file(s, &relative)),
+        ))
+        .child(item(
+            "file-action-copy-relative",
+            "Copy relative path",
+            !copy_relative.is_empty(),
+            Box::new(move |s: &mut State| {
+                let result = crate::copy_file::write_clipboard_text(&copy_relative)
+                    .map(|()| "Relative path copied.".to_owned());
+                copy_notice(s, result);
+            }),
+        ))
+        .child(item(
+            "file-action-copy-absolute",
+            "Copy absolute path",
+            absolute.is_some(),
+            Box::new(move |s: &mut State| {
+                if let Some(absolute) = &absolute {
+                    let result = crate::copy_file::write_clipboard_text(absolute)
+                        .map(|()| "Absolute path copied.".to_owned());
+                    copy_notice(s, result);
+                }
+            }),
+        ));
+    row().justify_end().pr(4.0).py(4.0).child(menu)
+}
+
 fn editor_pane(dock: &Dock, t: Tokens) -> El {
     let breadcrumb = dock.file_path.replace('/', " \u{203a} ");
     let buffer = dock.buffer.as_ref().filter(|_| !dock.seeded);
@@ -4147,7 +4272,16 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         .grow(1.0)
         .w_full()
         .min_h(0.0)
-        .child(header.child(icon_btn("dock-file-actions", &MORE, t, t.dim(0.68), |_| {})));
+        .child(header.child(icon_btn(
+            "dock-file-actions",
+            &MORE,
+            t,
+            t.dim(0.68),
+            |s: &mut State| s.dock.file_menu = !s.dock.file_menu,
+        )));
+    if dock.file_menu {
+        pane = pane.child(file_actions_menu(dock, t));
+    }
     if dock.seeded {
         let mut code = col().key("dock-file-content").w_full().pt(4.0);
         for (i, line) in WEBHOOK_RS.lines().chain([""]).enumerate() {
@@ -6101,7 +6235,7 @@ mod tests {
 
     fn live_dock() -> Dock {
         let mut dock = Dock::default();
-        dock.set_context("t1", "p1", "Live", Link::Online);
+        dock.set_context("t1", "p1", "Live", "/work/app", Link::Online);
         dock.toggle();
         dock
     }
@@ -6176,7 +6310,7 @@ mod tests {
         let mut dock = live_dock();
         dock.choose(Tab::Notes);
         assert_eq!(dock.take_pending(), vec![DockFetch::Notes]);
-        dock.set_context("t2", "p2", "Other", Link::Online);
+        dock.set_context("t2", "p2", "Other", "/work/other", Link::Online);
         assert_eq!(dock.thread_id, "t2");
         assert_eq!(
             dock.take_pending(),
@@ -6184,11 +6318,11 @@ mod tests {
             "open tab refetched for the new thread"
         );
         // Reconnect refetches; a steady context does not.
-        dock.set_context("t2", "p2", "Other", Link::Offline);
+        dock.set_context("t2", "p2", "Other", "/work/other", Link::Offline);
         assert!(dock.take_pending().is_empty());
-        dock.set_context("t2", "p2", "Other", Link::Online);
+        dock.set_context("t2", "p2", "Other", "/work/other", Link::Online);
         assert_eq!(dock.take_pending(), vec![DockFetch::Notes]);
-        dock.set_context("t2", "p2", "Other", Link::Online);
+        dock.set_context("t2", "p2", "Other", "/work/other", Link::Online);
         assert!(dock.take_pending().is_empty());
     }
 
@@ -6523,7 +6657,7 @@ mod tests {
     #[test]
     fn seeded_dock_never_fetches() {
         let mut dock = Dock::seeded("changes");
-        dock.set_context("t1", "p1", "Live", Link::Online);
+        dock.set_context("t1", "p1", "Live", "/work/app", Link::Online);
         dock.choose(Tab::Notes);
         dock.tick(100.0);
         assert!(dock.take_pending().is_empty());

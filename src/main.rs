@@ -38,6 +38,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod bundle;
+mod copy_file;
 mod daemon;
 mod dock;
 mod dock_rpc;
@@ -51,6 +52,7 @@ mod projects;
 mod pull_follow;
 mod rest;
 mod search_rpc;
+mod sessions;
 mod settings;
 mod terminal;
 mod transcript;
@@ -692,6 +694,80 @@ fn current_thread_id(s: &State) -> String {
         selected_thread_id(s)
     } else {
         s.open_thread.clone()
+    }
+}
+
+/// Answer the front request; a declined question's typed
+/// answer returns to this thread's composer, merged after
+/// the existing draft without duplicating lines, with its
+/// attachments back as chips once (v1 2919c24). When the
+/// composer shows another thread, the draft stays saved
+/// restore-pending for the notice instead.
+fn answer_request(s: &mut State, i: usize) {
+    let Some(ret) = s.settings.answer(i) else {
+        return;
+    };
+    if ret.thread_id.is_empty() || ret.thread_id == current_thread_id(s) {
+        apply_declined_return(s, &ret.lines, &ret.attachments);
+        s.settings.clear_question_draft(&ret.key);
+    } else {
+        s.settings.mark_question_draft_restore_pending(&ret.key);
+    }
+}
+
+/// Restore-pending notice action: same merge as decline.
+fn restore_pending_draft(s: &mut State, key: &str) {
+    let Some(draft) = s
+        .settings
+        .question_drafts
+        .iter()
+        .find(|draft| draft.key == key)
+        .cloned()
+    else {
+        return;
+    };
+    let lines = settings::draft_restore_lines(&draft);
+    let attachments = settings::draft_restore_attachments(&draft);
+    apply_declined_return(s, &lines, &attachments);
+    s.settings.clear_question_draft(key);
+}
+
+fn apply_declined_return(
+    s: &mut State,
+    lines: &[String],
+    attachments: &[settings::QuestionDraftAttachment],
+) {
+    let merged = settings::merge_restore_text(&s.draft.text, lines);
+    if merged != s.draft.text {
+        s.draft = TextEdit::new(&merged);
+    }
+    for item in attachments {
+        if let Some(asset_id) = &item.asset_id {
+            let held = s.attachments.iter().any(|att| {
+                matches!(&att.state, AttachState::Ready { asset_id: held, .. } if held == asset_id)
+            });
+            if held {
+                continue;
+            }
+            let key = s.next_attach_key;
+            s.next_attach_key += 1;
+            let media_type = media_type_for(&item.name).to_owned();
+            s.attachments.push(Attachment {
+                key,
+                name: item.name.clone(),
+                image: item.kind == "image" || media_type.starts_with("image/"),
+                state: AttachState::Ready {
+                    asset_id: asset_id.clone(),
+                    media_type,
+                    size: 0,
+                },
+            });
+        } else if let Some(path) = &item.path {
+            if s.attachments.iter().any(|att| att.name == item.name) {
+                continue;
+            }
+            attach_paths(s, &[std::path::PathBuf::from(path)]);
+        }
     }
 }
 
@@ -1380,6 +1456,8 @@ struct State {
     /// Lane-C features (src/features.rs): /btw cards, goal,
     /// usage page, migrate dialog.
     features: features::Features,
+    /// Resume-session picker (src/sessions.rs).
+    sessions: sessions::Picker,
     /// Open in-window field edit menu (src/edit_menu.rs);
     /// only platforms without a native popup menu fill it.
     edit_menu: Option<edit_menu::OpenMenu>,
@@ -1459,6 +1537,7 @@ impl Default for State {
             settings: settings::Settings::default(),
             rest: rest::Rest::default(),
             features: features::Features::default(),
+            sessions: sessions::Picker::default(),
             edit_menu: None,
             window_focused: true,
         }
@@ -1945,6 +2024,25 @@ impl State {
                     self.pending_catalog_refresh = true;
                 }
                 self.settings.apply_call(&call, result);
+            }
+            daemon::Event::Sessions { call, result } => {
+                let projects: Vec<(String, String)> = self
+                    .projects
+                    .iter()
+                    .map(|project| (project.name.clone(), project.path.clone()))
+                    .collect();
+                if let Some(thread_id) = self.sessions.apply(&call, result, &projects) {
+                    self.record_nav();
+                    self.rest.page = rest::Page::Home;
+                    self.settings.open = false;
+                    self.settings.schedules_open = false;
+                    self.new_chat = false;
+                    if thread_id != self.open_thread {
+                        self.open_thread = thread_id.clone();
+                        self.pending_open = Some(thread_id);
+                        self.transcript.clear();
+                    }
+                }
             }
             daemon::Event::Feature { call, result } => {
                 let mut prefs = self.settings.notify.clone();
@@ -5121,6 +5219,7 @@ fn content(s: &State, t: Tokens) -> El {
                 .mt(18.0),
             )
             .child(el().grow(1.0))
+            .child(settings::requests_view(s, t))
             .child(composer(s, t));
     }
     body
@@ -6487,6 +6586,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Local notification prefs (quiet hours etc.) load
     // live only; seeded scenes keep the defaults.
     s.settings.notify = features::NotifyPrefs::load();
+    s.settings.load_question_drafts();
     s.features.follow.load();
     s.client = Some(daemon::start(waker));
 }
@@ -6498,26 +6598,36 @@ fn setup(s: &mut State, waker: rune::Waker) {
 /// Free chats and the new-chat surface have no project: the
 /// Notes pane reads Global, project panes show their empty
 /// state, thread panes still read by thread id.
-fn dock_context(s: &State) -> (String, String, String) {
+fn dock_context(s: &State) -> (String, String, String, String) {
     if s.new_chat {
-        return (String::new(), String::new(), "Global".into());
+        return (String::new(), String::new(), "Global".into(), String::new());
     }
     let mut index = 0;
     for project in &s.projects {
         for thread in &project.threads {
             if index == s.selected {
-                return (thread.id.clone(), project.id.clone(), project.name.clone());
+                return (
+                    thread.id.clone(),
+                    project.id.clone(),
+                    project.name.clone(),
+                    project.path.clone(),
+                );
             }
             index += 1;
         }
     }
     for thread in &s.recents {
         if index == s.selected {
-            return (thread.id.clone(), String::new(), "Global".into());
+            return (
+                thread.id.clone(),
+                String::new(),
+                "Global".into(),
+                String::new(),
+            );
         }
         index += 1;
     }
-    (String::new(), String::new(), "Global".into())
+    (String::new(), String::new(), "Global".into(), String::new())
 }
 
 #[expect(
@@ -6541,16 +6651,20 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Dock first: context switches and debounced inputs queue
     // fetches even before the client exists (seeded scenes
     // no-op inside the dock).
-    let (thread_id, project_id, project_name) = dock_context(s);
+    let (thread_id, project_id, project_name, project_path) = dock_context(s);
     let connected = if matches!(s.conn, daemon::Conn::Connected) {
         dock::Link::Online
     } else {
         dock::Link::Offline
     };
     let mut changed = clicks_changed;
-    changed |= s
-        .dock
-        .set_context(&thread_id, &project_id, &project_name, connected);
+    changed |= s.dock.set_context(
+        &thread_id,
+        &project_id,
+        &project_name,
+        &project_path,
+        connected,
+    );
     changed |= s.dock.tick(now);
     if s.dock.needs_tick() {
         tx.request_poll();
@@ -6844,6 +6958,51 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             });
         }
         tx.request_poll();
+    }
+    s.settings.sync_request_custom();
+    changed |= s.sessions.tick(now);
+    if s.sessions.search_pending() {
+        // Keep polling so the 180ms search debounce lands.
+        tx.request_poll();
+    }
+    if !s.sessions.outbox.is_empty() {
+        let outbox = std::mem::take(&mut s.sessions.outbox);
+        for call in outbox {
+            if s.conn != daemon::Conn::Connected {
+                let projects: Vec<(String, String)> = s
+                    .projects
+                    .iter()
+                    .map(|project| (project.name.clone(), project.path.clone()))
+                    .collect();
+                s.sessions.apply(
+                    &call,
+                    Err("Not connected to kokod — change not sent.".to_owned()),
+                    &projects,
+                );
+                changed = true;
+                continue;
+            }
+            let sent = s.client.as_ref().is_some_and(|client| {
+                client
+                    .commands
+                    .send(daemon::Command::Sessions(Box::new(call.clone())))
+                    .is_ok()
+            });
+            if !sent {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                let projects: Vec<(String, String)> = s
+                    .projects
+                    .iter()
+                    .map(|project| (project.name.clone(), project.path.clone()))
+                    .collect();
+                s.sessions
+                    .apply(&call, Err("daemon client stopped".to_owned()), &projects);
+                changed = true;
+            }
+        }
     }
     if !s.features.outbox.is_empty() {
         let outbox = std::mem::take(&mut s.features.outbox);

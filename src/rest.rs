@@ -2996,14 +2996,19 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
     s.rest.close_palette();
     match action {
         PaletteAction::ResumeSession => {
-            // Back to the last open thread (the sidebar row
-            // of the same name); no session list yet.
-            s.record_nav();
-            s.rest.page = Page::Home;
-            s.settings.open = false;
-            s.settings.schedules_open = false;
-            s.new_chat = false;
-            s.request_open();
+            // v1 Resume session dialog (nav/Sessions.tsx),
+            // scoped to the selected thread's project.
+            let mut index = 0;
+            let mut project_id = None;
+            for project in &s.projects {
+                for _thread in &project.threads {
+                    if index == s.selected && !project.id.is_empty() {
+                        project_id = Some(project.id.clone());
+                    }
+                    index += 1;
+                }
+            }
+            s.sessions.open(project_id);
         }
         PaletteAction::SplitRight => {
             // Second pane mirrors the open thread until
@@ -3281,6 +3286,12 @@ fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
 /// true when consumed. ⌘ is Ctrl off macOS (Rune
 /// `Key::Command`, as v1 `platform/keys.ts`).
 pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    if ev.key == Key::Escape && s.settings.open && !s.settings.tools_query.text.is_empty() {
+        // Tools search (v1 43caa04): Escape clears a typed
+        // query; the field x is the other clear control.
+        s.settings.tools_query = rune::TextEdit::default();
+        return true;
+    }
     if ev.key == Key::Escape && s.edit_menu.is_some() {
         // Dismiss the in-window field edit menu (v1 menus
         // close on Escape); native menus never reach here.
@@ -3359,6 +3370,28 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         if let Some(action) = chord {
             run_palette_tx(s, action, tx);
             return true;
+        }
+    }
+    if s.sessions.open {
+        match &ev.key {
+            Key::Escape => {
+                s.sessions.close();
+                return true;
+            }
+            Key::Down => {
+                s.sessions.move_selection(1);
+                return true;
+            }
+            Key::Up => {
+                s.sessions.move_selection(-1);
+                return true;
+            }
+            Key::Enter => {
+                let at = s.sessions.selected;
+                s.sessions.resume(at);
+                return true;
+            }
+            _ => {}
         }
     }
     if s.rest.palette_open {
@@ -7352,6 +7385,9 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     }
     if s.rest.dialog.is_some() {
         return Some(dialog_view(s, t));
+    }
+    if s.sessions.open {
+        return Some(crate::sessions::view(s, t));
     }
     if s.rest.palette_open {
         return Some(palette(s, t));
