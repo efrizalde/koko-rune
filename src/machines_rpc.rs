@@ -126,6 +126,10 @@ pub enum MachineAction {
     /// machine reachable when Koko is closed"); answers the
     /// fresh status, like every other mutation.
     SetKeepReachable(bool),
+    /// `network.follow_updates.set`: a member that sees a
+    /// newer version updates itself when idle (v1 Machines
+    /// > Updates); answers the fresh status.
+    SetFollowUpdates(bool),
 }
 
 impl MachineAction {
@@ -142,6 +146,7 @@ impl MachineAction {
             Self::Pause { .. } => "network.pause",
             Self::ShowCode => "network.code.create",
             Self::SetKeepReachable(_) => "network.keep_reachable.set",
+            Self::SetFollowUpdates(_) => "network.follow_updates.set",
         }
     }
 
@@ -165,7 +170,9 @@ impl MachineAction {
             Self::AddFound { found_id } | Self::MergeFound { found_id } => {
                 json!({ "found_id": found_id })
             }
-            Self::SetKeepReachable(enabled) => json!({ "enabled": enabled }),
+            Self::SetKeepReachable(enabled) | Self::SetFollowUpdates(enabled) => {
+                json!({ "enabled": enabled })
+            }
         }
     }
 
@@ -358,6 +365,23 @@ pub fn parse_code(result: &Value) -> Result<MachineOutcome, String> {
     })
 }
 
+/// `follow_updates` off a raw `network.status` answer
+/// ("Keep all machines on the same version"); absent on
+/// older daemons, where v1's switch stays disabled. Not
+/// folded into [`NetworkStatus`] yet: that struct's
+/// literal in rest's fold test and the settings slot copy
+/// are the merge seam (docs/machines-rpc.md).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "status-fold copy into Settings::follow_updates is the merge seam (docs/machines-rpc.md)"
+    )
+)]
+pub fn follow_updates(result: &Value) -> Option<bool> {
+    result.get("follow_updates").and_then(Value::as_bool)
+}
+
 /// Runs the parse leg for one settled action.
 pub fn parse_outcome(action: &MachineAction, result: &Value) -> Result<MachineOutcome, String> {
     match action {
@@ -524,6 +548,35 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(outcome, MachineOutcome::Status(_)));
+    }
+
+    #[test]
+    fn follow_updates_wire_and_parse() {
+        assert_eq!(
+            MachineAction::SetFollowUpdates(true).method(),
+            "network.follow_updates.set"
+        );
+        assert_eq!(
+            MachineAction::SetFollowUpdates(false).params(),
+            json!({"enabled": false})
+        );
+        assert!(MachineAction::SetFollowUpdates(true).is_mutation());
+        // Answers the fresh status, like keep-reachable.
+        let outcome = parse_outcome(
+            &MachineAction::SetFollowUpdates(true),
+            &json!({"enabled": true, "follow_updates": true, "members": []}),
+        )
+        .unwrap();
+        assert!(matches!(outcome, MachineOutcome::Status(_)));
+        assert_eq!(follow_updates(&json!({"follow_updates": true})), Some(true));
+        assert_eq!(
+            follow_updates(&json!({"follow_updates": false})),
+            Some(false)
+        );
+        // Absent (older daemon) or non-bool: undefined, the
+        // v1 disabled-switch state — never guessed.
+        assert_eq!(follow_updates(&json!({"members": []})), None);
+        assert_eq!(follow_updates(&json!({"follow_updates": "yes"})), None);
     }
 
     /// Ported from v1 `sidebar/machineFilter.test.ts`

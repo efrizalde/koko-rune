@@ -119,16 +119,61 @@ terminals section):
   `Input` settle carries `restore`, fake-daemon frames for
   raw input (`\x03 ESC [ A`), search ask, and clear.
 
+## Landed (feat/r5-termhook)
+
+Pane key hookup + history panel fields, closing the seam
+above. v1 `Terminal.tsx`/`keys.ts`/`history.ts` at
+`b482d8f` re-read for the claim order:
+
+- The screen is the keyboard host (v1 `tabIndex={0}` role
+  textbox): `focusable` + `on_key_preview` in
+  `rest::terminal_view`, so click focuses it and keys
+  preview before the line field edits. Palette "Open
+  terminal" focuses the screen (v1 focuses the host on
+  attach). Focus-within (`term_focused`) makes the root
+  chords yield: ⌘F stays the terminal's and the palette
+  chords (Ctrl+\\, Alt+←, Ctrl+Shift+U/A/C) do not steal
+  shell keys while it holds focus; ⌘K stays global.
+- `terminal_key` claims v1's terminal commands first
+  (`terminalCommand` + select-all: ⌘C/V/F/End mac,
+  Ctrl+Shift+C/V/F/End off mac, ⇧⌘H/I/X history/explain/
+  fix, ⌘A / Ctrl+Shift+A select-all), then sends raw
+  bytes via `send_key` — Ctrl-C/D/Z, arrows (DECCKM),
+  Tab, Backspace, text reach the daemon from the pane.
+  History and paste are real (paste: `Tx::read_clipboard`
+  -> `paste_bytes`, newlines to CR; bracketed paste waits
+  on VT modes). Copy/find/latest/explain/fix/select-all
+  are claimed but have no surface yet (selection +
+  scrollback find, below). ⌘/Super never reaches the
+  shell; Shift+PageUp/Down stay unconsumed for viewport
+  scroll. A dead session swallows shell keys; no session
+  or the seeded scene leaves typing in the line box,
+  whose stranded/restored line still runs on Enter.
+- History panel is v1's palette: search field (120 ms
+  debounce in `Rest::tick`, autofocus on open), scope
+  toggle (This project/All projects), Failures toggle,
+  Close, badge (`exit N`/`exit unknown`/`running`) +
+  meta (project · folder · when · masked) rows, click
+  inserts, Run runs, ↑↓ highlight (reset on open/answer),
+  Enter insert / Shift+Enter run / Escape close with
+  focus back to the screen, footer `total of cap kept`,
+  v1 empty copy (`No commands match.` under a filter).
+  Entry meta fields (`project_name/cwd/secret_like/
+  started_at/finished_at`) now parse in `parse_history`.
+- The `dead_code` expects marking this seam are gone,
+  including `clear_history`/`Out::HistoryClear`: the
+  Settings > Storage clear row landed feat/r5-setdepth
+  and calls `clear_history` from `src/settings.rs`.
+- Seeded terminal scene unchanged by construction (panel
+  closed, screen unfocused, same geometry): snap Δ8 vs
+  b482d8f refs not re-measured this lane.
+
 ## Owed / leftovers
 
-- Pane key hookup: `rest::key` / the pane's line field
-  still send whole lines only — `send_key` needs the
-  focused-terminal branch in `src/rest.rs` (parallel-lane
-  file, not touched here), claiming copy/paste/find/
-  history chords first as v1 does, plus the history panel
-  search field/scope/failures toggles and row pick, and
-  the Settings > Storage clear row. State + wire + frames
-  are landed and tested; no UI claims them yet.
+- Copy/find/latest/explain/fix/select-all surfaces:
+  chords claimed in the pane, nothing behind them yet —
+  selection/copy and scrollback find wait on the VT
+  emulator / selection model.
 - Real-kokod verification of create/list/input against the
   bundled daemon (device test still zero; fake-daemon
   frames only). `data` vs `text` is settled by v1 source.

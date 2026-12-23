@@ -124,3 +124,47 @@ only), select menus, decline note field, question-card
 depth, deep panes, brand glyphs, rest of R4 (search
 palette/find/onboarding/machines/terminal/tasks/usage/
 dialogs). Not release-ready: device test zero, unsigned.
+
+## Storage depth (feat/r5-setdepth, 2026-12-23)
+
+v1 `settings/Storage.tsx` + `kit/Button.tsx`/`controls.ts`
+read at b482d8f. Landed in `src/settings.rs`:
+
+- Terminal command history is the v1 row, not the old
+  invented record switch: entering the Storage tab asks
+  `terminals.history.list` (unscoped, on the terminal
+  outbox; the panel re-asks its scope on open) for the
+  kept count, description is v1's "{total} of {cap} kept
+  on this computer. Commands run in Koko terminals, with
+  their exit status; secret-looking commands are masked
+  in lists." (plain stay-on-this-computer line while
+  unanswered, counts grouped as `Intl.NumberFormat`).
+  "Clear history" is disabled at zero/unanswered;
+  pressing it swaps in destructive "Clear all" + ghost
+  "Keep" (v1 confirm, kit destructive tint); Clear all
+  is busy-guarded (no client / already clearing = no
+  call, v1) and queues `terminals.history.clear` via
+  `Terminals::clear_history`, settled by the existing
+  terminal fold (total drops to 0, confirm paint gates
+  off; a refusal names itself under the description —
+  v1 toasts, no toast surface here — and the confirm
+  stays up for retry). Tab re-entry resets the confirm.
+- The sizes card paints v1's loading state honestly
+  ("…" values, "Reading sizes…", no button, v1 copy for
+  Images and files) instead of the old invented reclaim
+  patch: `storage.stats` / `storage.reclaim` (+ progress
+  notification, factory reset) still need a daemon
+  command seam, so no sizes/action are faked.
+- No seeded Storage scene exists, so no Δ8 is claimed
+  for this pane; settings seeded scenes are untouched.
+
+Still owed: storage.stats/reclaim seam + meters,
+schedule editor (needs schedules.create/update daemon
+commands — settings `Out` has no arm main drains),
+select menus, deep panes. Not release-ready: device
+test zero, unsigned.
+
+The two `expect(dead_code)` seams on
+`Terminals::clear_history` / `Out::HistoryClear`
+(src/terminal.rs) are dropped in this lane now that
+Storage calls them, so clippy stays green pre-merge.

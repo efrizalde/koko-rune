@@ -13,7 +13,10 @@
 //! `git.log{thread_id, limit:100, offset, all_branches,
 //! query?}`; Explorer `files.list{project_id, path}` +
 //! `files.search{project_id, query, limit:80}`; editor
-//! `files.read{project_id, path, max_bytes:2MiB}`; PRs/issues
+//! `files.read{project_id, path, max_bytes:2MiB}` + save
+//! `files.write{project_id, path, content, expected_version?,
+//! encoding?, convert_to_utf8?}` (v1 `fileBuffers.ts`
+//! `saveBuffer`); PRs/issues
 //! `github.pr.list`/`github.issue.list{project_id, state,
 //! limit:100, offset:0}`; Artifacts
 //! `threads.artifacts.list{thread_id, before_seq?}`; Notes
@@ -149,6 +152,26 @@ pub enum DockFetch {
         project_id: String,
         /// File relative to the project root.
         path: String,
+    },
+    /// Editor save (`files.write`, v1 `saveBuffer`): atomic
+    /// replace; `expected_version` makes a newer file on disk
+    /// a CONFLICT the conflict bar decides, never a silent
+    /// overwrite.
+    FileSave {
+        /// Owning project.
+        project_id: String,
+        /// File relative to the project root.
+        path: String,
+        /// Buffer text as typed (the settle compares it with
+        /// the live buffer: typed-during-save stays dirty).
+        content: String,
+        /// Disk version the buffer is based on, when known.
+        expected_version: Option<String>,
+        /// Legacy encoding the file was read in; the save
+        /// writes it back in that encoding. `None` = UTF-8.
+        encoding: Option<String>,
+        /// The user chose Convert to UTF-8 on this save.
+        convert_to_utf8: bool,
     },
     /// PRs & issues list.
     Links {
@@ -305,6 +328,23 @@ pub struct FileData {
     pub binary: bool,
     /// On-disk size in bytes.
     pub size: u64,
+    /// Opaque on-disk version (mtime/size); a save sends it
+    /// back as `expected_version` (v1 buffer `version`).
+    pub version: Option<String>,
+    /// Legacy encoding `content` was decoded from; `None`
+    /// is UTF-8. A save writes back in this encoding.
+    pub encoding: Option<String>,
+    /// Outside the workspace, user-allowed: nothing writes
+    /// to it (v1 `read_only`).
+    pub read_only: bool,
+}
+
+impl FileData {
+    /// v1 `editable`: a text file up to 2MiB, fully read,
+    /// writable. Anything else paints read-only.
+    pub fn editable(&self) -> bool {
+        !self.binary && !self.truncated && !self.read_only && self.size <= EDITABLE_BYTES
+    }
 }
 
 /// Why a PR row sits where it does (v1 `rowReason` tone).
@@ -453,6 +493,13 @@ pub enum DockData {
     Search(Vec<String>),
     /// Editor file content.
     File(FileData),
+    /// Editor save landed (`files.write` result).
+    FileSaved {
+        /// New on-disk version after the save.
+        version: String,
+        /// New on-disk size in bytes.
+        size: u64,
+    },
     /// PRs/issues page.
     Links(LinksData),
     /// Artifacts page + next cursor.
@@ -644,7 +691,36 @@ pub fn parse_file(result: &Value) -> FileData {
         truncated: bool_field(result, "truncated"),
         binary: bool_field(result, "binary"),
         size: u64_field(result, "size"),
+        version: opt_str(result, "version"),
+        encoding: opt_str(result, "encoding"),
+        read_only: bool_field(result, "read_only"),
     }
+}
+
+/// Parses `files.write` (`FilesWriteResult`).
+pub fn parse_file_saved(result: &Value) -> DockData {
+    DockData::FileSaved {
+        version: str_field(result, "version").to_owned(),
+        size: u64_field(result, "size"),
+    }
+}
+
+/// A save refused because the file moved on disk (v1
+/// `writeBuffer`: CONFLICT `-32004` or /changed on disk/).
+/// The daemon client settles errors as message strings, so
+/// the message arm is the one that can fire here.
+pub fn save_conflicted(reason: &str) -> bool {
+    reason.contains("changed on disk")
+}
+
+/// A save refused because the text holds characters the
+/// file's legacy encoding cannot represent (v1
+/// /cannot be saved in ([^.]+)\./): the encoding named, for
+/// the Convert to UTF-8 bar.
+pub fn save_convert_encoding(reason: &str) -> Option<String> {
+    let rest = reason.split("cannot be saved in ").nth(1)?;
+    let encoding = rest.split('.').next()?.trim();
+    (!encoding.is_empty()).then(|| encoding.to_owned())
 }
 
 /// v1 `rowReason` (packages/koko-client pullRequests.ts):
@@ -1311,5 +1387,52 @@ mod tests {
         assert!(!prompt.contains("Update"), "no update clause unpublished");
         let prompt = publish_prompt("a.html", Some("https://claude.ai/artifacts/x"));
         assert!(prompt.contains("Update \"https://claude.ai/artifacts/x\""));
+    }
+
+    #[test]
+    fn editor_save_shapes_match_v1() {
+        let file = parse_file(&json!({
+            "content": "fn main() {}\n", "truncated": false,
+            "binary": false, "size": 13, "version": "v1",
+            "encoding": "GBK",
+        }));
+        assert!(file.editable());
+        assert_eq!(file.version.as_deref(), Some("v1"));
+        assert_eq!(file.encoding.as_deref(), Some("GBK"));
+        assert!(!file.read_only);
+        // v1 editable: binary / truncated / read-only / over
+        // 2MiB all paint read-only.
+        for patch in [
+            json!({"binary": true}),
+            json!({"truncated": true}),
+            json!({"read_only": true}),
+            json!({"size": EDITABLE_BYTES + 1}),
+        ] {
+            let mut value = json!({
+                "content": "x", "truncated": false,
+                "binary": false, "size": 1,
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            assert!(!parse_file(&value).editable(), "{patch}");
+        }
+        assert_eq!(
+            parse_file_saved(&json!({"version": "v2", "size": 14})),
+            DockData::FileSaved {
+                version: "v2".into(),
+                size: 14,
+            }
+        );
+        assert!(save_conflicted(
+            "src/lib.rs changed on disk since it was read"
+        ));
+        assert!(!save_conflicted("permission denied"));
+        assert_eq!(
+            save_convert_encoding("some characters cannot be saved in GBK."),
+            Some("GBK".into())
+        );
+        assert_eq!(save_convert_encoding("permission denied"), None);
     }
 }

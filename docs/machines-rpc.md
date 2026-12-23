@@ -199,3 +199,30 @@ duplicate ids are dropped, never fired back verbatim.
   from members (hostname stands).
 - No device test: pairing against a second real machine is
   unverified; fake-daemon frames are the proof here.
+
+## Follow-updates (feat/r5-setdepth, 2026-12-23)
+
+v1 `settings/Machines.tsx` + `settings/Updates.tsx` +
+`machines/network.ts` read at b482d8f:
+`network.follow_updates.set {enabled}` answers the fresh
+`NetworkStatus` (types map), whose optional
+`follow_updates` drives the Updates switch ("Keep all
+machines on the same version", disabled while undefined).
+Landed: `MachineAction::SetFollowUpdates` wire +
+`machines_rpc::follow_updates` status parser + the
+Updates section row in `settings::machines_sections`
+(live-only, so the seeded missing-Tailscale snap is
+unchanged; single-flight optimistic toggle like
+keep-reachable once the slot is known).
+
+Seam owed at merge (parallel-lane files): the status
+fold must copy the answer into `Settings::follow_updates`
+— add `follow_updates: Option<bool>` to `NetworkStatus`
+(parse via the helper; rest's fold-test literal gains
+the field) and copy it in main's `Event::Machines` fold
+before `apply_machines`. Until then the slot stays
+`None` and the switch paints v1's disabled-undefined
+state; the toggle itself is real RPC, never a faked
+intent. Doctor/outbox/update-all/clipboard-auto/SSH-add
+remain owed as recorded above (answers are not a status;
+clipboard set answers a MachineCard).

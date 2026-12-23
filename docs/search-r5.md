@@ -55,6 +55,43 @@ unchanged.
   wrapping; stepping past the loaded page loads it.
   Stale answers drop by request identity; criteria
   edits clear when nothing is left to search for.
+- Jump + highlight (`find/{model,jump,mark,useFindJump}
+  .ts`, `find/store.ts`): stepping (Enter/⇧Enter,
+  ⌘G/⇧⌘G, prev/next) or picking a result publishes a
+  `FindTarget{seq,part,itemId,occurrence,generation}`
+  (`targetOf`: occurrence counts prior hits of the same
+  part; generation bumps every jump so re-jumping to
+  the same match scrolls again). First jump lands on
+  the first hit at/after the reading row
+  (`firstIndexFrom`; tail reader = last hit). The
+  transcript pages older history in until the target
+  block loads (`pageInTarget`, ≤400 pages, a page that
+  brought nothing ends the walk), opens only the fold
+  holding it at once, reveals its row (answer piece
+  holding the match, folded code block expands first),
+  and places the match a third down below the bar
+  (`FIND_BAR_CLEARANCE` 56) unless already in view
+  below the bar/above the composer. Every match of the
+  searched query washes quietly over the whole
+  transcript (`findWash`, only once searched with
+  hits); the active match paints stronger in its block
+  (`highlight{query,activeIndex}`). Closing the bar
+  returns to the pre-open reading position unless the
+  reader scrolled meanwhile. Matcher (`findRanges`):
+  case-insensitive, non-overlapping, newline query
+  never matches, NFD/grapheme-edge daemon mirror.
+- Archived matched-message jump (`jumpToSearchHit`,
+  #734): a message-matched palette hit seeds the find
+  session with the search text, resolves the message
+  through `threads.find` probing (first page, then last
+  page, then binary search by seq; ≤24 probes,
+  cancellable by newer navigation/criteria edits;
+  message part only), then jumps/highlights exactly
+  like an in-thread find. Unresolvable (removed/no
+  longer matching/bad query) leaves the thread open
+  with toast `Couldn't jump to the matched message` /
+  `The thread is open, but that message could not be
+  found. It may have been removed.`
 
 ## Landed (feat/r5-search)
 
@@ -79,7 +116,84 @@ unchanged.
   RPC error settle, drop settle) + rest tick/apply/key
   unit tests.
 
+## Landed (feat/r5-findjump)
+
+- `src/search_rpc.rs`: jump core recorded from v1
+  `find/model.ts` + `find/store.ts` — `FindTarget` +
+  `target_of` (occurrence in part), `step_index`,
+  `first_index_from`, `find_ranges`/`nth_match`/
+  `matches_before`, `SearchJumpTarget` +
+  `ArchivedRow::jump_target`, `resolve_search_hit`,
+  `search_hit_page_direction`, `MAX_JUMP_PROBES` (24),
+  `MAX_FIND_PAGES` (400), `FIND_BAR_CLEARANCE` (56).
+- `src/transcript.rs`: turns carry `user_seq`/
+  `assistant_seq` from `threads.get` entries (find
+  identity); find wash + active highlight paint over
+  user bubble, prose, heading, list, quote, table,
+  code and diff lines (chrome never counts toward the
+  active occurrence), active match stronger amber +
+  ring, keyed `find-active`; scroll viewport
+  `scroll_margin` = bar clearance; seam
+  `view_with_find(FindMark{query,target,local_index})`,
+  `jump_to_target(tx, turns, target)` (opens only the
+  holding fold, reveals unless already in view),
+  `turn_index_for_target`, `needs_older_page`.
+  `view()` already paints from the open bar's
+  query/index (local fold), so selecting/stepping
+  repaints the active match with no call-site change;
+  the seeded find scene's matches sit in unpainted
+  turns, so its snap is unchanged.
+- Unit tests: target occurrence/step/first-index,
+  ranges (case, non-overlap, newline, folding byte
+  map), search-jump probing, fold seqs, fold-open +
+  older-page, wash/active keying, active-by-turn.
+
 ## Deviations / owed
+
+- Exact jump hookup is `rest.rs`/`main.rs` work
+  (parallel lanes own them); the seam above is ready.
+  Exact call-sites owed: (1) `Rest` gains
+  `find_target: Option<FindTarget>` + generation
+  counter; `apply` on a settled first find page sets
+  index via `first_index_from` and target via
+  `target_of`, paging/step/select likewise;
+  (2) find row `on_press`, prev/next, field
+  `on_submit` (Enter/⇧Enter — shift still owed) and
+  the ⌘G key path take the handler `Tx` and call
+  `transcript::jump_to_target(tx, &mut s.transcript,
+  &target)` after moving the index; (3) `main.rs`
+  transcript mount calls `view_with_find` with
+  `FindMark{searched query, target, local_index: None}`
+  (needs a `Rest` accessor — the page/target are
+  private); (4) archived row press calls
+  `row.jump_target(&palette_query)`, seeds the find
+  session and probes `threads.find` pages bounded by
+  `MAX_JUMP_PROBES` with `resolve_search_hit`/
+  `search_hit_page_direction`, toast copy above on
+  failure. Until then: wash/active paint via the local
+  fold (exact when every daemon hit is a loaded
+  message match; approximate with tool/reasoning/
+  unloaded hits), no scroll reveal on select/step,
+  wash paints on the typed query rather than only the
+  settled searched query with hits.
+- Placement centres the active match unless already
+  visible (Rune `scroll_center_unless_visible_in`);
+  v1 places it a third down below the bar. Wash/active
+  colours are amber chosen here — v1's are gpuix
+  native `highlight` defaults, not in v1 source.
+- `find_ranges` folds per-char `to_lowercase`; v1's
+  NFD/grapheme-edge mirror is not ported, so
+  composed/decomposed accented spellings do not
+  cross-match. `FindHit` does not parse `item_id`/
+  `offset`/`length` (its literals live in `rest.rs`),
+  so same-part grouping and search-hit resolution key
+  on `seq`+`part` instead of `item_id`.
+- Older-history paging (`pageInTarget`) has no daemon
+  path yet (`threads.get` loads whole here);
+  `needs_older_page`/`MAX_FIND_PAGES` are the seam.
+  Closing-find reading-position restore, folded
+  code-block expansion, and reasoning/tool raw-text
+  painting (only diff lines render) still owed.
 
 - Date bounds spell UTC midnight; v1 spells local
   midnight converted to UTC. No timezone database in
@@ -89,11 +203,8 @@ unchanged.
 - All-tab Threads order: local rows then archived rows;
   v1 mixes by `updated_at`, which local rows do not
   carry in this app's model yet.
-- A message-matched archived hit opens the thread
-  plainly; v1 jumps to the matched message
-  (`searchJumpTarget`, find-session seeding + probing).
-  Picking a find result likewise only moves the index;
-  transcript scroll/highlight of the match is owed.
+- A message-matched archived hit still opens the
+  thread plainly until call-site (4) above lands.
 - Palette machine scope is still the single local
   daemon (machines lane); notes group still owed.
 - ⇧Enter find-back, F2 rename, tasks j/k/c/s/p keys

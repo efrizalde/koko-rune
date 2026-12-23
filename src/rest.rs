@@ -92,6 +92,15 @@
 //! Keyboard entry rides Rune `on_key_preview` at the root:
 //! ⌘K palette, ⌘F find, ⌘G/⇧⌘G step, palette
 //! ↑↓/Enter/Ctrl+Tab, Escape closes (F2 rename still owed).
+//! The focused terminal screen previews its own keys after
+//! the root (v1 `onKeyDown`): terminal commands claimed
+//! first (history/paste real; copy/find/latest/explain/fix/
+//! select-all claimed, no selection surface yet), raw key
+//! bytes to the shell via `terminal::send_key`, root
+//! palette chords yielding while it holds focus. The
+//! history panel is v1's palette: search (120 ms debounce),
+//! scope/failures toggles, ↑↓ highlight, Enter insert,
+//! Shift+Enter/Run run.
 //! Palette intent commands are real (docs/palette-commands.md):
 //! split right (second pane, cached inactive transcript),
 //! go-back stack, settle (`threads.update {settle:true}` live,
@@ -589,7 +598,15 @@ pub struct Rest {
     /// Live PTY sessions (`crate::terminal`).
     pub term: crate::terminal::Terminals,
     pub term_input: TextEdit,
+    /// Focus is inside the terminal screen: root chords
+    /// yield to the shell (v1 focused terminal).
+    pub term_focused: bool,
     pub term_history_open: bool,
+    /// History panel search field; `term.history_query`
+    /// is the committed ask (120 ms debounce in `tick`).
+    pub term_history_query: TextEdit,
+    seen_term_history_query: String,
+    term_history_query_at: f64,
     pub tasks: Vec<Task>,
     /// Scene rows (`seed_scene`): mutate locally, never dial.
     pub tasks_seeded: bool,
@@ -705,7 +722,11 @@ impl Default for Rest {
             terminal_open: false,
             term: crate::terminal::Terminals::default(),
             term_input: TextEdit::default(),
+            term_focused: false,
             term_history_open: false,
+            term_history_query: TextEdit::default(),
+            seen_term_history_query: String::new(),
+            term_history_query_at: 0.0,
             tasks: Vec::new(),
             tasks_seeded: false,
             task_loaded: false,
@@ -900,7 +921,23 @@ impl Rest {
         } else if live && self.find_open && now - self.find_at >= FIND_DEBOUNCE {
             self.queue_find(0);
         }
-        self.pending.len() != before
+        // Terminal history search: v1 re-asks on query
+        // change, debounced 120 ms. The ask queues on the
+        // terminal outbox, not `pending`.
+        let mut history_asked = false;
+        if self.term_history_open {
+            if self.term_history_query.text != self.seen_term_history_query {
+                self.seen_term_history_query = self.term_history_query.text.clone();
+                self.term_history_query_at = now;
+            } else if self.term.history_query != self.seen_term_history_query
+                && now - self.term_history_query_at >= 0.12
+            {
+                let query = self.seen_term_history_query.clone();
+                self.term.set_history_query(&query);
+                history_asked = true;
+            }
+        }
+        self.pending.len() != before || history_asked
     }
 
     /// Queue the current find criteria unless that exact
@@ -1636,6 +1673,44 @@ fn ghost(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'stat
         .child(label(text, 13.0, 400.0, t.dim(0.8)))
 }
 
+/// History panel toggle state (Failures on/off; the
+/// scope button is never on, its label carries the state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryToggle {
+    On,
+    Off,
+}
+
+/// History panel toggle (v1 kit Button sm; Failures is
+/// primary while on, ghost otherwise).
+fn history_btn(
+    key: &str,
+    text: &str,
+    toggle: HistoryToggle,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let on = toggle == HistoryToggle::On;
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .a11y_selected(on)
+        .h(28.0)
+        .items_center()
+        .px(10.0)
+        .radius(7.0)
+        .fill(if on { t.wash(0.09) } else { Color::TRANSPARENT })
+        .hover(t.wash(0.05))
+        .on_press(on_press)
+        .child(label(
+            text,
+            13.0,
+            400.0,
+            if on { t.text } else { t.dim(0.8) },
+        ))
+}
+
 /// 24px icon button, glyph 15 (kit sm).
 fn icon_btn(
     key: &str,
@@ -1730,10 +1805,24 @@ fn segmented(
     row_
 }
 
+/// v1 `PALETTE_THREAD_BROWSE_LIMIT` (9d88482): with no
+/// query the palette lists this many active threads; a
+/// typed query searches the full active list.
+const PALETTE_THREAD_BROWSE_LIMIT: usize = 40;
+
 /// One palette row: group, label, meta, action kind.
 struct PaletteItem {
     group: &'static str,
     label: String,
+    /// Search text beyond the label (v1 keywords): for
+    /// thread rows title + project name, so a keyword-only
+    /// thread match is a project-name match; other groups
+    /// carry their label. See docs/palette-042.md.
+    keywords: String,
+    /// Label byte ranges to highlight, from the label
+    /// match only (never keywords); empty for a
+    /// project-only match or an empty query.
+    highlights: Vec<(usize, usize)>,
     meta: String,
     /// Shortcut caps (Suggested commands); empty = meta text.
     keys: &'static [&'static str],
@@ -1773,9 +1862,213 @@ enum PaletteAction {
     Task(usize),
 }
 
+/// Accent-fold one char into `out`, lowercased (v1
+/// `searchText.ts` folding, docs/palette-042.md): Latin
+/// diacritics drop to their base letter, combining marks
+/// drop, and the ligatures v1 folds expand. Deliberately
+/// palette-local: `search_rpc::find_ranges` keeps its
+/// documented lowercase-only find-bar semantics.
+fn fold_palette_char(ch: char, out: &mut String) {
+    const BASES: [(&str, &str); 17] = [
+        ("a", "àáâãäåāăąǎȁȃạảấầẩẫậắằẳẵặ"),
+        ("c", "çćĉċč"),
+        ("d", "ďđð"),
+        ("e", "èéêëēĕėęěȅȇẹẻẽếềểễệ"),
+        ("g", "ĝğġģ"),
+        ("h", "ĥħ"),
+        ("i", "ìíîïĩīĭįıǐȉȋịỉ"),
+        ("j", "ĵ"),
+        ("k", "ķ"),
+        ("l", "ĺļľŀł"),
+        ("n", "ñńņňŉŋ"),
+        ("o", "òóôõöøōŏőǒȍȏọỏốồổỗộớờởỡợơ"),
+        ("r", "ŕŗř"),
+        ("s", "śŝşšșſ"),
+        ("t", "ţťŧț"),
+        ("u", "ùúûüũūŭůűųǔȕȗụủứừửữựư"),
+        ("y", "ýÿŷỳỵỷỹ"),
+    ];
+    for lower in ch.to_lowercase() {
+        match lower {
+            '\u{300}'..='\u{36f}' => {}
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'ß' => out.push_str("ss"),
+            'þ' => out.push_str("th"),
+            'ź' | 'ż' | 'ž' => out.push('z'),
+            _ => match BASES.iter().find(|(_, from)| from.contains(lower)) {
+                Some((base, _)) => out.push_str(base),
+                None => out.push(lower),
+            },
+        }
+    }
+}
+
+/// Accent-folded, lowercased search form of `text`.
+fn fold_palette(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        fold_palette_char(ch, &mut folded);
+    }
+    folded
+}
+
+/// The prepared palette query: exact-accent (lowercase
+/// only) and accent-folded forms, both trimmed.
+struct PaletteQuery {
+    exact: String,
+    folded: String,
+}
+
+impl PaletteQuery {
+    fn new(raw: &str) -> Self {
+        let raw = raw.trim();
+        Self {
+            exact: raw.to_lowercase(),
+            folded: fold_palette(raw),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
+    /// Ranking tier of one row, or `None` for no match
+    /// (v1 `paletteSearch.ts`, 9d88482). Threads rank in
+    /// four tiers — exact-accent label, exact-accent
+    /// keyword-only (the project name), folded-only
+    /// label, folded-only keyword-only; every other
+    /// group keeps one tier for label and keyword
+    /// matches. An empty query matches everything at
+    /// tier 0 (browse order is the caller's).
+    fn tier(&self, label: &str, keywords: &str, group: &str) -> Option<u8> {
+        if self.is_empty() {
+            return Some(0);
+        }
+        let label_exact = label.to_lowercase().contains(&self.exact);
+        let keywords_exact = keywords.to_lowercase().contains(&self.exact);
+        if group != "Threads" {
+            return (label_exact
+                || keywords_exact
+                || fold_palette(label).contains(&self.folded)
+                || fold_palette(keywords).contains(&self.folded))
+            .then_some(0);
+        }
+        if label_exact {
+            Some(0)
+        } else if keywords_exact {
+            Some(1)
+        } else if fold_palette(label).contains(&self.folded) {
+            Some(2)
+        } else if fold_palette(keywords).contains(&self.folded) {
+            Some(3)
+        } else {
+            None
+        }
+    }
+
+    /// Highlight byte ranges in `label`, from the label
+    /// match only: exact-accent ranges when the label
+    /// matches exactly (keywords are not consulted
+    /// then), else folded ranges, else none — a
+    /// project-only match highlights nothing.
+    fn label_ranges(&self, label: &str) -> Vec<(usize, usize)> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let exact = palette_ranges(label, &self.exact, PaletteForm::Exact);
+        let ranges = if exact.is_empty() {
+            palette_ranges(label, &self.folded, PaletteForm::Folded)
+        } else {
+            exact
+        };
+        // A decomposed accent's combining marks ride the
+        // range they follow, never a plain segment.
+        ranges
+            .into_iter()
+            .map(|(start, mut end)| {
+                while label[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ('\u{300}'..='\u{36f}').contains(&ch))
+                {
+                    end += label[end..].chars().next().map_or(0, char::len_utf8);
+                }
+                (start, end)
+            })
+            .collect()
+    }
+}
+
+/// Which search form a label range is matched in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaletteForm {
+    Exact,
+    Folded,
+}
+
+/// Non-overlapping byte ranges of `needle` (already
+/// exact- or folded-form) in `label`, transforming the
+/// label the same way and mapping matches back to
+/// original bytes. A match touching part of a char's
+/// expansion (ß -> ss) highlights the whole char, and a
+/// decomposed accent's combining marks ride along.
+fn palette_ranges(label: &str, needle: &str, form: PaletteForm) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut haystack = String::new();
+    // (transformed start, transformed end, original
+    // start, original end) per transformed char.
+    let mut map: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (at, ch) in label.char_indices() {
+        let mut piece = String::new();
+        if form == PaletteForm::Folded {
+            fold_palette_char(ch, &mut piece);
+        } else {
+            piece.extend(ch.to_lowercase());
+        }
+        if piece.is_empty() {
+            // A dropped combining mark belongs to the
+            // char before it for highlight purposes.
+            if let Some(last) = map.last_mut() {
+                last.3 = at + ch.len_utf8();
+            }
+            continue;
+        }
+        for part in piece.chars() {
+            let start = haystack.len();
+            haystack.push(part);
+            map.push((start, haystack.len(), at, at + ch.len_utf8()));
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let first = map
+            .iter()
+            .find(|(lo, hi, _, _)| *lo <= start && start < *hi);
+        let last = map.iter().find(|(lo, hi, _, _)| *lo < end && end <= *hi);
+        if let (Some((_, _, orig_start, _)), Some((_, _, _, orig_end))) = (first, last) {
+            ranges.push((*orig_start, *orig_end));
+        }
+        from = end;
+    }
+    ranges
+}
+
+/// One built row with its ranking tier, or `None` when
+/// the query does not match it.
+fn palette_ranked(query: &PaletteQuery, item: PaletteItem) -> Option<(u8, PaletteItem)> {
+    query
+        .tier(&item.label, &item.keywords, item.group)
+        .map(|tier| (tier, item))
+}
+
 fn palette_items(s: &State) -> Vec<PaletteItem> {
-    let q = s.rest.palette_query.text.trim().to_lowercase();
-    let hits = |text: &str| q.is_empty() || text.to_lowercase().contains(&q);
+    let query = PaletteQuery::new(&s.rest.palette_query.text);
     let mut items = Vec::new();
     // v1 Suggested order (b482d8f ref): the first ten rows
     // paint above the fold, the rest scroll. Caps spell
@@ -1945,55 +2238,84 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         } else {
             (name, keys, glyph, action)
         };
-        if !archived_tab && hits(name) {
-            items.push(PaletteItem {
-                group: "Suggested",
-                label: name.to_owned(),
-                meta: String::new(),
-                keys,
-                glyph,
-                color,
-                action,
-            });
+        let item = PaletteItem {
+            group: "Suggested",
+            label: name.to_owned(),
+            keywords: name.to_owned(),
+            highlights: query.label_ranges(name),
+            meta: String::new(),
+            keys,
+            glyph,
+            color,
+            action,
+        };
+        if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
+            items.push(item);
         }
     }
     if s.rest.palette_tab != PaletteTab::Archived {
+        // Active threads rank by tier, input order inside
+        // a tier (v1 sorts newest-first first; the UI
+        // Thread model carries no updated_at yet, so input
+        // order is project order then recents —
+        // docs/palette-042.md). Browsing (no query) caps
+        // at PALETTE_THREAD_BROWSE_LIMIT; a query searches
+        // the full list, so a match past the browse slice
+        // still appears.
+        let mut threads: Vec<(u8, PaletteItem)> = Vec::new();
         let mut idx = 0;
         for p in &s.projects {
             for th in &p.threads {
-                if hits(&th.title) {
-                    items.push(PaletteItem {
-                        group: "Threads",
-                        label: th.title.clone(),
-                        meta: p.name.clone(),
-                        keys: &[],
-                        glyph: &MARK,
-                        color: 0x00D9_7757,
-                        action: PaletteAction::Thread(idx),
-                    });
+                let item = PaletteItem {
+                    group: "Threads",
+                    label: th.title.clone(),
+                    highlights: query.label_ranges(&th.title),
+                    keywords: format!("{} {}", th.title, p.name),
+                    meta: p.name.clone(),
+                    keys: &[],
+                    glyph: &MARK,
+                    color: 0x00D9_7757,
+                    action: PaletteAction::Thread(idx),
+                };
+                if let Some(ranked) = palette_ranked(&query, item) {
+                    threads.push(ranked);
                 }
                 idx += 1;
             }
         }
         for th in &s.recents {
-            if hits(&th.title) {
-                items.push(PaletteItem {
-                    group: "Threads",
-                    label: th.title.clone(),
-                    meta: "Recents".to_owned(),
-                    keys: &[],
-                    glyph: &MARK,
-                    color: 0x00D9_7757,
-                    action: PaletteAction::Thread(idx),
-                });
+            // Recents are free chats: no project name, so
+            // keywords are the title alone (meta "Recents"
+            // is a section label, not a project).
+            let item = PaletteItem {
+                group: "Threads",
+                label: th.title.clone(),
+                highlights: query.label_ranges(&th.title),
+                keywords: th.title.clone(),
+                meta: "Recents".to_owned(),
+                keys: &[],
+                glyph: &MARK,
+                color: 0x00D9_7757,
+                action: PaletteAction::Thread(idx),
+            };
+            if let Some(ranked) = palette_ranked(&query, item) {
+                threads.push(ranked);
             }
             idx += 1;
         }
+        // Stable sort: input order holds inside a tier.
+        threads.sort_by_key(|(tier, _)| *tier);
+        if query.is_empty() {
+            threads.truncate(PALETTE_THREAD_BROWSE_LIMIT);
+        }
+        items.extend(threads.into_iter().map(|(_, item)| item));
     }
     if s.rest.palette_tab != PaletteTab::Active {
         // Daemon-matched rows skip the label filter (v1:
         // titles and messages matched daemon-side); rows
         // for another query never paint (stale-drop).
+        // Ranking leaves them untouched; they only gain
+        // label highlight ranges (v1).
         let loaded = s.rest.archived_key.as_deref() == Some(s.rest.palette_query.text.trim());
         if loaded && let Some(rows) = s.rest.archived.data() {
             for row in rows {
@@ -2005,13 +2327,16 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                         .find(|p| p.id == row.project_id)
                         .map_or_else(String::new, |p| p.name.clone())
                 };
+                let label = if row.title.is_empty() {
+                    "Untitled".to_owned()
+                } else {
+                    row.title.clone()
+                };
                 items.push(PaletteItem {
                     group: "Threads",
-                    label: if row.title.is_empty() {
-                        "Untitled".to_owned()
-                    } else {
-                        row.title.clone()
-                    },
+                    highlights: query.label_ranges(&label),
+                    keywords: format!("{label} {meta}"),
+                    label,
                     meta,
                     keys: &[],
                     glyph: &ARCHIVE,
@@ -2022,29 +2347,35 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         }
     }
     for (i, task) in s.rest.tasks.iter().enumerate() {
-        if !archived_tab && hits(&task.title) {
-            items.push(PaletteItem {
-                group: "Tasks",
-                label: task.title.clone(),
-                meta: task.key.clone(),
-                keys: &[],
-                glyph: &TASKS,
-                color: 0x0069_AFEC,
-                action: PaletteAction::Task(i),
-            });
+        let item = PaletteItem {
+            group: "Tasks",
+            label: task.title.clone(),
+            keywords: task.title.clone(),
+            highlights: query.label_ranges(&task.title),
+            meta: task.key.clone(),
+            keys: &[],
+            glyph: &TASKS,
+            color: 0x0069_AFEC,
+            action: PaletteAction::Task(i),
+        };
+        if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
+            items.push(item);
         }
     }
     for (i, p) in s.projects.iter().enumerate() {
-        if !archived_tab && hits(&p.name) {
-            items.push(PaletteItem {
-                group: "Projects",
-                label: p.name.clone(),
-                meta: format!("{} threads", p.threads.len()),
-                keys: &[],
-                glyph: &FOLDER,
-                color: 0x00FE_C844,
-                action: PaletteAction::Project(i),
-            });
+        let item = PaletteItem {
+            group: "Projects",
+            label: p.name.clone(),
+            keywords: p.name.clone(),
+            highlights: query.label_ranges(&p.name),
+            meta: format!("{} threads", p.threads.len()),
+            keys: &[],
+            glyph: &FOLDER,
+            color: 0x00FE_C844,
+            action: PaletteAction::Project(i),
+        };
+        if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
+            items.push(item);
         }
     }
     items
@@ -2574,6 +2905,9 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
 /// surface writes the real system clipboard through Rune
 /// (`Tx::copy_then`), outcome named in the notice pill.
 fn run_palette_tx(s: &mut State, action: PaletteAction, tx: &mut rune::Tx) {
+    // Opening the terminal focuses its screen (v1 focuses
+    // the host on attach), so typing lands in the shell.
+    let focus_terminal = matches!(action, PaletteAction::OpenTerminal);
     if let Some(text) = run_palette(s, action) {
         let shown = text.clone();
         tx.copy_then(text, move |s: &mut State, result, _| {
@@ -2582,6 +2916,9 @@ fn run_palette_tx(s: &mut State, action: PaletteAction, tx: &mut rune::Tx) {
                 Err(err) => format!("Copy failed: {err}"),
             });
         });
+    }
+    if focus_terminal {
+        tx.focus("terminal-screen", false);
     }
 }
 
@@ -2615,7 +2952,7 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     if ev.is_command('f') && !ev.mods.shift && !ev.mods.alt {
         // A focused terminal keeps ⌘F for itself (v1); the
         // tasks/machines/settings pages have their own.
-        if s.rest.page != Page::Home || s.settings.open || s.rest.terminal_open {
+        if s.rest.page != Page::Home || s.settings.open || s.rest.term_focused {
             return false;
         }
         let thread_id = crate::current_thread_id(s);
@@ -2646,7 +2983,10 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     // Palette command chords (caps in the Suggested rows):
     // Ctrl+\\ split, Alt+← back, Ctrl+Shift+U unread,
     // Ctrl+Shift+A next attention, Ctrl+Shift+C copy surface.
-    if !s.rest.palette_open && s.rest.dialog.is_none() {
+    // A focused terminal claims its keys first (v1):
+    // Ctrl+\\ is ^\, Alt+← an escape sequence, Ctrl+Shift+C
+    // copy, Ctrl+Shift+A select-all there.
+    if !s.rest.palette_open && s.rest.dialog.is_none() && !s.rest.term_focused {
         let chord = if ev.key == Key::Left && ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd {
             Some(PaletteAction::GoBack)
         } else if ev.is_command('\\') && !ev.mods.shift && !ev.mods.alt {
@@ -2853,6 +3193,37 @@ fn palette_tabs(labels: &[String], active: usize, t: Tokens) -> El {
 
 /// Search palette (v1 `nav/Palette.tsx`), 672 wide at top
 /// 156 over a dark scrim (b482d8f refs).
+/// Palette row label with its match ranges washed
+/// (label match only; a project-only match paints
+/// plain). No ranges keeps the truncating single label
+/// the refs pin; segmented rows clip instead.
+fn palette_label(item: &PaletteItem, t: Tokens) -> El {
+    if item.highlights.is_empty() {
+        return label(&item.label, 14.0, 400.0, t.text)
+            .grow(1.0)
+            .shrink()
+            .truncate();
+    }
+    let mut row_ = row().grow(1.0).shrink().clip_rounded(0.0);
+    let mut at = 0;
+    for &(start, end) in &item.highlights {
+        if start > at {
+            row_ = row_.child(label(&item.label[at..start], 14.0, 400.0, t.text));
+        }
+        row_ = row_.child(el().radius(3.0).fill(t.wash(0.14)).child(label(
+            &item.label[start..end],
+            14.0,
+            500.0,
+            t.text,
+        )));
+        at = end;
+    }
+    if at < item.label.len() {
+        row_ = row_.child(label(&item.label[at..], 14.0, 400.0, t.text));
+    }
+    row_
+}
+
 fn palette(s: &State, t: Tokens) -> El {
     let items = palette_items(s);
     let tab = match s.rest.palette_tab {
@@ -2937,12 +3308,7 @@ fn palette(s: &State, t: Tokens) -> El {
                         .center()
                         .child(icon(item.glyph, 12.0).color(t.pack(item.color))),
                 )
-                .child(
-                    label(&item.label, 14.0, 400.0, t.text)
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
+                .child(palette_label(item, t))
                 .child(if item.keys.is_empty() {
                     label(&item.meta, 12.0, 400.0, t.dim(0.55)).truncate()
                 } else {
@@ -4522,6 +4888,277 @@ fn machine_menu(s: &State, t: Tokens) -> El {
         .absolute(58.0, 92.0)
 }
 
+/// The terminal's own commands, claimed before the shell
+/// sees the key (v1 `terminalCommand` + viewport
+/// select-all, `terminal/keys.ts` at `b482d8f`): ⌘C/⌘V/⌘F/
+/// ⌘End on macOS, Ctrl+Shift+C/V/F/End elsewhere (plain
+/// Ctrl+C/V/F belong to the shell), ⇧⌘H / Ctrl+Shift+H
+/// history, ⇧⌘I/X explain/fix, ⌘A / Ctrl+Shift+A
+/// select-all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TermCommand {
+    Copy,
+    Paste,
+    Find,
+    Latest,
+    History,
+    Explain,
+    Fix,
+    SelectAll,
+}
+
+fn terminal_command(ev: &KeyEvent) -> Option<TermCommand> {
+    let m = ev.mods;
+    let ch = match &ev.key {
+        Key::Command(c) => Some(*c),
+        Key::Text(text) => {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(c.to_ascii_lowercase()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let mac = cfg!(target_os = "macos");
+    // Shifted primary: ⇧⌘ on macOS, Ctrl+Shift elsewhere,
+    // the other command key and Alt excluded (v1
+    // `isPrimaryChord`).
+    let shifted = if mac {
+        m.logo && m.shift && !m.alt && !m.ctrl
+    } else {
+        m.ctrl && m.shift && !m.alt && !m.logo
+    };
+    if shifted {
+        match ch {
+            Some('h') => return Some(TermCommand::History),
+            Some('i') => return Some(TermCommand::Explain),
+            Some('x') => return Some(TermCommand::Fix),
+            _ => {}
+        }
+        if !mac {
+            match ch {
+                Some('c') => return Some(TermCommand::Copy),
+                Some('v') => return Some(TermCommand::Paste),
+                Some('f') => return Some(TermCommand::Find),
+                Some('a') => return Some(TermCommand::SelectAll),
+                _ if ev.key == Key::End => return Some(TermCommand::Latest),
+                _ => {}
+            }
+        }
+    }
+    if mac && m.logo {
+        // v1: ⌘ alone decides copy/paste/find/latest;
+        // select-all is exact ⌘A.
+        match ch {
+            Some('c') => return Some(TermCommand::Copy),
+            Some('v') => return Some(TermCommand::Paste),
+            Some('f') => return Some(TermCommand::Find),
+            Some('a') if !m.shift && !m.alt && !m.ctrl => {
+                return Some(TermCommand::SelectAll);
+            }
+            _ if ev.key == Key::End => return Some(TermCommand::Latest),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Open the history panel (v1 `openHistory`): query reset,
+/// ask, search field focused.
+fn open_term_history(s: &mut State, tx: &mut rune::Tx) {
+    s.rest.term_history_open = true;
+    s.rest.term_history_query = TextEdit::default();
+    s.rest.seen_term_history_query.clear();
+    s.rest.term.load_history();
+    tx.focus("terminal-history-search", false);
+}
+
+/// Close the history panel; focus returns to the screen
+/// (v1 `closeHistory`).
+fn close_term_history(s: &mut State, tx: &mut rune::Tx) {
+    s.rest.term_history_open = false;
+    tx.focus("terminal-screen", false);
+}
+
+/// History row picked: insert/run through the raw stream,
+/// panel closes (v1 `pickHistory`; a dead session keeps
+/// the panel, nothing sent).
+fn pick_term_history(
+    s: &mut State,
+    index: usize,
+    run: crate::terminal::HistoryPick,
+    tx: &mut rune::Tx,
+) {
+    if s.rest.term.pick_history(index, run) {
+        close_term_history(s, tx);
+    }
+}
+
+/// Commit the search field text before a scope/failures
+/// toggle asks, so one ask carries the typed query.
+fn sync_term_history_query(s: &mut State) {
+    s.rest.seen_term_history_query = s.rest.term_history_query.text.clone();
+    s.rest.term.history_query = s.rest.term_history_query.text.clone();
+}
+
+/// Keys in the history search field (v1 `onKeyDown`):
+/// Escape closes, ↑↓ move the highlight, Shift+Enter runs
+/// (plain Enter inserts via the field's submit).
+fn term_history_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    match ev.key {
+        Key::Escape => {
+            close_term_history(s, tx);
+            true
+        }
+        Key::Down => {
+            let len = s.rest.term.history.len();
+            if len > 0 {
+                s.rest.term.history_index = (s.rest.term.history_index + 1).min(len - 1);
+            }
+            true
+        }
+        Key::Up => {
+            s.rest.term.history_index = s.rest.term.history_index.saturating_sub(1);
+            true
+        }
+        Key::Enter if ev.mods.shift => {
+            let index = s.rest.term.history_index;
+            pick_term_history(s, index, crate::terminal::HistoryPick::Run, tx);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One key press on the focused terminal screen (v1
+/// `onKeyDown`): terminal commands claimed first, then
+/// the raw key bytes through `terminal::send_key` — Ctrl-C/
+/// D/Z, arrows, Tab, DECCKM and friends reach the daemon
+/// from the pane. ⌘/Super never reaches the shell.
+/// Shift+PageUp/Down stay unconsumed (v1 viewport scroll;
+/// Rune scrolls the screen). Copy/find/latest/explain/fix/
+/// select-all are claimed but have no surface yet
+/// (selection + scrollback find wait on the VT emulator,
+/// docs/terminal-r5.md); history and paste are real.
+fn terminal_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    if s.rest.palette_open || s.rest.dialog.is_some() || s.rest.find_open {
+        return false;
+    }
+    if let Some(command) = terminal_command(ev) {
+        match command {
+            TermCommand::History => open_term_history(s, tx),
+            TermCommand::Paste => {
+                tx.read_clipboard(|s: &mut State, content, _| {
+                    let bytes = crate::terminal::paste_bytes(content.text());
+                    s.rest.term.send_raw(&bytes);
+                });
+            }
+            _ => {}
+        }
+        return true;
+    }
+    if ev.mods.logo {
+        return false;
+    }
+    // A line typed before a session existed (or restored
+    // after a failed send) still runs on Enter instead of
+    // stranding in the box under the raw stream.
+    if ev.key == Key::Enter
+        && !ev.mods.shift
+        && !ev.mods.alt
+        && !ev.mods.ctrl
+        && !s.rest.term_input.text.trim().is_empty()
+    {
+        run_terminal_input(s);
+        return true;
+    }
+    if s.rest.term.send_key(ev) {
+        return true;
+    }
+    // A dead session still owns its shell keys (v1 writes
+    // to the exited pty and toasts); they do not fall into
+    // the line box. No session / seeded scene: the box
+    // keeps typing locally.
+    let Some(session) = s.rest.term.active_session() else {
+        return false;
+    };
+    if s.rest.term.is_seeded() {
+        return false;
+    }
+    let cursor = if session.application_cursor {
+        crate::terminal::CursorKeys::Application
+    } else {
+        crate::terminal::CursorKeys::Normal
+    };
+    crate::terminal::key_bytes(ev, cursor).is_some()
+}
+
+/// v1 `historyWhen`: relative under a week, then a short
+/// date. Unparseable paints empty.
+fn history_when(started_at: &str, now_secs: i64) -> String {
+    let Some(at) = rfc3339_secs(started_at) else {
+        return String::new();
+    };
+    let seconds = (now_secs - at).max(0);
+    if seconds < 60 {
+        return "just now".to_owned();
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return format!("{minutes}m ago");
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return format!("{hours}h ago");
+    }
+    let days = hours / 24;
+    if days < 7 {
+        return format!("{days}d ago");
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = started_at
+        .get(5..7)
+        .and_then(|m| m.parse::<usize>().ok())
+        .filter(|m| (1..=12).contains(m));
+    let day = started_at
+        .get(8..10)
+        .and_then(|d| d.parse::<u32>().ok())
+        .filter(|d| (1..=31).contains(d));
+    match (month, day) {
+        (Some(month), Some(day)) => format!("{} {day}", MONTHS[month - 1]),
+        _ => String::new(),
+    }
+}
+
+/// v1 `historyMeta`: project, folder, when, masked note.
+fn history_meta(entry: &crate::terminal::HistoryEntry, now_secs: i64) -> String {
+    let folder = entry
+        .cwd
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let folder = if folder.is_empty() {
+        entry.cwd.as_str()
+    } else {
+        folder
+    };
+    let when = history_when(&entry.started_at, now_secs);
+    [
+        entry.project_name.as_deref().unwrap_or_default(),
+        folder,
+        &when,
+        if entry.secret_like { "masked" } else { "" },
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
 /// Runs the typed terminal line against the active PTY
 /// session; nowhere to send it (no session / exited) keeps
 /// the line in the box.
@@ -4595,20 +5232,24 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             el().size(0.0, 0.0)
         })
         .child(el().grow(1.0))
-        .child(icon_btn(
-            "terminal-history",
-            &HISTORY,
-            "Command history",
-            t,
-            t.dim(0.75),
-            None,
-            |s: &mut State| {
-                s.rest.term_history_open = !s.rest.term_history_open;
-                if s.rest.term_history_open {
-                    s.rest.term.load_history();
-                }
-            },
-        ))
+        .child(
+            el().key("terminal-history")
+                .role("button")
+                .label("Command history")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.wash(0.05))
+                .press_fill(t.wash(0.08))
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    if s.rest.term_history_open {
+                        close_term_history(s, tx);
+                    } else {
+                        open_term_history(s, tx);
+                    }
+                })
+                .child(icon(&HISTORY, 15.0).color(t.dim(0.75))),
+        )
         .child(icon_btn(
             "terminal-new",
             &PLUS,
@@ -4635,8 +5276,19 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
     // 44 header, mono pitch 21, text x760 (24 from pane
     // edge), one ink tone for prompt and output alike.
     let mono = font(12.0, 400.0).mono().lh(21.0).tracking(-0.3);
+    // v1 screen is the keyboard host (`tabIndex={0}`,
+    // role textbox): click focuses it, keys preview here
+    // before the line field edits, raw bytes go to the
+    // shell. Focus-within tells the root chords to yield.
     let mut screen = col()
         .key("terminal-screen")
+        .role("textbox")
+        .label("Terminal")
+        .focusable(true)
+        .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| terminal_key(s, ev, tx))
+        .on_focus_within_change(|s: &mut State, within, _tx: &mut rune::Tx| {
+            s.rest.term_focused = within;
+        })
         .grow(1.0)
         .min_h(0.0)
         .pl(24.0)
@@ -4677,8 +5329,13 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 );
             }
             // v1 has no input bar — typing lands in the
-            // terminal. The line field sits inline under
-            // the output like a shell prompt, no Run pill.
+            // terminal (raw keys preview on the screen,
+            // echo paints in the output). The line field
+            // sits inline under the output like a shell
+            // prompt, no Run pill: it anchors focus and
+            // holds a line typed before a session existed
+            // (or restored after a failed send) until
+            // Enter runs it.
             screen = screen.child(
                 row()
                     .h(21.0)
@@ -4713,42 +5370,189 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         pane = pane.child(strip);
     }
     if s.rest.term_history_open {
-        let mut panel = col().key("terminal-history-panel").gap(6.0).px(8.0).py(6.0);
+        // v1 history palette: search field + scope/failures
+        // toggles + Close, badge/meta rows (click inserts,
+        // Run runs), footer with the kept count.
+        let scope = match term.history_scope {
+            crate::terminal::HistoryScope::Project => "This project",
+            crate::terminal::HistoryScope::All => "All projects",
+        };
+        let mut panel = col()
+            .key("terminal-history-panel")
+            .gap(6.0)
+            .px(8.0)
+            .py(6.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(4.0)
+                    .child(
+                        row()
+                            .h(28.0)
+                            .items_center()
+                            .gap(6.0)
+                            .px(8.0)
+                            .radius(8.0)
+                            .fill(t.wash(0.045))
+                            .grow(1.0)
+                            .shrink()
+                            .child(icon(&SEARCH, 13.0).color(t.pack(0x00FA_CE63)))
+                            .child(
+                                text_input(&s.rest.term_history_query, font(13.0, 400.0))
+                                    .single_line()
+                                    .key("terminal-history-search")
+                                    .label("Search command history")
+                                    .color(t.text)
+                                    .placeholder("Search command history…", t.dim(0.4))
+                                    .on_edit(|s: &mut State| &mut s.rest.term_history_query)
+                                    .on_key_preview(
+                                        |s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+                                            term_history_key(s, ev, tx)
+                                        },
+                                    )
+                                    .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+                                        let index = s.rest.term.history_index;
+                                        pick_term_history(
+                                            s,
+                                            index,
+                                            crate::terminal::HistoryPick::Insert,
+                                            tx,
+                                        );
+                                    })
+                                    .grow(1.0)
+                                    .shrink(),
+                            ),
+                    )
+                    .child(history_btn(
+                        "terminal-history-scope",
+                        scope,
+                        HistoryToggle::Off,
+                        t,
+                        |s: &mut State| {
+                            sync_term_history_query(s);
+                            s.rest.term.toggle_history_scope();
+                        },
+                    ))
+                    .child(history_btn(
+                        "terminal-history-failures",
+                        "Failures",
+                        if term.history_failures {
+                            HistoryToggle::On
+                        } else {
+                            HistoryToggle::Off
+                        },
+                        t,
+                        |s: &mut State| {
+                            sync_term_history_query(s);
+                            s.rest.term.toggle_history_failures();
+                        },
+                    ))
+                    .child(
+                        row()
+                            .key("terminal-history-close")
+                            .role("button")
+                            .label("Close")
+                            .h(28.0)
+                            .items_center()
+                            .px(10.0)
+                            .radius(7.0)
+                            .hover(t.wash(0.05))
+                            .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                                close_term_history(s, tx);
+                            })
+                            .child(label("Close", 13.0, 400.0, t.dim(0.8))),
+                    ),
+            );
         if let Some(error) = &term.history_error {
             panel = panel.child(label(error, 11.0, 400.0, t.red).wrap());
         } else if term.history.is_empty() {
-            panel = panel.child(
-                label(
-                    "No commands recorded yet. Commands you run in Koko terminals appear here.",
-                    11.0,
-                    400.0,
-                    t.dim(0.6),
-                )
-                .wrap(),
-            );
+            let note = if term.history_query.trim().is_empty() && !term.history_failures {
+                "No commands recorded yet. Commands you run in Koko terminals appear here."
+            } else {
+                "No commands match."
+            };
+            panel = panel.child(label(note, 11.0, 400.0, t.dim(0.6)).wrap());
         } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or_default());
+            let mut list = col().key("terminal-history-list").max_h(220.0);
             for (i, entry) in term.history.iter().enumerate() {
-                let failed = entry.exit_code.is_some_and(|code| code != 0);
-                panel = panel.child(
-                    label(
-                        &entry.display_command,
-                        11.0,
-                        400.0,
-                        if failed { t.red } else { t.dim(0.75) },
-                    )
-                    .key(format!("terminal-history-{i}"))
-                    .font(font(11.0, 400.0).mono())
-                    .truncate(),
+                let (badge, badge_color) = match entry.exit_code {
+                    Some(0) => ("exit 0".to_owned(), t.green),
+                    Some(code) => (format!("exit {code}"), t.red),
+                    None if entry.finished => ("exit unknown".to_owned(), t.dim(0.45)),
+                    None => ("running".to_owned(), t.dim(0.45)),
+                };
+                let meta = history_meta(entry, now);
+                let mut texts = col().grow(1.0).shrink().child(
+                    label(&entry.display_command, 12.0, 400.0, t.text)
+                        .font(font(12.0, 400.0).mono())
+                        .truncate(),
+                );
+                if !meta.is_empty() {
+                    texts = texts.child(label(&meta, 10.0, 400.0, t.dim(0.45)).truncate());
+                }
+                list = list.child(
+                    row()
+                        .key(format!("terminal-history-{i}"))
+                        .items_center()
+                        .gap(8.0)
+                        .px(6.0)
+                        .py(4.0)
+                        .radius(6.0)
+                        .fill(if i == term.history_index {
+                            t.wash(0.07)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover(t.wash(0.045))
+                        .child(
+                            row()
+                                .role("button")
+                                .label(entry.display_command.clone())
+                                .items_center()
+                                .gap(8.0)
+                                .grow(1.0)
+                                .shrink()
+                                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                    pick_term_history(
+                                        s,
+                                        i,
+                                        crate::terminal::HistoryPick::Insert,
+                                        tx,
+                                    );
+                                })
+                                .child(label(&badge, 10.0, 400.0, badge_color).min_w(64.0).shrink())
+                                .child(texts),
+                        )
+                        .child(
+                            row()
+                                .key(format!("terminal-history-run-{i}"))
+                                .role("button")
+                                .label("Run")
+                                .h(28.0)
+                                .items_center()
+                                .px(10.0)
+                                .radius(7.0)
+                                .hover(t.wash(0.05))
+                                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                    pick_term_history(s, i, crate::terminal::HistoryPick::Run, tx);
+                                })
+                                .child(label("Run", 13.0, 400.0, t.dim(0.8))),
+                        ),
                 );
             }
+            panel = panel.child(list.scroll(ScrollSpec::default()).shrink());
         }
+        let footer = match term.history_total {
+            Some((total, cap)) => format!(
+                "Enter inserts without running · Shift+Enter or Run runs it · {total} of {cap} kept on this machine"
+            ),
+            None => "Enter inserts without running · Shift+Enter or Run runs it".to_owned(),
+        };
         pane = pane
-            .child(panel.child(label(
-                "Enter runs the typed line in the active terminal",
-                10.0,
-                400.0,
-                t.dim(0.45),
-            )))
+            .child(panel.child(label(&footer, 10.0, 400.0, t.dim(0.45))))
             .child(el().h(1.0).fill(t.wash(0.08)));
     }
     pane.child(screen.scroll(ScrollSpec::default()).shrink().min_h(0.0))
@@ -6486,6 +7290,219 @@ mod tests {
         assert!(!key(&mut s, &plain, &mut tx));
     }
     #[test]
+    fn terminal_pane_keys_reach_daemon_and_history_wires() {
+        use crate::terminal::{HistoryEntry, HistoryPage, HistoryPick, In, Info, Out};
+        use rune::Mods;
+        let ev = |key: Key, mods: Mods| KeyEvent { key, mods };
+        let ctrl = Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        };
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        s.rest.terminal_open = true;
+        s.rest.term.open(Some("t1".to_owned()));
+        s.rest.term.apply(In::Listed(Ok(vec![Info {
+            id: "term-1".to_owned(),
+            thread_id: Some("t1".to_owned()),
+            cwd: "/home/grope/koko".to_owned(),
+            cols: 69,
+            rows: 24,
+            title: "zsh".to_owned(),
+            alive: true,
+            exit_code: None,
+        }])));
+        s.rest.term.outbox.clear();
+        let sent = |s: &State| -> Vec<u8> {
+            s.rest
+                .term
+                .outbox
+                .iter()
+                .flat_map(|out| match out {
+                    Out::Input { bytes, .. } => bytes.clone(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        };
+        // Raw keys from the pane: Ctrl-C/D/Z, arrow, Tab,
+        // text, Backspace queue their xterm bytes in order.
+        for event in [
+            ev(Key::Command('c'), ctrl),
+            ev(Key::Command('d'), ctrl),
+            ev(Key::Command('z'), ctrl),
+            ev(Key::Up, Mods::default()),
+            ev(Key::Tab, Mods::default()),
+            ev(Key::Text("x".to_owned()), Mods::default()),
+            ev(Key::Backspace, Mods::default()),
+        ] {
+            assert!(terminal_key(&mut s, &event, &mut tx), "{event:?}");
+        }
+        assert_eq!(sent(&s), b"\x03\x04\x1a\x1b[A\tx\x7f");
+        // Shift+PageUp is viewport scroll, not shell input.
+        s.rest.term.outbox.clear();
+        assert!(!terminal_key(
+            &mut s,
+            &ev(Key::PageUp, Mods::SHIFT),
+            &mut tx
+        ));
+        assert!(s.rest.term.outbox.is_empty());
+        // Plain Ctrl+V belongs to the shell; the shifted
+        // chord is paste. History chord opens the panel.
+        assert_eq!(terminal_command(&ev(Key::Command('v'), ctrl)), None);
+        let shifted = if cfg!(target_os = "macos") {
+            Mods {
+                logo: true,
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            }
+        } else {
+            Mods {
+                shift: true,
+                ..ctrl
+            }
+        };
+        assert_eq!(
+            terminal_command(&ev(Key::Command('v'), shifted)),
+            Some(TermCommand::Paste)
+        );
+        assert_eq!(
+            terminal_command(&ev(Key::End, shifted)),
+            Some(TermCommand::Latest)
+        );
+        assert!(terminal_key(
+            &mut s,
+            &ev(Key::Command('h'), shifted),
+            &mut tx
+        ));
+        assert!(s.rest.term_history_open);
+        assert_eq!(
+            s.rest.term.outbox.last().map(Out::call),
+            Some((
+                "terminals.history.list",
+                serde_json::json!({
+                    "thread_id": "t1", "failures_only": false, "limit": 100
+                })
+            ))
+        );
+        // Answer folds; ↑↓ move, Shift+Enter runs + closes.
+        let entry = |command: &str| HistoryEntry {
+            command: command.to_owned(),
+            display_command: command.to_owned(),
+            exit_code: Some(0),
+            project_name: Some("koko".to_owned()),
+            cwd: "/home/grope/koko".to_owned(),
+            secret_like: false,
+            started_at: "2026-12-23T00:00:00Z".to_owned(),
+            finished: true,
+        };
+        s.rest.term.apply(In::History(Ok(HistoryPage {
+            entries: vec![entry("git status"), entry("cargo test")],
+            total: 2,
+            cap: 500,
+        })));
+        assert!(term_history_key(
+            &mut s,
+            &ev(Key::Down, Mods::default()),
+            &mut tx
+        ));
+        assert_eq!(s.rest.term.history_index, 1);
+        assert!(term_history_key(
+            &mut s,
+            &ev(Key::Up, Mods::default()),
+            &mut tx
+        ));
+        assert_eq!(s.rest.term.history_index, 0);
+        s.rest.term.outbox.clear();
+        assert!(term_history_key(
+            &mut s,
+            &ev(Key::Enter, Mods::SHIFT),
+            &mut tx
+        ));
+        assert_eq!(sent(&s), b"git status\r");
+        assert!(!s.rest.term_history_open, "pick closes the panel");
+        // Search debounces 120 ms in tick, then asks.
+        open_term_history(&mut s, &mut tx);
+        s.rest.term.outbox.clear();
+        s.rest.term_history_query = TextEdit::new("git");
+        s.rest.tick(10.0, Link::Online, "t1");
+        s.rest.tick(10.05, Link::Online, "t1");
+        assert!(s.rest.term.outbox.is_empty(), "still debouncing");
+        s.rest.tick(10.13, Link::Online, "t1");
+        assert_eq!(
+            s.rest.term.outbox.last().map(Out::call),
+            Some((
+                "terminals.history.list",
+                serde_json::json!({
+                    "thread_id": "t1", "query": "git",
+                    "failures_only": false, "limit": 100
+                })
+            ))
+        );
+        // Scope toggle carries the typed query in one ask;
+        // Escape closes; insert sends no newline.
+        s.rest.term_history_query = TextEdit::new("ls");
+        sync_term_history_query(&mut s);
+        s.rest.term.toggle_history_scope();
+        assert_eq!(
+            s.rest.term.outbox.last().map(Out::call),
+            Some((
+                "terminals.history.list",
+                serde_json::json!({
+                    "query": "ls", "failures_only": false, "limit": 100
+                })
+            ))
+        );
+        s.rest.term.outbox.clear();
+        pick_term_history(&mut s, 1, HistoryPick::Insert, &mut tx);
+        assert_eq!(sent(&s), b"cargo test");
+        assert!(!s.rest.term_history_open);
+        // Root palette chords yield while the screen holds
+        // focus, and work again once it blurs.
+        s.rest.term_focused = true;
+        assert!(!key(&mut s, &ev(Key::Command('c'), shifted), &mut tx));
+        assert!(!key(&mut s, &ev(Key::Left, Mods::ALT), &mut tx));
+        s.rest.term_focused = false;
+        assert!(key(&mut s, &ev(Key::Left, Mods::ALT), &mut tx));
+        // A stranded typed line runs on Enter, box clears.
+        s.rest.term.outbox.clear();
+        s.rest.term_input = TextEdit::new("ls -la");
+        assert!(terminal_key(
+            &mut s,
+            &ev(Key::Enter, Mods::default()),
+            &mut tx
+        ));
+        assert_eq!(sent(&s), b"ls -la\r");
+        assert!(s.rest.term_input.text.is_empty());
+        // Exited session swallows shell keys; seeded scene
+        // leaves them to the line box.
+        s.rest.term.apply(In::Exited {
+            terminal_id: "term-1".to_owned(),
+            exit_code: Some(0),
+        });
+        s.rest.term.outbox.clear();
+        assert!(terminal_key(
+            &mut s,
+            &ev(Key::Text("x".to_owned()), Mods::default()),
+            &mut tx
+        ));
+        assert!(s.rest.term.outbox.is_empty());
+        let mut seeded = State::default();
+        seeded.rest.term.seed(vec!["% ls".to_owned()]);
+        assert!(!terminal_key(
+            &mut seeded,
+            &ev(Key::Text("x".to_owned()), Mods::default()),
+            &mut tx
+        ));
+        // Meta line: project · folder · when · masked.
+        let mut masked = entry("export TOKEN=…");
+        masked.secret_like = true;
+        let at = rfc3339_secs("2026-12-23T01:00:00Z").unwrap();
+        assert_eq!(history_meta(&masked, at), "koko · koko · 1h ago · masked");
+        assert_eq!(history_when("2026-12-01T00:00:00Z", at), "Dec 1");
+    }
+    #[test]
     fn machines_live_fold_and_single_flight() {
         use crate::machines_rpc::{MachineRow, NetworkStatus};
         let mut rest = Rest::default();
@@ -6593,6 +7610,144 @@ mod tests {
         run_palette(&mut state, PaletteAction::NewSpace);
         assert_eq!(state.rest.dialog, Some(Dialog::NewSpace));
         assert!(state.rest.intents.is_empty());
+    }
+
+    #[test]
+    fn palette_ranking_tiers_keywords_and_highlights() {
+        // v1 paletteSearch.test.ts shape (9d88482): title
+        // matches ahead of project-name matches, exact
+        // accents ahead of folded-only, input order
+        // inside a tier. Input is reverse tier order.
+        let mut state = State::default();
+        state.rest.open_palette();
+        let project = state.projects[0].clone();
+        let thread = state.projects[0].threads[0].clone();
+        let row = |title: &str, name: &str| {
+            let mut p = project.clone();
+            p.name = name.to_owned();
+            let mut th = thread.clone();
+            th.id = title.to_owned();
+            th.title = title.to_owned();
+            p.threads = vec![th];
+            p
+        };
+        state.projects = vec![
+            row("other", "Café"),
+            row("café notes", "Zed"),
+            row("plain", "Cafe"),
+            row("cafe notes", "Zed"),
+            row("cafe second", "Zed"),
+        ];
+        state.recents.clear();
+        state.rest.tasks.clear();
+        let threads = |state: &State| {
+            palette_items(state)
+                .into_iter()
+                .filter(|i| i.group == "Threads")
+                .collect::<Vec<_>>()
+        };
+        state.rest.palette_query.text = "cafe".to_owned();
+        let items = threads(&state);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["cafe notes", "cafe second", "plain", "café notes", "other"],
+            "exact label, exact project, folded label, folded project"
+        );
+        assert_eq!(items[0].keywords, "cafe notes Zed");
+        assert_eq!(items[0].highlights, [(0, 4)]);
+        assert!(items[2].highlights.is_empty(), "project-only: no highlight");
+        assert_eq!(items[3].highlights, [(0, 5)], "folded label range");
+        assert!(items[4].highlights.is_empty());
+        // Exact-accent query flips which rows are exact:
+        // the accented title/project lead, the plain
+        // spellings follow as folded-only.
+        state.rest.palette_query.text = "café".to_owned();
+        let items = threads(&state);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["café notes", "other", "cafe notes", "cafe second", "plain"]
+        );
+        assert_eq!(items[0].highlights, [(0, 5)]);
+        // Project-only matches list at all (pre-delta they
+        // did not): query the project name alone.
+        state.rest.palette_query.text = "zed".to_owned();
+        assert_eq!(threads(&state).len(), 3);
+    }
+
+    #[test]
+    fn palette_browse_limit_and_search_all() {
+        let mut state = State::default();
+        state.rest.open_palette();
+        let thread = state.projects[0].threads[0].clone();
+        state.projects[0].threads = (0..45)
+            .map(|i| {
+                let mut th = thread.clone();
+                th.id = format!("t{i}");
+                th.title = if i == 44 {
+                    "needle past slice".to_owned()
+                } else {
+                    format!("thread {i}")
+                };
+                th
+            })
+            .collect();
+        state.projects.truncate(1);
+        state.recents.clear();
+        state.rest.tasks.clear();
+        let count = |state: &State| {
+            palette_items(state)
+                .iter()
+                .filter(|i| i.group == "Threads")
+                .count()
+        };
+        assert_eq!(count(&state), PALETTE_THREAD_BROWSE_LIMIT, "browse caps");
+        state.rest.palette_query.text = "needle".to_owned();
+        let items = palette_items(&state);
+        let found: Vec<&str> = items
+            .iter()
+            .filter(|i| i.group == "Threads")
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(found, ["needle past slice"], "search sees past the slice");
+    }
+
+    #[test]
+    fn palette_fold_and_non_thread_single_tier() {
+        assert_eq!(fold_palette("Café Œuvre ß İ"), "cafe oeuvre ss i");
+        assert_eq!(fold_palette("cafe\u{301}"), "cafe", "decomposed accent");
+        assert_eq!(
+            PaletteQuery::new("cafe").label_ranges("cafe\u{301} x"),
+            [(0, 6)],
+            "combining mark rides the highlight"
+        );
+        assert!(
+            PaletteQuery::new("cafe").label_ranges("plain").is_empty(),
+            "no label match, no ranges (keywords never consulted)"
+        );
+        // Non-thread groups keep one tier: a folded-only
+        // task ahead of an exact one stays ahead.
+        let mut state = State::default();
+        state.rest.open_palette();
+        state.projects.clear();
+        state.recents.clear();
+        state.rest.tasks = vec![
+            live_task("a", 1, "2026-12-09T09:00:00Z"),
+            live_task("b", 1, "2026-12-09T09:00:00Z"),
+        ];
+        state.rest.tasks[0].title = "café task".to_owned();
+        state.rest.tasks[1].title = "cafe task".to_owned();
+        state.rest.palette_query.text = "cafe".to_owned();
+        let items = palette_items(&state);
+        let labels: Vec<&str> = items
+            .iter()
+            .filter(|i| i.group == "Tasks")
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(labels, ["café task", "cafe task"]);
+        let suggested = items.iter().find(|i| i.group == "Suggested");
+        assert!(suggested.is_none(), "no suggested row matches cafe");
     }
 
     #[test]
