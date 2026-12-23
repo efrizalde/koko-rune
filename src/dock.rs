@@ -2768,7 +2768,8 @@ fn search(
 }
 
 fn divider(t: Tokens) -> El {
-    el().h(1.0).mx(6.0).mt(3.0).mb(5.0).fill(t.border_light())
+    // mb4: source strip top lands on the ref row (y429).
+    el().h(1.0).mx(6.0).mt(3.0).mb(4.0).fill(t.border_light())
 }
 
 /// Skeleton lines while a pane reads (v1 `LoadingLines`:
@@ -3926,7 +3927,9 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
     let mut pane = col()
         .key("commit-history")
         .px(8.0)
-        .pt(5.0)
+        // pt4: 4px under the filter field, as in the refs
+        // (search y511, first commit row y539).
+        .pt(4.0)
         .gap(3.0)
         .child(header);
     if dock.seeded {
@@ -4374,7 +4377,9 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
     let _ = &mut source_row;
     let mut caption = row().items_center().gap(6.0).child(
         label(&dock.source.label(dock), 11.0, 400.0, t.dim(0.34))
-            .h(16.0)
+            // h14: caption zone is 30px in the refs
+            // (source strip bottom y452, filter top y483).
+            .h(14.0)
             .pt(3.0)
             .grow(1.0)
             .shrink()
@@ -7566,7 +7571,10 @@ pub fn view(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
     let mut shell = col()
         .key("right-dock")
         .w(WIDTH)
-        .h_full()
+        // No h_full: stretch to the card row so the frame
+        // row paints under the shell (refs: card bottom
+        // y811, frame below; card mb8 cross-axis shrink is
+        // a shell-wide residual, not dock-local).
         .min_h(0.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
