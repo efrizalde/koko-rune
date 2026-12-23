@@ -27,7 +27,15 @@ static COPY: Icon = glyph(
 );
 static PIN_DIAG: Icon = glyph(
     "pin-diag",
-    r#"<path d="M15.5 2.5 21.5 8.5l-2.8 1.2-4.6 4.6-3.4.4-.4-3.4 4.6-4.6Z" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m10.3 14.7-5.8 5.8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#,
+    r#"<path d="M15.5 2.5 21.5 8.5l-2.8 1.2-4.6 4.6-3.4.4-.4-3.4 4.6-4.6Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m10.3 14.7-5.8 5.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+static BRANCH_Y: Icon = glyph(
+    "branch-y",
+    r#"<circle cx="6" cy="5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="18" cy="5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6 7.6c0 4 6 3.4 6 7.4v4M18 7.6c0 4-6 3.4-6 7.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+static EDIT_SQ: Icon = glyph(
+    "edit-sq",
+    r#"<path d="M12 20h9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#,
 );
 static FORK: Icon = glyph(
     "fork",
@@ -57,11 +65,23 @@ static WRAP_ICON: Icon = glyph(
 );
 static FILE_ICON: Icon = glyph(
     "file",
-    r##"<path d="M6 3h8l4 4v14H6Z" fill="#FFF5EC" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M14 3v4h4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##,
+    r##"<path d="M6 3h8l4 4v14H6Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M14 3v4h4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##,
 );
 static GEAR_ICON: Icon = glyph(
     "gear-file",
-    r#"<circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-dasharray="3.4 2.2"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
+    r#"<circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="3.4" stroke-dasharray="3.2 2.0"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
+);
+static EXTERNAL: Icon = glyph(
+    "external",
+    r#"<path d="M14 4h6v6M20 4l-9 9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M19 13.5V19a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 4 19V7A1.5 1.5 0 0 1 5.5 5.5H11" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+);
+static DOTS_H: Icon = glyph(
+    "dots-h",
+    r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#,
+);
+static UNDO_ARROW: Icon = glyph(
+    "undo-arrow",
+    r#"<path d="M9 14 4 9l5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
 static TERM: Icon = glyph(
     "term",
@@ -142,7 +162,9 @@ pub enum PlanStatus {
 /// Which seeded slice a scene paints (scroll framing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Slice {
-    /// Rich tail (rich-bottom refs): previous footer + 4 turns.
+    /// Rich tail (8e4c057 rich-bottom refs): previous
+    /// edited-files card rows 1..4 + its footer, then the
+    /// last turn whole with its edited-files card.
     #[default]
     Tail,
     /// Rich head (rich-top refs): date, worked fold, markdown.
@@ -900,20 +922,21 @@ enum FooterKind {
 }
 
 fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
+    // 8e4c057 refs: footer glyphs are muted ink, 32px pitch.
     let mut row = row()
         .key(key.to_owned())
         .h(20.0)
         .pt(2.0)
         .items_center()
-        .gap(18.0)
-        .child(icon(&RETRY, 13.0).color(t.pack(0x0070_B8F3)));
+        .gap(19.0)
+        .child(icon(&BRANCH_Y, 13.0).color(t.dim(0.58)));
     if kind == FooterKind::Last {
-        row = row.child(icon(&REGEN, 13.0).color(t.pack(0x0070_B8F3)));
+        row = row.child(icon(&REGEN, 13.0).color(t.dim(0.58)));
     }
-    row.child(icon(&COPY, 13.0).color(t.pack(0x0070_B8F3)))
-        .child(icon(&FORK, 13.0).color(t.pack(0x007F_D7A0)))
-        .child(icon(&BOOKMARK, 13.0).color(t.pack(0x00FC_A3C1)))
-        .child(icon(&PIN_DIAG, 13.0).color(t.pack(0x00FC_7E92)))
+    row.child(icon(&COPY, 13.0).color(t.dim(0.58)))
+        .child(icon(&FORK, 13.0).color(t.dim(0.58)))
+        .child(icon(&EDIT_SQ, 13.0).color(t.dim(0.58)))
+        .child(icon(&PIN_DIAG, 13.0).color(t.dim(0.58)))
         .child(label(at, 12.5, 400.0, t.dim(0.58)))
 }
 
@@ -1022,18 +1045,20 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -
 /// Edited-files card (v1 turn diff card): header + one row per
 /// file in the seeded thread diff. `rows` selects a slice for
 /// the scrolled-off previous card in the dock framing.
-/// The palette-ref full column paints full file names
-/// with the diff stats trailing; the dock column truncates.
+/// The full column (rich-bottom/palette refs) paints full
+/// file names with the diff stats trailing; the dock column
+/// truncates. Glyphs are muted ink (8e4c057 refs).
 fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
     let header = rows.start == 0;
-    let wide = slice == Slice::Palette;
+    let wide = matches!(slice, Slice::Palette | Slice::Tail);
     // (wide name, dock-truncated name, adds, dels, generated)
     const FILES: [(&str, &str, &str, &str, bool); 4] = [
-        ("src/payments/webhook.rs", "src/pa…", "+42", "−18", false),
-        ("src/payments/retry.rs", "src/pay…", "+87", "−0", false),
-        ("tests/webhook_retry.rs", "tests/w…", "+64", "−6", false),
-        ("Cargo.lock", "", "+12", "−12", true),
+        ("src/payments/webhook.rs", "src/pa…", "+42", "-18", false),
+        ("src/payments/retry.rs", "src/pay…", "+87", "-0", false),
+        ("tests/webhook_retry.rs", "tests/w…", "+64", "-6", false),
+        ("Cargo.lock", "", "+12", "-12", true),
     ];
+    let divider = |t: Tokens| el().h(1.0).w_full().fill(t.wash(0.05));
     let mut card = col()
         .key(if header {
             "edited-card"
@@ -1042,75 +1067,77 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
         })
         .w_full()
         .radius(12.0)
-        .fill(if slice == Slice::Dock {
-            Color::TRANSPARENT
-        } else {
-            t.wash(0.025)
-        })
+        // Ref card interior is the content surface; only
+        // the hairline border/divider paint.
+        .fill(Color::TRANSPARENT)
         .border(
             1.0,
             if slice == Slice::Dock {
                 Color::TRANSPARENT
             } else {
-                t.wash(0.07)
+                t.wash(0.05)
             },
         );
     if header {
-        card = card.child(
-            row()
-                .h(54.0)
-                .items_center()
-                .gap(8.0)
-                .pl(14.0)
-                .pr(10.0)
-                .child(icon(&FILE_ICON, 14.0).color(t.dim(0.55)))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(1.0)
-                        .child(label("Edited 4 files", 13.5, 500.0, t.text))
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .child(label("+205", 12.5, 500.0, t.green))
-                                .child(label("−36", 12.5, 500.0, t.red)),
-                        ),
-                )
-                .child(label("Undo", 13.0, 400.0, t.dim(0.68)))
-                .child(
-                    row()
-                        .h(26.0)
-                        .items_center()
-                        .px(10.0)
-                        .radius(8.0)
-                        .fill(t.wash(0.06))
-                        .child(label("Review", 13.0, 500.0, t.text)),
-                )
-                .child(icon(&crate::CHEV_R, 12.0).color(t.pack(0x0070_B8F3))),
-        );
+        card = card
+            .child(
+                row()
+                    .h(58.0)
+                    .items_center()
+                    .gap(8.0)
+                    .pl(16.0)
+                    .pr(16.0)
+                    .child(icon(&FILE_ICON, 14.0).color(t.dim(0.55)))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(1.0)
+                            .child(label("Edited 4 files", 13.5, 500.0, t.text))
+                            .child(
+                                row()
+                                    .gap(6.0)
+                                    .child(label("+205", 12.5, 500.0, t.green))
+                                    .child(label("-36", 12.5, 500.0, t.red)),
+                            ),
+                    )
+                    .child(label("Undo", 13.0, 400.0, t.dim(0.68)))
+                    .child(icon(&UNDO_ARROW, 13.0).color(t.dim(0.55)))
+                    .child(
+                        row()
+                            .h(26.0)
+                            .items_center()
+                            .px(10.0)
+                            .radius(8.0)
+                            .fill(t.wash(0.06))
+                            .child(label("Review", 13.0, 500.0, t.text)),
+                    )
+                    .child(icon(&crate::CHEV_D, 11.0).color(t.dim(0.55))),
+            )
+            .child(divider(t));
     }
-    for (wide_name, narrow_name, adds, dels, generated) in &FILES[rows] {
+    for (i, (wide_name, narrow_name, adds, dels, generated)) in FILES[rows].iter().enumerate() {
+        if i > 0 {
+            card = card.child(divider(t));
+        }
         let mut row_ = row()
-            .h(45.0)
+            .h(44.0)
             .items_center()
-            .gap(8.0)
-            .pl(12.0)
+            .gap(10.0)
+            .pl(16.0)
             .pr(12.0)
-            .child(icon(&crate::CHEV_R, 11.0).color(t.pack(0x0070_B8F3)))
-            .child(if slice == Slice::Dock {
-                icon(&GEAR_ICON, 15.0).color(t.dim(0.55))
-            } else {
-                el().size(16.0, 16.0)
-                    .radius(8.0)
-                    .fill(hue(0x00C9_6A45).alpha(0.0))
-                    .border(1.4, hue(0x00C9_6A45).alpha(0.8))
-            });
+            .child(icon(&crate::CHEV_R, 11.0).color(t.dim(0.45)))
+            .child(icon(&GEAR_ICON, 16.0).color(t.dim(0.78)));
         if wide {
+            // v1 dims the directory, filename stays ink.
+            let (dir, base) = match wide_name.rfind('/') {
+                Some(i) => (&wide_name[..=i], &wide_name[i + 1..]),
+                None => ("", *wide_name),
+            };
             row_ = row_.child(
-                label(wide_name, 13.5, 400.0, t.text)
-                    .grow(1.0)
+                row()
                     .shrink()
-                    .truncate(),
+                    .child(label(dir, 13.5, 400.0, t.dim(0.55)).truncate())
+                    .child(label(base, 13.5, 400.0, t.text).truncate()),
             );
             if *generated {
                 row_ = row_.child(
@@ -1123,28 +1150,29 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                         .child(label("generated", 11.0, 400.0, t.dim(0.55))),
                 );
             }
+            row_ = row_.child(el().grow(1.0));
         } else if narrow_name.is_empty() {
-            row_ = row_.child(
-                row()
-                    .h(18.0)
-                    .items_center()
-                    .px(7.0)
-                    .radius(9.0)
-                    .fill(t.wash(0.06))
-                    .child(label("generated", 11.0, 400.0, t.dim(0.55))),
-            );
+            row_ = row_
+                .child(
+                    row()
+                        .h(18.0)
+                        .items_center()
+                        .px(7.0)
+                        .radius(9.0)
+                        .fill(t.wash(0.06))
+                        .child(label("generated", 11.0, 400.0, t.dim(0.55))),
+                )
+                .child(el().grow(1.0));
         } else {
-            row_ = row_.child(label(narrow_name, 13.5, 400.0, t.text).w(62.0).truncate());
+            row_ = row_
+                .child(label(narrow_name, 13.5, 400.0, t.text).w(62.0).truncate())
+                .child(el().grow(1.0));
         }
         row_ = row_
             .child(label(adds, 12.5, 500.0, t.green))
-            .child(label(dels, 12.5, 500.0, t.red));
-        if !wide {
-            row_ = row_.child(el().grow(1.0));
-        }
-        row_ = row_
-            .child(icon(&FILE_ICON, 13.0).color(t.pack(0x00FC_D065)))
-            .child(icon(&crate::PANEL_R, 14.0).color(t.pack(0x006C_B4EE)));
+            .child(label(dels, 12.5, 500.0, t.red))
+            .child(icon(&EXTERNAL, 13.0).color(t.dim(0.55)))
+            .child(icon(&DOTS_H, 13.0).color(t.dim(0.55)));
         card = card.child(row_);
     }
     card
@@ -1225,6 +1253,8 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
     // 2 low in dock refs), so their pt/spacers stay.
     let body_pt = if turn.user.is_empty() {
         16.0
+    } else if s.slice == Slice::Tail {
+        43.0
     } else if s.slice == Slice::Palette {
         41.0
     } else if s.slice == Slice::Dock {
@@ -1239,12 +1269,16 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
     col_el = col_el.child(body);
     if turn.edited_card {
         col_el = col_el
-            .child(el().h(14.0))
+            .child(el().h(if s.slice == Slice::Tail { 12.0 } else { 14.0 }))
             .child(edited_card(t, 0..4, s.slice));
     }
     if !turn.at.is_empty() {
         col_el = col_el
-            .child(el().h(if s.slice == Slice::Palette { 6.0 } else { 2.0 }))
+            .child(el().h(match s.slice {
+                Slice::Palette => 6.0,
+                Slice::Tail => 10.0,
+                _ => 2.0,
+            }))
             .child(footer(
                 &turn.at,
                 t,
@@ -1559,26 +1593,27 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
     let mut column = col().key("transcript-column").w(column_w);
     match s.slice {
         Slice::Tail => {
-            // b482d8f rich-bottom framing: the ship-column
-            // answer at the top (its user bubble scrolled off),
-            // then the last three turns whole.
-            column = column.child(el().h(18.0));
-            for (i, turn) in s.transcript.iter().enumerate().skip(1) {
-                if i > 1 {
-                    column = column.child(el().h(14.0));
-                }
-                // First tail turn: user bubble scrolled off.
-                let framed;
-                let turn = if i == 1 {
-                    framed = Turn {
-                        user: String::new(),
-                        ..turn.clone()
-                    };
-                    &framed
-                } else {
-                    turn
+            // 8e4c057 rich-bottom framing: previous turn's
+            // edited-files card rows 1..4 + its footer, then
+            // the last turn whole with its card.
+            column = column
+                .child(el().h(13.0))
+                .child(edited_card(t, 1..4, Slice::Tail))
+                .child(el().h(8.0))
+                .child(footer(
+                    "9:15 AM",
+                    t,
+                    "footer-tail-prev",
+                    FooterKind::Earlier,
+                ))
+                .child(el().h(14.0));
+            if let Some(turn) = s.transcript.last() {
+                let last = s.transcript.len() - 1;
+                let framed = Turn {
+                    edited_card: true,
+                    ..turn.clone()
                 };
-                column = column.child(turn_el(turn, i, s, t, &mut paint(i)));
+                column = column.child(turn_el(&framed, last, s, t, &mut paint(last)));
             }
         }
         Slice::Dock => {
@@ -1587,7 +1622,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
             column = column
                 .child(el().h(16.0))
                 .child(edited_card(t, 2..4, Slice::Dock))
-                .child(el().h(2.0))
+                .child(el().h(3.0))
                 .child(footer(
                     "9:15 AM",
                     t,
@@ -1604,7 +1639,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
             // Palette ref: previous card rows 1..4 at the
             // top, its footer, then the last turn whole.
             column = column
-                .child(el().h(14.0))
+                .child(el().h(15.0))
                 .child(edited_card(t, 1..4, Slice::Palette))
                 .child(el().h(8.0))
                 .child(footer(

@@ -173,42 +173,25 @@ impl Tokens {
         self.ink.alpha(a)
     }
 
-    /// v1 icon-pack colour by its light value (measured off
-    /// the b482d8f refs): sidebar/titlebar/palette/composer
-    /// glyphs paint full-strength in light and a dimmed twin
-    /// in dark; unlisted colours (brand/full-strength pack
-    /// hues on settings/dock surfaces) pass through.
+    /// Glyph ink by its old icon-pack colour value: the
+    /// 8e4c057 refs paint chrome/sidebar/composer glyphs
+    /// muted ink, not pack colour (brand marks keep their
+    /// own colours at the call site). The one pack value
+    /// that is a fill, not a glyph — the rail/dock
+    /// selection tint — keeps its light blue / dark lime
+    /// twin; the forward disc is a plain wash.
     pub(crate) fn pack(self, light: u32) -> Color {
-        let rgb = if self.dark {
-            match light {
-                0x006C_B4EE | 0x0069_B3EF | 0x0070_B8F3 | 0x006E_B6F0 | 0x0067_B0EC
-                | 0x0073_BBF7 | 0x0069_AFEC => 0x0044_8BC6,
-                0x0065_B1F0 => 0x0046_93D4,
-                0x0083_BEEE => 0x003B_76A7,
-                0x00B0_CDE0 => 0x0034_5068,
-                // Selection fill twin: lime tint, not pack blue.
-                0x00D7_E3E8 => 0x0049_4E3E,
-                0x00FE_8FB7 => 0x00F9_8AB2,
-                0x00F8_9EBD => 0x00D3_7999,
-                0x00F8_9FBE => 0x00CD_7595,
-                0x00FC_A3C1 => 0x00C9_7191,
-                0x00FC_A3C2 => 0x00CF_7797,
-                0x00F4_B4C9 => 0x009B_5C72,
-                0x00FC_7E92 => 0x00CF_5267,
-                0x00FA_CE63 => 0x00CB_A038,
-                0x00F8_CC60 => 0x00D3_A73C,
-                0x00FE_C844 => 0x00F9_C33F,
-                0x00FC_D065 => 0x00C9_9E36,
-                0x008C_D7A8 => 0x0047_8E63,
-                0x0079_D29C => 0x0054_AD78,
-                0x007B_D39C | 0x0082_DAA5 => 0x0053_A976,
-                0x007F_D7A0 => 0x004F_A873,
-                other => other,
+        match light {
+            0x00D7_E3E8 => {
+                if self.dark {
+                    hue(0x0049_4E3E)
+                } else {
+                    hue(0x00D7_E3E8)
+                }
             }
-        } else {
-            light
-        };
-        Color::srgb(rgb)
+            0x00B0_CDE0 => self.wash(0.14),
+            _ => self.dim(0.72),
+        }
     }
 }
 
@@ -220,7 +203,7 @@ const CLAUDE: Color = Color {
     a: 1.0,
 };
 
-/// v1 glyph colours (b482d8f refs: icons paint in colour, not ink).
+/// Brand/status hues (provider marks, Pending, alerts).
 pub(crate) fn hue(rgb: u32) -> Color {
     Color::srgb(rgb)
 }
@@ -253,47 +236,48 @@ macro_rules! glyphs {
 // Icon-pack glyphs (24 viewBox): v1's set paints filled
 // in colour with darker accents, not monochrome outline.
 glyphs! {
-    HOME = r##"<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z" fill="#FFF5EC" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M9.5 21v-6.5h5V21Z" fill="#FFC740"/>"##;
-    TASKS = r##"<path d="m3.5 6 1.6 1.6L8 4.7M3.5 12l1.6 1.6L8 10.7M3.5 18l1.6 1.6L8 16.7" fill="none" stroke="#79D29C" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.5 5.5H21M11.5 11.5H21M11.5 17.5H21" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
+    HOME = r##"<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M9.5 21v-6.5h5V21Z" fill="currentColor" fill-opacity="0.35"/>"##;
+    TASKS = r##"<path d="m3.5 6 1.6 1.6L8 4.7M3.5 12l1.6 1.6L8 10.7M3.5 18l1.6 1.6L8 16.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.5 5.5H21M11.5 11.5H21M11.5 17.5H21" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
     FEATHER = r#"<path d="M12.67 19a2 2 0 0 0 1.42-.59l6.15-6.15a6 6 0 0 0-8.49-8.49L5.6 9.92A2 2 0 0 0 5 11.34V18a1 1 0 0 0 1 1Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8 2 22M17.5 15H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CALENDAR = r##"<rect x="3.5" y="5" width="17" height="15.5" rx="2.5" fill="#FFF5EC" fill-opacity="0.92" stroke="currentColor" stroke-width="2.1"/><path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h12a2.5 2.5 0 0 1 2.5 2.5V10h-17Z" fill="currentColor"/><path d="M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
-    BRANCH = r#"<circle cx="6" cy="5.5" r="2.6" fill="currentColor"/><circle cx="6" cy="18.5" r="2.6" fill="currentColor"/><circle cx="18" cy="18.5" r="2.6" fill="currentColor"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CHART = r##"<path d="M4 20.5h17" fill="none" stroke="#F8CC60" stroke-width="2.4" stroke-linecap="round"/><path d="M7 20v-5M12 20V9M17 20V4.5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>"##;
+    CALENDAR = r##"<rect x="3.5" y="5" width="17" height="15.5" rx="2.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h12a2.5 2.5 0 0 1 2.5 2.5V10h-17Z" fill="currentColor"/><path d="M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
+    BRANCH = r#"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    CHART = r##"<path d="M4 20.5h17" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M7 20v-5M12 20V9M17 20V4.5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>"##;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#;
-    GEAR = r##"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.2" fill="#FFC740"/>"##;
-    PANEL = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="#FFF5EC" fill-opacity="0.92" stroke="currentColor" stroke-width="1.8"/><path d="M3 6a2 2 0 0 1 2-2h4.5v16H5a2 2 0 0 1-2-2Z" fill="currentColor"/><path d="m13 9.5 3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    GEAR = r##"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.2" fill="currentColor" fill-opacity="0.35"/>"##;
+    PANEL = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 6a2 2 0 0 1 2-2h4.5v16H5a2 2 0 0 1-2-2Z" fill="currentColor"/><path d="m13 9.5 3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
     CHEV_D = r#"<path d="m5.5 9.5 6.5 6.5 6.5-6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="#C8E6F8" fill-opacity="0.8" stroke="currentColor" stroke-width="2.1"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
+    SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
+    TARGET = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/>"#;
     MAIL = r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    BELL = r#"<path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 3h-15Z" fill="currentColor" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M10 21a2.2 2.2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
-    LAPTOP = r##"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="1.6"/><path d="M3 19h18l-1.5-3h-15Z" fill="#FF8DB6" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
-    EDIT = r##"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="#FE8FB7" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 8v7M8.5 11.5h7" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
-    HISTORY = r#"<path d="M5 5v14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><path d="M19 5.5v13L9.5 12Z" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>"#;
+    BELL = r#"<path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 3h-15Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M10 21a2.2 2.2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    LAPTOP = r##"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="1.6"/><path d="M3 19h18l-1.5-3h-15Z" fill="currentColor" fill-opacity="0.5" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
+    EDIT = r#"<rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8.5v7M8.5 12h7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    HISTORY = r#"<path d="M5 5v14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M19 5.5v13L9.5 12Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#;
     CHECKS = r#"<path d="m3 12.5 4 4L15 8M11 16.5l1.5 1.5L20.5 9.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    FILTER = r#"<path d="M3 5h18l-7 8v5.5l-4 2V13Z" fill="currentColor" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
-    FOLDER = r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#FE9D5B" stroke-width="1.4" stroke-linejoin="round"/>"##;
-    ARCHIVE = r##"<rect x="3" y="4" width="18" height="5" rx="1" fill="currentColor" stroke="currentColor" stroke-width="2.1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9Z" fill="#FFF5EC" fill-opacity="0.85" stroke="currentColor" stroke-width="1.8"/><path d="M10 13h4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
-    PIN = r#"<path d="M9 4h6l-1 7 3.5 3.5H6.5L10 11Z" fill="currentColor"/><path d="M12 14.5V21" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    FILTER = r#"<path d="M4 6h16M7 12h10M10 18h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    FOLDER = r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
+    ARCHIVE = r#"<rect x="3" y="4" width="18" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9Z" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M10 13h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    PIN = r#"<path d="M15.5 2.5 21.5 8.5l-2.8 1.2-4.6 4.6-3.4.4-.4-3.4 4.6-4.6Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m10.3 14.7-5.8 5.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     ALERT = r##"<circle cx="12" cy="12" r="9.5" fill="currentColor"/><path d="M12 7v6" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="16.6" r="1.4" fill="#fff"/>"##;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
-    DOTS = r##"<rect x="2.5" y="7" width="19" height="10" rx="5" fill="currentColor"/><circle cx="8" cy="12" r="1.5" fill="#554D69"/><circle cx="12" cy="12" r="1.5" fill="#554D69"/><circle cx="16" cy="12" r="1.5" fill="#554D69"/>"##;
+    DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
     SWAP = r#"<path d="M4.5 12h15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><path d="M8 7 3.5 12 8 17M16 7l4.5 5L16 17" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SPINNER = r#"<path d="M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
     ARROW_UP = r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     FLAG = r#"<path d="M5.5 21V4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M5.5 4.5c4-2.2 7 2 12.5 0v8c-5.5 2-8.5-2.2-12.5 0Z" fill="currentColor"/>"#;
     KEYBOARD = r#"<rect x="2.5" y="6" width="19" height="12" rx="2" fill="currentColor" fill-opacity="0.8" stroke="currentColor" stroke-width="2.1"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    SHIELD = r##"<path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5Z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="m9 11.5 2.2 2.2L15.5 9.5" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    SHIELD = r#"<path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m9 11.5 2.2 2.2L15.5 9.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_L = r#"<path d="M9 5 4.5 10 9 15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 10h9a5.5 5.5 0 0 1 0 11h-2.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
     ARROW_R = r#"<path d="M4 12h15.5M14 5.5l6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    PANEL_R = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="#FFF5EC" fill-opacity="0.92" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/><circle cx="17.8" cy="9" r="1" fill="#FFF5EC"/><circle cx="17.8" cy="13" r="1" fill="#FFF5EC"/>"##;
-    SPLIT_PLUS = r##"<rect x="4" y="4" width="16" height="16" rx="3" fill="currentColor"/><path d="M12 8.5v7M8.5 12h7" stroke="#2B2148" stroke-width="2.2" stroke-linecap="round"/>"##;
-    WINDOW = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="#FFF5EC" fill-opacity="0.92" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/><circle cx="17.8" cy="9" r="1" fill="#FFF5EC"/><circle cx="17.8" cy="13" r="1" fill="#FFF5EC"/>"##;
+    PANEL_R = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/><circle cx="17.8" cy="9" r="1" fill="none"/><circle cx="17.8" cy="13" r="1" fill="none"/>"##;
+    SPLIT_PLUS = r#"<rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8.5v7M8.5 12h7" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    WINDOW = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/><circle cx="17.8" cy="9" r="1" fill="none"/><circle cx="17.8" cy="13" r="1" fill="none"/>"##;
     STAR = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="currentColor" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X = r#"<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
-    FILE = r##"<path d="M6 2.5h8L19 7.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V4A1.5 1.5 0 0 1 6.5 2.5Z" fill="#FFF5EC" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M13.5 2.5v5.5H19" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##;
-    IMAGE = r##"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="#C8E6F8" fill-opacity="0.7" stroke="currentColor" stroke-width="2.1"/><circle cx="9" cy="10" r="1.8" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m4 18 5.5-5.5 3 3L17 11l3 3.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##;
+    FILE = r##"<path d="M6 2.5h8L19 7.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V4A1.5 1.5 0 0 1 6.5 2.5Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M13.5 2.5v5.5H19" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##;
+    IMAGE = r##"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="9" cy="10" r="1.8" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m4 18 5.5-5.5 3 3L17 11l3 3.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##;
     HAND = r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.8-3.2L3 13.6a1.6 1.6 0 0 1 2.7-1.7L8 14.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHECK = r#"<path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     LOCK_OPEN = r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1"/><path d="M8 10.5V7a4 4 0 0 1 7.8-1.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
@@ -2003,10 +1987,10 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .items_center()
             .gap(20.0)
             .pr(48.0)
-            .child(chrome_button("tb-swap", &SWAP, t, hue(0x003B_82F6)))
-            .child(chrome_button("tb-term", &WINDOW, t, hue(0x00D9_9A2B)))
-            .child(chrome_button("tb-split", &PANEL_R, t, hue(0x0022_9E6B)))
-            .child(chrome_button("tb-window", &WINDOW, t, hue(0x005B_8DEF)));
+            .child(chrome_button("tb-swap", &SWAP, t, t.dim(0.72)))
+            .child(chrome_button("tb-term", &WINDOW, t, t.dim(0.72)))
+            .child(chrome_button("tb-split", &PANEL_R, t, t.dim(0.72)))
+            .child(chrome_button("tb-window", &WINDOW, t, t.dim(0.72)));
         return row()
             .key("titlebar")
             .h(46.0)
@@ -2400,7 +2384,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         ))
         .child(icon_button(
             &format!("project-{pi}-open"),
-            &CHEV_R,
+            if p.collapsed { &CHEV_R } else { &CHEV_D },
             t,
             t.pack(0x006C_B4EE),
         ));
@@ -2562,7 +2546,13 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)));
+        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)))
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(hue(0x00FA_CE63))
+                .absolute(15.0, 2.0),
+        );
     // Audit 2.1 header row: machine filter (flex-grow) + search + bell,
     // padding 8/4/6/8. App-menu lives in the titlebar (see titlebar()).
     // Trigger label (v1 MachineFilter): the chosen machine,
@@ -2602,7 +2592,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .child(
             el().size(16.0, 16.0)
                 .center()
-                .child(icon(&LAPTOP, 16.0).color(hue(0x004B_80D4)))
+                .child(icon(&LAPTOP, 16.0).color(t.dim(0.72)))
                 .child(
                     el().key("machine-dot")
                         .size(6.0, 6.0)
@@ -2623,7 +2613,8 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 .shrink()
                 .truncate(),
         )
-        .child(icon(&CHEV_D, 12.0).color(t.pack(0x006C_B4EE)));
+        .child(icon(&CHEV_R, 11.0).color(t.dim(0.45)))
+        .child(icon(&TARGET, 15.0).color(t.dim(0.62)));
     let header = row()
         .key("sidebar-header")
         .w_full()
@@ -4617,10 +4608,14 @@ fn seed_settings_tab(s: &mut State, mode: Mode, tab: usize) {
     s.settings.tab = tab;
     s.settings.theme = 2; // System, v1 default
     if tab == 4 {
-        // Providers redesign seed: installed catalog with
-        // versions/paths + registry grid (settings.rs).
+        // 8e4c057 settings-agents ref shape (fakedaemon
+        // seed): eight installed agents, no version/path,
+        // settings doc without disabled_providers (no
+        // switches), empty registry ("More agents" card).
         s.catalog = seed_catalog();
         s.settings.seed_agents();
+        s.settings.disabled_providers = None;
+        s.settings.registry = Some(Vec::new());
     }
     if tab == 13 {
         // Paired-devices seed: machines for the reach
@@ -4631,38 +4626,29 @@ fn seed_settings_tab(s: &mut State, mode: Mode, tab: usize) {
 }
 
 /// Seeded `providers.list` catalog for the providers
-/// scene: five installed (one unavailable), versions and
-/// executable paths as the daemon reports them.
+/// scene: the fakedaemon's eight installed agents, all
+/// available, no version or executable path reported.
 fn seed_catalog() -> Vec<daemon::ProviderRow> {
-    let row = |kind: &str, name: &str, version: &str, available: bool| daemon::ProviderRow {
+    let row = |kind: &str, name: &str| daemon::ProviderRow {
         kind: kind.to_owned(),
         display_name: name.to_owned(),
-        available,
-        unavailable_reason: if available {
-            None
-        } else {
-            Some("Not installed".to_owned())
-        },
-        version: if available {
-            Some(version.to_owned())
-        } else {
-            None
-        },
-        binary_path: if available {
-            Some(format!("/usr/local/bin/{kind}"))
-        } else {
-            None
-        },
+        available: true,
+        unavailable_reason: None,
+        version: None,
+        binary_path: None,
         supported_efforts: Vec::new(),
         models: Vec::new(),
         instances: vec!["default".to_owned()],
     };
     vec![
-        row("claude-code", "Claude Code", "2.1.0", true),
-        row("codex", "Codex", "0.42.0", true),
-        row("opencode", "OpenCode", "1.2.3", true),
-        row("pi", "pi", "0.9.1", true),
-        row("cursor", "Cursor", "", false),
+        row("codex", "Codex"),
+        row("claude-code", "Claude Code"),
+        row("opencode", "OpenCode"),
+        row("pi", "pi"),
+        row("omp", "Oh My Pi"),
+        row("cursor", "Cursor"),
+        row("antigravity", "Antigravity"),
+        row("grok-build", "Grok Build"),
     ]
 }
 
@@ -5064,15 +5050,13 @@ mod tests {
     use rune::{Env, Runtime};
 
     #[test]
-    fn pack_colours_dim_in_dark_and_pass_through_unlisted() {
+    fn pack_colours_are_muted_ink_except_selection_fill() {
         let light = Tokens::of(Mode::Light);
         let dark = Tokens::of(Mode::Dark);
-        assert_eq!(light.pack(0x006C_B4EE), hue(0x006C_B4EE));
-        assert_eq!(dark.pack(0x006C_B4EE), hue(0x0044_8BC6));
-        assert_eq!(dark.pack(0x00FE_C844), hue(0x00F9_C33F));
-        // Full-strength pack hues (settings/dock) never dim.
-        assert_eq!(dark.pack(0x004B_A8F5), hue(0x004B_A8F5));
-        assert_eq!(dark.pack(0x00FF_C740), hue(0x00FF_C740));
+        assert_eq!(light.pack(0x006C_B4EE), light.dim(0.72));
+        assert_eq!(dark.pack(0x00FE_C844), dark.dim(0.72));
+        assert_eq!(light.pack(0x00D7_E3E8), hue(0x00D7_E3E8));
+        assert_eq!(dark.pack(0x00D7_E3E8), hue(0x0049_4E3E));
     }
 
     #[test]
@@ -5558,7 +5542,9 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         assert!(rt.find("transcript-column").is_some());
-        assert!(rt.find("user-3").is_some());
+        assert!(rt.find("user-4").is_some());
+        assert!(rt.find("edited-card").is_some(), "rich-bottom card");
+        assert!(rt.find("edited-card-prev").is_some());
         assert!(rt.find("user-footer").is_none(), "no hover in ref framing");
         assert!(rt.find("footer-4").is_some());
         assert!(rt.find("composer").is_some(), "attached composer");
