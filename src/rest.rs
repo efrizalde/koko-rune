@@ -6325,7 +6325,7 @@ fn task_row(s: &State, i: usize, t: Tokens) -> El {
         .label(task.title.clone())
         .h(40.0)
         .items_center()
-        .pl(12.0)
+        .pl(9.0)
         .pr(20.0)
         .hover(t.wash(0.035))
         .press_fill(t.wash(0.06))
@@ -6853,10 +6853,10 @@ fn tasks_content(s: &State, t: Tokens) -> El {
             // headers carry a trailing calendar glyph.
             let done = status == TaskStatus::Done;
             let mut head = row()
-                .h(if first { 40.0 } else { 50.0 })
+                .h(if first { 41.0 } else { 50.0 })
                 .items_center()
                 .gap(10.0)
-                .pl(30.0)
+                .pl(29.0)
                 .pr(20.0)
                 .pt(if first { 4.0 } else { 14.0 })
                 .child(status_glyph(status, t))
