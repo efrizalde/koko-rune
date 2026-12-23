@@ -402,14 +402,16 @@ pub enum Event {
         /// Parsed status/code, or the daemon's error line.
         result: Result<MachineOutcome, String>,
     },
-    /// A `projects.add` settled; `request` echoes the create
-    /// so the optimistic card adopts the daemon id, or is
-    /// removed naming the failure (never faked added).
+    /// A `projects.add` / `projects.scan_repos` settled;
+    /// `request` echoes the call so the checklist sheet
+    /// takes the candidates, or the optimistic card adopts
+    /// the daemon id / is removed naming the failure (never
+    /// faked added).
     ProjectAdded {
-        /// The create that settled.
+        /// The create/scan that settled.
         request: Box<crate::projects::AddRequest>,
-        /// Daemon project id, or the failure line.
-        result: Result<String, String>,
+        /// Daemon project id or scan result, or the failure.
+        result: Result<crate::projects::Outcome, String>,
     },
     /// A palette-command call settled; `call` echoes the
     /// request. `Ok` carries answered spaces (create: the
@@ -481,7 +483,8 @@ pub enum Command {
     Tasks(Box<TaskCall>),
     /// Run one machines/network call (`crate::machines_rpc`).
     Machines(Box<MachineAction>),
-    /// Add one repository project (`projects.add`).
+    /// Add one project (`projects.add`), or scan a group
+    /// folder for the checklist (`projects.scan_repos`).
     AddProject(Box<crate::projects::AddRequest>),
     /// Run one palette-command call (settle / spaces).
     Palette(Box<PaletteCall>),
@@ -862,6 +865,63 @@ fn head_seq_of(threads: &Value) -> i64 {
 
 fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// A `projects.scan_repos` answer for the checklist sheet
+/// (v1 `ProjectsScanReposResult`): candidates keep daemon
+/// order (`.` first, then by path); rows without a path
+/// name no repository and drop.
+fn parse_scan(value: &Value) -> Result<crate::projects::Scan, String> {
+    let Some(rows) = value.get("candidates").and_then(Value::as_array) else {
+        return Err("projects.scan_repos answered without candidates".to_owned());
+    };
+    let opt_field = |row: &Value, key: &str| {
+        let text = str_field(row, key).trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let mut candidates: Vec<crate::projects::Candidate> = rows
+        .iter()
+        .filter_map(|row| {
+            let path = str_field(row, "path").trim();
+            if path.is_empty() {
+                return None;
+            }
+            let name = str_field(row, "name").trim();
+            Some(crate::projects::Candidate {
+                path: path.to_owned(),
+                name: if name.is_empty() {
+                    crate::projects::derive_name(path)
+                } else {
+                    name.to_owned()
+                },
+                branch: opt_field(row, "branch"),
+                detached: row
+                    .get("detached")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                submodule_of: opt_field(row, "submodule_of"),
+                added: row.get("added").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect();
+    let order = crate::projects::order_members(
+        &candidates
+            .iter()
+            .map(|c| c.path.clone())
+            .collect::<Vec<_>>(),
+    );
+    candidates.sort_by_key(|c| {
+        order
+            .iter()
+            .position(|path| path == &c.path)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(crate::projects::Scan {
+        path: str_field(value, "path").to_owned(),
+        name: str_field(value, "name").to_owned(),
+        candidates,
+        existing_project_id: opt_field(value, "existing_project_id"),
+    })
 }
 
 /// The RPC a palette call becomes (v1 shapes).
@@ -1336,8 +1396,9 @@ struct Client<'a> {
     /// its settle is posted as a connection-lost error instead
     /// of leaving the page/dialog busy forever.
     machines_in_flight: Option<MachineAction>,
-    /// A `projects.add` is out; session end settles it
-    /// connection-lost (optimistic card removed, named).
+    /// A `projects.add`/`scan_repos` is out; session end
+    /// settles it connection-lost (card removed / sheet
+    /// error, named).
     project_in_flight: Option<crate::projects::AddRequest>,
     /// A palette-command call is out; session end settles
     /// it connection-lost (settle rolls back, space dialog
@@ -1838,26 +1899,35 @@ impl Client<'_> {
             }
             Command::Tasks(call) => self.run_tasks(*call),
             Command::AddProject(req) => {
-                // Group adds need `projects.scan_repos`
-                // members (checklist not ported yet); the UI
-                // keeps those recorded, so one arriving here
-                // settles named instead of sending a shape
-                // the daemon would reject or half-apply.
-                if req.group {
-                    return self.post(Event::ProjectAdded {
-                        request: req,
-                        result: Err(
-                            "group add needs the repo checklist (not ported yet)".to_owned()
-                        ),
-                    });
-                }
                 self.project_in_flight = Some((*req).clone());
-                let answered = self.call_rpc(
-                    "projects.add",
-                    json!({ "path": req.path, "name": req.name }),
-                );
+                // The checklist sheet's scan, a group add with
+                // its ticked members, or a repository add
+                // (v1 `ProjectsScanReposParams`/`ProjectsAddParams`).
+                let (method, params) = if req.scan {
+                    ("projects.scan_repos", json!({ "path": req.path }))
+                } else if req.group {
+                    (
+                        "projects.add",
+                        json!({
+                            "path": req.path,
+                            "name": req.name,
+                            "kind": "group",
+                            "members": req.members,
+                        }),
+                    )
+                } else {
+                    (
+                        "projects.add",
+                        json!({ "path": req.path, "name": req.name }),
+                    )
+                };
+                let answered = self.call_rpc(method, params);
                 self.project_in_flight = None;
                 let result = answered?.and_then(|value| {
+                    if req.scan {
+                        return parse_scan(&value)
+                            .map(|scan| crate::projects::Outcome::Scanned(Box::new(scan)));
+                    }
                     let id = str_field(&value, "id");
                     let id = if id.is_empty() {
                         value
@@ -1870,10 +1940,10 @@ impl Client<'_> {
                     if id.is_empty() {
                         Err("projects.add answered without a project id".to_owned())
                     } else {
-                        Ok(id.to_owned())
+                        Ok(crate::projects::Outcome::Added(id.to_owned()))
                     }
                 });
-                if result.is_ok() {
+                if matches!(result, Ok(crate::projects::Outcome::Added(_))) {
                     // The new card joins the lists; the
                     // project_created event also refreshes.
                     self.lists_dirty = true;
@@ -2617,15 +2687,18 @@ fn session(
         let _ = emit(events, waker, Event::Terminal(out.lost()));
     }
     if let Some(request) = client.project_in_flight.take() {
+        let reason = if request.scan {
+            "connection lost while looking for repositories".to_owned()
+        } else {
+            "connection lost while adding the project \u{2014} it may not have been added"
+                .to_owned()
+        };
         let _ = emit(
             events,
             waker,
             Event::ProjectAdded {
                 request: Box::new(request),
-                result: Err(
-                    "connection lost while adding the project \u{2014} it may not have been added"
-                        .to_owned(),
-                ),
+                result: Err(reason),
             },
         );
     }
@@ -4976,6 +5049,159 @@ mod tests {
             listed.iter().map(|sp| sp.id.as_str()).collect::<Vec<_>>(),
             ["sp0", "sp1"],
             "position order"
+        );
+        drop(handle);
+        server.join().unwrap();
+    }
+
+    /// Group add against a fake daemon: scan_repos parses
+    /// candidates (`.` first, submodule/detached/existing
+    /// kept), projects.add carries kind=group + members,
+    /// and both error settles name the daemon's line.
+    #[test]
+    fn group_scan_and_add_against_fake_daemon() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            loop {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    return;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let params = &req["params"];
+                let result = match req["method"].as_str().unwrap() {
+                    "daemon.info" => json!({"protocol_version": 1, "hostname": "fake"}),
+                    "projects.list" => json!({"projects": []}),
+                    "threads.list" => json!({"threads": [], "head_seq": 0}),
+                    "events.subscribe" => json!({"subscription_id": "s1", "head_seq": 0}),
+                    "providers.list" => json!({"providers": []}),
+                    "settings.get" => json!({}),
+                    "schedules.list" => json!({"schedules": []}),
+                    "tasks.items.list" => json!({"tasks": []}),
+                    "network.status" => json!({"enabled": false, "members": [
+                        {"machine_id": "m-self", "name": "fake", "is_self": true,
+                         "status": "online"}]}),
+                    "projects.scan_repos" => {
+                        assert_eq!(params, &json!({"path": "/home/grope/acme"}));
+                        json!({"path": "/home/grope/acme", "name": "acme", "is_git": true,
+                            "candidates": [
+                                {"path": "web", "name": "web", "branch": "main"},
+                                {"path": ".", "name": "acme", "branch": "a1b2c3d",
+                                 "detached": true},
+                                {"path": "api", "name": "api", "branch": "dev"},
+                                {"path": "api/vendor", "name": "vendor",
+                                 "submodule_of": "api"}],
+                            "existing_project_id": null})
+                    }
+                    "projects.add" => {
+                        if params["path"] == "/home/grope/broken" {
+                            let frame = json!({"id": id, "error": {
+                                "code": -32000,
+                                "message": "api is not a git repository"}})
+                            .to_string();
+                            ws.send(Message::Text(frame.into())).unwrap();
+                            continue;
+                        }
+                        assert_eq!(
+                            params,
+                            &json!({"path": "/home/grope/acme", "name": "acme",
+                                    "kind": "group", "members": ["api", "web"]})
+                        );
+                        json!({"id": "p-acme", "name": "acme", "kind": "group"})
+                    }
+                    other => {
+                        assert_eq!(other, "<known method>", "unexpected method");
+                        json!(null)
+                    }
+                };
+                let frame = json!({"id": id, "result": result}).to_string();
+                ws.send(Message::Text(frame.into())).unwrap();
+            }
+        });
+        let waker: rune::Waker = Arc::new(|| {});
+        let handle = start_at(
+            waker,
+            Some(Endpoint {
+                ws_url: format!("ws://{addr}/ws"),
+                token: "test-token".to_owned(),
+            }),
+        );
+        let next = |handle: &Handle| {
+            handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+        };
+        loop {
+            if matches!(next(&handle), Event::Machines { .. }) {
+                break;
+            }
+        }
+        let run = |handle: &Handle, req: crate::projects::AddRequest| {
+            handle
+                .commands
+                .send(Command::AddProject(Box::new(req)))
+                .unwrap();
+            loop {
+                match next(handle) {
+                    Event::ProjectAdded { result, .. } => return result,
+                    // A landed add marks lists dirty; its
+                    // refresh may land before the next settle.
+                    Event::Lists(_) => {}
+                    other => unreachable!("expected project settle, got {other:?}"),
+                }
+            }
+        };
+        let scan_req = crate::projects::AddRequest {
+            path: "/home/grope/acme".to_owned(),
+            name: "acme".to_owned(),
+            group: true,
+            members: Vec::new(),
+            scan: true,
+        };
+        let crate::projects::Outcome::Scanned(scan) = run(&handle, scan_req).expect("scan settles")
+        else {
+            unreachable!("expected scanned outcome");
+        };
+        assert_eq!(scan.name, "acme");
+        assert_eq!(
+            scan.candidates
+                .iter()
+                .map(|c| c.path.as_str())
+                .collect::<Vec<_>>(),
+            [".", "api", "api/vendor", "web"],
+            "daemon member order"
+        );
+        assert!(scan.candidates[0].detached);
+        assert!(!scan.candidates[2].selectable(), "submodule not selectable");
+        assert!(scan.existing_project_id.is_none());
+        let add_req = crate::projects::AddRequest {
+            path: "/home/grope/acme".to_owned(),
+            name: "acme".to_owned(),
+            group: true,
+            members: vec!["api".to_owned(), "web".to_owned()],
+            scan: false,
+        };
+        assert_eq!(
+            run(&handle, add_req).expect("group add settles"),
+            crate::projects::Outcome::Added("p-acme".to_owned())
+        );
+        let broken_req = crate::projects::AddRequest {
+            path: "/home/grope/broken".to_owned(),
+            name: "broken".to_owned(),
+            group: true,
+            members: vec!["api".to_owned(), "web".to_owned()],
+            scan: false,
+        };
+        assert_eq!(
+            run(&handle, broken_req).expect_err("add error settles named"),
+            "api is not a git repository"
         );
         drop(handle);
         server.join().unwrap();
