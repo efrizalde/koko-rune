@@ -71,7 +71,6 @@ macro_rules! glyphs {
 glyphs! {
     DIFF = r#"<path d="M12 3v18M5 8l7-5 7 5M5 16l7 5 7-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     FOLDER = r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
-    FEATHER = r#"<path d="M12.67 19a2 2 0 0 0 1.42-.59l6.15-6.15a6 6 0 0 0-8.49-8.49L5.6 9.92A2 2 0 0 0 5 11.34V18a1 1 0 0 0 1 1Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8 2 22M17.5 15H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     PR = r#"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
@@ -84,7 +83,6 @@ glyphs! {
     ARROW_UP = r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SLIDERS = r#"<path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="10" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="18" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/>"#;
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    DOTS = r#"<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>"#;
     PENCIL = r#"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
     CLOCK = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     CHECK_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m8.5 12.5 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -93,6 +91,9 @@ glyphs! {
     RUST = r#"<circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-dasharray="3.4 2.2"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/>"#;
     MD = r#"<rect x="3" y="6" width="18" height="12" rx="2" fill="currentColor" opacity="0.75"/><path d="M7 15V9l2.5 3L12 9v6M15 9v6m0 0 2-2m-2 2-2-2" stroke="white" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#;
     WARN = r#"<path d="M12 4 21 20H3Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor"/>"#;
+    LIST_TREE = r#"<path d="M8 6h13M8 12h13M8 18h13" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#;
+    FILE_DOC = r#"<path d="M6 3h8l4 4v14H6Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M14 3v4h4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    KEYBOARD = r#"<rect x="2.5" y="6" width="19" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
 }
 
 /// One dock tab. `File` is the seeded webhook.rs document tab
@@ -138,11 +139,11 @@ impl Tab {
 
     fn icon(self) -> &'static Icon {
         match self {
-            Self::Changes => &DIFF,
-            Self::Explorer | Self::File => &FOLDER,
+            Self::Changes => &FILE_DOC,
+            Self::Explorer | Self::File => &LIST_TREE,
             Self::Links => &PR,
             Self::Artifacts => &CUBE,
-            Self::Notes => &FEATHER,
+            Self::Notes => &PENCIL,
         }
     }
 }
@@ -1596,11 +1597,19 @@ fn segmented(
         .items_center()
         .padding(2.0)
         .radius(11.0)
-        .fill(t.wash(0.05));
+        // v1 kit track: light wash, dark #232323.
+        .fill(if t.dark {
+            hue(0x0023_2323)
+        } else {
+            t.wash(0.05)
+        });
     for (i, option) in options.iter().enumerate() {
         let active = i == selected;
         let thumb = if neutral {
             if t.dark { t.wash(0.12) } else { Color::WHITE }
+        } else if t.dark {
+            // Dark accent thumb reads #273d51 over the track.
+            accent(t).alpha(0.25)
         } else {
             accent(t).alpha(0.12)
         };
@@ -1652,7 +1661,12 @@ fn search(
         .pl(8.0)
         .pr(8.0)
         .radius(9.0)
-        .fill(t.wash(0.04))
+        // v1 field: light wash, dark #232323 (kit track tone).
+        .fill(if t.dark {
+            hue(0x0023_2323)
+        } else {
+            t.wash(0.04)
+        })
         .child(icon(&SEARCH, 14.0).color(t.dim(0.45)))
         .child(
             text_input(edit, font(if small { 12.0 } else { 13.0 }, 400.0))
@@ -1740,9 +1754,8 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
         .hover(t.wash(0.05))
         .on_press(move |s: &mut State| s.dock.choose(tab))
         .child(icon(tab.icon(), 14.0).color(match tab {
-            Tab::Changes => t.text,
-            Tab::Explorer => hue(0x004A_9ED6),
-            Tab::File => hue(0x00DE_A584),
+            Tab::Changes => t.dim(0.68),
+            Tab::Explorer | Tab::File => hue(0x002E_8B7A),
             Tab::Links => hue(0x00D6_4A8A),
             Tab::Artifacts => hue(0x00E8_8A2B),
             Tab::Notes => hue(0x00E8_8A2B),
@@ -1788,31 +1801,29 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             .hover(t.wash(0.10))
             .on_press(move |s: &mut State| s.dock.close(tab))
             .child(if active {
-                // v1 tab close paints as a pink dot until hover.
-                el().size(9.0, 9.0)
-                    .radius(4.5)
-                    .fill(hue(0x00E5_6B9A).alpha(0.35))
-                    .border(1.2, hue(0x00E5_6B9A))
+                // v1 tab close paints as a filled pink dot
+                // until hover.
+                el().size(9.0, 9.0).radius(4.5).fill(hue(0x00EE_7FA8))
             } else {
                 el().size(11.0, 11.0)
             }),
     );
-    // Underline sits on the strip's bottom edge, tab width − 16.
+    // Underline under the active tab, tab width − 16, only
+    // when the strip holds more than one tab (single-tab
+    // refs paint none). In layout, not absolute: the strip
+    // is 47 tall, content 28 at pt 9, line at 43..45.
+    let lined = active && dock.tabs.len() > 1;
     col()
         .key(format!("dock-tab-wrap-{}", tab.key()))
-        .h(46.0)
-        .justify_center()
+        .h(47.0)
+        .pt(9.0)
+        .gap(6.0)
         .child(content)
         .child(
             el().key(format!("dock-tab-line-{}", tab.key()))
                 .h(2.0)
                 .mx(8.0)
-                .fill(if active {
-                    accent(t)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .absolute(0.0, 44.0),
+                .fill(if lined { accent(t) } else { Color::TRANSPARENT }),
         )
 }
 
@@ -1837,10 +1848,16 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
         .child(icon_btn("dock-add", &PLUS, t, hue(0x003B_82F6), |s| {
             s.dock.add_open = !s.dock.add_open;
         }))
-        .child(icon_btn("dock-collapse", &PANEL_R, t, t.dim(0.68), |s| {
-            s.dock.open = false;
-            s.dock.add_open = false;
-        }));
+        .child(icon_btn(
+            "dock-collapse",
+            &PANEL_R,
+            t,
+            hue(0x004A_9ED6),
+            |s| {
+                s.dock.open = false;
+                s.dock.add_open = false;
+            },
+        ));
     strip
 }
 
@@ -1981,7 +1998,8 @@ fn env_icon_color(key: &str, t: Tokens) -> Color {
 }
 
 fn section_label(text: &str, size: f32, t: Tokens) -> El {
-    label(text, size, 400.0, t.dim(0.38))
+    // v1 section ink is faint: core #bcbcb7 on light.
+    label(text, size, 400.0, t.dim(0.23))
         .pl(8.0)
         .pt(6.0)
         .pb(4.0)
@@ -2192,7 +2210,7 @@ fn files_header(
         .gap(6.0)
         .pl(14.0)
         .pr(6.0)
-        .child(icon(&PENCIL, 14.0).color(t.text))
+        .child(icon(&PENCIL, 14.0).color(hue(0x00E8_8A2B)))
         .child(
             label(
                 &format!(
@@ -2235,10 +2253,23 @@ fn commit_row(
     refs: &[String],
     head: On,
     selected: On,
+    first: On,
     t: Tokens,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let (head, selected) = (head == On::Yes, selected == On::Yes);
+    let (head, selected, first) = (head == On::Yes, selected == On::Yes, first == On::Yes);
+    // v1 HEAD green: olive on light, lime on dark; the graph
+    // node and its line share it.
+    let head_c = if t.dark {
+        hue(0x00E0_F9AA)
+    } else {
+        hue(0x0052_6D28)
+    };
+    let chip_fill = if t.dark {
+        hue(0x001D_1D1C)
+    } else {
+        hue(0x00E1_E0DA)
+    };
     let subject = if subject.is_empty() {
         "(no message)"
     } else {
@@ -2256,7 +2287,8 @@ fn commit_row(
                 .items_center()
                 .px(6.0)
                 .radius(8.0)
-                .child(label("HEAD", 10.0, 600.0, hue(0x00C9_9E36))),
+                .fill(chip_fill)
+                .child(label("HEAD", 10.0, 600.0, head_c)),
         );
     }
     for reference in refs.iter().take(2) {
@@ -2266,6 +2298,7 @@ fn commit_row(
                 .items_center()
                 .px(6.0)
                 .radius(8.0)
+                .fill(chip_fill)
                 .child(label(reference, 10.0, 400.0, t.dim(0.45))),
         );
     }
@@ -2277,20 +2310,25 @@ fn commit_row(
             t.dim(0.45),
         ));
     }
-    // Graph lane: line through, node at centre (HEAD filled).
-    let node_color = if head { hue(0x00C9_9E36) } else { t.dim(0.45) };
+    // Graph lane: line through, node centred on the row
+    // (HEAD filled, no line above the first commit).
+    let node_color = if head { head_c } else { t.dim(0.30) };
     let lane = col()
         .w(14.0)
         .h(44.0)
         .items_center()
-        .child(el().w(1.4).h(17.0).fill(node_color.alpha(0.7)))
+        .child(el().w(1.4).h(18.0).fill(if first {
+            Color::TRANSPARENT
+        } else {
+            node_color
+        }))
         .child(
-            el().size(7.0, 7.0)
-                .radius(3.5)
+            el().size(8.0, 8.0)
+                .radius(4.0)
                 .fill(if head { node_color } else { Color::TRANSPARENT })
                 .border(1.6, node_color),
         )
-        .child(el().w(1.4).h(20.0).fill(node_color.alpha(0.7)));
+        .child(el().w(1.4).h(18.0).fill(node_color));
     row()
         .key(format!("history-commit-{}", &hash[..hash.len().min(7)]))
         .role("button")
@@ -2301,8 +2339,18 @@ fn commit_row(
         .gap(6.0)
         .pl(4.0)
         .pr(8.0)
-        .radius(6.0)
-        .fill(Color::TRANSPARENT)
+        .radius(8.0)
+        // Selected row paints the code surface tone
+        // (#e9e8e2 light / #1b1b1a dark in the refs).
+        .fill(if selected {
+            if t.dark {
+                hue(0x001B_1B1A)
+            } else {
+                hue(0x00E9_E8E2)
+            }
+        } else {
+            Color::TRANSPARENT
+        })
         .hover(t.wash(0.08))
         .on_press(on_press)
         .child(lane)
@@ -2310,7 +2358,8 @@ fn commit_row(
             col()
                 .grow(1.0)
                 .shrink()
-                .gap(1.0)
+                .mt(1.0)
+                .gap(6.0)
                 .child(title)
                 .child(label(meta, 11.0, 400.0, t.dim(0.45)).truncate()),
         )
@@ -2354,7 +2403,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
         .key("commit-history")
         .px(8.0)
         .pt(5.0)
-        .gap(4.0)
+        .gap(3.0)
         .child(header);
     if dock.seeded {
         let mut list = col()
@@ -2371,6 +2420,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
                 &refs,
                 commit.head.into(),
                 (i == dock.commit).into(),
+                (i == 0).into(),
                 t,
                 move |s: &mut State| s.dock.commit = i,
             ));
@@ -2435,7 +2485,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
         .w_full()
         .h(220.0)
         .scroll(ScrollSpec::default());
-    for commit in commits {
+    for (i, commit) in commits.iter().enumerate() {
         let hash = commit.hash.clone();
         let meta = [
             commit.author.clone(),
@@ -2453,6 +2503,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
             &commit.refs,
             commit.is_head.into(),
             (dock.commit_hash.as_deref() == Some(commit.hash.as_str())).into(),
+            (i == 0).into(),
             t,
             move |s: &mut State| s.dock.pick_commit(hash.clone()),
         ));
@@ -2616,7 +2667,13 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             move |s: &mut State, i: usize| s.dock.pick_source(sources[i]),
         ))
         .child(el().grow(1.0))
-        .child(icon_btn("diff-display", &SLIDERS, t, t.dim(0.68), |_| {}));
+        .child(icon_btn(
+            "diff-display",
+            &SLIDERS,
+            t,
+            hue(0x004A_9ED6),
+            |_| {},
+        ));
     let _ = &mut source_row;
     let mut caption = row().items_center().gap(6.0).child(
         label(&dock.source.label(dock), 11.0, 400.0, t.dim(0.45))
@@ -2633,11 +2690,13 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             |s: &mut State| s.dock.cycle_turn(),
         ));
     }
+    // Source strip sits 4px higher in v1 than the old pt;
+    // the caption keeps its place via the wider gap.
     pane = pane.child(
         col()
             .px(8.0)
-            .pt(10.0)
-            .gap(4.0)
+            .pt(6.0)
+            .gap(9.0)
             .child(source_row)
             .child(caption),
     );
@@ -2659,7 +2718,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             ));
         }
         return pane
-            .child(files_header(files.len(), adds, dels, None, t).mt(5.0))
+            .child(files_header(files.len(), adds, dels, None, t).mt(1.0))
             .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     }
     match dock
@@ -2965,32 +3024,34 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
         .child(tree.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
-/// Tiny Rust tint for the editor (keyword/string/type/fn),
-/// same hues as the transcript code block.
+/// Tiny Rust tint for the editor, matching v1's semantic
+/// classes in the refs: keyword red, definition/parameter/
+/// constructor orange, field/`self` blue, function purple,
+/// plain types and `async`/`await` in text ink.
 fn highlight(line: &str, t: Tokens) -> Vec<Span> {
-    // v1 editor hues: muted warm in dark, saturated in light.
-    let (keyword, ty, func, self_c, comment, string) = if t.dark {
+    let (keyword, orange, blue, func, comment, string) = if t.dark {
         (
-            hue(0x00C9_6A5A),
-            hue(0x005B_9BC4),
-            hue(0x007F_B3D9),
-            hue(0x00D9_8A4B),
+            hue(0x00FF_7B72),
+            hue(0x00FF_A657),
+            hue(0x0079_C0FF),
+            hue(0x00D2_A8FF),
             hue(0x008D_8D87),
-            hue(0x00A8_C686),
+            hue(0x00A5_D6FF),
         )
     } else {
         (
-            hue(0x00D7_3A49),
-            hue(0x0000_5CC5),
-            hue(0x006F_42C1),
-            hue(0x00E3_6235),
-            hue(0x006A_737D),
-            hue(0x0022_863A),
+            hue(0x00CF_222E),
+            hue(0x0095_3800),
+            hue(0x0005_50AE),
+            hue(0x0082_50DF),
+            hue(0x007A_828C),
+            hue(0x000A_3069),
         )
     };
     const KEYWORDS: &[&str] = &[
         "use", "pub", "struct", "impl", "fn", "let", "mut", "match", "if", "else", "return",
-        "async", "await", "crate", "self", "Self",
+        "crate", "enum", "trait", "type", "const", "static", "ref", "move", "loop", "while", "for",
+        "in", "break", "continue", "where", "dyn", "unsafe", "extern", "mod", "as",
     ];
     let mut spans = Vec::new();
     if line.trim_start().starts_with("//") {
@@ -2999,6 +3060,11 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
         return spans;
     }
     let chars: Vec<(usize, char)> = line.char_indices().collect();
+    // Parameter names sit inside the fn signature parens.
+    let sig_open = line
+        .find("fn ")
+        .and_then(|at| line[at..].find('(').map(|open| at + open));
+    let mut prev_word = "";
     let mut i = 0;
     while i < chars.len() {
         let (pos, ch) = chars[i];
@@ -3013,16 +3079,32 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
                 line.len()
             };
             let word = &line[pos..end];
-            let next = line[end..].trim_start();
-            if word == "self" || word == "Self" {
-                spans.push(Span::new(pos, end).color(self_c));
-            } else if KEYWORDS.contains(&word) {
-                spans.push(Span::new(pos, end).color(keyword));
-            } else if next.starts_with('(') {
-                spans.push(Span::new(pos, end).color(func));
-            } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                spans.push(Span::new(pos, end).color(ty));
+            let rest = &line[end..];
+            let before = line[..pos].trim_end();
+            let colon = rest.starts_with(':') && !rest.starts_with("::");
+            let color = if KEYWORDS.contains(&word) {
+                Some(keyword)
+            } else if matches!(word, "Self" | "Ok" | "Err" | "Result")
+                || matches!(prev_word, "struct" | "enum" | "trait" | "type")
+            {
+                Some(orange)
+            } else if word == "self" {
+                // `&self` parameter orange, body `self` blue.
+                Some(if before.ends_with('&') { orange } else { blue })
+            } else if colon && sig_open.is_some_and(|open| pos > open) {
+                Some(orange)
+            } else if colon && before.is_empty() {
+                // Field definition at line start.
+                Some(blue)
+            } else if rest.trim_start().starts_with('(') && !before.ends_with("::") {
+                Some(func)
+            } else {
+                None
+            };
+            if let Some(color) = color {
+                spans.push(Span::new(pos, end).color(color));
             }
+            prev_word = word;
             i = j;
         } else if ch == '"' {
             let mut j = i + 1;
@@ -3046,7 +3128,7 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
             } else {
                 line.len()
             };
-            spans.push(Span::new(pos, end).color(ty));
+            spans.push(Span::new(pos, end).color(blue));
             i = j;
         } else {
             i += 1;
@@ -3076,7 +3158,13 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                         .shrink()
                         .truncate(),
                 )
-                .child(icon_btn("dock-file-actions", &DOTS, t, t.dim(0.68), |_| {})),
+                .child(icon_btn(
+                    "dock-file-actions",
+                    &KEYBOARD,
+                    t,
+                    hue(0x00E8_8A2B),
+                    |_| {},
+                )),
         );
     if dock.seeded {
         let mut code = col().key("dock-file-content").w_full().pt(6.0);
@@ -3145,20 +3233,18 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
     row()
         .h(20.0)
         .items_center()
-        .child(row().w(43.0).pr(10.0).justify_end().child(label(
+        .child(row().w(43.0).pr(10.0).justify_end().mt(-2.0).child(label(
             &format!("{}", index + 1),
-            11.0,
+            11.5,
             400.0,
-            t.dim(0.35),
+            t.dim(0.45),
         )))
         .child(
             rich(line.to_owned(), highlight(line, t))
-                .font(font(12.2, 400.0).mono().lh(20.0))
-                .color(if t.dark {
-                    hue(0x00D8_D2C8)
-                } else {
-                    hue(0x003A_3A38)
-                })
+                .mt(-1.0)
+                .font(font(12.0, 400.0).mono().lh(20.0))
+                // Plain code ink is the text token in v1.
+                .color(t.text)
                 .truncate(),
         )
 }
@@ -4145,6 +4231,20 @@ pub fn view(dock: &Dock, t: Tokens) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_matches_v1_semantic_classes() {
+        let t = Tokens::of(crate::Mode::Light);
+        // Field definition coloured, its type plain.
+        assert_eq!(highlight("    orders: Orders,", t).len(), 1);
+        // pub/fn/handle/&self/event/Result coloured;
+        // async and the plain types are not.
+        let sig = "pub async fn handle(&self, event: Event) -> Result<Ack, Error> {";
+        assert_eq!(highlight(sig, t).len(), 6);
+        // let/self/get coloured; await plain.
+        let body = "let order = self.orders.get(event.order_id).await?;";
+        assert_eq!(highlight(body, t).len(), 3);
+    }
 
     #[test]
     fn tab_choose_close_and_empty_state() {
