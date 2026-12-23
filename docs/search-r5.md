@@ -148,34 +148,42 @@ unchanged.
   map), search-jump probing, fold seqs, fold-open +
   older-page, wash/active keying, active-by-turn.
 
+## Landed (feat/terminal-062)
+
+- Find jump hookup, closing call-sites (1)-(3) below:
+  `Rest` holds `find_searched` + `find_target` +
+  generation; a settled first page lands via
+  `first_index_from` (tail default — no reading row is
+  tracked yet) and publishes `target_of`, paging
+  landings/step/select re-publish with a fresh
+  generation, criteria clear/thread switch/clear-button
+  drop both. Result row, prev/next, field Enter and
+  ⌘G/⇧⌘G take the handler `Tx` and reveal via
+  `transcript::jump_to_target` (fold opens, active
+  match scrolls into view; seeded local fold scrolls
+  to its keyed highlight). `transcript::view` paints
+  `Rest::find_mark()`: settled searched query + exact
+  target live (wash only once searched with hits, an
+  in-flight typed query washes nothing), typed query +
+  local index in the seeded fold. Seeded find scene
+  seeds searched+target to mirror a settled page; its
+  hits sit in unpainted turns, snap unchanged by
+  construction (not re-measured this lane).
+
 ## Deviations / owed
 
-- Exact jump hookup is `rest.rs`/`main.rs` work
-  (parallel lanes own them); the seam above is ready.
-  Exact call-sites owed: (1) `Rest` gains
-  `find_target: Option<FindTarget>` + generation
-  counter; `apply` on a settled first find page sets
-  index via `first_index_from` and target via
-  `target_of`, paging/step/select likewise;
-  (2) find row `on_press`, prev/next, field
-  `on_submit` (Enter/⇧Enter — shift still owed) and
-  the ⌘G key path take the handler `Tx` and call
-  `transcript::jump_to_target(tx, &mut s.transcript,
-  &target)` after moving the index; (3) `main.rs`
-  transcript mount calls `view_with_find` with
-  `FindMark{searched query, target, local_index: None}`
-  (needs a `Rest` accessor — the page/target are
-  private); (4) archived row press calls
-  `row.jump_target(&palette_query)`, seeds the find
-  session and probes `threads.find` pages bounded by
-  `MAX_JUMP_PROBES` with `resolve_search_hit`/
-  `search_hit_page_direction`, toast copy above on
-  failure. Until then: wash/active paint via the local
-  fold (exact when every daemon hit is a loaded
-  message match; approximate with tool/reasoning/
-  unloaded hits), no scroll reveal on select/step,
-  wash paints on the typed query rather than only the
-  settled searched query with hits.
+- Archived-hit jump call-site still owed: archived row
+  press calls `row.jump_target(&palette_query)`, seeds
+  the find session and probes `threads.find` pages
+  bounded by `MAX_JUMP_PROBES` with
+  `resolve_search_hit`/`search_hit_page_direction`,
+  toast copy above on failure. Until then a
+  message-matched archived hit opens the thread
+  plainly. Also owed: reading-row tracking so the
+  first jump lands at/after it instead of the tail
+  default, and ⇧Enter find-back (field submit cannot
+  see shift; a root chord would steal composer
+  shift+Enter while the bar is open).
 - Placement centres the active match unless already
   visible (Rune `scroll_center_unless_visible_in`);
   v1 places it a third down below the bar. Wash/active
@@ -203,10 +211,8 @@ unchanged.
 - All-tab Threads order: local rows then archived rows;
   v1 mixes by `updated_at`, which local rows do not
   carry in this app's model yet.
-- A message-matched archived hit still opens the
-  thread plainly until call-site (4) above lands.
 - Palette machine scope is still the single local
   daemon (machines lane); notes group still owed.
-- ⇧Enter find-back, F2 rename, tasks j/k/c/s/p keys
-  still owed. Find field focus/select-all on ⌘F owed
-  (no focus API used yet).
+- F2 rename, tasks j/k/c/s/p keys still owed. Find
+  field focus/select-all on ⌘F owed (no focus API
+  used yet).
