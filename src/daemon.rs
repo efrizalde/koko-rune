@@ -157,6 +157,9 @@ pub struct ThreadRow {
     pub worktree_branch: Option<String>,
     /// Last update (wire `updated_at`, ISO).
     pub updated_at: String,
+    /// Harness kind (wire `provider.kind`); names the agent
+    /// in waiting toasts (v1 `agentName(thread.provider.kind)`).
+    pub provider_kind: String,
 }
 
 /// Initial/refresh lists, replace semantics.
@@ -447,6 +450,11 @@ pub enum Event {
         /// Thread whose queue may have changed.
         thread_id: String,
     },
+    /// An agent-toast-relevant thread event (turn settled/
+    /// failed, approval/question, resumed, reply, resolved;
+    /// v1 `agentToasts.ts`), raw so the UI can name the
+    /// agent from its thread list before parsing the body.
+    Agent(Box<Value>),
     /// `tasks.items.list` settled (bootstrap or retry):
     /// rows replace, or the failure line (v1 LoadFailure /
     /// problem line; prior rows stay on a refresh failure).
@@ -1222,6 +1230,12 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .filter(|branch| !branch.is_empty())
                         .map(str::to_owned),
                     updated_at: str_field(row, "updated_at").to_owned(),
+                    provider_kind: row
+                        .get("provider")
+                        .and_then(|p| p.get("kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
                 })
                 .collect()
         })
@@ -1757,6 +1771,9 @@ impl Client<'_> {
                     self.post(Event::QueueChanged {
                         thread_id: thread_id.to_owned(),
                     })?;
+                }
+                if crate::agent_toasts::parse(event, "The agent").is_some() {
+                    self.post(Event::Agent(Box::new(event.clone())))?;
                 }
             }
             "notes.changed" => {
