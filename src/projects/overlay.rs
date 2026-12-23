@@ -5,19 +5,19 @@
 use rune::{Color, El, Icon, TextEdit, col, el, icon, row, text_input};
 
 use super::{Create, Filter, Menu, View, derive_name, submit_create};
-use crate::{CHECK, FOLDER, MARK, SEARCH, State, Tokens, font, glyph, hue, label};
+use crate::{CHECK, FOLDER, MARK, SEARCH, State, Tokens, font, glyph, label};
 
 static ACTIVITY: Icon = glyph(
     "activity",
-    r#"<path d="M3 12h4l2.5-6 4 12L16 12h5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<path d="M3 12h4l2.5-6 4 12L16 12h5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 pub static FOLDERS: Icon = glyph(
     "folders",
-    r#"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
+    r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="#FE9D5B" stroke-width="2.1" stroke-linejoin="round"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#FE9D5B" stroke-width="1.4" stroke-linejoin="round"/>"##,
 );
 static FOLDER_PLUS: Icon = glyph(
     "folder-plus",
-    r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 11v5M9.5 13.5h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#FE9D5B" stroke-width="1.4" stroke-linejoin="round"/><path d="M12 11v5M9.5 13.5h5" stroke="#fff" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
 
 fn menu_panel(key: &str, w: f32, t: Tokens) -> El {
@@ -183,7 +183,7 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
                 ..Create::default()
             });
         })
-        .child(icon(glyph, 16.0).color(hue(0x00D9_9A2B)).mt(2.0))
+        .child(icon(glyph, 17.0).color(t.pack(0x00FE_C844)).mt(2.0))
         .child(
             col()
                 .grow(1.0)
@@ -281,7 +281,7 @@ fn create_dialog(s: &State, t: Tokens) -> El {
                 .gap(8.0)
                 .child(
                     icon(if create.group { &FOLDERS } else { &FOLDER_PLUS }, 17.0)
-                        .color(hue(0x00D9_9A2B)),
+                        .color(t.pack(0x00FE_C844)),
                 )
                 .child(label(title, 15.0, 600.0, t.text)),
         )
@@ -380,7 +380,7 @@ fn search_palette(s: &State, t: Tokens) -> El {
                 .items_center()
                 .gap(8.0)
                 .px(10.0)
-                .child(icon(&SEARCH, 16.0).color(t.dim(0.55)))
+                .child(icon(&SEARCH, 16.0).color(t.pack(0x00FA_CE63)))
                 .child(
                     text_input(&s.projects_ui.query, font(15.0, 400.0))
                         .key("search-input")
@@ -435,8 +435,8 @@ fn search_palette(s: &State, t: Tokens) -> El {
                         }
                     })
                     .child(
-                        icon(if p.group { &FOLDERS } else { &FOLDER }, 15.0)
-                            .color(hue(0x00D9_9A2B)),
+                        icon(if p.group { &FOLDERS } else { &FOLDER }, 16.0)
+                            .color(t.pack(0x00FE_C844)),
                     )
                     .child(
                         label(&p.name, 14.0, 400.0, t.text)
@@ -477,7 +477,7 @@ fn search_palette(s: &State, t: Tokens) -> El {
                             s.projects_ui.search_open = false;
                             s.request_open();
                         })
-                        .child(icon(&MARK, 12.0).color(crate::CLAUDE))
+                        .child(icon(&MARK, 13.0).color(crate::CLAUDE))
                         .child(
                             label(&th.title, 14.0, 400.0, t.text)
                                 .grow(1.0)
