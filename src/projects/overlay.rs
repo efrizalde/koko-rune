@@ -194,7 +194,8 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
         .min_h(26.0)
         .items_start()
         .gap(8.0)
-        .px(8.0)
+        .pl(9.0)
+        .pr(8.0)
         .pt(5.0)
         .pb(7.0)
         .radius(8.0)
@@ -207,10 +208,11 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
                 ..Create::default()
             });
         })
-        // v1 MenuItem described: icon 16 ink 0.8 mt 2, label
-        // 14/20, desc 12/16 muted; ref desc ink ~174 on 242
-        // panel (alpha ~0.31) at 62b5248.
-        .child(icon(glyph, 16.0).color(t.dim(0.8)).mt(2.0))
+        // v1 MenuItem described: icon 16 ink 0.8, label
+        // 14/20, desc 12/16 muted. Content sits 1px right
+        // of px8 and the icon 2px up of mt2 in the
+        // 49fe014 refs; desc dim split by measured core.
+        .child(icon(glyph, 16.0).color(t.dim(0.8)).mt(0.0))
         .child(
             col()
                 .grow(1.0)
@@ -218,7 +220,7 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
                 .gap(2.0)
                 .child(label(name, 14.0, 400.0, t.text).truncate())
                 .child(
-                    label(desc, 12.0, 400.0, t.dim(if t.dark { 0.33 } else { 0.34 }))
+                    label(desc, 12.0, 400.0, t.dim(if t.dark { 0.42 } else { 0.38 }))
                         .font(font(12.0, 400.0).lh(16.0))
                         .wrap(),
                 ),

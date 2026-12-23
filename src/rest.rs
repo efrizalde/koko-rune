@@ -3798,7 +3798,9 @@ fn palette(s: &State, t: Tokens) -> El {
             list.scroll(ScrollSpec::default())
                 .shrink()
                 .min_h(0.0)
-                .max_h(346.0),
+                // Panel bottom border paints y574 in
+                // the 49fe014 refs, not 573.
+                .max_h(347.0),
         );
     col()
         .key("palette-scrim")
@@ -5709,7 +5711,8 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 500.0,
                 if alive { t.text } else { t.dim(0.65) },
             )
-            .ml(-2.0),
+            .ml(-2.0)
+            .mt(1.0),
         )
         .child(
             el().key("terminal-close-session")
@@ -5751,11 +5754,12 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 }
             },
         ));
-    // v1 screen (62b5248 ref): first line cap y113, mono
-    // pitch 21, text ink x759 (25 from pane edge), one
-    // ink tone for prompt and output alike at ~0.70 alpha
-    // (ref ink core ~92 light / ~181 dark, not near-black).
-    let mono = font(12.0, 400.0).mono().lh(21.0).tracking(-0.3);
+    // v1 screen: first line cap y113, mono pitch 21,
+    // text ink x759 (25 from pane edge), one ink tone
+    // for prompt and output alike (ref core ~97 light /
+    // ~180 dark at 49fe014, not near-black); tracking
+    // -0.22 lands the line extents on the ref stems.
+    let mono = font(12.0, 400.0).mono().lh(21.0).tracking(-0.22);
     // v1 screen is the keyboard host (`tabIndex={0}`,
     // role textbox): click focuses it, keys preview here
     // before the line field edits, raw bytes go to the
@@ -5856,7 +5860,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 }
                 let mut line_el = rich(text, spans)
                     .font(mono)
-                    .color(t.dim(0.70))
+                    .color(t.dim(if t.dark { 0.70 } else { 0.67 }))
                     .grow(1.0)
                     .shrink()
                     .truncate();
