@@ -1,3 +1,52 @@
+# Report: koko-rune `8c217f0` vs v1 refs `49fe014` (0.4.3) — round 7 check
+
+Round-7 pin+deliver lane, 2026-12-24. Pin chase:
+koko main checked once at lane start and was still
+exactly `49fe014` (0.4.3, merge PR #1673) — not past
+it — so no refs/kokod bump owed or made. The next
+GitHub API call (CI run list for koko-rune) returned
+403 API rate limit exceeded; per hard-stop rule no
+further GitHub API calls were made in this lane.
+Therefore windows-green for CI 51430795266 (and any
+run for docs head `0f2e72f`) and the `koko-windows`
+artifact download / zip refresh remain UNVERIFIED
+and owed after the rate-limit reset — same owed
+item as round 6, not closed here.
+
+Exact mean re-verified locally from the committed
+snaps (no new screenshots: code head unchanged at
+`8c217f0`, docs head `0f2e72f`): all 48 frames under
+`parity/{sidebar,transcript,composer,dock,r4,r5}/reference-49fe014/`
+re-compared with `xtask compare` Δ8 whole-frame
+1280x820. Result identical to round 6:
+**18-surface mean 95.1131%** (95.11, **4.8869 behind**),
+**per-image mean 94.6035%** (94.60, 5.3965 behind).
+Worst: dock 93.0750 (editor-dark 91.91 worst frame),
+projects 93.80, terminal 93.9150. Eye check:
+dock-editor-dark v1-like, no clipping/breakage;
+text-density AA remains the tell.
+
+Zips on disk re-verified but still stale round-5
+`bb9b596` (CI 51413059557), NOT `8c217f0`:
+single 53,310,150 B sha256
+`666de55333285e7abbe3d8463559bf036c9e3c82315ac0ee6b94f3b49f121adc`
+(exactly `koko-rune.exe`), installer 58,136,877 B
+sha256
+`b647f09ea7c09402a68a523c99b225d70d3612f227468c5f2614fbbf029cceb3`
+(exactly `koko-rune-setup.exe`); `unzip -t` clean
+both. Unsigned, SmartScreen may warn; Grope device
+test still zero — not release-ready.
+
+Owed, in order: (1) after API reset, confirm
+windows CI green for current main, download
+`koko-windows`, replace both zips, verify
+single-entry/`unzip -t`, record size/sha256 here +
+handoff; (2) re-chase pin if koko main moves past
+49fe014; (3) parity worst-first dock/projects/
+terminal; (4) device test, signing.
+
+---
+
 # Report: koko-rune `8c217f0` vs v1 refs `49fe014` (0.4.3)
 
 Round-6 pin+deliver lane, 2026-12-24. Pin chase: koko

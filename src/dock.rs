@@ -2768,8 +2768,9 @@ fn search(
 }
 
 fn divider(t: Tokens) -> El {
-    // mb4: source strip top lands on the ref row (y429).
-    el().h(1.0).mx(6.0).mt(3.0).mb(4.0).fill(t.border_light())
+    // mb5: source strip top lands on the changes ref row
+    // (divider y421, strip y430).
+    el().h(1.0).mx(6.0).mt(3.0).mb(5.0).fill(t.border_light())
 }
 
 /// Skeleton lines while a pane reads (v1 `LoadingLines`:
@@ -4309,10 +4310,11 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
         .w_full()
         .min_h(0.0)
         .child(env_section(dock, env, t))
-        // Commit source has no env divider in refs (same
-        // geometry, transparent); other sources keep it.
+        // Commit source paints no divider in the history
+        // refs (strip y429, no line at y421); the spacer
+        // keeps the strip on that row.
         .child(if dock.source == Source::Commit {
-            el().h(1.0).mx(6.0).mt(3.0).mb(4.0)
+            el().h(8.0)
         } else {
             divider(t)
         });
@@ -4392,9 +4394,10 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
     let mut caption = row().items_center().gap(6.0).child(
         label(&dock.source.label(dock), 11.0, 400.0, t.dim(0.34))
             // h14: caption zone is 30px in the refs
-            // (source strip bottom y452, filter top y483).
+            // (source strip bottom y452, filter top y483);
+            // pt2 puts the ink on the ref row (y466).
             .h(14.0)
-            .pt(3.0)
+            .pt(2.0)
             .grow(1.0)
             .shrink()
             .truncate(),
@@ -5440,12 +5443,12 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 let lines = (buffer.edit.text.matches('\n').count() + 1).min(MAX_LINES);
                 let mut gutter = col().w(44.0).pr(10.0);
                 for i in 0..lines {
-                    gutter = gutter.child(row().h(20.0).items_center().justify_end().child(label(
-                        &format!("{}", i + 1),
-                        11.5,
-                        400.0,
-                        t.dim(0.45),
-                    )));
+                    gutter = gutter.child(
+                        row().h(20.0).items_center().justify_end().child(
+                            label(&format!("{}", i + 1), 11.5, 400.0, t.dim(0.45))
+                                .font(font(11.5, 400.0).mono()),
+                        ),
+                    );
                 }
                 let field = text_input(&buffer.edit, font(12.0, 400.0).mono().lh(20.0))
                     .key("dock-file-input")
@@ -6546,12 +6549,14 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
     row()
         .h(20.0)
         .items_center()
-        .child(row().w(44.0).pr(10.0).justify_end().mt(-1.0).child(label(
-            &format!("{}", index + 1),
-            11.5,
-            400.0,
-            t.dim(0.55),
-        )))
+        .child(
+            row().w(44.0).pr(10.0).justify_end().mt(-1.0).child(
+                // Mono digits: ref two-digit numbers span
+                // x754-766, proportional Geist only 757-766.
+                label(&format!("{}", index + 1), 11.5, 400.0, t.dim(0.55))
+                    .font(font(11.5, 400.0).mono()),
+            ),
+        )
         .child(
             rich(line.to_owned(), highlight(line, t))
                 .mt(-1.0)

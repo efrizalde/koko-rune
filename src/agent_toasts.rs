@@ -1,0 +1,1096 @@
+//! Agent event toasts (v1 `shell/agentToasts.ts`, owed in
+//! docs/notify-single.md): a turn that finishes or fails, an
+//! agent that needs an approval or an answer, or a waiting
+//! thread going again, while the reader is not looking at
+//! that thread. Finished/failed/resumed toasts last 6s;
+//! approval/question toasts stay until answered, resolved
+//! elsewhere, or the reader opens that thread. The OS
+//! notification posts only while the window is unfocused
+//! (v1 `announce`); the in-app toast is skipped when the
+//! thread is already on screen.
+//!
+//! Rules carried from v1: top-level threads this window
+//! knows only, nothing for events predating this window,
+//! one announcement per event seq per thread, the done
+//! toast once per turn, nothing when the daemon
+//! `notifications` setting is off, and
+//! `notifications_needs_you_only` skips only plain finishes
+//! (v1 `agentNoticeModel.ts`). A done announcement quotes
+//! the settled turn's last reply (first meaningful line,
+//! Markdown stripped, credential shapes scrubbed, v1
+//! `notificationQuote.ts`/`doneQuote.ts`); reply text
+//! landing a moment after settle is waited for up to 3s,
+//! and a newer turn or an archive supersedes it.
+//!
+//! Named gaps: delegated-child requests are not announced
+//! on their root thread (this client keeps no children
+//! map), summoned-card waiting lines (visual/pick/login/
+//! prompt/permission/secret/provision) fall back to the
+//! approval summary, failure lines use the problem title
+//! or raw error (no `describeTurnFailure` fold), and idle
+//! compactions are not distinguished (their turns are
+//! quiet in v1 terms only via `quiet`, which is honoured).
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+/// v1 `DONE_MS`: finished/failed toasts last 6s.
+pub const TOAST_SECS: f64 = 6.0;
+/// v1 `DONE_REPLY_WAIT_MS`: done quote waits 3s for reply.
+pub const DONE_WAIT_SECS: f64 = 3.0;
+/// v1 toast stack: newest three visible.
+pub const VISIBLE: usize = 3;
+/// Generic done body (v1 `DONE_GENERIC_BODY`).
+pub const DONE_GENERIC_BODY: &str = "Finished working";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Done,
+    Failed,
+    Blocked,
+    Resumed,
+}
+
+/// Notification switches (v1 `AgentNoticePrefs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prefs {
+    /// Daemon `notifications` master switch.
+    pub enabled: bool,
+    /// Daemon `notifications_needs_you_only` switch.
+    pub needs_you_only: bool,
+}
+
+impl Kind {
+    /// v1 `agentNoticeAllowed`: master off silences all;
+    /// needs-you-only skips only a plain finish.
+    pub fn allowed(self, prefs: Prefs) -> bool {
+        prefs.enabled && !(prefs.needs_you_only && self == Kind::Done)
+    }
+}
+
+/// Caller-resolved gates for one event fold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gate {
+    /// Top-level thread this window knows.
+    pub known: bool,
+    /// Prefs allow this kind to announce.
+    pub allowed: bool,
+}
+
+/// One parsed daemon thread event this lane cares about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Raw {
+    Notice {
+        kind: Kind,
+        thread_id: String,
+        seq: i64,
+        at_unix: Option<i64>,
+        turn_id: String,
+        terminal_message_id: Option<String>,
+        approval_id: Option<String>,
+        /// Body before the done-quote step (done carries the
+        /// generic line until its reply quote lands).
+        body: String,
+    },
+    Reply {
+        thread_id: String,
+        message_id: String,
+        text: String,
+        seq: i64,
+    },
+    TurnStarted {
+        thread_id: String,
+        seq: i64,
+    },
+    Archived {
+        thread_id: String,
+    },
+    Resolved {
+        thread_id: String,
+        approval_id: String,
+    },
+}
+
+fn s(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Approval/question body (v1 `waitingLine`/`questionLine`
+/// core): a question names itself, a real approval says
+/// "Needs approval: …". `agent` is the harness short name.
+fn blocked_body(event: &Value, agent: &str) -> String {
+    let approval = event.get("approval").cloned().unwrap_or(Value::Null);
+    let summary = s(&approval, "summary");
+    let tool = s(&approval, "tool_name");
+    if s(event, "kind") == "user_input_requested" || tool == "AskUserQuestion" {
+        let asked = approval
+            .pointer("/questions/0/question")
+            .and_then(Value::as_str)
+            .map(|q| {
+                q.trim()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            })
+            .filter(|q| !q.is_empty());
+        let text = match asked {
+            Some(q) if q.chars().count() > 120 => {
+                format!("{}…", q.chars().take(119).collect::<String>())
+            }
+            Some(q) => q,
+            None if !summary.trim().is_empty()
+                && summary.trim() != tool
+                && summary.trim() != "Answer the agent's questions" =>
+            {
+                summary.trim().to_owned()
+            }
+            None => String::new(),
+        };
+        if text.is_empty() {
+            format!("{agent} is waiting for your answers")
+        } else {
+            format!("{agent} is waiting for your answer: {text}")
+        }
+    } else if summary.trim().is_empty() {
+        format!("Needs approval: {tool}")
+    } else {
+        format!("Needs approval: {}", summary.trim())
+    }
+}
+
+/// Parse one daemon `event` payload; `None` for kinds this
+/// lane does not announce or track. `agent` names the
+/// harness for waiting lines (thread provider, resolved by
+/// the caller once the thread is known; unknown threads
+/// pass "The agent" and are dropped before delivery).
+pub fn parse(event: &Value, agent: &str) -> Option<Raw> {
+    let kind = s(event, "kind");
+    let thread_id = s(event, "thread_id");
+    if thread_id.is_empty() {
+        return None;
+    }
+    let seq = event.get("seq").and_then(Value::as_i64).unwrap_or(0);
+    match kind.as_str() {
+        "assistant_message_completed" => {
+            // Root replies only (v1 origin check).
+            if event.pointer("/origin/kind").and_then(Value::as_str) != Some("root") {
+                return None;
+            }
+            Some(Raw::Reply {
+                thread_id,
+                message_id: s(event, "message_id"),
+                text: s(event, "text"),
+                seq,
+            })
+        }
+        "turn_started" => Some(Raw::TurnStarted { thread_id, seq }),
+        "thread_archived" => Some(Raw::Archived { thread_id }),
+        "approval_resolved" => Some(Raw::Resolved {
+            thread_id,
+            approval_id: s(event, "approval_id"),
+        }),
+        "turn_failed"
+        | "approval_requested"
+        | "user_input_requested"
+        | "turn_completed"
+        | "account_wait_ended" => {
+            let (kind, body) = match kind.as_str() {
+                "turn_failed" => {
+                    let title = event
+                        .pointer("/problem/title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty());
+                    (
+                        Kind::Failed,
+                        title.map_or_else(
+                            || format!("Failed: {}", s(event, "error")),
+                            str::to_owned,
+                        ),
+                    )
+                }
+                "approval_requested" => (Kind::Blocked, blocked_body(event, agent)),
+                "user_input_requested" => (Kind::Blocked, blocked_body(event, agent)),
+                "turn_completed" => {
+                    if s(event, "stop_reason") != "completed"
+                        || event.get("quiet").and_then(Value::as_bool) == Some(true)
+                    {
+                        return None;
+                    }
+                    (Kind::Done, DONE_GENERIC_BODY.to_owned())
+                }
+                _ => {
+                    if event.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                        return None;
+                    }
+                    (Kind::Resumed, s(event, "text"))
+                }
+            };
+            Some(Raw::Notice {
+                kind,
+                thread_id,
+                seq,
+                at_unix: crate::features::parse_iso_unix(&s(event, "at")),
+                turn_id: s(event, "turn_id"),
+                terminal_message_id: {
+                    let id = s(event, "terminal_message_id");
+                    (!id.is_empty()).then_some(id)
+                },
+                approval_id: if kind == Kind::Blocked {
+                    let id = event
+                        .pointer("/approval/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    (!id.is_empty()).then(|| id.to_owned())
+                } else {
+                    None
+                },
+                body,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// First meaningful line of a Markdown reply as plain text,
+/// cut to 140 chars (v1 `firstLineQuote`, char-counted
+/// here where v1 counts graphemes). `None` when nothing
+/// readable remains (empty, code only, rules only).
+pub fn first_line_quote(markdown: &str) -> Option<String> {
+    let mut fence: Option<(char, usize)> = None;
+    for raw in markdown.lines() {
+        let trimmed = raw.trim_start();
+        let indent = raw.len() - trimmed.len();
+        if let Some((mark, width)) = fence {
+            let run = trimmed.chars().take_while(|c| *c == mark).count();
+            if run >= width && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if indent <= 3 {
+            for mark in ['`', '~'] {
+                let run = trimmed.chars().take_while(|c| *c == mark).count();
+                if run >= 3 {
+                    fence = Some((mark, run));
+                }
+            }
+            if fence.is_some() {
+                continue;
+            }
+        }
+        let Some(block) = block_text(trimmed) else {
+            continue;
+        };
+        let line = inline_text(&block)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if line.is_empty() {
+            continue;
+        }
+        return Some(truncate_quote(&scrub_secrets(&line), 140));
+    }
+    None
+}
+
+fn block_text(line: &str) -> Option<String> {
+    let mut text = line;
+    loop {
+        let before = text;
+        text = text.trim_start();
+        if let Some(rest) = text.strip_prefix('>') {
+            text = rest;
+        }
+        if before == text {
+            break;
+        }
+    }
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
+    let rule = |mark: char| compact.chars().count() >= 3 && compact.chars().all(|c| c == mark);
+    if rule('-') || rule('*') || rule('_') || rule('=') {
+        return None;
+    }
+    if compact.contains('-') && compact.chars().all(|c| c == '|' || c == '-' || c == ':') {
+        return None;
+    }
+    let hashes = text.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes)
+        && text[hashes..]
+            .chars()
+            .next()
+            .is_none_or(|c| c == ' ' || c == '\t')
+    {
+        text = text[hashes..].trim_end_matches(['#', ' ']);
+    }
+    text = text.trim_start();
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(rest) = text.strip_prefix(bullet) {
+            text = rest;
+            break;
+        }
+    }
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    if (1..=9).contains(&digits)
+        && (text[digits..].starts_with(". ") || text[digits..].starts_with(") "))
+    {
+        text = &text[digits + 2..];
+    }
+    text = text.trim_start();
+    for task in ["[ ] ", "[x] ", "[X] "] {
+        if let Some(rest) = text.strip_prefix(task) {
+            text = rest;
+            break;
+        }
+    }
+    Some(text.to_owned())
+}
+
+fn inline_text(line: &str) -> String {
+    let mut text = line.replace('|', " ");
+    // Links/images keep their label; code spans keep content.
+    for _ in 0..4 {
+        let next = strip_link(&text);
+        if next == text {
+            break;
+        }
+        text = next;
+    }
+    text = text.replace("``", "").replace('`', "");
+    for mark in ["**", "__", "~~", "*"] {
+        text = text.replace(mark, "");
+    }
+    // HTML tags go, their text stays.
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<'
+            && chars
+                .peek()
+                .is_some_and(|n| n.is_ascii_alphabetic() || *n == '/')
+        {
+            for n in chars.by_ref() {
+                if n == '>' {
+                    break;
+                }
+            }
+        } else if c == '\\' {
+            if let Some(n) = chars.next() {
+                out.push(n);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn strip_link(text: &str) -> String {
+    let Some(open) = text.find('[') else {
+        return text.to_owned();
+    };
+    let Some(close_rel) = text[open..].find("](") else {
+        return text.to_owned();
+    };
+    let label = &text[open + 1..open + close_rel];
+    let rest = &text[open + close_rel + 2..];
+    let Some(end) = rest.find(')') else {
+        return text.to_owned();
+    };
+    let start = if open > 0 && text.as_bytes()[open - 1] == b'!' {
+        open - 1
+    } else {
+        open
+    };
+    format!("{}{label}{}", &text[..start], &rest[end + 1..])
+}
+
+/// Well-known credential shapes replaced with "…" before a
+/// quote reaches a toast/OS notification (v1
+/// `scrubSecrets`, same narrow prefixes).
+fn scrub_secrets(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split_inclusive(char::is_whitespace) {
+        let core = word.trim();
+        let secret = ["sk-", "ghp_", "github_pat_", "AKIA", "xox", "AIza"]
+            .iter()
+            .any(|prefix| {
+                core.starts_with(prefix)
+                    && core.len() >= prefix.len() + 12
+                    && core
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            });
+        if secret {
+            out.push_str(&word.replace(core, "…"));
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+fn truncate_quote(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(cap).collect();
+    // Last sentence end in the second half wins, no ellipsis.
+    let bytes: Vec<char> = head.chars().collect();
+    let mut sentence = None;
+    for (i, ch) in bytes.iter().enumerate() {
+        if !matches!(ch, '.' | '!' | '?' | '…') {
+            continue;
+        }
+        if *ch == '.'
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && bytes.get(i + 1).is_some_and(char::is_ascii_digit)
+        {
+            continue;
+        }
+        let next = bytes.get(i + 1);
+        if next.is_none_or(|n| matches!(n, ' ' | '"' | '\'' | ')' | ']')) {
+            sentence = Some(i + 1);
+        }
+    }
+    if let Some(end) = sentence
+        && end * 2 >= cap
+    {
+        return bytes[..end]
+            .iter()
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+    }
+    let cut = match head.rfind(' ') {
+        Some(space) if head[..space].chars().count() * 2 >= cap => &head[..space],
+        _ => &head,
+    };
+    format!("{}…", cut.trim_end_matches([' ', ',', ';', ':', '—', '-']))
+}
+
+/// One visible toast card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Toast {
+    pub id: String,
+    pub thread_id: String,
+    pub title: String,
+    pub body: String,
+    pub kind: Kind,
+    pub approval_id: Option<String>,
+    /// Seconds left; `None` stays until dismissed (blocked).
+    pub remaining: Option<f64>,
+}
+
+/// A done announcement waiting for its reply text.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingDone {
+    thread_id: String,
+    seq: i64,
+    turn_id: String,
+    terminal_message_id: Option<String>,
+    turn_start_seq: i64,
+    remaining: f64,
+}
+
+/// What the caller should deliver now: title is resolved by
+/// the caller (thread list), body is final.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    pub kind: Kind,
+    pub thread_id: String,
+    pub seq: i64,
+    pub approval_id: Option<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Toasts {
+    /// Window start (unix secs); earlier events never announce.
+    pub started_unix: i64,
+    announced: HashMap<String, i64>,
+    finished: HashMap<String, String>,
+    last_reply: HashMap<String, (String, String, i64)>,
+    turn_start_seq: HashMap<String, i64>,
+    pending: Vec<PendingDone>,
+    pub visible: Vec<Toast>,
+}
+
+impl Toasts {
+    /// Fold one raw event. `known` = top-level thread this
+    /// window knows; `allowed` = prefs gate for its kind.
+    /// Returns deliveries to paint/post now (done may wait).
+    pub fn apply(&mut self, raw: Raw, gate: Gate) -> Vec<Delivery> {
+        match raw {
+            Raw::Reply {
+                thread_id,
+                message_id,
+                text,
+                seq,
+            } => {
+                self.last_reply
+                    .insert(thread_id.clone(), (message_id.clone(), text.clone(), seq));
+                let Some(at) = self.pending.iter().position(|p| {
+                    p.thread_id == thread_id
+                        && match &p.terminal_message_id {
+                            Some(id) => *id == message_id,
+                            None => seq > p.turn_start_seq,
+                        }
+                }) else {
+                    return Vec::new();
+                };
+                let pending = self.pending.remove(at);
+                vec![Delivery {
+                    kind: Kind::Done,
+                    thread_id,
+                    seq: pending.seq,
+                    approval_id: None,
+                    body: first_line_quote(&text).unwrap_or_else(|| DONE_GENERIC_BODY.into()),
+                }]
+            }
+            Raw::TurnStarted { thread_id, seq } => {
+                self.turn_start_seq.insert(thread_id.clone(), seq);
+                self.pending.retain(|p| p.thread_id != thread_id);
+                Vec::new()
+            }
+            Raw::Archived { thread_id } => {
+                self.pending.retain(|p| p.thread_id != thread_id);
+                Vec::new()
+            }
+            Raw::Resolved {
+                thread_id,
+                approval_id,
+            } => {
+                self.visible.retain(|t| {
+                    !(t.thread_id == thread_id
+                        && t.approval_id.as_deref() == Some(approval_id.as_str()))
+                });
+                Vec::new()
+            }
+            Raw::Notice {
+                kind,
+                thread_id,
+                seq,
+                at_unix,
+                turn_id,
+                terminal_message_id,
+                approval_id,
+                body,
+            } => {
+                if !gate.known || !gate.allowed {
+                    return Vec::new();
+                }
+                if at_unix.is_some_and(|at| at < self.started_unix) {
+                    return Vec::new();
+                }
+                if seq <= *self.announced.get(&thread_id).unwrap_or(&0) {
+                    return Vec::new();
+                }
+                self.announced.insert(thread_id.clone(), seq);
+                if kind == Kind::Done {
+                    if !turn_id.is_empty() && self.finished.get(&thread_id) == Some(&turn_id) {
+                        return Vec::new();
+                    }
+                    if !turn_id.is_empty() {
+                        self.finished.insert(thread_id.clone(), turn_id.clone());
+                    }
+                    let turn_start_seq = *self.turn_start_seq.get(&thread_id).unwrap_or(&-1);
+                    let seen = self
+                        .last_reply
+                        .get(&thread_id)
+                        .and_then(|(id, text, rseq)| {
+                            let matches = match &terminal_message_id {
+                                Some(want) => want == id,
+                                None => *rseq > turn_start_seq,
+                            };
+                            matches.then(|| text.clone())
+                        });
+                    if let Some(text) = seen {
+                        return vec![Delivery {
+                            kind,
+                            thread_id,
+                            seq,
+                            approval_id: None,
+                            body: first_line_quote(&text)
+                                .unwrap_or_else(|| DONE_GENERIC_BODY.into()),
+                        }];
+                    }
+                    self.pending.retain(|p| p.thread_id != thread_id);
+                    self.pending.push(PendingDone {
+                        thread_id,
+                        seq,
+                        turn_id,
+                        terminal_message_id,
+                        turn_start_seq,
+                        remaining: DONE_WAIT_SECS,
+                    });
+                    return Vec::new();
+                }
+                vec![Delivery {
+                    kind,
+                    thread_id,
+                    seq,
+                    approval_id,
+                    body,
+                }]
+            }
+        }
+    }
+
+    /// Paint one delivery as a toast (caller already gated
+    /// viewing/focus for the OS post). Same-id replaces.
+    pub fn show(&mut self, delivery: &Delivery, title: String) {
+        let id = match &delivery.approval_id {
+            Some(approval) => format!("agent-input:{approval}"),
+            None => format!("agent:{}:{}", delivery.thread_id, delivery.seq),
+        };
+        self.visible.retain(|t| t.id != id);
+        self.visible.push(Toast {
+            id,
+            thread_id: delivery.thread_id.clone(),
+            title,
+            body: delivery.body.clone(),
+            kind: delivery.kind,
+            approval_id: delivery.approval_id.clone(),
+            remaining: (delivery.kind != Kind::Blocked).then_some(TOAST_SECS),
+        });
+    }
+
+    pub fn dismiss(&mut self, id: &str) {
+        self.visible.retain(|t| t.id != id);
+    }
+
+    /// Reader opened the thread: its waiting toasts go
+    /// (v1 clearViewed). Returns whether any were up.
+    pub fn viewed(&mut self, thread_id: &str) -> bool {
+        let before = self.visible.len();
+        self.visible
+            .retain(|t| !(t.thread_id == thread_id && t.kind == Kind::Blocked));
+        self.visible.len() != before
+    }
+
+    /// Advance timers by `dt` frame seconds; expired done
+    /// waits deliver the generic body. Returns deliveries.
+    pub fn tick(&mut self, dt: f64) -> Vec<Delivery> {
+        if dt <= 0.0 {
+            return Vec::new();
+        }
+        for toast in &mut self.visible {
+            if let Some(left) = &mut toast.remaining {
+                *left -= dt;
+            }
+        }
+        self.visible
+            .retain(|t| t.remaining.is_none_or(|left| left > 0.0));
+        let mut out = Vec::new();
+        let mut keep = Vec::new();
+        for mut pending in std::mem::take(&mut self.pending) {
+            pending.remaining -= dt;
+            if pending.remaining <= 0.0 {
+                out.push(Delivery {
+                    kind: Kind::Done,
+                    thread_id: pending.thread_id,
+                    seq: pending.seq,
+                    approval_id: None,
+                    body: DONE_GENERIC_BODY.into(),
+                });
+            } else {
+                keep.push(pending);
+            }
+        }
+        self.pending = keep;
+        out
+    }
+
+    pub fn needs_tick(&self) -> bool {
+        !self.pending.is_empty() || self.visible.iter().any(|t| t.remaining.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn notice(kind: Kind, seq: i64) -> Raw {
+        Raw::Notice {
+            kind,
+            thread_id: "t1".into(),
+            seq,
+            at_unix: Some(2_000),
+            turn_id: "turn1".into(),
+            terminal_message_id: None,
+            approval_id: None,
+            body: "body".into(),
+        }
+    }
+
+    #[test]
+    fn prefs_gate_matches_v1() {
+        assert!(!Kind::Done.allowed(Prefs {
+            enabled: false,
+            needs_you_only: false
+        }));
+        assert!(!Kind::Blocked.allowed(Prefs {
+            enabled: false,
+            needs_you_only: false
+        }));
+        assert!(!Kind::Done.allowed(Prefs {
+            enabled: true,
+            needs_you_only: true
+        }));
+        assert!(Kind::Failed.allowed(Prefs {
+            enabled: true,
+            needs_you_only: true
+        }));
+        assert!(Kind::Blocked.allowed(Prefs {
+            enabled: true,
+            needs_you_only: true
+        }));
+        assert!(Kind::Resumed.allowed(Prefs {
+            enabled: true,
+            needs_you_only: true
+        }));
+        assert!(Kind::Done.allowed(Prefs {
+            enabled: true,
+            needs_you_only: false
+        }));
+    }
+
+    #[test]
+    fn replay_and_unknown_and_old_events_never_announce() {
+        let mut toasts = Toasts {
+            started_unix: 1_000,
+            ..Toasts::default()
+        };
+        assert_eq!(
+            toasts
+                .apply(
+                    notice(Kind::Failed, 5),
+                    Gate {
+                        known: true,
+                        allowed: true
+                    }
+                )
+                .len(),
+            1
+        );
+        // Same/older seq: replay.
+        assert!(
+            toasts
+                .apply(
+                    notice(Kind::Failed, 5),
+                    Gate {
+                        known: true,
+                        allowed: true
+                    }
+                )
+                .is_empty()
+        );
+        assert!(
+            toasts
+                .apply(
+                    notice(Kind::Failed, 4),
+                    Gate {
+                        known: true,
+                        allowed: true
+                    }
+                )
+                .is_empty()
+        );
+        // Unknown (child) thread.
+        assert!(
+            toasts
+                .apply(
+                    notice(Kind::Failed, 6),
+                    Gate {
+                        known: false,
+                        allowed: true
+                    }
+                )
+                .is_empty()
+        );
+        // Predates the window.
+        let mut old = notice(Kind::Failed, 7);
+        if let Raw::Notice { at_unix, .. } = &mut old {
+            *at_unix = Some(500);
+        }
+        assert!(
+            toasts
+                .apply(
+                    old,
+                    Gate {
+                        known: true,
+                        allowed: true
+                    }
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn done_quotes_reply_once_per_turn_and_waits_for_late_text() {
+        let mut toasts = Toasts {
+            started_unix: 1_000,
+            ..Toasts::default()
+        };
+        toasts.apply(
+            Raw::TurnStarted {
+                thread_id: "t1".into(),
+                seq: 1,
+            },
+            Gate {
+                known: true,
+                allowed: true,
+            },
+        );
+        // Reply before settle: quoted at once.
+        toasts.apply(
+            Raw::Reply {
+                thread_id: "t1".into(),
+                message_id: "m1".into(),
+                text: "## Fixed the **login** bug.\nDetails follow.".into(),
+                seq: 2,
+            },
+            Gate {
+                known: true,
+                allowed: true,
+            },
+        );
+        let out = toasts.apply(
+            notice(Kind::Done, 3),
+            Gate {
+                known: true,
+                allowed: true,
+            },
+        );
+        assert_eq!(out[0].body, "Fixed the login bug.");
+        // Same turn again (new seq): once per turn.
+        assert!(
+            toasts
+                .apply(
+                    notice(Kind::Done, 4),
+                    Gate {
+                        known: true,
+                        allowed: true
+                    }
+                )
+                .is_empty()
+        );
+        // Next turn, reply lands after settle: waits, then quotes.
+        toasts.apply(
+            Raw::TurnStarted {
+                thread_id: "t1".into(),
+                seq: 5,
+            },
+            Gate {
+                known: true,
+                allowed: true,
+            },
+        );
+        let mut done = notice(Kind::Done, 6);
+        if let Raw::Notice { turn_id, .. } = &mut done {
+            *turn_id = "turn2".into();
+        }
+        assert!(
+            toasts
+                .apply(
+                    done,
+                    Gate {
+                        known: true,
+                        allowed: true
+                    }
+                )
+                .is_empty()
+        );
+        let out = toasts.apply(
+            Raw::Reply {
+                thread_id: "t1".into(),
+                message_id: "m2".into(),
+                text: "- Shipped it".into(),
+                seq: 7,
+            },
+            Gate {
+                known: true,
+                allowed: true,
+            },
+        );
+        assert_eq!(out[0].body, "Shipped it");
+    }
+
+    #[test]
+    fn done_wait_expires_generic_and_new_turn_supersedes() {
+        let mut toasts = Toasts {
+            started_unix: 1_000,
+            ..Toasts::default()
+        };
+        assert!(
+            toasts
+                .apply(
+                    notice(Kind::Done, 1),
+                    Gate {
+                        known: true,
+                        allowed: true
+                    }
+                )
+                .is_empty()
+        );
+        assert!(toasts.tick(2.0).is_empty());
+        let out = toasts.tick(1.5);
+        assert_eq!(out[0].body, DONE_GENERIC_BODY);
+        // Superseded by a newer turn: nothing ever delivers.
+        let mut done = notice(Kind::Done, 2);
+        if let Raw::Notice { turn_id, .. } = &mut done {
+            *turn_id = "turn2".into();
+        }
+        assert!(
+            toasts
+                .apply(
+                    done,
+                    Gate {
+                        known: true,
+                        allowed: true
+                    }
+                )
+                .is_empty()
+        );
+        toasts.apply(
+            Raw::TurnStarted {
+                thread_id: "t1".into(),
+                seq: 3,
+            },
+            Gate {
+                known: true,
+                allowed: true,
+            },
+        );
+        assert!(toasts.tick(10.0).is_empty());
+    }
+
+    #[test]
+    fn blocked_toast_stays_until_resolved_or_viewed() {
+        let mut toasts = Toasts::default();
+        let delivery = Delivery {
+            kind: Kind::Blocked,
+            thread_id: "t1".into(),
+            seq: 1,
+            approval_id: Some("a1".into()),
+            body: "Needs approval: run tests".into(),
+        };
+        toasts.show(&delivery, "Fix login".into());
+        toasts.tick(60.0);
+        assert_eq!(toasts.visible.len(), 1, "blocked never times out");
+        toasts.apply(
+            Raw::Resolved {
+                thread_id: "t1".into(),
+                approval_id: "a1".into(),
+            },
+            Gate {
+                known: true,
+                allowed: true,
+            },
+        );
+        assert!(toasts.visible.is_empty());
+        toasts.show(&delivery, "Fix login".into());
+        assert!(toasts.viewed("t1"));
+        assert!(toasts.visible.is_empty());
+        // Timed toast expires at 6s.
+        let done = Delivery {
+            kind: Kind::Done,
+            approval_id: None,
+            ..delivery
+        };
+        toasts.show(&done, "Fix login".into());
+        toasts.tick(5.0);
+        assert_eq!(toasts.visible.len(), 1);
+        toasts.tick(1.5);
+        assert!(toasts.visible.is_empty());
+    }
+
+    #[test]
+    fn parse_kinds_and_bodies() {
+        let failed = parse(
+            &json!({"kind":"turn_failed","thread_id":"t1","seq":1,"error":"boom"}),
+            "Claude",
+        )
+        .unwrap();
+        assert!(
+            matches!(failed, Raw::Notice { kind: Kind::Failed, ref body, .. } if body == "Failed: boom")
+        );
+        let approval = parse(
+            &json!({"kind":"approval_requested","thread_id":"t1","seq":2,
+                    "approval":{"id":"a1","tool_name":"Bash","summary":"Run cargo test"}}),
+            "Claude",
+        )
+        .unwrap();
+        assert!(
+            matches!(approval, Raw::Notice { kind: Kind::Blocked, ref body, ref approval_id, .. }
+            if body == "Needs approval: Run cargo test" && approval_id.as_deref() == Some("a1"))
+        );
+        let question = parse(
+            &json!({"kind":"user_input_requested","thread_id":"t1","seq":3,
+                    "approval":{"id":"a2","tool_name":"AskUserQuestion","summary":"AskUserQuestion",
+                                "questions":[{"question":"Which port?\nMore"}]}}),
+            "Claude",
+        )
+        .unwrap();
+        assert!(matches!(question, Raw::Notice { ref body, .. }
+            if body == "Claude is waiting for your answer: Which port?"));
+        // Quiet / non-completed / cancelled never announce.
+        assert!(parse(&json!({"kind":"turn_completed","thread_id":"t1","stop_reason":"completed","quiet":true}), "Claude").is_none());
+        assert!(
+            parse(
+                &json!({"kind":"turn_completed","thread_id":"t1","stop_reason":"interrupted"}),
+                "Claude"
+            )
+            .is_none()
+        );
+        assert!(
+            parse(
+                &json!({"kind":"account_wait_ended","thread_id":"t1","cancelled":true,"text":"x"}),
+                "Claude"
+            )
+            .is_none()
+        );
+        let resumed = parse(
+            &json!({"kind":"account_wait_ended","thread_id":"t1","seq":4,"text":"Limit reset, going again"}),
+            "Claude",
+        )
+        .unwrap();
+        assert!(matches!(
+            resumed,
+            Raw::Notice {
+                kind: Kind::Resumed,
+                ..
+            }
+        ));
+        // Non-root reply ignored.
+        assert!(parse(&json!({"kind":"assistant_message_completed","thread_id":"t1","origin":{"kind":"child"},"text":"hi"}), "Claude").is_none());
+    }
+
+    #[test]
+    fn quote_strips_markdown_and_scrubs_secrets() {
+        assert_eq!(first_line_quote("```\ncode only\n```").as_deref(), None);
+        assert_eq!(
+            first_line_quote("> - [x] Done [link](https://x.test) `now`").as_deref(),
+            Some("Done link now")
+        );
+        assert_eq!(
+            first_line_quote("Key sk-1234567890abcdefghij leaked").as_deref(),
+            Some("Key … leaked")
+        );
+        let long = format!("{} tail", "word ".repeat(60));
+        let quote = first_line_quote(&long).unwrap();
+        assert!(quote.chars().count() <= 141 && quote.ends_with('…'));
+    }
+}

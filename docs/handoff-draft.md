@@ -1,6 +1,8 @@
 # Handoff draft (not sent)
 
-State as of 2026-12-24, round-6 pin+deliver lane.
+State as of 2026-12-24, round-7 pin+deliver lane
+(round-6 numbers re-verified; zip refresh still
+blocked, see below).
 Draft for the next Grope-facing update; do not send
 as-is — numbers are exact for the named build only.
 
@@ -19,8 +21,11 @@ as-is — numbers are exact for the named build only.
   v1-like, no breakage, dock editor/history text AA
   is the remaining tell.
 - Windows zips NOT yet refreshed: GitHub API rate
-  limit (403) hit while the windows job of CI
-  51430795266 was in progress. Zips on disk are
+  limit (403) hit again in round 7 on the first CI
+  call (pin check just before it: koko main still
+  exactly 49fe014); hard stop, no further API calls.
+  Windows-green for CI 51430795266 / current main
+  remains unverified. Zips on disk are
   still round-5 `bb9b596` (CI 51413059557). Owed
   after rate-limit reset: confirm windows green,
   download `koko-windows`, replace

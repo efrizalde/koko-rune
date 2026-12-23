@@ -197,6 +197,15 @@ pub fn post(announce: &Announce) -> bool {
     true
 }
 
+/// Withdraw a group of posted notifications (v1
+/// `notifications.dismiss(threadId)` when an approval is
+/// answered or its thread is viewed).
+pub fn dismiss_group(group: &str) {
+    if !group.is_empty() {
+        rune_notify::remove_group(group);
+    }
+}
+
 /// `--check-notify` CLI: register the identity and report
 /// availability (CI verifies the shipped exe can post
 /// under its own AppUserModelID; no toast is posted).

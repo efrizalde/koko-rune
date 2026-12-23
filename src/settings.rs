@@ -4338,16 +4338,18 @@ fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
         .child(control)
 }
 
-/// Title-only row at the accounts detail pitch: 44 tall
-/// (+1 divider = 45 pitch on the 49fe014 refs) whatever
-/// control it carries, tighter than `setting_row`.
+/// Title-only row at the accounts detail pitch (45 in the
+/// 49fe014 refs: dividers y313/358/403/448, label x737,
+/// control right edge x1093), tighter than `setting_row`.
+/// Fixed height so switch/button/select rows share the
+/// pitch instead of sizing to their control.
 fn compact_row(title: &str, control: El, t: Tokens) -> El {
     row()
         .items_center()
         .gap(20.0)
-        .px(18.0)
-        .py(8.0)
-        .min_h(43.0)
+        .h(45.0)
+        .pl(16.0)
+        .pr(12.0)
         .child(
             label(title, 14.0, 500.0, t.text)
                 .font(font(14.0, 500.0).lh(21.0))
@@ -6674,7 +6676,10 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
     let sel = st.account_sel.min(3);
     // Provider brand marks (62b5248 ref), not placeholders.
     let kinds = ["codex", "claude-code", "cursor", "antigravity"];
-    let mut left = col().w(248.0).padding(12.0).gap(2.0);
+    // Left geometry off the 49fe014 refs: selected row
+    // x458-690 (7px pane pad), tile/name x465/502, group
+    // pitch 79 (provider ink y156/235/313/393).
+    let mut left = col().w(248.0).px(7.0).pt(11.0).pb(7.0);
     for (i, (provider, name, plan, _)) in groups.iter().enumerate() {
         let on = i == sel;
         left = left
@@ -6682,11 +6687,13 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                 row()
                     .items_center()
                     .gap(6.0)
-                    .px(8.0)
+                    .px(7.0)
                     .pt(if i == 0 { 2.0 } else { 13.0 })
                     .pb(2.0)
                     .child(mark_inner(kinds[i], 13.0, t).unwrap_or_else(|| el().size(13.0, 13.0)))
-                    .child(label(provider, 13.0, 600.0, t.dim(0.62))),
+                    .child(
+                        label(provider, 13.0, 600.0, t.dim(0.62)).font(font(13.0, 600.0).lh(18.0)),
+                    ),
             )
             .child(
                 row()
@@ -6695,8 +6702,8 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                     .label((*name).to_owned())
                     .a11y_selected(on)
                     .items_center()
-                    .gap(10.0)
-                    .px(8.0)
+                    .gap(6.0)
+                    .px(7.0)
                     .py(6.0)
                     .radius(8.0)
                     .fill(if on {
@@ -6727,10 +6734,14 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
             );
     }
     let (provider, name, plan, signed_in) = groups[sel];
-    let mut right = col().grow(1.0).padding(24.0).gap(20.0);
+    // Right geometry off the refs: header tile y162-201
+    // x722, inner cards x721-1106, Machines row y247-290,
+    // settings card y313-448.
+    let mut right = col().grow(1.0).px(22.0).pt(20.0).pb(24.0).gap(24.0);
     right = right.child(
         row()
             .items_center()
+            .ml(1.0)
             .gap(12.0)
             .child(
                 el().size(40.0, 40.0)
@@ -6752,16 +6763,15 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
         right = right
             .child(
                 col()
-                    // gap6 + py13: machine card lands
-                    // y248-289 on the 49fe014 refs.
                     .gap(6.0)
-                    .child(label("Machines", 13.0, 600.0, t.dim(0.62)))
+                    .child(label("Machines", 13.0, 600.0, t.dim(0.62)).ml(3.0))
                     .child(
                         row()
                             .items_center()
                             .gap(8.0)
-                            .px(14.0)
-                            .py(13.0)
+                            .h(44.0)
+                            .pl(16.0)
+                            .pr(14.0)
                             .radius(10.0)
                             .border(1.0, t.wash(0.09))
                             .child(label("This computer", 13.5, 500.0, t.text))
@@ -6773,8 +6783,7 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
             )
             .child(
                 col()
-                    // mt5: detail card top lands y314.
-                    .mt(5.0)
+                    .mt(-2.0)
                     .radius(12.0)
                     .border(1.0, t.wash(0.09))
                     .clip_rounded(12.0)
@@ -6785,7 +6794,7 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                         }),
                         t,
                     ))
-                    .child(el().h(1.0).fill(t.wash(0.07)))
+                    .child(el().h(1.0).mb(-1.0).fill(t.wash(0.07)))
                     .child(compact_row(
                         "Projects",
                         button("account-projects", "Choose…", t, |s: &mut State| {
@@ -6793,7 +6802,7 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                         }),
                         t,
                     ))
-                    .child(el().h(1.0).fill(t.wash(0.07)))
+                    .child(el().h(1.0).mb(-1.0).fill(t.wash(0.07)))
                     .child(compact_row(
                         "Compact idle threads",
                         select("account-compact", "Use default", t, |s: &mut State| {
@@ -6813,9 +6822,9 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
     vec![
         row()
             .radius(12.0)
-            // v1 card is 419 tall in the refs (141..560)
+            // v1 card is 420 tall in the refs (141..560)
             // with empty space under the last group.
-            .min_h(419.0)
+            .min_h(420.0)
             .fill(card_fill(t))
             .border(1.0, t.wash(0.09))
             .clip_rounded(12.0)
@@ -10461,7 +10470,9 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .mb(-1.0)
             .corners([10.0, 10.0, 0.0, 0.0])
             .fill(t.popover.alpha(alpha))
-            .border(1.0, t.wash(0.076))
+            // Border fades with the sheet (refs: sliver
+            // top rows 232/230 light, 38/50 dark).
+            .border(1.0, t.wash(0.076 * alpha))
     };
     if st.requests.len() > 2 {
         column = column.child(sliver(735.0 * 0.84, 0.45));
@@ -10476,7 +10487,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
         .fill(t.popover)
         .border(1.0, t.wash(0.076))
         .child(
-            row().mt(4.0).mb(-2.0).mx(6.0).child(el().grow(1.0)).child(
+            row().mt(6.0).mb(-2.0).mx(6.0).child(el().grow(1.0)).child(
                 row()
                     .key("request-hide")
                     .role("button")
@@ -10492,8 +10503,10 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                     .child(label("Hide while I read", 12.0, 500.0, t.dim(0.45))),
             ),
         );
-    // pt16: title lands y497, card y451-714 (49fe014).
-    let mut body = col().px(16.0).pt(16.0).pb(12.0);
+    // Card geometry off the 49fe014 refs: front card
+    // y451-714, hide ink y463, well y524-559, options
+    // y570/602/634, hint ink y686.
+    let mut body = col().px(16.0).pt(14.0).pb(13.0);
     // Header: glyph tile, title, queue badge, folder chip.
     let mut header = row()
         .items_center()
@@ -10576,12 +10589,11 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     body = body.child(
         col()
             .key("request-well")
-            // Well lands y524-559, command text stays y539.
             .mt(9.0)
             .pl(10.0)
             .pr(12.0)
-            .pt(11.0)
-            .pb(10.0)
+            .pt(12.0)
+            .pb(9.0)
             .radius(9.0)
             .fill(if t.dark {
                 hue(0x0023_2323)
