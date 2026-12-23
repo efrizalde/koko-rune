@@ -422,6 +422,12 @@ impl Default for Dock {
 }
 
 impl Dock {
+    /// Open editor file path, for Copy surface (v1 link or
+    /// path); empty when no file tab is open.
+    pub fn surface_path(&self) -> &str {
+        &self.file_path
+    }
+
     /// Titlebar toggle (v1 `toggleDock`): opening with no tabs
     /// lands on the NoPanels empty state.
     pub fn toggle(&mut self) {

@@ -1004,7 +1004,7 @@ pub fn view(s: &State, t: Tokens) -> El {
     // With the dock open the content card narrows to 426 at
     // 1280 wide and v1's column narrows to 312 centred in it
     // (dock refs: text/composer edges at 364/676).
-    let column_w = if s.dock.open || s.rest.terminal_open {
+    let column_w = if s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2 {
         312.0
     } else {
         735.0

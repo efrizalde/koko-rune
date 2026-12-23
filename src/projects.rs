@@ -92,13 +92,12 @@ impl Ui {
 }
 
 /// v1 filter semantics over local statuses: Pinned keeps
-/// pinned threads; Working keeps running ones (no local
-/// running status yet, so it paints the v1 empty message).
+/// pinned threads; Working keeps running ones.
 pub fn thread_visible(status: Status, filter: Filter) -> bool {
     match filter {
         Filter::All => true,
         Filter::Pinned => status == Status::Pinned,
-        Filter::Working => false,
+        Filter::Working => status == Status::Running,
     }
 }
 
@@ -216,11 +215,7 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         })
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
-        .on_press(move |s: &mut State| {
-            s.selected = idx;
-            s.new_chat = false;
-            s.request_open();
-        })
+        .on_press(move |s: &mut State| s.select_thread(idx))
         .child(
             el().size(16.0, 16.0)
                 .center()
@@ -244,35 +239,48 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         )
 }
 
-/// Activity grouping: Pinned then Active (blocked + rest),
-/// section headers with counts (v1 `activityRows` subset;
-/// Working/Snoozed/Settled need daemon statuses not yet local).
-pub fn activity_list(s: &State, t: Tokens) -> El {
+/// Activity grouping: Pinned / Active / Working / Settled,
+/// section headers with counts (v1 `activityRows`; Snoozed
+/// needs daemon snooze state, owed).
+pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     let mut list = col().key("activity-list").w_full().px(6.0);
     let mut idx = 0;
     let mut pinned: Vec<(usize, &crate::Thread, &str)> = Vec::new();
     let mut active: Vec<(usize, &crate::Thread, &str)> = Vec::new();
+    let mut working: Vec<(usize, &crate::Thread, &str)> = Vec::new();
+    let mut settled: Vec<(usize, &crate::Thread, &str)> = Vec::new();
+    // v1 activity sections: Pinned / Active / Working /
+    // Settled (Snoozed needs daemon snooze state, owed).
+    let mut push = |idx: usize, th: &'a crate::Thread, project: &'a str| {
+        if th.settled {
+            settled.push((idx, th, project));
+        } else if th.status == Status::Running {
+            working.push((idx, th, project));
+        } else if th.status == Status::Pinned {
+            pinned.push((idx, th, project));
+        } else {
+            active.push((idx, th, project));
+        }
+    };
     for p in &s.projects {
         for th in &p.threads {
             if thread_visible(th.status, s.projects_ui.filter) {
-                if th.status == Status::Pinned {
-                    pinned.push((idx, th, &p.name));
-                } else {
-                    active.push((idx, th, &p.name));
-                }
+                push(idx, th, &p.name);
             }
             idx += 1;
         }
     }
     for th in &s.recents {
         if thread_visible(th.status, s.projects_ui.filter) {
-            active.push((idx, th, "Free chat"));
+            push(idx, th, "Free chat");
         }
         idx += 1;
     }
     for (key, name, rows) in [
         ("activity-pinned", "Pinned", pinned),
         ("activity-active", "Active", active),
+        ("activity-working", "Working", working),
+        ("activity-settled", "Settled", settled),
     ] {
         if rows.is_empty() {
             continue;
