@@ -5882,7 +5882,7 @@ fn status_glyph(status: TaskStatus, t: Tokens) -> El {
     let (glyph, color) = match status {
         TaskStatus::Inbox => (&DASHED, t.dim(0.45)),
         TaskStatus::Todo => (&CIRCLE, t.dim(0.45)),
-        TaskStatus::Running => (&HALF, hue(0x0027_6E_D2)),
+        TaskStatus::Running => (&HALF, hue(0x0027_6ED2)),
         TaskStatus::NeedsReview => (&EYE_RING, hue(0x00D4_8300)),
         TaskStatus::Done => (&CHECK_FILLED, hue(0x0038_8E56)),
         TaskStatus::Canceled => (&X, t.dim(0.4)),
