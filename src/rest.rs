@@ -1637,13 +1637,14 @@ fn icon_btn(
         .press_fill(t.wash(0.08))
         .on_press(on_press);
     match disc {
-        // v1 find close: white glyph on a pink disc.
+        // v1 find close: white glyph on a 12px pink disc
+        // (b482d8f ref: disc x1230-1241, y70-81).
         Some(fill) => btn.child(
-            el().size(19.0, 19.0)
-                .radius(9.5)
+            el().size(12.0, 12.0)
+                .radius(6.0)
                 .center()
                 .fill(fill)
-                .child(icon(glyph, 11.0).color(color)),
+                .child(icon(glyph, 7.0).color(color)),
         ),
         None => btn.child(icon(glyph, 15.0).color(color)),
     }
@@ -2755,7 +2756,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 col()
                     .h(33.0)
                     .justify_center()
-                    .child(label(group, 12.0, 500.0, t.dim(0.62)).pl(12.0).mt(3.0)),
+                    .child(label(group, 12.0, 500.0, t.dim(0.62)).pl(9.0).mt(3.0)),
             );
         }
         let action = item.action.clone();
@@ -2768,7 +2769,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 .a11y_selected(highlighted)
                 .h(32.0)
                 .items_center()
-                .gap(8.0)
+                .gap(9.0)
                 .px(8.0)
                 .radius(10.0)
                 .fill(if highlighted {
@@ -2792,7 +2793,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 .child(
                     el().size(20.0, 20.0)
                         .center()
-                        .child(icon(item.glyph, 18.0).color(t.pack(item.color))),
+                        .child(icon(item.glyph, 12.0).color(t.pack(item.color))),
                 )
                 .child(
                     label(&item.label, 14.0, 400.0, t.text)
@@ -2810,10 +2811,11 @@ fn palette(s: &State, t: Tokens) -> El {
     let panel = col()
         .key("palette")
         .w(672.0)
+        .pt(2.0)
         .radius(16.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.055))
-        .shadow(6.0, 32.0, Color::BLACK.alpha(0.18))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.35))
         .clip_rounded(16.0)
         .child(
             row()
@@ -2824,7 +2826,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 .child(
                     el().size(20.0, 20.0)
                         .center()
-                        .child(icon(&SEARCH, 18.0).color(t.pack(0x00FA_CE63))),
+                        .child(icon(&SEARCH, 12.0).color(t.pack(0x00FA_CE63))),
                 )
                 .child(
                     text_input(&s.rest.palette_query, font(15.0, 400.0))
@@ -2856,18 +2858,20 @@ fn palette(s: &State, t: Tokens) -> El {
             list.scroll(ScrollSpec::default())
                 .shrink()
                 .min_h(0.0)
-                .max_h(347.0),
+                .max_h(346.0),
         );
     col()
         .key("palette-scrim")
         .w_full()
         .h_full()
         .items_center()
-        .pt(156.0)
-        // v1 scrim reads as a gradient over the light
-        // frame (80 top, 96 bottom in the r5 ref); a flat
-        // 0.61 matches most of the frame, dark wants 0.67.
-        .fill(Color::BLACK.alpha(if t.dark { 0.67 } else { 0.61 }))
+        .pt(155.0)
+        // v1 scrim is flat (r5 ref bg ratio 0.40 light,
+        // 0.38 dark = alpha 0.60/0.62). Light stays 0.61:
+        // at 0.60 the bg is exact but transcript/sidebar
+        // AA mismatch under the scrim costs more Δ8 than
+        // the 2/255 bg error; revisit when bg closes.
+        .fill(Color::BLACK.alpha(if t.dark { 0.62 } else { 0.61 }))
         .child(panel)
         .absolute(0.0, 0.0)
 }
@@ -2988,18 +2992,25 @@ fn find_bar(s: &State, t: Tokens) -> El {
     let shown = rows.len().min(s.rest.find_render_cap);
     let more_shown = shown < rows.len();
     let more_loaded = page.is_some_and(|page| page.truncated);
+    // v1 find fields: light popover_field, dark #3a3a3a
+    // (ref fill 58 over panel 46; token paints 52).
+    let field = if t.dark {
+        hue(0x003A_3A3A)
+    } else {
+        t.popover_field
+    };
     let date_field =
         |key: &str, name: &str, edit: &TextEdit, pick: fn(&mut State) -> &mut TextEdit| {
             let invalid = !edit.text.is_empty() && find_day(&edit.text).is_none();
             row()
                 .key(key.to_owned())
                 .w(112.0)
-                .h(26.0)
+                .h(24.0)
                 .items_center()
                 .px(8.0)
                 .radius(7.0)
-                .fill(t.popover_field)
-                .border(1.0, if invalid { t.red } else { t.wash(0.05) })
+                .fill(field)
+                .border(1.0, if invalid { t.red } else { Color::TRANSPARENT })
                 .child(
                     text_input(edit, font(12.0, 400.0).mono())
                         .single_line()
@@ -3015,30 +3026,29 @@ fn find_bar(s: &State, t: Tokens) -> El {
     let mut panel = col()
         .key("thread-find-bar")
         .w(440.0)
-        .gap(4.0)
-        .pt(6.0)
-        .pb(6.0)
+        .pt(7.0)
+        .pb(5.0)
         .pl(6.0)
-        .pr(4.0)
+        .pr(5.0)
         .radius(12.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.10))
         .shadow(2.0, 12.0, Color::BLACK.alpha(0.12))
         .child(
             row()
-                .h(32.0)
+                .h(28.0)
                 .items_center()
                 .gap(4.0)
                 .child(
                     row()
                         .w(220.0)
-                        .h(30.0)
+                        .h(28.0)
                         .items_center()
                         .gap(6.0)
                         .px(8.0)
                         .radius(8.0)
-                        .fill(t.popover_field)
-                        .child(icon(&SEARCH, 15.0).color(t.pack(0x00FA_CE63)))
+                        .fill(field)
+                        .child(icon(&SEARCH, 13.0).color(t.pack(0x00FA_CE63)))
                         .child(
                             text_input(&s.rest.find_query, font(13.5, 400.0))
                                 .single_line()
@@ -3063,12 +3073,13 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 .size(16.0, 16.0)
                                 .radius(8.0)
                                 .center()
-                                .fill(hue(0x00FD_E8EC))
+                                .mr(2.0)
+                                .fill(hue(if t.dark { 0x0052_5252 } else { 0x00D0_CFCA }))
                                 .on_press(|s: &mut State| {
                                     s.rest.find_query = TextEdit::default();
                                     s.rest.find_index = 0;
                                 })
-                                .child(icon(&X, 9.0).color(hue(0x00FC_7E92)))
+                                .child(icon(&X, 9.0).color(hue(0x00FF_5D78)))
                         }),
                 )
                 .child(
@@ -3078,7 +3089,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         .grow(1.0)
                         .truncate(),
                 )
-                .child(icon_btn(
+                .child(el().w(28.0).center().child(icon_btn(
                     "thread-find-previous",
                     &CHEV_U,
                     "Previous match",
@@ -3089,8 +3100,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         let local = find_hits(s).len();
                         s.rest.step_find(Step::Prev, local);
                     },
-                ))
-                .child(icon_btn(
+                )))
+                .child(el().w(28.0).center().child(icon_btn(
                     "thread-find-next",
                     &CHEV_D,
                     "Next match",
@@ -3101,8 +3112,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         let local = find_hits(s).len();
                         s.rest.step_find(Step::Next, local);
                     },
-                ))
-                .child(icon_btn(
+                )))
+                .child(el().w(28.0).center().child(icon_btn(
                     "thread-find-close",
                     &X,
                     "Close find",
@@ -3110,12 +3121,13 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     Color::WHITE,
                     Some(t.pack(0x00FC_7E92)),
                     |s: &mut State| s.rest.close_find(),
-                )),
+                ))),
         )
         .child(
             row()
                 .items_center()
                 .gap(6.0)
+                .mt(6.0)
                 .pl(2.0)
                 .child(label("From", 11.0, 400.0, t.dim(0.5)))
                 .child(date_field(
@@ -3143,7 +3155,11 @@ fn find_bar(s: &State, t: Tokens) -> El {
                 }),
         );
     if !rows.is_empty() {
-        let mut results = col().key("thread-find-results").max_h(320.0).pr(2.0);
+        let mut results = col()
+            .key("thread-find-results")
+            .max_h(320.0)
+            .mt(4.0)
+            .pr(3.0);
         for (i, hit) in rows.iter().take(shown).enumerate() {
             let active = i == s.rest.find_index.min(rows.len() - 1);
             results = results.child(
@@ -3152,7 +3168,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     .role("button")
                     .label(format!("{}: {}", hit.role, hit.snippet))
                     .gap(2.0)
-                    .py(7.0)
+                    .py(6.5)
                     .px(8.0)
                     .radius(8.0)
                     .fill(if active {
@@ -3214,7 +3230,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
     }
     // Transcript card starts at x=308 (rail 52 + sidebar 256);
     // v1 anchors right 16 inside it: 1280-8-16-440 = 816.
-    panel.absolute(816.0, 54.0)
+    panel.absolute(815.0, 55.0)
 }
 
 /// Onboarding layer (v1 `onboarding/Welcome.tsx`): flat
