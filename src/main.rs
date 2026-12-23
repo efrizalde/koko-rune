@@ -3295,10 +3295,14 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
     let mut block = col()
         .key(format!("project-block-{pi}"))
         .mx(6.0)
+        // Card bottoms vs 49fe014: pb1 + the archived
+        // row's own 2px gap below (net +1 archived,
+        // -1 plain) lands Alpha/Beta/Gamma bottoms and
+        // the following card tops on the ref lines.
         .pb(if p.collapsed && !s.projects_ui.filtering() {
             0.0
         } else {
-            2.0
+            1.0
         })
         .corners([8.0, 8.0, 12.0, 12.0])
         // Left hairline paints 1px inset in refs (x59, not
@@ -3391,6 +3395,10 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .key(format!("archived-{pi}"))
                 .role("button")
                 .label("Archived")
+                // Ref archived text sits 1px above the
+                // 30px row pitch; the 3px spacer after
+                // restores the card bottom (see pb above).
+                .mt(-1.0)
                 .h(28.0)
                 .items_center()
                 .gap(4.0)
@@ -3405,6 +3413,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 )
                 .child(label("Archived", 14.0, 400.0, t.dim(0.52))),
         );
+        block = block.child(el().h(3.0));
     }
     block.child(hairline())
 }
@@ -4665,6 +4674,10 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     } else {
         icon(&CHEV_D, 11.0).color(t.pack(0x006C_B4EE))
     }));
+    // The pill's bottom border paints straight across
+    // the tab top (y758); refs paint composer white
+    // through it where the tab hangs. Overlay 1px.
+    tab = tab.child(el().h(1.0).w_full().fill(t.composer).absolute(0.0, -1.0));
     let mut composer_col = col().key("composer").w_full();
     // /btw cards above the composer (v1 AsideStack): this
     // thread's side questions, oldest first, dismissible.

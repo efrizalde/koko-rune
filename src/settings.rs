@@ -5058,7 +5058,12 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                 .gap(8.0)
                 .px(18.0)
                 .py(14.0)
-                .child(icon(&CHEV_R, 12.0).color(accent(t)))
+                // Ref Advanced text sits 1px above the
+                // row pitch; chevron is mono dim, not
+                // accent (49fe014 appearance refs).
+                .mt(-1.0)
+                .mb(1.0)
+                .child(icon(&CHEV_R, 12.0).color(t.dim(0.62)))
                 .child(label("Advanced", 14.0, 500.0, t.text).grow(1.0))
                 .child(label("Contrast 0%", 13.0, 400.0, t.dim(0.62))),
         ]
@@ -5704,7 +5709,16 @@ fn installed_section(s: &State, t: Tokens) -> El {
                 },
             ));
         }
-        let mut row_el = col().pl(8.0).pr(18.0).py(14.0).gap(8.0).child(head);
+        // Divider pitch is 65 in the 49fe014 refs;
+        // py14 drifted +0.5/row (dividers +1..+4 by
+        // Grok Build). pb13.5 keeps first-row text put.
+        let mut row_el = col()
+            .pl(8.0)
+            .pr(18.0)
+            .pt(14.0)
+            .pb(13.5)
+            .gap(8.0)
+            .child(head);
         if expanded && let Some(path) = &provider.binary_path {
             row_el = row_el.child(
                 label(path, 12.0, 400.0, t.dim(0.62))
