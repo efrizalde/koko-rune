@@ -24,7 +24,7 @@ use rune::{Color, El, Icon, ScrollSpec, Span, TextEdit, col, el, icon, rich, row
 use crate::dock_rpc::{
     ArtifactRow, ChangesData, CommitRow, DiffSource, DockData, DockFetch, EntryRow, FileData,
     GitAction, GitRow, LinksData, LinksKind, NoteRow, ReasonTone, TurnRow, commit_date,
-    relative_time, repo_label,
+    relative_time, repo_label, save_conflicted, save_convert_encoding,
 };
 use crate::{State, Tokens, font, glyph, hue, label};
 
@@ -287,9 +287,77 @@ enum Retry {
     Tree,
     Search,
     File,
+    FileSave,
     Links,
     Artifacts,
     Notes,
+}
+
+/// The open file's edit buffer (v1 `fileBuffers.ts`
+/// `FileBuffer`, one open file here; dirty buffers of files
+/// switched away from wait in `Dock::stash`). `base` is the
+/// disk text the edits are based on; dirty is derived, never
+/// stored, so typing back to `base` is clean again (v1
+/// `setBufferText`).
+#[derive(Clone)]
+struct FileBuffer {
+    base: String,
+    edit: TextEdit,
+    /// Disk version `base` came from; sent as
+    /// `expected_version` so a newer file is never
+    /// overwritten silently.
+    version: Option<String>,
+    /// Legacy encoding read in; save writes back in it.
+    encoding: Option<String>,
+    /// The file changed on disk under unsaved edits: the
+    /// disk's current read, for Overwrite / Reload.
+    conflict: Option<FileData>,
+    /// Save refused: (encoding, text) the convert bar asks
+    /// about. Editing past that text re-arms saving.
+    convert: Option<(String, String)>,
+    saving: bool,
+    /// The save that failed, in the daemon's words.
+    error: Option<String>,
+    /// Reload clicked once: discarding edits needs the
+    /// second, explicit click (v1 #296).
+    confirm_reload: bool,
+}
+
+impl FileBuffer {
+    fn from_read(data: &FileData) -> Self {
+        Self {
+            base: data.content.clone(),
+            edit: TextEdit::new(&data.content),
+            version: data.version.clone(),
+            encoding: data.encoding.clone(),
+            conflict: None,
+            convert: None,
+            saving: false,
+            error: None,
+            confirm_reload: false,
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.edit.text != self.base
+    }
+
+    /// Empty buffer, only as the field's edit target when
+    /// no read has landed (the field paints only with a
+    /// buffer, so this is unreachable in practice).
+    fn empty() -> Self {
+        Self {
+            base: String::new(),
+            edit: TextEdit::default(),
+            version: None,
+            encoding: None,
+            conflict: None,
+            convert: None,
+            saving: false,
+            error: None,
+            confirm_reload: false,
+        }
+    }
 }
 
 pub struct Dock {
@@ -332,6 +400,15 @@ pub struct Dock {
     search_key: Option<String>,
     file_path: String,
     file: Load<FileData>,
+    /// Edit buffer for `file_path` once an editable read
+    /// lands (v1 `openBuffer`).
+    buffer: Option<FileBuffer>,
+    /// Dirty buffers of files switched away from, by path:
+    /// unsaved edits are never dropped by navigation.
+    stash: HashMap<String, FileBuffer>,
+    /// A conflicted save is re-reading the disk to raise
+    /// the conflict bar (v1 `writeBuffer` catch).
+    conflict_read: bool,
     links: Load<LinksData>,
     links_key: Option<(String, LinksKind, String)>,
     links_sort: usize,
@@ -395,6 +472,9 @@ impl Default for Dock {
             search_key: None,
             file_path: String::new(),
             file: Load::Idle,
+            buffer: None,
+            stash: HashMap::new(),
+            conflict_read: false,
             links: Load::Idle,
             links_key: None,
             links_sort: 0,
@@ -447,13 +527,58 @@ impl Dock {
         self.active = Some(tab);
         self.open = true;
         self.add_open = false;
+        if tab == Tab::File && self.buffer.is_none() && !self.seeded {
+            // Reopening the file tab restores its unsaved
+            // edits (stashed on close/switch); a clean close
+            // dropped the buffer, so rebuild it from the
+            // read still painted instead of loading forever.
+            self.buffer = self.stash.remove(&self.file_path).or_else(|| {
+                self.file
+                    .data()
+                    .filter(|data| data.editable())
+                    .map(FileBuffer::from_read)
+            });
+        }
         self.fetch_pane(tab, Refresh::Cached);
+    }
+
+    /// Parks the open buffer under its path when it holds
+    /// unsaved edits; a clean buffer is dropped (the next
+    /// open re-reads, v1 `releaseBuffer`).
+    fn stash_buffer(&mut self) {
+        if let Some(buffer) = self.buffer.take()
+            && buffer.dirty()
+        {
+            self.stash.insert(self.file_path.clone(), buffer);
+        }
+    }
+
+    /// The buffer a save settle belongs to: the open one,
+    /// or its stash entry when the tab closed (or another
+    /// file opened) while the write was in flight. Closing
+    /// the tab keeps `file_path`, so path alone cannot tell.
+    fn buffer_for(&mut self, path: &str) -> Option<&mut FileBuffer> {
+        if path == self.file_path && self.buffer.is_some() {
+            self.buffer.as_mut()
+        } else {
+            self.stash.get_mut(path)
+        }
+    }
+
+    /// Any unsaved editor edits (open or stashed): the file
+    /// tab's dirty dot.
+    fn file_dirty(&self) -> bool {
+        self.buffer.as_ref().is_some_and(FileBuffer::dirty)
+            || self.stash.values().any(FileBuffer::dirty)
     }
 
     fn close(&mut self, tab: Tab) {
         let Some(index) = self.tabs.iter().position(|t| *t == tab) else {
             return;
         };
+        if tab == Tab::File {
+            self.stash_buffer();
+        }
         self.tabs.remove(index);
         if self.active == Some(tab) {
             self.active = self
@@ -573,6 +698,9 @@ impl Dock {
         self.search_key = None;
         self.file_path.clear();
         self.file = Load::Idle;
+        self.buffer = None;
+        self.stash.clear();
+        self.conflict_read = false;
         self.close(Tab::File);
         self.links = Load::Idle;
         self.links_key = None;
@@ -995,12 +1123,102 @@ impl Dock {
             (DockFetch::File { project_id, path }, Ok(DockData::File(data)))
                 if *project_id == self.project_id && *path == self.file_path =>
             {
+                self.conflict_read = false;
+                if data.editable() {
+                    self.adopt_read(&data);
+                }
                 self.file = Load::Ready(data);
             }
             (DockFetch::File { project_id, path }, Err(reason))
                 if *project_id == self.project_id && *path == self.file_path =>
             {
-                self.file.fail(reason);
+                if self.conflict_read {
+                    // The conflict re-read failed too: v1's
+                    // copy, edits kept, error line retries
+                    // the save; the painted file stays.
+                    self.conflict_read = false;
+                    if let Some(buffer) = &mut self.buffer {
+                        buffer.error = Some(
+                            "The file changed on disk. Reload it to see the new version.".into(),
+                        );
+                    }
+                    if let Some(data) = self.file.data().cloned() {
+                        self.file = Load::Ready(data);
+                    }
+                } else {
+                    self.file.fail(reason);
+                }
+            }
+            (
+                DockFetch::FileSave {
+                    project_id,
+                    path,
+                    content,
+                    convert_to_utf8,
+                    ..
+                },
+                Ok(DockData::FileSaved { version, size }),
+            ) if *project_id == self.project_id => {
+                let current = *path == self.file_path;
+                if let Some(buffer) = self.buffer_for(path) {
+                    buffer.saving = false;
+                    buffer.base.clone_from(content);
+                    buffer.version = Some(version.clone());
+                    buffer.convert = None;
+                    buffer.error = None;
+                    if *convert_to_utf8 {
+                        buffer.encoding = None;
+                    }
+                }
+                if self.stash.get(path).is_some_and(|buffer| !buffer.dirty()) {
+                    self.stash.remove(path);
+                }
+                if current && let Some(data) = self.file.data().cloned() {
+                    self.file = Load::Ready(FileData {
+                        content: content.clone(),
+                        size,
+                        version: Some(version),
+                        encoding: if *convert_to_utf8 {
+                            None
+                        } else {
+                            data.encoding.clone()
+                        },
+                        ..data
+                    });
+                }
+            }
+            (
+                DockFetch::FileSave {
+                    project_id,
+                    path,
+                    content,
+                    ..
+                },
+                Err(reason),
+            ) if *project_id == self.project_id => {
+                let current = *path == self.file_path;
+                if current && self.buffer.is_some() && save_conflicted(&reason) {
+                    // Never overwritten silently: re-read the
+                    // disk and raise the conflict bar.
+                    if let Some(buffer) = &mut self.buffer {
+                        buffer.saving = false;
+                    }
+                    self.conflict_read = true;
+                    self.queue_file(Refresh::Force);
+                } else {
+                    // Tab closed mid-save: the stash entry
+                    // takes the error; reopening shows the
+                    // error line and its retry re-conflicts.
+                    if let Some(buffer) = self.buffer_for(path) {
+                        buffer.saving = false;
+                        if let Some(encoding) = save_convert_encoding(&reason) {
+                            buffer.convert = Some((encoding, content.clone()));
+                            buffer.error = None;
+                        } else {
+                            buffer.error = Some(reason);
+                        }
+                    }
+                }
             }
             (
                 DockFetch::Links {
@@ -1172,10 +1390,130 @@ impl Dock {
 
     fn open_file(&mut self, path: String) {
         if path != self.file_path {
+            self.stash_buffer();
             self.file_path = path;
             self.file = Load::Idle;
+            self.conflict_read = false;
         }
         self.choose(Tab::File);
+    }
+
+    /// Folds a fresh `files.read` into the buffer (v1
+    /// `adoptRead`): a clean buffer follows the disk, a
+    /// dirty one keeps its edits and records a conflict,
+    /// unless the disk still holds its base text.
+    fn adopt_read(&mut self, data: &FileData) {
+        let Some(buffer) = &mut self.buffer else {
+            self.buffer = Some(FileBuffer::from_read(data));
+            return;
+        };
+        // A read landing mid-save describes the disk before
+        // (or racing) our write; the save settle owns
+        // base/version, the next refresh re-reads.
+        if buffer.saving {
+            return;
+        }
+        if data.content == buffer.base {
+            buffer.version.clone_from(&data.version);
+            buffer.encoding.clone_from(&data.encoding);
+            buffer.conflict = None;
+        } else if !buffer.dirty() || data.content == buffer.edit.text {
+            buffer.base.clone_from(&data.content);
+            buffer.edit = TextEdit::new(&data.content);
+            buffer.version.clone_from(&data.version);
+            buffer.encoding.clone_from(&data.encoding);
+            buffer.conflict = None;
+            buffer.convert = None;
+            buffer.confirm_reload = false;
+        } else if buffer.conflict.as_ref().and_then(|c| c.version.as_ref()) != data.version.as_ref()
+        {
+            buffer.conflict = Some(data.clone());
+        }
+    }
+
+    /// Save the open buffer (v1 `saveBuffer`): no-op when
+    /// clean, saving, conflicted, or when the convert bar
+    /// is already asking about exactly this text.
+    fn save_file(&mut self, convert: On) {
+        let convert = convert == On::Yes;
+        if self.seeded || self.project_id.is_empty() || self.file_path.is_empty() {
+            return;
+        }
+        if self.file.data().is_some_and(|data| !data.editable()) {
+            return;
+        }
+        let Some(buffer) = &mut self.buffer else {
+            return;
+        };
+        if !buffer.dirty() || buffer.saving || buffer.conflict.is_some() {
+            return;
+        }
+        if !convert
+            && buffer
+                .convert
+                .as_ref()
+                .is_some_and(|(_, text)| *text == buffer.edit.text)
+        {
+            return;
+        }
+        buffer.saving = true;
+        buffer.error = None;
+        buffer.confirm_reload = false;
+        let fetch = DockFetch::FileSave {
+            project_id: self.project_id.clone(),
+            path: self.file_path.clone(),
+            content: buffer.edit.text.clone(),
+            expected_version: buffer.version.clone(),
+            encoding: buffer.encoding.clone(),
+            convert_to_utf8: convert,
+        };
+        self.queue(fetch);
+    }
+
+    /// Conflict bar Overwrite (v1 `overwriteBuffer`): keep
+    /// the edits against the newer disk version and save
+    /// them over it now.
+    fn overwrite_file(&mut self) {
+        let Some(buffer) = &mut self.buffer else {
+            return;
+        };
+        let Some(conflict) = buffer.conflict.take() else {
+            return;
+        };
+        buffer.base = conflict.content;
+        buffer.version = conflict.version;
+        buffer.encoding = conflict.encoding;
+        buffer.error = None;
+        buffer.confirm_reload = false;
+        self.save_file(On::No);
+    }
+
+    /// Conflict bar Reload, second click (v1
+    /// `reloadBuffer`): take the disk's text, discarding
+    /// the unsaved edits the first click warned about.
+    fn reload_file(&mut self) {
+        let Some(buffer) = &mut self.buffer else {
+            return;
+        };
+        let Some(conflict) = buffer.conflict.take() else {
+            return;
+        };
+        buffer.base.clone_from(&conflict.content);
+        buffer.edit = TextEdit::new(&conflict.content);
+        buffer.version = conflict.version;
+        buffer.encoding = conflict.encoding;
+        buffer.convert = None;
+        buffer.error = None;
+        buffer.confirm_reload = false;
+        if let Some(data) = self.file.data().cloned() {
+            self.file = Load::Ready(FileData {
+                content: conflict.content,
+                size: conflict.size,
+                version: buffer.version.clone(),
+                encoding: buffer.encoding.clone(),
+                ..data
+            });
+        }
     }
 
     fn tree_press(&mut self, path: String, is_dir: On) {
@@ -1261,6 +1599,7 @@ impl Dock {
                 self.queue_search(&query);
             }
             Retry::File => self.queue_file(Refresh::Force),
+            Retry::FileSave => self.save_file(On::No),
             Retry::Links => self.queue_links(Refresh::Force),
             Retry::Artifacts => self.queue_artifacts(Refresh::Force),
             Retry::Notes => self.queue_notes(Refresh::Force),
@@ -1529,6 +1868,7 @@ enum Tone {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ButtonKind {
+    Primary,
     Secondary,
     Ghost,
 }
@@ -1561,6 +1901,7 @@ fn button(
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
     let ghost = kind == ButtonKind::Ghost;
+    let primary = kind == ButtonKind::Primary;
     row()
         .key(key.to_owned())
         .role("button")
@@ -1569,7 +1910,9 @@ fn button(
         .items_center()
         .px(8.0)
         .radius(8.0)
-        .fill(if ghost {
+        .fill(if primary {
+            accent(t)
+        } else if ghost {
             Color::TRANSPARENT
         } else {
             t.wash(0.05)
@@ -1581,7 +1924,13 @@ fn button(
             text,
             12.0,
             500.0,
-            if ghost { t.dim(0.68) } else { t.text },
+            if primary {
+                Color::WHITE
+            } else if ghost {
+                t.dim(0.68)
+            } else {
+                t.text
+            },
         ))
 }
 
@@ -1817,7 +2166,11 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             .center()
             .hover(t.wash(0.10))
             .on_press(move |s: &mut State| s.dock.close(tab))
-            .child(if active {
+            .child(if tab == Tab::File && dock.file_dirty() {
+                // Unsaved edits: the close slot is the dirty
+                // dot (v1 file tab activity).
+                el().size(8.0, 8.0).radius(4.0).fill(t.dim(0.55))
+            } else if active {
                 // v1 tab close paints as a pink dot until hover.
                 el().size(9.0, 9.0)
                     .radius(4.5)
@@ -3162,35 +3515,98 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
     spans
 }
 
+/// Amber notice bar under the editor header (v1 conflict /
+/// convert bars: minH 40, amber wash, 12px text, sm buttons).
+fn editor_bar(key: &str, text: &str, t: Tokens, actions: Vec<El>) -> El {
+    let mut bar = row()
+        .key(key.to_owned())
+        .items_center()
+        .gap(8.0)
+        .min_h(40.0)
+        .pl(12.0)
+        .pr(8.0)
+        .py(6.0)
+        .fill(if t.dark {
+            hue(0x00FF_BA49).alpha(0.10)
+        } else {
+            hue(0x00BA_7800).alpha(0.08)
+        })
+        .border_sides([0.0, 0.0, 0.6, 0.0], t.dim(0.08))
+        .child(label(text, 12.0, 400.0, t.text).grow(1.0).wrap());
+    for action in actions {
+        bar = bar.child(action);
+    }
+    bar
+}
+
 fn editor_pane(dock: &Dock, t: Tokens) -> El {
     let breadcrumb = dock.file_path.replace('/', " \u{203a} ");
+    let buffer = dock.buffer.as_ref().filter(|_| !dock.seeded);
+    let name = dock
+        .file_path
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&dock.file_path);
+    let mut header = row()
+        .h(36.0)
+        .items_center()
+        .gap(6.0)
+        .pl(10.0)
+        .pr(4.0)
+        .border_sides([0.0, 0.0, 0.6, 0.0], t.dim(0.08))
+        .child(
+            label(&breadcrumb, 11.0, 400.0, t.dim(0.62))
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    if let Some(encoding) = buffer.and_then(|b| b.encoding.as_deref()) {
+        header = header.child(label(encoding, 11.0, 400.0, t.dim(0.45)));
+    }
+    if let Some(buffer) = buffer
+        && (buffer.saving || buffer.dirty())
+    {
+        header = header.child(label(
+            if buffer.saving {
+                "Saving\u{2026}"
+            } else {
+                "Unsaved"
+            },
+            11.0,
+            400.0,
+            t.dim(0.45),
+        ));
+    }
+    if let Some(buffer) = buffer
+        && buffer.dirty()
+        && !buffer.saving
+        && buffer.conflict.is_none()
+        && dock.file.data().is_none_or(|data| data.editable())
+    {
+        // v1 saves from the file-actions menu / \u{2318}S; the
+        // keyboard seam is rest.rs, so the button is the
+        // reachable save until that lands (docs/dock-rpc.md).
+        header = header.child(button(
+            "dock-file-save",
+            "Save",
+            t,
+            ButtonKind::Secondary,
+            |s: &mut State| s.dock.save_file(On::No),
+        ));
+    }
     let mut pane = col()
         .key("dock-editor")
         .grow(1.0)
         .w_full()
         .min_h(0.0)
-        .child(
-            row()
-                .h(36.0)
-                .items_center()
-                .gap(6.0)
-                .pl(10.0)
-                .pr(4.0)
-                .border_sides([0.0, 0.0, 0.6, 0.0], t.dim(0.08))
-                .child(
-                    label(&breadcrumb, 11.0, 400.0, t.dim(0.62))
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(icon_btn(
-                    "dock-file-actions",
-                    &KEYBOARD,
-                    t,
-                    t.pack(0x00FC_D065),
-                    |_| {},
-                )),
-        );
+        .child(header.child(icon_btn(
+            "dock-file-actions",
+            &KEYBOARD,
+            t,
+            t.pack(0x00FC_D065),
+            |_| {},
+        )));
     if dock.seeded {
         let mut code = col().key("dock-file-content").w_full().pt(4.0);
         for (i, line) in WEBHOOK_RS.lines().chain([""]).enumerate() {
@@ -3198,7 +3614,104 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         }
         return pane.child(code.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     }
-    if let Some(reason) = dock.file.error() {
+    // One notice at a time (v1): the conflict bar is the
+    // failure notice while it shows; the convert bar next;
+    // then the save error line; then the open error.
+    if let Some(buffer) = buffer
+        && buffer.conflict.is_some()
+    {
+        pane = if buffer.confirm_reload {
+            pane.child(editor_bar(
+                "dock-file-conflict",
+                "Reloading discards your edits.",
+                t,
+                vec![
+                    button(
+                        "dock-file-conflict-cancel",
+                        "Keep editing",
+                        t,
+                        ButtonKind::Ghost,
+                        |s: &mut State| {
+                            if let Some(buffer) = &mut s.dock.buffer {
+                                buffer.confirm_reload = false;
+                            }
+                        },
+                    ),
+                    button(
+                        "dock-file-conflict-discard",
+                        "Discard edits",
+                        t,
+                        ButtonKind::Secondary,
+                        |s: &mut State| s.dock.reload_file(),
+                    ),
+                ],
+            ))
+        } else {
+            let text = if buffer.error.is_some() {
+                format!(
+                    "Failed to save {name}. The file also changed on disk. \
+                     Overwrite it with your edits, or reload it and discard them."
+                )
+            } else {
+                format!(
+                    "{name} changed on disk. Overwrite it with your edits, \
+                     or reload it and discard them."
+                )
+            };
+            pane.child(editor_bar(
+                "dock-file-conflict",
+                &text,
+                t,
+                vec![
+                    button(
+                        "dock-file-conflict-overwrite",
+                        "Overwrite",
+                        t,
+                        ButtonKind::Ghost,
+                        |s: &mut State| s.dock.overwrite_file(),
+                    ),
+                    button(
+                        "dock-file-conflict-reload",
+                        "Reload",
+                        t,
+                        ButtonKind::Primary,
+                        |s: &mut State| {
+                            if let Some(buffer) = &mut s.dock.buffer {
+                                buffer.confirm_reload = true;
+                            }
+                        },
+                    ),
+                ],
+            ))
+        };
+    } else if let Some(buffer) = buffer
+        && buffer.dirty()
+        && let Some((encoding, _)) = &buffer.convert
+    {
+        pane = pane.child(editor_bar(
+            "dock-file-convert",
+            &format!(
+                "Some characters cannot be saved in {encoding}. Convert this \
+                 file to UTF-8, or edit them out and save again."
+            ),
+            t,
+            vec![button(
+                "dock-file-convert-utf8",
+                "Convert to UTF-8",
+                t,
+                ButtonKind::Primary,
+                |s: &mut State| s.dock.save_file(On::Yes),
+            )],
+        ));
+    } else if let Some(reason) = buffer.and_then(|b| b.error.as_deref()) {
+        pane = pane.child(error_line(
+            "dock-file-save-problem",
+            &format!("save {name}"),
+            reason,
+            Retry::FileSave,
+            t,
+        ));
+    } else if let Some(reason) = dock.file.error() {
         pane = pane.child(error_line(
             "dock-file-problem",
             "open the file",
@@ -3216,10 +3729,68 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 .px(20.0)
                 .child(label("Binary file", 12.0, 400.0, t.dim(0.62))),
         ),
+        Some(data) if data.editable() => match buffer {
+            Some(buffer) => {
+                // Editable buffer (v1 FileEditor geometry:
+                // mono 12/20, gutter, pt 4). Rune has no
+                // syntax spans in a field yet, so live text
+                // paints plain ink; the seeded scene keeps
+                // the highlighted rows for parity.
+                const MAX_LINES: usize = 5000;
+                let lines = (buffer.edit.text.matches('\n').count() + 1).min(MAX_LINES);
+                let mut gutter = col().w(43.0).pr(10.0);
+                for i in 0..lines {
+                    gutter = gutter.child(row().h(20.0).items_center().justify_end().child(label(
+                        &format!("{}", i + 1),
+                        11.5,
+                        400.0,
+                        t.dim(0.45),
+                    )));
+                }
+                let field = text_input(&buffer.edit, font(12.0, 400.0).mono().lh(20.0))
+                    .key("dock-file-input")
+                    .label(format!("Edit {name}"))
+                    .color(t.text)
+                    .return_inserts_newline(true)
+                    .on_edit(|s: &mut State| {
+                        &mut s.dock.buffer.get_or_insert_with(FileBuffer::empty).edit
+                    })
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(f32::from(u16::try_from(lines).unwrap_or(5000)) * 20.0);
+                pane.child(
+                    row()
+                        .key("dock-file-content")
+                        .w_full()
+                        .pt(4.0)
+                        .child(gutter)
+                        .child(field)
+                        .scroll(ScrollSpec::default())
+                        .grow(1.0)
+                        .min_h(0.0),
+                )
+            }
+            None => pane.child(loading_lines("dock-file-loading", t).grow(1.0)),
+        },
         Some(data) => {
-            // Paint cap: the read is capped at 2MiB, rows are
-            // not virtualized here yet.
+            // Read-only (v1 ReadOnlyNote + painted rows).
+            // Paint cap: rows are not virtualized here yet.
             const MAX_LINES: usize = 1000;
+            let reason = if data.read_only {
+                "This file is outside the workspace".to_owned()
+            } else if data.size > crate::dock_rpc::EDITABLE_BYTES {
+                {
+                    // v1: ceil to tenths of a MiB, one decimal.
+                    let tenths = (data.size * 10).div_ceil(1024 * 1024);
+                    format!(
+                        "This file is {}.{} MB, over the 2 MB the editor opens",
+                        tenths / 10,
+                        tenths % 10
+                    )
+                }
+            } else {
+                "Only part of this file could be read".to_owned()
+            };
             let mut code = col().key("dock-file-content").w_full().pt(4.0);
             let mut count = 0;
             for (i, line) in data.content.lines().enumerate() {
@@ -3242,7 +3813,24 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                     .pb(6.0),
                 );
             }
-            pane.child(code.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+            pane.child(
+                row()
+                    .key("dock-file-read-only")
+                    .items_center()
+                    .min_h(32.0)
+                    .px(12.0)
+                    .border_sides([0.0, 0.0, 0.6, 0.0], t.dim(0.08))
+                    .child(
+                        label(
+                            &format!("Read-only. {reason}; open it in your editor to change it."),
+                            12.0,
+                            400.0,
+                            t.dim(0.62),
+                        )
+                        .wrap(),
+                    ),
+            )
+            .child(code.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
         }
         None => {
             if dock.file.error().is_some() {
@@ -4486,6 +5074,255 @@ mod tests {
             }],
             "opening a file reads it"
         );
+    }
+
+    fn file_data(content: &str, version: &str) -> crate::dock_rpc::FileData {
+        crate::dock_rpc::FileData {
+            content: content.into(),
+            truncated: false,
+            binary: false,
+            size: content.len() as u64,
+            version: Some(version.into()),
+            encoding: None,
+            read_only: false,
+        }
+    }
+
+    fn open_live_file(dock: &mut Dock, path: &str, content: &str, version: &str) {
+        dock.open_file(path.into());
+        dock.take_pending();
+        let fetch = DockFetch::File {
+            project_id: "p1".into(),
+            path: path.into(),
+        };
+        dock.apply(&fetch, Ok(DockData::File(file_data(content, version))));
+    }
+
+    #[test]
+    fn editor_save_dirty_cycle_and_typed_during_save() {
+        let mut dock = live_dock();
+        open_live_file(&mut dock, "src/lib.rs", "fn main() {}\n", "v1");
+        assert!(!dock.file_dirty());
+        dock.save_file(On::No);
+        assert!(dock.take_pending().is_empty(), "clean save is a no-op");
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("fn main() { hi(); }\n");
+        assert!(dock.file_dirty(), "edit dirties against base");
+        dock.save_file(On::No);
+        let pending = dock.take_pending();
+        assert_eq!(
+            pending,
+            vec![DockFetch::FileSave {
+                project_id: "p1".into(),
+                path: "src/lib.rs".into(),
+                content: "fn main() { hi(); }\n".into(),
+                expected_version: Some("v1".into()),
+                encoding: None,
+                convert_to_utf8: false,
+            }],
+            "v1 files.write frame"
+        );
+        assert!(dock.buffer.as_ref().unwrap().saving);
+        dock.save_file(On::No);
+        assert!(dock.take_pending().is_empty(), "one write at a time");
+        // Typed during the save: still dirty after it lands.
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("fn main() { hi(); yo(); }\n");
+        dock.apply(
+            &pending[0],
+            Ok(DockData::FileSaved {
+                version: "v2".into(),
+                size: 21,
+            }),
+        );
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert!(!buffer.saving);
+        assert_eq!(buffer.base, "fn main() { hi(); }\n");
+        assert_eq!(buffer.version.as_deref(), Some("v2"));
+        assert!(buffer.dirty(), "typed-during-save stays unsaved");
+        // Typing back to base is clean again.
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("fn main() { hi(); }\n");
+        assert!(!dock.file_dirty());
+    }
+
+    #[test]
+    fn editor_conflict_overwrite_and_reload() {
+        let mut dock = live_dock();
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\n");
+        dock.save_file(On::No);
+        let pending = dock.take_pending();
+        dock.apply(
+            &pending[0],
+            Err("src/lib.rs changed on disk since it was read".into()),
+        );
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::File {
+                project_id: "p1".into(),
+                path: "src/lib.rs".into(),
+            }],
+            "conflict re-reads the disk"
+        );
+        let fetch = DockFetch::File {
+            project_id: "p1".into(),
+            path: "src/lib.rs".into(),
+        };
+        dock.apply(&fetch, Ok(DockData::File(file_data("theirs\n", "v2"))));
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert_eq!(buffer.edit.text, "mine\n", "edits kept");
+        assert!(buffer.conflict.is_some(), "conflict bar raised");
+        dock.save_file(On::No);
+        assert!(dock.take_pending().is_empty(), "no save over a conflict");
+        // Overwrite: keep edits against v2, save at once.
+        dock.overwrite_file();
+        let pending = dock.take_pending();
+        assert!(matches!(
+            &pending[0],
+            DockFetch::FileSave {
+                expected_version: Some(version),
+                content,
+                ..
+            } if version == "v2" && content == "mine\n"
+        ));
+        dock.apply(
+            &pending[0],
+            Ok(DockData::FileSaved {
+                version: "v3".into(),
+                size: 5,
+            }),
+        );
+        assert!(!dock.file_dirty());
+        // Reload path: dirty again, disk moves, discard.
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine2\n");
+        dock.apply(&fetch, Ok(DockData::File(file_data("theirs2\n", "v4"))));
+        assert!(dock.buffer.as_ref().unwrap().conflict.is_some());
+        dock.reload_file();
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert_eq!(buffer.edit.text, "theirs2\n");
+        assert_eq!(buffer.version.as_deref(), Some("v4"));
+        assert!(!buffer.dirty());
+    }
+
+    #[test]
+    fn editor_convert_bar_and_error_retry() {
+        let mut dock = live_dock();
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        dock.buffer.as_mut().unwrap().encoding = Some("GBK".into());
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("caf\u{e9}\n");
+        dock.save_file(On::No);
+        let pending = dock.take_pending();
+        assert!(matches!(
+            &pending[0],
+            DockFetch::FileSave {
+                encoding: Some(encoding),
+                convert_to_utf8: false,
+                ..
+            } if encoding == "GBK"
+        ));
+        dock.apply(
+            &pending[0],
+            Err("some characters cannot be saved in GBK.".into()),
+        );
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert_eq!(
+            buffer.convert.as_ref().map(|(enc, _)| enc.as_str()),
+            Some("GBK")
+        );
+        assert!(buffer.error.is_none(), "convert bar is the notice");
+        dock.save_file(On::No);
+        assert!(
+            dock.take_pending().is_empty(),
+            "same text waits for the convert choice"
+        );
+        dock.save_file(On::Yes);
+        let pending = dock.take_pending();
+        assert!(matches!(
+            &pending[0],
+            DockFetch::FileSave {
+                convert_to_utf8: true,
+                ..
+            }
+        ));
+        dock.apply(&pending[0], Err("permission denied".into()));
+        assert_eq!(
+            dock.buffer.as_ref().unwrap().error.as_deref(),
+            Some("permission denied")
+        );
+        assert!(dock.file_dirty(), "failed save keeps edits");
+    }
+
+    #[test]
+    fn editor_dirty_buffer_survives_file_switch() {
+        let mut dock = live_dock();
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\n");
+        open_live_file(&mut dock, "src/main.rs", "other\n", "v1");
+        assert!(dock.file_dirty(), "stashed edits still unsaved");
+        assert_eq!(dock.buffer.as_ref().unwrap().edit.text, "other\n");
+        dock.open_file("src/lib.rs".into());
+        dock.take_pending();
+        assert_eq!(
+            dock.buffer.as_ref().unwrap().edit.text,
+            "mine\n",
+            "switching back restores the draft"
+        );
+        // The re-read still holding base keeps the draft.
+        let fetch = DockFetch::File {
+            project_id: "p1".into(),
+            path: "src/lib.rs".into(),
+        };
+        dock.apply(&fetch, Ok(DockData::File(file_data("base\n", "v1"))));
+        assert!(dock.file_dirty());
+        assert!(dock.buffer.as_ref().unwrap().conflict.is_none());
+    }
+
+    #[test]
+    fn editor_save_settles_after_tab_close() {
+        let mut dock = live_dock();
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\n");
+        dock.save_file(On::No);
+        let pending = dock.take_pending();
+        // Closing the tab mid-save stashes the buffer under
+        // the still-current path; the settle must find it
+        // there, not strand it in Saving.
+        dock.close(Tab::File);
+        dock.apply(
+            &pending[0],
+            Ok(DockData::FileSaved {
+                version: "v2".into(),
+                size: 5,
+            }),
+        );
+        dock.open_file("src/lib.rs".into());
+        dock.take_pending();
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert!(!buffer.saving);
+        assert_eq!(buffer.version.as_deref(), Some("v2"));
+        assert!(!buffer.dirty(), "saved text is the new base");
+        assert!(!dock.file_dirty(), "no stranded stash entry");
+        // A failed save after close likewise lands on the
+        // stash: reopening shows the error, edits kept.
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine2\n");
+        dock.save_file(On::No);
+        let pending = dock.take_pending();
+        dock.close(Tab::File);
+        dock.apply(&pending[0], Err("permission denied".into()));
+        dock.open_file("src/lib.rs".into());
+        dock.take_pending();
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert!(!buffer.saving);
+        assert_eq!(buffer.error.as_deref(), Some("permission denied"));
+        assert!(buffer.dirty());
+        // A clean close drops the buffer; reopening rebuilds
+        // it from the painted read instead of loading.
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\n");
+        dock.close(Tab::File);
+        assert!(dock.buffer.is_none());
+        dock.open_file("src/lib.rs".into());
+        dock.take_pending();
+        let buffer = dock.buffer.as_ref().unwrap();
+        assert_eq!(buffer.edit.text, "mine\n");
+        assert!(!buffer.dirty());
     }
 
     #[test]

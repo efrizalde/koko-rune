@@ -31,8 +31,9 @@ use serde_json::{Value, json};
 
 use crate::dock_rpc::{
     ChangesData, DockData, DockFetch, EDITABLE_BYTES, GitAction, HISTORY_PAGE, LINKS_LIMIT,
-    LinksKind, git_notice, parse_artifacts, parse_diff, parse_file, parse_git, parse_history,
-    parse_issues, parse_notes, parse_pulls, parse_search, parse_tree, parse_turns, publish_prompt,
+    LinksKind, git_notice, parse_artifacts, parse_diff, parse_file, parse_file_saved, parse_git,
+    parse_history, parse_issues, parse_notes, parse_pulls, parse_search, parse_tree, parse_turns,
+    publish_prompt,
 };
 use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
 use crate::rest::{PaletteCall, Space, Task, TaskCall, TaskStatus, relative_when, split_criteria};
@@ -2183,6 +2184,33 @@ impl Client<'_> {
                     }),
                 )?
                 .map(|result| DockData::File(parse_file(&result))),
+            DockFetch::FileSave {
+                project_id,
+                path,
+                content,
+                expected_version,
+                encoding,
+                convert_to_utf8,
+            } => {
+                // v1 `saveBuffer` params: optional fields are
+                // omitted, never null (`?? undefined`).
+                let mut params = json!({
+                    "project_id": project_id,
+                    "path": path,
+                    "content": content,
+                });
+                if let Some(version) = expected_version {
+                    params["expected_version"] = json!(version);
+                }
+                if let Some(encoding) = encoding {
+                    params["encoding"] = json!(encoding);
+                }
+                if *convert_to_utf8 {
+                    params["convert_to_utf8"] = json!(true);
+                }
+                self.call_rpc("files.write", params)?
+                    .map(|result| parse_file_saved(&result))
+            }
             DockFetch::Links {
                 project_id,
                 kind,
@@ -3307,7 +3335,27 @@ mod tests {
                         assert_eq!(params["path"], "src/lib.rs");
                         assert_eq!(params["max_bytes"], 2 * 1024 * 1024);
                         json!({"content": "fn main() {}\n", "truncated": false,
-                               "binary": false, "size": 12})
+                               "binary": false, "size": 12, "version": "v1"})
+                    }
+                    "files.write" => {
+                        // v1 saveBuffer: expected_version rides
+                        // along, absent optionals stay absent; a
+                        // stale version conflicts, never writes.
+                        if params["expected_version"] != "v1" {
+                            let frame = json!({"id": id, "error": {
+                                "code": -32004,
+                                "message": "src/lib.rs changed on disk since it was read"}})
+                            .to_string();
+                            ws.send(Message::Text(frame.into())).unwrap();
+                            continue;
+                        }
+                        assert_eq!(
+                            params,
+                            &json!({"project_id": "p1", "path": "src/lib.rs",
+                                    "content": "fn main() { println!(\"hi\"); }\n",
+                                    "expected_version": "v1"})
+                        );
+                        json!({"version": "v2", "size": 31})
                     }
                     "github.pr.list" => {
                         assert_eq!(
@@ -3485,6 +3533,43 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(file, DockData::File(_)));
+        // Editor save: exact v1 frame, new version settles;
+        // a stale expected_version conflicts as a named Err
+        // and the session stands.
+        let saved_file = dock(
+            &handle,
+            DockFetch::FileSave {
+                project_id: "p1".into(),
+                path: "src/lib.rs".into(),
+                content: "fn main() { println!(\"hi\"); }\n".into(),
+                expected_version: Some("v1".into()),
+                encoding: None,
+                convert_to_utf8: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            saved_file,
+            DockData::FileSaved {
+                version: "v2".into(),
+                size: 31,
+            }
+        );
+        let conflict = dock(
+            &handle,
+            DockFetch::FileSave {
+                project_id: "p1".into(),
+                path: "src/lib.rs".into(),
+                content: "fn main() {}\n".into(),
+                expected_version: Some("v0".into()),
+                encoding: None,
+                convert_to_utf8: false,
+            },
+        );
+        assert!(
+            conflict.unwrap_err().contains("changed on disk"),
+            "stale save conflicts"
+        );
         let pulls = dock(
             &handle,
             DockFetch::Links {
