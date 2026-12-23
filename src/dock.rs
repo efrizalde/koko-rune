@@ -2969,7 +2969,7 @@ fn commit_row(
                 .px(6.0)
                 .radius(8.0)
                 .fill(chip_fill)
-                .child(label(reference, 10.0, 400.0, t.dim(0.34))),
+                .child(label(reference, 10.0, 400.0, t.dim(0.50))),
         );
     }
     if refs.len() > 2 {
@@ -3972,23 +3972,29 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
 /// constructor orange, field/`self` blue, function purple,
 /// plain types and `async`/`await` in text ink.
 fn highlight(line: &str, t: Tokens) -> Vec<Span> {
+    // v1's editor theme, measured off the 62b5248 refs:
+    // light is the older GitHub palette (keyword #d73a49,
+    // variable #e36209, constant #0366d6, entity #6f42c1,
+    // comment #6a737d); dark keeps the newer keyword/
+    // comment but deeper variable/constant/entity
+    // (#f0883e/#58a6ff/#bc8cff) than the pale defaults.
     let (keyword, orange, blue, func, comment, string) = if t.dark {
         (
             hue(0x00FF_7B72),
-            hue(0x00FF_A657),
-            hue(0x0079_C0FF),
-            hue(0x00D2_A8FF),
+            hue(0x00F0_883E),
+            hue(0x0058_A6FF),
+            hue(0x00BC_8CFF),
             hue(0x008B_949E),
             hue(0x00A5_D6FF),
         )
     } else {
         (
-            hue(0x00CF_222E),
-            hue(0x0095_3800),
-            hue(0x0005_50AE),
-            hue(0x0082_50DF),
-            hue(0x006E_7781),
-            hue(0x000A_3069),
+            hue(0x00D7_3A49),
+            hue(0x00E3_6209),
+            hue(0x0003_66D6),
+            hue(0x006F_42C1),
+            hue(0x006A_737D),
+            hue(0x0003_2F62),
         )
     };
     const KEYWORDS: &[&str] = &[
@@ -5070,7 +5076,7 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
             &format!("{}", index + 1),
             11.5,
             400.0,
-            t.dim(0.45),
+            t.dim(0.55),
         )))
         .child(
             rich(line.to_owned(), highlight(line, t))
