@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Capture the v1 R5 rest/projects reference snaps at efrizalde/koko
-# 141fec4 (v0.4.2): projects add-menu, palette, find,
+# 49fe014 (v0.4.3): projects add-menu, palette, find,
 # terminal, tasks, machines, onboarding, light + dark
 # at 1280x820.
 # Same harness as the dock refs (capture-v1-dock.sh);
-# scene/seed definitions: docs/refs-141fec4.md.
+# scene/seed definitions: docs/refs-49fe014.md.
 #
 #   tools/refs/capture-v1-r5.sh [out-root]
 #
 # Out root gets the repo parity layout (r5/
-# reference-141fec4/ with PNGs + manifest.json) plus the
+# reference-49fe014/ with PNGs + manifest.json) plus the
 # fakedaemon log. Default out root is the repo parity/ dir.
 #
 # Env: REFS_WORK, V1_REPO, SKIP_ADDON_BUILD as in the sidebar
@@ -17,7 +17,7 @@
 # the exact apt line instead of hanging in the app.
 set -euo pipefail
 
-V1_REV=141fec47af1b226aa64c808a1e138780c3ef9de5
+V1_REV=49fe0143281d34c0b9e910aac54c499b6442cd5e
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$here/../../parity"}
 mkdir -p "$out"
