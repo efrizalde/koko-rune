@@ -1728,6 +1728,12 @@ impl State {
             daemon::Event::NotesChanged => {
                 self.dock.refresh_notes();
             }
+            daemon::Event::LimitsChanged => {
+                // v1 re-asks pooled cached while Limits is open.
+                if self.rest.page == rest::Page::Usage && self.features.limits_tab {
+                    self.features.limits_requested = false;
+                }
+            }
             daemon::Event::TasksList(result) => match result {
                 Ok(mut tasks) => {
                     for task in &mut tasks {
@@ -4873,17 +4879,444 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
-/// Usage page (v1 usage/UsagePage, summary tab): period +
-/// group pickers over live `usage.summary`, totals, rows
-/// with turns/input/output/cached/tokens/cost and cache
-/// savings. Limits tab is owed (named, not faked).
+/// Usage/Limits tab switch (v1 TABS segmented).
+fn usage_tabs(s: &State, t: Tokens) -> El {
+    let mut tabs = row().key("usage-tab").items_center().gap(4.0);
+    for (limits, name) in [(false, "Usage"), (true, "Limits")] {
+        let active = s.features.limits_tab == limits;
+        tabs = tabs.child(
+            row()
+                .key(format!("usage-tab-{name}"))
+                .role("button")
+                .label(name.to_owned())
+                .a11y_selected(active)
+                .h(28.0)
+                .items_center()
+                .px(12.0)
+                .radius(8.0)
+                .fill(if active {
+                    t.wash(0.105)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    if s.features.limits_tab != limits {
+                        s.features.limits_tab = limits;
+                        // Each tab entry re-reads (v1 effects).
+                        s.features.usage_requested = false;
+                        s.features.limits_requested = false;
+                    }
+                })
+                .child(label(name, 13.0, 500.0, t.text)),
+        );
+    }
+    tabs
+}
+
+/// One pooled account card (v1 LimitCard): header, window
+/// bars with pace tick, reset credits, stale caption,
+/// pooled/machine line.
+fn limit_card(
+    card: features::LimitCard<'_>,
+    group_cards: usize,
+    machines: usize,
+    s: &State,
+    t: Tokens,
+) -> El {
+    let show_default = group_cards > 1;
+    let show_machine = machines > 1;
+    let entry = card.entry;
+    let now = daemon::now_unix();
+    let fill_mode = s.features.limits_fill;
+    let mut head = row().items_center().gap(8.0).child(
+        label(&features::limit_card_title(card), 13.0, 500.0, t.text)
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+    );
+    if show_default && card.account.is_some_and(|a| a.is_default) {
+        head = head.child(label("Default", 11.0, 400.0, t.dim(0.62)));
+    }
+    let plan = entry
+        .plan
+        .clone()
+        .or_else(|| card.account.and_then(|a| a.plan.clone()))
+        .unwrap_or_default();
+    if !plan.is_empty() {
+        head = head.child(label(&plan, 12.0, 400.0, t.dim(0.62)));
+    }
+    let mut body = col()
+        .key(format!(
+            "usage-limit-card-{}",
+            entry.account_key.clone().unwrap_or_else(|| format!(
+                "{}:{}",
+                entry.provider,
+                entry.instance.as_deref().unwrap_or("default")
+            ))
+        ))
+        .grow(1.0)
+        .shrink()
+        .gap(16.0)
+        .padding(16.0)
+        .radius(12.0)
+        .border(1.0, t.wash(0.09))
+        .child(head);
+    for window in &entry.limits {
+        let used = features::limit_used(window, now);
+        let pace = features::limit_pace(window, now);
+        let mut block = col().gap(7.0).child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(label(&features::limit_label(window), 12.0, 400.0, t.text).grow(1.0))
+                .child(label(
+                    &features::limit_usage_label(window, now),
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                )),
+        );
+        if let Some(used) = used {
+            let fill = features::limit_fill_percent(used, fill_mode);
+            let color = match features::limit_tone(used) {
+                "critical" => t.red,
+                "warning" => Color::srgb(0x00B7_791F),
+                _ => t.dim(0.65),
+            };
+            #[expect(clippy::cast_possible_truncation, reason = "bar proportion")]
+            let mut bar = row()
+                .key(format!("usage-limit-bar-{}", window.name))
+                .h(4.0)
+                .radius(2.0)
+                .fill(t.wash(0.10))
+                .child(el().grow(fill as f32).h(4.0).radius(2.0).fill(color))
+                .child(el().grow((100.0 - fill) as f32).h(4.0));
+            if let Some((even_left, _, _)) = &pace {
+                let tick = if fill_mode == features::LimitFill::Used {
+                    100.0 - even_left
+                } else {
+                    *even_left
+                };
+                #[expect(clippy::cast_possible_truncation, reason = "tick proportion")]
+                let tick_row = row()
+                    .h(10.0)
+                    .child(el().grow(tick as f32).h(10.0))
+                    .child(el().w(1.0).h(10.0).fill(t.dim(0.45)))
+                    .child(el().grow((100.0 - tick) as f32).h(10.0));
+                bar = col().child(bar).child(tick_row.absolute(0.0, -3.0));
+            }
+            block = block.child(bar);
+        }
+        let reset = features::limit_reset_label(window, now);
+        if reset.is_some() || pace.is_some() {
+            let mut line = row().items_center().gap(8.0);
+            if let Some(reset) = reset {
+                line = line.child(label(&reset, 11.0, 400.0, t.dim(0.62)).grow(1.0));
+            } else {
+                line = line.child(el().grow(1.0));
+            }
+            if let Some((_, pace_label, short)) = pace {
+                line = line.child(label(
+                    &pace_label,
+                    11.0,
+                    400.0,
+                    if short {
+                        Color::srgb(0x00B7_791F)
+                    } else {
+                        t.dim(0.62)
+                    },
+                ));
+            }
+            block = block.child(line);
+        }
+        body = body.child(block);
+    }
+    if let Some((available, _redeemable)) = entry.reset_credits.filter(|(n, _)| *n > 0) {
+        // Redeem dialog owed (docs/usage-limits.md); the
+        // count paints, no dead button fakes the action.
+        body = body.child(label(
+            &format!(
+                "{available} reset {}",
+                if available == 1 { "credit" } else { "credits" }
+            ),
+            12.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    if let Some(caption) = features::stale_caption(entry, now) {
+        body = body.child(label(&caption, 11.0, 400.0, t.dim(0.62)).wrap());
+    }
+    if entry.pooled_from.len() > 1 {
+        body = body.child(label(
+            &format!("Pooled · {} machines", entry.pooled_from.len()),
+            12.0,
+            500.0,
+            t.text,
+        ));
+    } else if show_machine && let Some(machine) = &entry.machine_name {
+        body = body.child(label(&format!("On {machine}"), 11.0, 400.0, t.dim(0.62)));
+    }
+    body
+}
+
+/// Limits tab (v1 UsagePage limits sections): fill-mode
+/// segmented, Refresh (forced re-read), account-limit
+/// cards grouped by provider, quota sources.
+fn limits_view(s: &State, t: Tokens) -> El {
+    let f = &s.features;
+    let now = daemon::now_unix();
+    let mut toolbar = row()
+        .key("usage-toolbar")
+        .items_center()
+        .gap(8.0)
+        .child(label("Usage", 20.0, 600.0, t.text).grow(1.0))
+        .child(label("Limit bars fill by", 12.0, 400.0, t.dim(0.62)));
+    for (fill_mode, name) in [
+        (features::LimitFill::Remaining, "Remaining"),
+        (features::LimitFill::Used, "Used"),
+    ] {
+        let active = f.limits_fill == fill_mode;
+        toolbar = toolbar.child(
+            row()
+                .key(format!("usage-fill-{name}"))
+                .role("button")
+                .label(name.to_owned())
+                .a11y_selected(active)
+                .h(28.0)
+                .items_center()
+                .px(10.0)
+                .radius(8.0)
+                .fill(if active {
+                    t.wash(0.105)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| s.features.limits_fill = fill_mode)
+                .child(label(name, 13.0, 500.0, t.text)),
+        );
+    }
+    toolbar = toolbar
+        .child(dialog_button(
+            "usage-refresh",
+            if f.limits_loading {
+                "Loading…"
+            } else {
+                "Refresh"
+            },
+            DialogButton::Secondary,
+            (!f.limits_loading).into(),
+            t,
+            |s: &mut State| {
+                s.features.limits_requested = true;
+                s.features.limits_loading = true;
+                s.features
+                    .outbox
+                    .push(features::Call::Limits { refresh: true });
+            },
+        ))
+        .child(usage_tabs(s, t));
+    let body = col()
+        .key("page-usage")
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .px(40.0)
+        .pt(26.0)
+        .pb(40.0)
+        .gap(16.0)
+        .fill(t.content)
+        .corners([12.0, 12.0, 12.0, 12.0])
+        .border(0.6, t.card_edge)
+        .child(toolbar);
+    let mut sections = col().key("usage-limits").gap(28.0);
+    if s.conn != daemon::Conn::Connected {
+        sections = sections.child(label(
+            "Not connected to kokod — limits load when the daemon answers.",
+            14.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    if let Some(error) = &f.limits_error {
+        sections = sections.child(label(error, 13.5, 400.0, t.red).wrap());
+        if f.limits.is_some() {
+            sections = sections.child(label(
+                "Showing the last loaded limits.",
+                13.0,
+                400.0,
+                t.dim(0.62),
+            ));
+        }
+    }
+    let groups = f.limits.as_ref().map(features::UsageLimits::groups);
+    match (&f.limits, &groups) {
+        (None, _) => {
+            if f.limits_loading || s.conn == daemon::Conn::Connected {
+                sections = sections.child(
+                    label("Reading account limits…", 13.0, 400.0, t.dim(0.62))
+                        .key("usage-limits-loading"),
+                );
+            }
+        }
+        (Some(limits), Some(groups)) if groups.is_empty() => {
+            if f.limits_loading || !limits.refreshing.is_empty() {
+                sections = sections.child(
+                    label("Reading account limits…", 13.0, 400.0, t.dim(0.62))
+                        .key("usage-limits-loading"),
+                );
+            } else {
+                sections = sections.child(
+                    col()
+                        .key("usage-limits-empty")
+                        .gap(10.0)
+                        .py(30.0)
+                        .child(label("No account limits yet", 15.0, 500.0, t.text))
+                        .child(
+                            label(
+                                "Limits appear here once a signed-in agent reports its plan windows. Refresh to read them now.",
+                                13.0,
+                                400.0,
+                                t.dim(0.62),
+                            )
+                            .wrap(),
+                        ),
+                );
+            }
+        }
+        (Some(limits), Some(groups)) => {
+            let detail = if f.limits_loading || !limits.refreshing.is_empty() {
+                "Updating…".to_owned()
+            } else {
+                features::updated_ago(limits.newest_updated(), now)
+                    .map(|ago| format!("Updated {ago}"))
+                    .unwrap_or_default()
+            };
+            sections = sections.child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(label("Account limits", 14.0, 600.0, t.text).grow(1.0))
+                    .child(label(&detail, 12.0, 400.0, t.dim(0.62))),
+            );
+            if limits.machines.len() > 1 {
+                let mut machines = row().key("usage-machines").gap(16.0);
+                for machine in &limits.machines {
+                    let text = if machine.stale {
+                        format!(
+                            "{} · last seen {} (stale)",
+                            machine.name,
+                            features::updated_ago(machine.updated_at.as_deref(), now)
+                                .unwrap_or_else(|| "earlier".to_owned())
+                        )
+                    } else {
+                        format!("{} · live", machine.name)
+                    };
+                    machines = machines.child(label(
+                        &text,
+                        12.0,
+                        400.0,
+                        if machine.stale {
+                            Color::srgb(0x00B7_791F)
+                        } else {
+                            t.dim(0.62)
+                        },
+                    ));
+                }
+                sections = sections.child(machines);
+            }
+            for (kind, cards) in groups {
+                let mut group = col()
+                    .key(format!("usage-limits-{kind}"))
+                    .gap(10.0)
+                    .child(label(
+                        features::provider_name(kind),
+                        12.0,
+                        500.0,
+                        t.dim(0.62),
+                    ));
+                // v1 wraps 248-basis cards; two per row here.
+                for pair in cards.chunks(2) {
+                    let mut line = row().gap(14.0);
+                    for card in pair {
+                        line =
+                            line.child(limit_card(*card, cards.len(), limits.machines.len(), s, t));
+                    }
+                    if pair.len() == 1 {
+                        line = line.child(el().grow(1.0));
+                    }
+                    group = group.child(line);
+                }
+                sections = sections.child(group);
+            }
+        }
+        _ => {}
+    }
+    if let Some(limits) = &f.limits {
+        let mut quota =
+            col()
+                .key("usage-quota")
+                .gap(10.0)
+                .child(label("Quota sources", 14.0, 600.0, t.text));
+        if limits.quota_sources.is_empty() {
+            quota = quota.child(label(
+                "Extra limit windows from your own endpoint can join an account card.",
+                12.0,
+                400.0,
+                t.dim(0.62),
+            ));
+        } else {
+            for source in &limits.quota_sources {
+                let (text, color) = if source.ok {
+                    (
+                        format!(
+                            "Reading windows{}",
+                            features::updated_ago(source.updated_at.as_deref(), now)
+                                .map(|ago| format!(" · updated {ago}"))
+                                .unwrap_or_default()
+                        ),
+                        t.dim(0.62),
+                    )
+                } else {
+                    (
+                        source
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "Could not read this source.".to_owned()),
+                        t.red,
+                    )
+                };
+                quota = quota.child(
+                    row()
+                        .items_center()
+                        .gap(12.0)
+                        .child(label(&source.name, 13.0, 400.0, t.text).grow(1.0))
+                        .child(label(&text, 12.0, 400.0, color)),
+                );
+            }
+        }
+        sections = sections.child(quota);
+    }
+    body.child(sections.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+}
+
+/// Usage page (v1 usage/UsagePage): Usage tab period +
+/// group pickers over live `usage.summary`; Limits tab
+/// pooled account cards over live `usage.limits`
+/// (docs/usage-limits.md).
 fn usage_view(s: &State, t: Tokens) -> El {
+    if s.features.limits_tab {
+        return limits_view(s, t);
+    }
     let f = &s.features;
     let mut toolbar = row()
         .key("usage-toolbar")
         .items_center()
         .gap(8.0)
-        .child(label("Usage", 20.0, 600.0, t.text).grow(1.0));
+        .child(label("Usage", 20.0, 600.0, t.text).grow(1.0))
+        .child(usage_tabs(s, t));
     for (i, (name, _)) in features::USAGE_PERIODS.iter().enumerate() {
         let active = i == f.usage_period;
         toolbar = toolbar.child(
@@ -5463,7 +5896,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 .outbox
                 .push(features::Call::GoalGet { thread_id: tid });
         }
-        if s.rest.page == rest::Page::Usage && !s.features.usage_requested {
+        if s.rest.page == rest::Page::Usage && s.features.limits_tab && !s.features.limits_requested
+        {
+            s.features.limits_requested = true;
+            s.features.limits_loading = true;
+            s.features
+                .outbox
+                .push(features::Call::Limits { refresh: false });
+        } else if s.rest.page == rest::Page::Usage
+            && !s.features.limits_tab
+            && !s.features.usage_requested
+        {
             s.features.usage_requested = true;
             s.features.usage_loading = true;
             let days = features::USAGE_PERIODS[s
@@ -6587,6 +7030,33 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("page-usage").is_some(), "usage page paints");
         assert!(rt.find("usage-row-claude-code").is_some());
+        // Limits tab paints pooled cards + quota section.
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        state.rest.page = rest::Page::Usage;
+        state.features.limits_tab = true;
+        state.features.limits = features::parse_limits(&serde_json::json!({
+            "providers": [],
+            "accounts": [{ "provider": "claude-code", "instance": "work",
+                "account_key": "claude-code:a@example.com",
+                "limits": [{ "name": "five_hour", "used_percent": 38.0,
+                             "window_minutes": 300,
+                             "resets_at": 4102444800_i64 }] }],
+            "account_summaries": [{ "key": "claude-code:a@example.com",
+                "provider": { "kind": "claude-code", "instance": "work" },
+                "name": "Work", "is_default": true }],
+        }));
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("usage-limits").is_some(), "limits tab paints");
+        assert!(
+            rt.find("usage-limit-card-claude-code:a@example.com")
+                .is_some(),
+            "pooled card paints"
+        );
+        assert!(rt.find("usage-quota").is_some());
         // Dialog surfaces paint from a preset state (first
         // frame), like the seeded picker scene.
         let mut state = State {
