@@ -19,12 +19,18 @@
 
 use std::collections::HashMap;
 
-use rune::{Color, El, Icon, ScrollSpec, Span, TextEdit, col, el, icon, rich, row, text_input};
+use rune::{
+    Color, El, Icon, Key, KeyEvent, Mods, ScrollSpec, Span, TextEdit, col, el, icon, rich, row,
+    text_input,
+};
 
 use crate::dock_rpc::{
     ArtifactRow, ChangesData, CommitRow, DiffSource, DockData, DockFetch, EntryRow, FileData,
-    GitAction, GitRow, LinksData, LinksKind, NoteRow, ReasonTone, TurnRow, commit_date,
-    relative_time, repo_label, save_conflicted, save_convert_encoding,
+    FileVerb, GitAction, GitFileStatus, GitRow, LinksData, LinksKind, NoteRow, ReasonTone,
+    SelectionClick, TurnRow, batch_verb_label, commit_date, discard_batch_warning, discard_warning,
+    git_write_blocker, next_file_selection, prune_file_selection, relative_time, repo_label,
+    save_conflicted, save_convert_encoding, selected_batch_paths, selection_blocker_line,
+    staging_blocker,
 };
 use crate::front_matter::{self, EntryKind as FmKind};
 use crate::{State, Tokens, font, glyph, hue, label};
@@ -477,6 +483,17 @@ pub struct Dock {
     note_saving: bool,
     note_error: Option<String>,
     busy: Option<GitAction>,
+    /// Multi-file selection in Changes (v1 #1623): visible
+    /// order, one source section at a time. Clears on source
+    /// or thread change; a refresh prunes vanished paths.
+    selected_paths: Vec<String>,
+    selection_anchor: Option<String>,
+    confirming_batch_discard: bool,
+    /// One file's discard confirmation is open (v1).
+    confirming_discard: Option<String>,
+    /// A per-file/batch write is running (v1 write hold,
+    /// local leg: other surfaces' holds are not shared yet).
+    file_busy: Option<FileVerb>,
     /// PR just opened from a thread, for auto-follow:
     /// (project_id, number, title, url).
     created_pr: Option<(String, u64, String, String)>,
@@ -568,6 +585,11 @@ impl Default for Dock {
             note_saving: false,
             note_error: None,
             busy: None,
+            selected_paths: Vec::new(),
+            selection_anchor: None,
+            confirming_batch_discard: false,
+            confirming_discard: None,
+            file_busy: None,
             created_pr: None,
             file_preview: false,
             fm_file: String::new(),
@@ -821,6 +843,9 @@ impl Dock {
         self.note_error = None;
         self.seen_note.clear();
         self.busy = None;
+        self.clear_selection();
+        self.confirming_discard = None;
+        self.file_busy = None;
         self.created_pr = None;
         self.file_preview = false;
         self.fm_file.clear();
@@ -1302,6 +1327,10 @@ impl Dock {
             {
                 self.turns = data.turns.clone();
                 self.changes = Load::Ready(*data);
+                // Selection drops paths a refresh removed
+                // (v1 prune on visible order change).
+                let order = self.visible_change_paths();
+                self.selected_paths = prune_file_selection(&self.selected_paths, &order);
                 if self.source == Source::Turn && self.turn_id.is_none() {
                     // First checkpoint read: land on the newest
                     // turn and diff it (v1 picker default).
@@ -1619,6 +1648,22 @@ impl Dock {
                 self.busy = None;
                 self.action_error = Some(reason);
             }
+            (DockFetch::GitFiles { thread_id, .. }, Ok(DockData::Notice(text)))
+                if *thread_id == self.thread_id =>
+            {
+                self.file_busy = None;
+                self.confirming_discard = None;
+                self.clear_selection();
+                self.notice = Some(text);
+                self.action_error = None;
+                self.queue_changes(Refresh::Force);
+            }
+            (DockFetch::GitFiles { thread_id, .. }, Err(reason))
+                if *thread_id == self.thread_id =>
+            {
+                self.file_busy = None;
+                self.action_error = Some(reason);
+            }
             (DockFetch::Publish { thread_id, .. }, Ok(DockData::Notice(text)))
                 if *thread_id == self.thread_id =>
             {
@@ -1636,7 +1681,119 @@ impl Dock {
 
     // --- pane actions (press handlers) -------------------------
 
+    fn clear_selection(&mut self) {
+        self.selected_paths.clear();
+        self.selection_anchor = None;
+        self.confirming_batch_discard = false;
+    }
+
+    /// Visible changed-file paths in paint order (live list).
+    fn visible_change_paths(&self) -> Vec<String> {
+        self.changes
+            .data()
+            .and_then(|data| data.files.as_ref().ok())
+            .map(|files| files.iter().map(|file| file.path.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Staging applies only where the source describes the
+    /// index truthfully (v1: uncommitted/staged, no group).
+    fn staging(&self) -> bool {
+        !self.seeded && matches!(self.source, Source::Uncommitted | Source::Staged)
+    }
+
+    fn click_change(&mut self, path: &str, click: SelectionClick) {
+        let order = self.visible_change_paths();
+        let (selected, anchor) = next_file_selection(
+            &order,
+            &self.selected_paths,
+            self.selection_anchor.as_deref(),
+            path,
+            click,
+        );
+        self.selected_paths = selected;
+        self.selection_anchor = Some(anchor);
+        self.confirming_batch_discard = false;
+    }
+
+    /// Arrow travel over the change list; Shift extends the
+    /// range from the anchor (v1 `moveSelectionFocus`).
+    /// Returns the path to focus, when focus moves.
+    fn move_change_focus(&mut self, path: &str, direction: i32, extend: On) -> Option<String> {
+        let order = self.visible_change_paths();
+        let index = order.iter().position(|p| p == path)?;
+        let target = order
+            .get(
+                index
+                    .saturating_add_signed(direction as isize)
+                    .min(order.len() - 1),
+            )?
+            .clone();
+        if target == path {
+            return None;
+        }
+        if extend == On::Yes {
+            let anchor = self
+                .selection_anchor
+                .clone()
+                .unwrap_or_else(|| path.to_owned());
+            let (selected, anchor) = next_file_selection(
+                &order,
+                &self.selected_paths,
+                Some(&anchor),
+                &target,
+                SelectionClick::Range,
+            );
+            self.selected_paths = selected;
+            self.selection_anchor = Some(anchor);
+            self.confirming_batch_discard = false;
+        }
+        Some(target)
+    }
+
+    /// Why per-file writes pause (v1 `fileBlocked` legs the
+    /// dock can see: machine away, git operation for discard;
+    /// thread-state legs owed, dock carries no thread status).
+    fn file_blocked(&self, verb: FileVerb) -> Option<String> {
+        if !self.connected {
+            return Some("This machine is away. Git actions pause until it reconnects.".to_owned());
+        }
+        let git = self.changes.data().and_then(|data| data.git.as_ref().ok());
+        staging_blocker(git, verb)
+    }
+
+    /// Stage/unstage/discard every path in one daemon call
+    /// and refresh once (v1 `actOnFiles`).
+    fn act_on_files(&mut self, verb: FileVerb, paths: Vec<String>) {
+        if paths.is_empty() || self.seeded || self.thread_id.is_empty() {
+            return;
+        }
+        if self.file_busy.is_some() || self.busy.is_some() {
+            // v1 write hold names itself instead of failing
+            // silently.
+            let running = self.file_busy.map_or("Commit", |verb| verb.label());
+            self.notice = Some(format!("{running} is running in this repository."));
+            return;
+        }
+        if let Some(blocked) = self.file_blocked(verb) {
+            self.notice = Some(blocked);
+            return;
+        }
+        self.file_busy = Some(verb);
+        self.notice = None;
+        self.action_error = None;
+        self.queue(DockFetch::GitFiles {
+            thread_id: self.thread_id.clone(),
+            verb,
+            paths,
+        });
+    }
+
     fn pick_source(&mut self, source: Source) {
+        if source != self.source {
+            self.clear_selection();
+            self.confirming_discard = None;
+        }
         self.source = source;
         if self.seeded {
             return;
@@ -2825,8 +2982,24 @@ fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
     section
 }
 
-fn change_row(path: &str, additions: u64, deletions: u64, generated: On, t: Tokens) -> El {
+/// One changed file in the dock (v1 `ChangeRow`): plain
+/// click opens it and keeps a one-file selection as the
+/// range anchor; where staging applies, Cmd/Ctrl-click
+/// toggles, Shift-click takes the range, Ctrl+Space toggles,
+/// Shift+Space/Shift+arrows take the range, plain arrows
+/// travel. Selected rows paint the accent tint, no border.
+fn change_row(
+    path: &str,
+    additions: u64,
+    deletions: u64,
+    generated: On,
+    selected: On,
+    staging: On,
+    t: Tokens,
+) -> El {
     let generated = generated == On::Yes;
+    let selected = selected == On::Yes;
+    let staging = staging == On::Yes;
     let (name, folder) = match path.rsplit_once('/') {
         Some((folder, name)) => (name, folder),
         None => (path, ""),
@@ -2836,20 +3009,77 @@ fn change_row(path: &str, additions: u64, deletions: u64, generated: On, t: Toke
         .key(format!("dock-change-{path}"))
         .role("button")
         .label(path.to_owned())
+        .a11y_selected(staging && selected)
         .h(30.0)
         .items_center()
         .gap(8.0)
         .mx(6.0)
         .px(8.0)
         .radius(6.0)
-        .hover(t.wash(0.08))
+        .fill(if selected {
+            t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(if selected {
+            Color::TRANSPARENT
+        } else {
+            t.wash(0.08)
+        })
         .on_press(move |s: &mut State| {
             if s.dock.seeded {
                 s.dock.choose(Tab::File);
             } else {
+                if s.dock.staging() {
+                    s.dock.click_change(&owned, SelectionClick::Plain);
+                }
                 s.dock.open_file(owned.clone());
             }
-        })
+        });
+    if staging {
+        let (range_path, toggle_path, ctrl_path, key_path) = (
+            path.to_owned(),
+            path.to_owned(),
+            path.to_owned(),
+            path.to_owned(),
+        );
+        row_ = row_
+            .focusable(true)
+            .on_press_with(Mods::SHIFT, move |s: &mut State| {
+                s.dock.click_change(&range_path, SelectionClick::Range);
+            })
+            .on_press_with(Mods::CMD, move |s: &mut State| {
+                s.dock.click_change(&toggle_path, SelectionClick::Toggle);
+            })
+            .on_press_with(Mods::CTRL, move |s: &mut State| {
+                s.dock.click_change(&ctrl_path, SelectionClick::Toggle);
+            })
+            .on_key_preview(move |s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+                let space = ev.key == Key::Text(" ".into()) || ev.is_command(' ');
+                match &ev.key {
+                    Key::Down | Key::Up => {
+                        let direction = if ev.key == Key::Down { 1 } else { -1 };
+                        if let Some(target) =
+                            s.dock
+                                .move_change_focus(&key_path, direction, ev.mods.shift.into())
+                        {
+                            tx.focus(format!("dock-change-{target}"), true);
+                        }
+                        true
+                    }
+                    _ if space && (ev.mods.ctrl || ev.mods.cmd) => {
+                        s.dock.click_change(&key_path, SelectionClick::Toggle);
+                        true
+                    }
+                    _ if (space || ev.key == Key::Enter) && ev.mods.shift => {
+                        s.dock.click_change(&key_path, SelectionClick::Range);
+                        true
+                    }
+                    _ => false,
+                }
+            });
+    }
+    let mut row_ = row_
         .child({
             // Registry mark + colour (00aa03d), 14px.
             let (glyph, color) = crate::file_icons::paint_for_path(path, t);
@@ -2877,6 +3107,354 @@ fn change_row(path: &str, additions: u64, deletions: u64, generated: On, t: Toke
         row_ = row_.child(label(&format!("\u{2212}{deletions}"), 11.0, 400.0, t.red));
     }
     row_
+}
+
+/// Kit sm ghost/danger/destructive button for file writes
+/// (v1 `Button size="sm"`): h24, padX 8, 12px, radius 8.
+/// Disabled paints dim and presses nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerbKind {
+    Ghost,
+    Danger,
+    Destructive,
+    Disabled,
+}
+
+fn verb_button(
+    key: String,
+    text: &str,
+    t: Tokens,
+    kind: VerbKind,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut row_ = row()
+        .key(key)
+        .role("button")
+        .label(text.to_owned())
+        .h(24.0)
+        .items_center()
+        .px(8.0)
+        .radius(8.0)
+        .fill(if kind == VerbKind::Destructive {
+            t.red
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.wash(0.08))
+        .child(label(
+            text,
+            12.0,
+            500.0,
+            match kind {
+                VerbKind::Ghost => t.dim(0.68),
+                VerbKind::Danger => t.red,
+                VerbKind::Destructive => Color::WHITE,
+                VerbKind::Disabled => t.dim(0.35),
+            },
+        ));
+    if kind != VerbKind::Disabled {
+        row_ = row_.on_press(on_press);
+    }
+    row_
+}
+
+/// Stage / Unstage / Discard for one file, discard
+/// confirmation naming what is lost (v1 `FileGitActionRow`:
+/// padL 10 padR 6 padY 4, state label 11 tertiary, gap 4;
+/// confirming pad 10/6, gap 6, warning 12).
+fn file_action_row(dock: &Dock, status: &GitFileStatus, t: Tokens) -> El {
+    let path = status.path.clone();
+    let busy = dock.file_busy.is_some() || dock.busy.is_some();
+    let blocked = dock.file_blocked(FileVerb::Stage);
+    let discard_blocked = dock.file_blocked(FileVerb::Discard);
+    if dock.confirming_discard.as_deref() == Some(path.as_str()) {
+        let mut col_ = col()
+            .key(format!("discard-confirm-{path}"))
+            .gap(6.0)
+            .mx(6.0)
+            .pl(10.0)
+            .pr(10.0)
+            .py(6.0)
+            .child(label(&discard_warning(status), 12.0, 400.0, t.text).wrap());
+        if let Some(reason) = blocked.as_ref().or(discard_blocked.as_ref()) {
+            col_ = col_.child(label(reason, 11.0, 400.0, t.dim(0.62)).wrap());
+        }
+        let discard_path = path.clone();
+        return col_.child(
+            row()
+                .justify_end()
+                .gap(4.0)
+                .child(verb_button(
+                    format!("discard-cancel-{path}"),
+                    "Cancel",
+                    t,
+                    if busy {
+                        VerbKind::Disabled
+                    } else {
+                        VerbKind::Ghost
+                    },
+                    |s: &mut State| s.dock.confirming_discard = None,
+                ))
+                .child(verb_button(
+                    format!("discard-yes-{path}"),
+                    if status.untracked {
+                        "Delete"
+                    } else {
+                        "Discard"
+                    },
+                    t,
+                    if busy || discard_blocked.is_some() {
+                        VerbKind::Disabled
+                    } else {
+                        VerbKind::Destructive
+                    },
+                    move |s: &mut State| {
+                        s.dock
+                            .act_on_files(FileVerb::Discard, vec![discard_path.clone()]);
+                    },
+                )),
+        );
+    }
+    let state = blocked
+        .as_deref()
+        .or(discard_blocked.as_deref())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if status.conflicted {
+                "Conflicted"
+            } else if status.untracked {
+                "Untracked"
+            } else if status.staged && status.unstaged {
+                "Staged + unstaged"
+            } else if status.staged {
+                "Staged"
+            } else {
+                "Unstaged"
+            }
+            .to_owned()
+        });
+    let mut row_ = row()
+        .key(format!("file-actions-{path}"))
+        .items_center()
+        .gap(4.0)
+        .mx(6.0)
+        .pl(10.0)
+        .pr(6.0)
+        .py(4.0)
+        .child(
+            label(&state, 11.0, 400.0, t.dim(0.34))
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    if status.unstaged || status.untracked {
+        let stage_path = path.clone();
+        row_ = row_.child(verb_button(
+            format!("stage-{path}"),
+            "Stage",
+            t,
+            if busy || blocked.is_some() {
+                VerbKind::Disabled
+            } else {
+                VerbKind::Ghost
+            },
+            move |s: &mut State| {
+                s.dock
+                    .act_on_files(FileVerb::Stage, vec![stage_path.clone()])
+            },
+        ));
+    }
+    if status.staged {
+        let unstage_path = path.clone();
+        row_ = row_.child(verb_button(
+            format!("unstage-{path}"),
+            "Unstage",
+            t,
+            if busy || blocked.is_some() {
+                VerbKind::Disabled
+            } else {
+                VerbKind::Ghost
+            },
+            move |s: &mut State| {
+                s.dock
+                    .act_on_files(FileVerb::Unstage, vec![unstage_path.clone()]);
+            },
+        ));
+    }
+    row_.child(verb_button(
+        format!("discard-{path}"),
+        "Discard",
+        t,
+        if busy || discard_blocked.is_some() {
+            VerbKind::Disabled
+        } else {
+            VerbKind::Danger
+        },
+        move |s: &mut State| s.dock.confirming_discard = Some(path.clone()),
+    ))
+}
+
+/// The multi-selection bar (v1 `changes-selection-bar`):
+/// count + subset-named verbs + Clear, wrapping in a narrow
+/// dock; discard confirmation names the count and any
+/// untracked files that will be deleted. Margin 6/4, pad
+/// 8/6/6, radius 6, secondary fill, gap 4.
+fn selection_bar(
+    dock: &Dock,
+    statuses: &[Option<&GitFileStatus>],
+    selected: usize,
+    t: Tokens,
+) -> El {
+    let busy = dock.file_busy.is_some() || dock.busy.is_some();
+    let file_blocked = dock.file_blocked(FileVerb::Stage);
+    let discard_blocked = dock.file_blocked(FileVerb::Discard);
+    let git = dock.changes.data().and_then(|data| data.git.as_ref().ok());
+    // Blocker line scopes to the verbs it blocks and drops
+    // when the Commit row already names the same cause.
+    let shown_above = git
+        .filter(|git| git.is_git)
+        .and_then(|_| git_write_blocker(git));
+    let bar_blocker = selection_blocker_line(
+        file_blocked.as_deref(),
+        if file_blocked.is_some() {
+            None
+        } else {
+            discard_blocked.as_deref()
+        },
+        shown_above.as_deref(),
+    );
+    let mut bar = col()
+        .key("changes-selection-bar")
+        .gap(4.0)
+        .mx(6.0)
+        .mb(4.0)
+        .pl(8.0)
+        .pr(6.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(t.wash(0.05));
+    let discard_statuses: Vec<GitFileStatus> = statuses
+        .iter()
+        .filter_map(|s| s.map(Clone::clone))
+        .collect();
+    let discard_paths = selected_batch_paths(statuses, FileVerb::Discard);
+    if dock.confirming_batch_discard {
+        bar = bar.child(
+            label(
+                &discard_batch_warning(&discard_statuses),
+                12.0,
+                400.0,
+                t.text,
+            )
+            .wrap(),
+        );
+        if let Some(reason) = &bar_blocker {
+            bar = bar.child(label(reason, 11.0, 400.0, t.dim(0.62)).wrap());
+        }
+        let verb = if discard_statuses.iter().all(|s| s.untracked) {
+            "Delete"
+        } else {
+            "Discard"
+        };
+        let label_text = batch_verb_label(verb, discard_paths.len(), selected);
+        return bar.child(
+            row()
+                .justify_end()
+                .gap(4.0)
+                .child(verb_button(
+                    "changes-discard-selected-cancel".into(),
+                    "Cancel",
+                    t,
+                    if busy {
+                        VerbKind::Disabled
+                    } else {
+                        VerbKind::Ghost
+                    },
+                    |s: &mut State| s.dock.confirming_batch_discard = false,
+                ))
+                .child(verb_button(
+                    "changes-discard-selected-yes".into(),
+                    &label_text,
+                    t,
+                    if busy || discard_blocked.is_some() {
+                        VerbKind::Disabled
+                    } else {
+                        VerbKind::Destructive
+                    },
+                    move |s: &mut State| {
+                        s.dock
+                            .act_on_files(FileVerb::Discard, discard_paths.clone());
+                    },
+                )),
+        );
+    }
+    let stage_paths = selected_batch_paths(statuses, FileVerb::Stage);
+    let unstage_paths = selected_batch_paths(statuses, FileVerb::Unstage);
+    let mut row_ = row()
+        .items_center()
+        .gap(4.0)
+        .flex_wrap()
+        .child(label(&format!("{selected} selected"), 12.0, 400.0, t.text).grow(1.0));
+    if !stage_paths.is_empty() {
+        let text = batch_verb_label("Stage", stage_paths.len(), selected);
+        row_ = row_.child(verb_button(
+            "changes-stage-selected".into(),
+            &text,
+            t,
+            if busy || file_blocked.is_some() {
+                VerbKind::Disabled
+            } else {
+                VerbKind::Ghost
+            },
+            move |s: &mut State| s.dock.act_on_files(FileVerb::Stage, stage_paths.clone()),
+        ));
+    }
+    if !unstage_paths.is_empty() {
+        let text = batch_verb_label("Unstage", unstage_paths.len(), selected);
+        row_ = row_.child(verb_button(
+            "changes-unstage-selected".into(),
+            &text,
+            t,
+            if busy || file_blocked.is_some() {
+                VerbKind::Disabled
+            } else {
+                VerbKind::Ghost
+            },
+            move |s: &mut State| {
+                s.dock
+                    .act_on_files(FileVerb::Unstage, unstage_paths.clone())
+            },
+        ));
+    }
+    let discard_text = batch_verb_label("Discard", discard_paths.len(), selected);
+    row_ = row_
+        .child(verb_button(
+            "changes-discard-selected".into(),
+            &discard_text,
+            t,
+            if busy || discard_blocked.is_some() {
+                VerbKind::Disabled
+            } else {
+                VerbKind::Danger
+            },
+            |s: &mut State| s.dock.confirming_batch_discard = true,
+        ))
+        .child(verb_button(
+            "changes-clear-selection".into(),
+            "Clear",
+            t,
+            if busy {
+                VerbKind::Disabled
+            } else {
+                VerbKind::Ghost
+            },
+            |s: &mut State| s.dock.clear_selection(),
+        ));
+    bar = bar.child(row_);
+    if let Some(reason) = &bar_blocker {
+        bar = bar.child(label(reason, 11.0, 400.0, t.dim(0.62)).wrap());
+    }
+    bar
 }
 
 fn files_header(
@@ -3575,6 +4153,8 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 u64::from(change.additions),
                 u64::from(change.deletions),
                 change.generated.into(),
+                On::No,
+                On::No,
                 t,
             ));
         }
@@ -3616,6 +4196,34 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             }
             let adds: u64 = files.iter().map(|f| f.additions).sum();
             let dels: u64 = files.iter().map(|f| f.deletions).sum();
+            // Per-file staging (#109) + multi-select (#1623):
+            // only uncommitted/staged describe the index.
+            let staging = dock.staging();
+            let git_files: &[GitFileStatus] = dock
+                .changes
+                .data()
+                .and_then(|data| data.git.as_ref().ok())
+                .map_or(&[], |git| &git.files);
+            let status_of = |path: &str| git_files.iter().find(|file| file.path == path);
+            let selected_files: Vec<&crate::dock_rpc::ChangeRow> = files
+                .iter()
+                .filter(|file| dock.selected_paths.contains(&file.path))
+                .collect();
+            let multi_selected = staging && selected_files.len() > 1;
+            let mut pane = pane.child(files_header(
+                files.len(),
+                adds,
+                dels,
+                files.first().map(|f| f.path.clone()),
+                t,
+            ));
+            if multi_selected {
+                let statuses: Vec<Option<&GitFileStatus>> = selected_files
+                    .iter()
+                    .map(|file| status_of(&file.path))
+                    .collect();
+                pane = pane.child(selection_bar(dock, &statuses, selected_files.len(), t));
+            }
             let mut list = col().key("dock-diff-list").w_full();
             for change in &files {
                 list = list.child(change_row(
@@ -3623,8 +4231,18 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                     change.additions,
                     change.deletions,
                     change.generated.into(),
+                    (staging && dock.selected_paths.contains(&change.path)).into(),
+                    staging.into(),
                     t,
                 ));
+                // Per-file actions hide while a batch is
+                // selected; the bar owns the verbs then (v1).
+                if staging
+                    && !multi_selected
+                    && let Some(status) = status_of(&change.path)
+                {
+                    list = list.child(file_action_row(dock, status, t));
+                }
             }
             let title = if filtering {
                 format!("{} of {} files", files.len(), all.len())
@@ -6244,6 +6862,78 @@ mod tests {
         dock.set_context("t1", "p1", "Live", "/work/app", Link::Online);
         dock.toggle();
         dock
+    }
+
+    #[test]
+    fn batch_selection_queues_one_write_and_clears() {
+        use crate::dock_rpc::{ChangeRow, ChangesData, DockData, DockFetch, GitRow};
+
+        let mut dock = live_dock();
+        dock.choose(Tab::Changes);
+        dock.pick_source(Source::Uncommitted);
+        let _ = dock.take_pending();
+        let fetch = DockFetch::Changes {
+            thread_id: "t1".into(),
+            source: DiffSource::Uncommitted,
+        };
+        let file = |path: &str| ChangeRow {
+            path: path.into(),
+            additions: 1,
+            deletions: 0,
+            generated: false,
+            binary: false,
+        };
+        dock.apply(
+            &fetch,
+            Ok(DockData::Changes(Box::new(ChangesData {
+                git: Ok(GitRow {
+                    is_git: true,
+                    branch: Some("main".into()),
+                    dirty_files: 3,
+                    ..GitRow::default()
+                }),
+                files: Ok(vec![file("a.txt"), file("b.txt"), file("c.txt")]),
+                base: None,
+                turns: Vec::new(),
+            }))),
+        );
+        // Cmd-click a, Shift-click c: range of three.
+        dock.click_change("a.txt", SelectionClick::Toggle);
+        dock.click_change("c.txt", SelectionClick::Range);
+        assert_eq!(dock.selected_paths, ["a.txt", "b.txt", "c.txt"]);
+        // One daemon call carries every path.
+        dock.act_on_files(FileVerb::Stage, dock.selected_paths.clone());
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::GitFiles {
+                thread_id: "t1".into(),
+                verb: FileVerb::Stage,
+                paths: vec!["a.txt".into(), "b.txt".into(), "c.txt".into()],
+            }]
+        );
+        // A second write while one runs names the hold.
+        dock.act_on_files(FileVerb::Discard, vec!["a.txt".into()]);
+        assert_eq!(
+            dock.notice.as_deref(),
+            Some("Stage is running in this repository.")
+        );
+        // Settle clears selection + confirming, refreshes.
+        dock.confirming_batch_discard = true;
+        dock.apply(
+            &DockFetch::GitFiles {
+                thread_id: "t1".into(),
+                verb: FileVerb::Stage,
+                paths: vec!["a.txt".into()],
+            },
+            Ok(DockData::Notice("Staged 3 files".into())),
+        );
+        assert!(dock.selected_paths.is_empty());
+        assert!(!dock.confirming_batch_discard);
+        assert_eq!(dock.notice.as_deref(), Some("Staged 3 files"));
+        // Source change clears a fresh selection.
+        dock.click_change("a.txt", SelectionClick::Plain);
+        dock.pick_source(Source::Staged);
+        assert!(dock.selected_paths.is_empty());
     }
 
     #[test]
