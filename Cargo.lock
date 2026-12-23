@@ -319,6 +319,7 @@ dependencies = [
 name = "koko-rune"
 version = "0.1.0"
 dependencies = [
+ "qrcodegen",
  "rune",
  "serde_json",
  "tungstenite",
@@ -403,6 +404,12 @@ source = "git+https://github.com/anomalyco/rune?rev=82a3204237eab1f7bf89c5acae1a
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quote"

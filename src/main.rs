@@ -1359,7 +1359,17 @@ impl State {
                 }
                 self.conn = conn;
             }
-            daemon::Event::Info { hostname } => self.hostname = hostname,
+            daemon::Event::Info {
+                hostname,
+                features,
+                environment_id,
+                scopes,
+            } => {
+                self.hostname = hostname;
+                self.settings.acp_supported = Some(features.iter().any(|f| f == "acp.agents.v1"));
+                self.settings.environment_id = environment_id;
+                self.settings.access_writes = scopes.iter().any(|scope| scope == "access_write");
+            }
             daemon::Event::Lists(lists) => self.apply_lists(&lists),
             daemon::Event::Transcript {
                 thread_id,
@@ -4018,6 +4028,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(overlay) = rest::overlay(s, t) {
         root = root.child(overlay);
     }
+    if let Some(overlay) = settings::overlay(s, t) {
+        root = root.child(overlay);
+    }
     if let Some(notice) = notice_pill(s, t) {
         root = root.child(notice);
     }
@@ -4628,6 +4641,9 @@ fn seed_settings_tab(s: &mut State, mode: Mode, tab: usize) {
         s.catalog = seed_catalog();
         s.settings.seed_agents();
     }
+    if tab == 7 {
+        s.settings.seed_tools();
+    }
     if tab == 13 {
         // Paired-devices seed: machines for the reach
         // strip + device rows.
@@ -4637,38 +4653,30 @@ fn seed_settings_tab(s: &mut State, mode: Mode, tab: usize) {
 }
 
 /// Seeded `providers.list` catalog for the providers
-/// scene: five installed (one unavailable), versions and
-/// executable paths as the daemon reports them.
+/// scene: the 8e4c057 fakedaemon catalog verbatim — eight
+/// available agents, no version/binary_path fields (so no
+/// version text, no path chevron, refresh except Cursor).
 fn seed_catalog() -> Vec<daemon::ProviderRow> {
-    let row = |kind: &str, name: &str, version: &str, available: bool| daemon::ProviderRow {
+    let row = |kind: &str, name: &str| daemon::ProviderRow {
         kind: kind.to_owned(),
         display_name: name.to_owned(),
-        available,
-        unavailable_reason: if available {
-            None
-        } else {
-            Some("Not installed".to_owned())
-        },
-        version: if available {
-            Some(version.to_owned())
-        } else {
-            None
-        },
-        binary_path: if available {
-            Some(format!("/usr/local/bin/{kind}"))
-        } else {
-            None
-        },
+        available: true,
+        unavailable_reason: None,
+        version: None,
+        binary_path: None,
         supported_efforts: Vec::new(),
         models: Vec::new(),
         instances: vec!["default".to_owned()],
     };
     vec![
-        row("claude-code", "Claude Code", "2.1.0", true),
-        row("codex", "Codex", "0.42.0", true),
-        row("opencode", "OpenCode", "1.2.3", true),
-        row("pi", "pi", "0.9.1", true),
-        row("cursor", "Cursor", "", false),
+        row("codex", "Codex"),
+        row("claude-code", "Claude Code"),
+        row("opencode", "OpenCode"),
+        row("pi", "pi"),
+        row("omp", "Oh My Pi"),
+        row("cursor", "Cursor"),
+        row("antigravity", "Antigravity"),
+        row("grok-build", "Grok Build"),
     ]
 }
 
@@ -4988,6 +4996,34 @@ fn main() {
             }),
             ("settings-devices-dark", |s: &mut State| {
                 seed_settings_tab(s, Mode::Dark, 13);
+            }),
+            ("settings-pair", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, 13);
+                s.settings.seed_pair();
+            }),
+            ("settings-pair-dark", |s: &mut State| {
+                seed_settings_tab(s, Mode::Dark, 13);
+                s.settings.seed_pair();
+            }),
+            ("settings-tools", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, 7)
+            }),
+            ("settings-tools-dark", |s: &mut State| {
+                seed_settings_tab(s, Mode::Dark, 7);
+            }),
+            ("settings-tools-sheet", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, 7);
+                let entry = s
+                    .settings
+                    .tools
+                    .as_ref()
+                    .and_then(|view| view.servers.get(1).cloned());
+                if let Some(entry) = entry {
+                    s.settings.open_tool_sheet(Some(&entry), None);
+                    if let Some(sheet) = &mut s.settings.tools_sheet {
+                        sheet.operations = Some(Vec::new());
+                    }
+                }
             }),
             ("settings-accounts", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, 5)

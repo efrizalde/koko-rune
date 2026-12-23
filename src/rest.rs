@@ -1547,7 +1547,7 @@ pub fn toggle_criterion(body: &str, index: usize) -> Option<String> {
 
 /// RFC 3339 to epoch seconds (the daemon's timestamps);
 /// `None` on anything else, never a guessed date.
-fn rfc3339_secs(iso: &str) -> Option<i64> {
+pub(crate) fn rfc3339_secs(iso: &str) -> Option<i64> {
     let bytes = iso.as_bytes();
     if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
         return None;
