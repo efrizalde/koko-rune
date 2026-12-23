@@ -207,6 +207,7 @@ pub enum Page {
     #[default]
     Home,
     Tasks,
+    Usage,
 }
 
 /// Palette status tab (v1 `PALETTE_STATUS_TABS`).

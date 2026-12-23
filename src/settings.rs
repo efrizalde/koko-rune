@@ -533,6 +533,16 @@ pub enum Call {
     Revoke(String),
     /// `access.tokens.revoke_all {except_self: true}`.
     RevokeAll,
+    /// `access.pairing.create {role, allow_elevated?,
+    /// expires_in_secs?}`: mint a pairing invitation.
+    PairCreate {
+        /// Client role wire word.
+        role: String,
+        /// Elevated-access approval ticked.
+        allow_elevated: bool,
+        /// Token expiry seconds; `None` = never.
+        expires_in_secs: Option<u64>,
+    },
 }
 
 impl Call {
@@ -547,6 +557,22 @@ impl Call {
             Self::Exposure => ("access.exposure.get", json!({})),
             Self::Revoke(id) => ("access.tokens.revoke", json!({ "token_id": id })),
             Self::RevokeAll => ("access.tokens.revoke_all", json!({ "except_self": true })),
+            Self::PairCreate {
+                role,
+                allow_elevated,
+                expires_in_secs,
+            } => {
+                let mut params = json!({ "role": role });
+                if let Some(obj) = params.as_object_mut() {
+                    if *allow_elevated && crate::features::elevated_role(role) {
+                        obj.insert("allow_elevated".into(), json!(true));
+                    }
+                    if let Some(secs) = expires_in_secs {
+                        obj.insert("expires_in_secs".into(), json!(secs));
+                    }
+                }
+                ("access.pairing.create", params)
+            }
         }
     }
 
@@ -801,8 +827,17 @@ pub struct Settings {
     pub composer_style: usize,
     // Notifications
     pub notifications: bool,
+    /// `notifications_needs_you_only` (#1480): skip
+    /// finished turns, approvals/questions/failures alert.
+    pub notifications_needs_you_only: bool,
     pub badge_count: bool,
     pub terminal_notifications: bool,
+    /// Local pull-follow prefs (quiet hours + per-event
+    /// switches + auto-follow, #1466); device-local file,
+    /// loaded live in setup, defaults in seeded scenes.
+    pub notify: crate::features::NotifyPrefs,
+    /// Last notify-prefs save failure, named in the pane.
+    pub notify_error: Option<String>,
     // Agents
     pub auto_update_harnesses: bool,
     pub check_harness_versions: bool,
@@ -884,7 +919,23 @@ pub struct Settings {
     /// `access.exposure.get` tailscale reach; `None` =
     /// unknown/unsupported (strip fact hidden, v1).
     pub exposure_tailscale: Option<bool>,
-    pub pair_note: bool,
+    // Pair dialog (v1 environments/Dialogs DeviceAccess)
+    /// Dialog open over the devices pane.
+    pub pair_open: bool,
+    /// Selected role index into `features::PAIR_ROLES`.
+    pub pair_role: usize,
+    /// Selected expiry index into `features::PAIR_EXPIRY`.
+    pub pair_expiry: usize,
+    /// Elevated-access approval switch.
+    pub pair_allow_elevated: bool,
+    /// Invitation mint in flight.
+    pub pair_busy: bool,
+    /// Minted invitation, once the daemon answers.
+    pub pair_invitation: Option<crate::features::Invitation>,
+    /// Connection address shown/edited beside the code.
+    pub pair_address: TextEdit,
+    /// Pair dialog error line.
+    pub pair_error: Option<String>,
     /// Poll deadlines (frame clock seconds) for the
     /// devices (5s) / exposure (10s) re-reads.
     pub devices_due: f64,
@@ -930,8 +981,11 @@ impl Default for Settings {
             autosave: false,
             composer_style: 0,
             notifications: false,
+            notifications_needs_you_only: false,
             badge_count: true,
             terminal_notifications: true,
+            notify: crate::features::NotifyPrefs::default(),
+            notify_error: None,
             auto_update_harnesses: false,
             check_harness_versions: true,
             ask_deadlines: true,
@@ -970,7 +1024,14 @@ impl Default for Settings {
             devices_requested: false,
             show_revoked: false,
             exposure_tailscale: None,
-            pair_note: false,
+            pair_open: false,
+            pair_role: 1, // Agent, v1 default
+            pair_expiry: 0,
+            pair_allow_elevated: false,
+            pair_busy: false,
+            pair_invitation: None,
+            pair_address: TextEdit::default(),
+            pair_error: None,
             devices_due: 0.0,
             exposure_due: 0.0,
             schedules: seed_schedules(),
@@ -1015,6 +1076,12 @@ impl Settings {
         }
         if let Some(v) = get_bool("notifications") {
             self.notifications = v;
+        }
+        if let Some(v) = get_bool("notifications_needs_you_only") {
+            self.notifications_needs_you_only = v;
+        }
+        if let Some(v) = get_bool("terminal_notifications") {
+            self.terminal_notifications = v;
         }
         if let Some(v) = get_bool("auto_update_harnesses") {
             self.auto_update_harnesses = v;
@@ -1168,6 +1235,31 @@ impl Settings {
             }
             (Call::Revoke(_) | Call::RevokeAll, Err(reason)) => {
                 self.devices_error = Some(reason);
+            }
+            (Call::PairCreate { .. }, Ok(value)) => {
+                self.pair_busy = false;
+                match crate::features::parse_invitation(&value) {
+                    Some(invitation) => {
+                        self.pair_address = TextEdit::new(crate::features::suggested_address(
+                            &invitation.endpoints,
+                        ));
+                        self.pair_invitation = Some(invitation);
+                        self.pair_error = None;
+                        // The new device lands in the list
+                        // behind the dialog once claimed.
+                        self.queue_call(Call::Devices);
+                    }
+                    None => {
+                        self.pair_error = Some(
+                            "The daemon answered pairing in a shape this build cannot read."
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            (Call::PairCreate { .. }, Err(reason)) => {
+                self.pair_busy = false;
+                self.pair_error = Some(format!("Couldn't create the invitation. {reason}"));
             }
         }
     }
@@ -1363,6 +1455,8 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
         | "generate_titles"
         | "tell_agents_about_koko"
         | "notifications"
+        | "notifications_needs_you_only"
+        | "terminal_notifications"
         | "auto_update_harnesses" => {
             obj.insert(key.to_owned(), boolean(value));
         }
@@ -1801,6 +1895,7 @@ fn value_of(st: &Settings, key: &str) -> bool {
         "typeset_math" => st.typeset_math,
         "autosave" => st.autosave,
         "notifications" => st.notifications,
+        "notifications_needs_you_only" => st.notifications_needs_you_only,
         "badge_count" => st.badge_count,
         "terminal_notifications" => st.terminal_notifications,
         "auto_update_harnesses" => st.auto_update_harnesses,
@@ -1846,6 +1941,7 @@ fn apply_toggle(st: &mut Settings, key: &str) {
         "typeset_math" => flip(&mut st.typeset_math),
         "autosave" => flip(&mut st.autosave),
         "notifications" => flip(&mut st.notifications),
+        "notifications_needs_you_only" => flip(&mut st.notifications_needs_you_only),
         "badge_count" => flip(&mut st.badge_count),
         "terminal_notifications" => flip(&mut st.terminal_notifications),
         "auto_update_harnesses" => flip(&mut st.auto_update_harnesses),
@@ -2535,6 +2631,99 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
 
 fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
+    // Pull requests (#1466): local prefs, saved on every
+    // change; a failed save names itself under the section.
+    let quiet = st.notify.quiet;
+    let mut pull_rows = vec![
+        setting_row(
+            "Follow new pull requests",
+            "Pull requests opened from a thread are followed.",
+            switch(
+                "settings-auto-follow-pulls",
+                st.notify.auto_follow.into(),
+                t,
+                |s: &mut State| {
+                    s.settings.notify.auto_follow = !s.settings.notify.auto_follow;
+                    save_notify(&mut s.settings);
+                },
+            ),
+            t,
+        ),
+        setting_row(
+            "Quiet hours",
+            if quiet.enabled && quiet.start == quiet.end {
+                "Pick different start and end hours."
+            } else {
+                "Followed pull request notices wait until quiet hours end."
+            },
+            switch(
+                "settings-pull-quiet-hours",
+                quiet.enabled.into(),
+                t,
+                |s: &mut State| {
+                    s.settings.notify.quiet.enabled = !s.settings.notify.quiet.enabled;
+                    save_notify(&mut s.settings);
+                },
+            ),
+            t,
+        ),
+    ];
+    if quiet.enabled {
+        pull_rows.push(setting_row(
+            "Quiet from",
+            "",
+            select(
+                "settings-pull-quiet-from",
+                &format!("{:02}:00", quiet.start),
+                t,
+                |s: &mut State| {
+                    let q = &mut s.settings.notify.quiet;
+                    q.start = (q.start + 1) % 24;
+                    save_notify(&mut s.settings);
+                },
+            ),
+            t,
+        ));
+        pull_rows.push(setting_row(
+            "Quiet until",
+            "",
+            select(
+                "settings-pull-quiet-until",
+                &format!("{:02}:00", quiet.end),
+                t,
+                |s: &mut State| {
+                    let q = &mut s.settings.notify.quiet;
+                    q.end = (q.end + 1) % 24;
+                    save_notify(&mut s.settings);
+                },
+            ),
+            t,
+        ));
+    }
+    for (i, (kind, title)) in crate::features::FOLLOW_KINDS.iter().enumerate() {
+        pull_rows.push(setting_row(
+            title,
+            "",
+            switch(
+                &format!("settings-pull-notice-{kind}"),
+                st.notify.events[i].into(),
+                t,
+                move |s: &mut State| {
+                    s.settings.notify.events[i] = !s.settings.notify.events[i];
+                    save_notify(&mut s.settings);
+                },
+            ),
+            t,
+        ));
+    }
+    if let Some(error) = &st.notify_error {
+        pull_rows.push(setting_row(
+            "",
+            &format!("Couldn't save notification preferences. {error}"),
+            el().size(0.0, 0.0),
+            t,
+        ));
+    }
     vec![
         section(
             "Agent activity",
@@ -2543,6 +2732,13 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
                     "Show agent notifications",
                     "When work finishes, fails, or needs your input.",
                     "notifications",
+                    st,
+                    t,
+                ),
+                switch_row(
+                    "Only when a thread needs you",
+                    "Skip finished turns. Approvals, questions, and failures still alert.",
+                    "notifications_needs_you_only",
                     st,
                     t,
                 ),
@@ -2567,6 +2763,7 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
             )],
             t,
         ),
+        section("Pull requests", pull_rows, t),
         section(
             "System notifications",
             vec![setting_row(
@@ -2585,6 +2782,289 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
             t,
         ),
     ]
+}
+
+/// Persists local notify prefs; failure is named in the
+/// pane, never silently dropped.
+fn save_notify(st: &mut Settings) {
+    st.notify_error = st.notify.save().err();
+}
+
+/// Pair-a-device dialog (v1 environments/Dialogs
+/// DeviceAccess): role + expiry + elevated approval, then
+/// `access.pairing.create` mints the single-use code with
+/// its reachable address. The QR tile is owed (no QR
+/// encoder in the shipped deps); the code + address are
+/// the same invitation a phone claims.
+pub fn pair_overlay(s: &State, t: Tokens) -> Option<El> {
+    let st = &s.settings;
+    if !st.pair_open {
+        return None;
+    }
+    let (role, role_label, role_hint) =
+        crate::features::PAIR_ROLES[st.pair_role.min(crate::features::PAIR_ROLES.len() - 1)];
+    let elevated = crate::features::elevated_role(role);
+    let needs_approval = elevated && !st.pair_allow_elevated;
+    let mut body = col()
+        .key("pair-dialog")
+        .w(480.0)
+        .gap(12.0)
+        .padding(20.0)
+        .radius(14.0)
+        .fill(t.content)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+        .child(
+            row()
+                .items_center()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(4.0)
+                        .child(label("Pair a device", 16.0, 600.0, t.text))
+                        .child(
+                            label(
+                                "Give a phone or another computer access to this machine.",
+                                13.0,
+                                400.0,
+                                t.dim(0.62),
+                            )
+                            .wrap(),
+                        ),
+                )
+                .child(
+                    el().key("pair-close")
+                        .role("button")
+                        .label("Close")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| s.settings.pair_open = false)
+                        .child(label("×", 16.0, 400.0, t.dim(0.62))),
+                ),
+        );
+    if let Some(invitation) = &st.pair_invitation {
+        // Invitation state: code digits split three/three,
+        // address, expiry, change-access back to the form.
+        let mut digits = row().key("pairing-code").items_center().gap(4.0);
+        for (i, digit) in invitation.code.chars().enumerate() {
+            digits = digits.child(
+                el().size(26.0, 34.0)
+                    .ml(if i == 3 { 6.0 } else { 0.0 })
+                    .radius(7.0)
+                    .center()
+                    .border(1.0, t.wash(0.12))
+                    .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+                    .child(label(&digit.to_string(), 19.0, 500.0, t.text)),
+            );
+        }
+        body = body
+            .child(label(
+                &format!(
+                    "{role_label} · token expires {}",
+                    crate::features::PAIR_EXPIRY
+                        [st.pair_expiry.min(crate::features::PAIR_EXPIRY.len() - 1)]
+                    .0
+                    .to_lowercase()
+                ),
+                12.0,
+                600.0,
+                t.dim(0.8),
+            ))
+            .child(label(
+                "Enter this code on the other device",
+                12.0,
+                400.0,
+                t.dim(0.62),
+            ))
+            .child(digits)
+            .child(label(
+                &format!("Single use, valid until {}", invitation.expires_at),
+                12.0,
+                400.0,
+                t.dim(0.62),
+            ));
+        if invitation.require_approval {
+            body = body.child(label(
+                "The device will wait for approval here after it claims the code.",
+                12.0,
+                400.0,
+                t.dim(0.62),
+            ));
+        }
+        body = body
+            .child(
+                text_input(&st.pair_address, crate::font(13.0, 400.0))
+                    .key("pairing-address")
+                    .label("Connection address")
+                    .color(t.text)
+                    .placeholder("https://machine.example.ts.net", t.dim(0.36))
+                    .on_edit(|s: &mut State| &mut s.settings.pair_address),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(button(
+                        "pairing-new",
+                        "Change access",
+                        t,
+                        |s: &mut State| {
+                            s.settings.pair_invitation = None;
+                            s.settings.pair_error = None;
+                        },
+                    ))
+                    .child(el().grow(1.0))
+                    .child(button("pair-done", "Done", t, |s: &mut State| {
+                        s.settings.pair_open = false;
+                    })),
+            );
+    } else {
+        // Form state: role segmented, hint, elevated
+        // approval, expiry, create.
+        let mut roles = row()
+            .key("pairing-role")
+            .gap(4.0)
+            .padding(4.0)
+            .radius(10.0)
+            .fill(t.wash(0.05));
+        for (i, (_, name, _)) in crate::features::PAIR_ROLES.iter().enumerate() {
+            let active = i == st.pair_role;
+            roles = roles.child(
+                row()
+                    .key(format!("pairing-role-{i}"))
+                    .role("button")
+                    .label((*name).to_owned())
+                    .a11y_selected(active)
+                    .h(28.0)
+                    .grow(1.0)
+                    .center()
+                    .radius(7.0)
+                    .fill(if active {
+                        t.content
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(t.wash(0.06))
+                    .on_press(move |s: &mut State| {
+                        s.settings.pair_role = i;
+                        if !crate::features::elevated_role(crate::features::PAIR_ROLES[i].0) {
+                            s.settings.pair_allow_elevated = false;
+                        }
+                    })
+                    .child(label(name, 13.0, 500.0, t.text)),
+            );
+        }
+        body = body
+            .child(label("Access role", 13.0, 500.0, t.text))
+            .child(roles)
+            .child(label(role_hint, 12.0, 400.0, t.dim(0.62)).wrap());
+        if elevated {
+            body = body.child(setting_row(
+                "Approve elevated access",
+                &format!(
+                    "I understand this device can run terminal commands{}.",
+                    if role == "admin" {
+                        " and administer accounts and the network"
+                    } else {
+                        ""
+                    }
+                ),
+                switch(
+                    "pairing-allow-elevated",
+                    st.pair_allow_elevated.into(),
+                    t,
+                    |s: &mut State| {
+                        s.settings.pair_allow_elevated = !s.settings.pair_allow_elevated;
+                    },
+                ),
+                t,
+            ));
+        }
+        body = body.child(setting_row(
+            "Access expires",
+            "",
+            select(
+                "pairing-expiry",
+                crate::features::PAIR_EXPIRY
+                    [st.pair_expiry.min(crate::features::PAIR_EXPIRY.len() - 1)]
+                .0,
+                t,
+                |s: &mut State| {
+                    s.settings.pair_expiry =
+                        (s.settings.pair_expiry + 1) % crate::features::PAIR_EXPIRY.len();
+                },
+            ),
+            t,
+        ));
+        if needs_approval {
+            body = body.child(
+                label(
+                    "Approve elevated access above to create an invitation with this role.",
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .wrap(),
+            );
+        }
+        let create_label = if st.pair_busy {
+            "Creating…"
+        } else {
+            "Create invitation"
+        };
+        body = body.child(
+            row()
+                .key("pairing-create")
+                .role("button")
+                .label(create_label.to_owned())
+                .h(36.0)
+                .center()
+                .radius(9.0)
+                .fill(if needs_approval || st.pair_busy {
+                    t.wash(0.12)
+                } else {
+                    t.text
+                })
+                .hover(t.dim(0.85))
+                .on_press(|s: &mut State| {
+                    let st = &mut s.settings;
+                    let role = crate::features::PAIR_ROLES
+                        [st.pair_role.min(crate::features::PAIR_ROLES.len() - 1)]
+                    .0;
+                    if st.pair_busy
+                        || (crate::features::elevated_role(role) && !st.pair_allow_elevated)
+                    {
+                        return;
+                    }
+                    st.pair_busy = true;
+                    st.pair_error = None;
+                    let call = Call::PairCreate {
+                        role: role.to_owned(),
+                        allow_elevated: st.pair_allow_elevated,
+                        expires_in_secs: crate::features::PAIR_EXPIRY
+                            [st.pair_expiry.min(crate::features::PAIR_EXPIRY.len() - 1)]
+                        .1,
+                    };
+                    st.queue_call(call);
+                })
+                .child(label(create_label, 14.0, 500.0, t.content)),
+        );
+    }
+    if let Some(error) = &st.pair_error {
+        body = body.child(label(error, 13.0, 400.0, t.red).wrap());
+    }
+    Some(
+        col()
+            .key("pair-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(body)
+            .absolute(0.0, 0.0),
+    )
 }
 
 fn keyboard_pane(_s: &State, t: Tokens) -> Vec<El> {
@@ -3600,7 +4080,7 @@ fn devices_pane(s: &State, t: Tokens) -> Vec<El> {
                 )),
         );
     }
-    let mut pair_rows = vec![
+    let pair_rows = vec![
         row()
             .items_center()
             .gap(24.0)
@@ -3637,11 +4117,10 @@ fn devices_pane(s: &State, t: Tokens) -> Vec<El> {
                     .fill(if connected { t.text } else { t.wash(0.12) })
                     .hover(t.dim(0.85))
                     .on_press(|s: &mut State| {
-                        // The pair dialog itself is not ported
-                        // yet; say so under the card instead
-                        // of faking a QR code.
-                        s.settings.pair_note = true;
-                        s.settings.patch("device_pair", "open");
+                        // v1: opens the pair dialog
+                        // (environments/Dialogs DeviceAccess).
+                        s.settings.pair_open = true;
+                        s.settings.pair_error = None;
                     })
                     .child(icon(&PLUS, 13.0).color(t.content))
                     .child(label("Pair a device", 13.5, 500.0, t.content)),
@@ -3649,19 +4128,6 @@ fn devices_pane(s: &State, t: Tokens) -> Vec<El> {
         el().h(1.0).fill(t.wash(0.09)),
         strip,
     ];
-    if st.pair_note {
-        pair_rows.push(
-            label(
-                "Pairing from Rune isn't ported yet — pair from Koko on this machine, then manage the device here.",
-                13.0,
-                400.0,
-                t.dim(0.62),
-            )
-            .px(22.0)
-            .py(12.0)
-            .wrap(),
-        );
-    }
     let pair_card = section("Pair a device", pair_rows, t);
     // Your devices.
     if !connected && st.devices.is_none() {

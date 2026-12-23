@@ -339,6 +339,7 @@ pub fn submit_create(s: &mut State) {
         // Optimistic card; settle_add adopts the daemon id.
         id: String::new(),
         name: name.clone(),
+        path: path.clone(),
         threads: Vec::new(),
         archived: false,
         collapsed: false,
@@ -406,6 +407,7 @@ pub fn submit_sheet(s: &mut State) {
         // Optimistic card; settle_add adopts the daemon id.
         id: String::new(),
         name: request.name.clone(),
+        path: String::new(),
         threads: Vec::new(),
         archived: false,
         collapsed: false,
@@ -714,6 +716,7 @@ mod tests {
         s.projects.push(crate::Project {
             id: String::new(),
             name: "Empty".to_owned(),
+            path: String::new(),
             threads: Vec::new(),
             archived: false,
             collapsed: false,
