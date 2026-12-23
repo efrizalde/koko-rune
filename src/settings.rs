@@ -768,9 +768,14 @@ const PERMISSION_HINTS: [&str; 4] = [
 ];
 
 /// v1 settings card fill: ink wash over content (measured
-/// 235,234,228 light), not the white popover card.
+/// 235,234,228 light, 32,32,32 dark), not the white popover
+/// card (`t.card` is 32,32,31).
 fn card_fill(t: Tokens) -> Color {
-    if t.dark { t.card } else { hue(0x00EB_EAE4) }
+    if t.dark {
+        hue(0x0020_2020)
+    } else {
+        hue(0x00EB_EAE4)
+    }
 }
 
 fn accent(t: Tokens) -> Color {
@@ -827,7 +832,19 @@ fn switch(key: &str, on: On, t: Tokens, on_press: impl Fn(&mut State) + 'static)
 /// 12 chevron at 50%. First slice cycles on press; the picker
 /// menu popover is owed.
 fn select(key: &str, value: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
-    row()
+    select_mark(key, value, None, t, on_press)
+}
+
+/// Select with a leading provider mark (v1 default-agent
+/// trigger carries the agent glyph).
+fn select_mark(
+    key: &str,
+    value: &str,
+    mark: Option<(&'static Icon, Color)>,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut trigger = row()
         .key(key.to_owned())
         .role("button")
         .label(value.to_owned())
@@ -836,10 +853,14 @@ fn select(key: &str, value: &str, t: Tokens, on_press: impl Fn(&mut State) + 'st
         .gap(6.0)
         .pl(12.0)
         .pr(10.0)
-        .radius(14.0)
+        .radius(8.0)
         .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
         .hover(t.wash(0.08))
-        .on_press(on_press)
+        .on_press(on_press);
+    if let Some((glyph, color)) = mark {
+        trigger = trigger.child(icon(glyph, 14.0).color(color));
+    }
+    trigger
         .child(label(value, 13.5, 400.0, t.text).truncate())
         .child(icon(&CHEV_D, 12.0).color(accent(t)))
 }
@@ -886,6 +907,22 @@ fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
         .px(18.0)
         .py(16.0)
         .child(text_col)
+        .child(control)
+}
+
+/// Title-only row at the accounts detail pitch (44, pad
+/// 11/18 measured), tighter than `setting_row`.
+fn compact_row(title: &str, control: El, t: Tokens) -> El {
+    row()
+        .items_center()
+        .gap(20.0)
+        .px(18.0)
+        .py(11.0)
+        .child(
+            label(title, 14.0, 500.0, t.text)
+                .font(font(14.0, 500.0).lh(21.0))
+                .grow(1.0),
+        )
         .child(control)
 }
 
@@ -1069,15 +1106,14 @@ fn nav(s: &State, t: Tokens) -> El {
         .child(
             row()
                 .key("settings-search")
-                .h(32.0)
+                .h(28.0)
                 .items_center()
                 .gap(6.0)
                 .pl(8.0)
-                .mt(8.0)
+                .mt(9.0)
                 .mb(8.0)
                 .radius(8.0)
                 .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
-                .border(1.0, t.wash(0.08))
                 .child(
                     el().size(14.0, 14.0)
                         .center()
@@ -1121,8 +1157,11 @@ fn nav(s: &State, t: Tokens) -> El {
                 .gap(8.0)
                 .px(8.0)
                 .radius(6.0)
+                // Selected pill measured 223 light / 38 dark
+                // over the 231/30 nav: wash 0.037, not a
+                // stronger dark-only fill.
                 .fill(if selected {
-                    t.wash(if t.dark { 0.10 } else { 0.07 })
+                    t.wash(0.037)
                 } else {
                     Color::TRANSPARENT
                 })
@@ -1179,9 +1218,10 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                 setting_row(
                     "Default agent",
                     "Used when you start a thread from a project.",
-                    select(
+                    select_mark(
                         "settings-default-agent",
                         AGENTS[st.default_provider],
+                        Some((&SUN, hue(0x00D9_7757))),
                         t,
                         |s: &mut State| {
                             s.settings.default_provider =
@@ -1901,8 +1941,8 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                     .items_center()
                     .gap(6.0)
                     .px(8.0)
-                    .pt(if i == 0 { 2.0 } else { 23.0 })
-                    .pb(6.0)
+                    .pt(if i == 0 { 2.0 } else { 13.0 })
+                    .pb(2.0)
                     .child(icon(&GEAR, 13.0).color(mark(i)))
                     .child(label(provider, 13.0, 600.0, t.dim(0.62))),
             )
@@ -1915,10 +1955,10 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                     .items_center()
                     .gap(10.0)
                     .px(8.0)
-                    .py(8.0)
+                    .py(6.0)
                     .radius(8.0)
                     .fill(if on {
-                        accent(t).alpha(0.14)
+                        accent(t).alpha(0.12)
                     } else {
                         Color::TRANSPARENT
                     })
@@ -1965,14 +2005,14 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
         right = right
             .child(
                 col()
-                    .gap(10.0)
+                    .gap(12.0)
                     .child(label("Machines", 13.0, 600.0, t.dim(0.62)))
                     .child(
                         row()
                             .items_center()
                             .gap(8.0)
                             .px(14.0)
-                            .py(12.0)
+                            .py(8.0)
                             .radius(10.0)
                             .border(1.0, t.wash(0.09))
                             .child(label("This computer", 13.5, 500.0, t.text))
@@ -1987,27 +2027,24 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                     .radius(12.0)
                     .border(1.0, t.wash(0.09))
                     .clip_rounded(12.0)
-                    .child(setting_row(
+                    .child(compact_row(
                         &format!("Default for {provider}"),
-                        "",
                         switch("account-default", On::Yes, t, |s: &mut State| {
                             s.settings.patch("account_default", "toggle");
                         }),
                         t,
                     ))
-                    .child(el().h(1.0).mx(18.0).fill(t.wash(0.07)))
-                    .child(setting_row(
+                    .child(el().h(1.0).fill(t.wash(0.07)))
+                    .child(compact_row(
                         "Projects",
-                        "",
                         button("account-projects", "Choose…", t, |s: &mut State| {
                             s.settings.patch("account_projects", "choose");
                         }),
                         t,
                     ))
-                    .child(el().h(1.0).mx(18.0).fill(t.wash(0.07)))
-                    .child(setting_row(
+                    .child(el().h(1.0).fill(t.wash(0.07)))
+                    .child(compact_row(
                         "Compact idle threads",
-                        "",
                         select("account-compact", "Use default", t, |s: &mut State| {
                             s.settings.patch("account_compact", "default");
                         }),
@@ -2025,6 +2062,9 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
     vec![
         row()
             .radius(12.0)
+            // v1 card is 419 tall in the refs (141..560)
+            // with empty space under the last group.
+            .min_h(419.0)
             .fill(card_fill(t))
             .border(1.0, t.wash(0.09))
             .clip_rounded(12.0)
@@ -2304,9 +2344,25 @@ pub fn view(s: &State, t: Tokens) -> El {
         .items_center()
         .child(label(tab.label, 28.0, 600.0, t.text).grow(1.0));
     if tab.id == "accounts" {
-        title_row = title_row.child(button("accounts-add", "Add account", t, |s: &mut State| {
-            s.settings.patch("account_add", "open");
-        }));
+        // v1 Add account carries the accounts glyph and
+        // sits 3px above the title centre line.
+        title_row = title_row.child(
+            row()
+                .key("accounts-add")
+                .role("button")
+                .label("Add account")
+                .h(28.0)
+                .items_center()
+                .gap(6.0)
+                .px(12.0)
+                .mb(6.0)
+                .radius(8.0)
+                .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
+                .hover(t.wash(0.09))
+                .on_press(|s: &mut State| s.settings.patch("account_add", "open"))
+                .child(icon(&USERS, 14.0).color(t.pack(0x00FF_8DB6)))
+                .child(label("Add account", 13.0, 500.0, t.text)),
+        );
     }
     let mut heading = col()
         .gap(9.0)
