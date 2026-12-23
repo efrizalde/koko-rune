@@ -2850,12 +2850,15 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             // textSecondary (v1 kit/Tabs.tsx).
             icon(tab.icon(), 14.0).color(if active { t.text } else { t.dim(0.62) }),
         ))
-        .child(label(
-            &tab.label(dock),
-            13.0,
-            500.0,
-            if active { t.text } else { t.dim(0.62) },
-        ));
+        .child(
+            label(
+                &tab.label(dock),
+                13.0,
+                500.0,
+                if active { t.text } else { t.dim(0.62) },
+            )
+            .mt(-1.0),
+        );
     if tab == Tab::Changes {
         // Tab stats paint once a diff answered (v1 onStats);
         // seeded scenes carry the reference totals.
@@ -5223,7 +5226,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         .pr(4.0)
         .border_sides([0.0, 0.0, 0.6, 0.0], t.border_light())
         .child(
-            label(&breadcrumb, 11.0, 400.0, t.dim(0.62))
+            label(&breadcrumb, 11.0, 400.0, t.dim(0.57))
                 .grow(1.0)
                 .shrink()
                 .truncate(),
@@ -6677,7 +6680,7 @@ fn pull_row(
                                 .radius(5.0)
                                 .fill(t.wash(0.06))
                                 .child(el().size(6.0, 6.0).radius(3.0).fill(hue(0x009B_8CF0)))
-                                .child(label(project, 11.5, 500.0, t.dim(0.62))),
+                                .child(label(project, 11.5, 500.0, t.dim(0.57))),
                         )
                         .child(
                             row()
@@ -7368,7 +7371,7 @@ fn note_row(id: &str, title: &str, preview: &str, when: &str, checklist: On, t: 
         .radius(6.0)
         .hover(t.wash(0.05))
         .child(title_row)
-        .child(label(preview, 13.0, 400.0, t.dim(0.6)).h(19.5).truncate())
+        .child(label(preview, 13.0, 400.0, t.dim(0.36)).h(19.5).truncate())
 }
 
 fn notes_section(text: &str, top_pad: f32, t: Tokens) -> El {
@@ -7378,7 +7381,7 @@ fn notes_section(text: &str, top_pad: f32, t: Tokens) -> El {
         .pl(14.0)
         .pr(6.0)
         .pt(top_pad)
-        .child(label(text, 13.0, 400.0, t.dim(0.58)))
+        .child(label(text, 13.0, 400.0, t.dim(0.34)))
 }
 
 fn now_secs() -> i64 {
@@ -7566,7 +7569,7 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                             .color(t.text)
                             .placeholder(
                                 "Ideas, reminders, to-dos. Type / for formatting",
-                                t.dim(0.45),
+                                t.dim(0.31),
                             )
                             .on_edit(|s: &mut State| &mut s.dock.note)
                             .grow(1.0),

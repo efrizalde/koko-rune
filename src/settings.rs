@@ -4316,7 +4316,7 @@ fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
     }
     if !desc.is_empty() {
         text_col = text_col.child(
-            label(desc, 14.0, 400.0, t.dim(0.62))
+            label(desc, 14.0, 400.0, t.dim(0.57))
                 .font(font(14.0, 400.0).lh(22.4))
                 .wrap()
                 .w(451.0)
@@ -4407,12 +4407,7 @@ fn section_inner(
         if i > 0 {
             // v1 draws the card per row: the divider is the
             // next row's full-width top border, not an inset rule.
-            let divider = el().h(1.0).fill(hairline);
-            card = card.child(if shift_divider {
-                divider.mt(1.0).mb(-1.0)
-            } else {
-                divider
-            });
+            card = card.child(el().h(1.0).mt(1.0).mb(-1.0).fill(hairline));
         }
         card = card.child(row_el);
     }
@@ -4420,7 +4415,7 @@ fn section_inner(
     // (Rune `h` is the border box, padding included).
     let mut header = row()
         .h(36.0)
-        .pb(12.0)
+        .pb(10.0)
         .items_center()
         .child(label(title, 14.0, 600.0, t.text).pl(2.0).grow(1.0));
     if let Some(trailing) = trailing {
@@ -4555,7 +4550,8 @@ fn nav(s: &State, t: Tokens) -> El {
         .key("settings-nav")
         .w(257.0)
         .h_full()
-        .px(6.0)
+        .pl(7.0)
+        .pr(6.0)
         .pt(8.0)
         .pb(12.0)
         .fill(t.sidebar)
@@ -4611,7 +4607,7 @@ fn nav(s: &State, t: Tokens) -> El {
         if st.query.text.trim().is_empty() && tab.group != last_group {
             last_group = tab.group;
             list = list.child(
-                label(tab.group, 14.0, 500.0, t.dim(0.62))
+                label(tab.group, 14.0, 500.0, t.dim(0.57))
                     .pl(8.0)
                     .pt(if i == 0 { 4.0 } else { 16.0 })
                     .h(if i == 0 { 33.0 } else { 45.0 }),
@@ -5403,6 +5399,10 @@ static WARN_TRI: Icon = glyph(
 static LIST_LINES: Icon = glyph(
     "list-lines",
     r#"<path d="M4 7h16M6.5 12h11M9 17h6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+static X_CLOSE: Icon = glyph(
+    "x-close",
+    r#"<path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
 );
 
 /// Primary button (v1 kit Button primary: ink fill, sm).
@@ -7367,7 +7367,7 @@ pub fn view(s: &State, t: Tokens) -> El {
     let tab = &TABS[s.settings.tab.min(TABS.len() - 1)];
     // ml-2: centred 680 column rounds 1px right of the
     // 49fe014 refs (card border x451 vs ref x450).
-    let mut column = col().w(680.0).pt(26.0).ml(-2.0);
+    let mut column = col().w(680.0).pt(27.0).ml(-2.0);
     let mut title_row = row()
         .items_center()
         .child(label(tab.label, 28.0, 600.0, t.text).grow(1.0));
@@ -7393,13 +7393,13 @@ pub fn view(s: &State, t: Tokens) -> El {
         );
     }
     let mut heading = col()
-        .gap(if tab.id == "agents" { 16.0 } else { 9.0 })
+        .gap(if tab.id == "agents" { 15.0 } else { 11.0 })
         .pb(if tab.id == "agents" {
             20.0
         } else if tab.desc.is_empty() {
-            34.0
+            33.0
         } else {
-            38.0
+            35.0
         })
         .child(title_row);
     if tab.id == "agents" {
@@ -7407,7 +7407,7 @@ pub fn view(s: &State, t: Tokens) -> El {
         // (Agents opens first), no description line.
         heading = heading.child(agent_pages(s, t));
     } else if !tab.desc.is_empty() {
-        heading = heading.child(label(tab.desc, 14.0, 400.0, t.dim(0.62)).wrap());
+        heading = heading.child(label(tab.desc, 14.0, 400.0, t.dim(0.57)).wrap());
     }
     column = column.child(heading);
     for section_el in pane(s, t) {
@@ -10548,7 +10548,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     // Card geometry off the 49fe014 refs: front card
     // y451-714, hide ink y463, well y524-559, options
     // y570/602/634, hint ink y686.
-    let mut body = col().px(16.0).pt(14.0).pb(13.0);
+    let mut body = col().px(16.0).pt(15.0).pb(12.0);
     // Header: glyph tile, title, queue badge, folder chip.
     let mut header = row()
         .items_center()
@@ -10743,9 +10743,9 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .radius(5.0)
             .fill(t.wash(0.06))
             .border(1.0, t.wash(0.10))
-            .child(label(keys, 11.0, 500.0, t.dim(0.62)))
+            .child(label(keys, 11.0, 500.0, t.dim(0.50)))
     };
-    let hint = |text: &str| label(text, 12.0, 400.0, t.dim(0.45));
+    let hint = |text: &str| label(text, 12.0, 400.0, t.dim(0.36));
     body = body.child(
         row()
             .mt(8.0)
@@ -10778,7 +10778,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                     .on_press(|s: &mut State| {
                         s.settings.patch("request_cancel", "turn");
                     })
-                    .child(label("Cancel turn", 12.0, 500.0, t.dim(0.62)))
+                    .child(label("Cancel turn", 12.0, 500.0, t.dim(0.50)))
                     .child(kbd("esc")),
             ),
     );
@@ -12212,7 +12212,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
             row()
                 .h(48.0)
                 .items_center()
-                .pl(16.0)
+                .pl(17.0)
                 .pr(10.0)
                 .gap(8.0)
                 .child(label("Schedules", 15.0, 600.0, t.text).grow(1.0))
@@ -12231,7 +12231,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                                     .new_schedule_editor(&project, default_agent, None);
                             }
                         })
-                        .child(icon(&PLUS, 16.0).color(t.pack(0x0067_B0EC))),
+                        .child(icon(&CAL_LINES, 16.0).color(t.dim(0.75))),
                 ),
         );
     let mut rows = col().grow(1.0).min_h(0.0);
@@ -12245,7 +12245,8 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                     .h(44.0)
                     .items_center()
                     .gap(9.0)
-                    .px(8.0)
+                    .pl(9.0)
+                    .pr(40.0)
                     .radius(7.0)
                     .hover(t.wash(0.04))
                     .fill(if st.open_schedule == Some(i) {
@@ -12265,7 +12266,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         col()
                             .grow(1.0)
                             .shrink()
-                            .gap(1.0)
+                            .gap(2.0)
                             .child(
                                 label(
                                     &sched.name,
@@ -12327,7 +12328,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                 })
                 .items_center()
                 .gap(9.0)
-                .pl(8.0)
+                .pl(9.0)
                 .pr(2.0)
                 .radius(7.0)
                 .hover(t.wash(0.04))
@@ -12338,6 +12339,11 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         .gap(1.0)
                         .child(label(name, 13.0, 400.0, t.text).truncate())
                         .child(label(blurb, 12.0, 400.0, t.dim(0.45)).truncate()),
+                )
+                .child(
+                    el().size(28.0, 28.0)
+                        .center()
+                        .child(icon(&X_CLOSE, 12.0).color(t.dim(0.62))),
                 ),
         );
     }
@@ -12391,7 +12397,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                 )
                 .child(label(name, 13.0, 600.0, t.text).wrap())
                 .child(label(blurb, 12.0, 400.0, t.dim(0.62)).wrap())
-                .child(label(timing, 12.0, 400.0, t.dim(0.45)).truncate()),
+                .child(label(timing, 12.0, 400.0, t.dim(0.53)).truncate()),
         );
     }
     if st.schedule_editor.is_some() {
