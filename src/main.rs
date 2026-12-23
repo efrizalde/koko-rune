@@ -50,8 +50,8 @@ mod terminal;
 mod transcript;
 
 use rune::{
-    AppSpec, ClipboardContent, Color, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx, auto_grow,
-    col, el, icon, row, text, text_input,
+    App, AppSpec, ClipboardContent, Color, Cx, El, FontSmoothing, Icon, ScrollSpec, TextEdit,
+    TextStyle, Tx, auto_grow, col, el, icon, row, text, text_input,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -3960,7 +3960,11 @@ fn main() {
             }
         }
     };
-    rune::run(AppSpec::<State> {
+    // Hinted (docs/text-aa.md): light autohint + whole-pixel
+    // pens, the crisp grayscale AA v1's refs show; Rune's
+    // default WindfoilChromium (unhinted design outline,
+    // quarter-pixel pens) reads lighter/greyer at 12-14px.
+    App::new(AppSpec::<State> {
         scenes: &[
             ("sidebar-selected", |s: &mut State| {
                 s.mode = Mode::Light;
@@ -4173,7 +4177,9 @@ fn main() {
         ],
         families: ("Geist", "Geist Mono"),
         ..AppSpec::new("Koko Rune", (1280.0, 820.0), State::default, view)
-    });
+    })
+    .font_smoothing(FontSmoothing::Hinted)
+    .run();
 }
 
 #[cfg(test)]
