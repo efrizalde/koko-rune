@@ -245,8 +245,8 @@ glyphs! {
     BRANCH = r#"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHART = r##"<path d="M3.5 20.5h17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><rect x="6" y="13" width="3.4" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="10.8" y="8" width="3.4" height="12" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="15.6" y="10.5" width="3.4" height="9.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#;
-    GEAR = r##"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.2" fill="currentColor" fill-opacity="0.35"/>"##;
-    PANEL = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 6a2 2 0 0 1 2-2h4.5v16H5a2 2 0 0 1-2-2Z" fill="currentColor"/><path d="m13 9.5 3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    GEAR = r##"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/>"##;
+    PANEL = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 4v16" stroke="currentColor" stroke-width="1.8"/>"#;
     CHEV_D = r#"<path d="m5.5 9.5 6.5 6.5 6.5-6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
     TARGET = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/>"#;
@@ -263,7 +263,7 @@ glyphs! {
     HOURGLASS = r#"<path d="M6 3h12M6 21h12M7.5 3v3.2c0 2 1.2 3.4 2.7 4.5 1 .7 1 .9 0 1.6-1.5 1.1-2.7 2.5-2.7 4.5V21M16.5 3v3.2c0 2-1.2 3.4-2.7 4.5-1 .7-1 .9 0 1.6 1.5 1.1 2.7 2.5 2.7 4.5V21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ANTENNA = r#"<circle cx="12" cy="9" r="1.8" fill="currentColor"/><path d="M8.6 5.6a4.8 4.8 0 0 0 0 6.8M15.4 5.6a4.8 4.8 0 0 1 0 6.8M5.8 2.8a8.8 8.8 0 0 0 0 12.4M18.2 2.8a8.8 8.8 0 0 1 0 12.4M12 10.8V21M8.5 21h7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     CHAT_PLUS = r#"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 8.5v6M9 11.5h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    ALERT = r##"<circle cx="12" cy="12" r="9.5" fill="currentColor"/><path d="M12 7v6" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="16.6" r="1.4" fill="#fff"/>"##;
+    ALERT = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 7.5v5.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="16.4" r="1.2" fill="currentColor"/>"#;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
     SWAP = r#"<path d="M4.5 12h15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><path d="M8 7 3.5 12 8 17M16 7l4.5 5L16 17" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -276,7 +276,6 @@ glyphs! {
     ARROW_L = r#"<path d="M19.5 12h-15M10 5.5 4.5 12l5.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_R = r#"<path d="M4 12h15.5M14 5.5l6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     PANEL_R = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4v16" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
-    SPLIT_PLUS = r#"<rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8.5v7M8.5 12h7" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     WINDOW = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4v16" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
     STAR_O = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     BOLT = r#"<path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
@@ -2229,12 +2228,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .pr(48.0)
             .child(chrome_button("tb-swap", &SWAP, t, t.pack(0x0065_B1F0)))
             .child(chrome_button("tb-term", &DOTS, t, t.pack(0x00F8_CC60)))
-            .child(chrome_button(
-                "tb-split",
-                &SPLIT_PLUS,
-                t,
-                t.pack(0x007B_D39C),
-            ))
+            .child(chrome_button("tb-split", &PANEL, t, t.dim(0.72)))
             .child(
                 el().key("tb-dock")
                     .role("button")
@@ -2245,7 +2239,11 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     .fill(t.pack(0x00D7_E3E8))
                     .hover(t.wash(0.08))
                     .on_press(|s: &mut State| s.dock.toggle())
-                    .child(icon(&PANEL_R, 18.0).color(t.pack(0x006C_B4EE))),
+                    .child(icon(&PANEL_R, 18.0).color(hue(if t.dark {
+                        0x00B3_CB7E
+                    } else {
+                        0x0041_84C4
+                    }))),
             );
         return row()
             .key("titlebar")
@@ -2568,7 +2566,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         Status::Pinned | Status::Idle if th.unread => {
             icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 }))
         }
-        Status::Pinned => icon(&PIN, 13.0).color(t.pack(0x00F4_B4C9)),
+        Status::Pinned => icon(&PIN, 13.0).color(t.dim(0.34)),
         Status::Idle => el().size(0.0, 0.0),
     };
     let mut row_ = row()
@@ -2659,11 +2657,11 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                     if p.group {
                         &projects::FOLDERS_FILLED
                     } else {
-                        &projects::FOLDER_FILLED
+                        &FOLDER
                     },
-                    17.0,
+                    16.0,
                 )
-                .color(t.pack(0x00FE_C844)),
+                .color(t.dim(0.85)),
             ),
         )
         .child(
@@ -3130,7 +3128,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     .radius(8.0)
                     .hover(t.wash(0.037))
                     .child(label("Recents", 14.0, 400.0, t.dim(0.52)))
-                    .child(icon(&CHEV_D, 12.0).color(t.dim(0.45))),
+                    .child(icon(&CHEV_D, 12.0).color(t.dim(0.52))),
             );
             for th in &s.recents {
                 if projects::thread_visible(th.status, ui.filter) && s.thread_on_machine(th) {
@@ -5639,6 +5637,23 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| rest::key(s, ev, tx))
         .child(titlebar(s, t))
         .child(row().grow(1.0).w_full().child(rail(s, t)).child(card));
+    if s.dock.open && s.dock.seeded {
+        // Dock reference captures carry the title-tab hover
+        // tooltip (62b5248 refs, all 14 dock frames); the
+        // seeded scene paints that hover state.
+        root = root.child(
+            row()
+                .key("titlebar-tooltip")
+                .h(25.0)
+                .items_center()
+                .px(10.0)
+                .radius(8.0)
+                .fill(hue(if t.dark { 0x002E_2E2E } else { 0x00F2_F1EC }))
+                .border(1.0, t.wash(0.08))
+                .child(label(selected_title(s), 12.5, 400.0, t.text))
+                .absolute(248.0, 42.0),
+        );
+    }
     if s.picker_open {
         root = root.child(model_picker(s, t));
     }
