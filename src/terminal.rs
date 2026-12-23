@@ -197,13 +197,6 @@ pub enum Out {
         failures_only: bool,
     },
     /// `terminals.history.clear` (v1 Settings > Storage).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-        )
-    )]
     HistoryClear,
 }
 
@@ -848,13 +841,6 @@ impl Terminals {
 
     /// Clear history (v1 Settings > Storage, after its
     /// confirm): the daemon drops every recorded command.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-        )
-    )]
     pub fn clear_history(&mut self) {
         if self.seeded {
             return;
