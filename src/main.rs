@@ -6683,10 +6683,14 @@ fn main() {
             }
         }
     };
-    // Hinted (docs/text-aa.md): light autohint + whole-pixel
-    // pens, the crisp grayscale AA v1's refs show; Rune's
-    // default WindfoilChromium (unhinted design outline,
-    // quarter-pixel pens) reads lighter/greyer at 12-14px.
+    // HintedRgb (docs/text-aa.md): GPUI's Linux text as v1's
+    // refs show it — light autohint, quarter-pixel pens,
+    // filtered LCD (±0.3px subpixel centres), GPUI
+    // gamma/contrast. LCD masks gate on dual-source blending
+    // state only the GPU renderer notes; note it up front so
+    // headless snaps engage LCD deterministically (a GPU
+    // without dual-source re-notes false at device init).
+    rune::text::note_dual_source(true);
     App::new(AppSpec::<State> {
         scenes: &[
             ("sidebar-selected", |s: &mut State| {
@@ -6957,7 +6961,7 @@ fn main() {
         families: ("Geist", "Geist Mono"),
         ..AppSpec::new("Koko Rune", (1280.0, 820.0), State::default, view)
     })
-    .font_smoothing(FontSmoothing::Hinted)
+    .font_smoothing(FontSmoothing::HintedRgb)
     // Right-click edit menu (v1 948c8db): native on
     // macOS/Windows; platforms without a native popup menu
     // (Linux) deliver the request here for the in-window
