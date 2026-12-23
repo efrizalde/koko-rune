@@ -2488,7 +2488,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .w_full()
             .items_center()
             .gap(4.0)
-            .pl(2.0 + depth * 8.0)
+            .pl(8.0 + depth * 8.0)
             .pr(4.0)
             .radius(8.0)
             .fill(t.wash(0.037))
@@ -2558,7 +2558,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .w_full()
         .items_center()
         .gap(4.0)
-        .pl(2.0 + depth * 8.0)
+        .pl(8.0 + depth * 8.0)
         .pr(if th.status == Status::Idle && !th.unread {
             14.0
         } else {
