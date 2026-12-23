@@ -95,6 +95,8 @@ pub struct ProjectRow {
     pub id: String,
     /// Display name.
     pub name: String,
+    /// Project folder (`path`); empty for free chat.
+    pub path: String,
     /// Machines with a checkout of this project, for the
     /// sidebar machine filter (v1 `machinesOfProject`):
     /// `None` = free chat (always shown), `Some([])` = none
@@ -489,6 +491,14 @@ pub enum Event {
         /// Raw daemon result, or its error line.
         result: Result<Value, String>,
     },
+    /// A lane-C feature call settled (`crate::features`:
+    /// aside/goal/usage/migrate); `call` echoes the request.
+    Feature {
+        /// The call that settled.
+        call: Box<crate::features::Call>,
+        /// Raw daemon result, or its error line.
+        result: Result<Value, String>,
+    },
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -557,6 +567,8 @@ pub enum Command {
     Palette(Box<PaletteCall>),
     /// Run one settings-pane call (`crate::settings::Call`).
     SettingsCall(Box<crate::settings::Call>),
+    /// Run one lane-C feature call (`crate::features::Call`).
+    Feature(Box<crate::features::Call>),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -1127,6 +1139,7 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                     },
                     id: str_field(row, "id").to_owned(),
                     name: str_field(row, "name").to_owned(),
+                    path: str_field(row, "path").to_owned(),
                 })
                 .collect()
         })
@@ -1564,6 +1577,10 @@ struct Client<'a> {
     /// it connection-lost (settle rolls back, space dialog
     /// unbusies with the error named).
     palette_in_flight: Option<PaletteCall>,
+    /// A lane-C feature call is out; session end settles it
+    /// connection-lost (aside card / goal editor / usage
+    /// page / migrate dialog unbusy with the error named).
+    feature_in_flight: Option<crate::features::Call>,
     next_id: i64,
     events: &'a Sender<Event>,
     commands: &'a Receiver<Command>,
@@ -2139,6 +2156,7 @@ impl Client<'_> {
                 let result = self.call_rpc(method, params)?;
                 self.post(Event::SettingsCall { call, result })
             }
+            Command::Feature(call) => self.run_feature(*call),
             // Handled in poll_command; never queued.
             Command::Reconnect | Command::OpenThread(_) => Ok(()),
         }
@@ -2168,6 +2186,71 @@ impl Client<'_> {
             self.lists_dirty = true;
         }
         self.post(Event::Palette {
+            call: Box::new(call),
+            result,
+        })
+    }
+
+    /// Runs one lane-C feature call, settling into
+    /// [`Event::Feature`]. Migrate is two calls sequenced
+    /// here (v1 migrateThread): `threads.create` seeded in
+    /// the target project, then `threads.archive` the
+    /// original when asked; a refused archive rides back as
+    /// `archive_error` on the Ok result (the new thread
+    /// runs either way, named, never buried). RPC errors
+    /// settle named; transport loss settles connection-lost
+    /// via `feature_in_flight`.
+    fn run_feature(&mut self, call: crate::features::Call) -> Result<(), End> {
+        use crate::features::Call;
+        self.feature_in_flight = Some(call.clone());
+        let answered = match &call {
+            Call::Migrate {
+                thread_id, archive, ..
+            } => {
+                let created = self.call_rpc("threads.create", call.migrate_create_params());
+                match created {
+                    Ok(Ok(value)) => {
+                        let new_id = str_field(&value, "id").to_owned();
+                        if new_id.is_empty() {
+                            Ok(Err("threads.create answered without a thread id".to_owned()))
+                        } else {
+                            self.lists_dirty = true;
+                            let mut result = json!({ "thread_id": new_id });
+                            if *archive {
+                                let archived = self
+                                    .call_rpc("threads.archive", json!({ "thread_id": thread_id }));
+                                match archived {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(reason)) => {
+                                        if let Some(obj) = result.as_object_mut() {
+                                            obj.insert("archive_error".into(), json!(reason));
+                                        }
+                                    }
+                                    Err(end) => {
+                                        self.feature_in_flight = None;
+                                        return Err(end);
+                                    }
+                                }
+                            }
+                            Ok(Ok(result))
+                        }
+                    }
+                    other => other,
+                }
+            }
+            _ => {
+                let (method, params) = call.rpc();
+                self.call_rpc(method, params)
+            }
+        };
+        self.feature_in_flight = None;
+        let result = answered?;
+        if matches!(call, Call::GoalSet { .. } | Call::GoalClear { .. }) && result.is_ok() {
+            // The goal reaches the agent on the next turn;
+            // lists/transcript repaint from the goal event.
+            self.transcript_dirty = true;
+        }
+        self.post(Event::Feature {
             call: Box::new(call),
             result,
         })
@@ -2859,6 +2942,7 @@ fn session(
         machines_in_flight: None,
         project_in_flight: None,
         palette_in_flight: None,
+        feature_in_flight: None,
         next_id: 1,
         events,
         commands,
@@ -2947,6 +3031,16 @@ fn session(
             events,
             waker,
             Event::Palette {
+                call: Box::new(call),
+                result: Err("connection lost \u{2014} the change may not have applied".to_owned()),
+            },
+        );
+    }
+    if let Some(call) = client.feature_in_flight.take() {
+        let _ = emit(
+            events,
+            waker,
+            Event::Feature {
                 call: Box::new(call),
                 result: Err("connection lost \u{2014} the change may not have applied".to_owned()),
             },
@@ -5431,6 +5525,155 @@ mod tests {
             ["sp0", "sp1"],
             "position order"
         );
+        drop(handle);
+        server.join().unwrap();
+    }
+
+    /// Lane-C feature calls against a fake daemon: aside,
+    /// goal set, usage summary, and migrate's create+archive
+    /// sequence carry v1 method/params and settle named.
+    #[test]
+    fn feature_calls_against_fake_daemon() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            loop {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    return;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let params = &req["params"];
+                let result = match req["method"].as_str().unwrap() {
+                    "daemon.info" => json!({"protocol_version": 1, "hostname": "fake"}),
+                    "projects.list" => json!({"projects": []}),
+                    "threads.list" => json!({"threads": [], "head_seq": 0}),
+                    "events.subscribe" => json!({"subscription_id": "s1", "head_seq": 0}),
+                    "providers.list" => json!({"providers": []}),
+                    "settings.get" => json!({}),
+                    "schedules.list" => json!({"schedules": []}),
+                    "tasks.items.list" => json!({"tasks": []}),
+                    "network.status" => json!({"enabled": false, "members": [
+                        {"machine_id": "m-self", "name": "fake", "is_self": true,
+                         "status": "online"}]}),
+                    "threads.aside" => {
+                        assert_eq!(params, &json!({"thread_id": "t1", "question": "why?"}));
+                        json!({"answer": "because", "through_seq": 7, "running": true})
+                    }
+                    "threads.goal.set" => {
+                        assert_eq!(params["expected_revision"], json!(2));
+                        json!({"text": "ship", "paused": false, "revision": 3,
+                               "updated_at": "2026-12-23T00:00:00Z"})
+                    }
+                    "usage.summary" => {
+                        assert_eq!(params["group_by"], json!("provider"));
+                        assert_eq!(params["pooled"], json!(true));
+                        json!({"rows": [], "total": {"key": "", "turns": 0,
+                                "usage": {}, "cost_usd": 0.0}})
+                    }
+                    "threads.create" => {
+                        assert_eq!(params["project_id"], json!("p2"));
+                        assert_eq!(params["message"]["parts"][0]["text"], json!("seed text"));
+                        json!({"id": "t2"})
+                    }
+                    "threads.archive" => {
+                        assert_eq!(params, &json!({"thread_id": "t1"}));
+                        json!({"archived_child_thread_ids": []})
+                    }
+                    other => {
+                        assert_eq!(other, "<known method>", "unexpected method");
+                        json!(null)
+                    }
+                };
+                let frame = json!({"id": id, "result": result}).to_string();
+                ws.send(Message::Text(frame.into())).unwrap();
+            }
+        });
+        let waker: rune::Waker = Arc::new(|| {});
+        let handle = start_at(
+            waker,
+            Some(Endpoint {
+                ws_url: format!("ws://{addr}/ws"),
+                token: "test-token".to_owned(),
+            }),
+        );
+        let next = |handle: &Handle| {
+            handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+        };
+        loop {
+            if matches!(next(&handle), Event::Machines { .. }) {
+                break;
+            }
+        }
+        let run = |handle: &Handle, call: crate::features::Call| {
+            handle
+                .commands
+                .send(Command::Feature(Box::new(call)))
+                .unwrap();
+            loop {
+                match next(handle) {
+                    Event::Feature { result, .. } => return result,
+                    Event::Lists(_) => {}
+                    other => unreachable!("expected feature settle, got {other:?}"),
+                }
+            }
+        };
+        let aside = run(
+            &handle,
+            crate::features::Call::Aside {
+                card: 1,
+                thread_id: "t1".into(),
+                question: "why?".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(aside["answer"], json!("because"));
+        let goal = run(
+            &handle,
+            crate::features::Call::GoalSet {
+                thread_id: "t1".into(),
+                text: "ship".into(),
+                paused: None,
+                expected_revision: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(goal["revision"], json!(3));
+        run(
+            &handle,
+            crate::features::Call::Usage {
+                period: 2,
+                group: 0,
+                since: Some("2026-11-23T00:00:00Z".into()),
+            },
+        )
+        .unwrap();
+        let migrated = run(
+            &handle,
+            crate::features::Call::Migrate {
+                thread_id: "t1".into(),
+                project_id: "p2".into(),
+                provider_kind: "claude-code".into(),
+                provider_instance: "default".into(),
+                model: None,
+                effort: None,
+                permission_mode: "ask".into(),
+                title: "Fix it".into(),
+                seed: "seed text".into(),
+                archive: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(migrated["thread_id"], json!("t2"));
+        assert!(migrated.get("archive_error").is_none());
         drop(handle);
         server.join().unwrap();
     }

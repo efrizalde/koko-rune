@@ -1026,8 +1026,17 @@ pub struct Settings {
     pub composer_style: usize,
     // Notifications
     pub notifications: bool,
+    /// `notifications_needs_you_only` (#1480): skip
+    /// finished turns, approvals/questions/failures alert.
+    pub notifications_needs_you_only: bool,
     pub badge_count: bool,
     pub terminal_notifications: bool,
+    /// Local pull-follow prefs (quiet hours + per-event
+    /// switches + auto-follow, #1466); device-local file,
+    /// loaded live in setup, defaults in seeded scenes.
+    pub notify: crate::features::NotifyPrefs,
+    /// Last notify-prefs save failure, named in the pane.
+    pub notify_error: Option<String>,
     // Agents
     pub auto_update_harnesses: bool,
     pub check_harness_versions: bool,
@@ -1182,8 +1191,11 @@ impl Default for Settings {
             autosave: false,
             composer_style: 0,
             notifications: false,
+            notifications_needs_you_only: false,
             badge_count: true,
             terminal_notifications: true,
+            notify: crate::features::NotifyPrefs::default(),
+            notify_error: None,
             auto_update_harnesses: false,
             check_harness_versions: true,
             ask_deadlines: true,
@@ -1280,6 +1292,12 @@ impl Settings {
         }
         if let Some(v) = get_bool("notifications") {
             self.notifications = v;
+        }
+        if let Some(v) = get_bool("notifications_needs_you_only") {
+            self.notifications_needs_you_only = v;
+        }
+        if let Some(v) = get_bool("terminal_notifications") {
+            self.terminal_notifications = v;
         }
         if let Some(v) = get_bool("auto_update_harnesses") {
             self.auto_update_harnesses = v;
@@ -2075,6 +2093,8 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
         | "generate_titles"
         | "tell_agents_about_koko"
         | "notifications"
+        | "notifications_needs_you_only"
+        | "terminal_notifications"
         | "auto_update_harnesses" => {
             obj.insert(key.to_owned(), boolean(value));
         }
@@ -2513,6 +2533,7 @@ fn value_of(st: &Settings, key: &str) -> bool {
         "typeset_math" => st.typeset_math,
         "autosave" => st.autosave,
         "notifications" => st.notifications,
+        "notifications_needs_you_only" => st.notifications_needs_you_only,
         "badge_count" => st.badge_count,
         "terminal_notifications" => st.terminal_notifications,
         "auto_update_harnesses" => st.auto_update_harnesses,
@@ -2558,6 +2579,7 @@ fn apply_toggle(st: &mut Settings, key: &str) {
         "typeset_math" => flip(&mut st.typeset_math),
         "autosave" => flip(&mut st.autosave),
         "notifications" => flip(&mut st.notifications),
+        "notifications_needs_you_only" => flip(&mut st.notifications_needs_you_only),
         "badge_count" => flip(&mut st.badge_count),
         "terminal_notifications" => flip(&mut st.terminal_notifications),
         "auto_update_harnesses" => flip(&mut st.auto_update_harnesses),
@@ -3241,6 +3263,99 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
 
 fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
+    // Pull requests (#1466): local prefs, saved on every
+    // change; a failed save names itself under the section.
+    let quiet = st.notify.quiet;
+    let mut pull_rows = vec![
+        setting_row(
+            "Follow new pull requests",
+            "Pull requests opened from a thread are followed.",
+            switch(
+                "settings-auto-follow-pulls",
+                st.notify.auto_follow.into(),
+                t,
+                |s: &mut State| {
+                    s.settings.notify.auto_follow = !s.settings.notify.auto_follow;
+                    save_notify(&mut s.settings);
+                },
+            ),
+            t,
+        ),
+        setting_row(
+            "Quiet hours",
+            if quiet.enabled && quiet.start == quiet.end {
+                "Pick different start and end hours."
+            } else {
+                "Followed pull request notices wait until quiet hours end."
+            },
+            switch(
+                "settings-pull-quiet-hours",
+                quiet.enabled.into(),
+                t,
+                |s: &mut State| {
+                    s.settings.notify.quiet.enabled = !s.settings.notify.quiet.enabled;
+                    save_notify(&mut s.settings);
+                },
+            ),
+            t,
+        ),
+    ];
+    if quiet.enabled {
+        pull_rows.push(setting_row(
+            "Quiet from",
+            "",
+            select(
+                "settings-pull-quiet-from",
+                &format!("{:02}:00", quiet.start),
+                t,
+                |s: &mut State| {
+                    let q = &mut s.settings.notify.quiet;
+                    q.start = (q.start + 1) % 24;
+                    save_notify(&mut s.settings);
+                },
+            ),
+            t,
+        ));
+        pull_rows.push(setting_row(
+            "Quiet until",
+            "",
+            select(
+                "settings-pull-quiet-until",
+                &format!("{:02}:00", quiet.end),
+                t,
+                |s: &mut State| {
+                    let q = &mut s.settings.notify.quiet;
+                    q.end = (q.end + 1) % 24;
+                    save_notify(&mut s.settings);
+                },
+            ),
+            t,
+        ));
+    }
+    for (i, (kind, title)) in crate::features::FOLLOW_KINDS.iter().enumerate() {
+        pull_rows.push(setting_row(
+            title,
+            "",
+            switch(
+                &format!("settings-pull-notice-{kind}"),
+                st.notify.events[i].into(),
+                t,
+                move |s: &mut State| {
+                    s.settings.notify.events[i] = !s.settings.notify.events[i];
+                    save_notify(&mut s.settings);
+                },
+            ),
+            t,
+        ));
+    }
+    if let Some(error) = &st.notify_error {
+        pull_rows.push(setting_row(
+            "",
+            &format!("Couldn't save notification preferences. {error}"),
+            el().size(0.0, 0.0),
+            t,
+        ));
+    }
     vec![
         section(
             "Agent activity",
@@ -3249,6 +3364,13 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
                     "Show agent notifications",
                     "When work finishes, fails, or needs your input.",
                     "notifications",
+                    st,
+                    t,
+                ),
+                switch_row(
+                    "Only when a thread needs you",
+                    "Skip finished turns. Approvals, questions, and failures still alert.",
+                    "notifications_needs_you_only",
                     st,
                     t,
                 ),
@@ -3273,6 +3395,7 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
             )],
             t,
         ),
+        section("Pull requests", pull_rows, t),
         section(
             "System notifications",
             vec![setting_row(
@@ -3291,6 +3414,12 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
             t,
         ),
     ]
+}
+
+/// Persists local notify prefs; failure is named in the
+/// pane, never silently dropped.
+fn save_notify(st: &mut Settings) {
+    st.notify_error = st.notify.save().err();
 }
 
 fn keyboard_pane(_s: &State, t: Tokens) -> Vec<El> {

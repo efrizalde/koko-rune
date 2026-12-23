@@ -192,7 +192,7 @@ static MAIL: Icon = glyph(
     "mark-unread",
     r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
-static FLAG: Icon = glyph(
+pub(crate) static FLAG: Icon = glyph(
     "attention",
     r#"<path d="M5.5 21V4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M5.5 4.5c4-2.2 7 2 12.5 0v8c-5.5 2-8.5-2.2-12.5 0Z" fill="currentColor"/>"#,
 );
@@ -207,6 +207,7 @@ pub enum Page {
     #[default]
     Home,
     Tasks,
+    Usage,
 }
 
 /// Palette status tab (v1 `PALETTE_STATUS_TABS`).

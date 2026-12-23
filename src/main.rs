@@ -41,6 +41,7 @@ mod bundle;
 mod daemon;
 mod dock;
 mod dock_rpc;
+mod features;
 mod file_icons;
 mod machines_rpc;
 mod projects;
@@ -341,6 +342,8 @@ struct Project {
     /// Daemon project id; empty for seed rows.
     id: String,
     name: String,
+    /// Project folder; empty for seed/free-chat rows.
+    path: String,
     threads: Vec<Thread>,
     archived: bool,
     /// Disclosure state (v1 project card collapse).
@@ -646,6 +649,64 @@ fn current_thread_id(s: &State) -> String {
 }
 
 fn send(s: &mut State) {
+    // Slash commands first (v1): `/btw` asks a side question
+    // that never reaches the agent or transcript; `/goal`
+    // edits/sets the thread's persistent goal. Neither is a
+    // message send.
+    if let Some(question) = features::parse_aside(&s.draft.text) {
+        let thread_id = current_thread_id(s);
+        if thread_id.is_empty() {
+            s.send_error =
+                Some("Open a thread first — /btw asks about its conversation.".to_owned());
+            return;
+        }
+        if question.is_empty() {
+            s.send_error = Some("Type a question after /btw.".to_owned());
+            return;
+        }
+        s.features.ask_aside(&thread_id, question);
+        s.draft = TextEdit::default();
+        s.send_error = None;
+        return;
+    }
+    if let Some(command) = features::parse_goal_command(&s.draft.text) {
+        let thread_id = current_thread_id(s);
+        if thread_id.is_empty() {
+            s.send_error = Some("Open a thread first — a goal belongs to a thread.".to_owned());
+            return;
+        }
+        match command {
+            features::GoalCommand::Edit => open_goal_editor(s, &thread_id, None),
+            features::GoalCommand::Set(text) => {
+                if text.chars().count() > features::MAX_GOAL_CHARS {
+                    s.send_error = Some(format!(
+                        "Goal is {} characters; the limit is {}. Shorten it to save.",
+                        text.chars().count(),
+                        features::MAX_GOAL_CHARS
+                    ));
+                    return;
+                }
+                if s.features.goal_thread == thread_id && s.features.goal_loaded {
+                    // Revision known: save directly (v1
+                    // slash-goal), busy until the settle.
+                    s.features.goal_busy = true;
+                    s.features.outbox.push(features::Call::GoalSet {
+                        thread_id,
+                        text,
+                        paused: None,
+                        expected_revision: s.features.goal.as_ref().map_or(0, |g| g.revision),
+                    });
+                } else {
+                    // Revision unknown: the editor loads it
+                    // first, seeded with the typed goal.
+                    open_goal_editor(s, &thread_id, Some(text));
+                }
+            }
+        }
+        s.draft = TextEdit::default();
+        s.send_error = None;
+        return;
+    }
     if !can_send(s) {
         return;
     }
@@ -715,6 +776,77 @@ fn send(s: &mut State) {
     s.send_error = None;
     s.send_text = s.draft.text.trim().to_owned();
     s.send_keys = s.attachments.iter().map(|a| a.key).collect();
+}
+
+/// Opens the goal editor for a thread (v1 GoalDialog):
+/// seeded from the folded goal when known, else
+/// `threads.goal.get` loads it (save waits for the load).
+fn open_goal_editor(s: &mut State, thread_id: &str, seed: Option<String>) {
+    let f = &mut s.features;
+    f.goal_open = true;
+    f.goal_error = None;
+    f.goal_busy = false;
+    if f.goal_thread == thread_id && f.goal_loaded {
+        f.goal_draft = TextEdit::new(
+            seed.as_deref()
+                .unwrap_or_else(|| f.goal.as_ref().map_or("", |g| g.text.as_str())),
+        );
+    } else {
+        f.goal_loaded = false;
+        f.goal_draft = TextEdit::new(seed.as_deref().unwrap_or(""));
+        f.outbox.push(features::Call::GoalGet {
+            thread_id: thread_id.to_owned(),
+        });
+    }
+}
+
+/// Opens a shareable prompt link (v1 openPromptLink):
+/// prefill a new-thread draft, never send; the named
+/// project/provider/model are honoured when they exist
+/// here, permission/branch/worktree never change.
+fn open_prompt_link(s: &mut State, link: features::PromptLink) {
+    let mut notice = None;
+    if let Some(repo) = &link.repo {
+        let wanted = repo.to_lowercase();
+        let found = s
+            .projects
+            .iter()
+            .any(|p| p.id.to_lowercase() == wanted || p.name.to_lowercase() == wanted);
+        if !found {
+            notice = Some(format!(
+                "Project {repo} is not added here. Draft opened without it."
+            ));
+        }
+    }
+    if let Some(provider) = &link.provider
+        && let Some(i) = AGENT_KINDS.iter().position(|k| k == provider)
+    {
+        s.agent = i;
+        if let Some(model) = &link.model {
+            s.model_id = Some(model.clone());
+            s.model = Some(model.clone());
+        }
+    }
+    s.record_nav();
+    s.settings.open = false;
+    s.settings.schedules_open = false;
+    s.rest.page = rest::Page::Home;
+    s.new_chat = true;
+    let text = match &link.pull_request {
+        Some(pr) => format!("{}\n\nPull request: {pr}", link.text),
+        None => link.text.clone(),
+    };
+    s.draft = TextEdit::new(&text);
+    if link.removed_invisible > 0 {
+        notice = Some(format!(
+            "Removed {} invisible character{} from the shared prompt.",
+            link.removed_invisible,
+            if link.removed_invisible == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(notice) = notice {
+        s.rest.notice = Some(notice);
+    }
 }
 
 /// Attachment chip state: uploading until `POST /assets`
@@ -865,6 +997,12 @@ const LARGE_PASTE_BYTES: usize = 32 * 1024;
 /// field with `on_input_paste`, incl. Windows CF_HDROP /
 /// DIB-to-PNG), so no upstream blocker.
 fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
+    // A pasted prompt link opens as a prefilled draft
+    // (never sent), like following the link itself.
+    if let Some(link) = features::parse_prompt_link(content.text()) {
+        open_prompt_link(s, link);
+        return true;
+    }
     if !content.files().is_empty() {
         attach_paths(s, content.files());
         return true;
@@ -1151,6 +1289,9 @@ struct State {
     settings: settings::Settings,
     /// R4 rest surfaces (src/rest.rs).
     rest: rest::Rest,
+    /// Lane-C features (src/features.rs): /btw cards, goal,
+    /// usage page, migrate dialog.
+    features: features::Features,
 }
 
 impl Default for State {
@@ -1163,6 +1304,7 @@ impl Default for State {
                 .map(|p| Project {
                     id: String::new(),
                     name: p.name.to_owned(),
+                    path: String::new(),
                     threads: p.threads.iter().map(Thread::from).collect(),
                     archived: p.archived,
                     collapsed: false,
@@ -1217,6 +1359,7 @@ impl Default for State {
             projects_ui: projects::Ui::default(),
             settings: settings::Settings::default(),
             rest: rest::Rest::default(),
+            features: features::Features::default(),
         }
     }
 }
@@ -1664,6 +1807,11 @@ impl State {
                 }
                 self.settings.apply_call(&call, result);
             }
+            daemon::Event::Feature { call, result } => {
+                if let Some(notice) = self.features.apply(&call, result) {
+                    self.rest.notice = Some(notice);
+                }
+            }
             daemon::Event::UploadSettled { key, result } => {
                 if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
                     att.state = match result {
@@ -1743,6 +1891,7 @@ impl State {
             .map(|p| Project {
                 id: p.id.clone(),
                 name: p.name.clone(),
+                path: p.path.clone(),
                 threads: lists
                     .threads
                     .iter()
@@ -2142,6 +2291,7 @@ fn rail(s: &State, t: Tokens) -> El {
             0 => !s.settings.open && !s.settings.schedules_open && s.rest.page == rest::Page::Home,
             2 => s.rest.page == rest::Page::Tasks && !s.settings.open,
             3 => s.settings.schedules_open,
+            5 => s.rest.page == rest::Page::Usage && !s.settings.open,
             _ => false,
         };
         let mut dest = el()
@@ -2176,6 +2326,13 @@ fn rail(s: &State, t: Tokens) -> El {
                 s.record_nav();
                 s.settings.open = false;
                 s.settings.schedules_open = true;
+            }),
+            5 => dest.on_press(|s: &mut State| {
+                s.record_nav();
+                s.settings.open = false;
+                s.settings.schedules_open = false;
+                s.rest.page = rest::Page::Usage;
+                s.features.usage_requested = false;
             }),
             _ => dest,
         };
@@ -3435,6 +3592,74 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         icon(&CHEV_D, 11.0).color(t.pack(0x006C_B4EE))
     }));
     let mut composer_col = col().key("composer").w_full();
+    // /btw cards above the composer (v1 AsideStack): this
+    // thread's side questions, oldest first, dismissible.
+    let tid = current_thread_id(s);
+    for aside in s.features.asides_of(&tid) {
+        let card_id = aside.id;
+        let mut card = col()
+            .key(format!("aside-{card_id}"))
+            .gap(4.0)
+            .padding(12.0)
+            .mb(8.0)
+            .radius(12.0)
+            .fill(t.composer)
+            .border(1.0, t.wash(0.08))
+            .child(
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(label("/btw", 12.0, 600.0, t.dim(0.55)))
+                    .child(
+                        label(&aside.question, 13.5, 500.0, t.text)
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        el().key(format!("aside-close-{card_id}"))
+                            .role("button")
+                            .label("Dismiss side question")
+                            .size(22.0, 22.0)
+                            .radius(6.0)
+                            .center()
+                            .hover(t.wash(0.06))
+                            .on_press(move |s: &mut State| {
+                                s.features.asides.retain(|a| a.id != card_id);
+                            })
+                            .child(label("×", 14.0, 400.0, t.dim(0.62))),
+                    ),
+            );
+        card = match &aside.state {
+            features::AsideState::Asking => card.child(label("Asking…", 13.5, 400.0, t.dim(0.62))),
+            features::AsideState::Answered { answer, running } => {
+                let mut card = card.child(
+                    label(answer, 14.0, 400.0, t.dim(0.95))
+                        .font(font(14.0, 400.0).lh(20.0))
+                        .wrap(),
+                );
+                if *running {
+                    card = card.child(label(
+                        "Answered from the conversation so far; the turn is still running.",
+                        12.0,
+                        400.0,
+                        t.dim(0.55),
+                    ));
+                }
+                card
+            }
+            features::AsideState::Failed(reason) => card.child(
+                label(
+                    &format!("Couldn't answer that. {reason}"),
+                    13.5,
+                    400.0,
+                    t.red,
+                )
+                .wrap(),
+            ),
+        };
+        composer_col = composer_col.child(card);
+    }
     if let Some(error) = &s.send_error {
         composer_col = composer_col.child(
             label(error, 12.5, 400.0, t.red)
@@ -3454,6 +3679,91 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 el().size(0.0, 0.0)
             } else {
                 icon(&CHAT, 15.0).color(t.dim(0.62))
+            })
+            .child(if s.new_chat {
+                el().size(0.0, 0.0)
+            } else {
+                // Goal chip (v1 header chip): flag + goal
+                // text when set, press opens the editor.
+                let goal_text = if s.features.goal_thread == current_thread_id(s) {
+                    s.features.goal.as_ref().map(|g| {
+                        if g.paused {
+                            format!("Goal paused: {}", g.text)
+                        } else {
+                            format!("Goal: {}", g.text)
+                        }
+                    })
+                } else {
+                    None
+                };
+                row()
+                    .key("goal-chip")
+                    .role("button")
+                    .label(goal_text.clone().unwrap_or_else(|| "Set a goal".to_owned()))
+                    .h(26.0)
+                    .items_center()
+                    .gap(5.0)
+                    .px(6.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.05))
+                    .on_press(|s: &mut State| {
+                        let tid = current_thread_id(s);
+                        if !tid.is_empty() {
+                            open_goal_editor(s, &tid, None);
+                        }
+                    })
+                    .child(icon(&crate::rest::FLAG, 15.0).color(t.pack(0x00FC_A3C1)))
+                    .child(match goal_text {
+                        Some(text) if !narrow => label(&text, 12.5, 400.0, t.dim(0.75))
+                            .shrink()
+                            .truncate()
+                            .w(220.0),
+                        _ => el().size(0.0, 0.0),
+                    })
+            })
+            .child(if s.new_chat || narrow {
+                el().size(0.0, 0.0)
+            } else {
+                row()
+                    .key("migrate-open")
+                    .role("button")
+                    .label("Migrate to project…")
+                    .h(26.0)
+                    .items_center()
+                    .px(6.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.05))
+                    .on_press(|s: &mut State| {
+                        s.features.migrate_open = true;
+                        s.features.migrate_error = None;
+                        s.features.migrate_query = TextEdit::default();
+                    })
+                    .child(label("Migrate…", 12.5, 400.0, t.dim(0.75)))
+            })
+            .child(if s.draft.text.trim().is_empty() || narrow {
+                el().size(0.0, 0.0)
+            } else {
+                // Shareable prompt link for the current draft
+                // (v1 promptLinkHref): copy, never send.
+                row()
+                    .key("copy-prompt-link")
+                    .role("button")
+                    .label("Copy prompt link")
+                    .h(26.0)
+                    .items_center()
+                    .px(6.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.05))
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        let href = features::prompt_link_href(&s.draft.text, None);
+                        tx.copy_then(href, |s: &mut State, result, _| {
+                            s.rest.notice = Some(match result {
+                                Ok(()) => "Copied prompt link".to_owned(),
+                                Err(err) => format!("Copy failed: {err}"),
+                            });
+                        });
+                    })
+                    .child(label("Copy prompt link", 12.5, 400.0, t.dim(0.75)))
             })
             .child(icon(&KEYBOARD, 16.0).color(t.dim(0.55)))
             .child(el().grow(1.0))
@@ -4097,6 +4407,716 @@ fn notice_pill(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Dialog button emphasis (v1 kit Button variants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogButton {
+    /// Filled primary action.
+    Primary,
+    /// Secondary wash action.
+    Secondary,
+}
+
+/// Small dialog button (v1 kit Button sm).
+fn dialog_button(
+    key: &str,
+    text: &str,
+    kind: DialogButton,
+    enabled: settings::On,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let primary = kind == DialogButton::Primary;
+    let enabled = enabled == settings::On::Yes;
+    let mut button = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(30.0)
+        .items_center()
+        .px(12.0)
+        .radius(8.0)
+        .fill(if primary && enabled {
+            t.text
+        } else if enabled {
+            t.wash(if t.dark { 0.075 } else { 0.05 })
+        } else {
+            t.wash(0.035)
+        })
+        .child(label(
+            text,
+            13.0,
+            500.0,
+            if primary && enabled {
+                t.content
+            } else if enabled {
+                t.text
+            } else {
+                t.dim(0.45)
+            },
+        ));
+    if enabled {
+        button = button.hover(t.wash(0.09)).on_press(on_press);
+    }
+    button
+}
+
+/// Thread-goal editor (v1 dialogs/Goal): one editor, save
+/// never sends a message; clear/pause/resume beside save.
+fn goal_overlay(s: &State, t: Tokens) -> Option<El> {
+    let f = &s.features;
+    if !f.goal_open {
+        return None;
+    }
+    let draft = f.goal_draft.text.trim().to_owned();
+    let chars = draft.chars().count();
+    let over = chars > features::MAX_GOAL_CHARS;
+    let dirty = f.goal_loaded && draft != f.goal.as_ref().map_or("", |g| g.text.as_str());
+    let can_save = f.goal_loaded && !f.goal_busy && !over && !draft.is_empty() && dirty;
+    let mut body = col()
+        .key("goal-dialog")
+        .w(440.0)
+        .gap(12.0)
+        .padding(20.0)
+        .radius(14.0)
+        .fill(t.content)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+        .child(label(
+            if f.goal.is_some() {
+                "Thread goal"
+            } else {
+                "Set a goal"
+            },
+            15.0,
+            600.0,
+            t.text,
+        ))
+        .child(
+            label(
+                if f.goal.as_ref().is_some_and(|g| g.paused) {
+                    "Paused: stored, but not sent to the agent until you resume it."
+                } else {
+                    "Sent to the agent with every turn until you pause or clear it. Saving sends nothing now."
+                },
+                13.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .font(font(13.0, 400.0).lh(18.0))
+            .wrap(),
+        )
+        .child(
+            auto_grow(
+                text_input(&f.goal_draft, font(14.0, 400.0).lh(19.6))
+                    .key("goal-input")
+                    .label("Thread goal")
+                    .color(t.text)
+                    .placeholder("What this thread exists to achieve…", t.dim(0.36))
+                    .on_edit(|s: &mut State| &mut s.features.goal_draft),
+                2,
+                6,
+            )
+            .padding(10.0)
+            .radius(10.0)
+            .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+            .border(1.0, if over { t.red } else { t.wash(0.10) }),
+        )
+        .child(
+            row()
+                .items_center()
+                .child(label(
+                    &if over {
+                        format!(
+                            "{chars} of {} characters. Shorten it to save.",
+                            features::MAX_GOAL_CHARS
+                        )
+                    } else if chars > 0 {
+                        format!("About {} tokens each turn", chars.div_ceil(4))
+                    } else {
+                        String::new()
+                    },
+                    12.0,
+                    400.0,
+                    if over { t.red } else { t.dim(0.55) },
+                ))
+                .child(el().grow(1.0))
+                .child(label(
+                    &if chars > 0 {
+                        format!("{chars} / {}", features::MAX_GOAL_CHARS)
+                    } else {
+                        String::new()
+                    },
+                    12.0,
+                    400.0,
+                    t.dim(0.55),
+                )),
+        );
+    if !f.goal_loaded {
+        body = body.child(label("Loading the current goal…", 13.0, 400.0, t.dim(0.62)));
+    }
+    if let Some(error) = &f.goal_error {
+        body = body.child(label(error, 13.0, 400.0, t.red).wrap());
+    }
+    let mut actions = row().items_center().gap(6.0);
+    if f.goal.is_some() {
+        actions = actions.child(dialog_button(
+            "goal-clear",
+            "Clear",
+            DialogButton::Secondary,
+            (!f.goal_busy).into(),
+            t,
+            |s: &mut State| {
+                let revision = s.features.goal.as_ref().map_or(0, |g| g.revision);
+                s.features.goal_busy = true;
+                s.features.outbox.push(features::Call::GoalClear {
+                    thread_id: s.features.goal_thread.clone(),
+                    expected_revision: revision,
+                });
+            },
+        ));
+    }
+    actions = actions.child(el().grow(1.0)).child(dialog_button(
+        "goal-cancel",
+        "Cancel",
+        DialogButton::Secondary,
+        (!f.goal_busy).into(),
+        t,
+        |s: &mut State| s.features.goal_open = false,
+    ));
+    if let Some(goal) = &f.goal
+        && !dirty
+    {
+        let paused = goal.paused;
+        actions = actions.child(dialog_button(
+            "goal-pause",
+            if paused { "Resume" } else { "Pause" },
+            DialogButton::Secondary,
+            (!f.goal_busy).into(),
+            t,
+            move |s: &mut State| {
+                let (text, revision) = s
+                    .features
+                    .goal
+                    .as_ref()
+                    .map_or_else(|| (String::new(), 0), |g| (g.text.clone(), g.revision));
+                s.features.goal_busy = true;
+                s.features.outbox.push(features::Call::GoalSet {
+                    thread_id: s.features.goal_thread.clone(),
+                    text,
+                    paused: Some(!paused),
+                    expected_revision: revision,
+                });
+            },
+        ));
+    }
+    actions = actions.child(dialog_button(
+        "goal-save",
+        if f.goal_busy {
+            "Saving…"
+        } else {
+            "Save goal"
+        },
+        DialogButton::Primary,
+        can_save.into(),
+        t,
+        |s: &mut State| {
+            let text = s.features.goal_draft.text.trim().to_owned();
+            let revision = s.features.goal.as_ref().map_or(0, |g| g.revision);
+            s.features.goal_busy = true;
+            s.features.outbox.push(features::Call::GoalSet {
+                thread_id: s.features.goal_thread.clone(),
+                text,
+                paused: None,
+                expected_revision: revision,
+            });
+        },
+    ));
+    body = body.child(actions);
+    Some(
+        col()
+            .key("goal-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(body)
+            .absolute(0.0, 0.0),
+    )
+}
+
+/// Migrate-to-project dialog (v1 nav/Migrate): searchable
+/// same-machine project picker, archive ticked by default,
+/// picking a row starts it (no confirm button).
+fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
+    let f = &s.features;
+    if !f.migrate_open {
+        return None;
+    }
+    let thread_id = current_thread_id(s);
+    // Source project = the one holding the selected thread.
+    let source = s.projects.iter().find(|p| {
+        p.threads
+            .iter()
+            .any(|th| th.id == thread_id && !th.id.is_empty())
+    });
+    let query = f.migrate_query.text.trim().to_lowercase();
+    let choices: Vec<&Project> = s
+        .projects
+        .iter()
+        .filter(|p| {
+            !p.id.is_empty()
+                && p.id != daemon::FREE_CHAT_PROJECT_ID
+                && Some(p.id.as_str()) != source.map(|src| src.id.as_str())
+                && (query.is_empty()
+                    || p.name.to_lowercase().contains(&query)
+                    || p.path.to_lowercase().contains(&query))
+        })
+        .collect();
+    let mut body = col()
+        .key("migrate-dialog")
+        .w(448.0)
+        .gap(8.0)
+        .padding(20.0)
+        .radius(14.0)
+        .fill(t.content)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+        .child(
+            row()
+                .items_center()
+                .child(label("Migrate to project", 15.0, 600.0, t.text).grow(1.0))
+                .child(
+                    el().key("migrate-close")
+                        .role("button")
+                        .label("Close")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| s.features.migrate_open = false)
+                        .child(label("×", 16.0, 400.0, t.dim(0.62))),
+                ),
+        )
+        .child(
+            label(
+                "Starts a new thread in the project you pick, on the same agent. It gets the conversation so far and is told the folder changed.",
+                13.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .font(font(13.0, 400.0).lh(18.0))
+            .wrap(),
+        )
+        .child(
+            row()
+                .key("migrate-archive")
+                .role("checkbox")
+                .label("Archive the original thread")
+                .a11y_selected(f.migrate_archive)
+                .items_center()
+                .gap(8.0)
+                .pl(10.0)
+                .py(4.0)
+                .hover(t.wash(0.04))
+                .on_press(|s: &mut State| {
+                    s.features.migrate_archive = !s.features.migrate_archive;
+                })
+                .child(
+                    el().size(16.0, 16.0)
+                        .radius(4.0)
+                        .center()
+                        .border(1.0, t.wash(0.25))
+                        .fill(if f.migrate_archive {
+                            t.text
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .child(if f.migrate_archive {
+                            label("✓", 11.0, 600.0, t.content)
+                        } else {
+                            el().size(0.0, 0.0)
+                        }),
+                )
+                .child(label("Archive the original thread", 13.0, 400.0, t.text)),
+        )
+        .child(
+            text_input(&f.migrate_query, font(14.0, 400.0))
+                .key("migrate-input")
+                .label("Search projects")
+                .color(t.text)
+                .placeholder("Project name or folder", t.dim(0.36))
+                .on_edit(|s: &mut State| &mut s.features.migrate_query)
+                .padding(10.0)
+                .radius(10.0)
+                .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+                .border(1.0, t.wash(0.10)),
+        );
+    if thread_id.is_empty() {
+        body = body.child(label(
+            "This thread is no longer listed.",
+            13.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    } else if choices.is_empty() {
+        body = body.child(
+            label(
+                if query.is_empty() {
+                    "No other project on this machine. Add the right folder as a project first."
+                } else {
+                    "No project matches."
+                },
+                13.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .wrap(),
+        );
+    }
+    for project in choices {
+        let project_id = project.id.clone();
+        let busy = f.migrate_busy.as_deref() == Some(project.id.as_str());
+        body = body.child(
+            row()
+                .key(format!("migrate-{}", project.id))
+                .role("button")
+                .label(project.name.clone())
+                .items_center()
+                .gap(10.0)
+                .px(10.0)
+                .py(6.0)
+                .radius(10.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    if s.features.migrate_busy.is_some() {
+                        return;
+                    }
+                    let thread_id = current_thread_id(s);
+                    let Some(target) = s.projects.iter().find(|p| p.id == project_id).cloned()
+                    else {
+                        return;
+                    };
+                    let source = s
+                        .projects
+                        .iter()
+                        .find(|p| {
+                            p.threads
+                                .iter()
+                                .any(|th| th.id == thread_id && !th.id.is_empty())
+                        })
+                        .cloned();
+                    let seed = features::migration_seed(
+                        source.as_ref().map(|p| p.name.as_str()),
+                        source.as_ref().map_or("", |p| p.path.as_str()),
+                        &target.name,
+                        &target.path,
+                        &features::transcript_text(&s.transcript),
+                    );
+                    let title = s
+                        .thread_at(s.selected)
+                        .map_or_else(String::new, |th| th.title.clone());
+                    s.features.migrate_busy = Some(project_id.clone());
+                    s.features.migrate_error = None;
+                    s.features.outbox.push(features::Call::Migrate {
+                        thread_id,
+                        project_id: project_id.clone(),
+                        provider_kind: agent_kind(s, s.agent).to_owned(),
+                        provider_instance: s
+                            .instance
+                            .clone()
+                            .unwrap_or_else(|| agent_instance(s, s.agent)),
+                        model: s.model_id.clone(),
+                        effort: s.effort.clone(),
+                        permission_mode: PERMISSION_WIRE[s.permission].to_owned(),
+                        title,
+                        seed,
+                        archive: s.features.migrate_archive,
+                    });
+                })
+                .child(icon(&FOLDER, 16.0).color(t.dim(0.62)))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .child(label(&project.name, 14.0, 400.0, t.text).truncate())
+                        .child(
+                            label(
+                                &features::migration_path_label(&project.path),
+                                13.0,
+                                400.0,
+                                t.dim(0.62),
+                            )
+                            .truncate(),
+                        ),
+                )
+                .child(if busy {
+                    label("Migrating…", 12.5, 400.0, t.dim(0.62))
+                } else {
+                    el().size(0.0, 0.0)
+                }),
+        );
+    }
+    if let Some(error) = &f.migrate_error {
+        body = body.child(label(error, 13.0, 400.0, t.red).wrap());
+    }
+    Some(
+        col()
+            .key("migrate-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(body)
+            .absolute(0.0, 0.0),
+    )
+}
+
+/// Usage page (v1 usage/UsagePage, summary tab): period +
+/// group pickers over live `usage.summary`, totals, rows
+/// with turns/input/output/cached/tokens/cost and cache
+/// savings. Limits tab is owed (named, not faked).
+fn usage_view(s: &State, t: Tokens) -> El {
+    let f = &s.features;
+    let mut toolbar = row()
+        .key("usage-toolbar")
+        .items_center()
+        .gap(8.0)
+        .child(label("Usage", 20.0, 600.0, t.text).grow(1.0));
+    for (i, (name, _)) in features::USAGE_PERIODS.iter().enumerate() {
+        let active = i == f.usage_period;
+        toolbar = toolbar.child(
+            row()
+                .key(format!("usage-period-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .a11y_selected(active)
+                .h(28.0)
+                .items_center()
+                .px(10.0)
+                .radius(8.0)
+                .fill(if active {
+                    t.wash(0.105)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.features.usage_period = i;
+                    s.features.usage_requested = false;
+                })
+                .child(label(name, 13.0, 500.0, t.text)),
+        );
+    }
+    toolbar = toolbar.child(dialog_button(
+        "usage-refresh",
+        if f.usage_loading {
+            "Loading…"
+        } else {
+            "Refresh"
+        },
+        DialogButton::Secondary,
+        (!f.usage_loading).into(),
+        t,
+        |s: &mut State| s.features.usage_requested = false,
+    ));
+    let mut groups = row().key("usage-group").items_center().gap(4.0);
+    for (i, (_, name)) in features::USAGE_GROUPS.iter().enumerate() {
+        let active = i == f.usage_group;
+        groups = groups.child(
+            row()
+                .key(format!("usage-group-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .a11y_selected(active)
+                .h(26.0)
+                .items_center()
+                .px(10.0)
+                .radius(7.0)
+                .fill(if active {
+                    t.wash(0.105)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.features.usage_group = i;
+                    s.features.usage_requested = false;
+                })
+                .child(label(name, 13.0, 500.0, t.text)),
+        );
+    }
+    let mut body = col()
+        .key("page-usage")
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .px(40.0)
+        .pt(26.0)
+        .pb(40.0)
+        .gap(16.0)
+        .fill(t.content)
+        .corners([12.0, 12.0, 12.0, 12.0])
+        .border(0.6, t.card_edge)
+        .child(toolbar)
+        .child(groups);
+    if s.conn != daemon::Conn::Connected {
+        body = body.child(label(
+            "Not connected to kokod — usage loads when the daemon answers.",
+            14.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    if let Some(error) = &f.usage_error {
+        body = body.child(label(error, 13.5, 400.0, t.red).wrap());
+        if f.usage.is_some() {
+            body = body.child(label(
+                "Showing the last loaded totals.",
+                13.0,
+                400.0,
+                t.dim(0.62),
+            ));
+        }
+    }
+    match &f.usage {
+        None => {
+            if f.usage_loading || s.conn == daemon::Conn::Connected {
+                body = body
+                    .child(label("Loading usage…", 13.0, 400.0, t.dim(0.62)).key("usage-loading"));
+            }
+        }
+        Some(summary) => {
+            let total = &summary.total;
+            if total.turns == 0 && summary.rows.is_empty() {
+                body = body.child(label(
+                    if f.usage_period == features::USAGE_PERIODS.len() - 1 {
+                        "No usage recorded yet"
+                    } else {
+                        "No activity in this period"
+                    },
+                    15.0,
+                    500.0,
+                    t.text,
+                ));
+            } else {
+                let mut stats = row().key("usage-total").gap(28.0);
+                for (name, value) in [
+                    ("Cost", features::format_usd(total.cost_usd)),
+                    ("Turns", total.turns.to_string()),
+                    (
+                        "Tokens",
+                        features::format_tokens(total.input + total.output + total.cached),
+                    ),
+                    ("Input", features::format_tokens(total.input)),
+                    ("Output", features::format_tokens(total.output)),
+                    ("Cached", features::format_tokens(total.cached)),
+                ] {
+                    stats = stats.child(
+                        col()
+                            .gap(2.0)
+                            .child(label(&value, 22.0, 600.0, t.text))
+                            .child(label(name, 12.0, 400.0, t.dim(0.62))),
+                    );
+                }
+                if let Some(saved) = total.cache_saved_usd.filter(|v| *v > 0.0) {
+                    stats = stats.child(
+                        col()
+                            .gap(2.0)
+                            .child(label(&features::format_usd(saved), 22.0, 600.0, t.text))
+                            .child(label("Cache savings", 12.0, 400.0, t.dim(0.62))),
+                    );
+                }
+                body = body.child(stats);
+                if summary.unreadable_turns > 0 {
+                    body = body.child(label(
+                        &format!(
+                            "{} turn{} couldn't be read; totals may be low.",
+                            summary.unreadable_turns,
+                            if summary.unreadable_turns == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        ),
+                        12.0,
+                        400.0,
+                        t.dim(0.62),
+                    ));
+                }
+                // Header + rows (v1 COLUMNS).
+                let header = row()
+                    .key("usage-columns")
+                    .items_center()
+                    .gap(12.0)
+                    .pb(6.0)
+                    .child(label("", 12.0, 600.0, t.dim(0.55)).grow(1.0));
+                let mut header = header;
+                for name in ["Turns", "Input", "Output", "Cached", "Tokens", "Cost"] {
+                    header = header.child(label(name, 12.0, 600.0, t.dim(0.55)).w(76.0));
+                }
+                let mut table = col().key("usage-rows").gap(2.0).child(header);
+                for usage_row in &summary.rows {
+                    let mut line = row()
+                        .key(format!("usage-row-{}", usage_row.key))
+                        .items_center()
+                        .gap(12.0)
+                        .py(7.0)
+                        .px(8.0)
+                        .radius(8.0)
+                        .hover(t.wash(0.04))
+                        .child(
+                            label(
+                                if usage_row.key.is_empty() {
+                                    "—"
+                                } else {
+                                    &usage_row.key
+                                },
+                                14.0,
+                                500.0,
+                                t.text,
+                            )
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                        );
+                    for value in [
+                        usage_row.turns.to_string(),
+                        features::format_tokens(usage_row.input),
+                        features::format_tokens(usage_row.output),
+                        features::format_tokens(usage_row.cached),
+                        features::format_tokens(
+                            usage_row.input + usage_row.output + usage_row.cached,
+                        ),
+                        format!(
+                            "{}{}",
+                            features::format_usd(usage_row.cost_usd),
+                            if usage_row.estimated { " est." } else { "" }
+                        ),
+                    ] {
+                        line = line.child(label(&value, 13.5, 400.0, t.dim(0.9)).w(76.0));
+                    }
+                    table = table.child(line);
+                    if let Some(saved) = usage_row.cache_saved_usd.filter(|v| *v > 0.0) {
+                        table = table.child(
+                            label(
+                                &format!("Cache saved {}", features::format_usd(saved)),
+                                12.0,
+                                400.0,
+                                t.dim(0.55),
+                            )
+                            .pl(8.0),
+                        );
+                    }
+                }
+                body = body.child(table.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+            }
+        }
+    }
+    body
+}
+
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = Tokens::of(s.mode);
     let mut card = row()
@@ -4111,6 +5131,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         card = card.child(settings::schedules_view(s, t));
     } else if s.rest.page == rest::Page::Tasks {
         card = card.child(rest::tasks_view(s, t));
+    } else if s.rest.page == rest::Page::Usage {
+        card = card.child(usage_view(s, t));
     } else {
         card = card.child(sidebar(s, t)).child(content(s, t));
         if s.rest.panes.len() == 2 {
@@ -4146,6 +5168,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(overlay) = settings::overlay(s, t) {
         root = root.child(overlay);
     }
+    if let Some(overlay) = goal_overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = migrate_overlay(s, t) {
+        root = root.child(overlay);
+    }
     if let Some(notice) = notice_pill(s, t) {
         root = root.child(notice);
     }
@@ -4160,6 +5188,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 fn setup(s: &mut State, waker: rune::Waker) {
     if rune::is_headless() || s.client.is_some() {
         return;
+    }
+    // Local notification prefs (quiet hours etc.) load
+    // live only; seeded scenes keep the defaults.
+    s.settings.notify = features::NotifyPrefs::load();
+    if let Some(href) = PENDING_PROMPT_LINK.get()
+        && let Some(link) = features::parse_prompt_link(href)
+    {
+        open_prompt_link(s, link);
     }
     s.client = Some(daemon::start(waker));
 }
@@ -4404,6 +5440,76 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         if s.settings.doc.is_some() {
             s.settings.base_doc = s.settings.doc.clone();
+        }
+    }
+    // Lane-C features: the open thread's goal loads once
+    // per thread (chip + editor seed), the usage page
+    // fetches on entry/selection change, and queued calls
+    // drain. Offline settles named, never faked.
+    if s.conn == daemon::Conn::Connected {
+        let tid = current_thread_id(s);
+        if !tid.is_empty()
+            && s.features.goal_thread != tid
+            && !s
+                .features
+                .outbox
+                .iter()
+                .any(|c| matches!(c, features::Call::GoalGet { thread_id } if *thread_id == tid))
+        {
+            s.features.goal_thread.clone_from(&tid);
+            s.features.goal = None;
+            s.features.goal_loaded = false;
+            s.features
+                .outbox
+                .push(features::Call::GoalGet { thread_id: tid });
+        }
+        if s.rest.page == rest::Page::Usage && !s.features.usage_requested {
+            s.features.usage_requested = true;
+            s.features.usage_loading = true;
+            let days = features::USAGE_PERIODS[s
+                .features
+                .usage_period
+                .min(features::USAGE_PERIODS.len() - 1)]
+            .1;
+            s.features.outbox.push(features::Call::Usage {
+                period: s.features.usage_period,
+                group: s.features.usage_group,
+                since: days.map(|d| features::since_rfc3339(daemon::now_unix(), d)),
+            });
+        }
+    }
+    if !s.features.outbox.is_empty() {
+        let outbox = std::mem::take(&mut s.features.outbox);
+        for call in outbox {
+            if s.conn != daemon::Conn::Connected {
+                if let Some(notice) = s.features.apply(
+                    &call,
+                    Err("Not connected to kokod — change not sent.".to_owned()),
+                ) {
+                    s.rest.notice = Some(notice);
+                }
+                changed = true;
+                continue;
+            }
+            let sent = s.client.as_ref().is_some_and(|client| {
+                client
+                    .commands
+                    .send(daemon::Command::Feature(Box::new(call.clone())))
+                    .is_ok()
+            });
+            if !sent {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                if let Some(notice) = s
+                    .features
+                    .apply(&call, Err("daemon client stopped".to_owned()))
+                {
+                    s.rest.notice = Some(notice);
+                }
+                changed = true;
+            }
         }
     }
     // Machines calls queued by the page/dialog. Offline
@@ -4940,8 +6046,15 @@ fn seed_requests(s: &mut State, mode: Mode) {
     s.settings.requests_open = true;
 }
 
+/// Prompt link handed to the process (`koko://prompt?…`
+/// deep link / argv), applied once in `setup`.
+static PENDING_PROMPT_LINK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(link) = args.iter().find(|a| a.starts_with("koko://prompt")) {
+        let _ = PENDING_PROMPT_LINK.set(link.clone());
+    }
     if args.iter().any(|a| a == "--check-bundle") {
         std::process::exit(bundle::check_bundle());
     }
@@ -5404,6 +6517,100 @@ mod tests {
     }
 
     #[test]
+    fn lane_c_slash_commands_and_prompt_links() {
+        let mut s = State {
+            conn: daemon::Conn::Connected,
+            open_thread: "t1".to_owned(),
+            ..State::default()
+        };
+        // /btw queues an aside card + call, never a send.
+        s.draft = TextEdit::new("/btw why is it slow?");
+        send(&mut s);
+        assert!(s.draft.text.is_empty());
+        assert_eq!(s.features.asides_of("t1").len(), 1);
+        assert!(matches!(
+            s.features.outbox.last(),
+            Some(features::Call::Aside { question, .. }) if question == "why is it slow?"
+        ));
+        assert!(!s.send_busy, "aside is not a message send");
+        // Bare /btw names itself and keeps the draft.
+        s.draft = TextEdit::new("/btw");
+        send(&mut s);
+        assert_eq!(s.draft.text, "/btw");
+        assert!(s.send_error.is_some());
+        // /goal with a known revision saves directly.
+        s.features.goal_thread = "t1".to_owned();
+        s.features.goal_loaded = true;
+        s.features.goal = Some(features::Goal {
+            text: "old".to_owned(),
+            paused: false,
+            revision: 4,
+        });
+        s.draft = TextEdit::new("/goal ship the port");
+        send(&mut s);
+        assert!(matches!(
+            s.features.outbox.last(),
+            Some(features::Call::GoalSet { text, expected_revision: 4, .. })
+                if text == "ship the port"
+        ));
+        // Bare /goal opens the editor seeded with the goal.
+        s.draft = TextEdit::new("/goal");
+        send(&mut s);
+        assert!(s.features.goal_open);
+        assert_eq!(s.features.goal_draft.text, "old");
+        // A pasted prompt link prefills a new-chat draft,
+        // never sends, and strips invisible characters.
+        let href = features::prompt_link_href("fix \u{200b}it", None);
+        assert!(paste_into_composer(&mut s, &ClipboardContent::new(href)));
+        assert!(s.new_chat);
+        assert_eq!(s.draft.text, "fix it");
+        assert!(!s.send_busy);
+        // Usage + migrate + pair surfaces paint their keys.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        state.rest.page = rest::Page::Usage;
+        state.features.usage = features::parse_usage(&serde_json::json!({
+            "rows": [{ "key": "claude-code", "turns": 3,
+                       "usage": { "input_tokens": 1000, "output_tokens": 500 },
+                       "cost_usd": 1.5 }],
+            "total": { "key": "", "turns": 3,
+                       "usage": { "input_tokens": 1000, "output_tokens": 500 },
+                       "cost_usd": 1.5 },
+        }));
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("page-usage").is_some(), "usage page paints");
+        assert!(rt.find("usage-row-claude-code").is_some());
+        // Dialog surfaces paint from a preset state (first
+        // frame), like the seeded picker scene.
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            open_thread: "t1".to_owned(),
+            ..State::default()
+        };
+        state.features.migrate_open = true;
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("migrate-dialog").is_some(), "migrate dialog paints");
+        assert!(rt.find("migrate-archive").is_some());
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        state.settings.open_pair();
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("pair-dialog-scrim").is_some(), "pair dialog paints");
+        assert!(rt.find("pairing-create").is_some());
+    }
+
+    #[test]
     fn composer_picker_and_permission_interactions() {
         let env = Env {
             system_dark: false,
@@ -5656,6 +6863,7 @@ mod tests {
             projects: vec![daemon::ProjectRow {
                 id: "p1".to_owned(),
                 name: "Live".to_owned(),
+                path: "/repos/live".to_owned(),
                 checkout_machines: Some(vec!["m-studio".to_owned()]),
             }],
             threads: vec![
