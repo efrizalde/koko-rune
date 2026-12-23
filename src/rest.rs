@@ -2720,8 +2720,8 @@ fn palette(s: &State, t: Tokens) -> El {
         PaletteTab::Archived => 1,
         PaletteTab::All => 2,
     };
-    // Highlight outline: v1 brand accent, muted in dark.
-    let brand = hue(if t.dark { 0x00A1_B17F } else { 0x0052_6D28 });
+    // Highlight outline: v1 brand accent; dark is Koko lime.
+    let brand = if t.dark { t.accent() } else { hue(0x0052_6D28) };
     let mut list = col().key("palette-list").px(8.0);
     if items.is_empty() {
         // Archived rows still loading for this query read
@@ -3690,9 +3690,10 @@ pub fn open_add_machine(s: &mut State) {
     s.rest.dialog = Some(Dialog::AddMachine);
 }
 
-/// Blue pill (v1 machines card actions): tinted fill, blue
-/// 13/600 label, 24 tall. Fill/text measured off the
-/// b482d8f machines refs, light and dark.
+/// Accent pill (v1 machines card actions): tinted fill,
+/// accent 13/600 label, 24 tall. Light measured off the
+/// b482d8f machines refs; dark is lime ink on a 16% lime
+/// tint over the card (#1583).
 fn blue_pill(
     key: &str,
     text: &str,
@@ -3700,11 +3701,7 @@ fn blue_pill(
     t: Tokens,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let ink = if t.dark {
-        hue(0x0065_B6F4)
-    } else {
-        hue(0x0001_60BD)
-    };
+    let ink = t.accent_fg();
     let mut pill = row()
         .key(key.to_owned())
         .role("button")
@@ -3715,7 +3712,7 @@ fn blue_pill(
         .px(10.0)
         .radius(7.0)
         .fill(if t.dark {
-            hue(0x0024_384B)
+            hue(0x003D_4232)
         } else {
             hue(0x00D1_DCE1)
         })

@@ -8,7 +8,7 @@ use super::{
     Candidate, Create, Filter, Menu, Sheet, View, derive_name, selection_helper, submit_create,
     submit_sheet, toggle_candidate,
 };
-use crate::{CHECK, MARK, SEARCH, State, Tokens, font, glyph, hue, label};
+use crate::{CHECK, MARK, SEARCH, State, Tokens, font, glyph, label};
 
 static BRANCH: Icon = glyph(
     "branch",
@@ -17,11 +17,7 @@ static BRANCH: Icon = glyph(
 
 /// v1 kit accent (recorded in dock.rs): checkbox fill.
 fn accent(t: Tokens) -> Color {
-    if t.dark {
-        hue(0x0033_86D6)
-    } else {
-        hue(0x0001_69CC)
-    }
+    t.accent()
 }
 
 static ACTIVITY: Icon = glyph(
@@ -408,7 +404,7 @@ enum Check {
 }
 
 /// v1 Checkbox: 16px, radius 5; off is a 1.5px ink ring,
-/// on is the accent with a white tick.
+/// on is the accent with an on-accent tick (dark on lime).
 fn checkbox(check: Check, t: Tokens) -> El {
     let checked = check == Check::On;
     let ring = t.dim(if check == Check::Disabled { 0.18 } else { 0.35 });
@@ -422,7 +418,7 @@ fn checkbox(check: Check, t: Tokens) -> El {
         })
         .border(1.5, if checked { Color::TRANSPARENT } else { ring })
         .child(if checked {
-            icon(&CHECK, 11.0).color(Color::WHITE)
+            icon(&CHECK, 11.0).color(t.on_accent())
         } else {
             el().size(11.0, 11.0)
         })

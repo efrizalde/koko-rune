@@ -125,9 +125,41 @@ impl Tokens {
                 code_bg: Color::srgb(0x001B_1B1A),
                 popover: Color::srgb(0x002E_2E2E),
                 popover_field: Color::srgb(0x0034_3433),
-                rail_selected: Color::srgb(0x002F_4356),
+                rail_selected: Color::srgb(0x0049_4E3E),
                 card: Color::srgb(0x0020_201F),
             },
+        }
+    }
+
+    /// Interaction accent (#1583): light blue, dark Koko
+    /// lime `#D8F795`. Solid fills, toggles, selection,
+    /// focus and caret handles paint this; dark tints use
+    /// it at 16% (was 24% blue).
+    pub(crate) fn accent(self) -> Color {
+        if self.dark {
+            Color::srgb(0x00D8_F795)
+        } else {
+            Color::srgb(0x0001_69CC)
+        }
+    }
+
+    /// Accent as foreground ink on a tint/surface: light
+    /// deep blue, dark lime (already pale on dark).
+    pub(crate) fn accent_fg(self) -> Color {
+        if self.dark {
+            Color::srgb(0x00D8_F795)
+        } else {
+            Color::srgb(0x0001_60BD)
+        }
+    }
+
+    /// Glyph ink on a solid accent fill: white on light
+    /// blue, dark on solid lime (#1583).
+    pub(crate) fn on_accent(self) -> Color {
+        if self.dark {
+            Color::srgb(0x0015_1515)
+        } else {
+            Color::WHITE
         }
     }
 
@@ -154,7 +186,8 @@ impl Tokens {
                 0x0065_B1F0 => 0x0046_93D4,
                 0x0083_BEEE => 0x003B_76A7,
                 0x00B0_CDE0 => 0x0034_5068,
-                0x00D7_E3E8 => 0x002F_4356,
+                // Selection fill twin: lime tint, not pack blue.
+                0x00D7_E3E8 => 0x0049_4E3E,
                 0x00FE_8FB7 => 0x00F9_8AB2,
                 0x00F8_9EBD => 0x00D3_7999,
                 0x00F8_9FBE => 0x00CD_7595,
@@ -2956,7 +2989,15 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 },
                 t.dim(0.36),
             )
-            .caret(t.text, hue(0x003B_82F6).alpha(0.28))
+            .caret(
+                t.text,
+                // Selection: dark lime, light blue unchanged.
+                if t.dark {
+                    t.accent().alpha(0.28)
+                } else {
+                    hue(0x003B_82F6).alpha(0.28)
+                },
+            )
             .on_edit(|s: &mut State| &mut s.draft)
             .on_input_paste(|s: &mut State, content, _| paste_into_composer(s, content))
             .on_submit(|s: &mut State, _: &mut Tx| send(s)),
@@ -3191,7 +3232,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     name,
                     13.0,
                     500.0,
-                    if selected {
+                    if selected && t.dark {
+                        t.accent_fg()
+                    } else if selected {
                         hue(0x002B_6CB0)
                     } else {
                         t.dim(0.52)
@@ -4720,6 +4763,20 @@ mod tests {
         // Full-strength pack hues (settings/dock) never dim.
         assert_eq!(dark.pack(0x004B_A8F5), hue(0x004B_A8F5));
         assert_eq!(dark.pack(0x00FF_C740), hue(0x00FF_C740));
+    }
+
+    #[test]
+    fn dark_accent_is_lime_light_stays_blue() {
+        let light = Tokens::of(Mode::Light);
+        let dark = Tokens::of(Mode::Dark);
+        assert_eq!(dark.accent(), hue(0x00D8_F795));
+        assert_eq!(dark.accent_fg(), hue(0x00D8_F795));
+        assert_eq!(dark.on_accent(), hue(0x0015_1515));
+        assert_eq!(light.accent(), hue(0x0001_69CC));
+        assert_eq!(light.accent_fg(), hue(0x0001_60BD));
+        assert_eq!(light.on_accent(), Color::WHITE);
+        assert_eq!(dark.rail_selected, hue(0x0049_4E3E));
+        assert_eq!(light.rail_selected, hue(0x00D7_E3E8));
     }
 
     #[test]
