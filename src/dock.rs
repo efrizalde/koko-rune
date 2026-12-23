@@ -3231,14 +3231,17 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
 fn filter_key(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.trim().chars().flat_map(char::to_lowercase) {
-        if ('\u{300}'..='\u{36f}').contains(&c) {
-            if let Some(base) = out.pop() {
-                out.push(compose_latin(base, c).unwrap_or(base));
-                if compose_latin(base, c).is_none() {
+        if ('\u{300}'..='\u{36f}').contains(&c)
+            && let Some(base) = out.pop()
+        {
+            match compose_latin(base, c) {
+                Some(composed) => out.push(composed),
+                None => {
+                    out.push(base);
                     out.push(c);
                 }
-                continue;
             }
+            continue;
         }
         out.push(c);
     }

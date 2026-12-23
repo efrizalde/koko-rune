@@ -321,6 +321,12 @@ glyphs! {
     CHECK = r#"<path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     LOCK_OPEN = r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M8 10.5V7a4 4 0 0 1 7.8-1.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
+    CLOCK_Q = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    CHEV_U = r#"<path d="m5.5 14.5 6.5-6.5 6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    PENCIL_Q = r##"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
+    PAUSE_Q = r#"<path d="M9 5v14M15 5v14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
+    PLAY_Q = r#"<path d="M8 5.5v13l11-6.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#;
+    STEER_Q = r#"<path d="M5 19v-6a4 4 0 0 1 4-4h9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="m13.5 4.5 4.5 4.5-4.5 4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -744,6 +750,27 @@ fn send(s: &mut State) {
                 }
             }
         }
+        s.draft = TextEdit::default();
+        s.send_error = None;
+        return;
+    }
+    if let Some(id) = s.features.queued_editing.clone() {
+        // Editing a queued follow-up saves in place
+        // (v1 queue.update), keeping its queue position.
+        let text = s.draft.text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let thread_id = current_thread_id(s);
+        s.features.outbox.push(features::Call::QueueUpdate {
+            thread_id,
+            id,
+            message: format!(
+                "{{\"parts\":[{{\"type\":\"text\",\"text\":{}}}]}}",
+                serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_owned())
+            ),
+        });
+        s.features.queued_editing = None;
         s.draft = TextEdit::default();
         s.send_error = None;
         return;
@@ -1604,6 +1631,8 @@ impl State {
             } => {
                 self.hostname = hostname;
                 self.settings.acp_supported = Some(features.iter().any(|f| f == "acp.agents.v1"));
+                self.features.queue_pause_supported =
+                    features.iter().any(|f| f == "queue.pause.v1");
                 self.settings.environment_id = environment_id;
                 self.settings.access_writes = scopes.iter().any(|scope| scope == "access_write");
             }
@@ -1831,6 +1860,12 @@ impl State {
             daemon::Event::LimitsChanged => {
                 // v1 re-asks pooled cached (rail rings + Limits).
                 self.features.limits_requested = false;
+            }
+            daemon::Event::QueueChanged { thread_id } => {
+                if thread_id == self.features.queued_thread || thread_id == current_thread_id(self)
+                {
+                    self.features.queue_requested = false;
+                }
             }
             daemon::Event::TasksList(result) => match result {
                 Ok(mut tasks) => {
@@ -3742,6 +3777,420 @@ fn attachments_row(s: &State, t: Tokens) -> El {
 /// The real composer: v1 b482d8f attached shape. Editor pill
 /// (add, TextEdit editor, send) over the footer strip; the
 /// right tab carries permission / effort / model chips.
+/// Queued follow-ups tray above the composer (v1
+/// ComposerTray queued section at 141fec4). Header
+/// summary toggles the body; rows are 28px with a 16px
+/// glyph column. Steer stays showing at rest on every
+/// row while the running turn can take one (8f381e6,
+/// qualified 434ec23): the actions before it collapse
+/// to nothing and reveal on hover/focus to its left,
+/// remove keeps its 26px slot to its right, so Steer
+/// never moves. A lone row with no images stays pinned
+/// with all actions at rest; a paused row, or a turn
+/// that cannot steer, keeps the plain hover reveal.
+/// Subagent/task/helper sections are owed elsewhere.
+fn queued_tray(s: &State, t: Tokens) -> El {
+    let f = &s.features;
+    if f.queued.is_empty() || f.queued_thread != current_thread_id(s) {
+        return el().size(0.0, 0.0);
+    }
+    let thread_id = f.queued_thread.clone();
+    let paused = f.queued.iter().filter(|q| q.paused).count();
+    let summary = features::queued_summary(f.queued.len(), paused, f.queued_hold.as_ref());
+    let open = f.tray_open.unwrap_or(f.queued.len() <= 7);
+    let running = s
+        .thread_at(s.selected)
+        .is_some_and(|th| th.status == Status::Running);
+    let steerable = running && features::can_steer(agent_kind(s, s.agent));
+    let mut card = col()
+        .key("composer-tray")
+        .w_full()
+        .mb(8.0)
+        .radius(12.0)
+        .fill(t.composer)
+        .border(1.0, t.wash(0.08))
+        .child(
+            row()
+                .key("composer-tray-toggle")
+                .role("button")
+                .label(format!(
+                    "{summary}. {} details",
+                    if open { "Hide" } else { "Show" }
+                ))
+                .a11y_selected(open)
+                .h(36.0)
+                .items_center()
+                .gap(8.0)
+                .pl(14.0)
+                .pr(8.0)
+                .on_press(move |s: &mut State| {
+                    let now_open = s.features.tray_open.unwrap_or(s.features.queued.len() <= 7);
+                    s.features.tray_open = Some(!now_open);
+                })
+                .child(icon(&CLOCK_Q, 14.0).color(t.dim(0.5)))
+                .child(label(&summary, 12.0, 500.0, t.dim(0.85)).grow(1.0))
+                .child(icon(if open { &CHEV_U } else { &CHEV_D }, 12.0).color(t.dim(0.45))),
+        );
+    if let Some(error) = &f.queue_error {
+        card = card.child(
+            label(error, 12.0, 400.0, t.red)
+                .key("queue-error")
+                .pl(14.0)
+                .pb(6.0)
+                .wrap(),
+        );
+    }
+    if !open {
+        return card;
+    }
+    let mut body = col().key("composer-tray-body").px(8.0).pb(6.0);
+    if let Some(hold) = &f.queued_hold {
+        let turn_id = hold.turn_id.clone();
+        let tid = thread_id;
+        body = body.child(
+            row()
+                .key("composer-tray-label-queued")
+                .h(28.0)
+                .items_center()
+                .gap(8.0)
+                .pl(6.0)
+                .pr(2.0)
+                .child(
+                    label(
+                        features::queue_hold_label(&hold.reason),
+                        13.0,
+                        500.0,
+                        Color::srgb(0x00B7_791F),
+                    )
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+                )
+                .child(
+                    el().key("queued-resume")
+                        .role("button")
+                        .label("Resume".to_owned())
+                        .h(24.0)
+                        .items_center()
+                        .px(8.0)
+                        .radius(6.0)
+                        .hover(t.wash(0.05))
+                        .on_press(move |s: &mut State| {
+                            s.features.outbox.push(features::Call::QueueResume {
+                                thread_id: tid.clone(),
+                                turn_id: turn_id.clone(),
+                            });
+                        })
+                        .child(label("Resume", 13.0, 500.0, t.text)),
+                ),
+        );
+    } else if f.queued.len() > 1 {
+        body = body.child(
+            label("Queued", 12.0, 600.0, t.dim(0.45))
+                .key("composer-tray-label-queued")
+                .pl(6.0)
+                .h(22.0)
+                .pt(4.0),
+        );
+    }
+    let count = f.queued.len();
+    for (at, item) in f.queued.iter().enumerate() {
+        body = body.child(queued_row(
+            s,
+            t,
+            item,
+            at,
+            count,
+            if steerable { Steer::Yes } else { Steer::No },
+        ));
+    }
+    card.child(body)
+}
+
+/// Whether the running turn can take a steer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Steer {
+    Yes,
+    No,
+}
+
+/// One queued row; see `queued_tray` for the reveal rule.
+fn queued_row(
+    s: &State,
+    t: Tokens,
+    item: &features::QueuedItem,
+    at: usize,
+    count: usize,
+    steerable: Steer,
+) -> El {
+    let steerable = steerable == Steer::Yes;
+    let f = &s.features;
+    let (text, image_count, _images_only) = features::queued_preview(&item.message);
+    let can_up = at > 0;
+    let can_down = at + 1 < count;
+    let pinned = !can_up && !can_down && image_count == 0;
+    let row_steer = steerable && !item.paused;
+    let reveal = pinned
+        || f.queue_hover.as_deref() == Some(item.id.as_str())
+        || f.queue_focus.as_deref() == Some(item.id.as_str());
+    let thread_id = item.thread_id.clone();
+    let id = item.id.clone();
+    // Action slot: collapses before Steer, remove keeps
+    // its slot (8f381e6). Plain reveal rows keep layout
+    // and fade as one group instead.
+    let slot = |node: El, keep: bool| -> El {
+        if row_steer && !pinned {
+            el().w(if keep || reveal { 26.0 } else { 0.0 })
+                .h(24.0)
+                .opacity(if reveal { 1.0 } else { 0.0 })
+                .child(node.absolute(0.0, 0.0))
+        } else {
+            node
+        }
+    };
+    let btn = |key: String,
+               label_text: &str,
+               glyph: &'static Icon,
+               glyph_size: f32,
+               disabled: bool,
+               on_press: Box<dyn Fn(&mut State) + 'static>|
+     -> El {
+        let focus_id = id.clone();
+        let mut button = el()
+            .key(key)
+            .role("button")
+            .label(label_text.to_owned())
+            .size(24.0, 24.0)
+            .radius(6.0)
+            .center()
+            .opacity(if disabled { 0.35 } else { 1.0 })
+            .on_focus_change(move |s: &mut State, focused: bool, _tx: &mut Tx| {
+                if focused {
+                    s.features.queue_focus = Some(focus_id.clone());
+                } else if s.features.queue_focus.as_deref() == Some(focus_id.as_str()) {
+                    s.features.queue_focus = None;
+                }
+            })
+            .child(icon(glyph, glyph_size).color(t.dim(0.62)));
+        if !disabled {
+            button = button.hover(t.wash(0.05)).on_press(on_press);
+        }
+        button
+    };
+    let mut actions = row()
+        .items_center()
+        .gap(if row_steer && !pinned { 0.0 } else { 2.0 })
+        .opacity(if reveal || row_steer { 1.0 } else { 0.0 });
+    if can_up || can_down {
+        let (tid, qid) = (thread_id.clone(), id.clone());
+        let anchor_up = f.queued.get(at.wrapping_sub(1)).map(|q| q.id.clone());
+        actions = actions.child(slot(
+            btn(
+                format!("queued-move-up-{id}"),
+                "Move follow-up up",
+                &CHEV_U,
+                12.0,
+                !can_up,
+                Box::new(move |s: &mut State| {
+                    if let Some(anchor_id) = &anchor_up {
+                        // Optimistic swap; settle re-reads.
+                        if let Some(pos) = s.features.queued.iter().position(|q| q.id == qid)
+                            && pos > 0
+                        {
+                            s.features.queued.swap(pos, pos - 1);
+                        }
+                        s.features.outbox.push(features::Call::QueueMove {
+                            thread_id: tid.clone(),
+                            id: qid.clone(),
+                            anchor_id: anchor_id.clone(),
+                        });
+                    }
+                }),
+            ),
+            false,
+        ));
+        let (tid, qid) = (thread_id.clone(), id.clone());
+        let anchor_down = f.queued.get(at + 1).map(|q| q.id.clone());
+        actions = actions.child(slot(
+            btn(
+                format!("queued-move-down-{id}"),
+                "Move follow-up down",
+                &CHEV_D,
+                12.0,
+                !can_down,
+                Box::new(move |s: &mut State| {
+                    if let Some(anchor_id) = &anchor_down {
+                        if let Some(pos) = s.features.queued.iter().position(|q| q.id == qid)
+                            && pos + 1 < s.features.queued.len()
+                        {
+                            s.features.queued.swap(pos, pos + 1);
+                        }
+                        s.features.outbox.push(features::Call::QueueMove {
+                            thread_id: tid.clone(),
+                            id: qid.clone(),
+                            anchor_id: anchor_id.clone(),
+                        });
+                    }
+                }),
+            ),
+            false,
+        ));
+    }
+    {
+        let message = item.message.clone();
+        let qid = id.clone();
+        actions = actions.child(slot(
+            btn(
+                format!("queued-edit-{id}"),
+                "Edit queued message",
+                &PENCIL_Q,
+                13.0,
+                false,
+                Box::new(move |s: &mut State| match features::queued_text(&message) {
+                    Some(text) => {
+                        s.draft = TextEdit::new(&text);
+                        s.features.queued_editing = Some(qid.clone());
+                        s.send_error = None;
+                    }
+                    None => {
+                        s.features.queue_error = Some(
+                            "This follow-up carries attachments and cannot be edited as text here."
+                                .to_owned(),
+                        );
+                    }
+                }),
+            ),
+            false,
+        ));
+    }
+    if at > 0 && f.queued_editing.as_deref() != Some(id.as_str()) {
+        let (tid, qid) = (thread_id.clone(), id.clone());
+        let into_id = f.queued[at - 1].id.clone();
+        actions = actions.child(slot(
+            btn(
+                format!("queued-merge-{id}"),
+                "Merge with previous follow-up",
+                &BRANCH,
+                13.0,
+                false,
+                Box::new(move |s: &mut State| {
+                    s.features.outbox.push(features::Call::QueueMerge {
+                        thread_id: tid.clone(),
+                        id: qid.clone(),
+                        into_id: into_id.clone(),
+                    });
+                }),
+            ),
+            false,
+        ));
+    }
+    if f.queue_pause_supported {
+        let (tid, qid, paused) = (thread_id.clone(), id.clone(), item.paused);
+        actions = actions.child(slot(
+            btn(
+                format!("queued-pause-{id}"),
+                if paused {
+                    "Resume follow-up"
+                } else {
+                    "Pause follow-up"
+                },
+                if paused { &PLAY_Q } else { &PAUSE_Q },
+                13.0,
+                false,
+                Box::new(move |s: &mut State| {
+                    if let Some(row) = s.features.queued.iter_mut().find(|q| q.id == qid) {
+                        row.paused = !paused;
+                    }
+                    s.features.outbox.push(features::Call::QueueSetPaused {
+                        thread_id: tid.clone(),
+                        id: qid.clone(),
+                        paused: !paused,
+                    });
+                }),
+            ),
+            false,
+        ));
+    }
+    if row_steer {
+        let (tid, qid, message) = (thread_id.clone(), id.clone(), item.message.clone());
+        actions = actions.child(btn(
+            format!("queued-steer-{id}"),
+            "Steer now",
+            &STEER_Q,
+            14.0,
+            false,
+            Box::new(move |s: &mut State| {
+                s.features.queued.retain(|q| q.id != qid);
+                s.features.outbox.push(features::Call::QueueSteer {
+                    thread_id: tid.clone(),
+                    id: qid.clone(),
+                    message: message.clone(),
+                });
+            }),
+        ));
+    }
+    {
+        let (tid, qid) = (thread_id, id.clone());
+        actions = actions.child(slot(
+            btn(
+                format!("queued-remove-{id}"),
+                "Remove queued follow-up",
+                &X,
+                12.0,
+                false,
+                Box::new(move |s: &mut State| {
+                    s.features.queued.retain(|q| q.id != qid);
+                    s.features.outbox.push(features::Call::QueueRemove {
+                        thread_id: tid.clone(),
+                        id: qid.clone(),
+                    });
+                }),
+            ),
+            true,
+        ));
+    }
+    let hover_id = id.clone();
+    let mut row_ = row()
+        .key(format!("queued-{id}"))
+        .h(28.0)
+        .items_center()
+        .gap(8.0)
+        .pl(6.0)
+        .pr(4.0)
+        .radius(8.0)
+        .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
+            if hovered {
+                s.features.queue_hover = Some(hover_id.clone());
+            } else if s.features.queue_hover.as_deref() == Some(hover_id.as_str()) {
+                s.features.queue_hover = None;
+            }
+        })
+        .child(
+            el().size(16.0, 16.0)
+                .center()
+                .child(icon(&CLOCK_Q, 14.0).color(t.dim(0.5))),
+        )
+        .child(
+            label(&text, 13.0, 400.0, t.dim(0.88))
+                .key("queued-preview")
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+    if item.paused {
+        row_ = row_.child(label("Paused", 13.0, 400.0, Color::srgb(0x00B7_791F)));
+    } else if let Some(reason) = &item.blocked_reason {
+        row_ = row_.child(
+            label(reason, 13.0, 400.0, Color::srgb(0x00B7_791F))
+                .shrink()
+                .truncate(),
+        );
+    } else if image_count > 0 {
+        row_ = row_.child(label(&format!("+{image_count}"), 12.0, 400.0, t.dim(0.45)));
+    }
+    row_.child(actions)
+}
+
 pub(crate) fn composer(s: &State, t: Tokens) -> El {
     let editor = auto_grow(
         text_input(&s.draft, font(14.0, 400.0).lh(19.6))
@@ -3985,6 +4434,33 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 .pb(6.0),
         );
     }
+    if s.features.queued_editing.is_some() {
+        composer_col = composer_col.child(
+            row()
+                .key("queued-editing")
+                .items_center()
+                .gap(8.0)
+                .pl(14.0)
+                .pb(6.0)
+                .child(label("Editing queued follow-up", 12.5, 500.0, t.dim(0.62)).grow(1.0))
+                .child(
+                    el().key("queued-editing-cancel")
+                        .role("button")
+                        .label("Cancel edit".to_owned())
+                        .h(24.0)
+                        .items_center()
+                        .px(8.0)
+                        .radius(6.0)
+                        .hover(t.wash(0.05))
+                        .on_press(|s: &mut State| {
+                            s.features.queued_editing = None;
+                            s.draft = TextEdit::default();
+                        })
+                        .child(label("Cancel", 13.0, 500.0, t.text)),
+                ),
+        );
+    }
+    composer_col = composer_col.child(queued_tray(s, t));
     composer_col.child(pill).child(
         row()
             .key("composer-strip")
@@ -6292,6 +6768,27 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 .outbox
                 .push(features::Call::GoalGet { thread_id: tid });
         }
+        let tid = current_thread_id(s);
+        if !tid.is_empty()
+            && (s.features.queued_thread != tid || !s.features.queue_requested)
+            && !s
+                .features
+                .outbox
+                .iter()
+                .any(|c| matches!(c, features::Call::QueueList { thread_id } if *thread_id == tid))
+        {
+            if s.features.queued_thread != tid {
+                s.features.queued.clear();
+                s.features.queued_hold = None;
+                s.features.tray_open = None;
+                s.features.queued_editing = None;
+            }
+            s.features.queued_thread.clone_from(&tid);
+            s.features.queue_requested = true;
+            s.features
+                .outbox
+                .push(features::Call::QueueList { thread_id: tid });
+        }
         // Rail rings read the same limits (v1 askLimits at
         // startup + on usage.limits.changed), so the fetch
         // is not gated on the Usage page being open.
@@ -6996,6 +7493,34 @@ fn seed_rail_usage(s: &mut State, mode: Mode) {
     s.features.limits_requested = true;
 }
 
+/// Seeded queued-tray scene (8f381e6): three follow-ups
+/// on a running Claude turn, third paused — Steer shows
+/// at rest on the first two, paused row has none.
+fn seed_queued_tray(s: &mut State, mode: Mode) {
+    seed_transcript(s, mode, transcript::Slice::Work);
+    s.agent = 1;
+    s.open_thread = "seed-thread".to_owned();
+    if let Some(thread) = s.thread_at_mut(s.selected) {
+        thread.id = "seed-thread".to_owned();
+        thread.status = Status::Running;
+    }
+    let item = |id: &str, text: &str, paused: bool| features::QueuedItem {
+        id: id.to_owned(),
+        thread_id: "seed-thread".to_owned(),
+        message: format!("{{\"parts\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}"),
+        paused,
+        blocked_reason: None,
+    };
+    s.features.queued = vec![
+        item("a", "also update the changelog", false),
+        item("b", "then run the full test suite", false),
+        item("c", "and draft the release notes", true),
+    ];
+    s.features.queued_thread = "seed-thread".to_owned();
+    s.features.queue_requested = true;
+    s.features.queue_pause_supported = true;
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--check-bundle") {
@@ -7106,6 +7631,12 @@ fn main() {
             }),
             ("rail-usage-dark", |s: &mut State| {
                 seed_rail_usage(s, Mode::Dark)
+            }),
+            ("queued-tray", |s: &mut State| {
+                seed_queued_tray(s, Mode::Light)
+            }),
+            ("queued-tray-dark", |s: &mut State| {
+                seed_queued_tray(s, Mode::Dark)
             }),
             ("composer-draft", |s: &mut State| seed_draft(s, Mode::Light)),
             ("composer-draft-dark", |s: &mut State| {
