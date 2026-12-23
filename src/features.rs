@@ -635,6 +635,797 @@ pub fn since_rfc3339(now_unix: i64, days: i64) -> String {
     )
 }
 
+// ---------------------------------------------------------------- limits
+//
+// v1 usage Limits tab at 62b5248: `usage.limits {cached,
+// all_accounts, pooled}` (+ `refresh` on Refresh, v1
+// askLimits) with `providers.accounts.list` for card
+// titles, re-asked cached on `usage.limits.changed`.
+// Labels/pace/fill/stale port `packages/koko-client/src/
+// {limitLabel,limitPace,limitFill}.ts` + `shared/lib/
+// providerUsage.ts`. Owed, named in docs/usage-limits.md:
+// tracked-providers menu, forecast, pooled/redeem/quota
+// dialogs, fill/tab persistence.
+
+/// One plan window (v1 `ProviderUsage.limits[]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitWindow {
+    /// Provider's window name.
+    pub name: String,
+    /// Percent used as reported (may be non-finite).
+    pub used_percent: f64,
+    /// Window length in minutes, when known.
+    pub window_minutes: Option<i64>,
+    /// Reset instant, unix seconds, when read as a time.
+    pub resets_at: Option<i64>,
+    /// Harness's own reset words when unreadable as a time.
+    pub resets_text: Option<String>,
+}
+
+/// One provider/account entry (v1 `ProviderLimits`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderLimits {
+    /// Provider kind.
+    pub provider: String,
+    /// Plan windows, daemon order.
+    pub limits: Vec<LimitWindow>,
+    /// When observed (ISO), when reported.
+    pub updated_at: Option<String>,
+    /// Plan name, when reported.
+    pub plan: Option<String>,
+    /// Why the last live read left values as they were.
+    pub stale: Option<String>,
+    /// Throttled: next read may run at (ISO).
+    pub retry_at: Option<String>,
+    /// Per-account instance; unset on the global default.
+    pub instance: Option<String>,
+    /// `<kind>:<email>` across machines, when known.
+    pub account_key: Option<String>,
+    /// Owning machine name (unpooled entries).
+    pub machine_name: Option<String>,
+    /// Machines pooled into this entry, freshest first.
+    pub pooled_from: Vec<String>,
+    /// Banked reset credits (available, redeemable).
+    pub reset_credits: Option<(u64, bool)>,
+}
+
+/// Account summary subset painting a card header
+/// (v1 `AccountSummary` via `providers.accounts.list`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitAccount {
+    /// `<kind>:<email>` key, when known.
+    pub key: Option<String>,
+    /// Provider kind.
+    pub kind: String,
+    /// Account instance.
+    pub instance: Option<String>,
+    /// Display name.
+    pub name: String,
+    /// Identity plan, when reported.
+    pub plan: Option<String>,
+    /// The default account of its kind.
+    pub is_default: bool,
+}
+
+/// One machine's part in a pooled answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MachineUsage {
+    /// Machine name.
+    pub name: String,
+    /// Last reading (ISO), when known.
+    pub updated_at: Option<String>,
+    /// Reading is stale.
+    pub stale: bool,
+}
+
+/// Health of one configured quota source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaSource {
+    /// Source id.
+    pub id: String,
+    /// Source name.
+    pub name: String,
+    /// Provider kind it feeds.
+    pub provider: String,
+    /// Last read succeeded.
+    pub ok: bool,
+    /// Failure line, when not ok.
+    pub error: Option<String>,
+    /// Last read (ISO), when known.
+    pub updated_at: Option<String>,
+}
+
+/// Parsed `usage.limits` (+ injected account summaries).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UsageLimits {
+    /// Global per-provider entries.
+    pub providers: Vec<ProviderLimits>,
+    /// Per-account (pooled) entries.
+    pub accounts: Vec<ProviderLimits>,
+    /// Account summaries for card titles.
+    pub summaries: Vec<LimitAccount>,
+    /// Machines in the pooled answer.
+    pub machines: Vec<MachineUsage>,
+    /// Configured quota sources.
+    pub quota_sources: Vec<QuotaSource>,
+    /// Providers with a live read in flight.
+    pub refreshing: Vec<String>,
+}
+
+/// One painted card: entry + its account, when matched.
+#[derive(Debug, Clone, Copy)]
+pub struct LimitCard<'a> {
+    /// The limits entry.
+    pub entry: &'a ProviderLimits,
+    /// Matched account summary.
+    pub account: Option<&'a LimitAccount>,
+}
+
+fn opt_str(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_provider_limits(value: &Value) -> Option<ProviderLimits> {
+    let provider = opt_str(value, "provider")?;
+    let limits = value
+        .get("limits")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| LimitWindow {
+                    name: opt_str(row, "name").unwrap_or_default(),
+                    used_percent: row
+                        .get("used_percent")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(f64::NAN),
+                    window_minutes: row.get("window_minutes").and_then(Value::as_i64),
+                    resets_at: row.get("resets_at").and_then(Value::as_i64),
+                    resets_text: opt_str(row, "resets_text"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ProviderLimits {
+        provider,
+        limits,
+        updated_at: opt_str(value, "updated_at"),
+        plan: opt_str(value, "plan"),
+        stale: opt_str(value, "stale"),
+        retry_at: opt_str(value, "retry_at"),
+        instance: opt_str(value, "instance"),
+        account_key: opt_str(value, "account_key"),
+        machine_name: opt_str(value, "machine_name"),
+        pooled_from: value
+            .get("pooled_from")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        reset_credits: value.get("reset_credits").and_then(|c| {
+            Some((
+                c.get("available")?.as_u64()?,
+                c.get("redeemable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ))
+        }),
+    })
+}
+
+/// Parses a `usage.limits` result; `None` when `providers`
+/// is not an array (named, never painted as no limits).
+pub fn parse_limits(value: &Value) -> Option<UsageLimits> {
+    let providers = value.get("providers")?.as_array()?;
+    let entries = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter_map(parse_provider_limits).collect())
+            .unwrap_or_default()
+    };
+    Some(UsageLimits {
+        providers: providers.iter().filter_map(parse_provider_limits).collect(),
+        accounts: entries("accounts"),
+        summaries: value
+            .get("account_summaries")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        Some(LimitAccount {
+                            key: opt_str(row, "key"),
+                            kind: row
+                                .pointer("/provider/kind")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)?,
+                            instance: row
+                                .pointer("/provider/instance")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            name: opt_str(row, "name").unwrap_or_default(),
+                            plan: row
+                                .pointer("/identity/plan")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            is_default: row
+                                .get("is_default")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        machines: value
+            .get("machines")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| MachineUsage {
+                        name: opt_str(row, "name").unwrap_or_default(),
+                        updated_at: opt_str(row, "updated_at"),
+                        stale: row.get("stale").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        quota_sources: value
+            .get("quota_sources")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| QuotaSource {
+                        id: opt_str(row, "id").unwrap_or_default(),
+                        name: opt_str(row, "name").unwrap_or_default(),
+                        provider: opt_str(row, "provider").unwrap_or_default(),
+                        ok: row.get("ok").and_then(Value::as_bool).unwrap_or(false),
+                        error: opt_str(row, "error"),
+                        updated_at: opt_str(row, "updated_at"),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        refreshing: value
+            .get("refreshing")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+impl UsageLimits {
+    fn account_for(&self, entry: &ProviderLimits) -> Option<&LimitAccount> {
+        self.summaries
+            .iter()
+            .find(|a| a.key.is_some() && a.key == entry.account_key)
+            .or_else(|| {
+                self.summaries
+                    .iter()
+                    .find(|a| a.kind == entry.provider && a.instance == entry.instance)
+            })
+    }
+
+    /// v1 groups: per provider kind in first-seen order,
+    /// pooled account cards when present, else the global
+    /// entry; entries without windows never paint a card.
+    pub fn groups(&self) -> Vec<(String, Vec<LimitCard<'_>>)> {
+        let mut kinds: Vec<String> = Vec::new();
+        for entry in self.providers.iter().chain(&self.accounts) {
+            if !kinds.contains(&entry.provider) {
+                kinds.push(entry.provider.clone());
+            }
+        }
+        kinds
+            .into_iter()
+            .filter_map(|kind| {
+                let pooled: Vec<LimitCard<'_>> = self
+                    .accounts
+                    .iter()
+                    .filter(|e| e.provider == kind && !e.limits.is_empty())
+                    .map(|entry| LimitCard {
+                        entry,
+                        account: self.account_for(entry),
+                    })
+                    .collect();
+                let cards = if pooled.is_empty() {
+                    self.providers
+                        .iter()
+                        .find(|e| e.provider == kind && !e.limits.is_empty())
+                        .map(|entry| {
+                            vec![LimitCard {
+                                entry,
+                                account: self.summaries.iter().find(|a| a.kind == kind),
+                            }]
+                        })
+                        .unwrap_or_default()
+                } else {
+                    pooled
+                };
+                (!cards.is_empty()).then_some((kind, cards))
+            })
+            .collect()
+    }
+
+    /// Newest `updated_at` across entries (ISO sorts).
+    pub fn newest_updated(&self) -> Option<&str> {
+        self.providers
+            .iter()
+            .chain(&self.accounts)
+            .filter_map(|e| e.updated_at.as_deref())
+            .max()
+    }
+}
+
+/// Card title (v1 LimitCard): account name, else the
+/// account-key suffix, else "CLI account".
+pub fn limit_card_title(card: LimitCard<'_>) -> String {
+    if let Some(account) = card.account.filter(|a| !a.name.is_empty()) {
+        return account.name.clone();
+    }
+    card.entry
+        .account_key
+        .as_deref()
+        .and_then(|key| key.split_once(':').map(|(_, rest)| rest.to_owned()))
+        .unwrap_or_else(|| "CLI account".to_owned())
+}
+
+/// Provider display name (v1 `PROVIDER_NAMES`).
+pub fn provider_name(kind: &str) -> &str {
+    match kind {
+        "claude-code" => "Claude Code",
+        "codex" => "Codex",
+        "cursor" => "Cursor",
+        "opencode" => "OpenCode",
+        "pi" => "pi",
+        "omp" => "Oh My Pi",
+        "antigravity" => "Antigravity",
+        "grok-build" => "Grok Build",
+        other => other,
+    }
+}
+
+const PRIMARY_SESSION: [&str; 8] = [
+    "five_hour",
+    "five hour",
+    "5-hour",
+    "5 hour",
+    "5h",
+    "current session",
+    "session",
+    "primary",
+];
+const PRIMARY_WEEKLY: [&str; 10] = [
+    "seven_day",
+    "seven day",
+    "7-day",
+    "7 day",
+    "weekly",
+    "week",
+    "this week",
+    "current week",
+    "current week (all models)",
+    "secondary",
+];
+const KNOWN_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+
+fn title_words(words: &str) -> String {
+    words
+        .split_whitespace()
+        .map(|word| {
+            if word.eq_ignore_ascii_case("oauth") {
+                "OAuth".to_owned()
+            } else {
+                let mut chars = word.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    first.to_uppercase().collect::<String>() + chars.as_str()
+                })
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// "Opus" from "Opus this week" / "Current week (Opus)" /
+/// "weekly Opus" (v1 modelWeeklyName).
+fn model_weekly_name(name: &str) -> Option<String> {
+    let lower = name.to_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("current week (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        && inner.trim() != "all models"
+    {
+        return Some(title_words(inner.trim()));
+    }
+    if let Some(head) = lower.strip_suffix(" this week") {
+        let head = head.strip_suffix(" only").unwrap_or(head);
+        if !head.trim().is_empty() {
+            return Some(title_words(head.trim()));
+        }
+    }
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.len() == 2 && KNOWN_MODELS.contains(&words[0]) && words[1] == "weekly" {
+        return Some(title_words(words[0]));
+    }
+    if words.len() == 2 && words[0] == "weekly" && KNOWN_MODELS.contains(&words[1]) {
+        return Some(title_words(words[1]));
+    }
+    None
+}
+
+fn window_duration(minutes: Option<i64>) -> Option<String> {
+    let minutes = minutes.filter(|m| *m > 0)?;
+    if minutes == 10_080 {
+        return Some("Weekly".to_owned());
+    }
+    if minutes > 1440 && minutes % 1440 == 0 {
+        return Some(format!("{}d", minutes / 1440));
+    }
+    let (hours, rest) = (minutes / 60, minutes % 60);
+    Some(if hours == 0 {
+        format!("{rest}m")
+    } else if rest == 0 {
+        format!("{hours}h")
+    } else {
+        format!("{hours}h {rest}m")
+    })
+}
+
+/// Plain window label (v1 limitLabel, display form):
+/// primary allowances read 5h/Weekly, a model weekly is
+/// the model alone, machine ids name their scope first,
+/// custom labels stay untouched.
+pub fn limit_label(window: &LimitWindow) -> String {
+    let name = window.name.trim();
+    let lower = name.to_lowercase();
+    if let Some(cut) = name.rfind(" · ") {
+        let (family, suffix) = (name[..cut].trim(), name[cut + 5..].trim());
+        let suffix_lower = suffix.to_lowercase();
+        if !PRIMARY_WEEKLY.contains(&suffix_lower.as_str())
+            && !PRIMARY_SESSION.contains(&suffix_lower.as_str())
+        {
+            return name.to_owned();
+        }
+        let label = window_duration(window.window_minutes).unwrap_or_else(|| {
+            if PRIMARY_WEEKLY.contains(&suffix_lower.as_str()) {
+                "Weekly".into()
+            } else {
+                "5h".into()
+            }
+        });
+        return if label == "Weekly" {
+            family.to_owned()
+        } else {
+            format!("{family} · {label}")
+        };
+    }
+    if let Some(model) = model_weekly_name(name) {
+        return model;
+    }
+    if lower == "daily" {
+        return window_duration(window.window_minutes).unwrap_or_else(|| name.to_owned());
+    }
+    if name.is_empty() || PRIMARY_SESSION.contains(&lower.as_str()) {
+        if lower == "primary" && window.window_minutes == Some(10_080) {
+            return "Weekly".to_owned();
+        }
+        return window_duration(window.window_minutes).unwrap_or_else(|| "5h".to_owned());
+    }
+    if PRIMARY_WEEKLY.contains(&lower.as_str()) {
+        if lower == "secondary" && window.window_minutes != Some(10_080) {
+            // Bare "Secondary" only means Weekly with its window.
+            return window_duration(window.window_minutes).unwrap_or_else(|| "Weekly".into());
+        }
+        return "Weekly".to_owned();
+    }
+    // Machine ids: snake/kebab/camel naming a window.
+    let machine = (name.contains('_') || name.contains('-'))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        || (name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            && name.chars().any(|c| c.is_ascii_uppercase())
+            && name.chars().all(|c| c.is_ascii_alphanumeric()));
+    if machine {
+        let mut spaced = String::new();
+        for c in name.chars() {
+            if c.is_ascii_uppercase() && !spaced.is_empty() {
+                spaced.push(' ');
+            }
+            spaced.push(if c == '_' || c == '-' { ' ' } else { c });
+        }
+        let words: Vec<String> = spaced.split_whitespace().map(str::to_lowercase).collect();
+        let joined = words.join(" ");
+        for (forms, word) in [
+            (vec!["five hour", "5 hour", "session"], "session"),
+            (vec!["seven day", "7 day", "weekly", "week"], "weekly"),
+            (vec!["monthly", "month"], "monthly"),
+        ] {
+            if let Some(form) = forms.iter().find(|f| joined.contains(**f)) {
+                let replaced = joined.replacen(form, " ", 1);
+                let rest: Vec<&str> = replaced
+                    .split_whitespace()
+                    .filter(|w| *w != "included" && *w != "only")
+                    .collect();
+                if rest.is_empty() {
+                    return match word {
+                        "session" if !words.iter().any(|w| w == "session") => "5h".into(),
+                        "session" => "Session".into(),
+                        "weekly" => "Weekly".into(),
+                        _ => "Monthly".into(),
+                    };
+                }
+                if word == "weekly" && rest.len() == 1 && KNOWN_MODELS.contains(&rest[0]) {
+                    return title_words(rest[0]);
+                }
+                if word == "monthly" && words.first().map(String::as_str) == Some("monthly") {
+                    return title_words(&joined);
+                }
+                let label = window_duration(window.window_minutes).unwrap_or_else(|| match word {
+                    "session" => "5h".into(),
+                    "weekly" => "Weekly".into(),
+                    _ => "Monthly".into(),
+                });
+                return format!("{} {}", title_words(&rest.join(" ")), label.to_lowercase());
+            }
+        }
+        return title_words(&joined);
+    }
+    name.to_owned()
+}
+
+/// Percent used, or `None` when unknown: not reported, or
+/// the window reset since it was read (v1 limitUsed).
+pub fn limit_used(window: &LimitWindow, now_unix: i64) -> Option<f64> {
+    if window.resets_at.is_some_and(|at| at <= now_unix) {
+        return None;
+    }
+    window
+        .used_percent
+        .is_finite()
+        .then(|| window.used_percent.clamp(0.0, 100.0))
+}
+
+/// "38% used · 62% left", or why there is no number.
+pub fn limit_usage_label(window: &LimitWindow, now_unix: i64) -> String {
+    match limit_used(window, now_unix) {
+        #[expect(clippy::cast_possible_truncation, reason = "percent 0..=100")]
+        Some(used) => {
+            let rounded = used.round() as i64;
+            format!("{rounded}% used · {}% left", 100 - rounded)
+        }
+        None if window.resets_at.is_some_and(|at| at <= now_unix) => {
+            "Not read since reset".to_owned()
+        }
+        None => "Unavailable".to_owned(),
+    }
+}
+
+/// Which share a limit bar fills by (v1 LimitFillMode;
+/// desktop default Remaining).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LimitFill {
+    /// Fill by share remaining.
+    #[default]
+    Remaining,
+    /// Fill by share used.
+    Used,
+}
+
+/// Bar fill 0..=100 for the picked direction.
+pub fn limit_fill_percent(used: f64, fill: LimitFill) -> f64 {
+    let clamped = used.clamp(0.0, 100.0);
+    match fill {
+        LimitFill::Used => clamped,
+        LimitFill::Remaining => 100.0 - clamped,
+    }
+}
+
+/// Tone near a limit (v1 limitTone): warning at 75% used,
+/// critical at 90%.
+pub fn limit_tone(used: f64) -> &'static str {
+    if used >= 90.0 {
+        "critical"
+    } else if used >= 75.0 {
+        "warning"
+    } else {
+        "normal"
+    }
+}
+
+/// Even-pace mark (v1 limitPace): share of the window
+/// still to come, its label, and whether spending runs
+/// out before reset. Skips the first 5% of a window.
+pub fn limit_pace(window: &LimitWindow, now_unix: i64) -> Option<(f64, String, bool)> {
+    let used = limit_used(window, now_unix)?;
+    let window_secs = window.window_minutes.filter(|m| *m > 0)? * 60;
+    let remaining = window.resets_at? - now_unix;
+    if remaining <= 0 || remaining > window_secs {
+        return None;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "pace display math")]
+    let elapsed = 1.0 - remaining as f64 / window_secs as f64;
+    if elapsed < 0.05 {
+        return None;
+    }
+    let even_left = (1.0 - elapsed) * 100.0;
+    if used >= 100.0 {
+        return Some((even_left, "Limit reached".to_owned(), true));
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "percent points")]
+    let reserve = (elapsed * 100.0 - used).round() as i64;
+    #[expect(clippy::cast_precision_loss, reason = "pace display math")]
+    let secs_to_full = if used > 0.0 {
+        (100.0 - used) / (used / (elapsed * window_secs as f64))
+    } else {
+        f64::INFINITY
+    };
+    #[expect(clippy::cast_precision_loss, reason = "pace display math")]
+    if secs_to_full < remaining as f64 {
+        let minutes = (secs_to_full / 60.0).round().max(1.0);
+        #[expect(clippy::cast_possible_truncation, reason = "display minutes")]
+        let minutes = minutes as i64;
+        let span = if minutes < 60 {
+            format!("{minutes}m")
+        } else if minutes < 24 * 60 {
+            format!("{}h {}m", minutes / 60, minutes % 60)
+        } else {
+            format!("{}d {}h", minutes / 1440, (minutes % 1440) / 60)
+        };
+        return Some((even_left, format!("Runs out in {span}"), true));
+    }
+    Some((
+        even_left,
+        if reserve > 0 {
+            format!("{reserve}% in reserve")
+        } else {
+            "On pace".to_owned()
+        },
+        false,
+    ))
+}
+
+/// Reset line (v1 resetLabel): relative within a day,
+/// else a UTC date (v1 paints local time; no tz database
+/// here, so UTC is spelled), else the harness's words.
+pub fn limit_reset_label(window: &LimitWindow, now_unix: i64) -> Option<String> {
+    if let Some(at) = window.resets_at {
+        if at <= now_unix {
+            return Some("Reset since last update".to_owned());
+        }
+        let minutes = (at - now_unix + 30) / 60;
+        if minutes <= 0 {
+            return Some("Resets now".to_owned());
+        }
+        if minutes < 60 {
+            return Some(format!("Resets in {minutes}m"));
+        }
+        if minutes < 24 * 60 {
+            return Some(format!("Resets in {}h {}m", minutes / 60, minutes % 60));
+        }
+        let stamp = since_rfc3339(at, 0);
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let month: usize = stamp[5..7].parse().unwrap_or(1);
+        return Some(format!(
+            "Resets {} {} {}, {} UTC",
+            MONTHS[(month - 1).min(11)],
+            stamp[8..10].trim_start_matches('0'),
+            &stamp[11..16],
+            &stamp[..4]
+        ));
+    }
+    window
+        .resets_text
+        .as_ref()
+        .map(|text| format!("Resets {text}"))
+}
+
+/// Days from civil date (inverse of `since_rfc3339`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parses an ISO instant to unix seconds; `None` when the
+/// shape is not one this build reads.
+pub fn parse_iso_unix(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    let mut secs = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s;
+    let tail = &text[19..];
+    let tail = tail.strip_prefix('.').map_or(tail, |frac| {
+        let digits = frac.chars().take_while(char::is_ascii_digit).count();
+        &frac[digits..]
+    });
+    if tail.is_empty() || tail == "Z" {
+        return Some(secs);
+    }
+    let (sign, offset) = match tail.strip_prefix('+') {
+        Some(rest) => (1, rest),
+        None => (-1, tail.strip_prefix('-')?),
+    };
+    let (oh, om) = offset.split_once(':')?;
+    secs -= sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60);
+    Some(secs)
+}
+
+/// Age of a reading (v1 updatedAgo): "just now",
+/// "4 min ago", "3 h ago", "2 days ago".
+pub fn updated_ago(updated_at: Option<&str>, now_unix: i64) -> Option<String> {
+    let at = parse_iso_unix(updated_at?)?;
+    let minutes = (now_unix - at) / 60;
+    Some(if minutes < 1 {
+        "just now".to_owned()
+    } else if minutes < 60 {
+        format!("{minutes} min ago")
+    } else if minutes < 48 * 60 {
+        format!("{} h ago", minutes / 60)
+    } else {
+        format!("{} days ago", minutes / 1440)
+    })
+}
+
+/// Why values are not current (v1 staleCaption); `None`
+/// while reads succeed.
+pub fn stale_caption(entry: &ProviderLimits, now_unix: i64) -> Option<String> {
+    let name = provider_name(&entry.provider);
+    let reason = match entry.stale.as_deref()? {
+        "login_refresh" => format!("Waiting for {name} to refresh its sign-in."),
+        "throttled" => match entry
+            .retry_at
+            .as_deref()
+            .and_then(parse_iso_unix)
+            .filter(|at| *at > now_unix)
+        {
+            Some(at) => format!(
+                "Couldn’t read the latest limits. Next check at {} UTC.",
+                &since_rfc3339(at, 0)[11..16]
+            ),
+            None => "Couldn’t read the latest limits.".to_owned(),
+        },
+        "unavailable" => "Couldn’t read the latest limits.".to_owned(),
+        "signed_out" => format!("Sign in to {name} to update limits."),
+        "from_last_run" => "From the last time Koko ran.".to_owned(),
+        "network_edge" => {
+            "Temporarily blocked by the network. Your login is fine; showing the last limits."
+                .to_owned()
+        }
+        _ => return None,
+    };
+    Some(match updated_ago(entry.updated_at.as_deref(), now_unix) {
+        Some(ago) => format!("Last updated {ago}. {reason}"),
+        None => reason,
+    })
+}
+
 // ---------------------------------------------------------------- wire calls
 
 /// One lane-C daemon call. Settled via
@@ -683,6 +1474,12 @@ pub enum Call {
         group: usize,
         /// `since` bound, omitted for all time.
         since: Option<String>,
+    },
+    /// `usage.limits {cached, all_accounts, pooled,
+    /// refresh?}` (+ accounts list sequenced by the client).
+    Limits {
+        /// Re-read every provider now (v1 Refresh).
+        refresh: bool,
     },
     /// Migrate: `threads.create` in the target project
     /// seeded with the conversation, then optionally
@@ -759,6 +1556,17 @@ impl Call {
                     obj.insert("since".into(), json!(since));
                 }
                 ("usage.summary", params)
+            }
+            Self::Limits { refresh } => {
+                let mut params = json!({
+                    "cached": true,
+                    "all_accounts": true,
+                    "pooled": true,
+                });
+                if *refresh && let Some(obj) = params.as_object_mut() {
+                    obj.insert("refresh".into(), json!(true));
+                }
+                ("usage.limits", params)
             }
             Self::Migrate { .. } => ("threads.create", self.migrate_create_params()),
         }
@@ -838,6 +1646,18 @@ pub struct Features {
     pub usage_group: usize,
     /// Usage fetch requested for the current selection.
     pub usage_requested: bool,
+    /// Limits tab selected (v1 TABS; default Usage).
+    pub limits_tab: bool,
+    /// Limits page data; `None` = not loaded yet.
+    pub limits: Option<UsageLimits>,
+    /// Limits load in flight.
+    pub limits_loading: bool,
+    /// Limits error line (last cards stay painted).
+    pub limits_error: Option<String>,
+    /// Limits fetch requested for this tab entry.
+    pub limits_requested: bool,
+    /// Bar fill direction (default remaining, v1).
+    pub limits_fill: LimitFill,
     /// Migrate dialog open.
     pub migrate_open: bool,
     /// Migrate project search.
@@ -870,6 +1690,12 @@ impl Default for Features {
             usage_period: 2, // Last 30 days (v1 default period)
             usage_group: 0,
             usage_requested: false,
+            limits_tab: false,
+            limits: None,
+            limits_loading: false,
+            limits_error: None,
+            limits_requested: false,
+            limits_fill: LimitFill::Remaining,
             migrate_open: false,
             migrate_query: TextEdit::default(),
             migrate_archive: true,
@@ -1004,6 +1830,27 @@ impl Features {
             (Call::Usage { .. }, Err(reason)) => {
                 self.usage_loading = false;
                 self.usage_error = Some(format!("Couldn't load usage. {reason}"));
+                None
+            }
+            (Call::Limits { .. }, Ok(value)) => {
+                self.limits_loading = false;
+                match parse_limits(&value) {
+                    Some(limits) => {
+                        self.limits = Some(limits);
+                        self.limits_error = None;
+                    }
+                    None => {
+                        self.limits_error = Some(
+                            "The daemon answered limits in a shape this build cannot read."
+                                .to_owned(),
+                        );
+                    }
+                }
+                None
+            }
+            (Call::Limits { .. }, Err(reason)) => {
+                self.limits_loading = false;
+                self.limits_error = Some(format!("Couldn't load limits. {reason}"));
                 None
             }
             (Call::Migrate { .. }, Ok(value)) => {
@@ -1165,6 +2012,94 @@ mod tests {
             last.state,
             AsideState::Answered { running: true, .. }
         ));
+    }
+
+    #[test]
+    fn limits_parse_groups_labels_pace_stale() {
+        let limits = parse_limits(&json!({
+            "providers": [{ "provider": "codex", "plan": "Pro",
+                "limits": [{ "name": "primary", "used_percent": 38.0,
+                             "window_minutes": 300, "resets_at": 1_800_000_000 }] }],
+            "accounts": [{ "provider": "claude-code", "instance": "work",
+                "account_key": "claude-code:a@example.com",
+                "pooled_from": ["m1", "m2"], "reset_credits": { "available": 1 },
+                "updated_at": "2026-12-23T00:00:00Z", "stale": "signed_out",
+                "limits": [
+                    { "name": "five_hour", "used_percent": 80.0,
+                      "window_minutes": 300, "resets_at": 1_800_000_000 },
+                    { "name": "seven_day_opus", "used_percent": 10.0,
+                      "window_minutes": 10080, "resets_at": 1_800_100_000 },
+                    { "name": "Cursor meters", "used_percent": 150.0,
+                      "window_minutes": null, "resets_at": null,
+                      "resets_text": "Jan 1" }] }],
+            "account_summaries": [{ "key": "claude-code:a@example.com",
+                "provider": { "kind": "claude-code", "instance": "work" },
+                "name": "Work", "is_default": true,
+                "identity": { "plan": "Max" } }],
+            "machines": [{ "name": "desk", "stale": false },
+                         { "name": "lap", "stale": true,
+                           "updated_at": "2026-12-22T00:00:00Z" }],
+            "quota_sources": [{ "id": "q1", "name": "Mine",
+                "provider": "codex", "ok": false, "error": "boom" }],
+            "refreshing": ["codex"],
+        }))
+        .expect("parses");
+        assert_eq!(parse_limits(&json!({})), None);
+        let groups = limits.groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, "codex", "provider order first-seen");
+        assert_eq!(groups[1].1.len(), 1, "pooled account card");
+        assert_eq!(limit_card_title(groups[1].1[0]), "Work");
+        assert_eq!(limits.newest_updated(), Some("2026-12-23T00:00:00Z"));
+        let windows = &groups[1].1[0].entry.limits;
+        assert_eq!(limit_label(&windows[0]), "5h");
+        assert_eq!(limit_label(&windows[1]), "Opus");
+        assert_eq!(
+            limit_label(&windows[2]),
+            "Cursor meters",
+            "custom untouched"
+        );
+        assert_eq!(limit_label(&groups[0].1[0].entry.limits[0]), "5h");
+        let now = 1_800_000_000 - 150 * 60; // half the 5h window gone
+        assert_eq!(limit_usage_label(&windows[0], now), "80% used · 20% left");
+        assert_eq!(limit_fill_percent(80.0, LimitFill::Remaining), 20.0);
+        assert_eq!(limit_fill_percent(80.0, LimitFill::Used), 80.0);
+        assert_eq!(limit_tone(80.0), "warning");
+        let (even_left, pace, short) = limit_pace(&windows[0], now).expect("pace");
+        assert!((even_left - 50.0).abs() < 0.01);
+        assert!(short && pace.starts_with("Runs out in"), "{pace}");
+        assert_eq!(
+            limit_reset_label(&windows[0], now).as_deref(),
+            Some("Resets in 2h 30m")
+        );
+        assert_eq!(
+            limit_reset_label(&windows[2], now).as_deref(),
+            Some("Resets Jan 1")
+        );
+        // Reset since reading: number unknown, named.
+        assert_eq!(
+            limit_usage_label(&windows[0], 1_800_000_001),
+            "Not read since reset"
+        );
+        let caption = stale_caption(groups[1].1[0].entry, now).expect("stale");
+        assert!(caption.contains("Sign in to Claude Code"), "{caption}");
+        assert_eq!(
+            parse_iso_unix("2026-12-23T09:00:00+09:00"),
+            parse_iso_unix("2026-12-23T00:00:00Z")
+        );
+        assert_eq!(
+            updated_ago(Some("2026-12-23T00:00:00Z"), 1_797_984_000 + 4 * 60).as_deref(),
+            Some("4 min ago")
+        );
+        let (method, params) = Call::Limits { refresh: true }.rpc();
+        assert_eq!(method, "usage.limits");
+        assert_eq!(
+            params,
+            json!({ "cached": true, "all_accounts": true,
+                    "pooled": true, "refresh": true })
+        );
+        let (_, params) = Call::Limits { refresh: false }.rpc();
+        assert!(params.get("refresh").is_none(), "cached entry read");
     }
 
     #[test]

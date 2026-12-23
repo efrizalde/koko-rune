@@ -30,9 +30,10 @@ their surface.
   tokens, input/output/cached, cache savings $), unreadable
   -turns line, per-row turns/input/output/cached/tokens/
   cost (+est. marker, per-row cache savings), loading/
-  empty/error-with-last-totals states, Refresh. Owed:
-  Limits tab (`usage.limits` pooled cards), activity
-  chart, plan-value/pricing dialogs, provider filter.
+  empty/error-with-last-totals states, Refresh. Limits
+  tab landed round2 (docs/usage-limits.md). Owed:
+  activity chart, plan-value/pricing dialogs, provider
+  filter.
 - **/btw** (#1253): composer `/btw <question>` (repeated
   `/btw` on the same line collapses, v1 parseAside) asks
   `threads.aside {thread_id, question}`; cards stack above
