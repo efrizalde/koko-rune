@@ -5919,6 +5919,15 @@ mod tests {
                                 "window_minutes": 300,
                                 "resets_at": 1800000000 }] }]})
                     }
+                    "usage.reset_credit.redeem" => {
+                        assert_eq!(
+                            params,
+                            &json!({
+                            "provider": { "kind": "codex", "instance": "default" },
+                            "window": "primary", "confirm": true })
+                        );
+                        json!({"message": "Reset applied."})
+                    }
                     "usage.summary" => {
                         assert_eq!(params["group_by"], json!("provider"));
                         assert_eq!(params["pooled"], json!(true));
@@ -6019,6 +6028,16 @@ mod tests {
             json!("Work"),
             "accounts sequenced into the settle"
         );
+        let redeemed = run(
+            &handle,
+            crate::features::Call::RedeemReset {
+                provider: "codex".into(),
+                instance: "default".into(),
+                window: "primary".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(redeemed["message"], json!("Reset applied."));
         let migrated = run(
             &handle,
             crate::features::Call::Migrate {

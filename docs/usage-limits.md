@@ -61,9 +61,10 @@ limitFill}.ts`. Nothing cloned; shapes in
 
 - Tracked-providers menu (`usage.untracked_providers`
   settings write + exclusion fold), cross-account
-  forecast section, pooled/redeem/pricing/quota-source
-  dialogs (Manage/Use reset buttons omitted, never
-  dead), sign-in action on signed-out cards (caption
+  forecast section, pricing/quota-source dialogs
+  (Manage button omitted, never dead; pooled + redeem
+  dialogs landed round8, docs/usage-dialogs-r8.md),
+  sign-in action on signed-out cards (caption
   paints), fill-mode + tab persistence across restarts
   (session state; v1 local prefs), provider marks on
   group/card headers, entry motion on bars.

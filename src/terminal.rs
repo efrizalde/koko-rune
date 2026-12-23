@@ -42,7 +42,8 @@
 //! (history/paste real, copy/find/latest/explain/fix/
 //! select-all claimed with no selection surface yet), and
 //! sends raw bytes here; paste is [`paste_bytes`] (newlines
-//! to CR, bracketed paste waits on VT modes). History
+//! to CR, bracketed when the program asked `CSI ?2004h`).
+//! History
 //! search is the v1 panel's `history.list` ask
 //! (query/scope/failures, 120 ms debounce in the panel);
 //! clear is the protocol call v1's Settings > Storage
@@ -52,8 +53,12 @@
 //! Honesty: this is a line fold, not VT emulation — ANSI
 //! escapes are stripped, `\r` restarts the partial line,
 //! backspace pops a char. DECCKM (`CSI ?1h/l`, the
-//! application-cursor mode raw arrows encode against), the
-//! alternate screen, OSC 133 shell marks (v1 fa2733d: a
+//! application-cursor mode raw arrows encode against),
+//! bracketed paste (`?2004`), focus reporting (`?1004`,
+//! with the enable reply), OSC 0/2 tab titles, escape
+//! sequences split across output chunks (carried, like
+//! split UTF-8), the alternate screen, OSC 133 shell
+//! marks (v1 fa2733d: a
 //! finished command's exit code stamps its command line,
 //! painted as a quiet check/cross in the left padding),
 //! soft-wrap rows at the PTY width (a wrapped command marks
@@ -437,6 +442,15 @@ pub struct Session {
     /// (`CSI ?1h`), so arrows/Home/End encode `ESC O …`
     /// (v1 `model.applicationCursor`).
     pub application_cursor: bool,
+    /// Bracketed paste (`CSI ?2004h`): paste wraps in
+    /// `ESC[200~`/`ESC[201~` (v1 `model.bracketedPaste`).
+    pub bracketed_paste: bool,
+    /// Focus reporting (`CSI ?1004h`): focus in/out sends
+    /// `ESC[I`/`ESC[O` (v1 `model.focusReporting`).
+    pub focus_reporting: bool,
+    /// OSC 0/2 title the program set (v1 `titleChanged`,
+    /// shortened for the tab); wins over the daemon title.
+    title_override: Option<String>,
     /// Alternate screen active (`CSI ?1049h`): shell marks
     /// inside it are ignored (v1 fa2733d).
     alternate: bool,
@@ -447,9 +461,87 @@ pub struct Session {
     pending_command: Option<PendingCommand>,
     /// Incomplete UTF-8 tail carried across output chunks.
     carry: Vec<u8>,
+    /// Incomplete escape sequence carried across output
+    /// chunks (a CSI/OSC split by the PTY read boundary
+    /// must not leak its params as text).
+    pending_escape: String,
+    /// Reply bytes the fold owes the program (focus-report
+    /// enable answer), drained by `Terminals::apply`.
+    pending_reply: Vec<u8>,
+    /// Pane focus as last told by the view (the `?1004h`
+    /// enable reply names it, v1 `model.focused`).
+    focused: bool,
     /// A trailing `\r` whose meaning (CRLF vs redraw) the
     /// next chunk decides.
     pending_cr: bool,
+}
+
+/// Friendly shell name when `raw` is just a shell
+/// executable's path (v1 `shellExecutableLabel`, title.ts:
+/// `Administrator: ` prefix and quotes allowed, Windows
+/// consoles announce `C:\WINDOWS\system32\cmd.exe`).
+fn shell_executable_label(raw: &str) -> Option<String> {
+    let mut title = raw.trim();
+    if title.len() > 14 && title[..14].eq_ignore_ascii_case("administrator:") {
+        title = title[14..].trim_start();
+    }
+    if title.len() >= 2 && title.starts_with('"') && title.ends_with('"') {
+        title = &title[1..title.len() - 1];
+    }
+    let lower = title.to_lowercase();
+    let exe = lower.find(".exe")?;
+    let after = &title[exe + 4..];
+    if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let stem = &title[..exe];
+    let name = stem.rsplit(['/', '\\']).next().unwrap_or_default();
+    // The stem before the basename must be a path (or a
+    // drive, or nothing), never words: `foo cmd.exe` is a
+    // title, not an executable announcement.
+    let prefix = &stem[..stem.len() - name.len()];
+    let drive = prefix.len() == 2
+        && prefix.as_bytes()[0].is_ascii_alphabetic()
+        && prefix.as_bytes()[1] == b':';
+    if name.is_empty()
+        || name.chars().any(char::is_whitespace)
+        || !(prefix.is_empty() || drive || prefix.ends_with(['/', '\\']))
+    {
+        return None;
+    }
+    Some(
+        match name.to_lowercase().as_str() {
+            "cmd" => "cmd",
+            "powershell" | "pwsh" => "PowerShell",
+            "wsl" => "WSL",
+            "bash" => "bash",
+            _ => name,
+        }
+        .to_owned(),
+    )
+}
+
+/// Tab title as v1 `shortTitle` paints it: shell executable
+/// paths become the shell's name, `user@host:path` becomes
+/// the path, anything else stands trimmed.
+fn short_title(raw: &str) -> String {
+    let title = raw.trim();
+    if title.is_empty() {
+        return String::new();
+    }
+    if let Some(shell) = shell_executable_label(title) {
+        return shell;
+    }
+    if let Some((user_host, path)) = title.split_once(':')
+        && let Some((user, host)) = user_host.split_once('@')
+        && !user.is_empty()
+        && !user.chars().any(char::is_whitespace)
+        && !host.is_empty()
+        && !host.chars().any(char::is_whitespace)
+    {
+        return path.to_owned();
+    }
+    title.to_owned()
 }
 
 impl Session {
@@ -462,19 +554,31 @@ impl Session {
             partial_wrapped: false,
             subscribed: false,
             application_cursor: false,
+            bracketed_paste: false,
+            focus_reporting: false,
+            title_override: None,
             alternate: false,
             wrap_mode: true,
             pending_command: None,
             carry: Vec::new(),
+            pending_escape: String::new(),
+            pending_reply: Vec::new(),
+            focused: false,
             pending_cr: false,
         }
     }
 
-    /// Tab label: daemon title, else cwd basename, else shell.
+    /// Tab label: OSC title, else daemon title (both
+    /// shortened as v1 `shortTitle`), else cwd basename.
     pub fn label(&self) -> String {
-        let title = self.info.title.trim();
+        let raw = self
+            .title_override
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(&self.info.title);
+        let title = short_title(raw);
         if !title.is_empty() {
-            return title.to_owned();
+            return title;
         }
         let base = self
             .info
@@ -705,15 +809,23 @@ impl Session {
     /// Line fold: ANSI escapes stripped, `\n` completes a
     /// line, `\r` restarts the partial (progress redraws),
     /// backspace pops, other controls drop, printing wraps
-    /// at the PTY width.
+    /// at the PTY width. An escape sequence split across
+    /// output chunks is carried whole to the next chunk.
     fn push_text(&mut self, text: &str) {
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
+        let combined;
+        let mut rest = if self.pending_escape.is_empty() {
+            text
+        } else {
+            combined = format!("{}{text}", std::mem::take(&mut self.pending_escape));
+            &combined
+        };
+        while let Some(ch) = rest.chars().next() {
             if self.pending_cr {
                 self.pending_cr = false;
                 if ch == '\n' {
                     // CRLF: the \r was half the line ending.
                     self.complete_line();
+                    rest = &rest[ch.len_utf8()..];
                     continue;
                 }
                 // Bare \r: redraw restarts the partial line.
@@ -721,7 +833,24 @@ impl Session {
                 self.partial_exit_code = None;
             }
             match ch {
-                '\u{1b}' => self.skip_escape(&mut chars),
+                '\u{1b}' => match escape_len(rest) {
+                    Some(len) => {
+                        let sequence = rest[..len].to_owned();
+                        rest = &rest[len..];
+                        self.apply_escape(&sequence);
+                    }
+                    None => {
+                        // Split by the chunk boundary: carry
+                        // it, unless it grows past any real
+                        // sequence (a program that never
+                        // terminates its OSC must not wedge
+                        // the fold or eat memory).
+                        if rest.len() <= MAX_ESCAPE_CARRY {
+                            self.pending_escape = rest.to_owned();
+                        }
+                        return;
+                    }
+                },
                 '\n' => self.complete_line(),
                 '\r' => self.pending_cr = true,
                 '\u{8}' => {
@@ -735,82 +864,146 @@ impl Session {
                 ch if ch.is_control() => {}
                 ch => self.push_char(ch),
             }
+            if ch != '\u{1b}' {
+                rest = &rest[ch.len_utf8()..];
+            }
         }
     }
 }
 
+/// Longest incomplete escape carried across chunks; past
+/// this the sequence is dropped as unterminated junk.
+const MAX_ESCAPE_CARRY: usize = 64 * 1024;
+
+/// Byte length of the complete escape sequence starting
+/// `text` (which starts with ESC), or `None` when the
+/// chunk ends inside it: CSI (`[params final`), string
+/// sequences (OSC `]`, DCS `P`, SOS `X`, PM `^`, APC `_`,
+/// ended by BEL or ST), charset/intermediate sequences
+/// (`(B`, `#8`), or a two-char sequence.
+fn escape_len(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices();
+    chars.next(); // ESC
+    let (_, second) = chars.next()?;
+    match second {
+        '[' => {
+            for (at, ch) in chars {
+                if ('\u{40}'..='\u{7e}').contains(&ch) {
+                    return Some(at + ch.len_utf8());
+                }
+            }
+            None
+        }
+        ']' | 'P' | 'X' | '^' | '_' => {
+            let mut prev = '\0';
+            for (at, ch) in chars {
+                if ch == '\u{7}' || (prev == '\u{1b}' && ch == '\\') {
+                    return Some(at + ch.len_utf8());
+                }
+                prev = ch;
+            }
+            None
+        }
+        ch if ('\u{20}'..='\u{2f}').contains(&ch) => {
+            for (at, next) in chars {
+                if ('\u{30}'..='\u{7e}').contains(&next) {
+                    return Some(at + next.len_utf8());
+                }
+                if !('\u{20}'..='\u{2f}').contains(&next) {
+                    return Some(at);
+                }
+            }
+            None
+        }
+        _ => Some(1 + second.len_utf8()),
+    }
+}
+
 impl Session {
-    /// Skips one escape sequence after ESC: CSI (`[..final`),
-    /// OSC (`]..BEL` or `]..ESC\`), or a two-char sequence.
-    /// Modes the fold keeps: DECCKM (`CSI ?1h/l`, raw arrows
-    /// encode against it), DECAWM (`CSI ?7h/l`), the
-    /// alternate screen (`CSI ?1049h/l` and kin), erase
-    /// display/line (`CSI J`/`K`, mark removal), and OSC 133
-    /// shell marks. RIS (`ESC c`) resets them with
-    /// everything else, scrollback included (v1 full reset).
-    fn skip_escape(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    /// Applies one complete escape sequence. Modes the fold
+    /// keeps: DECCKM (`CSI ?1h/l`), DECAWM (`?7`), focus
+    /// reporting (`?1004`, enable answers with the current
+    /// focus as v1 does), bracketed paste (`?2004`), the
+    /// alternate screen (`?1049h/l` and kin), erase
+    /// display/line (`CSI J`/`K`), soft reset (`CSI !p`,
+    /// v1 `softReset`: cursor/bracketed/wrap reset, focus
+    /// reporting kept), OSC 0/2 titles, and OSC 133 shell
+    /// marks. RIS (`ESC c`) resets everything, scrollback
+    /// included (v1 full reset).
+    fn apply_escape(&mut self, sequence: &str) {
+        let mut chars = sequence.chars();
+        chars.next(); // ESC
         match chars.next() {
             Some('[') => {
-                let mut params = String::new();
-                for ch in chars.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&ch) {
-                        if params.starts_with('?') && (ch == 'h' || ch == 'l') {
-                            // Private modes may arrive batched
-                            // (`?1;25h`); ?1, ?7 and the
-                            // alternate screen modes are tracked.
-                            for mode in params[1..].split(';') {
-                                match mode {
-                                    "1" => self.application_cursor = ch == 'h',
-                                    "7" => self.wrap_mode = ch == 'h',
-                                    "47" | "1047" | "1049" => {
-                                        self.alternate = ch == 'h';
-                                    }
-                                    _ => {}
+                let inner = &sequence[2..];
+                let (params, final_byte) = inner.split_at(inner.len() - 1);
+                if params.starts_with('?') && (final_byte == "h" || final_byte == "l") {
+                    let on = final_byte == "h";
+                    // Private modes may arrive batched (`?1;25h`).
+                    for mode in params[1..].split(';') {
+                        match mode {
+                            "1" => self.application_cursor = on,
+                            "7" => self.wrap_mode = on,
+                            "47" | "1047" | "1049" => self.alternate = on,
+                            "1004" => {
+                                self.focus_reporting = on;
+                                if on {
+                                    self.pending_reply.extend_from_slice(if self.focused {
+                                        b"\x1b[I"
+                                    } else {
+                                        b"\x1b[O"
+                                    });
                                 }
                             }
-                        } else if ch == 'J' || ch == 'K' {
-                            // Erase display/line, selective
-                            // (`?J`/`?K`) included, as in v1.
-                            let mode = params
-                                .trim_start_matches('?')
-                                .split(';')
-                                .next()
-                                .and_then(|first| first.parse::<u32>().ok())
-                                .unwrap_or(0);
-                            if ch == 'J' {
-                                self.erase_display(mode);
-                            } else {
-                                self.erase_line(mode);
-                            }
+                            "2004" => self.bracketed_paste = on,
+                            _ => {}
                         }
-                        break;
                     }
-                    params.push(ch);
+                } else if final_byte == "J" || final_byte == "K" {
+                    // Erase display/line, selective (`?J`/`?K`)
+                    // included, as in v1.
+                    let mode = params
+                        .trim_start_matches('?')
+                        .split(';')
+                        .next()
+                        .and_then(|first| first.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    if final_byte == "J" {
+                        self.erase_display(mode);
+                    } else {
+                        self.erase_line(mode);
+                    }
+                } else if params == "!" && final_byte == "p" {
+                    self.application_cursor = false;
+                    self.bracketed_paste = false;
+                    self.wrap_mode = true;
                 }
             }
             Some(']') => {
-                let mut payload = String::new();
-                let mut prev = '\0';
-                for ch in chars.by_ref() {
-                    if ch == '\u{7}' || (prev == '\u{1b}' && ch == '\\') {
-                        break;
-                    }
-                    if prev == '\u{1b}' {
-                        payload.push(prev);
-                    }
-                    if ch != '\u{1b}' {
-                        payload.push(ch);
-                    }
-                    prev = ch;
-                }
+                let payload = sequence[2..]
+                    .trim_end_matches('\u{7}')
+                    .trim_end_matches("\u{1b}\\");
                 if let Some(rest) = payload.strip_prefix("133;") {
                     self.shell_mark(rest);
                 } else if payload == "133" {
                     self.shell_mark("");
+                } else if let Some(title) = payload
+                    .strip_prefix("0;")
+                    .or_else(|| payload.strip_prefix("2;"))
+                {
+                    // v1 caps the stored title at 200 chars
+                    // and only paints a non-empty shortening.
+                    let title: String = title.chars().take(200).collect();
+                    if !short_title(&title).is_empty() {
+                        self.title_override = Some(title);
+                    }
                 }
             }
             Some('c') => {
                 self.application_cursor = false;
+                self.bracketed_paste = false;
+                self.focus_reporting = false;
+                self.title_override = None;
                 self.alternate = false;
                 self.wrap_mode = true;
                 self.pending_command = None;
@@ -985,6 +1178,9 @@ pub struct Terminals {
     scope: Option<Option<String>>,
     /// Seeded parity scene: never dial, never queue.
     seeded: bool,
+    /// Screen holds keyboard focus (view-told); focus
+    /// reporting answers against it.
+    focused: bool,
 }
 
 impl Terminals {
@@ -1009,10 +1205,16 @@ impl Terminals {
             partial_wrapped: false,
             subscribed: true,
             application_cursor: false,
+            bracketed_paste: false,
+            focus_reporting: false,
+            title_override: None,
             alternate: false,
             wrap_mode: true,
             pending_command: None,
             carry: Vec::new(),
+            pending_escape: String::new(),
+            pending_reply: Vec::new(),
+            focused: false,
             pending_cr: false,
         }];
         self.active = Some(String::new());
@@ -1155,6 +1357,31 @@ impl Terminals {
         };
         self.queue_input(&active, bytes, None);
         true
+    }
+
+    /// Screen focus changed (v1 onFocus/onBlur): when the
+    /// program asked for focus reporting (`CSI ?1004h`),
+    /// tell it `ESC[I` / `ESC[O` through the same ordered
+    /// input stream as keys and paste.
+    pub fn focus_in(&mut self) {
+        self.focused = true;
+        if self
+            .active_session()
+            .is_some_and(|session| session.focus_reporting)
+        {
+            self.send_raw(b"\x1b[I");
+        }
+    }
+
+    /// Screen lost focus; see [`Self::focus_in`].
+    pub fn focus_out(&mut self) {
+        self.focused = false;
+        if self
+            .active_session()
+            .is_some_and(|session| session.focus_reporting)
+        {
+            self.send_raw(b"\x1b[O");
+        }
     }
 
     /// One key press against the active session, encoded as
@@ -1448,8 +1675,19 @@ impl Terminals {
                 None
             }
             In::Output { terminal_id, bytes } => {
-                if let Some(session) = self.sessions.iter_mut().find(|s| s.info.id == terminal_id) {
-                    session.push_bytes(&bytes);
+                let focused = self.focused && self.active.as_deref() == Some(&terminal_id);
+                let reply = match self.sessions.iter_mut().find(|s| s.info.id == terminal_id) {
+                    Some(session) => {
+                        session.focused = focused;
+                        session.push_bytes(&bytes);
+                        std::mem::take(&mut session.pending_reply)
+                    }
+                    None => Vec::new(),
+                };
+                // Fold replies (focus-report enable) ride the
+                // ordered input stream back to that terminal.
+                if !reply.is_empty() && !self.seeded {
+                    self.queue_input(&terminal_id, &reply, None);
                 }
                 None
             }
@@ -1787,12 +2025,27 @@ fn ctrl_byte_shifted(ch: char) -> Option<Vec<u8>> {
     }
 }
 
-/// Bytes a paste sends the program (v1 `terminalPaste`
-/// without bracketed paste, whose mode waits on the VT
-/// emulator): xterm.js turns pasted newlines into
-/// carriage returns.
-pub fn paste_bytes(text: &str) -> Vec<u8> {
-    text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+/// Paste framing the program asked for (`CSI ?2004h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paste {
+    /// Bare text, newlines to CR.
+    Plain,
+    /// Wrapped in `ESC[200~`/`ESC[201~`, ESC stripped.
+    Bracketed,
+}
+
+/// Bytes a paste sends the program (v1 `terminalPaste`):
+/// xterm.js turns pasted newlines into carriage returns;
+/// bracketed (`CSI ?2004h`) wraps in `ESC[200~`/`ESC[201~`
+/// with any ESC in the text stripped — the delimiters are
+/// protocol, never part of the pasted text.
+pub fn paste_bytes(text: &str, mode: Paste) -> Vec<u8> {
+    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    if mode == Paste::Bracketed {
+        format!("\u{1b}[200~{}\u{1b}[201~", text.replace('\u{1b}', "")).into_bytes()
+    } else {
+        text.into_bytes()
+    }
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2474,8 +2727,13 @@ mod tests {
         assert!(term.history[0].finished);
         assert_eq!(term.history[1].project_name, None);
         assert!(!term.history[1].finished);
-        // Paste: newlines become carriage returns (v1).
-        assert_eq!(paste_bytes("a\r\nb\nc\rd"), b"a\rb\rc\rd");
+        // Paste: newlines become carriage returns (v1);
+        // bracketed wraps and strips ESC from the text.
+        assert_eq!(paste_bytes("a\r\nb\nc\rd", Paste::Plain), b"a\rb\rc\rd");
+        assert_eq!(
+            paste_bytes("a\n\u{1b}[201~evil", Paste::Bracketed),
+            b"\x1b[200~a\r[201~evil\x1b[201~"
+        );
         // Insert sends no newline; run sends command + Enter.
         assert!(term.pick_history(1, HistoryPick::Insert));
         assert!(term.pick_history(0, HistoryPick::Run));
@@ -2511,5 +2769,65 @@ mod tests {
                 .contains("clear failed")
         );
         assert_eq!(parse_history_cleared(&json!({ "cleared": 7 })), 7);
+    }
+
+    #[test]
+    fn vt_modes_split_escape_title_and_focus() {
+        let mut term = Terminals::default();
+        term.open(Some("t1".into()));
+        term.apply(In::Listed(Ok(vec![info("term-1")])));
+        term.outbox.clear();
+        let out = |term: &mut Terminals, bytes: &[u8]| {
+            term.apply(In::Output {
+                terminal_id: "term-1".into(),
+                bytes: bytes.to_vec(),
+            });
+        };
+        let sent = |term: &Terminals| -> Vec<u8> {
+            term.outbox
+                .iter()
+                .flat_map(|out| match out {
+                    Out::Input { bytes, .. } => bytes.clone(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        };
+        // Bracketed paste + focus reporting on; enabling
+        // focus reporting answers with current focus (v1).
+        out(&mut term, b"\x1b[?2004h\x1b[?1004h");
+        let session = term.active_session().unwrap();
+        assert!(session.bracketed_paste && session.focus_reporting);
+        assert_eq!(sent(&term), b"\x1b[O", "unfocused enable reply");
+        term.outbox.clear();
+        term.focus_in();
+        term.focus_out();
+        assert_eq!(sent(&term), b"\x1b[I\x1b[O");
+        // Escape split across chunks: params never leak,
+        // the mode still lands; OSC title split too.
+        term.outbox.clear();
+        out(&mut term, b"$ \x1b[?200");
+        out(&mut term, b"4l\x1b]2;grope@host:~/koko\x07");
+        let session = term.active_session().unwrap();
+        assert!(!session.bracketed_paste);
+        assert_eq!(session.partial, "$ ");
+        assert_eq!(session.label(), "~/koko");
+        // DCS payload and charset sequences print nothing.
+        out(&mut term, b"\x1bPz$rg\x1b\\\x1b(Bok");
+        assert_eq!(term.active_session().unwrap().partial, "$ ok");
+        // Soft reset drops bracketed/cursor modes, keeps
+        // focus reporting (v1 softReset); RIS drops all.
+        out(&mut term, b"\x1b[?2004h\x1b[?1h\x1b[!p");
+        let session = term.active_session().unwrap();
+        assert!(!session.bracketed_paste && !session.application_cursor);
+        assert!(session.focus_reporting);
+        out(&mut term, b"\x1bc");
+        let session = term.active_session().unwrap();
+        assert!(!session.focus_reporting);
+        assert_eq!(session.label(), "alpha-service", "title reset to cwd");
+        // Shell-executable titles shorten (v1 title.ts).
+        assert_eq!(short_title(r"C:\WINDOWS\system32\cmd.exe"), "cmd");
+        assert_eq!(short_title("Administrator: pwsh.exe"), "PowerShell");
+        assert_eq!(short_title("foo cmd.exe"), "foo cmd.exe");
+        assert_eq!(short_title("vim"), "vim");
     }
 }
