@@ -327,6 +327,21 @@ pub struct Request {
     pub mono_well: bool,
     /// (row label, daemon decision kind); Decline is last.
     pub options: Vec<(String, String)>,
+    /// Daemon tool name (`AskUserQuestion`, `ui_input`, …);
+    /// empty on seeded rows.
+    pub tool: String,
+    /// Thread the request belongs to.
+    pub thread_id: String,
+    /// Secret question: typed answers are never kept or
+    /// returned (v1 2919c24).
+    pub secret: bool,
+    /// A typed answer field paints (v1 `custom && !secret`,
+    /// plus the ui_input/ui_editor form).
+    pub custom: bool,
+    /// Form prefill (`ui_input`/`ui_editor` input value).
+    pub prefill: String,
+    /// Summary line for the returned-answer prefix.
+    pub summary: String,
 }
 
 /// Seeded queue: command approval, edit approval, question —
@@ -350,6 +365,12 @@ pub fn seed_requests() -> Vec<Request> {
                     "decline".to_owned(),
                 ),
             ],
+            tool: String::new(),
+            thread_id: String::new(),
+            secret: false,
+            custom: false,
+            prefill: String::new(),
+            summary: String::new(),
         },
         Request {
             id: "r4-approval-2".to_owned(),
@@ -368,6 +389,12 @@ pub fn seed_requests() -> Vec<Request> {
                     "decline".to_owned(),
                 ),
             ],
+            tool: String::new(),
+            thread_id: String::new(),
+            secret: false,
+            custom: false,
+            prefill: String::new(),
+            summary: String::new(),
         },
         Request {
             id: "r4-approval-3".to_owned(),
@@ -383,8 +410,280 @@ pub fn seed_requests() -> Vec<Request> {
                     "decline".to_owned(),
                 ),
             ],
+            tool: String::new(),
+            thread_id: String::new(),
+            secret: false,
+            custom: false,
+            prefill: String::new(),
+            summary: String::new(),
         },
     ]
+}
+
+/// A file or picture added to a question card (v1
+/// `QuestionDraftAttachment`, 2919c24).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionDraftAttachment {
+    pub kind: String,
+    pub name: String,
+    pub asset_id: Option<String>,
+    pub path: Option<String>,
+}
+
+/// One question's kept answer (v1 `QuestionDraftAnswer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionDraftAnswer {
+    pub id: String,
+    pub title: String,
+    pub selected: Vec<String>,
+    pub custom: String,
+    pub attachments: Vec<QuestionDraftAttachment>,
+    pub touched: bool,
+}
+
+/// Draft answers to a pending question (v1
+/// `QuestionDraft`, 2919c24): kept so a question that
+/// closes without a recorded answer (expired, declined)
+/// can give the user's words and attachments back. Secret
+/// answers are never kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionDraft {
+    pub key: String,
+    pub thread_id: String,
+    pub answers: Vec<QuestionDraftAnswer>,
+    pub updated_at: i64,
+    /// Closed without an answer and no composer took the
+    /// draft back yet: stays for the restore notice.
+    pub restore_pending: bool,
+}
+
+/// The follow-up "Reply in chat" sends (v1
+/// `replyInChatMessage`).
+pub fn reply_in_chat_message(question: &str, answer: &str) -> String {
+    let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("For “{question}”: {answer}")
+}
+
+/// The answer values one draft answer holds: picks, then
+/// typed text (v1 `draftAnswerValues`).
+pub fn draft_answer_values(answer: &QuestionDraftAnswer) -> Vec<String> {
+    let mut values = answer.selected.clone();
+    let custom = answer.custom.trim();
+    if !custom.is_empty() {
+        values.push(custom.to_owned());
+    }
+    values
+}
+
+/// A draft is worth keeping only when a touched answer
+/// says something or carries an attachment (v1
+/// `draftWorthSaving`, 2919c24).
+pub fn draft_worth_saving(draft: &QuestionDraft) -> bool {
+    draft.answers.iter().any(|answer| {
+        answer.touched
+            && (!draft_answer_values(answer).is_empty() || !answer.attachments.is_empty())
+    })
+}
+
+/// Composer lines a draft restores, in question order
+/// (v1 `draftRestoreLines`).
+pub fn draft_restore_lines(draft: &QuestionDraft) -> Vec<String> {
+    draft
+        .answers
+        .iter()
+        .filter_map(|answer| {
+            let values = if answer.touched {
+                draft_answer_values(answer)
+            } else {
+                Vec::new()
+            };
+            (!values.is_empty()).then(|| reply_in_chat_message(&answer.title, &values.join(", ")))
+        })
+        .collect()
+}
+
+/// Attachments a draft returns, each file/upload once
+/// (v1 `draftRestoreAttachments`, 2919c24).
+pub fn draft_restore_attachments(draft: &QuestionDraft) -> Vec<QuestionDraftAttachment> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for answer in &draft.answers {
+        if !answer.touched {
+            continue;
+        }
+        for item in &answer.attachments {
+            let key = if let Some(asset) = &item.asset_id {
+                format!("asset:{asset}")
+            } else if let Some(path) = &item.path {
+                format!("path:{path}")
+            } else {
+                continue;
+            };
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+/// Merge restored lines into composer text: lines already
+/// present are skipped, the rest append after the
+/// existing draft (v1 `mergeRestoreText`).
+pub fn merge_restore_text(existing: &str, lines: &[String]) -> String {
+    let fresh: Vec<&String> = lines
+        .iter()
+        .filter(|line| !line.is_empty() && !existing.contains(line.as_str()))
+        .collect();
+    if fresh.is_empty() {
+        return existing.to_owned();
+    }
+    let joined = fresh
+        .iter()
+        .map(|line| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if existing.trim().is_empty() {
+        joined
+    } else {
+        format!("{}\n\n{joined}", existing.trim_end())
+    }
+}
+
+/// Saved drafts read back defensively (v1
+/// `parseQuestionDrafts`, 2919c24): malformed entries
+/// drop, attachment-only drafts survive, restore-pending
+/// survives.
+pub fn parse_question_drafts(raw: &serde_json::Value) -> Vec<QuestionDraft> {
+    let Some(map) = raw.as_object() else {
+        return Vec::new();
+    };
+    let strings = |value: Option<&serde_json::Value>| -> Vec<String> {
+        value
+            .and_then(serde_json::Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut out: Vec<QuestionDraft> = Vec::new();
+    for (key, value) in map {
+        let Some(thread_id) = value.get("threadId").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(answers_raw) = value.get("answers").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let answers: Vec<QuestionDraftAnswer> = answers_raw
+            .iter()
+            .filter_map(|answer| {
+                let id = answer.get("id").and_then(serde_json::Value::as_str)?;
+                let title = answer.get("title").and_then(serde_json::Value::as_str)?;
+                let attachments: Vec<QuestionDraftAttachment> = answer
+                    .get("attachments")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                let name = item.get("name").and_then(serde_json::Value::as_str)?;
+                                let kind = item.get("kind").and_then(serde_json::Value::as_str)?;
+                                if name.is_empty() || !matches!(kind, "image" | "file" | "window") {
+                                    return None;
+                                }
+                                let asset_id = item
+                                    .get("asset_id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .filter(|id| !id.is_empty())
+                                    .map(str::to_owned);
+                                let path = item
+                                    .get("path")
+                                    .and_then(serde_json::Value::as_str)
+                                    .filter(|path| !path.is_empty())
+                                    .map(str::to_owned);
+                                (asset_id.is_some() || path.is_some()).then(|| {
+                                    QuestionDraftAttachment {
+                                        kind: kind.to_owned(),
+                                        name: name.to_owned(),
+                                        asset_id,
+                                        path,
+                                    }
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(QuestionDraftAnswer {
+                    id: id.to_owned(),
+                    title: title.to_owned(),
+                    selected: strings(answer.get("selected")),
+                    custom: answer
+                        .get("custom")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    attachments,
+                    touched: answer.get("touched").and_then(serde_json::Value::as_bool)
+                        == Some(true),
+                })
+            })
+            .collect();
+        let draft = QuestionDraft {
+            key: key.clone(),
+            thread_id: thread_id.to_owned(),
+            answers,
+            updated_at: value
+                .get("updatedAt")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+            restore_pending: value
+                .get("restorePending")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true),
+        };
+        if draft_worth_saving(&draft) {
+            out.push(draft);
+        }
+    }
+    // Prune to the newest 50 (v1 `pruneQuestionDrafts`).
+    out.sort_by_key(|draft| std::cmp::Reverse(draft.updated_at));
+    out.truncate(50);
+    out
+}
+
+/// Drafts as the persisted JSON object (v1 store shape).
+pub fn question_drafts_json(drafts: &[QuestionDraft]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for draft in drafts {
+        map.insert(
+            draft.key.clone(),
+            serde_json::json!({
+                "key": draft.key,
+                "threadId": draft.thread_id,
+                "updatedAt": draft.updated_at,
+                "restorePending": draft.restore_pending,
+                "answers": draft.answers.iter().map(|answer| serde_json::json!({
+                    "id": answer.id,
+                    "title": answer.title,
+                    "selected": answer.selected,
+                    "custom": answer.custom,
+                    "touched": answer.touched,
+                    "attachments": answer.attachments.iter().map(|item| serde_json::json!({
+                        "kind": item.kind,
+                        "name": item.name,
+                        "asset_id": item.asset_id,
+                        "path": item.path,
+                    })).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            }),
+        );
+    }
+    serde_json::Value::Object(map)
 }
 
 /// One schedules-list row (v1 `Schedule` subset the list
@@ -507,6 +806,24 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             .collect();
         options.push(decline);
         (title, labels.join(" · "), false, options)
+    } else if tool == "ui_input" || tool == "ui_editor" {
+        // Pi form (v1 UserInputPanel): typed answer field,
+        // Send + Decline rows.
+        let title = if get("summary").is_empty() {
+            "Question".to_owned()
+        } else {
+            get("summary").to_owned()
+        };
+        (
+            title,
+            input
+                .get("placeholder")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            false,
+            vec![("Send".to_owned(), "allow_once".to_owned()), decline],
+        )
     } else {
         (
             if get("summary").is_empty() {
@@ -519,6 +836,32 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
             vec![("Allow once".to_owned(), "allow_once".to_owned()), decline],
         )
     };
+    // Question spec flags (v1 questionsFor): normalized
+    // `questions` win, else the harness input shape.
+    let spec = v
+        .pointer("/questions/0")
+        .or_else(|| input.pointer("/questions/0"));
+    let flag = |keys: &[&str]| {
+        spec.is_some_and(|spec| {
+            keys.iter()
+                .any(|key| spec.get(key).and_then(serde_json::Value::as_bool) == Some(true))
+        })
+    };
+    let secret = flag(&["secret", "isSecret"]);
+    let custom = if tool == "ui_input" || tool == "ui_editor" {
+        !secret
+    } else if tool == "AskUserQuestion" {
+        !secret
+            && spec.is_none_or(|spec| {
+                spec.get("allow_custom")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(false)
+                    && spec.get("custom").and_then(serde_json::Value::as_bool) != Some(false)
+                    && spec.get("isOther").and_then(serde_json::Value::as_bool) != Some(false)
+            })
+    } else {
+        false
+    };
     Request {
         id: get("id").to_owned(),
         title,
@@ -526,6 +869,17 @@ pub fn request_from_approval(v: &serde_json::Value, chip: &str) -> Request {
         well,
         mono_well: mono,
         options,
+        tool: tool.to_owned(),
+        thread_id: get("thread_id").to_owned(),
+        secret,
+        custom,
+        prefill: input
+            .get("prefill")
+            .or_else(|| input.get("value"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        summary: get("summary").to_owned(),
     }
 }
 
@@ -1192,6 +1546,15 @@ pub struct Settings {
     /// Daemon-shaped patch log: `key=value` per control change.
     pub patches: Vec<String>,
     pub requests: Vec<Request>,
+    /// Typed answer on the front question/form card.
+    pub request_custom: TextEdit,
+    /// Approval id `request_custom` belongs to.
+    pub request_custom_for: String,
+    /// Kept question drafts (v1 questionDrafts store).
+    pub question_drafts: Vec<QuestionDraft>,
+    /// Drafts were loaded from disk (live only): only then
+    /// do changes persist back.
+    pub drafts_loaded: bool,
     /// Decision kinds answered, in order.
     pub answered: Vec<String>,
 }
@@ -1288,9 +1651,23 @@ impl Default for Settings {
             outbox: Vec::new(),
             patches: Vec::new(),
             requests: Vec::new(),
+            request_custom: TextEdit::default(),
+            request_custom_for: String::new(),
+            question_drafts: Vec::new(),
+            drafts_loaded: false,
             answered: Vec::new(),
         }
     }
+}
+
+/// A declined question's typed answer on its way back to
+/// the composer (v1 2919c24).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclinedReturn {
+    pub key: String,
+    pub thread_id: String,
+    pub lines: Vec<String>,
+    pub attachments: Vec<QuestionDraftAttachment>,
 }
 
 impl Settings {
@@ -2067,12 +2444,94 @@ impl Settings {
         self.pair = Some(pair);
     }
 
-    /// Answer the front request with option `i`; the queue
-    /// advances and the decision kind is recorded.
-    pub fn answer(&mut self, i: usize) {
-        if self.requests.is_empty() {
+    /// Keep the typed-answer field bound to the front
+    /// request: a new front card starts from its prefill
+    /// (or its kept draft's typed answer, v1 reopen).
+    pub fn sync_request_custom(&mut self) {
+        let Some(front) = self.requests.first() else {
+            return;
+        };
+        if self.request_custom_for == front.id {
             return;
         }
+        self.request_custom_for = front.id.clone();
+        let kept = self
+            .question_drafts
+            .iter()
+            .find(|draft| draft.key == front.id)
+            .and_then(|draft| draft.answers.first())
+            .map(|answer| answer.custom.clone())
+            .filter(|custom| !custom.is_empty());
+        self.request_custom = TextEdit::new(kept.as_deref().unwrap_or(&front.prefill));
+    }
+
+    /// Load kept question drafts from the app root (live
+    /// startup; seeded scenes never load, so snaps and
+    /// tests stay hermetic).
+    pub fn load_question_drafts(&mut self) {
+        self.drafts_loaded = true;
+        let Some(path) = crate::bundle::data_dir()
+            .parent()
+            .map(|root| root.join("question-drafts.json"))
+        else {
+            return;
+        };
+        if let Some(value) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        {
+            self.question_drafts = parse_question_drafts(&value);
+        }
+    }
+
+    fn save_question_drafts(&self) {
+        if !self.drafts_loaded {
+            return;
+        }
+        let Some(root) = crate::bundle::data_dir()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+        else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&root);
+        let _ = std::fs::write(
+            root.join("question-drafts.json"),
+            question_drafts_json(&self.question_drafts).to_string(),
+        );
+    }
+
+    pub fn clear_question_draft(&mut self, key: &str) {
+        self.question_drafts.retain(|draft| draft.key != key);
+        self.save_question_drafts();
+    }
+
+    /// A declined draft no composer took back stays saved
+    /// for the restore notice (v1
+    /// `markQuestionDraftRestorePending`).
+    pub fn mark_question_draft_restore_pending(&mut self, key: &str) {
+        if let Some(draft) = self
+            .question_drafts
+            .iter_mut()
+            .find(|draft| draft.key == key)
+        {
+            draft.restore_pending = true;
+        }
+        self.save_question_drafts();
+    }
+
+    /// Answer the front request with option `i`; the queue
+    /// advances and the decision kind is recorded.
+    /// Declining a question returns its typed answer (and
+    /// any kept attachments) for the composer (v1
+    /// 2919c24): secret answers never return, declining
+    /// with nothing typed returns `None` and leaves the
+    /// composer untouched.
+    pub fn answer(&mut self, i: usize) -> Option<DeclinedReturn> {
+        if self.requests.is_empty() {
+            return None;
+        }
+        self.sync_request_custom();
         let front = self.requests.remove(0);
         let kind = front
             .options
@@ -2080,17 +2539,92 @@ impl Settings {
             .map_or("decline", |(_, kind)| kind.as_str())
             .to_owned();
         self.outbox.push(Out::Respond {
-            id: front.id,
+            id: front.id.clone(),
             decision: if kind == "decline" {
                 "deny".to_owned()
             } else {
                 kind.clone()
             },
         });
-        self.answered.push(kind);
+        self.answered.push(kind.clone());
         if self.requests.is_empty() {
             self.requests_open = false;
         }
+        let typed = self.request_custom.text.trim().to_owned();
+        let touched =
+            front.custom && !front.secret && !typed.is_empty() && typed != front.prefill.trim();
+        self.request_custom = TextEdit::default();
+        self.request_custom_for = String::new();
+        if kind != "decline" {
+            self.clear_question_draft(&front.id);
+            return None;
+        }
+        // Kept draft (reopened card / attachments) merges
+        // with what was typed on this card.
+        let mut draft = self
+            .question_drafts
+            .iter()
+            .find(|draft| draft.key == front.id)
+            .cloned()
+            .unwrap_or_else(|| QuestionDraft {
+                key: front.id.clone(),
+                thread_id: front.thread_id.clone(),
+                answers: Vec::new(),
+                updated_at: 0,
+                restore_pending: false,
+            });
+        if front.secret {
+            draft.answers.clear();
+        } else if touched {
+            let title = if front.tool == "ui_input" || front.tool == "ui_editor" {
+                if front.summary.is_empty() {
+                    "Question".to_owned()
+                } else {
+                    front.summary.clone()
+                }
+            } else {
+                front.title.clone()
+            };
+            let id = if front.tool == "ui_input" || front.tool == "ui_editor" {
+                "form"
+            } else {
+                "0"
+            };
+            if let Some(answer) = draft.answers.first_mut() {
+                answer.title = title;
+                answer.custom = typed;
+                answer.touched = true;
+            } else {
+                draft.answers.push(QuestionDraftAnswer {
+                    id: id.to_owned(),
+                    title,
+                    selected: Vec::new(),
+                    custom: typed,
+                    attachments: Vec::new(),
+                    touched: true,
+                });
+            }
+        }
+        draft.thread_id = front.thread_id.clone();
+        draft.updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(0));
+        draft.restore_pending = false;
+        let lines = draft_restore_lines(&draft);
+        let attachments = draft_restore_attachments(&draft);
+        if lines.is_empty() && attachments.is_empty() {
+            self.clear_question_draft(&front.id);
+            return None;
+        }
+        self.question_drafts.retain(|held| held.key != front.id);
+        self.question_drafts.push(draft);
+        self.save_question_drafts();
+        Some(DeclinedReturn {
+            key: front.id,
+            thread_id: front.thread_id,
+            lines,
+            attachments,
+        })
     }
 
     /// Tab indices matching the search query (label + keywords;
@@ -8529,7 +9063,66 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     let st = &s.settings;
     let mut column = col().key("requests-column").w(735.0).items_center();
     let Some(front) = st.requests.first() else {
-        return column;
+        // Restore notice (v1 ExpiredNotice, 2454237): a
+        // declined/expired draft no composer took back yet.
+        // Sentence hint wraps and shrinks so it never clips
+        // behind Dismiss/Restore at narrow widths.
+        let thread_id = crate::current_thread_id(s);
+        let pending = st.question_drafts.iter().find(|draft| {
+            draft.restore_pending
+                && (draft.thread_id.is_empty() || draft.thread_id == thread_id)
+                && (!draft_restore_lines(draft).is_empty()
+                    || !draft_restore_attachments(draft).is_empty())
+        });
+        let Some(pending) = pending else {
+            return column;
+        };
+        let key = pending.key.clone();
+        let dismiss_key = key.clone();
+        return column.child(
+            col()
+                .key("request-restore-notice")
+                .w(735.0)
+                .radius(13.0)
+                .fill(t.popover)
+                .border(1.0, t.wash(0.076))
+                .px(16.0)
+                .py(12.0)
+                .gap(4.0)
+                .child(label("Your typed answer is saved", 14.0, 600.0, t.text))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(10.0)
+                        .child(
+                            label(
+                                "Restore them into the composer to review and send.",
+                                13.0,
+                                400.0,
+                                t.dim(0.62),
+                            )
+                            .wrap()
+                            .grow(1.0)
+                            .shrink(),
+                        )
+                        .child(button(
+                            "request-restore-dismiss",
+                            "Dismiss",
+                            t,
+                            move |s: &mut State| {
+                                s.settings.clear_question_draft(&dismiss_key);
+                            },
+                        ))
+                        .child(button(
+                            "request-restore-answers",
+                            "Restore answers",
+                            t,
+                            move |s: &mut State| {
+                                crate::restore_pending_draft(s, &key);
+                            },
+                        )),
+                ),
+        );
     };
     // Sheets peeking above the card while more wait (max 2).
     let sliver = |width: f32, alpha: f32| {
@@ -8665,6 +9258,36 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .border(1.0, t.wash(0.06))
             .child(well_text),
     );
+    // Typed answer (v1 QuestionCard custom field /
+    // ui_input form): declining returns it to the composer.
+    if front.custom {
+        body = body.child(
+            col()
+                .key("request-custom")
+                .mt(10.0)
+                .gap(6.0)
+                .child(label("Your answer", 12.0, 500.0, t.dim(0.62)))
+                .child(
+                    row()
+                        .h(32.0)
+                        .items_center()
+                        .px(10.0)
+                        .radius(9.0)
+                        .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                        .border(1.0, t.wash(0.08))
+                        .child(
+                            text_input(&st.request_custom, font(13.5, 400.0))
+                                .key("request-custom-input")
+                                .label("Your answer")
+                                .color(t.text)
+                                .placeholder("Type your answer".to_owned(), t.dim(0.5))
+                                .on_edit(|s: &mut State| &mut s.settings.request_custom)
+                                .grow(1.0)
+                                .shrink(),
+                        ),
+                ),
+        );
+    }
     // Numbered rows, bled 8 into the gutter, gap 2.
     let mut rows = col().mt(10.0).mx(-8.0).gap(2.0);
     for (i, (name, _kind)) in front.options.iter().enumerate() {
@@ -8687,7 +9310,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                     Color::TRANSPARENT
                 })
                 .hover(t.wash(0.045))
-                .on_press(move |s: &mut State| s.settings.answer(i))
+                .on_press(move |s: &mut State| crate::answer_request(s, i))
                 .child(
                     el().w(24.0).h(18.0).center().child(
                         el().size(18.0, 18.0)
@@ -9225,6 +9848,176 @@ mod tests {
         );
         assert_eq!(edit.title, "Apply this edit?");
         assert_eq!(edit.well, "src/x.rs");
+    }
+
+    #[test]
+    fn declined_question_returns_typed_answer_once() {
+        // v1 questionDrafts.test.ts (2919c24): typed answer
+        // + attachments return each once, duplicates drop.
+        let draft = QuestionDraft {
+            key: "q1".to_owned(),
+            thread_id: "t1".to_owned(),
+            updated_at: 1,
+            restore_pending: false,
+            answers: vec![QuestionDraftAnswer {
+                id: "0".to_owned(),
+                title: "Which  database?".to_owned(),
+                selected: vec!["Postgres".to_owned()],
+                custom: " with pooling ".to_owned(),
+                touched: true,
+                attachments: vec![
+                    QuestionDraftAttachment {
+                        kind: "image".to_owned(),
+                        name: "shot.png".to_owned(),
+                        asset_id: Some("asset-1".to_owned()),
+                        path: None,
+                    },
+                    QuestionDraftAttachment {
+                        kind: "image".to_owned(),
+                        name: "shot.png".to_owned(),
+                        asset_id: Some("asset-1".to_owned()),
+                        path: None,
+                    },
+                    QuestionDraftAttachment {
+                        kind: "file".to_owned(),
+                        name: "notes.md".to_owned(),
+                        asset_id: None,
+                        path: Some("/tmp/notes.md".to_owned()),
+                    },
+                    QuestionDraftAttachment {
+                        kind: "file".to_owned(),
+                        name: "ghost".to_owned(),
+                        asset_id: None,
+                        path: None,
+                    },
+                ],
+            }],
+        };
+        assert_eq!(
+            draft_restore_lines(&draft),
+            vec!["For “Which database?”: Postgres, with pooling".to_owned()]
+        );
+        assert_eq!(draft_restore_attachments(&draft).len(), 2);
+        // Attachment alone is worth keeping; untouched is not.
+        let mut alone = draft.clone();
+        alone.answers[0].selected.clear();
+        alone.answers[0].custom.clear();
+        assert!(draft_worth_saving(&alone));
+        alone.answers[0].touched = false;
+        assert!(!draft_worth_saving(&alone));
+        assert!(draft_restore_lines(&alone).is_empty());
+        assert!(draft_restore_attachments(&alone).is_empty());
+        // Merge appends after the existing draft, never twice.
+        let line = draft_restore_lines(&draft);
+        let merged = merge_restore_text("already typed", &line);
+        assert_eq!(merged, format!("already typed\n\n{}", line[0]));
+        assert_eq!(merge_restore_text(&merged, &line), merged);
+        assert_eq!(merge_restore_text("  ", &line), line[0]);
+    }
+
+    #[test]
+    fn question_drafts_parse_restore_pending_and_attachments() {
+        // v1: restorePending survives reload parse with
+        // attachments; malformed entries drop.
+        let raw = serde_json::json!({
+            "q1": {
+                "key": "q1", "threadId": "t1", "updatedAt": 5,
+                "restorePending": true,
+                "answers": [{
+                    "id": "0", "title": "Ship it?", "selected": [],
+                    "custom": "after tests", "touched": true,
+                    "attachments": [
+                        {"kind": "image", "name": "a.png", "asset_id": "x1"},
+                        {"kind": "bogus", "name": "b.png", "asset_id": "x2"},
+                        {"kind": "file", "name": "", "path": "/tmp/c"},
+                    ],
+                }],
+            },
+            "bad": {"answers": []},
+            "empty": {
+                "threadId": "t1", "updatedAt": 9,
+                "answers": [{"id": "0", "title": "?", "selected": [],
+                             "custom": "", "touched": false}],
+            },
+        });
+        let drafts = parse_question_drafts(&raw);
+        assert_eq!(drafts.len(), 1);
+        assert!(drafts[0].restore_pending);
+        assert_eq!(drafts[0].answers[0].attachments.len(), 1);
+        // Round-trip through the persisted shape.
+        let again = parse_question_drafts(&question_drafts_json(&drafts));
+        assert_eq!(again, drafts);
+    }
+
+    #[test]
+    fn decline_returns_typed_secret_and_empty_do_not() {
+        let question = |secret: bool| {
+            request_from_approval(
+                &serde_json::json!({
+                    "id": "q9", "tool_name": "AskUserQuestion",
+                    "thread_id": "t1",
+                    "input": {"questions": [{
+                        "question": "Which database?",
+                        "isSecret": secret,
+                        "options": [{"label": "Postgres"}],
+                    }]},
+                }),
+                "/seed",
+            )
+        };
+        // Typed + decline: line returns, draft kept.
+        let mut st = Settings {
+            requests: vec![question(false)],
+            requests_open: true,
+            ..Settings::default()
+        };
+        assert!(st.requests[0].custom);
+        st.sync_request_custom();
+        st.request_custom = TextEdit::new("sqlite, local only");
+        let ret = st.answer(1).expect("declined return");
+        assert_eq!(ret.thread_id, "t1");
+        assert_eq!(
+            ret.lines,
+            vec!["For “Which database?”: sqlite, local only".to_owned()]
+        );
+        assert_eq!(st.question_drafts.len(), 1);
+        // Nothing typed: composer untouched, no draft.
+        let mut st = Settings {
+            requests: vec![question(false)],
+            requests_open: true,
+            ..Settings::default()
+        };
+        assert!(st.answer(1).is_none());
+        assert!(st.question_drafts.is_empty());
+        // Secret: no field, never saved or returned.
+        let mut st = Settings {
+            requests: vec![question(true)],
+            requests_open: true,
+            ..Settings::default()
+        };
+        assert!(st.requests[0].secret && !st.requests[0].custom);
+        st.sync_request_custom();
+        st.request_custom = TextEdit::new("hunter2");
+        assert!(st.answer(1).is_none());
+        assert!(st.question_drafts.is_empty());
+        // ui_input form: summary names the returned line.
+        let mut st = Settings {
+            requests: vec![request_from_approval(
+                &serde_json::json!({
+                    "id": "f1", "tool_name": "ui_input",
+                    "thread_id": "t1", "summary": "Branch name?",
+                    "input": {"prefill": "feat/"},
+                }),
+                "/seed",
+            )],
+            requests_open: true,
+            ..Settings::default()
+        };
+        st.sync_request_custom();
+        assert_eq!(st.request_custom.text, "feat/");
+        st.request_custom = TextEdit::new("feat/delta");
+        let ret = st.answer(1).expect("form return");
+        assert_eq!(ret.lines, vec!["For “Branch name?”: feat/delta".to_owned()]);
     }
 
     #[test]

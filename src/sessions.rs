@@ -293,6 +293,13 @@ impl Picker {
         self.searched = self.query.text.clone();
     }
 
+    /// Query differs from the last searched one: poll must
+    /// keep running so the debounce lands, including when
+    /// the query was cleared back to empty.
+    pub fn search_pending(&self) -> bool {
+        self.open && self.query.text != self.searched
+    }
+
     /// Debounced server-side search (v1 180ms): a changed
     /// query re-asks once it settles. Returns changed.
     pub fn tick(&mut self, now: f64) -> bool {

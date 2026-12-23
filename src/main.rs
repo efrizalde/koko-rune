@@ -691,6 +691,80 @@ fn current_thread_id(s: &State) -> String {
     }
 }
 
+/// Answer the front request; a declined question's typed
+/// answer returns to this thread's composer, merged after
+/// the existing draft without duplicating lines, with its
+/// attachments back as chips once (v1 2919c24). When the
+/// composer shows another thread, the draft stays saved
+/// restore-pending for the notice instead.
+fn answer_request(s: &mut State, i: usize) {
+    let Some(ret) = s.settings.answer(i) else {
+        return;
+    };
+    if ret.thread_id.is_empty() || ret.thread_id == current_thread_id(s) {
+        apply_declined_return(s, &ret.lines, &ret.attachments);
+        s.settings.clear_question_draft(&ret.key);
+    } else {
+        s.settings.mark_question_draft_restore_pending(&ret.key);
+    }
+}
+
+/// Restore-pending notice action: same merge as decline.
+fn restore_pending_draft(s: &mut State, key: &str) {
+    let Some(draft) = s
+        .settings
+        .question_drafts
+        .iter()
+        .find(|draft| draft.key == key)
+        .cloned()
+    else {
+        return;
+    };
+    let lines = settings::draft_restore_lines(&draft);
+    let attachments = settings::draft_restore_attachments(&draft);
+    apply_declined_return(s, &lines, &attachments);
+    s.settings.clear_question_draft(key);
+}
+
+fn apply_declined_return(
+    s: &mut State,
+    lines: &[String],
+    attachments: &[settings::QuestionDraftAttachment],
+) {
+    let merged = settings::merge_restore_text(&s.draft.text, lines);
+    if merged != s.draft.text {
+        s.draft = TextEdit::new(&merged);
+    }
+    for item in attachments {
+        if let Some(asset_id) = &item.asset_id {
+            let held = s.attachments.iter().any(|att| {
+                matches!(&att.state, AttachState::Ready { asset_id: held, .. } if held == asset_id)
+            });
+            if held {
+                continue;
+            }
+            let key = s.next_attach_key;
+            s.next_attach_key += 1;
+            let media_type = media_type_for(&item.name).to_owned();
+            s.attachments.push(Attachment {
+                key,
+                name: item.name.clone(),
+                image: item.kind == "image" || media_type.starts_with("image/"),
+                state: AttachState::Ready {
+                    asset_id: asset_id.clone(),
+                    media_type,
+                    size: 0,
+                },
+            });
+        } else if let Some(path) = &item.path {
+            if s.attachments.iter().any(|att| att.name == item.name) {
+                continue;
+            }
+            attach_paths(s, &[std::path::PathBuf::from(path)]);
+        }
+    }
+}
+
 fn send(s: &mut State) {
     // Slash commands first (v1): `/btw` asks a side question
     // that never reaches the agent or transcript; `/goal`
@@ -4518,6 +4592,7 @@ fn content(s: &State, t: Tokens) -> El {
                 .mt(18.0),
             )
             .child(el().grow(1.0))
+            .child(settings::requests_view(s, t))
             .child(composer(s, t));
     }
     body
@@ -5884,6 +5959,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Local notification prefs (quiet hours etc.) load
     // live only; seeded scenes keep the defaults.
     s.settings.notify = features::NotifyPrefs::load();
+    s.settings.load_question_drafts();
     s.features.follow.load();
     s.client = Some(daemon::start(waker));
 }
@@ -6233,8 +6309,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         tx.request_poll();
     }
+    s.settings.sync_request_custom();
     changed |= s.sessions.tick(now);
-    if s.sessions.open && s.sessions.query.text != "" {
+    if s.sessions.search_pending() {
         // Keep polling so the 180ms search debounce lands.
         tx.request_poll();
     }
