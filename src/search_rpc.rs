@@ -400,13 +400,6 @@ pub struct FindTarget {
 /// What hit `index` points at (v1 `targetOf`): hits of
 /// one part arrive in offset order, so its matches before
 /// it give its occurrence.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-    )
-)]
 pub fn target_of(hits: &[FindHit], index: usize, generation: u64) -> Option<FindTarget> {
     let hit = hits.get(index)?;
     let occurrence = hits[..index]
@@ -424,13 +417,6 @@ pub fn target_of(hits: &[FindHit], index: usize, generation: u64) -> Option<Find
 
 /// Find stepping direction (v1 `stepFind` backwards flag).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-    )
-)]
 pub enum FindStep {
     /// Next hit (Enter / ⌘G / next button).
     Next,
@@ -440,13 +426,6 @@ pub enum FindStep {
 
 /// The next (or previous) hit, wrapping (v1 `stepIndex`).
 /// `index` `None` is before the first hit.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-    )
-)]
 pub fn step_index(index: Option<usize>, count: usize, step: FindStep) -> Option<usize> {
     if count == 0 {
         return None;
@@ -463,13 +442,6 @@ pub fn step_index(index: Option<usize>, count: usize, step: FindStep) -> Option<
 /// `seq`), so the first jump goes forward from where the
 /// reader is (v1 `firstIndexFrom`); no position reads as
 /// the tail, landing on the last hit.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-    )
-)]
 pub fn first_index_from(hits: &[FindHit], seq: Option<i64>) -> Option<usize> {
     let last = hits.len().checked_sub(1)?;
     let Some(seq) = seq else {

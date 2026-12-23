@@ -116,8 +116,8 @@ use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, col, el, icon, 
 use crate::dock::{Link, Load};
 use crate::machines_rpc::{FoundRow, MachineAction, MachineOutcome};
 use crate::search_rpc::{
-    ArchivedRow, FIND_DEBOUNCE, FIND_RENDER_PAGE, FindHit, FindPage, PALETTE_DEBOUNCE, SearchData,
-    SearchFetch, find_day,
+    ArchivedRow, FIND_DEBOUNCE, FIND_RENDER_PAGE, FindHit, FindPage, FindStep, FindTarget,
+    PALETTE_DEBOUNCE, SearchData, SearchFetch, find_day, first_index_from, step_index, target_of,
 };
 use crate::{
     ARCHIVE, ARROW_R, CHECK, CHEV_D, EDIT, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP, LOGO, MARK,
@@ -547,6 +547,16 @@ pub struct Rest {
     find_render_cap: usize,
     /// A further find page is loading (v1 `paging`).
     find_paging: bool,
+    /// Query the settled page searched (v1 session
+    /// `searched`): the transcript wash paints this, never
+    /// the still-being-typed field. Empty until a page
+    /// settles (or a date-only search settles).
+    find_searched: String,
+    /// The active match a jump reveals (v1 `FindTarget`),
+    /// published on settle/select/step; generation bumps
+    /// every publish so re-jumping scrolls again.
+    find_target: Option<FindTarget>,
+    find_generation: u64,
     /// The paging answer should land on its first new hit
     /// (v1 `selectNext` stepping past the loaded page).
     find_select_next: bool,
@@ -694,6 +704,9 @@ impl Default for Rest {
             find_to_day: String::new(),
             find_render_cap: FIND_RENDER_PAGE,
             find_paging: false,
+            find_searched: String::new(),
+            find_target: None,
+            find_generation: 0,
             find_select_next: false,
             pending: Vec::new(),
             seen_palette_query: String::new(),
@@ -808,6 +821,8 @@ impl Rest {
             self.find_index = 0;
             self.find_render_cap = FIND_RENDER_PAGE;
             self.find_paging = false;
+            self.find_searched.clear();
+            self.find_target = None;
         }
         self.find_open = true;
     }
@@ -918,6 +933,8 @@ impl Rest {
                 self.find_key = None;
                 self.find_index = 0;
                 self.find_paging = false;
+                self.find_searched.clear();
+                self.find_target = None;
             }
         } else if live && self.find_open && now - self.find_at >= FIND_DEBOUNCE {
             self.queue_find(0);
@@ -1025,19 +1042,29 @@ impl Rest {
             {
                 self.find_paging = false;
                 if *offset == 0 {
-                    self.find_index = 0;
+                    // First jump lands at/after the reading
+                    // row; no reading row is tracked here, so
+                    // the tail default applies (v1
+                    // `firstIndexFrom` with no position).
+                    self.find_index = first_index_from(&page.hits, None).unwrap_or(0);
+                    self.find_searched.clone_from(query);
                     self.find = Load::Ready(page);
+                    self.publish_find_target();
                 } else if let Load::Ready(current) = &mut self.find {
                     // Append the next page; the total the
                     // daemon just counted wins (v1 paging).
                     if self.find_select_next && !page.hits.is_empty() {
                         self.find_index = current.hits.len();
                     }
+                    let landed = self.find_select_next;
                     self.find_select_next = false;
                     current.hits.extend(page.hits);
                     current.truncated = page.truncated;
                     if page.total.is_some() {
                         current.total = page.total;
+                    }
+                    if landed {
+                        self.publish_find_target();
                     }
                 }
             }
@@ -1058,11 +1085,58 @@ impl Rest {
                 // already shown (v1); a failed search names
                 // itself in the count.
                 if *offset == 0 {
+                    self.find_searched.clear();
+                    self.find_target = None;
                     self.find.fail(reason);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Publish the active match for `find_index` (v1
+    /// `targetOf` on select/step/settle).
+    fn publish_find_target(&mut self) {
+        self.find_generation += 1;
+        let generation = self.find_generation;
+        self.find_target = self
+            .find
+            .data()
+            .and_then(|page| target_of(&page.hits, self.find_index, generation));
+    }
+
+    /// Pick a result row (v1 `selectFind`): index + target.
+    pub fn select_find(&mut self, index: usize) {
+        self.find_index = index;
+        self.publish_find_target();
+    }
+
+    /// What the transcript paints for the open bar: the
+    /// settled searched query + exact target once a page
+    /// landed with hits (v1 wash only then); before that
+    /// the seeded local fold (typed query, index-th
+    /// rendered occurrence); a live search still in flight
+    /// paints nothing rather than washing an unsearched
+    /// query.
+    pub fn find_mark(&self) -> Option<crate::transcript::FindMark> {
+        if !self.find_open {
+            return None;
+        }
+        if self.find_target.is_some() && !self.find_searched.is_empty() {
+            return Some(crate::transcript::FindMark {
+                query: self.find_searched.clone(),
+                target: self.find_target.clone(),
+                local_index: None,
+            });
+        }
+        if self.find.data().is_none() && !self.find_query.text.is_empty() {
+            return Some(crate::transcript::FindMark {
+                query: self.find_query.text.clone(),
+                target: None,
+                local_index: Some(self.find_index),
+            });
+        }
+        None
     }
 
     /// Step the find index (v1 `stepFind`): criteria not
@@ -1074,11 +1148,17 @@ impl Rest {
         let backwards = step == Step::Prev;
         let Some(page) = self.find.data() else {
             if local_hits > 0 {
-                self.find_index = if backwards {
-                    (self.find_index + local_hits - 1) % local_hits
-                } else {
-                    (self.find_index + 1) % local_hits
-                };
+                self.find_index = step_index(
+                    Some(self.find_index),
+                    local_hits,
+                    if backwards {
+                        FindStep::Prev
+                    } else {
+                        FindStep::Next
+                    },
+                )
+                .unwrap_or(0);
+                self.find_target = None;
             } else {
                 self.queue_find(0);
             }
@@ -1099,11 +1179,17 @@ impl Rest {
             self.find_index = hits - 1;
             return;
         }
-        self.find_index = if backwards {
-            (self.find_index + hits - 1) % hits
-        } else {
-            (self.find_index + 1) % hits
-        };
+        self.find_index = step_index(
+            Some(self.find_index),
+            hits,
+            if backwards {
+                FindStep::Prev
+            } else {
+                FindStep::Next
+            },
+        )
+        .unwrap_or(0);
+        self.publish_find_target();
     }
     /// Queues one machines call for the daemon client.
     /// Mutations are single-flight: a second press while one
@@ -1339,6 +1425,8 @@ impl Rest {
             String::new(),
             String::new(),
         ));
+        self.find_searched = "compare-and-swap".to_owned();
+        self.publish_find_target();
     }
 
     /// Queues a list re-read (Try again / problem retry),
@@ -1720,7 +1808,7 @@ fn icon_btn(
     t: Tokens,
     color: Color,
     disc: Option<Color>,
-    on_press: impl Fn(&mut State) + 'static,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
     let btn = el()
         .key(key.to_owned())
@@ -2933,6 +3021,19 @@ fn run_highlighted(s: &mut State, tx: &mut rune::Tx) {
     run_palette_tx(s, items[at].action.clone(), tx);
 }
 
+/// Reveal the active find match after a step/select
+/// (v1 `useFindJump`): the exact target opens its fold
+/// and scrolls; the seeded local fold scrolls to its
+/// keyed active highlight.
+fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
+    match s.rest.find_target.clone() {
+        Some(target) => {
+            crate::transcript::jump_to_target(tx, &mut s.transcript, &target);
+        }
+        None => crate::transcript::scroll_to_active(tx),
+    }
+}
+
 /// Root keyboard entry (Rune `on_key_preview`, capture
 /// phase so chords work while a field has focus): ⌘K
 /// toggles the palette, ⌘F opens find on the open thread,
@@ -2979,6 +3080,7 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             },
             local,
         );
+        reveal_find(s, tx);
         return true;
     }
     // Palette command chords (caps in the Suggested rows):
@@ -3566,9 +3668,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 .color(t.text)
                                 .placeholder("Find", t.dim(0.4))
                                 .on_edit(|s: &mut State| &mut s.rest.find_query)
-                                .on_submit(|s: &mut State, _| {
+                                .on_submit(|s: &mut State, tx: &mut rune::Tx| {
                                     let local = find_hits(s).len();
                                     s.rest.step_find(Step::Next, local);
+                                    reveal_find(s, tx);
                                 })
                                 .grow(1.0)
                                 .shrink(),
@@ -3587,6 +3690,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                 .on_press(|s: &mut State| {
                                     s.rest.find_query = TextEdit::default();
                                     s.rest.find_index = 0;
+                                    s.rest.find_searched.clear();
+                                    s.rest.find_target = None;
                                 })
                                 .child(icon(&X, 9.0).color(hue(0x00FF_5D78)))
                         }),
@@ -3605,9 +3710,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     t,
                     t.pack(0x0070_B8F3),
                     None,
-                    |s: &mut State| {
+                    |s: &mut State, tx: &mut rune::Tx| {
                         let local = find_hits(s).len();
                         s.rest.step_find(Step::Prev, local);
+                        reveal_find(s, tx);
                     },
                 )))
                 .child(el().w(28.0).center().child(icon_btn(
@@ -3617,9 +3723,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     t,
                     t.pack(0x0070_B8F3),
                     None,
-                    |s: &mut State| {
+                    |s: &mut State, tx: &mut rune::Tx| {
                         let local = find_hits(s).len();
                         s.rest.step_find(Step::Next, local);
+                        reveal_find(s, tx);
                     },
                 )))
                 .child(el().w(28.0).center().child(icon_btn(
@@ -3629,7 +3736,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     t,
                     Color::WHITE,
                     Some(t.pack(0x00FC_7E92)),
-                    |s: &mut State| s.rest.close_find(),
+                    |s: &mut State, _: &mut rune::Tx| s.rest.close_find(),
                 ))),
         )
         .child(
@@ -3686,8 +3793,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         Color::TRANSPARENT
                     })
                     .hover(t.wash(0.045))
-                    .on_press(move |s: &mut State| {
-                        s.rest.find_index = i;
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.rest.select_find(i);
+                        reveal_find(s, tx);
                     })
                     .child(
                         row()
@@ -5258,7 +5366,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             t,
             t.dim(0.75),
             None,
-            |s: &mut State| s.rest.term.create(),
+            |s: &mut State, _: &mut rune::Tx| s.rest.term.create(),
         ))
         .child(icon_btn(
             "terminal-close-pane",
@@ -5267,7 +5375,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             t,
             t.dim(0.75),
             None,
-            |s: &mut State| {
+            |s: &mut State, _: &mut rune::Tx| {
                 if !s.rest.term.close_active() {
                     s.rest.terminal_open = false;
                 }
@@ -5628,7 +5736,7 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
                     t,
                     t.dim(0.75),
                     None,
-                    |s: &mut State| {
+                    |s: &mut State, _: &mut rune::Tx| {
                         s.rest.task_quick_open = true;
                         s.rest.task_open = None;
                     },
@@ -7202,9 +7310,17 @@ mod tests {
                 total: Some(3),
             })),
         );
-        // Stepping past the loaded page loads the next one.
-        rest.step_find(Step::Next, 0);
+        // Settle lands on the tail-default first jump
+        // (last hit) and publishes its exact target; the
+        // wash reads the searched query, not the field.
         assert_eq!(rest.find_index, 1);
+        let target = rest.find_target.clone().expect("target published");
+        assert_eq!((target.seq, target.occurrence), (2, 0));
+        let mark = rest.find_mark().expect("exact mark");
+        assert_eq!(mark.query, "swap");
+        assert_eq!(mark.target, Some(target.clone()));
+        assert_eq!(mark.local_index, None);
+        // Stepping past the loaded page loads the next one.
         rest.step_find(Step::Next, 0);
         let pending = rest.take_pending();
         assert_eq!(
@@ -7228,6 +7344,21 @@ mod tests {
         );
         assert_eq!(rest.find_index, 2, "lands on first new hit");
         assert_eq!(rest.find.data().unwrap().hits.len(), 3);
+        assert_eq!(
+            rest.find_target.as_ref().map(|t| t.seq),
+            Some(3),
+            "paging landing publishes the new target"
+        );
+        // Picking a row re-publishes with a fresh generation
+        // so re-jumping to the same match scrolls again.
+        rest.select_find(0);
+        let picked = rest.find_target.clone().expect("picked target");
+        assert_eq!((picked.seq, picked.occurrence), (1, 0));
+        assert!(picked.generation > target.generation);
+        // Stepping wraps and re-targets.
+        rest.step_find(Step::Prev, 0);
+        assert_eq!(rest.find_index, 2);
+        assert_eq!(rest.find_target.as_ref().map(|t| t.seq), Some(3));
         // Invalid day text never commits; a real day does.
         rest.find_from = TextEdit::new("2026-13-40");
         rest.tick(1.0, Link::Online, "t1");
@@ -7241,6 +7372,8 @@ mod tests {
         rest.tick(1.2, Link::Online, "t1");
         assert!(rest.find.data().is_none());
         assert!(rest.find_key.is_none());
+        assert!(rest.find_target.is_none(), "clear drops the target");
+        assert!(rest.find_mark().is_none(), "clear drops the wash");
     }
 
     #[test]
