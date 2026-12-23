@@ -1,0 +1,23 @@
+{
+  "v1_repo": "efrizalde/koko",
+  "v1_rev": "8e4c057e07a7ae309201960f01e203c30782d128",
+  "surface": "transcript",
+  "size": [
+    1280,
+    820
+  ],
+  "seed": "fakedaemon full profile, Transcript parity fixture tail",
+  "material": "solid",
+  "files": {
+    "rich-bottom-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 209783
+    },
+    "rich-bottom-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 211733
+    }
+  }
+}

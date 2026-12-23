@@ -1,5 +1,5 @@
 /**
- * Capture the v1 (`b482d8f`) R4 reference scenes, light +
+ * Capture the v1 (`8e4c057`) R4 reference scenes, light +
  * dark: requests (front approval card), schedules (list +
  * choose-a-schedule page), settings general / appearance /
  * agents / accounts.
@@ -110,7 +110,7 @@ async function shot(app: App, theme: string, scene: string) {
   // must not enter the reference.
   await app.mouse.move({ x: 700, y: 23 })
   await sleep(1500)
-  const dir = path.join(out, 'r4', 'reference-b482d8f')
+  const dir = path.join(out, 'r4', 'reference-8e4c057')
   mkdirSync(dir, { recursive: true })
   const file = path.join(dir, `${scene}-${theme}-1280x820.png`)
   await app.screenshot({ path: file })
