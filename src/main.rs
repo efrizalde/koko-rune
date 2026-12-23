@@ -1550,6 +1550,12 @@ impl State {
                 }
                 self.rest.apply_palette(&call, result);
             }
+            daemon::Event::SettingsCall { call, result } => {
+                if matches!(&*call, settings::Call::Install(_)) && result.is_ok() {
+                    self.pending_catalog_refresh = true;
+                }
+                self.settings.apply_call(&call, result);
+            }
             daemon::Event::UploadSettled { key, result } => {
                 if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
                     att.state = match result {
@@ -3929,6 +3935,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     };
     let find_thread = current_thread_id(s);
     changed |= s.rest.tick(now, live, &find_thread);
+    // Settings panes re-read on their cadence (registry
+    // once, devices 5s, exposure 10s) while open+connected.
+    if s.client.is_some() {
+        s.settings
+            .tick(now, (s.conn == daemon::Conn::Connected).into());
+        if s.settings.open {
+            tx.request_poll();
+        }
+    }
     if s.rest.needs_tick(live) {
         tx.request_poll();
     }
@@ -4068,6 +4083,23 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 settings::Out::ScheduleEnabled { id, enabled } => {
                     Some(daemon::Command::SetScheduleEnabled { id, enabled })
+                }
+                settings::Out::Call(call) => {
+                    if s.conn != daemon::Conn::Connected {
+                        // Offline: mutations settle named,
+                        // reads drop (next open re-reads).
+                        if call.is_mutation() {
+                            s.settings.apply_call(
+                                &call,
+                                Err("Not connected to kokod — change not sent.".to_owned()),
+                            );
+                        } else if matches!(call, settings::Call::Registry) {
+                            s.settings.registry_requested = false;
+                        }
+                        None
+                    } else {
+                        Some(daemon::Command::SettingsCall(Box::new(call)))
+                    }
                 }
             };
             if let Some(command) = command
@@ -4406,6 +4438,54 @@ fn seed_settings_tab(s: &mut State, mode: Mode, tab: usize) {
     s.settings.open = true;
     s.settings.tab = tab;
     s.settings.theme = 2; // System, v1 default
+    if tab == 4 {
+        // Providers redesign seed: installed catalog with
+        // versions/paths + registry grid (settings.rs).
+        s.catalog = seed_catalog();
+        s.settings.seed_agents();
+    }
+    if tab == 13 {
+        // Paired-devices seed: machines for the reach
+        // strip + device rows.
+        s.rest.seed_scene();
+        s.settings.seed_devices();
+    }
+}
+
+/// Seeded `providers.list` catalog for the providers
+/// scene: five installed (one unavailable), versions and
+/// executable paths as the daemon reports them.
+fn seed_catalog() -> Vec<daemon::ProviderRow> {
+    let row = |kind: &str, name: &str, version: &str, available: bool| daemon::ProviderRow {
+        kind: kind.to_owned(),
+        display_name: name.to_owned(),
+        available,
+        unavailable_reason: if available {
+            None
+        } else {
+            Some("Not installed".to_owned())
+        },
+        version: if available {
+            Some(version.to_owned())
+        } else {
+            None
+        },
+        binary_path: if available {
+            Some(format!("/usr/local/bin/{kind}"))
+        } else {
+            None
+        },
+        supported_efforts: Vec::new(),
+        models: Vec::new(),
+        instances: vec!["default".to_owned()],
+    };
+    vec![
+        row("claude-code", "Claude Code", "2.1.0", true),
+        row("codex", "Codex", "0.42.0", true),
+        row("opencode", "OpenCode", "1.2.3", true),
+        row("pi", "pi", "0.9.1", true),
+        row("cursor", "Cursor", "", false),
+    ]
 }
 
 /// Seeded schedules scene: rail page, seeded list.
@@ -4694,6 +4774,12 @@ fn main() {
             ("settings-agents-dark", |s: &mut State| {
                 seed_settings_tab(s, Mode::Dark, 4);
             }),
+            ("settings-devices", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, 13)
+            }),
+            ("settings-devices-dark", |s: &mut State| {
+                seed_settings_tab(s, Mode::Dark, 13);
+            }),
             ("settings-accounts", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, 5)
             }),
@@ -4879,6 +4965,8 @@ mod tests {
                 display_name: "Codex".to_owned(),
                 available: true,
                 unavailable_reason: None,
+                version: None,
+                binary_path: None,
                 supported_efforts: vec!["low".to_owned()],
                 models: vec![daemon::ModelRow {
                     id: "gpt-x".to_owned(),
@@ -4895,6 +4983,8 @@ mod tests {
                 display_name: "Claude Code".to_owned(),
                 available: false,
                 unavailable_reason: Some("not installed".to_owned()),
+                version: None,
+                binary_path: None,
                 supported_efforts: Vec::new(),
                 models: Vec::new(),
                 instances: Vec::new(),
