@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Capture the v1 R3 dock reference snaps at efrizalde/koko
-# 8e4c057 (v0.4.0): changes, history, files, editor, pulls,
+# 12f9ba8 (v0.4.1): changes, history, files, editor, pulls,
 # previews, notes, light + dark at 1280x820. Same harness as
 # the R2 refs (capture-v1-r2.sh); scene/seed definitions:
-# docs/v1-8e4c057-refs-plan.md.
+# docs/refs-12f9ba8.md.
 #
 #   tools/refs/capture-v1-dock.sh [out-root]
 #
 # Out root gets the repo parity layout (dock/
-# reference-8e4c057/ with PNGs + manifest.json) plus the
+# reference-12f9ba8/ with PNGs + manifest.json) plus the
 # fakedaemon log. Default out root is the repo parity/ dir.
 #
 # Env: REFS_WORK, V1_REPO, SKIP_ADDON_BUILD as in the sidebar
@@ -16,7 +16,7 @@
 # the exact apt line instead of hanging in the app.
 set -euo pipefail
 
-V1_REV=8e4c057e07a7ae309201960f01e203c30782d128
+V1_REV=12f9ba8323f704ee09e38d77efdf53cfebc958cb
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$here/../../parity"}
 mkdir -p "$out"
