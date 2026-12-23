@@ -38,6 +38,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod bundle;
+mod copy_file;
 mod daemon;
 mod dock;
 mod dock_rpc;
@@ -5871,26 +5872,36 @@ fn setup(s: &mut State, waker: rune::Waker) {
 /// Free chats and the new-chat surface have no project: the
 /// Notes pane reads Global, project panes show their empty
 /// state, thread panes still read by thread id.
-fn dock_context(s: &State) -> (String, String, String) {
+fn dock_context(s: &State) -> (String, String, String, String) {
     if s.new_chat {
-        return (String::new(), String::new(), "Global".into());
+        return (String::new(), String::new(), "Global".into(), String::new());
     }
     let mut index = 0;
     for project in &s.projects {
         for thread in &project.threads {
             if index == s.selected {
-                return (thread.id.clone(), project.id.clone(), project.name.clone());
+                return (
+                    thread.id.clone(),
+                    project.id.clone(),
+                    project.name.clone(),
+                    project.path.clone(),
+                );
             }
             index += 1;
         }
     }
     for thread in &s.recents {
         if index == s.selected {
-            return (thread.id.clone(), String::new(), "Global".into());
+            return (
+                thread.id.clone(),
+                String::new(),
+                "Global".into(),
+                String::new(),
+            );
         }
         index += 1;
     }
-    (String::new(), String::new(), "Global".into())
+    (String::new(), String::new(), "Global".into(), String::new())
 }
 
 #[expect(
@@ -5914,16 +5925,20 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Dock first: context switches and debounced inputs queue
     // fetches even before the client exists (seeded scenes
     // no-op inside the dock).
-    let (thread_id, project_id, project_name) = dock_context(s);
+    let (thread_id, project_id, project_name, project_path) = dock_context(s);
     let connected = if matches!(s.conn, daemon::Conn::Connected) {
         dock::Link::Online
     } else {
         dock::Link::Offline
     };
     let mut changed = clicks_changed;
-    changed |= s
-        .dock
-        .set_context(&thread_id, &project_id, &project_name, connected);
+    changed |= s.dock.set_context(
+        &thread_id,
+        &project_id,
+        &project_name,
+        &project_path,
+        connected,
+    );
     changed |= s.dock.tick(now);
     if s.dock.needs_tick() {
         tx.request_poll();
