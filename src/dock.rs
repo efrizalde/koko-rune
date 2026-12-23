@@ -6645,8 +6645,10 @@ fn pull_row(
         .label(title.to_owned())
         .mx(8.0)
         .px(10.0)
-        .pt(11.0)
-        .pb(6.0)
+        // pt10/pb9/gap3: title and chip land on the ref
+        // rows, 58 pitch kept.
+        .pt(10.0)
+        .pb(9.0)
         .gap(8.0)
         .radius(9.0)
         .hover(t.wash(0.05))
@@ -6654,7 +6656,7 @@ fn pull_row(
             col()
                 .grow(1.0)
                 .shrink()
-                .gap(5.0)
+                .gap(3.0)
                 .child(label(title, 13.0, 500.0, t.text).h(18.0).truncate())
                 .child(
                     row()

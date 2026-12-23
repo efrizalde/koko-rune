@@ -1521,7 +1521,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                 .h(59.0)
                 .items_center()
                 .gap(8.0)
-                .pl(14.0)
+                .pl(15.0)
                 .pr(10.0)
                 .child(icon(&FILE_ICON, 14.0).color(t.dim(0.55)))
                 .child(
@@ -1542,7 +1542,8 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                     row()
                         .h(26.0)
                         .items_center()
-                        .px(10.0)
+                        // px14: pill lands x1056-1128 (refs).
+                        .px(14.0)
                         .radius(8.0)
                         .fill(t.wash(0.06))
                         .child(label("Review", 13.0, 500.0, t.text)),
@@ -1575,7 +1576,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             })
             .items_center()
             .gap(10.0)
-            .pl(16.0)
+            .pl(14.0)
             .pr(12.0)
             .child(icon(&crate::CHEV_R, 11.0).color(t.dim(0.45)))
             .child({
@@ -2048,7 +2049,8 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
     let column_w = if s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2 {
         312.0
     } else {
-        735.0
+        // 736: card/composer borders land x422 and x1157.
+        736.0
     };
     let mut column = col().key("transcript-column").w(column_w);
     match s.slice {

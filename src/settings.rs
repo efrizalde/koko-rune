@@ -70,11 +70,12 @@ static CAL_LINES: Icon = glyph(
 );
 static MOON: Icon = glyph(
     "moon",
-    r#"<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z" fill="currentColor"/>"#,
+    r#"<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#,
 );
-static HALF: Icon = glyph(
-    "half",
-    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17Z" fill="currentColor"/>"#,
+// System theme mark (refs): monitor + phone outlines.
+static DEVICES: Icon = glyph(
+    "devices",
+    r#"<rect x="2.5" y="4.5" width="14" height="11" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6 19.5h7M9.5 15.5v4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><rect x="16.5" y="9" width="5.5" height="11" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.9"/>"#,
 );
 static USERS: Icon = glyph(
     "users",
@@ -4913,7 +4914,7 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
         card.child(
             col()
                 .w(55.0)
-                .pt(14.0)
+                .pt(15.0)
                 .pr(7.0)
                 .gap(9.0)
                 .child(bar(48.0, 0.25))
@@ -4924,7 +4925,7 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
         .child(
             col()
                 .grow(1.0)
-                .pt(16.0)
+                .pt(17.0)
                 .pl(12.0)
                 .child(bar(62.0, 0.6).mb(7.0))
                 .child(bar(98.0, 0.25).mb(7.0))
@@ -4965,15 +4966,17 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                             icon(
                                 match i {
                                     1 => &MOON,
-                                    2 => &HALF,
+                                    2 => &DEVICES,
                                     _ => &SUN,
                                 },
                                 16.0,
                             )
-                            .color(match i {
-                                1 => hue(0x00FF_C740),
-                                2 => accent(t),
-                                _ => hue(0x00FF_C740),
+                            // Ref marks are mono outline ink;
+                            // only the selected System is accent.
+                            .color(if i == 2 {
+                                accent(t)
+                            } else {
+                                t.text
                             }),
                         )
                         .child(label(
@@ -5351,6 +5354,17 @@ fn keyboard_pane(_s: &State, t: Tokens) -> Vec<El> {
 static REFRESH: Icon = glyph(
     "refresh",
     r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5v4h-4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+// Schedule template marks (49fe014 refs): warning
+// triangle, decreasing list lines, refresh.
+static WARN_TRI: Icon = glyph(
+    "warn-triangle",
+    r#"<path d="M12 4.5 20.5 19.5h-17Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#,
+);
+static LIST_LINES: Icon = glyph(
+    "list-lines",
+    r#"<path d="M4 7h16M6.5 12h11M9 17h6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
 );
 
 /// Primary button (v1 kit Button primary: ink fill, sm).
@@ -10457,7 +10471,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     let sliver = |width: f32, alpha: f32| {
         el().w(width)
             .h(5.0)
-            .mb(-1.0)
+            .mb(-2.0)
             .corners([10.0, 10.0, 0.0, 0.0])
             .fill(t.popover.alpha(alpha))
             // Border fades with the sheet (refs: sliver
@@ -10477,7 +10491,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
         .fill(t.popover)
         .border(1.0, t.wash(0.076))
         .child(
-            row().mt(6.0).mb(-2.0).mx(6.0).child(el().grow(1.0)).child(
+            row().mt(7.0).mb(-2.0).mx(6.0).child(el().grow(1.0)).child(
                 row()
                     .key("request-hide")
                     .role("button")
@@ -10633,7 +10647,9 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 .key(format!("request-option-{i}"))
                 .role("button")
                 .label(name.clone())
-                .min_h(32.0)
+                // Highlighted row 33: options below land on
+                // the ref rows (Allow y617, Decline y652).
+                .min_h(if highlighted { 33.0 } else { 32.0 })
                 .items_center()
                 .gap(10.0)
                 .px(8.0)
@@ -12291,7 +12307,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
     // Empty page: media card, title, description, primary
     // button, starter template cards.
     let mut cards = row().gap(8.0).w(560.0);
-    for (name, blurb, timing, prompt, timing_json) in TEMPLATES {
+    for (i, (name, blurb, timing, prompt, timing_json)) in TEMPLATES.into_iter().enumerate() {
         let project = default_project.clone();
         cards = cards.child(
             col()
@@ -12308,9 +12324,9 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                     );
                 })
                 .grow(1.0)
-                // Ref template cards are 128 tall
-                // (y481-609); content alone paints 121.
-                .min_h(128.0)
+                // Ref template cards land y481-609 with
+                // borders; min_h130 paints that box.
+                .min_h(130.0)
                 .gap(2.0)
                 .padding(11.0)
                 .radius(12.0)
@@ -12323,7 +12339,17 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         .radius(8.0)
                         .center()
                         .fill(t.wash(0.06))
-                        .child(icon(&CALENDAR, 15.0).color(t.pack(0x00F8_9EBD))),
+                        .child(
+                            icon(
+                                match i {
+                                    0 => &WARN_TRI,
+                                    1 => &LIST_LINES,
+                                    _ => &REFRESH,
+                                },
+                                15.0,
+                            )
+                            .color(t.dim(0.62)),
+                        ),
                 )
                 .child(label(name, 13.0, 600.0, t.text).wrap())
                 .child(label(blurb, 12.0, 400.0, t.dim(0.62)).wrap())
@@ -12345,7 +12371,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
         .min_h(0.0)
         .items_center()
         .justify_center()
-        .gap(24.0)
+        .gap(27.0)
         .padding(48.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
@@ -12356,7 +12382,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                 .child(
                     // Stacked tiles peeking behind (ref).
                     el().size(36.0, 36.0)
-                        .mb(24.0)
+                        .mb(25.0)
                         .child(
                             el().size(36.0, 36.0)
                                 .radius(8.0)
@@ -12389,7 +12415,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         400.0,
                         t.dim(0.62),
                     )
-                    .mt(4.0),
+                    .mt(6.0),
                 ),
         )
         .child(
@@ -12401,7 +12427,8 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         .key("schedules-create")
                         .role("button")
                         .label("New schedule")
-                        .h(32.0)
+                        // 28 tall on the refs (y384-411).
+                        .h(28.0)
                         .items_center()
                         .gap(6.0)
                         .px(14.0)
