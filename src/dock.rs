@@ -72,13 +72,13 @@ glyphs! {
     DIFF = r##"<path d="M6 3.5h8L19 8.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V5A1.5 1.5 0 0 1 6.5 3.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8.5 12h7M8.5 15.5h7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"##;
     FOLDER = r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#;
     PR = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 8.1v7.8M18 15.9V9.5M15 12l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    MONITOR = r#"<rect x="3" y="4.5" width="18" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 20.5h6M12 16.5v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
     BOOK = r#"<path d="M5 3.5h13.5v17H5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M5 17.5h13.5M9 3.5v17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#;
-    PANEL_R = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M14.5 4H19a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4.5Z" fill="currentColor"/>"##;
+    PANEL_R = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 4v16" stroke="currentColor" stroke-width="1.8"/>"#;
     CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
-    LAPTOP = r##"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 19h18l-1.5-3h-15Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
     BRANCH = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
     COMMIT = r##"<circle cx="12" cy="12" r="3.4" fill="currentColor" stroke="currentColor" stroke-width="1"/><path d="M3 12h5.6M15.4 12H21" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
     ARROW_UP = r#"<path d="M12 20V4.5M5.5 11 12 4.5 18.5 11" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -89,7 +89,7 @@ glyphs! {
     CHECK_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="m8.5 12.5 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="m9.5 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     WARN = r#"<path d="M12 4 21 20H3Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor"/>"#;
-    LIST_TREE = r##"<path d="M8 6h13M8 12h13M8 18h13" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>"##;
+    LIST_TREE = r#"<path d="M9 6h12M9 12h12M9 18h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="4.5" cy="6" r="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="4.5" cy="12" r="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="4.5" cy="18" r="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/>"#;
     X = r#"<path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
     MORE = r#"<path d="M5 12h.01M12 12h.01M19 12h.01" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>"#;
     CHEV_D = r#"<path d="m6 9.5 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -2434,7 +2434,7 @@ fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
         .child(section_label("Environment", 14.0, t))
         .child(env_row(
             "env-project",
-            &LAPTOP,
+            &MONITOR,
             project,
             Some("Local"),
             t,
