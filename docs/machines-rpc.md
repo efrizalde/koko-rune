@@ -126,20 +126,65 @@ duplicate ids are dropped, never fired back verbatim.
   Seeded missing-Tailscale scene paints neither (no live
   status, no document), so the parity snap is unchanged.
 
+## Filter wiring (feat/r5-machines-wire)
+
+- Menu (`src/rest.rs` `machine_menu`): "All machines"
+  (checked when no filter is active) + one row per member
+  ("{name} (this computer)" for local, status word
+  trailing, checked when it is the filter), writing
+  `Settings::machine_filter` (All = `None`, member = id);
+  checked state from `active_filter_id`, so a gone
+  machine reads as All. Manage/Add/Reconnect stay below
+  the separator (v1's menu is filter-only; its
+  single-machine row opens Settings > Machines directly —
+  not adopted, the menu entries here predate the filter).
+  Sidebar trigger label follows v1: chosen machine's
+  name, else "All machines" once a live status names
+  several, else this machine's name (seeded scenes have
+  no live status and keep the ref's "This computer", so
+  seeded snaps are unchanged).
+- Lists fold through the filter core with the local
+  member id: project cards (`project_visible` over
+  checkout machines) and their thread rows, Recents, and
+  the Activity view (`src/main.rs` sidebar/project_block,
+  `src/projects.rs` activity/empty states). A filter
+  hiding every project paints "No projects on this
+  machine" + an All-machines clear action. Until
+  federation lands, a remote filter correctly hides the
+  local projects/threads/recents (no checkout or thread
+  is owned there yet).
+- Daemon rows carry the federation tags:
+  `ThreadRow::machine_id` (`None` = local) and
+  `ProjectRow::checkout_machines` (`None` = free chat,
+  `Some([])` = none recorded/local-only, `Some(ids)` =
+  known checkouts), copied into the sidebar
+  `Thread`/`Project` in `apply_lists`. Recorded from v1
+  b482d8f source directly: the wire has no such fields —
+  `Thread`/`Project` in `packages/koko-client/src/
+  types.ts` carry no `machine_id`/checkout-machine field.
+  `machineId` is client-side: the v1 hub merge
+  (`packages/koko-client/src/machineMerge.ts`) tags
+  threads from other machines' daemons and knows project
+  checkouts from each machine's own `projects.list`
+  (`machinesOfProject`, `apps/gpuix/src/state.ts`: "the
+  machine the user is at lists as it always did; threads
+  of other machines carry `machineId`"). This client
+  dials one daemon, so `parse_lists` leaves every thread
+  local-owned and every project with no recorded
+  checkouts; no wire field was invented. Federation
+  (per-machine connections + merge) is what will fill
+  the tags.
+
 ## Owed, honestly
 
-- Filter actually filtering the sidebar lists: the menu
-  (`src/rest.rs` machine_menu, still intent-only), the
-  thread/project lists (`src/main.rs`/`src/projects.rs`)
-  and the daemon rows (`src/daemon.rs` `ThreadRow` carries
-  no `machine_id`; federation of remote threads/projects
-  does not exist yet, so every row is local-owned) are
-  outside this lane's files. Wiring is: menu rows write
-  `Settings::machine_filter` (All = `None`, member = id,
-  checked from `active_filter_id`), lists fold through
-  `thread_visible`/`project_visible` with the local
-  member id; until federation lands a remote filter
-  correctly shows free chat only.
+- Federation itself: per-machine daemon connections and
+  the merged view that fills `machine_id`/
+  `checkout_machines` with remote rows (v1 hub/merge).
+  Until then the filter's remote side is correctly
+  empty, and a chosen remote machine shows no local
+  rows. Also v1's MachinesFooter ("N machines · N
+  offline…") and machine glyphs on remote thread rows
+  ride on that.
 - Pane depth remainder: follow-updates switch (needs
   `follow_updates`/`keep_reachable` parsed into the status
   fold in rest), clipboard-auto, doctor and outbox and

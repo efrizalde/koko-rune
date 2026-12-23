@@ -395,13 +395,6 @@ pub fn filter_label(machines: &[(&str, &str)], chosen: Option<&str>) -> String {
 /// (v1 `filterByMachine`): its owner is its `machineId`, or
 /// the local machine when it carries none. No active filter
 /// keeps everything.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "sidebar list wiring is rest/main-owned; docs/machines-rpc.md owed"
-    )
-)]
 pub fn thread_visible(
     active: Option<&str>,
     thread_machine: Option<&str>,
@@ -419,13 +412,6 @@ pub fn thread_visible(
 /// where it has one; a project with none recorded stays
 /// only on the local machine. No active filter keeps
 /// everything.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "sidebar list wiring is rest/main-owned; docs/machines-rpc.md owed"
-    )
-)]
 pub fn project_visible(
     active: Option<&str>,
     checkout_machines: Option<&[String]>,

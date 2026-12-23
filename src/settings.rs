@@ -550,11 +550,10 @@ pub struct Settings {
     pub extra: Vec<bool>,
     // Machines (v1 settings/Machines.tsx "Your network")
     /// Sidebar machine filter (v1 nav `machineFilter`):
-    /// `None` = all machines. The filter core is
-    /// `crate::machines_rpc::{active_filter_id, filter_label,
-    /// thread_visible, project_visible}`; the sidebar menu
-    /// (rest) and thread/project lists (main/projects) are
-    /// the remaining wiring.
+    /// `None` = all machines. Written by the sidebar menu
+    /// (rest `machine_menu`); the lists fold through
+    /// `State::thread_on_machine`/`project_on_machine` over
+    /// the `crate::machines_rpc` filter core.
     pub machine_filter: Option<String>,
     /// `settings.network.keep_reachable` from the daemon
     /// document; `None` where the document does not report
