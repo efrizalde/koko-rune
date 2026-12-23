@@ -3801,7 +3801,9 @@ fn kbd(text: &str, t: Tokens) -> El {
 }
 
 /// Model picker popover: v1 geometry 482x404 (rail 152 + pane
-/// 328 + border), anchored end above the footer tab.
+/// 330) at x670 (62b5248 refs: divider x822, search 832-1110,
+/// model rows 827-1146, slider 835-1137), anchored end above
+/// the footer tab.
 fn model_picker(s: &State, t: Tokens) -> El {
     let favorites = s.picker_agent >= agent_count(s);
     let viewed = if favorites { s.agent } else { s.picker_agent };
@@ -3820,7 +3822,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .h(30.0)
                 .items_center()
                 .gap(8.0)
-                .pl(8.0)
+                .pl(9.0)
                 .radius(6.0)
                 .fill(if favorites {
                     t.rail_selected
@@ -3832,7 +3834,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .child(icon(&STAR_O, 13.0).color(t.dim(0.62)))
                 .child(label("Favorites", 13.0, 500.0, t.dim(0.55))),
         )
-        .child(el().h(1.0).mx(6.0).fill(t.wash(0.07)));
+        .child(el().h(1.0).mx(6.0).mt(5.0).mb(4.0).fill(t.wash(0.07)));
     for i in 0..agent_count(s) {
         let name = agent_name(s, i);
         let selected = !favorites && i == s.picker_agent;
@@ -3844,7 +3846,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .h(30.0)
                 .items_center()
                 .gap(8.0)
-                .pl(8.0)
+                .pl(9.0)
                 .radius(6.0)
                 .fill(if selected {
                     t.rail_selected
@@ -3870,7 +3872,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
     }
     rail = rail
         .child(el().grow(1.0))
-        .child(el().h(1.0).mx(6.0).fill(t.wash(0.07)))
+        .child(el().h(1.0).mx(6.0).mb(5.0).fill(t.wash(0.07)))
         .child(
             row()
                 .key("picker-add-provider")
@@ -3879,7 +3881,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .h(30.0)
                 .items_center()
                 .gap(8.0)
-                .pl(8.0)
+                .pl(9.0)
                 .radius(6.0)
                 .hover(t.wash(0.05))
                 .child(icon(&PLUS, 14.0).color(t.pack(0x00F8_9FBE)))
@@ -3889,7 +3891,8 @@ fn model_picker(s: &State, t: Tokens) -> El {
     let mut list = col()
         .key("picker-models")
         .w_full()
-        .padding(4.0)
+        .px(5.0)
+        .py(4.0)
         .grow(1.0)
         .shrink()
         .min_h(0.0);
@@ -3949,7 +3952,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     .h(43.0)
                     .items_center()
                     .gap(8.0)
-                    .pl(11.0)
+                    .pl(8.0)
                     .pr(10.0)
                     .radius(8.0)
                     .fill(if selected {
@@ -3965,7 +3968,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     })
                     .child(
                         col()
-                            .w(200.0)
+                            .w(210.0)
                             .shrink()
                             .child(
                                 row()
@@ -4028,9 +4031,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
         .h(32.0)
         .items_center()
         .radius(16.0)
-        .fill(t.wash(0.08));
+        .fill(t.wash(0.105));
     let step_span = if steps.len() > 1 {
-        286.0 / f32::from(u16::try_from(steps.len() - 1).unwrap_or(u16::MAX))
+        272.0 / f32::from(u16::try_from(steps.len() - 1).unwrap_or(u16::MAX))
     } else {
         0.0
     };
@@ -4066,15 +4069,15 @@ fn model_picker(s: &State, t: Tokens) -> El {
     }
     let pane = col()
         .key("picker-pane")
-        .w(342.0)
+        .w(330.0)
         .h_full()
         .child(
             row()
                 .key("picker-search-row")
                 .items_center()
                 .gap(4.0)
-                .px(8.0)
-                .pt(4.0)
+                .px(10.0)
+                .pt(5.0)
                 .pb(4.0)
                 .child(
                     row()
@@ -4127,10 +4130,10 @@ fn model_picker(s: &State, t: Tokens) -> El {
         .child(
             col()
                 .key("picker-effort")
-                .px(12.0)
-                .pt(8.0)
-                .pb(10.0)
-                .gap(6.0)
+                .px(13.0)
+                .pt(9.0)
+                .pb(6.0)
+                .gap(8.0)
                 .child(
                     row()
                         .items_center()
@@ -4140,20 +4143,24 @@ fn model_picker(s: &State, t: Tokens) -> El {
                                 .map_or_else(|| "Default".to_owned(), effort_label),
                             13.0,
                             500.0,
-                            hue(0x000E_7C86),
+                            if t.dark {
+                                hue(0x0048_D4B1)
+                            } else {
+                                hue(0x0000_6A50)
+                            },
                         ))
                         .child(el().grow(1.0))
                         .child(icon(&BOLT, 13.0).color(t.dim(0.62)))
-                        .child(el().w(12.0))
+                        .child(el().w(16.0))
                         .child(icon(&SPARKLE, 13.0).color(t.dim(0.62)))
-                        .child(el().w(12.0))
+                        .child(el().w(20.0))
                         .child(icon(&REFRESH, 13.0).color(t.dim(0.62))),
                 )
                 .child(slider),
         );
     row()
         .key("model-picker")
-        .w(494.0)
+        .w(482.0)
         .h(404.0)
         .radius(12.0)
         .fill(t.popover)
@@ -4162,7 +4169,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
         .clip_rounded(12.0)
         .child(rail)
         .child(pane)
-        .absolute(664.0, if s.new_chat { 8.0 } else { 349.0 })
+        .absolute(670.0, if s.new_chat { 8.0 } else { 349.0 })
 }
 
 /// Permission menu: v1 416px wide, 44px two-line rows.
