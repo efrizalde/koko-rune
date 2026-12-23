@@ -2375,9 +2375,23 @@ struct EnvView {
     branch: String,
     branch_trailing: String,
     dirty: Option<u64>,
+    /// v1 Commit subline when only part of the tree is
+    /// staged: "1 staged only, unstaged stays".
+    commit_sub: Option<String>,
     push_trailing: Option<String>,
     repo: Option<String>,
     pull_request: Option<String>,
+}
+
+/// v1 Environment Commit subline: shown only when a commit
+/// would take the staged subset and leave unstaged work.
+fn commit_subline(staged: Option<u64>, unstaged: Option<u64>) -> Option<String> {
+    match (staged, unstaged) {
+        (Some(staged), Some(unstaged)) if staged > 0 && unstaged > 0 => {
+            Some(format!("{staged} staged only, unstaged stays"))
+        }
+        _ => None,
+    }
 }
 
 fn seeded_env() -> EnvView {
@@ -2385,6 +2399,7 @@ fn seeded_env() -> EnvView {
         branch: "main".into(),
         branch_trailing: "\u{2191}1".into(),
         dirty: Some(3),
+        commit_sub: commit_subline(Some(1), Some(2)),
         push_trailing: Some("\u{2191}1".into()),
         repo: Some("efrizalde/alpha-service".into()),
         pull_request: None,
@@ -2409,6 +2424,7 @@ fn live_env(git: &GitRow) -> Option<EnvView> {
         branch: git.branch.clone().unwrap_or_else(|| "detached".into()),
         branch_trailing: trailing,
         dirty: (git.dirty_files > 0).then_some(git.dirty_files),
+        commit_sub: commit_subline(git.staged_files, git.unstaged_files),
         push_trailing: git.remote.as_ref().map(|_| {
             if git.ahead > 0 {
                 format!("\u{2191}{}", git.ahead)
@@ -2472,6 +2488,9 @@ fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
                 t,
                 live.then_some(GitAction::Commit),
             ));
+        if let Some(sub) = &env.commit_sub {
+            section = section.child(label(sub, 12.0, 400.0, t.dim(0.55)).pl(32.0).pb(3.0));
+        }
         if let Some(push_trailing) = &env.push_trailing {
             section = section.child(env_row(
                 "dock-push",
