@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Re-capture the v1 sidebar reference snaps at efrizalde/koko
-# 141fec4 (v0.4.2), seeded identically to the Rune
+# 49fe014 (v0.4.3), seeded identically to the Rune
 # `sidebar-selected{,-dark}` scenes (docs/r1-sidebar-audit.md
-# §7.2). Method + local blocker: docs/refs-141fec4.md.
+# §7.2). Method + local blocker: docs/refs-49fe014.md.
 #
 #   tools/refs/capture-v1-sidebar.sh [out-dir]
 #
@@ -19,9 +19,9 @@
 # fails with the exact apt line instead of hanging in the app.
 set -euo pipefail
 
-V1_REV=141fec47af1b226aa64c808a1e138780c3ef9de5
+V1_REV=49fe0143281d34c0b9e910aac54c499b6442cd5e
 here=$(cd "$(dirname "$0")" && pwd)
-out=${1:-"$here/../../parity/sidebar/reference-141fec4"}
+out=${1:-"$here/../../parity/sidebar/reference-49fe014"}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 work=${REFS_WORK:-"$HOME/.cache/koko-rune-refs"}
