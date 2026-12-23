@@ -2501,7 +2501,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .items_center()
         .gap(8.0)
         .pl(20.0)
-        .child(icon(&MARK, 13.0).color(CLAUDE))
+        .child(icon(&MARK, 14.0).color(CLAUDE))
         .child(label(selected_title(s), 14.0, 400.0, t.text));
     let right = row()
         .key("titlebar-right")
@@ -2647,7 +2647,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .ml(20.0)
             .radius(9.0)
             .fill(t.wash(0.06))
-            .child(icon(&MARK, 13.0).color(CLAUDE))
+            .child(icon(&MARK, 14.0).color(CLAUDE))
             .child(label(selected_title(s), 13.0, 500.0, t.text));
         let cluster = row()
             .key("titlebar-right")
@@ -3094,7 +3094,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .child(
                 el().size(16.0, 16.0)
                     .center()
-                    .child(icon(&MARK, 13.0).color(CLAUDE)),
+                    .child(icon(&MARK, 14.0).color(CLAUDE)),
             )
             .child(
                 text_input(&s.rest.rename_input, font(14.0, 400.0))
@@ -3146,6 +3146,8 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         Status::Pending => row()
             .items_center()
             .gap(4.0)
+            .mt(-2.0)
+            .ml(2.0)
             .child(label("Pending", 12.0, 500.0, amber))
             .child(icon(&HOURGLASS, 13.0).color(amber)),
         Status::Running => icon(&MATRIX, 14.0).color(t.dim(0.406)),
@@ -3185,7 +3187,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .child(
             el().size(16.0, 16.0)
                 .center()
-                .child(icon(&MARK, 13.0).color(CLAUDE)),
+                .child(icon(&MARK, 14.0).color(CLAUDE)),
         )
         .child(
             label(
