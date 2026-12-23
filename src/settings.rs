@@ -3028,11 +3028,17 @@ fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
                 .shrink(),
         );
     }
+    // Pad 17/15, not 16/16: v1's border box insets the
+    // row text 1px below Rune's border-over-edge paint
+    // (62b5248 refs, general + appearance), while the
+    // row height — and so divider pitch — stays put.
     row()
         .items_center()
         .gap(20.0)
-        .px(18.0)
-        .py(16.0)
+        .pl(19.0)
+        .pr(17.0)
+        .pt(17.0)
+        .pb(15.0)
         .child(text_col)
         .child(control)
 }
@@ -3060,16 +3066,19 @@ fn section(title: &str, rows: Vec<El>, t: Tokens) -> El {
 }
 
 fn section_trailing(title: &str, trailing: Option<El>, rows: Vec<El>, t: Tokens) -> El {
+    // Hairline ink measured off the 62b5248 refs: 219 on
+    // the 235 card light, 50 on 32 dark.
+    let hairline = t.wash(if t.dark { 0.082 } else { 0.072 });
     let mut card = col()
         .radius(12.0)
         .fill(card_fill(t))
-        .border(1.0, t.wash(0.09))
+        .border(1.0, hairline)
         .clip_rounded(12.0);
     for (i, row_el) in rows.into_iter().enumerate() {
         if i > 0 {
             // v1 draws the card per row: the divider is the
             // next row's full-width top border, not an inset rule.
-            card = card.child(el().h(1.0).fill(t.wash(0.09)));
+            card = card.child(el().h(1.0).fill(hairline));
         }
         card = card.child(row_el);
     }
@@ -3202,15 +3211,19 @@ fn tab_hue(_id: &str, t: Tokens) -> Color {
 /// Settings nav column (256, panel fill).
 fn nav(s: &State, t: Tokens) -> El {
     let st = &s.settings;
+    // 257 wide (62b5248 ref): no divider column, the
+    // content fill starts at x309 and the nav pill/search
+    // run 1px wider than the workspace sidebar's.
     let col_ = col()
         .key("settings-nav")
-        .w(256.0)
+        .w(257.0)
         .h_full()
         .px(6.0)
         .pt(8.0)
         .pb(12.0)
         .fill(t.sidebar)
         .corners([12.0, 0.0, 0.0, 12.0])
+        .border_sides([0.6, 0.0, 0.6, 0.6], t.page_edge())
         .child(
             row()
                 .key("settings-back")
@@ -6046,6 +6059,7 @@ pub fn view(s: &State, t: Tokens) -> El {
         .items_center()
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
+        .border_sides([0.6, 0.6, 0.6, 0.0], t.page_edge())
         .child(column.scroll(ScrollSpec::default()).shrink().min_h(0.0));
     row()
         .key("page-settings")
@@ -9464,6 +9478,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
         .h_full()
         .fill(t.sidebar)
         .corners([12.0, 0.0, 0.0, 12.0])
+        .border_sides([0.6, 0.0, 0.6, 0.6], t.card_edge)
         .child(
             row()
                 .h(48.0)
@@ -9613,6 +9628,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
             .gap(16.0)
             .fill(t.content)
             .corners([0.0, 12.0, 12.0, 0.0])
+            .border_sides([0.6, 0.6, 0.6, 0.6], t.card_edge)
             .child(
                 row()
                     .items_center()
@@ -9656,6 +9672,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
         .padding(48.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
+        .border_sides([0.6, 0.6, 0.6, 0.6], t.card_edge)
         .child(
             col()
                 .items_center()

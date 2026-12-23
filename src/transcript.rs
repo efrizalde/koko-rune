@@ -1494,7 +1494,10 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
         // Ref card interior is the content surface; only
         // the hairline border/divider paint.
         .fill(Color::TRANSPARENT)
-        .border(1.0, t.wash(0.05));
+        // Hairline measured off the 62b5248 refs: 228 on
+        // the 241 content light, 27 on 21 dark — one ink
+        // for border and row dividers alike.
+        .border(1.0, t.wash(if t.dark { 0.026 } else { 0.057 }));
     if header {
         card = card.child(
             row()
@@ -1529,23 +1532,30 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                 )
                 .child(icon(&crate::CHEV_D, 12.0).color(t.dim(0.55))),
         );
-        card = card.child(el().h(1.0).w_full().fill(t.wash(0.07)));
+        card = card.child(
+            el().h(1.0)
+                .w_full()
+                .fill(t.wash(if t.dark { 0.026 } else { 0.057 })),
+        );
     }
     let last = rows.end - 1;
     for (at, (wide_name, narrow_dir, narrow_base, adds, dels, generated)) in
         FILES.iter().enumerate().take(rows.end).skip(rows.start)
     {
         if at > rows.start {
-            card = card.child(el().h(1.0).w_full().fill(t.wash(0.07)));
+            card =
+                card.child(
+                    el().h(1.0)
+                        .w_full()
+                        .fill(t.wash(if t.dark { 0.026 } else { 0.057 })),
+                );
         }
         let mut row_ = row()
-            .h(
-                if at == last || (at == rows.start && !header && slice == Slice::Tail) {
-                    45.0
-                } else {
-                    44.0
-                },
-            )
+            .h(if at == last || (at == rows.start && !header) {
+                45.0
+            } else {
+                44.0
+            })
             .items_center()
             .gap(10.0)
             .pl(16.0)
@@ -1683,25 +1693,19 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
             .child(work_fold(turn, idx, t, find));
     }
     let blocks = parse_blocks(&turn.assistant);
-    // Slice framing: palette/find/projects refs sit the last
-    // turn 3 lower, dock column 4 lower, than rich-bottom.
-    // Rich-bottom geometry (b482d8f): bubble top 162/325/488,
-    // assistant ink aligned — inter-turn gap 14 + body pt 44
-    // (was 20 + 38, bubbles 6 low at the same 163 pitch).
-    // Dock/palette framing was tuned separately (bubble only
-    // 2 low in dock refs), so their pt/spacers stay.
+    // Slice framing at 62b5248: palette/find/projects refs
+    // share the rich-bottom background exactly (prev card
+    // 59..194, bubble 235, body ink 323, card 371..610),
+    // so Palette frames as Tail. The dock column sits its
+    // own geometry (prev card 58, bubble 189, body 277).
     let body_pt = if live {
         // The answer follows the live work (v1 live-work
         // padding-bottom 8); no bubble-to-body seed pitch.
         if turn.assistant.is_empty() { 0.0 } else { 12.0 }
     } else if turn.user.is_empty() {
         16.0
-    } else if s.slice == Slice::Tail {
+    } else if matches!(s.slice, Slice::Tail | Slice::Palette | Slice::Dock) {
         45.0
-    } else if s.slice == Slice::Palette {
-        41.0
-    } else if s.slice == Slice::Dock {
-        42.0
     } else {
         44.0
     };
@@ -1721,14 +1725,10 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         )));
     }
     if turn.edited_card {
-        // Rich-bottom card top 371 (body ink 323, box ends
-        // 363); dock dividers sit at the ref 430/475/520/565
-        // with gap 5, palette keeps gap 9 behind its overlay.
-        let gap = match s.slice {
-            Slice::Tail => 8.0,
-            Slice::Dock => 5.0,
-            _ => 9.0,
-        };
+        // Card top 371 in every 62b5248 framing (body ink
+        // 323, box ends 363); the dock column's narrower
+        // body ends higher, so its gap is smaller.
+        let gap = 8.0;
         col_el = col_el
             .child(el().h(gap))
             .child(edited_card(t, 0..4, s.slice));
@@ -2064,36 +2064,40 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
         Slice::Dock => {
             // Bottom-anchored: previous turn's card tail +
             // footer, then the last turn whole.
+            // Dock/terminal refs (62b5248): prev card rows
+            // 2..4 top 58, dividers 103/148, footer ink 161,
+            // bubble 189 — spacers tuned to that geometry,
+            // tail card still lands at 371.
             column = column
-                .child(el().h(16.0))
+                .child(el().h(12.0))
                 .child(edited_card(t, 2..4, Slice::Dock))
-                .child(el().h(3.0))
+                .child(el().h(6.0))
                 .child(footer(
                     "9:15 AM",
                     t,
                     "footer-dock-prev",
                     FooterKind::Earlier,
                 ))
-                .child(el().h(20.0));
+                .child(el().h(14.0));
             if let Some(turn) = s.transcript.last() {
                 let last = s.transcript.len() - 1;
                 column = column.child(turn_el(turn, 4, s, t, &mut paint(last)));
             }
         }
         Slice::Palette => {
-            // Palette ref: previous card rows 1..4 at the
-            // top, its footer, then the last turn whole.
+            // Palette/find/projects refs: same background
+            // as rich-bottom (62b5248), Tail framing.
             column = column
-                .child(el().h(15.0))
+                .child(el().h(13.0))
                 .child(edited_card(t, 1..4, Slice::Palette))
-                .child(el().h(8.0))
+                .child(el().h(4.0))
                 .child(footer(
                     "9:15 AM",
                     t,
                     "footer-palette-prev",
                     FooterKind::Earlier,
                 ))
-                .child(el().h(14.0));
+                .child(el().h(16.0));
             if let Some(turn) = s.transcript.last() {
                 let last = s.transcript.len() - 1;
                 column = column.child(turn_el(turn, 4, s, t, &mut paint(last)));

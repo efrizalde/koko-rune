@@ -5780,7 +5780,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .min_h(0.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
-        .border_sides([0.6, 0.6, 0.6, 0.0], t.dim(0.10))
+        .border_sides([0.6, 0.6, 0.6, 0.0], t.card_edge)
         .clip_rounded(12.0)
         .child(header)
         .child(el().h(1.0).mt(2.0).fill(t.wash(0.04)));
