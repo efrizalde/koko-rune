@@ -1655,15 +1655,24 @@ fn ghost(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'stat
         .child(label(text, 13.0, 400.0, t.dim(0.8)))
 }
 
+/// History panel toggle state (Failures on/off; the
+/// scope button is never on, its label carries the state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryToggle {
+    On,
+    Off,
+}
+
 /// History panel toggle (v1 kit Button sm; Failures is
 /// primary while on, ghost otherwise).
 fn history_btn(
     key: &str,
     text: &str,
-    on: bool,
+    toggle: HistoryToggle,
     t: Tokens,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
+    let on = toggle == HistoryToggle::On;
     row()
         .key(key.to_owned())
         .role("button")
@@ -4998,7 +5007,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     .child(history_btn(
                         "terminal-history-scope",
                         scope,
-                        false,
+                        HistoryToggle::Off,
                         t,
                         |s: &mut State| {
                             sync_term_history_query(s);
@@ -5008,7 +5017,11 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     .child(history_btn(
                         "terminal-history-failures",
                         "Failures",
-                        term.history_failures,
+                        if term.history_failures {
+                            HistoryToggle::On
+                        } else {
+                            HistoryToggle::Off
+                        },
                         t,
                         |s: &mut State| {
                             sync_term_history_query(s);
