@@ -1,0 +1,130 @@
+# Report: koko-rune `bb9b596` vs v1 refs `49fe014` (0.4.3)
+
+Round-5 pin+deliver lane, 2026-12-24. Pin chase first:
+koko main moved past `dfd123f` with code — through
+`62b5248` (0.4.2) and `141fec4` to
+`49fe0143281d34c0b9e910aac54c499b6442cd5e`
+(2026-12-23T17:09:43Z, merge PR #1673, release 0.4.3),
+verified still koko main at report time. So the pin was
+bumped, not held: refs re-captured at 49fe014
+(`docs/refs-49fe014.md`, delta audit
+`docs/v1-49fe014-delta.md`: 21 commits past 141fec4,
+wire additive only), bundled kokod pin moved with it
+(`src/bundle.rs`, CI checkout, `docs/bundled-kokod.md`),
+and the desktop delta ported by the sibling lanes
+(changes multi-select, result-unknown rows, terminal
+exit marks, schedules hidden-runs note, find
+visible-count) and merged. `reference-141fec4/` dirs
+dropped at `bb9b596` once the new gate was accepted.
+
+Measured: merged koko-rune main `bb9b596` (pin +
+delta-49f + worst5 + owed-md-outline lanes), CI run
+51413059557 green linux+windows (fmt/clippy/test,
+headless snaps, bundled kokod at 49fe014, exe+installer,
+bundled-daemon smoke, upgrade path, silent
+install/uninstall), unsigned. Snaps from that run's
+`snaps` artifact (69 PNGs) copied to `parity/*.png`
+(62 tracked files changed; the rest gitignored, on
+disk only, as before).
+
+Δ8 = % pixels within 8/255 per RGB channel, whole frame
+1280×820, `xtask compare`, all 48 reference frames
+under `parity/{sidebar,transcript,composer,dock,r4,r5}/reference-49fe014/`;
+dock's 7 tabs count as one surface, so 18 surfaces.
+Per-frame values are xtask's 2dp output; means are
+computed from those.
+
+## Headline
+
+- **18-surface mean 94.93%** (94.9301 from 2dp frames)
+  — **5.07%** behind (100 − mean). Exact vs 49fe014,
+  which is latest koko main at report time; if main
+  moves, this stops being vs latest and the next chase
+  is owed. Up from 94.66 on these refs at `1a74ba0`
+  (pin bump, before worst5/delta merges,
+  `docs/refs-49fe014.md`) and 94.61 vs 62b5248 refs at
+  `b3d40c1` (`docs/report-62b5248.md`) — different refs,
+  so the honest same-refs gain is 94.66 → 94.93.
+- **Per-image mean 94.30%** (94.2979, 48 frames) —
+  5.70% behind. Lower than the surface mean because
+  dock (14 frames, worst surface) weights fully here.
+- Not release-ready: Grope's Windows device test is
+  still zero, build unsigned (SmartScreen may warn).
+  The number is seeded-scene parity, not "0.4.3 fully
+  ported"; interaction-only delta items (multi-select
+  gestures, result-unknown rows) paint nothing in the
+  seeded frames and are unmeasured by Δ8.
+
+## Per-surface Δ8 (light / dark, surface mean, behind)
+
+| surface | light | dark | mean | behind |
+| --- | ---: | ---: | ---: | ---: |
+| composer | 97.01 | 96.86 | 96.94 | 3.06 |
+| sidebar | 96.99 | 96.84 | 96.91 | 3.09 |
+| onboarding | 96.60 | 96.30 | 96.45 | 3.55 |
+| tasks | 96.28 | 96.14 | 96.21 | 3.79 |
+| schedules | 96.30 | 95.91 | 96.10 | 3.90 |
+| settings-agents | 95.64 | 95.34 | 95.49 | 4.51 |
+| settings-accounts | 95.10 | 94.99 | 95.04 | 4.96 |
+| palette | 95.05 | 94.69 | 94.87 | 5.13 |
+| settings-appearance | 94.85 | 94.66 | 94.75 | 5.25 |
+| picker | 94.67 | 94.45 | 94.56 | 5.44 |
+| machines | 94.93 | 94.17 | 94.55 | 5.45 |
+| requests | 94.64 | 94.30 | 94.47 | 5.53 |
+| transcript | 94.49 | 94.34 | 94.41 | 5.59 |
+| find | 94.10 | 93.94 | 94.02 | 5.98 |
+| settings-general | 94.03 | 93.81 | 93.92 | 6.08 |
+| terminal | 94.00 | 93.78 | 93.89 | 6.11 |
+| projects | 93.85 | 93.63 | 93.74 | 6.26 |
+| dock (7 tabs) | — | — | 92.40 | 7.60 |
+
+Dock tabs (light / dark, tab mean): files 94.27/94.05
+(94.16), previews 93.60/93.37 (93.48), notes
+93.47/93.04 (93.25), changes 93.04/92.53 (92.78),
+pulls 92.81/92.57 (92.69), editor 91.29/91.00
+(91.15), history 89.80/88.78 (89.29, worst tab;
+history-dark is the worst frame in the set).
+
+Eye check (picker light, dock-history dark, plus the
+49fe014 refs sidebar/changes/terminal light): picker
+panel at v1 geometry, all agent/model rows visible, no
+clipping; dock history list with filter row and commit
+graph reads v1-like; no layout breakage, no
+WhatsNew/error dialog in refs. Remaining tells are the
+known ones: dock history/editor text density
+(LCD-fringe AA ceiling, `docs/text-aa.md`).
+
+## Deliverables (from CI 51413059557 `koko-windows`)
+
+- `~/workspace/koko-rune-windows-single.zip` —
+  53,310,150 bytes, sha256
+  `666de55333285e7abbe3d8463559bf036c9e3c82315ac0ee6b94f3b49f121adc`,
+  contains exactly `koko-rune.exe` (134,839,808 bytes,
+  kokod 49fe014 embedded). Double-click, own
+  data/port/token, v1 untouched.
+- `~/workspace/koko-rune-windows-installer.zip` —
+  58,136,877 bytes, sha256
+  `b647f09ea7c09402a68a523c99b225d70d3612f227468c5f2614fbbf029cceb3`,
+  contains exactly `koko-rune-setup.exe` (58,671,998
+  bytes, per-user Inno, no admin, silent
+  install/uninstall CI-tested).
+- Both zips verified locally: single entry each,
+  `unzip -t` clean, no JS/TS/Python (also CI-gated).
+  Unsigned.
+
+## Owed list
+
+Parity iteration, worst first: dock history/editor
+tabs and the dock set generally (92.40), projects
+(93.74), terminal (93.89), settings-general (93.92),
+find (94.02).
+
+Carried owed items and named gaps live in
+`docs/v1-49fe014-delta.md` (mobile PR-card long-press
+not ported, desktop-first), `docs/delta-141a.md` /
+`docs/delta-141-b.md` residuals, and the owed list in
+`docs/report-62b5248.md` where not closed since.
+Release owed: Grope's Windows device test, code
+signing (his cert decision), signed APK/mobile later.
+Re-chase the pin the moment koko main moves past
+49fe014 with code.
