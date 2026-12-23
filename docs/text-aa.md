@@ -157,3 +157,50 @@ Windows paint better than Hinted, but both fall back to
 lighter modes off Windows, so adopting either breaks
 the one-rendering parity gate. Revisit only with
 Grope's device in hand.
+
+## Filtered LCD (2026-12-23, lane filtered-lcd): landed
+
+The upstream-territory raster above, implemented in the fork
+(`efrizalde/rune` `koko-hinted-rgb` `31dec5542`, on the pin;
+pin moves to the fork). What v1 actually draws, read from
+efrizalde/zed `cce15e4` (the GPUIX fork's zed): cosmic-text/
+swash hinted glyphs, `Format::subpixel_bgra`, four subpixel
+variants (quarter-pixel pens), shader gamma 1.8 (DirectWrite
+ratios) with subpixel enhanced contrast 0.5. Swash/zeno's
+subpixel coverage is the pixel-wide box about centres offset
+±0.3px, not ±1/3 — the filtered LCD the unfiltered
+experiment missed.
+
+`HintedRgb` is now that: light autohint, quarter-pixel pens,
+±0.3px filtered coverage (CPU mask fill anchored to the mask,
+filled CPU-only like BGR since the ±0.3 grid is not
+page-translation invariant; outline shader modes 6/7 for
+moving text), GPUI gamma/contrast fitted as a coverage
+exponent by text luma (light-text end ×1.15, measured).
+`note_dual_source(true)` in `main` so headless snaps engage
+LCD deterministically; layers still fall back to Hinted.
+
+Δ8/255 whole-frame, all 48 reference frames vs
+`reference-62b5248`, CI snaps, same base (`e35f0b1`):
+
+| mode | per-image mean | light | dark |
+| --- | ---: | ---: | ---: |
+| Hinted (was shipped) | 93.874 | 93.981 | 93.766 |
+| **HintedRgb filtered** | **93.889** | **94.033** | **93.746** |
+| filtered, Skia exponent | 93.744 | 93.869 | 93.619 |
+| filtered, exponent ×0.85 | 93.771 | 93.911 | 93.631 |
+| filtered, exponent ×1.15 | 93.848 | 93.949 | 93.747 |
+| filtered, whole pens | 93.677 | 93.815 | 93.539 |
+| unfiltered ±1/3, quarter | 93.822 | 93.926 | 93.718 |
+
+Quarter pens are the big term (+0.21 over whole), the GPUI
+curve next (+0.15 over Skia), the ±0.3 filter +0.07 over
+±1/3. Fringe share now sits just under the refs (sidebar
+light 1.25% vs ref 1.37%, editor 4.18% vs 4.49%, Hinted
+0.09%); zoomed sidebar text reads v1-like, stems snapped
+with faint colour edges, not the saturated fringe of the
+unfiltered experiment. Dark frames still trail Hinted
+slightly (settings/dock dense text); light frames gain.
+Net +0.016 per-image — small, but it is v1's actual raster,
+and the remaining gap is glyph phase/hinting (swash TT
+hinting vs Rune light autohint), not AA mode.
