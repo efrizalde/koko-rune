@@ -162,6 +162,17 @@ pub enum DockFetch {
         /// Diff source picked in the strip.
         source: DiffSource,
     },
+    /// One file's patch for Find in diff (v1 DiffPane find:
+    /// `threads.diff{thread_id, source, path,
+    /// include_patch:true}`, loaded one file at a time).
+    FindPatch {
+        /// Thread whose workspace is read.
+        thread_id: String,
+        /// Diff source the patch belongs to.
+        source: DiffSource,
+        /// Changed file whose patch loads.
+        path: String,
+    },
     /// Commit history page (`git.log`).
     History {
         /// Thread whose repository is walked.
@@ -564,6 +575,13 @@ pub struct NoteRow {
 pub enum DockData {
     /// Changes pane legs.
     Changes(Box<ChangesData>),
+    /// One file's patch for Find in diff.
+    FindPatch {
+        /// Unified patch text (may be empty).
+        patch: String,
+        /// The daemon cut the patch short.
+        truncated: Truncated,
+    },
     /// History page + whether older commits exist.
     History {
         /// Commits, newest first.
@@ -861,13 +879,6 @@ pub fn git_write_blocker(git: Option<&GitRow>) -> Option<String> {
 }
 
 /// Some find patches were truncated (v1 `findTruncated`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
-    )
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Truncated {
     /// At least one loaded patch was truncated.
@@ -878,31 +889,61 @@ pub enum Truncated {
 
 /// Find-in-diff file cap (v1 `FIND_FILE_CAP`): patches load
 /// for the first this many visible text files.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
-    )
-)]
 pub const FIND_FILE_CAP: usize = 100;
 
-/// Case-insensitive substring match count over a patch's
-/// content lines, headers and hunk markers excluded
-/// (v1 `findInPatch` count).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
-    )
-)]
-pub fn find_in_patch_count(patch: &str, query: &str) -> usize {
+/// One matching content line (v1 `findInPatch` lines): the
+/// summary under a matched file paints the sign + trimmed
+/// text of the first five.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindLine {
+    /// Added, removed, or context line.
+    pub kind: FindLineKind,
+    /// Line text without the patch sign.
+    pub text: String,
+}
+
+/// Which side of the diff a matching line sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindLineKind {
+    /// `+` line.
+    Add,
+    /// `-` line.
+    Del,
+    /// Context line.
+    Ctx,
+}
+
+impl FindLineKind {
+    /// Sign painted before the line (v1 FileDiff summary:
+    /// `+`, `\u{2212}`, or a space).
+    pub fn sign(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Del => "\u{2212}",
+            Self::Ctx => " ",
+        }
+    }
+}
+
+/// Matches in one patch (v1 `findInPatch`): count plus the
+/// matching lines in patch order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FindMatch {
+    /// Matching content lines.
+    pub count: usize,
+    /// The matching lines themselves.
+    pub lines: Vec<FindLine>,
+}
+
+/// Case-insensitive substring matches over a patch's content
+/// lines, headers and hunk markers excluded (v1
+/// `findInPatch`). The query trims; blank matches nothing.
+pub fn find_in_patch(patch: &str, query: &str) -> FindMatch {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
-        return 0;
+        return FindMatch::default();
     }
-    let mut count = 0;
+    let mut found = FindMatch::default();
     let mut old_left = 0usize;
     let mut new_left = 0usize;
     for line in patch.lines() {
@@ -921,58 +962,51 @@ pub fn find_in_patch_count(patch: &str, query: &str) -> usize {
             continue;
         }
         let text = line.get(1..).unwrap_or("");
-        if line.starts_with('-') {
+        let kind = if line.starts_with('-') {
             old_left = old_left.saturating_sub(1);
+            FindLineKind::Del
         } else if line.starts_with('+') {
             new_left = new_left.saturating_sub(1);
+            FindLineKind::Add
         } else {
             // Context (' ' prefix or the empty line v1 counts).
             old_left = old_left.saturating_sub(1);
             new_left = new_left.saturating_sub(1);
-        }
+            FindLineKind::Ctx
+        };
         if text.to_lowercase().contains(&needle) {
-            count += 1;
+            found.count += 1;
+            found.lines.push(FindLine {
+                kind,
+                text: text.to_owned(),
+            });
         }
     }
-    count
+    found
 }
 
 /// `start[,count]` hunk span count (absent count = 1, v1).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
-    )
-)]
 fn hunk_count(span: &str) -> usize {
     span.split_once(',')
         .map_or(1, |(_, count)| count.parse().unwrap_or(0))
 }
 
-/// Match counts for the visible files only (v1
+/// Matches for the visible files only (v1
 /// `findInVisiblePatches`, e98b792): loaded patches outlive a
 /// path filter change, so a filtered-out file must not add
 /// to the count beside Find in diff.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
-    )
-)]
 pub fn find_in_visible_patches(
     patches: &[(String, String)],
     visible_paths: &[String],
     query: &str,
-) -> Vec<(String, usize)> {
+) -> Vec<(String, FindMatch)> {
     visible_paths
         .iter()
         .filter_map(|path| {
             patches
                 .iter()
                 .find(|(p, _)| p == path)
-                .map(|(_, patch)| (path.clone(), find_in_patch_count(patch, query)))
+                .map(|(_, patch)| (path.clone(), find_in_patch(patch, query)))
         })
         .collect()
 }
@@ -980,13 +1014,6 @@ pub fn find_in_visible_patches(
 /// The count beside Find in diff (v1 `findCountText`): the
 /// first-N-files cap note bases on the visible text files,
 /// not every file the source holds (e98b792).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-in-diff surface not ported yet; logic + tests land with the 49fe014 delta"
-    )
-)]
 pub fn find_count_text(total: usize, visible_text_files: usize, truncated: Truncated) -> String {
     let mut text = format!("{total} {}", if total == 1 { "match" } else { "matches" });
     if visible_text_files > FIND_FILE_CAP {
@@ -996,6 +1023,19 @@ pub fn find_count_text(total: usize, visible_text_files: usize, truncated: Trunc
         text.push_str(" \u{b7} some files truncated");
     }
     text
+}
+
+/// Parses one file's `threads.diff` patch answer (v1 find
+/// load: `result.patch` + `result.patch_truncated`).
+pub fn parse_find_patch(result: &Value) -> (String, Truncated) {
+    (
+        str_field(result, "patch").to_owned(),
+        if bool_field(result, "patch_truncated") {
+            Truncated::Yes
+        } else {
+            Truncated::No
+        },
+    )
 }
 
 /// Parses `git.status`.
@@ -2053,11 +2093,17 @@ mod tests {
             ("b.ts".to_owned(), patch.to_owned()),
         ];
         let visible = find_in_visible_patches(&patches, &paths(&["a.ts"]), "const b");
-        assert_eq!(visible, vec![("a.ts".to_owned(), 2)]);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].0, "a.ts");
+        assert_eq!(visible[0].1.count, 2);
+        // Match lines keep kind + text (v1 summary rows).
+        assert_eq!(visible[0].1.lines[0].kind, FindLineKind::Del);
+        assert_eq!(visible[0].1.lines[0].text, "const b = 2");
+        assert_eq!(visible[0].1.lines[1].kind, FindLineKind::Add);
         assert!(find_in_visible_patches(&patches, &[], "const b").is_empty());
         // Headers never count; empty query counts nothing.
-        assert_eq!(find_in_patch_count(patch, "a.ts"), 0);
-        assert_eq!(find_in_patch_count(patch, "  "), 0);
+        assert_eq!(find_in_patch(patch, "a.ts").count, 0);
+        assert_eq!(find_in_patch(patch, "  ").count, 0);
         assert_eq!(find_count_text(1, 3, Truncated::No), "1 match");
         assert_eq!(
             find_count_text(2, FIND_FILE_CAP + 1, Truncated::Yes),

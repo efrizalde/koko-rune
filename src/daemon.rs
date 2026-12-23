@@ -31,9 +31,9 @@ use serde_json::{Value, json};
 
 use crate::dock_rpc::{
     ChangesData, DockData, DockFetch, EDITABLE_BYTES, GitAction, HISTORY_PAGE, LINKS_LIMIT,
-    LinksKind, git_notice, parse_artifacts, parse_diff, parse_file, parse_file_saved, parse_git,
-    parse_history, parse_issues, parse_notes, parse_pulls, parse_search, parse_tree, parse_turns,
-    publish_prompt,
+    LinksKind, git_notice, parse_artifacts, parse_diff, parse_file, parse_file_saved,
+    parse_find_patch, parse_git, parse_history, parse_issues, parse_notes, parse_pulls,
+    parse_search, parse_tree, parse_turns, publish_prompt,
 };
 use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
 use crate::rest::{PaletteCall, Space, Task, TaskCall, TaskStatus, relative_when, split_criteria};
@@ -2509,6 +2509,24 @@ impl Client<'_> {
                     turns,
                 })))
             }
+            DockFetch::FindPatch {
+                thread_id,
+                source,
+                path,
+            } => self
+                .call_rpc(
+                    "threads.diff",
+                    json!({
+                        "thread_id": thread_id,
+                        "source": source.params(),
+                        "path": path,
+                        "include_patch": true,
+                    }),
+                )?
+                .map(|result| {
+                    let (patch, truncated) = parse_find_patch(&result);
+                    DockData::FindPatch { patch, truncated }
+                }),
             DockFetch::History {
                 thread_id,
                 query,
@@ -3751,6 +3769,14 @@ mod tests {
                                "remote_url": "https://github.com/efrizalde/alpha-service",
                                "pull_request": null})
                     }
+                    "threads.diff" if params["include_patch"] == true => {
+                        // Find-in-diff per-file patch load (v1).
+                        assert_eq!(params["thread_id"], "t1");
+                        assert_eq!(params["path"], "src/payments/webhook.rs");
+                        assert_eq!(params["source"], json!({"kind": "thread"}));
+                        json!({"patch": "@@ -1,2 +1,2 @@\n-old needle\n+new needle\n",
+                               "patch_truncated": true, "files": []})
+                    }
                     "threads.diff" => {
                         assert_eq!(params["thread_id"], "t1");
                         assert_eq!(params["include_patch"], false);
@@ -3955,6 +3981,21 @@ mod tests {
         assert_eq!(data.git.unwrap().branch.as_deref(), Some("main"));
         assert_eq!(data.files.unwrap()[0].additions, 42);
         assert_eq!(data.turns[0].turn_id, "turn-1");
+        // Find in diff: one file's patch, truncation carried.
+        let found = dock(
+            &handle,
+            DockFetch::FindPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "src/payments/webhook.rs".into(),
+            },
+        )
+        .unwrap();
+        let DockData::FindPatch { patch, truncated } = found else {
+            unreachable!("expected find patch payload");
+        };
+        assert!(patch.contains("new needle"));
+        assert_eq!(truncated, crate::dock_rpc::Truncated::Yes);
         let history = dock(
             &handle,
             DockFetch::History {
