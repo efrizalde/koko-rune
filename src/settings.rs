@@ -4364,7 +4364,30 @@ fn section(title: &str, rows: Vec<El>, t: Tokens) -> El {
     section_trailing(title, None, rows, t)
 }
 
+/// General-pane section: its 79.4px setting rows paint the
+/// divider 1px above the 49fe014 ref line (288/368) at
+/// exact text pitch, so the divider shifts down 1px
+/// without moving flow. Taller appearance/agent rows
+/// already paint on the ref line and keep `section`.
+fn section_general(title: &str, rows: Vec<El>, t: Tokens) -> El {
+    section_inner(title, None, rows, t, true)
+}
+
 fn section_trailing(title: &str, trailing: Option<El>, rows: Vec<El>, t: Tokens) -> El {
+    section_inner(title, trailing, rows, t, false)
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "one paint-mode flag for the general pane; an enum would only rename it"
+)]
+fn section_inner(
+    title: &str,
+    trailing: Option<El>,
+    rows: Vec<El>,
+    t: Tokens,
+    shift_divider: bool,
+) -> El {
     // Hairline ink measured off the 62b5248 refs: 219 on
     // the 235 card light, 50 on 32 dark.
     let hairline = t.wash(if t.dark { 0.082 } else { 0.072 });
@@ -4373,11 +4396,23 @@ fn section_trailing(title: &str, trailing: Option<El>, rows: Vec<El>, t: Tokens)
         .fill(card_fill(t))
         .border(1.0, hairline)
         .clip_rounded(12.0);
+    if shift_divider {
+        // Card bottom border also paints 1px above the ref
+        // line (447/740/807 vs 448/741/808); 1px card pad
+        // moves it down, section pad below compensates so
+        // following sections keep their flow position.
+        card = card.pb(1.0);
+    }
     for (i, row_el) in rows.into_iter().enumerate() {
         if i > 0 {
             // v1 draws the card per row: the divider is the
             // next row's full-width top border, not an inset rule.
-            card = card.child(el().h(1.0).fill(hairline));
+            let divider = el().h(1.0).fill(hairline);
+            card = card.child(if shift_divider {
+                divider.mt(1.0).mb(-1.0)
+            } else {
+                divider
+            });
         }
         card = card.child(row_el);
     }
@@ -4391,7 +4426,10 @@ fn section_trailing(title: &str, trailing: Option<El>, rows: Vec<El>, t: Tokens)
     if let Some(trailing) = trailing {
         header = header.child(trailing);
     }
-    col().pb(30.0).child(header).child(card)
+    col()
+        .pb(if shift_divider { 29.0 } else { 30.0 })
+        .child(header)
+        .child(card)
 }
 
 /// Switch row bound to a named boolean field via a setter
@@ -4668,7 +4706,7 @@ fn nav(s: &State, t: Tokens) -> El {
 fn general_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     vec![
-        section(
+        section_general(
             "New threads",
             vec![
                 setting_row(
@@ -4716,7 +4754,7 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
             ],
             t,
         ),
-        section(
+        section_general(
             "Worktrees",
             vec![
                 switch_row(
@@ -4736,7 +4774,7 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
             ],
             t,
         ),
-        section(
+        section_general(
             "Threads",
             vec![
                 switch_row(
@@ -4763,7 +4801,7 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
             ],
             t,
         ),
-        section(
+        section_general(
             "Files",
             vec![switch_row(
                 "Wrap lines",

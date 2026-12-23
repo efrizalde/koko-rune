@@ -91,7 +91,10 @@ glyphs! {
     BRANCH = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
     COMMIT = r##"<circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M2.5 12h6.3M15.2 12h6.3" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"##;
     ARROW_UP = r#"<path d="M12 20V4.5M5.5 11 12 4.5 18.5 11" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    SLIDERS = r#"<path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="15" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="17" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.8"/>"#;
+    // Two-row sliders (49fe014 history ref ink x1243-1254
+    // y437-448): knob left on top, right below, one-sided
+    // tracks — not the three-row variant.
+    SLIDERS = r#"<path d="M9.6 8h10.4M4 16h10.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="7" cy="8" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="17" cy="16" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/>"#;
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
     PENCIL = r##"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
     CLOCK = r##"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
@@ -5445,7 +5448,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 for i in 0..lines {
                     gutter = gutter.child(
                         row().h(20.0).items_center().justify_end().child(
-                            label(&format!("{}", i + 1), 11.5, 400.0, t.dim(0.45))
+                            label(&format!("{}", i + 1), 11.5, 400.0, t.dim(0.42))
                                 .font(font(11.5, 400.0).mono()),
                         ),
                     );
@@ -6553,7 +6556,9 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
             row().w(44.0).pr(10.0).justify_end().mt(-1.0).child(
                 // Mono digits: ref two-digit numbers span
                 // x754-766, proportional Geist only 757-766.
-                label(&format!("{}", index + 1), 11.5, 400.0, t.dim(0.55))
+                // Dim 0.42: ref gutter ink core ~150 light
+                // (385px <170 vs 821 at 0.55).
+                label(&format!("{}", index + 1), 11.5, 400.0, t.dim(0.42))
                     .font(font(11.5, 400.0).mono()),
             ),
         )

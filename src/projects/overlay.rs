@@ -196,7 +196,7 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
         .gap(8.0)
         .px(8.0)
         .pt(5.0)
-        .pb(9.0)
+        .pb(7.0)
         .radius(8.0)
         .hover(t.wash(0.05))
         .press_fill(t.wash(0.08))
@@ -215,14 +215,20 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
             col()
                 .grow(1.0)
                 .shrink()
-                .gap(1.0)
+                .gap(2.0)
                 .child(label(name, 14.0, 400.0, t.text).truncate())
-                .child(label(desc, 12.0, 400.0, t.dim(if t.dark { 0.33 } else { 0.34 })).wrap()),
+                .child(
+                    label(desc, 12.0, 400.0, t.dim(if t.dark { 0.33 } else { 0.34 }))
+                        .font(font(12.0, 400.0).lh(16.0))
+                        .wrap(),
+                ),
         )
 }
 
 fn add_menu(t: Tokens) -> El {
     menu_panel("projects-add-menu", 288.0, t)
+        .pt(7.0)
+        .pb(4.0)
         .child(add_item(
             "add-repository",
             &FOLDER_FILLED,
@@ -239,7 +245,7 @@ fn add_menu(t: Tokens) -> El {
             Kind::Group,
             t,
         ))
-        .absolute(276.0, 203.0)
+        .absolute(276.0, 199.0)
 }
 
 fn field(
