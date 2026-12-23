@@ -674,6 +674,8 @@ pub struct ProviderLimits {
     pub plan: Option<String>,
     /// Why the last live read left values as they were.
     pub stale: Option<String>,
+    /// Reading source (`stored` = last daemon run, stale).
+    pub source: Option<String>,
     /// Throttled: next read may run at (ISO).
     pub retry_at: Option<String>,
     /// Per-account instance; unset on the global default.
@@ -795,6 +797,7 @@ fn parse_provider_limits(value: &Value) -> Option<ProviderLimits> {
         updated_at: opt_str(value, "updated_at"),
         plan: opt_str(value, "plan"),
         stale: opt_str(value, "stale"),
+        source: opt_str(value, "source"),
         retry_at: opt_str(value, "retry_at"),
         instance: opt_str(value, "instance"),
         account_key: opt_str(value, "account_key"),
@@ -1210,6 +1213,212 @@ pub fn limit_usage_label(window: &LimitWindow, now_unix: i64) -> String {
             "Not read since reset".to_owned()
         }
         None => "Unavailable".to_owned(),
+    }
+}
+
+/// Which half of a rail ring a window paints (v1 593bf23):
+/// 5h above the logo, Weekly below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailHalf {
+    /// Top arc (5h, 40% of the drawable circumference).
+    Top,
+    /// Bottom arc (Weekly, 60%).
+    Bottom,
+}
+
+/// One rail-ring window: half, spoken label, tightest used.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RailWindow {
+    /// Arc half; `None` = one full ring (other quotas).
+    pub half: Option<RailHalf>,
+    /// "5h" / "Weekly" / "" for the full ring.
+    pub label: &'static str,
+    /// Tightest valid used percent in the group.
+    pub used: Option<f64>,
+}
+
+/// Window-only label (v1 `windowLabel`): reported duration
+/// first (300m reads 5h, a week reads Weekly), then the
+/// name forms; bare primary/secondary/session keep their
+/// name, so they never join a rail half without a length.
+pub fn window_label(window: &LimitWindow) -> String {
+    if let Some(label) = window_duration(window.window_minutes) {
+        return label;
+    }
+    let name = window.name.trim();
+    let lower = name.to_lowercase();
+    if ["primary", "secondary", "session", "current session"].contains(&lower.as_str()) {
+        return name.to_owned();
+    }
+    if PRIMARY_SESSION.contains(&lower.as_str()) {
+        return "5h".to_owned();
+    }
+    if PRIMARY_WEEKLY.contains(&lower.as_str()) || model_weekly_name(name).is_some() {
+        return "Weekly".to_owned();
+    }
+    if let Some(cut) = name.rfind(" \u{b7} ") {
+        return window_label(&LimitWindow {
+            name: name[cut + 4..].to_owned(),
+            used_percent: f64::NAN,
+            window_minutes: None,
+            resets_at: None,
+            resets_text: None,
+        });
+    }
+    // Machine ids naming a window (v1 splitWindow).
+    let machine = (name.contains('_') || name.contains('-'))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        || (name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            && name.chars().any(|c| c.is_ascii_uppercase())
+            && name.chars().all(|c| c.is_ascii_alphanumeric()));
+    if machine {
+        let mut spaced = String::new();
+        for c in name.chars() {
+            if c.is_ascii_uppercase() && !spaced.is_empty() {
+                spaced.push(' ');
+            }
+            spaced.push(if c == '_' || c == '-' { ' ' } else { c });
+        }
+        let words: Vec<String> = spaced.split_whitespace().map(str::to_lowercase).collect();
+        let joined = words.join(" ");
+        for (forms, word) in [
+            (vec!["five hour", "5 hour", "session"], "session"),
+            (vec!["seven day", "7 day", "weekly", "week"], "weekly"),
+            (vec!["monthly", "month"], "monthly"),
+        ] {
+            if forms.iter().any(|f| {
+                joined
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(f.split_whitespace().count())
+                    .any(|w| w.join(" ") == *f)
+            }) {
+                return match word {
+                    "session" if !words.iter().any(|w| w == "session") => "5h".into(),
+                    "session" => "Session".into(),
+                    "weekly" => "Weekly".into(),
+                    _ => "Monthly".into(),
+                };
+            }
+        }
+        return title_words(&joined);
+    }
+    if name.is_empty() {
+        "Usage limit".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Tightest (closest to running out) valid used percent
+/// (v1 `bindingLimit`).
+pub fn binding_used(limits: &[LimitWindow], now_unix: i64) -> Option<f64> {
+    limits
+        .iter()
+        .filter_map(|w| limit_used(w, now_unix))
+        .reduce(f64::max)
+}
+
+/// Rail windows for one entry (v1 `railWindows`, 593bf23):
+/// split 5h/Weekly when either exists, else one full ring
+/// for other quotas.
+pub fn rail_windows(entry: &ProviderLimits, now_unix: i64) -> Vec<RailWindow> {
+    let session: Vec<LimitWindow> = entry
+        .limits
+        .iter()
+        .filter(|w| window_label(w) == "5h")
+        .cloned()
+        .collect();
+    let weekly: Vec<LimitWindow> = entry
+        .limits
+        .iter()
+        .filter(|w| window_label(w) == "Weekly")
+        .cloned()
+        .collect();
+    if session.is_empty() && weekly.is_empty() {
+        return vec![RailWindow {
+            half: None,
+            label: "",
+            used: binding_used(&entry.limits, now_unix),
+        }];
+    }
+    vec![
+        RailWindow {
+            half: Some(RailHalf::Top),
+            label: "5h",
+            used: binding_used(&session, now_unix),
+        },
+        RailWindow {
+            half: Some(RailHalf::Bottom),
+            label: "Weekly",
+            used: binding_used(&weekly, now_unix),
+        },
+    ]
+}
+
+/// Values possibly out of date (v1 `limitsStale`): a stale
+/// reason, stored from the last run, no/old timestamp
+/// (>10 min). Stale rings dim, never hide.
+pub fn limits_stale(entry: &ProviderLimits, now_unix: i64) -> bool {
+    if entry.stale.is_some() || entry.source.as_deref() == Some("stored") {
+        return true;
+    }
+    match entry.updated_at.as_deref().and_then(parse_iso_unix) {
+        Some(at) => now_unix - at > 600,
+        None => true,
+    }
+}
+
+/// "38 percent used, 62 percent left" (v1
+/// `limitScreenReaderText`).
+pub fn limit_screen_reader_text(used: f64) -> String {
+    #[expect(clippy::cast_possible_truncation, reason = "percent 0..=100")]
+    let rounded = used.clamp(0.0, 100.0).round() as i64;
+    format!("{rounded} percent used, {} percent left", 100 - rounded)
+}
+
+/// SVG path for one ring arc (v1 `ringArc` at 2986c5c):
+/// 24 box, radius 10.25, stroke 2. A half leaves room for
+/// round caps + a gap each side and splits the drawable
+/// circumference 40% (5h, centred at top) / 60% (Weekly,
+/// centred at bottom); weekly fills past 180 degrees take
+/// the large-arc flag. Full ring starts at 12 o'clock.
+pub fn ring_arc_path(half: Option<RailHalf>, fraction: f64) -> String {
+    let f = fraction.clamp(0.0, 1.0);
+    let (size, radius, stroke) = (24.0_f64, 10.25_f64, 2.0_f64);
+    let c = size / 2.0;
+    let point = |a: f64| format!("{:.3} {:.3}", c + radius * a.sin(), c - radius * a.cos());
+    match half {
+        Some(half) => {
+            let available = 2.0 * std::f64::consts::PI - 4.0 * stroke / radius;
+            let span = available * if half == RailHalf::Top { 0.4 } else { 0.6 };
+            let start = (if half == RailHalf::Top {
+                0.0
+            } else {
+                std::f64::consts::PI
+            }) - span / 2.0;
+            let sweep = f * span;
+            format!(
+                "M {} A {radius} {radius} 0 {} 1 {}",
+                point(start),
+                u8::from(sweep > std::f64::consts::PI),
+                point(start + sweep)
+            )
+        }
+        None if f >= 0.9999 => format!(
+            "M {} A {radius} {radius} 0 1 1 {} A {radius} {radius} 0 1 1 {}",
+            point(0.0),
+            point(std::f64::consts::PI),
+            point(0.0)
+        ),
+        None => format!(
+            "M {} A {radius} {radius} 0 {} 1 {}",
+            point(0.0),
+            u8::from(f > 0.5),
+            point(f * 2.0 * std::f64::consts::PI)
+        ),
     }
 }
 
@@ -2050,6 +2259,68 @@ mod tests {
             last.state,
             AsideState::Answered { running: true, .. }
         ));
+    }
+
+    #[test]
+    fn rail_windows_split_5h_weekly_and_ring_arcs() {
+        let now = 1_800_000_000;
+        let win = |name: &str, used: f64, minutes: Option<i64>| LimitWindow {
+            name: name.into(),
+            used_percent: used,
+            window_minutes: minutes,
+            resets_at: None,
+            resets_text: None,
+        };
+        let entry = ProviderLimits {
+            provider: "claude-code".into(),
+            limits: vec![
+                win("five_hour", 30.0, Some(300)),
+                win("Opus this week", 80.0, None),
+                win("seven_day", 55.0, Some(10_080)),
+                win("monthly", 99.0, Some(43_200)),
+            ],
+            updated_at: Some("2026-12-23T00:00:00Z".into()),
+            plan: None,
+            stale: None,
+            source: None,
+            retry_at: None,
+            instance: None,
+            account_key: None,
+            machine_name: None,
+            pooled_from: Vec::new(),
+            reset_credits: None,
+        };
+        let windows = rail_windows(&entry, now);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].label, "5h");
+        assert_eq!(windows[0].used, Some(30.0));
+        // Weekly takes the tightest weekly reading (Opus).
+        assert_eq!(windows[1].label, "Weekly");
+        assert_eq!(windows[1].used, Some(80.0));
+        // Other quotas alone keep one full ring.
+        let other = ProviderLimits {
+            limits: vec![win("monthly", 40.0, Some(43_200))],
+            ..entry.clone()
+        };
+        let windows = rail_windows(&other, now);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].half, None);
+        assert_eq!(windows[0].used, Some(40.0));
+        // Bare primary without a length is not a 5h window.
+        assert_eq!(window_label(&win("primary", 1.0, None)), "primary");
+        assert_eq!(window_label(&win("primary", 1.0, Some(300))), "5h");
+        // Arc geometry: 5h track is the shorter top arc,
+        // weekly the longer bottom one; full weekly fill
+        // past 180 degrees uses the large-arc flag.
+        let top = ring_arc_path(Some(RailHalf::Top), 1.0);
+        let bottom = ring_arc_path(Some(RailHalf::Bottom), 1.0);
+        assert!(top.starts_with("M 2.863 7.356"), "{top}");
+        assert!(bottom.contains(" 0 1 1 "), "{bottom}");
+        assert!(ring_arc_path(None, 1.0).matches('A').count() == 2);
+        assert_eq!(
+            limit_screen_reader_text(38.4),
+            "38 percent used, 62 percent left"
+        );
     }
 
     #[test]

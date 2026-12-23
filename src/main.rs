@@ -1829,10 +1829,8 @@ impl State {
                 self.dock.refresh_notes();
             }
             daemon::Event::LimitsChanged => {
-                // v1 re-asks pooled cached while Limits is open.
-                if self.rest.page == rest::Page::Usage && self.features.limits_tab {
-                    self.features.limits_requested = false;
-                }
+                // v1 re-asks pooled cached (rail rings + Limits).
+                self.features.limits_requested = false;
             }
             daemon::Event::TasksList(result) => match result {
                 Ok(mut tasks) => {
@@ -2374,6 +2372,152 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .child(right)
 }
 
+/// One ring arc as a Rune icon. Icon bodies are
+/// `&'static str`, so each distinct arc (half x fill
+/// quantized to 0.5%) is leaked once into a bounded
+/// cache (<= 402 bodies); the path itself is v1's
+/// `ringArc` geometry (`features::ring_arc_path`).
+fn ring_icon(half: Option<features::RailHalf>, fraction: f64) -> &'static Icon {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(u8, u16), &'static Icon>>> = OnceLock::new();
+    let half_key = match half {
+        None => 0,
+        Some(features::RailHalf::Top) => 1,
+        Some(features::RailHalf::Bottom) => 2,
+    };
+    #[expect(clippy::cast_possible_truncation, reason = "quantized 0..=200")]
+    #[expect(clippy::cast_sign_loss, reason = "clamped fraction")]
+    let step = (fraction.clamp(0.0, 1.0) * 200.0).round() as u16;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.entry((half_key, step)).or_insert_with(|| {
+        let path = features::ring_arc_path(half, f64::from(step) / 200.0);
+        let body: &'static str = Box::leak(
+            format!(
+                "<path d=\"{path}\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"/>"
+            )
+            .into_boxed_str(),
+        );
+        let name: &'static str =
+            Box::leak(format!("rail-ring-{half_key}-{step}").into_boxed_str());
+        Box::leak(Box::new(Icon {
+            name,
+            view: 24.0,
+            body,
+        }))
+    })
+}
+
+/// Plan-usage rings at the rail foot (v1 `RailUsage`,
+/// 593bf23 + 2986c5c): one 36px ring per provider with
+/// limits, 5h arc (40%) above the 11px logo and Weekly
+/// arc (60%) below, tightest reading per window, fill by
+/// the reader's direction, tone near a limit, stale
+/// dimmed to half. Click opens Usage > Limits. Hover
+/// card and untracked-provider filtering are owed
+/// (docs/usage-limits.md); no limits = no rings (v1).
+fn rail_usage(s: &State, t: Tokens) -> El {
+    let Some(limits) = &s.features.limits else {
+        return el().size(0.0, 0.0);
+    };
+    let now = daemon::now_unix();
+    let mut col_ = col().key("rail-usage-rings").items_center().gap(6.0);
+    let mut any = false;
+    for (kind, cards) in limits.groups() {
+        // Default account's entry (v1 railEntries), else first.
+        let Some(card) = cards
+            .iter()
+            .find(|c| c.account.is_some_and(|a| a.is_default))
+            .or_else(|| cards.first())
+        else {
+            continue;
+        };
+        any = true;
+        let entry = card.entry;
+        let windows = features::rail_windows(entry, now);
+        let stale = windows.iter().all(|w| w.used.is_none()) || features::limits_stale(entry, now);
+        let description = windows
+            .iter()
+            .map(|w| {
+                let reading = w.used.map_or_else(
+                    || "unavailable".to_owned(),
+                    features::limit_screen_reader_text,
+                );
+                if w.label.is_empty() {
+                    reading
+                } else {
+                    format!("{} {reading}", w.label)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut ring = el().size(24.0, 24.0);
+        for window in &windows {
+            let fill = window.used.map_or(0.0, |used| {
+                features::limit_fill_percent(used, s.features.limits_fill)
+            });
+            ring = ring.child(
+                icon(ring_icon(window.half, 1.0), 24.0)
+                    .color(t.dim(0.12))
+                    .absolute(0.0, 0.0),
+            );
+            if fill > 0.0 {
+                let tone = match window.used.map(features::limit_tone) {
+                    Some("critical") => t.red,
+                    Some("warning") => Color::srgb(0x00B7_791F),
+                    _ => t.dim(0.62),
+                };
+                ring = ring.child(
+                    icon(ring_icon(window.half, fill / 100.0), 24.0)
+                        .color(tone)
+                        .absolute(0.0, 0.0),
+                );
+            }
+        }
+        let mark = match AGENT_KINDS.iter().position(|k| *k == kind) {
+            Some(agent) => agent_mark_sized(agent, t, 11.0),
+            None => label(
+                &kind
+                    .chars()
+                    .next()
+                    .map_or_else(|| "?".into(), |c| c.to_uppercase().collect::<String>()),
+                11.0,
+                600.0,
+                t.dim(0.62),
+            ),
+        };
+        ring = ring.child(
+            el().size(24.0, 24.0)
+                .center()
+                .absolute(0.0, 0.0)
+                .child(mark),
+        );
+        col_ = col_.child(
+            el().key(format!("rail-usage-{kind}"))
+                .role("button")
+                .label(format!("{}: {description}", features::provider_name(&kind)))
+                .size(36.0, 36.0)
+                .radius(10.0)
+                .center()
+                .hover(t.wash(0.037))
+                .on_press(|s: &mut State| {
+                    s.record_nav();
+                    s.settings.open = false;
+                    s.settings.schedules_open = false;
+                    s.rest.page = rest::Page::Usage;
+                    s.features.limits_tab = true;
+                    s.features.limits_requested = false;
+                })
+                .child(ring.opacity(if stale { 0.5 } else { 1.0 })),
+        );
+    }
+    if any { col_ } else { el().size(0.0, 0.0) }
+}
+
 fn rail(s: &State, t: Tokens) -> El {
     // v1 rail order (b482d8f ref): home, notes feather,
     // tasks checklist, schedules calendar, pulls branch,
@@ -2509,6 +2653,7 @@ fn rail(s: &State, t: Tokens) -> El {
                 .child(icon(&PLUS, 17.0).color(t.pack(0x0067_B0EC))),
         )
         .child(el().grow(1.0))
+        .child(rail_usage(s, t))
         .child(
             el().key("rail-settings")
                 .role("button")
@@ -3505,19 +3650,25 @@ fn chip(
 }
 
 fn agent_mark(agent: usize, t: Tokens) -> El {
+    agent_mark_sized(agent, t, 13.0)
+}
+
+/// Provider mark at a given size (rail rings paint 11px,
+/// v1 `ProviderMark size={11}`; picker/composer 13-14).
+fn agent_mark_sized(agent: usize, t: Tokens, size: f32) -> El {
     // Brand marks in rail order (62b5248 picker refs):
     // Codex knot, Claude asterisk, OpenCode square, pi,
     // Oh My Pi (purple pi), Cursor cube, Antigravity A,
     // Grok swirl.
     match agent {
-        0 => icon(&KNOT, 14.0).color(t.dim(0.8)),
-        1 => icon(&MARK, 13.0).color(CLAUDE),
-        2 => icon(&OC_MARK, 13.0).color(t.dim(0.85)),
-        3 => icon(&PI_MARK, 13.0).color(t.dim(0.85)),
-        4 => icon(&PI_MARK, 13.0).color(hue(0x008C_74CC)),
-        5 => icon(&CUBE, 13.0).color(t.dim(0.75)),
-        6 => icon(&A_MARK, 13.0).color(hue(0x003B_82C4)),
-        _ => icon(&SWIRL, 13.0).color(t.dim(0.8)),
+        0 => icon(&KNOT, size + 1.0).color(t.dim(0.8)),
+        1 => icon(&MARK, size).color(CLAUDE),
+        2 => icon(&OC_MARK, size).color(t.dim(0.85)),
+        3 => icon(&PI_MARK, size).color(t.dim(0.85)),
+        4 => icon(&PI_MARK, size).color(hue(0x008C_74CC)),
+        5 => icon(&CUBE, size).color(t.dim(0.75)),
+        6 => icon(&A_MARK, size).color(hue(0x003B_82C4)),
+        _ => icon(&SWIRL, size).color(t.dim(0.8)),
     }
 }
 
@@ -6141,8 +6292,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 .outbox
                 .push(features::Call::GoalGet { thread_id: tid });
         }
-        if s.rest.page == rest::Page::Usage && s.features.limits_tab && !s.features.limits_requested
-        {
+        // Rail rings read the same limits (v1 askLimits at
+        // startup + on usage.limits.changed), so the fetch
+        // is not gated on the Usage page being open.
+        if !s.features.limits_requested && !s.features.limits_loading {
             s.features.limits_requested = true;
             s.features.limits_loading = true;
             s.features
@@ -6797,6 +6950,52 @@ fn seed_requests(s: &mut State, mode: Mode) {
     s.settings.requests_open = true;
 }
 
+/// Seeded rail-rings scene (593bf23): Claude split
+/// 5h/Weekly, Codex weekly-heavy, Cursor other-quota
+/// full ring; fresh timestamps so nothing dims.
+fn seed_rail_usage(s: &mut State, mode: Mode) {
+    s.mode = mode;
+    s.selected = SELECTED;
+    s.conn = daemon::Conn::Connected;
+    let now = daemon::now_unix();
+    let entry = |provider: &str, limits: Vec<features::LimitWindow>| features::ProviderLimits {
+        provider: provider.to_owned(),
+        limits,
+        updated_at: Some(features::since_rfc3339(now, 0)),
+        plan: None,
+        stale: None,
+        source: None,
+        retry_at: None,
+        instance: None,
+        account_key: None,
+        machine_name: None,
+        pooled_from: Vec::new(),
+        reset_credits: None,
+    };
+    let win = |name: &str, used: f64, minutes: i64| features::LimitWindow {
+        name: name.to_owned(),
+        used_percent: used,
+        window_minutes: Some(minutes),
+        resets_at: Some(now + 3600),
+        resets_text: None,
+    };
+    s.features.limits = Some(features::UsageLimits {
+        providers: vec![
+            entry(
+                "claude-code",
+                vec![win("five_hour", 38.0, 300), win("seven_day", 62.0, 10_080)],
+            ),
+            entry(
+                "codex",
+                vec![win("five_hour", 12.0, 300), win("seven_day", 84.0, 10_080)],
+            ),
+            entry("cursor", vec![win("monthly", 45.0, 43_200)]),
+        ],
+        ..features::UsageLimits::default()
+    });
+    s.features.limits_requested = true;
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--check-bundle") {
@@ -6901,6 +7100,12 @@ fn main() {
                 s.conn = daemon::Conn::Unavailable {
                     reason: "no daemon.token in ~/.koko (is kokod running?)".to_owned(),
                 };
+            }),
+            ("rail-usage", |s: &mut State| {
+                seed_rail_usage(s, Mode::Light)
+            }),
+            ("rail-usage-dark", |s: &mut State| {
+                seed_rail_usage(s, Mode::Dark)
             }),
             ("composer-draft", |s: &mut State| seed_draft(s, Mode::Light)),
             ("composer-draft-dark", |s: &mut State| {
