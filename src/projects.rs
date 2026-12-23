@@ -18,8 +18,8 @@
 
 mod overlay;
 
+pub(crate) use overlay::FOLDER_PLUS;
 pub use overlay::overlay;
-pub(crate) use overlay::{FOLDER_PLUS, FOLDERS_FILLED};
 
 use rune::{Color, El, TextEdit, col, el, icon, row};
 

@@ -399,6 +399,13 @@ pub enum Event {
         /// Resolved target, or the failure line.
         result: Result<TargetState, String>,
     },
+    /// A `threads.interrupt` settled (silence-notice Stop).
+    InterruptSettled {
+        /// Thread whose turn was interrupted.
+        thread_id: String,
+        /// Answered, or the failure line.
+        result: Result<(), String>,
+    },
     /// A permission switch (`threads.update`) settled.
     PermissionSettled {
         /// Thread whose mode was set.
@@ -523,6 +530,12 @@ pub enum Command {
     /// Switch model/effort inside an existing thread
     /// (`threads.target.set`).
     SetTarget(Box<TargetRequest>),
+    /// Interrupt the running turn (`threads.interrupt`;
+    /// v1 silence-notice Stop).
+    Interrupt {
+        /// Thread whose turn stops.
+        thread_id: String,
+    },
     /// Switch permission mode inside an existing thread
     /// (`threads.update`; pends while a turn runs).
     SetPermission {
@@ -1537,6 +1550,7 @@ enum InFlight {
     Send,
     Target(String),
     Permission(String),
+    Interrupt(String),
 }
 
 struct Client<'a> {
@@ -2054,6 +2068,19 @@ impl Client<'_> {
                     thread_id: req.thread_id.clone(),
                     from_set: true,
                     result: answered.map(|value| parse_target_state(&value)),
+                })
+            }
+            Command::Interrupt { thread_id } => {
+                self.in_flight = Some(InFlight::Interrupt(thread_id.clone()));
+                let answered =
+                    self.call_rpc("threads.interrupt", json!({ "thread_id": thread_id }))?;
+                self.in_flight = None;
+                // The turn-end event also refetches; marking
+                // dirty here settles the header either way.
+                self.transcript_dirty = true;
+                self.post(Event::InterruptSettled {
+                    thread_id,
+                    result: answered.map(|_| ()),
                 })
             }
             Command::SetPermission { thread_id, mode } => {
@@ -3018,6 +3045,12 @@ fn session(
             result: Err(
                 "connection lost while switching permission \u{2014} switch may not have applied"
                     .to_owned(),
+            ),
+        }),
+        Some(InFlight::Interrupt(thread_id)) => Some(Event::InterruptSettled {
+            thread_id,
+            result: Err(
+                "connection lost while stopping \u{2014} the turn may still be running".to_owned(),
             ),
         }),
         None => None,
@@ -4421,6 +4454,10 @@ mod tests {
                         assert_eq!(req["params"], json!({"id": "s1", "enabled": false}));
                         json!({"id": "s1"})
                     }
+                    "threads.interrupt" => {
+                        assert_eq!(req["params"], json!({"thread_id": "t1"}));
+                        json!({})
+                    }
                     "approvals.respond" => {
                         assert_eq!(
                             req["params"],
@@ -4694,6 +4731,23 @@ mod tests {
         };
         assert_eq!(thread_id, "t1");
         assert!(result.is_ok());
+        // Silence-notice Stop: threads.interrupt settles,
+        // then the dirty transcript refetches.
+        handle
+            .commands
+            .send(Command::Interrupt {
+                thread_id: "t1".to_owned(),
+            })
+            .unwrap();
+        let Event::InterruptSettled { thread_id, result } = next(&handle) else {
+            unreachable!("expected interrupt settle");
+        };
+        assert_eq!(thread_id, "t1");
+        assert!(result.is_ok());
+        assert!(
+            matches!(next(&handle), Event::Transcript { .. }),
+            "interrupt refetches the transcript"
+        );
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].title, "Run this command?");
         assert_eq!(requests[0].chip, "/seed");

@@ -321,6 +321,7 @@ version = "0.1.0"
 dependencies = [
  "qrcodegen",
  "rune",
+ "rune-notify",
  "serde_json",
  "tungstenite",
 ]
@@ -799,6 +800,19 @@ version = "0.1.0"
 source = "git+https://github.com/efrizalde/rune?rev=31dec55425b3dc758117277fda4c452ca5188e9d#31dec55425b3dc758117277fda4c452ca5188e9d"
 dependencies = [
  "rune-alloc",
+]
+
+[[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/efrizalde/rune?rev=31dec55425b3dc758117277fda4c452ca5188e9d#31dec55425b3dc758117277fda4c452ca5188e9d"
+dependencies = [
+ "js-sys",
+ "rune-core",
+ "rune-dbus",
+ "rune-objc",
+ "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]

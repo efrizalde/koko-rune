@@ -71,20 +71,20 @@ macro_rules! glyphs {
 
 glyphs! {
     DIFF = r##"<path d="M6 3.5h8L19 8.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V5A1.5 1.5 0 0 1 6.5 3.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8.5 12h7M8.5 15.5h7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"##;
-    FOLDER = r#"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#;
+    FOLDER = r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
     PR = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 8.1v7.8M18 15.9V9.5M15 12l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##;
-    MONITOR = r#"<rect x="3" y="4.5" width="18" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 20.5h6M12 16.5v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
+    MONITOR = r#"<rect x="4.5" y="4.5" width="15" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M2.5 19.5h19l-2-4h-15Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     BOOK = r#"<path d="M5 3.5h13.5v17H5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M5 17.5h13.5M9 3.5v17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
-    PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#;
+    PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#;
     PANEL_R = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 4v16" stroke="currentColor" stroke-width="1.8"/>"#;
     CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
     BRANCH = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
-    COMMIT = r##"<circle cx="12" cy="12" r="3.4" fill="currentColor" stroke="currentColor" stroke-width="1"/><path d="M3 12h5.6M15.4 12H21" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
+    COMMIT = r##"<circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M2.5 12h6.3M15.2 12h6.3" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"##;
     ARROW_UP = r#"<path d="M12 20V4.5M5.5 11 12 4.5 18.5 11" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    SLIDERS = r#"<path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="10" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/><circle cx="18" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="2.1"/>"#;
-    REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    SLIDERS = r#"<path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="15" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="17" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.8"/>"#;
+    REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
     PENCIL = r##"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
     CLOCK = r##"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
     CHECK_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m8.5 12.5 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -596,6 +596,14 @@ impl Dock {
         {
             self.fetch_pane(tab, Refresh::Cached);
         }
+    }
+
+    /// Open the PRs & issues pane (a followed-PR
+    /// notification click lands here; v1 `openFollowed`
+    /// goes to its pulls page and focuses the pull — this
+    /// shell's pulls surface is the dock Links tab).
+    pub fn open_links(&mut self) {
+        self.choose(Tab::Links);
     }
 
     fn choose(&mut self, tab: Tab) {
@@ -2155,7 +2163,7 @@ fn icon_btn(
         .hover(t.wash(0.06))
         .press_fill(t.wash(0.09))
         .on_press(on_press)
-        .child(icon(glyph, 17.0).color(color))
+        .child(icon(glyph, 16.0).color(color))
 }
 
 /// Kit sm button: h24, padX 8, 12px label, radius 8.
@@ -2230,7 +2238,11 @@ fn segmented(
     for (i, option) in options.iter().enumerate() {
         let active = i == selected;
         let thumb = if neutral {
-            if t.dark { t.wash(0.12) } else { Color::WHITE }
+            if t.dark {
+                hue(0x0036_3636)
+            } else {
+                Color::WHITE
+            }
         } else if t.dark {
             // Dark lime tint at 16% over the track (#1583).
             accent(t).alpha(0.16)
@@ -2305,7 +2317,7 @@ fn search(
 }
 
 fn divider(t: Tokens) -> El {
-    el().h(1.0).mx(6.0).fill(t.dim(0.08))
+    el().h(1.0).mx(6.0).mt(3.0).mb(5.0).fill(t.border_light())
 }
 
 /// Skeleton lines while a pane reads (v1 `LoadingLines`:
@@ -2466,7 +2478,7 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
         .pr(6.0)
         .fill(t.content)
         .corners([0.0, 12.0, 0.0, 0.0])
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.dim(0.05));
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.dim(0.035));
     for tab in &dock.tabs {
         strip = strip.child(tab_el(*tab, dock, t));
     }
@@ -2595,7 +2607,9 @@ fn env_row(
                 .child(icon(glyph, 16.0).color(t.text)),
         )
         .child(
-            label(text, 13.5, 400.0, t.text)
+            label(text, 14.0, 400.0, t.text)
+                .h(21.0)
+                .pt(1.0)
                 .grow(1.0)
                 .shrink()
                 .truncate(),
@@ -2613,11 +2627,20 @@ fn env_row(
 }
 
 fn section_label(text: &str, size: f32, t: Tokens) -> El {
-    // v1 section ink is faint: core #bcbcb7 on light.
+    // v1: Environment 14/21 pt2 pb2; Repository / Pull
+    // request 13/19.5 pt4 pb4 (Diff.tsx). Explicit height
+    // carries the line box Rune's label would otherwise
+    // shrink, which drifted every row below by 1-2px.
+    // Section ink is faint: core #bcbcb7 on light.
+    let (height, top) = if size > 13.5 {
+        (25.0, 2.0)
+    } else {
+        (27.5, 4.0)
+    };
     label(text, size, 400.0, t.dim(0.23))
+        .h(height)
         .pl(8.0)
-        .pt(6.0)
-        .pb(4.0)
+        .pt(top)
 }
 
 /// Environment section rows below the project row, folded
@@ -2702,8 +2725,6 @@ fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
         .w_full()
         .gap(2.0)
         .padding(6.0)
-        .pt(3.0)
-        .pb(12.0)
         .child(section_label("Environment", 14.0, t))
         .child(env_row(
             "env-project",
@@ -2740,7 +2761,13 @@ fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
                 live.then_some(GitAction::Commit),
             ));
         if let Some(sub) = &env.commit_sub {
-            section = section.child(label(sub, 12.0, 400.0, t.dim(0.55)).pl(32.0).pb(3.0));
+            section = section.child(
+                label(sub, 12.0, 400.0, t.dim(0.55))
+                    .h(21.0)
+                    .pt(3.0)
+                    .pl(32.0)
+                    .mt(-2.0),
+            );
         }
         if let Some(push_trailing) = &env.push_trailing {
             section = section.child(env_row(
@@ -2754,12 +2781,12 @@ fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
         }
         if let Some(repo) = &env.repo {
             section = section
-                .child(el().h(1.0).my(4.0).fill(t.dim(0.08)))
+                .child(el().h(1.0).my(4.0).fill(t.border_light()))
                 .child(section_label("Repository", 13.0, t))
                 .child(env_row("env-repo", &BOOK, repo, None, t, None));
         }
         section = section
-            .child(el().h(1.0).my(4.0).fill(t.dim(0.08)))
+            .child(el().h(1.0).mt(3.0).mb(5.0).fill(t.border_light()))
             .child(section_label("Pull request", 13.0, t));
         section = match &env.pull_request {
             Some(pr) => section.child(env_row("dock-pr", &PR, pr, None, t, None)),
@@ -2815,7 +2842,14 @@ fn change_row(path: &str, additions: u64, deletions: u64, generated: On, t: Toke
         row_ = row_.child(label(folder, 12.0, 400.0, t.dim(0.34)).shrink().truncate());
     }
     if generated {
-        row_ = row_.child(label("generated", 11.0, 400.0, t.dim(0.34)));
+        row_ = row_.child(
+            row()
+                .items_center()
+                .px(6.0)
+                .radius(10.0)
+                .fill(t.wash(0.05))
+                .child(label("generated", 10.0, 400.0, t.dim(0.62)).h(16.0)),
+        );
     }
     row_ = row_.child(el().grow(1.0));
     if additions > 0 {
@@ -3304,6 +3338,8 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
     let _ = &mut source_row;
     let mut caption = row().items_center().gap(6.0).child(
         label(&dock.source.label(dock), 11.0, 400.0, t.dim(0.34))
+            .h(16.0)
+            .pt(3.0)
             .grow(1.0)
             .shrink()
             .truncate(),
@@ -3317,13 +3353,11 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             |s: &mut State| s.dock.cycle_turn(),
         ));
     }
-    // Source strip sits 4px higher in v1 than the old pt;
-    // the caption keeps its place via the wider gap.
     pane = pane.child(
         col()
             .px(8.0)
-            .pt(6.0)
-            .gap(9.0)
+            .pt(1.0)
+            .gap(7.0)
             .child(source_row)
             .child(caption),
     );
@@ -3437,20 +3471,29 @@ fn tree_row(
     // `.lock` the lock glyph, .md the markdown mark);
     // folders keep the pack folder.
     let (glyph, glyph_color) = if is_dir {
-        (&FOLDER, t.dim(0.85))
+        (&FOLDER, if expanded { t.text } else { t.dim(0.62) })
     } else {
         crate::file_icons::paint_for_path(path, t)
     };
     let owned = path.to_owned();
+    let guide = if depth > 0 {
+        el().w(1.0).h(28.0).fill(t.dim(0.07)).absolute(
+            13.0 + 14.0 * f32::from(u8::try_from(depth - 1).unwrap_or(0)),
+            0.0,
+        )
+    } else {
+        el().size(0.0, 0.0)
+    };
     row()
         .key(format!("dock-file-{path}"))
         .role("button")
         .label(name.to_owned())
         .a11y_selected(selected)
-        .h(28.0)
+        .h(29.0)
         .items_center()
         .gap(6.0)
         .mx(6.0)
+        .pb(1.0)
         .pl(match depth {
             0 => 6.0,
             1 => 20.0,
@@ -3466,14 +3509,14 @@ fn tree_row(
         .hover(t.wash(0.08))
         .on_press(move |s: &mut State| s.dock.tree_press(owned.clone(), is_dir.into()))
         .child(el().size(16.0, 16.0).center().child(if is_dir {
-            icon(if expanded { &CHEV_D } else { &CHEV_R }, 12.0).color(t.dim(0.68))
+            icon(if expanded { &CHEV_D } else { &CHEV_R }, 14.0).color(t.dim(0.64))
         } else {
             el().size(14.0, 14.0)
         }))
         .child(
             el().size(16.0, 16.0)
                 .center()
-                .child(icon(glyph, if is_dir { 16.0 } else { 14.0 }).color(glyph_color)),
+                .child(icon(glyph, 14.0).color(glyph_color)),
         )
         .child(
             label(
@@ -3486,6 +3529,7 @@ fn tree_row(
             .shrink()
             .truncate(),
         )
+        .child(guide)
 }
 
 /// A tree state row: Loading… / Couldn't read / Empty folder
@@ -3817,7 +3861,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         .gap(6.0)
         .pl(10.0)
         .pr(4.0)
-        .border_sides([0.0, 0.0, 0.6, 0.0], t.dim(0.08))
+        .border_sides([0.0, 0.0, 0.6, 0.0], t.border_light())
         .child(
             label(&breadcrumb, 11.0, 400.0, t.dim(0.62))
                 .grow(1.0)
@@ -4745,10 +4789,10 @@ fn pull_row(
     if additions.is_some() || deletions.is_some() {
         let mut diff = row().gap(6.0);
         if let Some(additions) = additions {
-            diff = diff.child(label(&format!("+{additions}"), 11.5, 400.0, t.green));
+            diff = diff.child(label(&format!("+{additions}"), 12.0, 400.0, t.green));
         }
         if let Some(deletions) = deletions {
-            diff = diff.child(label(&format!("\u{2212}{deletions}"), 11.5, 400.0, t.red));
+            diff = diff.child(label(&format!("\u{2212}{deletions}"), 12.0, 400.0, t.red));
         }
         stats = stats.child(diff);
     }
@@ -4758,8 +4802,8 @@ fn pull_row(
         .label(title.to_owned())
         .mx(8.0)
         .px(10.0)
-        .pt(8.0)
-        .pb(9.0)
+        .pt(11.0)
+        .pb(6.0)
         .gap(8.0)
         .radius(9.0)
         .hover(t.wash(0.05))
@@ -4768,7 +4812,7 @@ fn pull_row(
                 .grow(1.0)
                 .shrink()
                 .gap(5.0)
-                .child(label(title, 13.0, 500.0, t.text).truncate())
+                .child(label(title, 13.0, 500.0, t.text).h(18.0).truncate())
                 .child(
                     row()
                         .items_center()
@@ -4790,7 +4834,7 @@ fn pull_row(
                                 .items_center()
                                 .gap(4.0)
                                 .child(icon(glyph, 12.0).color(color))
-                                .child(label(reason, 11.5, 400.0, t.dim(0.62))),
+                                .child(label(reason, 12.0, 400.0, t.dim(0.62))),
                         ),
                 ),
         )
@@ -4880,8 +4924,8 @@ fn issue_row(
         .label(title.to_owned())
         .mx(8.0)
         .px(10.0)
-        .pt(8.0)
-        .pb(9.0)
+        .pt(11.0)
+        .pb(6.0)
         .gap(8.0)
         .radius(9.0)
         .hover(t.wash(0.05))
@@ -4890,7 +4934,7 @@ fn issue_row(
                 .grow(1.0)
                 .shrink()
                 .gap(5.0)
-                .child(label(title, 13.0, 500.0, t.text).truncate())
+                .child(label(title, 13.0, 500.0, t.text).h(18.0).truncate())
                 .child(meta),
         )
         .child(label(&format!("#{number}"), 12.0, 400.0, t.dim(0.34)))
@@ -5173,7 +5217,7 @@ fn artifact_card(
 ) -> El {
     let published = published == On::Yes;
     let preview_path = path.clone();
-    let mut actions = row().gap(8.0).mt(14.0).child(button(
+    let mut actions = row().gap(8.0).mt(13.0).child(button(
         &format!("{key}-preview"),
         "Preview",
         t,
@@ -5235,14 +5279,20 @@ fn artifact_card(
     ));
     col()
         .key(key.to_owned())
+        .h(102.0)
         .mx(12.0)
         .mb(12.0)
         .padding(12.0)
         .radius(14.0)
         .fill(t.wash(0.035))
-        .border(1.0, t.wash(0.06))
-        .child(label(title, 14.0, 500.0, t.text).truncate())
-        .child(label(status, 12.0, 400.0, t.dim(0.62)).mt(4.0))
+        .border(1.0, t.dim(0.08))
+        .child(label(title, 14.0, 500.0, t.text).h(20.0).pt(3.0).truncate())
+        .child(
+            label(status, 12.0, 400.0, t.dim(0.62))
+                .h(16.0)
+                .pt(2.0)
+                .mt(4.0),
+        )
         .child(actions)
 }
 
@@ -5442,6 +5492,7 @@ fn note_row(id: &str, title: &str, preview: &str, when: &str, checklist: On, t: 
     let checklist = checklist == On::Yes;
     let mut title_row = row().items_center().gap(8.0).child(
         label(title, 14.0, 400.0, t.text)
+            .h(21.0)
             .grow(1.0)
             .shrink()
             .truncate(),
@@ -5459,15 +5510,15 @@ fn note_row(id: &str, title: &str, preview: &str, when: &str, checklist: On, t: 
         .key(format!("dock-note-{id}"))
         .role("button")
         .label(title.to_owned())
-        .h(56.0)
-        .justify_center()
+        .h(55.0)
+        .pt(8.0)
         .gap(2.0)
         .mx(6.0)
         .px(8.0)
         .radius(6.0)
         .hover(t.wash(0.05))
         .child(title_row)
-        .child(label(preview, 13.0, 400.0, t.dim(0.6)).truncate())
+        .child(label(preview, 13.0, 400.0, t.dim(0.6)).h(19.5).truncate())
 }
 
 fn notes_section(text: &str, top_pad: f32, t: Tokens) -> El {
@@ -5587,13 +5638,18 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
             }
         }
     }
-    list = list.child(row().h(40.0).items_center().justify_center().child(button(
-        "dock-all-notes",
-        "Show all in Notes",
-        t,
-        ButtonKind::Ghost,
-        |_| {},
-    )));
+    list = list.child(
+        row().h(40.0).justify_center().child(
+            button(
+                "dock-all-notes",
+                "Show all in Notes",
+                t,
+                ButtonKind::Ghost,
+                |_| {},
+            )
+            .mt(4.0),
+        ),
+    );
     let mut pane = col()
         .key("dock-notes")
         .grow(1.0)
@@ -5649,7 +5705,8 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
             col().px(8.0).pb(16.0).child(
                 col()
                     .h(96.0)
-                    .padding(10.0)
+                    .px(10.0)
+                    .py(8.0)
                     .radius(10.0)
                     .fill(t.wash(0.05))
                     .child(
@@ -5719,7 +5776,7 @@ pub fn view(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
         .min_h(0.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
-        .border_sides([0.6, 0.6, 0.6, 0.6], t.dim(0.10))
+        .border_sides([0.6, 0.6, 0.6, 0.0], t.dim(0.10))
         .clip_rounded(12.0)
         .child(tab_strip(dock, t))
         .child(pane);

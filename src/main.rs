@@ -46,6 +46,7 @@ mod features;
 mod file_icons;
 mod front_matter;
 mod machines_rpc;
+mod notify;
 mod projects;
 mod pull_follow;
 mod rest;
@@ -178,6 +179,22 @@ impl Tokens {
         self.ink.alpha(a)
     }
 
+    /// v1 `borderLight` hairline (dock left edge, section
+    /// dividers): ink at ~6% light / ~4% dark over the
+    /// content surface, measured off the 62b5248 refs
+    /// (#e4e3dd on #f1f0ea, #1f1f1f on #151515). The outer
+    /// card edge stays `card_edge`, a step darker.
+    pub(crate) fn border_light(self) -> Color {
+        // Opaque, not alpha: the dock divider column sits
+        // over the frame, where an alpha ink would composite
+        // a step too dark.
+        if self.dark {
+            Color::srgb(0x001F_1F1F)
+        } else {
+            Color::srgb(0x00E4_E3DD)
+        }
+    }
+
     /// Glyph ink by its old icon-pack colour value: the
     /// 8e4c057 refs paint chrome/sidebar/composer glyphs
     /// muted ink, not pack colour (brand marks keep their
@@ -258,15 +275,24 @@ glyphs! {
     LAPTOP = r##"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="1.6"/><path d="M3 19h18l-1.5-3h-15Z" fill="currentColor" fill-opacity="0.5" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
     EDIT = r#"<rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8.5v7M8.5 12h7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     HISTORY = r#"<path d="M5 5v14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M19 5.5v13L9.5 12Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#;
-    CHECKS = r#"<path d="m3 12.5 4 4L15 8M11 16.5l1.5 1.5L20.5 9.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    FILTER = r#"<path d="M4 6h16M7 12h10M10 18h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    FOLDER = r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
+    // v1 Line set artwork (62b5248 icons/artwork/line.ts,
+    // stroke 1.75): check-check, filter-add, folder-01.
+    CHECKS = r#"<path d="M2 13 L6.5 17.5 L16 7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.5 16.5 L12.5 17.5 L22 7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    FILTER = r#"<path d="M3 6 H21" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M6.5 12 H17.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M9.5 18 H14.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
+    FOLDER = r##"<path d="M3 7 A2 2 0 0 1 5 5 H9 L11 7 H19 A2 2 0 0 1 21 9 V18 A2 2 0 0 1 19 20 H5 A2 2 0 0 1 3 18 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    FOLDER_OPEN = r##"<path d="M5 20 A2 2 0 0 1 3 18 V7 A2 2 0 0 1 5 5 H9 L11 7 H17 A2 2 0 0 1 19 9 V11.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 20 L7.18 12.58 A1.5 1.5 0 0 1 8.62 11.5 L19.5 11.5 A1.5 1.5 0 0 1 20.93 13.42 L19.42 18.56 A2 2 0 0 1 17.5 20 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    LAYERS = r##"<path d="M12.67 2.84 L19.71 6.36 A1 1 0 0 1 19.71 8.14 L12.67 11.66 A1.5 1.5 0 0 1 11.33 11.66 L4.29 8.14 A1 1 0 0 1 4.29 6.36 L11.33 2.84 A1.5 1.5 0 0 1 12.67 2.84 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 11.75 L11.33 16.16 A1.5 1.5 0 0 0 12.67 16.16 L21.5 11.75" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 16.25 L11.33 20.66 A1.5 1.5 0 0 0 12.67 20.66 L21.5 16.25" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"##;
     ARCHIVE = r#"<rect x="3" y="4" width="18" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9Z" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M10 13h4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     PIN = r#"<path d="M14.5 3.5a2.8 2.8 0 0 1 4 4L13 13l-4-4Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m9.5 14.5-4.5 4.5M7 10l7 7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
-    HOURGLASS = r#"<path d="M6 3h12M6 21h12M7.5 3v3.2c0 2 1.2 3.4 2.7 4.5 1 .7 1 .9 0 1.6-1.5 1.1-2.7 2.5-2.7 4.5V21M16.5 3v3.2c0 2-1.2 3.4-2.7 4.5-1 .7-1 .9 0 1.6 1.5 1.1 2.7 2.5 2.7 4.5V21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    ANTENNA = r#"<circle cx="12" cy="9" r="1.8" fill="currentColor"/><path d="M8.6 5.6a4.8 4.8 0 0 0 0 6.8M15.4 5.6a4.8 4.8 0 0 1 0 6.8M5.8 2.8a8.8 8.8 0 0 0 0 12.4M18.2 2.8a8.8 8.8 0 0 1 0 12.4M12 10.8V21M8.5 21h7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    CHAT_PLUS = r#"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 8.5v6M9 11.5h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    ALERT = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 7.5v5.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="16.4" r="1.2" fill="currentColor"/>"#;
+    // v1 Line set: hourglass, network (coordinator),
+    // chat-add-01 (new thread), octagon-x (failed).
+    HOURGLASS = r#"<path d="M5 2.5 H19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M5 21.5 H19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M7 2.5 V6 C7 9 9.5 10.2 12 12 C14.5 13.8 17 15 17 18 V21.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M17 2.5 V6 C17 9 14.5 10.2 12 12 C9.5 13.8 7 15 7 18 V21.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    ANTENNA = r#"<path d="M7.5 21.5 L12 9.5 L16.5 21.5 M9 17.5 H15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.25 7.5 A1.25 1.25 0 1 1 10.75 7.5 A1.25 1.25 0 1 1 13.25 7.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.54 5.5 A4 4 0 0 0 8.54 9.5 M15.46 5.5 A4 4 0 0 1 15.46 9.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M5.5 3.75 A7.5 7.5 0 0 0 5.5 11.25 M18.5 3.75 A7.5 7.5 0 0 1 18.5 11.25" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
+    CHAT_PLUS = r#"<path d="M3 21 V5.5 A2 2 0 0 1 5 3.5 H19 A2 2 0 0 1 21 5.5 V15.5 A2 2 0 0 1 19 17.5 H6.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 7 V14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M8.5 10.5 H15.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
+    ALERT = r#"<path d="M7.76 3.51 A1.75 1.75 0 0 1 9 3 L15 3 A1.75 1.75 0 0 1 16.24 3.51 L20.49 7.76 A1.75 1.75 0 0 1 21 9 L21 15 A1.75 1.75 0 0 1 20.49 16.24 L16.24 20.49 A1.75 1.75 0 0 1 15 21 L9 21 A1.75 1.75 0 0 1 7.76 20.49 L3.51 16.24 A1.75 1.75 0 0 1 3 15 L3 9 A1.75 1.75 0 0 1 3.51 7.76 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 9 L15 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M15 9 L9 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
+    // v1 MatrixLoader rest frame: 4x4 dots, corners hidden
+    // (orbit), ink alpha 0.58*0.7 at rest opacity.
+    MATRIX = r#"<circle cx="9.5" cy="4.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="4.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="4.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="9.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="19.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="4.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="9.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="19.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="9.5" cy="19.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="19.5" r="1.7" fill="currentColor" fill-opacity="0.45"/>"#;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
     SWAP = r#"<path d="M5.5 12h13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M9 8 5.5 12 9 16M15 8l3.5 4L15 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -819,6 +845,18 @@ fn open_goal_editor(s: &mut State, thread_id: &str, seed: Option<String>) {
 /// prefill a new-thread draft, never send; the named
 /// project/provider/model are honoured when they exist
 /// here, permission/branch/worktree never change.
+/// Paint an announcement's notice pill; post its OS
+/// notification only while the window is unfocused (v1
+/// `announce`: toast always, system notification when not
+/// looking). The master `notifications` gate already ran
+/// in `features::apply` for followed pulls.
+fn announce_notice(s: &mut State, announce: notify::Announce) {
+    if announce.posts() && !s.window_focused {
+        notify::post(&announce);
+    }
+    s.rest.notice = Some(announce.notice);
+}
+
 fn open_prompt_link(s: &mut State, link: features::PromptLink) {
     let mut notice = None;
     if let Some(repo) = &link.repo {
@@ -1237,6 +1275,14 @@ struct State {
     hover_turn: Option<usize>,
     /// Running-turn checklist expanded (#1590).
     checklist_open: bool,
+    /// Silence-notice Stop sent, awaiting its settle
+    /// (v1 "Stopping…"); cleared on settle/error.
+    stopping: bool,
+    /// Epoch ms stamped by poll while a turn is live, so
+    /// "Working for {elapsed}" ticks once a second.
+    live_epoch_ms: i64,
+    /// Frame-clock ms for the orbit loader phase.
+    orbit_ms: f64,
     /// Message ids the daemon confirmed steered into the
     /// running turn (#1587 `message_steered` events); folded
     /// onto turns by id/text across transcript refetches.
@@ -1310,6 +1356,11 @@ struct State {
     /// Open in-window field edit menu (src/edit_menu.rs);
     /// only platforms without a native popup menu fill it.
     edit_menu: Option<edit_menu::OpenMenu>,
+    /// Window focus (Rune `on_window_focus`): OS
+    /// notifications post only while unfocused (v1
+    /// announce). Starts focused; the first focus event
+    /// corrects a background launch.
+    window_focused: bool,
 }
 
 impl Default for State {
@@ -1344,6 +1395,9 @@ impl Default for State {
             slice: transcript::Slice::Live,
             hover_turn: None,
             checklist_open: false,
+            stopping: false,
+            live_epoch_ms: 0,
+            orbit_ms: 0.0,
             steered_ids: Vec::new(),
             shield_shown: false,
             shield_since: None,
@@ -1379,6 +1433,7 @@ impl Default for State {
             rest: rest::Rest::default(),
             features: features::Features::default(),
             edit_menu: None,
+            window_focused: true,
         }
     }
 }
@@ -1709,6 +1764,17 @@ impl State {
                     }
                 }
             }
+            daemon::Event::InterruptSettled { thread_id, result } => {
+                // Answered: the header unmounts when the turn
+                // settles; failed: Stop is offered again and
+                // the failure is named, never faked stopped.
+                if let Err(reason) = result
+                    && thread_id == current_thread_id(self)
+                {
+                    self.stopping = false;
+                    self.send_error = Some(format!("Stop failed: {reason}"));
+                }
+            }
             daemon::Event::PermissionSettled { thread_id, result } => {
                 self.target_busy = false;
                 let prev = self.target_prev.take();
@@ -1850,8 +1916,8 @@ impl State {
             daemon::Event::Feature { call, result } => {
                 let mut prefs = self.settings.notify.clone();
                 prefs.master = self.settings.notifications;
-                if let Some(notice) = self.features.apply(&call, result, &prefs) {
-                    self.rest.notice = Some(notice);
+                if let Some(announce) = self.features.apply(&call, result, &prefs) {
+                    announce_notice(self, announce);
                 }
             }
             daemon::Event::UploadSettled { key, result } => {
@@ -2024,12 +2090,16 @@ pub(crate) fn label(s: &str, size: f32, weight: f32, color: Color) -> El {
 /// 24px icon-button, glyph 15 (v1 sm icon-button,
 /// audit §2.1/§2.3: 24px buttons, glyph 15).
 fn icon_button(key: &str, glyph: &'static Icon, t: Tokens, color: Color) -> El {
+    icon_button_glyph(key, glyph, 15.0, t, color)
+}
+
+fn icon_button_glyph(key: &str, glyph: &'static Icon, size: f32, t: Tokens, color: Color) -> El {
     el().key(key.to_owned())
         .size(24.0, 24.0)
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(glyph, 15.0).color(color))
+        .child(icon(glyph, size).color(color))
 }
 
 /// Icon button with a press handler (projects org controls).
@@ -2539,10 +2609,11 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .key(format!("thread-rename-{idx}"))
             .h(28.0)
             .w_full()
+            .mx(6.0)
             .items_center()
             .gap(4.0)
-            .pl(10.0 + depth * 6.0)
-            .pr(4.0)
+            .pl(4.0 + depth * 6.0)
+            .pr(10.0)
             .radius(8.0)
             .fill(t.wash(0.037))
             .child(
@@ -2588,18 +2659,26 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     let selected = idx == s.selected;
     // v1 glyph priority: pending > working > failed >
     // unread (envelope, link ink) > pinned; settled dims.
+    // v1 StatusGlyph: hourglass 13 amber (#e17100 light,
+    // rgba(255,210,48,.9) dark), MatrixLoader working,
+    // octagon-x 13 red, pin 12 muted(0.34) = ink ~0.20.
+    let amber = if t.dark {
+        hue(0x00FF_D230).alpha(0.9)
+    } else {
+        hue(0x00E1_7100)
+    };
     let trailing = match th.status {
         Status::Pending => row()
             .items_center()
             .gap(4.0)
-            .child(label("Pending", 12.0, 500.0, hue(0x00D9_7A2B)))
-            .child(icon(&HOURGLASS, 12.0).color(hue(0x00D9_7A2B))),
-        Status::Running => icon(&SPINNER, 13.0).color(t.dim(0.65)),
-        Status::Failed => icon(&ALERT, 14.0).color(hue(0x00FF_5D78)),
+            .child(label("Pending", 12.0, 500.0, amber))
+            .child(icon(&HOURGLASS, 13.0).color(amber)),
+        Status::Running => icon(&MATRIX, 14.0).color(t.dim(0.406)),
+        Status::Failed => icon(&ALERT, 13.0).color(t.red),
         Status::Pinned | Status::Idle if th.unread => {
             icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 }))
         }
-        Status::Pinned => icon(&PIN, 13.0).color(t.dim(0.34)),
+        Status::Pinned => icon(&PIN, 12.0).color(t.dim(0.20)),
         Status::Idle => el().size(0.0, 0.0),
     };
     let mut row_ = row()
@@ -2609,12 +2688,16 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .a11y_selected(selected)
         .h(28.0)
         .w_full()
+        // v1 row wrapper INSET 6: selected/hover pill sits
+        // inside the card edge, content x unchanged.
+        .mx(6.0)
         .items_center()
         .gap(4.0)
-        .pl(10.0 + depth * 6.0)
+        .pl(4.0 + depth * 6.0)
         // Ref trailing status ink ends ~14px shy of the
-        // card edge, idle rows included.
-        .pr(14.0)
+        // card edge, idle rows included. mx(6) shifts the
+        // w_full row right, so pr carries both insets.
+        .pr(20.0)
         .radius(8.0)
         .fill(if selected {
             t.wash(0.037)
@@ -2685,16 +2768,20 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
             }
         })
         .child(
+            // v1 ProjectMark: group layers-01, open
+            // folder-open, closed folder-01, ink 0.95.
             el().size(16.0, 16.0).center().child(
                 icon(
                     if p.group {
-                        &projects::FOLDERS_FILLED
-                    } else {
+                        &LAYERS
+                    } else if p.collapsed {
                         &FOLDER
+                    } else {
+                        &FOLDER_OPEN
                     },
                     16.0,
                 )
-                .color(t.dim(0.85)),
+                .color(t.dim(0.95)),
             ),
         )
         .child(
@@ -2709,9 +2796,10 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
         .child(
             row()
                 .items_center()
-                .child(icon_button(
+                .child(icon_button_glyph(
                     &format!("project-{pi}-coordinator"),
                     &ANTENNA,
+                    14.0,
                     t,
                     t.pack(0x00F8_9FBE),
                 ))
@@ -2721,11 +2809,12 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                     t,
                     t.pack(0x006C_B4EE),
                 ))
-                .child(icon_button(
+                .child(icon_button_glyph(
                     &format!("project-{pi}-open"),
                     if p.collapsed { &CHEV_R } else { &CHEV_D },
+                    14.0,
                     t,
-                    t.pack(0x006C_B4EE),
+                    t.dim(0.55),
                 )),
         );
     let mut block = col()
@@ -3086,7 +3175,13 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 "filter",
                 &FILTER,
                 t,
-                t.pack(0x006E_B6F0),
+                // v1 kit IconButton active: accent tint bg,
+                // accentFg glyph.
+                if ui.filtering() || ui.hide_empty {
+                    t.accent_fg()
+                } else {
+                    t.pack(0x006E_B6F0)
+                },
                 |s: &mut State| {
                     s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Filter {
                         projects::Menu::None
@@ -3096,7 +3191,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 },
             )
             .fill(if ui.filtering() || ui.hide_empty {
-                t.wash(0.06)
+                t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
             } else {
                 Color::TRANSPARENT
             }),
@@ -3106,8 +3201,8 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 "add-project",
                 &projects::FOLDER_PLUS,
                 t,
-                if t.dark && ui.menu == projects::Menu::Add {
-                    hue(0x00D5_F293)
+                if ui.menu == projects::Menu::Add {
+                    t.accent_fg()
                 } else {
                     t.pack(0x00FE_C844)
                 },
@@ -3120,7 +3215,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                 },
             )
             .fill(if ui.menu == projects::Menu::Add {
-                hue(if t.dark { 0x003B_4030 } else { 0x00CE_D9DE })
+                t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
             } else {
                 Color::TRANSPARENT
             }),
@@ -4269,6 +4364,19 @@ fn permission_menu(s: &State, t: Tokens) -> El {
     menu.absolute(742.0, 553.0)
 }
 
+/// Content card border widths [top, right, bottom, left].
+/// With the dock open the right edge is the dock's own
+/// `borderLight` divider column (painted in `view`), not
+/// the darker card edge — v1 DockShell `borderLeftWidth:
+/// 0.6, borderColor: t.borderLight` inside one card.
+fn content_border(s: &State) -> [f32; 4] {
+    if s.dock.open && !s.rest.terminal_open && s.rest.panes.len() != 2 {
+        [0.6, 0.0, 0.6, 0.6]
+    } else {
+        [0.6, 0.6, 0.6, 0.6]
+    }
+}
+
 /// Empty-thread content + composer. Connection phases
 /// replace/overlay it per the v1 shell.
 fn content(s: &State, t: Tokens) -> El {
@@ -4280,7 +4388,7 @@ fn content(s: &State, t: Tokens) -> El {
                 .h_full()
                 .fill(t.content)
                 .corners([0.0, 12.0, 12.0, 0.0])
-                .border(0.6, t.card_edge)
+                .border_sides(content_border(s), t.card_edge)
                 .child(connecting(s, t));
         }
         daemon::Conn::Unavailable { reason } => {
@@ -4290,7 +4398,7 @@ fn content(s: &State, t: Tokens) -> El {
                 .h_full()
                 .fill(t.content)
                 .corners([0.0, 12.0, 12.0, 0.0])
-                .border(0.6, t.card_edge)
+                .border_sides(content_border(s), t.card_edge)
                 .child(unavailable(t, reason));
         }
         daemon::Conn::NeedsPairing => {
@@ -4300,7 +4408,7 @@ fn content(s: &State, t: Tokens) -> El {
                 .h_full()
                 .fill(t.content)
                 .corners([0.0, 12.0, 12.0, 0.0])
-                .border(0.6, t.card_edge)
+                .border_sides(content_border(s), t.card_edge)
                 .child(unavailable(t, "This device is not paired with the daemon."));
         }
         daemon::Conn::Connected | daemon::Conn::Reconnecting { .. } => {}
@@ -4316,7 +4424,7 @@ fn content(s: &State, t: Tokens) -> El {
             .pb(18.0)
             .fill(t.content)
             .corners([0.0, 12.0, 12.0, 0.0])
-            .border(0.6, t.card_edge)
+            .border_sides(content_border(s), t.card_edge)
             .child(
                 label(
                     "Send a message to start the conversation.",
@@ -4340,7 +4448,7 @@ fn content(s: &State, t: Tokens) -> El {
             .min_h(0.0)
             .fill(t.content)
             .corners([0.0, 12.0, 12.0, 0.0])
-            .border(0.6, t.card_edge)
+            .border_sides(content_border(s), t.card_edge)
             .child(transcript::view(s, t));
         return body;
     }
@@ -4356,7 +4464,7 @@ fn content(s: &State, t: Tokens) -> El {
         .pb(18.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
-        .border(0.6, t.card_edge);
+        .border_sides(content_border(s), t.card_edge);
     if s.new_chat {
         body = body
             .child(el().grow(0.59))
@@ -5672,6 +5780,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         if s.rest.terminal_open {
             card = card.child(rest::terminal_view(s, t));
         } else if s.dock.open {
+            if s.rest.panes.len() != 2 {
+                // The dock's left hairline as its own column
+                // so it lands on the content card's old right
+                // border pixel (v1 borderLight, not card edge).
+                card = card.child(el().key("dock-divider").w(1.0).fill(t.border_light()));
+            }
             card = card.child(dock::view(&s.dock, &s.features.follow, t));
         }
     }
@@ -5682,6 +5796,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.frame)
         .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| rest::key(s, ev, tx))
+        .on_window_focus(|s: &mut State, focused: bool, _tx: &mut Tx| {
+            s.window_focused = focused;
+        })
         .child(titlebar(s, t))
         .child(row().grow(1.0).w_full().child(rail(s, t)).child(card));
     if s.dock.open && s.dock.seeded {
@@ -5744,11 +5861,6 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // live only; seeded scenes keep the defaults.
     s.settings.notify = features::NotifyPrefs::load();
     s.features.follow.load();
-    if let Some(href) = PENDING_PROMPT_LINK.get()
-        && let Some(link) = features::parse_prompt_link(href)
-    {
-        open_prompt_link(s, link);
-    }
     s.client = Some(daemon::start(waker));
 }
 
@@ -5786,6 +5898,19 @@ fn dock_context(s: &State) -> (String, String, String) {
     reason = "spinner angle in [0, TAU); f32 paint precision is enough"
 )]
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    // OS-notification clicks (src/notify.rs): a followed
+    // pull opens the dock PRs pane (v1 openFollowed).
+    let mut clicks_changed = false;
+    for id in notify::take_clicks() {
+        if id.starts_with("pull-follow:") {
+            s.record_nav();
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.rest.page = rest::Page::Home;
+            s.dock.open_links();
+            clicks_changed = true;
+        }
+    }
     // Dock first: context switches and debounced inputs queue
     // fetches even before the client exists (seeded scenes
     // no-op inside the dock).
@@ -5795,7 +5920,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else {
         dock::Link::Offline
     };
-    let mut changed = s
+    let mut changed = clicks_changed;
+    changed |= s
         .dock
         .set_context(&thread_id, &project_id, &project_name, connected);
     changed |= s.dock.tick(now);
@@ -6075,12 +6201,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if s.conn != daemon::Conn::Connected {
                 let mut prefs = s.settings.notify.clone();
                 prefs.master = s.settings.notifications;
-                if let Some(notice) = s.features.apply(
+                if let Some(announce) = s.features.apply(
                     &call,
                     Err("Not connected to kokod — change not sent.".to_owned()),
                     &prefs,
                 ) {
-                    s.rest.notice = Some(notice);
+                    announce_notice(s, announce);
                 }
                 changed = true;
                 continue;
@@ -6098,11 +6224,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 };
                 let mut prefs = s.settings.notify.clone();
                 prefs.master = s.settings.notifications;
-                if let Some(notice) =
+                if let Some(announce) =
                     s.features
                         .apply(&call, Err("daemon client stopped".to_owned()), &prefs)
                 {
-                    s.rest.notice = Some(notice);
+                    announce_notice(s, announce);
                 }
                 changed = true;
             }
@@ -6239,6 +6365,32 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else if s.shield_since.is_some() || s.shield_shown {
         s.shield_since = None;
         s.shield_shown = false;
+        changed = true;
+    }
+    // Live turn header: orbit phase + elapsed/silence tick
+    // while the latest turn works (v1 loader second); the
+    // Stop guard clears once no turn is live.
+    let thread_run = if s
+        .thread_at(s.selected)
+        .is_some_and(|th| th.status == Status::Running)
+    {
+        transcript::ThreadRun::Running
+    } else {
+        transcript::ThreadRun::Settled
+    };
+    let live_turn = !s.transcript.is_empty()
+        && transcript::turn_is_live(&s.transcript, s.transcript.len() - 1, thread_run);
+    if live_turn {
+        s.orbit_ms = now * 1000.0;
+        s.live_epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+            });
+        changed = true;
+        tx.request_poll();
+    } else if s.stopping {
+        s.stopping = false;
         changed = true;
     }
     let spinning = matches!(s.conn, daemon::Conn::Connecting)
@@ -6645,25 +6797,33 @@ fn seed_requests(s: &mut State, mode: Mode) {
     s.settings.requests_open = true;
 }
 
-/// Prompt link handed to the process (`koko://prompt?…`
-/// deep link / argv), applied once in `setup`.
-static PENDING_PROMPT_LINK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let Some(link) = args.iter().find(|a| a.starts_with("koko://prompt")) {
-        let _ = PENDING_PROMPT_LINK.set(link.clone());
-    }
     if args.iter().any(|a| a == "--check-bundle") {
         std::process::exit(bundle::check_bundle());
     }
     if args.iter().any(|a| a == "--register-protocol") {
         std::process::exit(bundle::register_protocol_cli());
     }
+    if args.iter().any(|a| a == "--check-notify") {
+        std::process::exit(notify::check_cli());
+    }
     // Prompt-link handler: shipped builds point `koko://`
     // at this exe (installer writes the same keys; the
     // single-exe zip self-registers). Snap runs never do.
+    // Single-instance (Rune substrate): a later launch —
+    // a `koko://` link click, a toast activation, a second
+    // double-click — forwards its links to the running
+    // process (`on_open_url` below) and brings it forward
+    // instead of opening a rival window/daemon. Identity
+    // registers first so taskbar grouping + toasts carry
+    // it from the first window.
     if !args.iter().any(|a| a == "--snap") {
+        rune::url_schemes(["koko"]);
+        notify::register();
+        if !rune::single_instance(notify::app_id()) {
+            return;
+        }
         bundle::register_protocol();
     }
     // Bundled kokod auto-start (src/bundle.rs): a different
@@ -6969,6 +7129,18 @@ fn main() {
     .on_field_menu(|s: &mut State, req: rune::FieldMenuRequest, _tx: &mut Tx| {
         let masked = edit_menu::masked_field(s, req.field_key());
         s.edit_menu = Some(edit_menu::OpenMenu::from_request(&req, masked));
+    })
+    // `koko://` links: the launch link and every forwarded
+    // later launch (single-instance). Prompt links prefill
+    // a draft, never send; toast activations queue as
+    // notification clicks for the poll loop.
+    .on_open_url(|s: &mut State, url: &str, _tx: &mut Tx| {
+        if notify::click_from_url(url) {
+            return;
+        }
+        if let Some(link) = features::parse_prompt_link(url) {
+            open_prompt_link(s, link);
+        }
     })
     .run();
 }

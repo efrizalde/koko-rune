@@ -13,11 +13,12 @@
 //! one before it and announces the night's changes once,
 //! together. Per-event switches filter what announces.
 //!
-//! Deviations, named: no OS-notification substrate in Rune
-//! yet, so announcements are the in-app notice only (v1
-//! also posts a system notification while unfocused); no
-//! window-visibility signal either, so polling runs while
-//! the app runs rather than only while visible.
+//! Announcements carry the OS fields too (src/notify.rs):
+//! the notice pill always paints, and while the window is
+//! unfocused a system notification posts under the same
+//! master setting (v1 announce). Deviation, named: no
+//! window-visibility signal, so polling runs while the app
+//! runs rather than only while visible.
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +26,7 @@ use serde_json::{Value, json};
 
 use crate::dock::Link;
 use crate::features::{FOLLOW_KINDS, NotifyPrefs, QuietHours};
+use crate::notify::Announce;
 
 /// Followed-list cap (v1).
 pub const CAP: usize = 50;
@@ -589,16 +591,17 @@ impl Follow {
         due
     }
 
-    /// Fold one settled detail read. Returns the notice to
-    /// announce, already filtered by the per-event switches
-    /// (the caller applies the master notifications gate).
+    /// Fold one settled detail read. Returns the
+    /// announcement (notice pill + OS fields, v1 announce
+    /// id/group), already filtered by the per-event
+    /// switches (the caller applies the master gate).
     pub fn apply(
         &mut self,
         prefs: &NotifyPrefs,
         target: &Target,
         result: Result<Value, String>,
         now_unix: i64,
-    ) -> Option<String> {
+    ) -> Option<Announce> {
         let key = target.key();
         self.in_flight.remove(&key);
         // Unfollowed while the read was in flight: the
@@ -626,11 +629,16 @@ impl Follow {
                 let count = self.failures.get(&key).copied().unwrap_or(0) + 1;
                 self.failures.insert(key.clone(), count);
                 self.due.insert(key.clone(), now_unix + delay_secs(count));
-                if count >= 2 && self.unreachable.insert(key) {
-                    return Some(format!(
-                        "Can't check #{}. Its repository is unreachable. Koko keeps trying.",
-                        target.number
-                    ));
+                if count >= 2 && self.unreachable.insert(key.clone()) {
+                    let title = format!("Can't check #{}", target.number);
+                    let body = "Its repository is unreachable. Koko keeps trying.".to_owned();
+                    return Some(Announce {
+                        notice: format!("{title}. {body}"),
+                        id: format!("pull-follow:{key}::{body}"),
+                        title,
+                        body,
+                        group: format!("pull-follow:{key}"),
+                    });
                 }
                 None
             }
@@ -653,13 +661,18 @@ impl Follow {
                 record.title.clone_from(&title);
                 record.url.clone_from(&url);
                 let done = ended(&signature);
+                let head = signature.head.clone();
                 record.signature = Some(signature);
                 let notice = (!found.is_empty()).then(|| {
-                    format!(
-                        "#{} {title} \u{b7} {}",
-                        target.number,
-                        found.join(" \u{b7} ")
-                    )
+                    let title = format!("#{} {title}", target.number);
+                    let body = found.join(" \u{b7} ");
+                    Announce {
+                        notice: format!("{title} \u{b7} {body}"),
+                        id: format!("pull-follow:{key}:{head}:{body}"),
+                        title,
+                        body,
+                        group: format!("pull-follow:{key}"),
+                    }
                 });
                 if done {
                     self.records.retain(|r| r.target.key() != key);
@@ -782,10 +795,14 @@ mod tests {
             follow.due_now(&prefs, 1061, (12, 0, 0), Link::Online).len(),
             1
         );
-        assert_eq!(
-            follow.apply(&prefs, &target, Ok(merged), 1061).as_deref(),
-            Some("#7 T \u{b7} Merged")
-        );
+        let announced = follow
+            .apply(&prefs, &target, Ok(merged), 1061)
+            .expect("merged announces");
+        assert_eq!(announced.notice, "#7 T \u{b7} Merged");
+        assert_eq!(announced.title, "#7 T");
+        assert_eq!(announced.body, "Merged");
+        assert_eq!(announced.group, "pull-follow:p1:7");
+        assert_eq!(announced.id, "pull-follow:p1:7:abc:Merged");
         assert!(follow.records.is_empty(), "following ends on merge");
         // Quiet hours park the read itself.
         follow.follow(target, "T".into(), "u".into());
