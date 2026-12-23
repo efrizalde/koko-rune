@@ -197,6 +197,18 @@ impl Tokens {
         }
     }
 
+    /// Settings page shell edge (62b5248 refs): the
+    /// settings card border is a solid step darker than
+    /// the workspace `card_edge` alpha — #c7c6c1 light /
+    /// #3b3b3b dark on every side, nav and content alike.
+    pub(crate) fn page_edge(self) -> Color {
+        if self.dark {
+            Color::srgb(0x003B_3B3B)
+        } else {
+            Color::srgb(0x00C7_C6C1)
+        }
+    }
+
     /// Glyph ink by its old icon-pack colour value: the
     /// 8e4c057 refs paint chrome/sidebar/composer glyphs
     /// muted ink, not pack colour (brand marks keep their
@@ -5095,7 +5107,9 @@ fn permission_menu(s: &State, t: Tokens) -> El {
 /// the darker card edge — v1 DockShell `borderLeftWidth:
 /// 0.6, borderColor: t.borderLight` inside one card.
 fn content_border(s: &State) -> [f32; 4] {
-    if s.dock.open && !s.rest.terminal_open && s.rest.panes.len() != 2 {
+    if (s.dock.open || s.rest.terminal_open) && s.rest.panes.len() != 2 {
+        // Dock/terminal left edge is the borderLight
+        // divider column painted in `view`, not card edge.
         [0.6, 0.0, 0.6, 0.6]
     } else {
         [0.6, 0.6, 0.6, 0.6]
@@ -6504,6 +6518,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             card = card.child(split_pane(s, t));
         }
         if s.rest.terminal_open {
+            if s.rest.panes.len() != 2 {
+                card = card.child(el().key("terminal-divider").w(1.0).fill(t.border_light()));
+            }
             card = card.child(rest::terminal_view(s, t));
         } else if s.dock.open {
             if s.rest.panes.len() != 2 {
