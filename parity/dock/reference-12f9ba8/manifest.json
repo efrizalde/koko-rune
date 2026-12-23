@@ -1,0 +1,83 @@
+{
+  "v1_repo": "efrizalde/koko",
+  "v1_rev": "12f9ba8323f704ee09e38d77efdf53cfebc958cb",
+  "surface": "dock",
+  "size": [
+    1280,
+    820
+  ],
+  "seed": "fakedaemon full profile + R3 dock seed, Transcript parity fixture thread",
+  "material": "solid",
+  "files": {
+    "changes-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 261551
+    },
+    "changes-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 263895
+    },
+    "history-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 301460
+    },
+    "history-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 303755
+    },
+    "files-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 225318
+    },
+    "files-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 229292
+    },
+    "editor-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 331926
+    },
+    "editor-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 336383
+    },
+    "pulls-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 260659
+    },
+    "pulls-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 263089
+    },
+    "previews-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 243668
+    },
+    "previews-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 246113
+    },
+    "notes-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 260361
+    },
+    "notes-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 262972
+    }
+  }
+}
