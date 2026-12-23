@@ -241,9 +241,9 @@ glyphs! {
     HOME = r##"<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M9.5 21v-6.5h5V21Z" fill="currentColor" fill-opacity="0.35"/>"##;
     TASKS = r##"<path d="m3.5 6 1.6 1.6L8 4.7M3.5 12l1.6 1.6L8 10.7M3.5 18l1.6 1.6L8 16.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.5 5.5H21M11.5 11.5H21M11.5 17.5H21" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
     FEATHER = r#"<path d="M12.67 19a2 2 0 0 0 1.42-.59l6.15-6.15a6 6 0 0 0-8.49-8.49L5.6 9.92A2 2 0 0 0 5 11.34V18a1 1 0 0 0 1 1Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8 2 22M17.5 15H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CALENDAR = r##"<rect x="3.5" y="5" width="17" height="15.5" rx="2.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h12a2.5 2.5 0 0 1 2.5 2.5V10h-17Z" fill="currentColor"/><path d="M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
+    CALENDAR = r##"<rect x="3.5" y="5" width="17" height="15.5" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M3.5 10h17M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M7 14h.01M12 14h.01M17 14h.01M7 17.5h.01M12 17.5h.01" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"##;
     BRANCH = r#"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CHART = r##"<path d="M4 20.5h17" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M7 20v-5M12 20V9M17 20V4.5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>"##;
+    CHART = r##"<path d="M3.5 20.5h17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><rect x="6" y="13" width="3.4" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="10.8" y="8" width="3.4" height="12" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="15.6" y="10.5" width="3.4" height="9.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#;
     GEAR = r##"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.2" fill="currentColor" fill-opacity="0.35"/>"##;
     PANEL = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 6a2 2 0 0 1 2-2h4.5v16H5a2 2 0 0 1-2-2Z" fill="currentColor"/><path d="m13 9.5 3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
@@ -2308,7 +2308,22 @@ fn rail(s: &State, t: Tokens) -> El {
                 Color::TRANSPARENT
             })
             .hover(t.wash(0.037))
-            .child(icon(glyph, 17.0).color(t.pack(*color)));
+            .child(icon(glyph, 17.0).color(t.pack(*color)))
+            .child(
+                if i == 2
+                    && s.rest
+                        .tasks
+                        .iter()
+                        .any(|task| task.status == rest::TaskStatus::NeedsReview)
+                {
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(hue(0x00F5_9E0B))
+                        .absolute(26.0, 3.0)
+                } else {
+                    el().size(0.0, 0.0)
+                },
+            );
         dest = match i {
             0 => dest.on_press(|s: &mut State| {
                 s.record_nav();
@@ -2372,7 +2387,7 @@ fn rail(s: &State, t: Tokens) -> El {
                 .child(label(&initial, 14.0, 600.0, t.pack(0x006C_B4EE))),
         );
     }
-    col_.child(el().h(12.0))
+    col_.child(el().w(24.0).h(1.0).my(8.0).fill(t.dim(0.12)))
         .child(
             el().key("rail-plus")
                 .role("button")
