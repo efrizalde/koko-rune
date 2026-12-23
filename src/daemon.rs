@@ -423,6 +423,9 @@ pub enum Event {
     },
     /// `notes.changed`: re-read the notes list.
     NotesChanged,
+    /// `usage.limits.changed`: re-ask pooled limits cached
+    /// while the Limits tab is open (v1 UsagePage effect).
+    LimitsChanged,
     /// `tasks.items.list` settled (bootstrap or retry):
     /// rows replace, or the failure line (v1 LoadFailure /
     /// problem line; prior rows stay on a refresh failure).
@@ -1694,6 +1697,9 @@ impl Client<'_> {
             "notes.changed" => {
                 self.post(Event::NotesChanged)?;
             }
+            "usage.limits.changed" => {
+                self.post(Event::LimitsChanged)?;
+            }
             "tasks.items.changed" => {
                 self.post(Event::TasksChanged {
                     task: params
@@ -2204,6 +2210,29 @@ impl Client<'_> {
         use crate::features::Call;
         self.feature_in_flight = Some(call.clone());
         let answered = match &call {
+            Call::Limits { .. } => {
+                // Card titles ride `providers.accounts.list`;
+                // v1 ignores its failure (titles fall back to
+                // the account key), transport loss still ends.
+                let summaries = match self.call_rpc("providers.accounts.list", json!({})) {
+                    Ok(Ok(value)) => value.get("accounts").cloned().unwrap_or_else(|| json!([])),
+                    Ok(Err(_)) => json!([]),
+                    Err(end) => {
+                        self.feature_in_flight = None;
+                        return Err(end);
+                    }
+                };
+                let (method, params) = call.rpc();
+                match self.call_rpc(method, params) {
+                    Ok(Ok(mut value)) => {
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.insert("account_summaries".into(), summaries);
+                        }
+                        Ok(Ok(value))
+                    }
+                    other => other,
+                }
+            }
             Call::Migrate {
                 thread_id, archive, ..
             } => {
@@ -5570,6 +5599,23 @@ mod tests {
                         json!({"text": "ship", "paused": false, "revision": 3,
                                "updated_at": "2026-12-23T00:00:00Z"})
                     }
+                    "providers.accounts.list" => {
+                        assert_eq!(params, &json!({}));
+                        json!({"accounts": [{ "key": "codex:a@example.com",
+                            "provider": { "kind": "codex", "instance": "default" },
+                            "name": "Work", "is_default": true }]})
+                    }
+                    "usage.limits" => {
+                        assert_eq!(params["cached"], json!(true));
+                        assert_eq!(params["all_accounts"], json!(true));
+                        assert_eq!(params["pooled"], json!(true));
+                        assert!(params.get("refresh").is_none());
+                        json!({"providers": [{ "provider": "codex",
+                            "limits": [{ "name": "primary",
+                                "used_percent": 38.0,
+                                "window_minutes": 300,
+                                "resets_at": 1800000000 }] }]})
+                    }
                     "usage.summary" => {
                         assert_eq!(params["group_by"], json!("provider"));
                         assert_eq!(params["pooled"], json!(true));
@@ -5656,6 +5702,13 @@ mod tests {
             },
         )
         .unwrap();
+        let limits = run(&handle, crate::features::Call::Limits { refresh: false }).unwrap();
+        assert_eq!(limits["providers"][0]["provider"], json!("codex"));
+        assert_eq!(
+            limits["account_summaries"][0]["name"],
+            json!("Work"),
+            "accounts sequenced into the settle"
+        );
         let migrated = run(
             &handle,
             crate::features::Call::Migrate {

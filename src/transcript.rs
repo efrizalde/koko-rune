@@ -1465,13 +1465,6 @@ pub fn needs_older_page(turns: &[Turn], target: &FindTarget, earlier: EarlierHis
 /// `scroll_margin`) nothing scrolls; otherwise it centres
 /// — v1 places it a third down below the bar, Rune's
 /// centre-unless-visible is the nearest primitive.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-    )
-)]
 pub fn scroll_to_active(tx: &mut rune::Tx) {
     tx.scroll_center_unless_visible_in("transcript-scroll", FIND_ACTIVE_KEY);
 }
@@ -1483,13 +1476,6 @@ pub fn scroll_to_active(tx: &mut rune::Tx) {
 /// the caller pages older history in first
 /// ([`needs_older_page`], bounded by `MAX_FIND_PAGES`)
 /// and retries, as v1 `pageInTarget` does.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "find-bar hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-    )
-)]
 pub fn jump_to_target(tx: &mut rune::Tx, turns: &mut [Turn], target: &FindTarget) -> bool {
     let Some(idx) = turn_index_for_target(turns, target) else {
         return false;
@@ -1663,15 +1649,12 @@ fn checklist_strip(s: &State, t: Tokens) -> Option<El> {
 
 /// Transcript scroll column + composer, replacing the empty
 /// placeholder once a thread is open / seeded. An open
-/// find bar paints its wash + active match from the bar's
-/// own query/index (the local fold); [`view_with_find`]
-/// is the exact-target seam for the rest hookup.
+/// find bar paints its wash + active match from
+/// `Rest::find_mark` (settled searched query + exact
+/// target live; typed query + index in the seeded local
+/// fold); [`view_with_find`] takes an explicit mark.
 pub fn view(s: &State, t: Tokens) -> El {
-    let mark = (s.rest.find_open && !s.rest.find_query.text.is_empty()).then(|| FindMark {
-        query: s.rest.find_query.text.clone(),
-        target: None,
-        local_index: Some(s.rest.find_index),
-    });
+    let mark = s.rest.find_mark();
     view_with_find(s, t, mark.as_ref())
 }
 
