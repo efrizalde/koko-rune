@@ -164,3 +164,11 @@ This lane completes the named 141fec4 pin exactly and labels
 every number vs 141fec4; e64be9a is the next chase, not
 folded in silently. Parity vs 141fec4 must not be presented
 as vs latest main once e64be9a stands.
+
+Further move during capture: main reached `49fe014`
+(2026-12-23T17:09:43Z, 0.4.3 release bump, 18 commits past
+e64be9a: changes multi-select, terminal exit marks,
+schedules hidden-runs note, result-unknown narrow row,
+find-count-visible-files, mobile PR-card long-press).
+Next chase target is whatever main stands at then, audited
+from 141fec4; this lane's numbers stay labelled vs 141fec4.
