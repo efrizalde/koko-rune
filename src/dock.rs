@@ -4317,14 +4317,26 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             let status_of = |path: &str| git_files.iter().find(|file| file.path == path);
             let selected_files: Vec<&crate::dock_rpc::ChangeRow> = files
                 .iter()
+                .copied()
                 .filter(|file| dock.selected_paths.contains(&file.path))
                 .collect();
             let multi_selected = staging && selected_files.len() > 1;
+            let title = if filtering {
+                format!("{} of {} files", files.len(), all.len())
+            } else {
+                format!(
+                    "{} {} changed",
+                    files.len(),
+                    if files.len() == 1 { "file" } else { "files" }
+                )
+            };
             let mut pane = pane.child(files_header(
-                files.len(),
+                &title,
                 adds,
                 dels,
-                files.first().map(|f| f.path.clone()),
+                // Open all opens the tree's first file, not
+                // the filter's (full-tree actions, f6b138f).
+                all.first().map(|f| f.path.clone()),
                 t,
             ));
             if multi_selected {
@@ -4354,25 +4366,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                     list = list.child(file_action_row(dock, status, t));
                 }
             }
-            let title = if filtering {
-                format!("{} of {} files", files.len(), all.len())
-            } else {
-                format!(
-                    "{} {} changed",
-                    files.len(),
-                    if files.len() == 1 { "file" } else { "files" }
-                )
-            };
-            pane.child(files_header(
-                &title,
-                adds,
-                dels,
-                // Open all opens the tree's first file, not
-                // the filter's (full-tree actions, f6b138f).
-                all.first().map(|f| f.path.clone()),
-                t,
-            ))
-            .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+            pane.child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
         }
         Some(_) => {
             let text = if dock.source == Source::Thread {
@@ -7460,6 +7454,7 @@ mod tests {
         };
         let file = |path: &str| ChangeRow {
             path: path.into(),
+            old_path: None,
             additions: 1,
             deletions: 0,
             generated: false,
