@@ -1,16 +1,16 @@
-name: refs-b482d8f
+name: refs-sidebar
 # Re-capture v1 sidebar reference snaps at efrizalde/koko
-# b482d8f (docs/refs-b482d8f.md). Manual + on harness changes
-# on the refs branch only; the PNGs land in the repo from a
+# 8e4c057 (docs/v1-8e4c057-refs-plan.md). Manual + on harness changes
+# on the refs-8e4c057 branch only; the PNGs land in the repo from a
 # reviewed artifact download, not straight from CI.
 on:
   workflow_dispatch:
   push:
-    branches: [feat/refs-b482d8f]
+    branches: [feat/refs-8e4c057]
     paths:
       - tools/refs/**
       - xtask/**
-      - .github/workflows/refs-b482d8f.yml
+      - .github/workflows/refs-sidebar.yml
 jobs:
   capture:
     # ubuntu-22.04 is v1's proven Xvfb + lavapipe capture image
@@ -39,7 +39,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-b482d8f-v1
+          key: refs-addon-8e4c057-v1
       - name: Capture seeded sidebar refs (light + dark)
         run: bash tools/refs/capture-v1-sidebar.sh "$GITHUB_WORKSPACE/refs-out"
       # actions/cache's post-save is skipped on job failure;
@@ -49,9 +49,9 @@ jobs:
         if: always()
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-b482d8f-v1
+          key: refs-addon-8e4c057-v1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sidebar-refs-b482d8f
+          name: sidebar-refs-8e4c057
           path: refs-out/

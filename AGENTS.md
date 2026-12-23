@@ -1,6 +1,6 @@
 # House rules
 
-- Base: koko v1 (`efrizalde/koko` v0.3.2) behaviour/UI 1:1 on Rune.
+- Base: koko v1 (`efrizalde/koko` v0.4.0) behaviour/UI 1:1 on Rune.
   v1 wins any conflict with v2 code. Roadmap: `docs/rune-port.md`.
 - Skills in force (Grope): ohmyrust, ponytail, antislop.
   - ohmyrust: audit before/after slices, 0 errors target, gate =
@@ -11,7 +11,7 @@
   - antislop: UI/copy crafted from v1 tokens, no generic AI look.
 - Conventional commits with scope + `Milestone:` footer.
   No AI attribution. Push as work lands.
-- Parity honesty: seeded `--snap` scenes vs v0.3.2 refs, Δ8/255,
+- Parity honesty: seeded `--snap` scenes vs v0.4.0 refs, Δ8/255,
   per surface, never inflated. No release-ready claim without
   verified Windows exe + device test.
 - Windows deliverable: double-click single exe, no terminal/env;
@@ -23,7 +23,7 @@
 - rust-anything (most important, Grope): v1 original is judge.
   Record behaviour first, port piece by piece, diff/gate proof
   before any unit is done. For UI units the recording is the
-  seeded v0.3.2 reference snap + scripted input; gate = parity %
+  seeded v0.4.0 reference snap + scripted input; gate = parity %
   at/above the Exact number + ohmyrust gate green. Logic units
   (protocol/client/core) use rust-anything record/diff/gate
   against v1 where applicable. Unit state lives in

@@ -15,8 +15,8 @@
 //! {terminal_id, exit_code}` and `terminal.activity{...,
 //! kind:output|command_finished|exited}` report lifecycle;
 //! `terminals.input{terminal_id, data}` takes base64 bytes
-//! (the v2 shell sends a `text` alias instead — canonical
-//! `data` wins here, verify against real kokod is owed);
+//! (canonical in v1 source; the v2 shell's `text` alias was
+//! its own invention);
 //! `terminals.resize{terminal_id, cols, rows}`;
 //! `terminals.close{terminal_id}`;
 //! `terminals.history.list{query?, thread_id?, failures_only,
@@ -36,11 +36,18 @@
 //! / [`Terminals::send_raw`] queue onto the outbox, coalescing
 //! into a trailing unsent input frame for the same terminal
 //! (the outbox drains in order through the one daemon leg, so
-//! frames cannot pass each other). History search is the v1
-//! panel's `history.list` ask (query/scope/failures, 120 ms
-//! debounce is the panel's); clear is the protocol call v1's
-//! Settings > Storage confirm button makes — the pane itself
-//! has no clear button in v1.
+//! frames cannot pass each other). The pane hookup landed
+//! (feat/r5-termhook): the focused screen in `crate::rest`
+//! previews keys, claims v1's terminal commands first
+//! (history/paste real, copy/find/latest/explain/fix/
+//! select-all claimed with no selection surface yet), and
+//! sends raw bytes here; paste is [`paste_bytes`] (newlines
+//! to CR, bracketed paste waits on VT modes). History
+//! search is the v1 panel's `history.list` ask
+//! (query/scope/failures, 120 ms debounce in the panel);
+//! clear is the protocol call v1's Settings > Storage
+//! confirm button makes — the pane itself has no clear
+//! button in v1, and that row is still settings-lane work.
 //!
 //! Honesty: this is a line fold, not VT emulation — ANSI
 //! escapes are stripped, `\r` restarts the partial line,
@@ -96,18 +103,22 @@ pub struct HistoryEntry {
     pub display_command: String,
     /// Exit code, when finished.
     pub exit_code: Option<i32>,
+    /// Project the command ran in (v1 meta line).
+    pub project_name: Option<String>,
+    /// Folder the command ran in (v1 meta line).
+    pub cwd: String,
+    /// The display text is masked (v1 meta "masked").
+    pub secret_like: bool,
+    /// When it started, RFC 3339 (v1 meta "when").
+    pub started_at: String,
+    /// It finished, exit code known or not (v1 badge:
+    /// "exit unknown" vs "running").
+    pub finished: bool,
 }
 
 /// Which commands the history panel asks for (v1 scope
 /// toggle; default `Project`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-    )
-)]
 pub enum HistoryScope {
     /// This thread's project (`thread_id` on the ask).
     #[default]
@@ -118,13 +129,6 @@ pub enum HistoryScope {
 
 /// What picking a history row does (v1 Enter vs Shift+Enter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-    )
-)]
 pub enum HistoryPick {
     /// Send the command, no newline: nothing runs.
     Insert,
@@ -547,6 +551,9 @@ pub struct Terminals {
     /// Rows stored / retention cap, from the last answer
     /// (v1 panel footer + Storage row).
     pub history_total: Option<(u32, u32)>,
+    /// Highlighted history row (v1 `historyIndex`: reset
+    /// on open and on every answer, ↑↓ move it).
+    pub history_index: usize,
     /// Requests queued for the daemon client.
     pub outbox: Vec<Out>,
     /// Thread scope the pane last listed for.
@@ -579,6 +586,11 @@ impl Terminals {
             pending_cr: false,
         }];
         self.active = Some(String::new());
+    }
+
+    /// Seeded parity scene: keys stay local, never dial.
+    pub fn is_seeded(&self) -> bool {
+        self.seeded
     }
 
     /// The active session, if any.
@@ -704,13 +716,6 @@ impl Terminals {
 
     /// Raw bytes for the active alive session (history
     /// insert/run, paste). False when nowhere to send them.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-        )
-    )]
     pub fn send_raw(&mut self, bytes: &[u8]) -> bool {
         if bytes.is_empty() {
             return false;
@@ -728,13 +733,6 @@ impl Terminals {
     /// to the shell, not focus navigation). False leaves the
     /// key to the app: ⌘ chords, Shift+PageUp/Down (viewport
     /// scroll in v1), no live session.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-        )
-    )]
     pub fn send_key(&mut self, event: &rune::KeyEvent) -> bool {
         let Some(session) = self.active_session() else {
             return false;
@@ -777,31 +775,18 @@ impl Terminals {
     /// (scope/failures keep their toggles).
     pub fn load_history(&mut self) {
         self.history_query.clear();
+        self.history_index = 0;
         self.ask_history();
     }
 
     /// Search text changed: ask again (the panel debounces
     /// 120 ms in v1; the ask itself is this).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-        )
-    )]
     pub fn set_history_query(&mut self, query: &str) {
         self.history_query = query.to_owned();
         self.ask_history();
     }
 
     /// Scope toggle flipped (This project / All projects).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-        )
-    )]
     pub fn toggle_history_scope(&mut self) {
         self.history_scope = match self.history_scope {
             HistoryScope::Project => HistoryScope::All,
@@ -811,13 +796,6 @@ impl Terminals {
     }
 
     /// Failures toggle flipped.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-        )
-    )]
     pub fn toggle_history_failures(&mut self) {
         self.history_failures = !self.history_failures;
         self.ask_history();
@@ -852,13 +830,6 @@ impl Terminals {
     /// History row picked: insert sends the command with no
     /// newline (nothing runs), run sends it + Enter (v1
     /// `insertText`/`runText`). False when nowhere to send.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-        )
-    )]
     pub fn pick_history(&mut self, index: usize, run: HistoryPick) -> bool {
         let Some(entry) = self.history.get(index) else {
             return false;
@@ -1026,6 +997,7 @@ impl Terminals {
                 self.history = page.entries;
                 self.history_total = Some((page.total, page.cap));
                 self.history_error = None;
+                self.history_index = 0;
                 None
             }
             In::History(Err(reason)) => {
@@ -1149,6 +1121,12 @@ pub fn parse_history(result: &Value) -> HistoryPage {
                         .and_then(Value::as_str)
                         .or(command)?
                         .to_owned();
+                    let text = |key: &str| {
+                        row.get(key)
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
                     Some(HistoryEntry {
                         command: command.unwrap_or(&display_command).to_owned(),
                         display_command,
@@ -1156,6 +1134,21 @@ pub fn parse_history(result: &Value) -> HistoryPage {
                             .get("exit_code")
                             .and_then(Value::as_i64)
                             .and_then(|n| i32::try_from(n).ok()),
+                        project_name: row
+                            .get("project_name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned),
+                        cwd: text("cwd"),
+                        secret_like: row
+                            .get("secret_like")
+                            .and_then(Value::as_bool)
+                            .unwrap_or_default(),
+                        started_at: text("started_at"),
+                        finished: row
+                            .get("finished_at")
+                            .and_then(Value::as_str)
+                            .is_some_and(|at| !at.is_empty()),
                     })
                 })
                 .collect()
@@ -1179,13 +1172,6 @@ pub fn parse_history_cleared(result: &Value) -> u32 {
 
 /// Cursor-key encoding the program selected (DECCKM).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-    )
-)]
 pub enum CursorKeys {
     /// `ESC [ A` form.
     Normal,
@@ -1209,13 +1195,6 @@ pub enum CursorKeys {
 /// Ctrl+Shift+- (v1 reads `_` -> `\x1f`) send nothing here;
 /// the composed characters themselves (Ctrl+@, Ctrl+_)
 /// still encode.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "pane hookup is rest.rs work (parallel lane); state+wire landed first, docs/terminal-r5.md"
-    )
-)]
 pub fn key_bytes(event: &rune::KeyEvent, cursor: CursorKeys) -> Option<Vec<u8>> {
     use rune::Key;
     let m = event.mods;
@@ -1371,6 +1350,14 @@ fn ctrl_byte_shifted(ch: char) -> Option<Vec<u8>> {
         '@' => Some(vec![0x00]),
         _ => None,
     }
+}
+
+/// Bytes a paste sends the program (v1 `terminalPaste`
+/// without bracketed paste, whose mode waits on the VT
+/// emulator): xterm.js turns pasted newlines into
+/// carriage returns.
+pub fn paste_bytes(text: &str) -> Vec<u8> {
+    text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1855,14 +1842,27 @@ mod tests {
             "all-projects scope drops thread_id"
         );
         term.outbox.clear();
+        term.history_index = 1;
         term.apply(In::History(Ok(parse_history(&json!({
             "entries": [
-                { "command": "git status", "display_command": "git status", "exit_code": 0 },
+                { "command": "git status", "display_command": "git status", "exit_code": 0,
+                  "project_name": "koko", "cwd": "/home/grope/koko", "secret_like": false,
+                  "started_at": "2026-12-23T00:00:00Z", "finished_at": "2026-12-23T00:00:01Z" },
                 { "command": "echo a\nb", "display_command": "echo a b", "exit_code": 1 },
             ],
             "total": 2, "cap": 500,
         })))));
         assert_eq!(term.history_total, Some((2, 500)));
+        assert_eq!(term.history_index, 0, "answer resets the highlight");
+        // Meta fields parse for the panel badge/meta line;
+        // absent fields stay empty, never guessed.
+        assert_eq!(term.history[0].project_name.as_deref(), Some("koko"));
+        assert_eq!(term.history[0].cwd, "/home/grope/koko");
+        assert!(term.history[0].finished);
+        assert_eq!(term.history[1].project_name, None);
+        assert!(!term.history[1].finished);
+        // Paste: newlines become carriage returns (v1).
+        assert_eq!(paste_bytes("a\r\nb\nc\rd"), b"a\rb\rc\rd");
         // Insert sends no newline; run sends command + Enter.
         assert!(term.pick_history(1, HistoryPick::Insert));
         assert!(term.pick_history(0, HistoryPick::Run));

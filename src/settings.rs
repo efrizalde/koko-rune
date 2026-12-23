@@ -18,7 +18,7 @@
 //!   rows pad 18/16, gap 20, title 14/21/500, description
 //!   14/21.7 secondary max-width 451; sections stack with
 //!   30 bottom pad.
-//! - Switch: 32x20 track radius 10, on `#0169cc`/`#3386d6`,
+//! - Switch: 32x20 track radius 10, on `#0169cc`/lime `#d8f795`,
 //!   off `#d4d4d4`/`#4a4a4a`, white 16 thumb travelling 12
 //!   (kit/Switch.tsx, kit/controls.ts).
 //! - Requests: only the front pending approval paints, over
@@ -246,7 +246,7 @@ const TABS: &[Tab] = &[
         desc: "Phones and other devices that reach all your machines.",
         group: "System",
         glyph: &PHONE,
-        keywords: "phone pair qr",
+        keywords: "phone pair qr pair a device",
     },
     Tab {
         id: "background",
@@ -509,6 +509,269 @@ pub enum Out {
     Respond { id: String, decision: String },
     /// `schedules.set_enabled` for one toggled schedule.
     ScheduleEnabled { id: String, enabled: bool },
+    /// One settings-pane call (registry/devices/check).
+    Call(Call),
+}
+/// One settings-pane daemon call (v1 8e4c057 shapes):
+/// ACP registry/install, paired-device tokens/exposure,
+/// harness update check. Settled via
+/// `daemon::Event::SettingsCall`; offline mutations settle
+/// named in `poll`, never faked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    /// `acp.registry.list {}`: agents you can add.
+    Registry,
+    /// `acp.agents.install {registry_id}`.
+    Install(String),
+    /// `harness_updates.run {kind}`: check one harness.
+    CheckHarness(String),
+    /// `access.tokens.list {}`: paired devices.
+    Devices,
+    /// `access.exposure.get {}`: reachability strip.
+    Exposure,
+    /// `access.tokens.revoke {token_id}`.
+    Revoke(String),
+    /// `access.tokens.revoke_all {except_self: true}`.
+    RevokeAll,
+}
+
+impl Call {
+    /// Wire method + params, exactly as v1 sends them.
+    pub fn rpc(&self) -> (&'static str, serde_json::Value) {
+        use serde_json::json;
+        match self {
+            Self::Registry => ("acp.registry.list", json!({})),
+            Self::Install(id) => ("acp.agents.install", json!({ "registry_id": id })),
+            Self::CheckHarness(kind) => ("harness_updates.run", json!({ "kind": kind })),
+            Self::Devices => ("access.tokens.list", json!({})),
+            Self::Exposure => ("access.exposure.get", json!({})),
+            Self::Revoke(id) => ("access.tokens.revoke", json!({ "token_id": id })),
+            Self::RevokeAll => ("access.tokens.revoke_all", json!({ "except_self": true })),
+        }
+    }
+
+    /// Reads may drop silently offline (next open re-reads);
+    /// mutations must settle named.
+    pub fn is_mutation(&self) -> bool {
+        !matches!(self, Self::Registry | Self::Devices | Self::Exposure)
+    }
+}
+
+/// One `acp.registry.list` row (AcpRegistryAgent subset
+/// the grid/list paints).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryAgent {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    /// Publisher line (authors without e-mail, v1
+    /// `publisherName`); empty when unlisted.
+    pub publisher: String,
+    /// Installable here (`install` present); else the
+    /// unavailable reason paints.
+    pub installable: bool,
+    pub unavailable_reason: String,
+    pub looks_like: Option<String>,
+}
+
+/// Popular-first registry order (v1 `POPULAR_AGENTS` +
+/// `registryOrder`): popular rank, then name; a search
+/// matches name, id, description and publisher.
+const POPULAR_AGENTS: [&str; 12] = [
+    "gemini",
+    "github-copilot-cli",
+    "goose",
+    "qwen-code",
+    "cline",
+    "opencode",
+    "mistral-vibe",
+    "kimi-code",
+    "amp-acp",
+    "auggie",
+    "factory-droid",
+    "junie",
+];
+
+fn registry_order(agents: &[RegistryAgent], query: &str) -> Vec<RegistryAgent> {
+    let q = query.trim().to_lowercase();
+    let rank = |a: &RegistryAgent| {
+        POPULAR_AGENTS
+            .iter()
+            .position(|id| *id == a.id)
+            .unwrap_or(POPULAR_AGENTS.len())
+    };
+    let mut rows: Vec<RegistryAgent> = agents
+        .iter()
+        .filter(|a| {
+            q.is_empty()
+                || format!("{} {} {} {}", a.name, a.id, a.description, a.publisher)
+                    .to_lowercase()
+                    .contains(&q)
+        })
+        .cloned()
+        .collect();
+    rows.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name)));
+    rows
+}
+
+/// One paired device (`access.tokens.list` TokenInfo
+/// subset; caption precomputed at fold time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRow {
+    pub id: String,
+    pub label: String,
+    /// "Operator · used 2h ago · expires Dec 23".
+    pub caption: String,
+    pub role: String,
+    pub revoked: bool,
+}
+
+fn device_caption(v: &serde_json::Value, now_secs: i64) -> String {
+    let role = match v.get("role").and_then(serde_json::Value::as_str) {
+        Some("viewer") => "Viewer",
+        Some("agent") => "Agent",
+        Some("operator") => "Operator",
+        Some("admin") => "Admin",
+        Some(other) => other,
+        None => "",
+    };
+    let used = match v.get("last_used_at").and_then(serde_json::Value::as_str) {
+        Some(at) => {
+            let rel = crate::rest::relative_when(at, now_secs);
+            if rel.is_empty() || rel == "now" {
+                "used now".to_owned()
+            } else {
+                format!("used {rel} ago")
+            }
+        }
+        None => "never used".to_owned(),
+    };
+    let expires = v
+        .get("expires_at")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|at| {
+            // "2026-12-23T…" -> "expires Dec 23" (v1 locale
+            // short date; month/day are in the wire string).
+            let month: usize = at.get(5..7)?.parse().ok()?;
+            let day: u32 = at.get(8..10)?.parse().ok()?;
+            let name = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ]
+            .get(month.wrapping_sub(1))?;
+            Some(format!("expires {name} {day}"))
+        });
+    [
+        Some(role.to_owned()).filter(|r| !r.is_empty()),
+        Some(used),
+        expires,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+fn parse_devices(result: &serde_json::Value, now_secs: i64) -> Vec<DeviceRow> {
+    result
+        .get("tokens")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|r| r.get("label").and_then(serde_json::Value::as_str) != Some("bootstrap"))
+                .map(|r| DeviceRow {
+                    id: r
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    label: r
+                        .get("label")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    caption: device_caption(r, now_secs),
+                    role: r
+                        .get("role")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    revoked: r
+                        .get("revoked")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_registry(result: &serde_json::Value) -> Vec<RegistryAgent> {
+    result
+        .get("agents")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|r| {
+                    r.get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+                })
+                .map(|r| {
+                    let get = |k: &str| {
+                        r.get(k)
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    let publisher = r
+                        .get("authors")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|authors| {
+                            authors
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(|a| a.split('<').next().unwrap_or_default().trim().to_owned())
+                                .filter(|a| !a.is_empty() && !a.contains('@'))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    RegistryAgent {
+                        id: get("id"),
+                        name: {
+                            let name = get("name");
+                            if name.is_empty() { get("id") } else { name }
+                        },
+                        version: get("version"),
+                        description: get("description"),
+                        publisher,
+                        installable: r.get("install").is_some_and(|v| !v.is_null()),
+                        unavailable_reason: get("unavailable_reason"),
+                        looks_like: r
+                            .get("looks_like")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// "Reaches Studio, Laptop and Mini" (v1 `reachText`).
+fn reach_text(names: &[String]) -> String {
+    match names.len() {
+        0 => "this machine".to_owned(),
+        1 => names[0].clone(),
+        2 | 3 => format!(
+            "{} and {}",
+            names[..names.len() - 1].join(", "),
+            names[names.len() - 1]
+        ),
+        n => format!("{} and {} other machines", names[0], n - 1),
+    }
 }
 
 /// Settings + requests + schedules state. Field names track
@@ -582,6 +845,50 @@ pub struct Settings {
     /// A `terminals.history.clear` press is awaiting its
     /// settle (v1 `clearing` busy guard).
     pub history_clearing: bool,
+    /// Agent-providers sub-page (v1 AGENT_PAGES): 0 Agents
+    /// (opens here), 1 Models, 2 Behavior, 3 Coordinator,
+    /// 4 Updates.
+    pub agent_page: usize,
+    /// Kind whose executable path the chevron revealed.
+    pub expanded_path: Option<String>,
+    /// `disabled_providers` from the daemon document;
+    /// `None` until it lands (switches stay hidden, v1).
+    pub disabled_providers: Option<Vec<String>>,
+    /// Harness whose update check is in flight / its note.
+    pub checking: Option<String>,
+    pub check_note: Option<(String, String)>,
+    /// ACP registry catalog; `None` = not read yet.
+    pub registry: Option<Vec<RegistryAgent>>,
+    pub registry_error: Option<String>,
+    pub registry_requested: bool,
+    pub registry_query: TextEdit,
+    pub registry_all: bool,
+    /// Registry id awaiting install confirmation / in flight.
+    pub install_confirm: Option<String>,
+    pub installing: Option<String>,
+    /// Registry ids installed this session (Added label
+    /// until the re-read lands).
+    pub added_agents: Vec<String>,
+    // Compaction (Behavior page, settings.compaction)
+    pub compaction_idle: String,
+    pub compaction_tokens: Vec<(String, u64)>,
+    pub compaction_background: Vec<String>,
+    pub compaction_start: u64,
+    pub compaction_details: bool,
+    // Paired devices
+    /// `access.tokens.list` rows; `None` = loading.
+    pub devices: Option<Vec<DeviceRow>>,
+    pub devices_error: Option<String>,
+    pub devices_requested: bool,
+    pub show_revoked: bool,
+    /// `access.exposure.get` tailscale reach; `None` =
+    /// unknown/unsupported (strip fact hidden, v1).
+    pub exposure_tailscale: Option<bool>,
+    pub pair_note: bool,
+    /// Poll deadlines (frame clock seconds) for the
+    /// devices (5s) / exposure (10s) re-reads.
+    pub devices_due: f64,
+    pub exposure_due: f64,
     pub schedules: Vec<ScheduleRow>,
     pub open_schedule: Option<usize>,
     pub account_sel: usize,
@@ -640,6 +947,32 @@ impl Default for Settings {
             follow_updates: None,
             history_confirming: false,
             history_clearing: false,
+            agent_page: 0,
+            expanded_path: None,
+            disabled_providers: None,
+            checking: None,
+            check_note: None,
+            registry: None,
+            registry_error: None,
+            registry_requested: false,
+            registry_query: TextEdit::default(),
+            registry_all: false,
+            install_confirm: None,
+            installing: None,
+            added_agents: Vec::new(),
+            compaction_idle: "when_you_return".to_owned(),
+            compaction_tokens: Vec::new(),
+            compaction_background: Vec::new(),
+            compaction_start: 75,
+            compaction_details: false,
+            devices: None,
+            devices_error: None,
+            devices_requested: false,
+            show_revoked: false,
+            exposure_tailscale: None,
+            pair_note: false,
+            devices_due: 0.0,
+            exposure_due: 0.0,
             schedules: seed_schedules(),
             open_schedule: None,
             account_sel: 0,
@@ -717,8 +1050,261 @@ impl Settings {
         {
             self.max_active_children = usize::try_from(n).unwrap_or(4).clamp(1, 16);
         }
+        if let Some(list) = doc
+            .get("disabled_providers")
+            .and_then(serde_json::Value::as_array)
+        {
+            self.disabled_providers = Some(
+                list.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        } else if doc.get("disabled_providers").is_none() && doc.is_object() {
+            // Older daemon without the field: v1 still shows
+            // switches once settings land (empty = all on).
+            self.disabled_providers = Some(Vec::new());
+        }
+        if let Some(c) = doc.get("compaction").filter(|c| c.is_object()) {
+            if let Some(idle) = c.get("idle").and_then(serde_json::Value::as_str) {
+                self.compaction_idle = idle.to_owned();
+            }
+            if let Some(map) = c
+                .get("auto_compact_tokens")
+                .and_then(serde_json::Value::as_object)
+            {
+                self.compaction_tokens = map
+                    .iter()
+                    .filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n)))
+                    .collect();
+            }
+            if let Some(list) = c.get("background").and_then(serde_json::Value::as_array) {
+                self.compaction_background = list
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
+            if let Some(n) = c
+                .get("background_start_percent")
+                .and_then(serde_json::Value::as_u64)
+            {
+                self.compaction_start = n.clamp(50, 95);
+            }
+        }
         self.base_doc = Some(doc.clone());
         self.doc = Some(doc);
+    }
+
+    /// Queues one settings-pane call for `poll` to drain.
+    pub fn queue_call(&mut self, call: Call) {
+        self.outbox.push(Out::Call(call));
+    }
+
+    /// Folds one settled settings-pane call. Errors land as
+    /// named lines on their surface; nothing is faked.
+    pub fn apply_call(&mut self, call: &Call, result: Result<serde_json::Value, String>) {
+        match (call, result) {
+            (Call::Registry, Ok(value)) => {
+                self.registry = Some(parse_registry(&value));
+                self.registry_error = None;
+            }
+            (Call::Registry, Err(reason)) => {
+                self.registry_error = Some(reason);
+                self.registry_requested = false;
+            }
+            (Call::Install(id), Ok(_)) => {
+                self.installing = None;
+                self.install_confirm = None;
+                if !self.added_agents.contains(id) {
+                    self.added_agents.push(id.clone());
+                }
+                self.registry_requested = true;
+                self.queue_call(Call::Registry);
+            }
+            (Call::Install(_), Err(reason)) => {
+                self.installing = None;
+                self.registry_error = Some(reason);
+            }
+            (Call::CheckHarness(kind), Ok(_)) => {
+                self.checking = None;
+                self.check_note = Some((kind.clone(), "Check started".to_owned()));
+            }
+            (Call::CheckHarness(kind), Err(reason)) => {
+                self.checking = None;
+                self.check_note = Some((kind.clone(), reason));
+            }
+            (Call::Devices, Ok(value)) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+                self.devices = Some(parse_devices(&value, now));
+                self.devices_error = None;
+            }
+            (Call::Devices, Err(reason)) => {
+                self.devices_error = Some(reason);
+                self.devices_requested = false;
+            }
+            (Call::Exposure, Ok(value)) => {
+                self.exposure_tailscale =
+                    value.get("tailscale").and_then(serde_json::Value::as_bool);
+            }
+            // Exposure is a strip fact: a daemon without it
+            // just keeps the fact hidden (v1 swallows).
+            (Call::Exposure, Err(_)) => {}
+            (Call::Revoke(id), Ok(_)) => {
+                if let Some(rows) = &mut self.devices {
+                    for row in rows.iter_mut().filter(|r| &r.id == id) {
+                        row.revoked = true;
+                    }
+                }
+            }
+            (Call::RevokeAll, Ok(_)) => {
+                if let Some(rows) = &mut self.devices {
+                    for row in rows.iter_mut() {
+                        row.revoked = true;
+                    }
+                }
+            }
+            (Call::Revoke(_) | Call::RevokeAll, Err(reason)) => {
+                self.devices_error = Some(reason);
+            }
+        }
+    }
+
+    /// Re-read cadence while a pane is open (v1: devices
+    /// 5s, exposure 10s; registry once on entry). Called
+    /// from `poll` with the frame clock; only connected
+    /// panes queue, seeded scenes never fetch.
+    pub fn tick(&mut self, now: f64, connected: On) {
+        if !self.open || connected == On::No {
+            return;
+        }
+        match TABS[self.tab.min(TABS.len() - 1)].id {
+            "agents" if self.agent_page == 0 => {
+                if self.registry.is_none() && !self.registry_requested {
+                    self.registry_requested = true;
+                    self.queue_call(Call::Registry);
+                }
+            }
+            "devices" => {
+                if now >= self.devices_due {
+                    self.devices_due = now + 5.0;
+                    self.devices_requested = true;
+                    self.queue_call(Call::Devices);
+                }
+                if now >= self.exposure_due {
+                    self.exposure_due = now + 10.0;
+                    self.queue_call(Call::Exposure);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Seeded providers scene data (settings-agents snap):
+    /// installed rows with versions/paths, the registry
+    /// catalog (37, v1 fixture count), switches live.
+    /// Scene-only; live panes read the daemon.
+    pub fn seed_agents(&mut self) {
+        self.disabled_providers = Some(Vec::new());
+        self.compaction_background = vec!["claude-code".to_owned()];
+        self.compaction_tokens = vec![("codex".to_owned(), 200_000)];
+        let popular: [(&str, &str, &str, &str); 6] = [
+            (
+                "gemini",
+                "Gemini CLI",
+                "Google",
+                "Google's open-source AI agent for the terminal.",
+            ),
+            (
+                "github-copilot-cli",
+                "GitHub Copilot CLI",
+                "GitHub",
+                "Copilot in your terminal, with your GitHub context.",
+            ),
+            (
+                "goose",
+                "Goose",
+                "Block",
+                "An open-source agent that runs tasks on your machine.",
+            ),
+            (
+                "qwen-code",
+                "Qwen Code",
+                "Alibaba",
+                "Qwen models for coding in the terminal.",
+            ),
+            (
+                "cline",
+                "Cline",
+                "Cline",
+                "An autonomous coding agent in your editor and terminal.",
+            ),
+            (
+                "opencode",
+                "OpenCode",
+                "SST",
+                "The open-source coding agent for the terminal.",
+            ),
+        ];
+        let mut agents: Vec<RegistryAgent> = popular
+            .iter()
+            .map(|(id, name, publisher, desc)| RegistryAgent {
+                id: (*id).to_owned(),
+                name: (*name).to_owned(),
+                version: "1.0.0".to_owned(),
+                description: (*desc).to_owned(),
+                publisher: (*publisher).to_owned(),
+                installable: true,
+                unavailable_reason: String::new(),
+                looks_like: None,
+            })
+            .collect();
+        for i in 7..=37 {
+            agents.push(RegistryAgent {
+                id: format!("agent-{i}"),
+                name: format!("Agent {i}"),
+                version: "1.0.0".to_owned(),
+                description: "A coding agent from the registry.".to_owned(),
+                publisher: String::new(),
+                installable: true,
+                unavailable_reason: String::new(),
+                looks_like: None,
+            });
+        }
+        self.registry = Some(agents);
+        self.registry_requested = true;
+    }
+
+    /// Seeded paired-devices scene (settings-devices snap):
+    /// two active devices, one revoked, Tailscale reach.
+    pub fn seed_devices(&mut self) {
+        self.devices = Some(vec![
+            DeviceRow {
+                id: "seed-phone".to_owned(),
+                label: "Grope's iPhone".to_owned(),
+                caption: "Operator · used 2h ago · expires Jan 22".to_owned(),
+                role: "operator".to_owned(),
+                revoked: false,
+            },
+            DeviceRow {
+                id: "seed-tablet".to_owned(),
+                label: "iPad".to_owned(),
+                caption: "Viewer · used 3d ago".to_owned(),
+                role: "viewer".to_owned(),
+                revoked: false,
+            },
+            DeviceRow {
+                id: "seed-old".to_owned(),
+                label: "Old phone".to_owned(),
+                caption: "Operator · never used".to_owned(),
+                role: "operator".to_owned(),
+                revoked: true,
+            },
+        ]);
+        self.devices_requested = true;
+        self.exposure_tailscale = Some(true);
     }
 
     /// Answer the front request with option `i`; the queue
@@ -815,6 +1401,63 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
                 orch.insert(key.to_owned(), serde_json::Value::from(n));
             }
         }
+        "disabled_providers" => {
+            let list: Vec<serde_json::Value> = value
+                .split(',')
+                .filter(|k| !k.is_empty())
+                .map(|k| serde_json::Value::String(k.to_owned()))
+                .collect();
+            obj.insert(key.to_owned(), serde_json::Value::Array(list));
+        }
+        "compaction.idle"
+        | "compaction.background"
+        | "compaction.background_start_percent"
+        | "compaction.auto_compact_tokens" => {
+            let compaction = obj
+                .entry("compaction".to_owned())
+                .or_insert_with(|| serde_json::json!({ "idle": "when_you_return" }));
+            if let Some(c) = compaction.as_object_mut() {
+                match key {
+                    "compaction.idle" => {
+                        c.insert(
+                            "idle".to_owned(),
+                            serde_json::Value::String(value.to_owned()),
+                        );
+                    }
+                    "compaction.background" => {
+                        let list: Vec<serde_json::Value> = value
+                            .split(',')
+                            .filter(|k| !k.is_empty())
+                            .map(|k| serde_json::Value::String(k.to_owned()))
+                            .collect();
+                        c.insert("background".to_owned(), serde_json::Value::Array(list));
+                    }
+                    "compaction.background_start_percent" => {
+                        if let Ok(n) = value.parse::<u64>() {
+                            c.insert(
+                                "background_start_percent".to_owned(),
+                                serde_json::Value::from(n),
+                            );
+                        }
+                    }
+                    _ => {
+                        // value is "kind=tokens" or "kind=".
+                        if let Some((kind, tokens)) = value.split_once('=') {
+                            let map = c
+                                .entry("auto_compact_tokens".to_owned())
+                                .or_insert_with(|| serde_json::json!({}));
+                            if let Some(map) = map.as_object_mut() {
+                                if let Ok(n) = tokens.parse::<u64>() {
+                                    map.insert(kind.to_owned(), serde_json::Value::from(n));
+                                } else {
+                                    map.remove(kind);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -840,17 +1483,17 @@ fn card_fill(t: Tokens) -> Color {
 }
 
 fn accent(t: Tokens) -> Color {
-    if t.dark {
-        hue(0x0033_86D6)
-    } else {
-        hue(0x0001_69CC)
-    }
+    t.accent()
 }
 
-/// v1 kit Switch: 32x20, white 16 thumb, travel 12.
-/// Yes/no flag (clippy: no raw bool params in this crate).
+fn accent_fg(t: Tokens) -> Color {
+    t.accent_fg()
+}
+
+/// v1 kit Switch: 32x20, 16 thumb (dark on lime), travel 12.
+/// Switch position (clippy: no raw bool params in this crate).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum On {
+pub(crate) enum On {
     Yes,
     No,
 }
@@ -882,7 +1525,7 @@ fn switch(key: &str, on: On, t: Tokens, on_press: impl Fn(&mut State) + 'static)
         .child(
             el().size(16.0, 16.0)
                 .radius(8.0)
-                .fill(Color::WHITE)
+                .fill(if on { t.on_accent() } else { Color::WHITE })
                 .border(0.5, Color::BLACK.alpha(0.12))
                 .shadow(1.0, 2.0, Color::BLACK.alpha(0.18))
                 .absolute(if on { 14.0 } else { 2.0 }, 2.0),
@@ -1554,7 +2197,7 @@ fn segmented(
                 .px(11.0)
                 .radius(12.0)
                 .fill(if on {
-                    accent(t).alpha(if t.dark { 0.26 } else { 0.12 })
+                    accent(t).alpha(if t.dark { 0.16 } else { 0.12 })
                 } else {
                     Color::TRANSPARENT
                 })
@@ -1564,15 +2207,7 @@ fn segmented(
                     name,
                     12.5,
                     500.0,
-                    if on {
-                        if t.dark {
-                            hue(0x008C_C1F4)
-                        } else {
-                            hue(0x0001_60BD)
-                        }
-                    } else {
-                        t.dim(0.68)
-                    },
+                    if on { accent_fg(t) } else { t.dim(0.68) },
                 )),
         );
     }
@@ -1994,31 +2629,853 @@ fn keyboard_pane(_s: &State, t: Tokens) -> Vec<El> {
     ]
 }
 
-fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
+static REFRESH: Icon = glyph(
+    "refresh",
+    r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5v4h-4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+/// Primary button (v1 kit Button primary: ink fill, sm).
+fn primary_btn(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .gap(5.0)
+        .px(12.0)
+        .radius(8.0)
+        .fill(t.text)
+        .hover(t.dim(0.85))
+        .on_press(on_press)
+        .child(label(text, 13.0, 500.0, t.content))
+}
+
+/// Ghost button (v1 kit Button ghost sm; danger = red).
+fn ghost_btn(
+    key: &str,
+    text: &str,
+    color: Color,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .px(10.0)
+        .radius(7.0)
+        .hover(t.wash(0.05))
+        .on_press(on_press)
+        .child(label(text, 13.0, 500.0, color))
+}
+
+/// Agent tile: brand marks are daemon-served SVGs Rune
+/// cannot paint yet, so the tile carries the initial in
+/// the agent's hue on a wash (never a fake logo).
+fn agent_tile(name: &str, kind: &str, size: f32, t: Tokens) -> El {
+    let hue = match kind {
+        "claude-code" => hue(0x00D9_7757),
+        "codex" => t.text,
+        "opencode" => hue(0x004B_A8F5),
+        "cursor" => hue(0x005F_CF8C),
+        "antigravity" => hue(0x00FF_8DB6),
+        "gemini" => hue(0x004B_A8F5),
+        "github-copilot-cli" => t.text,
+        "goose" => hue(0x00FF_C740),
+        "qwen-code" => hue(0x009B_7EDE),
+        "cline" => hue(0x005F_CF8C),
+        _ => t.dim(0.75),
+    };
+    let initial = name.chars().next().unwrap_or('A').to_string();
+    el().size(size, size)
+        .radius(size * 0.25)
+        .center()
+        .fill(t.wash(if t.dark { 0.07 } else { 0.055 }))
+        .child(label(&initial, size * 0.42, 600.0, hue))
+}
+
+/// Installed agents (v1 InstalledAgents): version beside
+/// the name, status line, aligned check action + enable
+/// switch, chevron reveals the executable path. Rows are
+/// the live `providers.list` catalog; empty = honest
+/// no-information row, never seeded claims.
+fn installed_section(s: &State, t: Tokens) -> El {
     let st = &s.settings;
-    let mut installed = Vec::new();
-    for (i, name) in AGENTS.iter().enumerate() {
-        let note = if i == st.default_provider {
-            "Installed · default agent"
+    if s.catalog.is_empty() {
+        return section(
+            "Installed agents",
+            vec![setting_row(
+                "No agent information available",
+                "Check the connection to this machine.",
+                el().size(0.0, 0.0),
+                t,
+            )],
+            t,
+        );
+    }
+    let mut rows = Vec::new();
+    for provider in &s.catalog {
+        let kind = provider.kind.clone();
+        let enabled = st
+            .disabled_providers
+            .as_ref()
+            .map(|disabled| !disabled.contains(&kind));
+        let custom_binary = st
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.pointer(&format!("/providers/{kind}/binary")))
+            .is_some_and(|v| !v.is_null());
+        let checking = st.checking.as_deref() == Some(kind.as_str());
+        let note = st
+            .check_note
+            .as_ref()
+            .filter(|(k, _)| k == &kind)
+            .map(|(_, text)| text.clone());
+        let status = if enabled == Some(false) {
+            "Disabled for new work".to_owned()
+        } else if !provider.available {
+            provider
+                .unavailable_reason
+                .clone()
+                .unwrap_or_else(|| "Not installed".to_owned())
+        } else if checking {
+            "Checking for updates…".to_owned()
+        } else if let Some(note) = note {
+            note
         } else {
-            "Installed"
+            "Available".to_owned()
         };
-        installed.push(setting_row(
-            name,
-            note,
-            button(
-                &format!("agent-check-{i}"),
-                "Check for updates",
+        let expanded = st.expanded_path.as_deref() == Some(kind.as_str());
+        let mut head = row().items_center().gap(8.0);
+        // Chevron slot is fixed so tiles align whether or
+        // not the daemon reported a path (v1 width 24).
+        let mut chevron_slot = el().w(24.0).center();
+        if provider.binary_path.is_some() {
+            let kind2 = kind.clone();
+            chevron_slot = chevron_slot.child(
+                el().key(format!("agent-path-{kind}"))
+                    .role("button")
+                    .label(format!(
+                        "{} {} executable path",
+                        if expanded { "Hide" } else { "Show" },
+                        provider.display_name
+                    ))
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .center()
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State| {
+                        s.settings.expanded_path =
+                            if expanded { None } else { Some(kind2.clone()) };
+                    })
+                    .child(icon(if expanded { &CHEV_D } else { &CHEV_R }, 13.0).color(t.dim(0.62))),
+            );
+        }
+        head = head
+            .child(chevron_slot)
+            .child(agent_tile(&provider.display_name, &kind, 36.0, t));
+        let mut name_row =
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(label(&provider.display_name, 14.0, 500.0, t.text));
+        if let Some(version) = &provider.version {
+            name_row = name_row.child(label(version, 12.0, 400.0, t.dim(0.62)).truncate());
+        }
+        head = head.child(
+            col().grow(1.0).shrink().child(name_row).child(
+                label(&status, 13.0, 400.0, t.dim(0.62))
+                    .font(font(13.0, 400.0).lh(19.0))
+                    .truncate(),
+            ),
+        );
+        // Aligned action slot (28) + switch (32): every row
+        // reserves both, so switches form one column.
+        let mut action_slot = el().w(28.0).center();
+        if enabled != Some(false) && provider.available && kind != "cursor" && !custom_binary {
+            let kind2 = kind.clone();
+            action_slot = action_slot.child(
+                el().key(format!("agent-check-{kind}"))
+                    .role("button")
+                    .label(format!("Check {} for updates", provider.display_name))
+                    .size(28.0, 28.0)
+                    .radius(7.0)
+                    .center()
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State| {
+                        if s.settings.checking.is_none() {
+                            s.settings.checking = Some(kind2.clone());
+                            s.settings.check_note = None;
+                            s.settings.queue_call(Call::CheckHarness(kind2.clone()));
+                        }
+                    })
+                    .child(icon(&REFRESH, 15.0).color(t.dim(0.7))),
+            );
+        }
+        head = head.child(action_slot);
+        if let Some(on) = enabled {
+            let kind2 = kind.clone();
+            head = head.child(switch(
+                &format!("settings-agent-enabled-{kind}"),
+                on.into(),
                 t,
                 move |s: &mut State| {
-                    s.settings.patch("harness_check", AGENTS[i]);
+                    if let Some(disabled) = &mut s.settings.disabled_providers {
+                        if disabled.contains(&kind2) {
+                            disabled.retain(|k| k != &kind2);
+                        } else {
+                            disabled.push(kind2.clone());
+                        }
+                        let value = disabled.join(",");
+                        s.settings.patch("disabled_providers", &value);
+                    }
                 },
-            ),
+            ));
+        } else {
+            head = head.child(el().w(32.0));
+        }
+        let mut row_el = col().pl(8.0).pr(18.0).py(12.0).gap(8.0).child(head);
+        if expanded && let Some(path) = &provider.binary_path {
+            row_el = row_el.child(
+                label(path, 12.0, 400.0, t.dim(0.62))
+                    .ml(76.0)
+                    .font(font(12.0, 400.0).lh(18.0).mono())
+                    .truncate(),
+            );
+        }
+        rows.push(row_el);
+    }
+    section("Installed agents", rows, t)
+}
+
+/// Registry search field (v1 SearchField, width 200).
+fn registry_search(s: &State, t: Tokens) -> El {
+    row()
+        .key("acp-registry-search")
+        .w(200.0)
+        .h(28.0)
+        .items_center()
+        .gap(6.0)
+        .pl(8.0)
+        .radius(8.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+        .child(icon(&SEARCH, 14.0).color(t.dim(0.62)))
+        .child(
+            text_input(&s.settings.registry_query, font(13.5, 400.0))
+                .key("acp-registry-search-input")
+                .label("Search agents")
+                .color(t.text)
+                .placeholder("Search agents".to_owned(), t.dim(0.5))
+                .on_edit(|s: &mut State| &mut s.settings.registry_query)
+                .grow(1.0)
+                .shrink(),
+        )
+}
+
+fn install_action(agent: &RegistryAgent, s: &State, t: Tokens) -> El {
+    let st = &s.settings;
+    if st.added_agents.contains(&agent.id) {
+        return label("Added", 13.0, 400.0, t.dim(0.62));
+    }
+    if !agent.installable {
+        return el().size(0.0, 0.0);
+    }
+    let id = agent.id.clone();
+    let busy = st.installing.as_deref() == Some(agent.id.as_str());
+    primary_btn(
+        &format!("acp-install-{}", agent.id),
+        if busy { "Installing…" } else { "Install" },
+        t,
+        move |s: &mut State| {
+            if s.settings.installing.is_none() {
+                s.settings.install_confirm = Some(id.clone());
+            }
+        },
+    )
+}
+
+fn registry_lines(agent: &RegistryAgent, size: f32, t: Tokens) -> El {
+    let compact = size < 13.0;
+    let mut col_ = col().gap(2.0).shrink();
+    if !agent.description.is_empty() {
+        let desc = if compact && agent.description.chars().count() > 64 {
+            let cut: String = agent.description.chars().take(64).collect();
+            format!("{}…", cut.trim_end())
+        } else {
+            agent.description.clone()
+        };
+        col_ = col_.child(
+            label(&desc, if compact { 12.0 } else { 13.0 }, 400.0, t.dim(0.62))
+                .font(
+                    font(if compact { 12.0 } else { 13.0 }, 400.0).lh(if compact {
+                        16.0
+                    } else {
+                        19.5
+                    }),
+                )
+                .wrap(),
+        );
+    }
+    if let Some(looks) = &agent.looks_like {
+        col_ = col_.child(
+            label(
+                &format!("Not {looks}: only its name is similar. Check who publishes it."),
+                12.0,
+                400.0,
+                hue(0x00B4_5309),
+            )
+            .wrap(),
+        );
+    }
+    if !agent.installable && !agent.unavailable_reason.is_empty() {
+        col_ = col_.child(label(&agent.unavailable_reason, 12.0, 400.0, t.dim(0.45)).wrap());
+    }
+    col_
+}
+
+/// "Agents you can add" (v1 Registry): six popular in a
+/// 3-column card grid, search + Show all switch to the
+/// full list. Catalog is the daemon's `acp.registry.list`;
+/// an older daemon gets v1's update row, a failure its
+/// named line with Try again.
+fn registry_section(s: &State, t: Tokens) -> Vec<El> {
+    let st = &s.settings;
+    let Some(agents) = &st.registry else {
+        if let Some(error) = &st.registry_error {
+            let unsupported = error.to_lowercase().contains("method")
+                || error.to_lowercase().contains("not found")
+                || error.to_lowercase().contains("unknown");
+            if unsupported {
+                return vec![section(
+                    "More agents",
+                    vec![setting_row(
+                        "Update Koko on this machine to add more agents",
+                        "It runs an older Koko that can't install or run them.",
+                        el().size(0.0, 0.0),
+                        t,
+                    )],
+                    t,
+                )];
+            }
+            return vec![section(
+                "Agents you can add",
+                vec![setting_row(
+                    "Couldn't load the agents you can add",
+                    error,
+                    button("acp-registry-retry", "Try again", t, |s: &mut State| {
+                        s.settings.registry_error = None;
+                        s.settings.registry_requested = true;
+                        s.settings.queue_call(Call::Registry);
+                    }),
+                    t,
+                )],
+                t,
+            )];
+        }
+        return vec![section(
+            "Agents you can add",
+            vec![setting_row("Loading agents…", "", el().size(0.0, 0.0), t)],
             t,
+        )];
+    };
+    let query = st.registry_query.text.clone();
+    let searching = !query.trim().is_empty();
+    let ordered: Vec<RegistryAgent> = registry_order(agents, &query)
+        .into_iter()
+        .filter(|a| searching || !st.added_agents.contains(&a.id))
+        .collect();
+    let heading = if searching {
+        format!("Results ({})", ordered.len())
+    } else {
+        format!("Agents you can add ({})", ordered.len())
+    };
+    let confirm = st.install_confirm.as_ref().and_then(|id| {
+        agents.iter().find(|a| &a.id == id).map(|agent| {
+            let id = agent.id.clone();
+            section(
+                "Install agent",
+                vec![setting_row(
+                    &agent.name,
+                    "Installs on this computer. Updates only when you choose.",
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(ghost_btn(
+                            "acp-install-cancel",
+                            "Cancel",
+                            t.dim(0.8),
+                            t,
+                            |s: &mut State| {
+                                s.settings.install_confirm = None;
+                            },
+                        ))
+                        .child(primary_btn(
+                            "acp-install-go",
+                            "Install",
+                            t,
+                            move |s: &mut State| {
+                                s.settings.installing = Some(id.clone());
+                                s.settings.queue_call(Call::Install(id.clone()));
+                            },
+                        )),
+                    t,
+                )],
+                t,
+            )
+        })
+    });
+    if st.registry_all || searching {
+        let mut rows = Vec::new();
+        if ordered.is_empty() {
+            rows.push(setting_row(
+                &if searching {
+                    format!("No agents match “{}”.", query.trim())
+                } else {
+                    "No agents run on this computer yet".to_owned()
+                },
+                "",
+                el().size(0.0, 0.0),
+                t,
+            ));
+        }
+        for agent in &ordered {
+            let mut text_col = col()
+                .grow(1.0)
+                .shrink()
+                .gap(1.0)
+                .child(label(&agent.name, 14.0, 500.0, t.text).truncate());
+            if !agent.publisher.is_empty() {
+                text_col = text_col.child(label(&agent.publisher, 12.0, 400.0, t.dim(0.45)));
+            }
+            text_col = text_col.child(registry_lines(agent, 13.0, t));
+            rows.push(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .px(18.0)
+                    .py(12.0)
+                    .child(agent_tile(&agent.name, &agent.id, 36.0, t))
+                    .child(text_col)
+                    .child(install_action(agent, s, t)),
+            );
+        }
+        if st.registry_all && !searching {
+            rows.push(row().px(8.0).py(6.0).child(ghost_btn(
+                "acp-registry-fewer",
+                "Show popular agents",
+                t.dim(0.8),
+                t,
+                |s: &mut State| s.settings.registry_all = false,
+            )));
+        }
+        let mut out = vec![section_trailing(
+            &heading,
+            Some(registry_search(s, t)),
+            rows,
+            t,
+        )];
+        if let Some(confirm) = confirm {
+            out.push(confirm);
+        }
+        return out;
+    }
+    // Popular grid: heading + search, 3-col cards, footer.
+    let mut out = Vec::new();
+    out.push(
+        row()
+            .h(36.0)
+            .pb(12.0)
+            .items_center()
+            .child(label(&heading, 14.0, 600.0, t.text).pl(2.0).grow(1.0))
+            .child(registry_search(s, t)),
+    );
+    let shown = &ordered[..ordered.len().min(6)];
+    if shown.is_empty() {
+        out.push(
+            col()
+                .radius(13.0)
+                .fill(card_fill(t))
+                .border(1.0, t.wash(0.09))
+                .padding(18.0)
+                .mb(30.0)
+                .child(label(
+                    "No agents run on this computer yet",
+                    14.0,
+                    400.0,
+                    t.dim(0.62),
+                )),
+        );
+    }
+    for chunk in shown.chunks(3) {
+        let mut row_el = row().gap(10.0).pb(10.0);
+        for agent in chunk {
+            let mut card = col()
+                .grow(1.0)
+                .shrink()
+                .radius(13.0)
+                .fill(card_fill(t))
+                .border(1.0, t.wash(0.09))
+                .padding(13.0)
+                .child(
+                    row()
+                        .items_center()
+                        .child(agent_tile(&agent.name, &agent.id, 44.0, t))
+                        .child(el().grow(1.0))
+                        .child(install_action(agent, s, t)),
+                )
+                .child(
+                    label(&agent.name, 14.0, 600.0, t.text)
+                        .pt(10.0)
+                        .font(font(14.0, 600.0).lh(20.0))
+                        .truncate(),
+                );
+            if !agent.publisher.is_empty() {
+                card = card.child(label(&agent.publisher, 12.0, 400.0, t.dim(0.45)).truncate());
+            }
+            card = card.child(
+                col()
+                    .pt(5.0)
+                    .min_h(37.0)
+                    .child(registry_lines(agent, 12.0, t)),
+            );
+            row_el = row_el.child(card);
+        }
+        for _ in chunk.len()..3 {
+            row_el = row_el.child(el().grow(1.0));
+        }
+        out.push(row_el);
+    }
+    let mut footer = row().items_center().pb(30.0);
+    if ordered.len() > 6 {
+        footer = footer.child(ghost_btn(
+            "acp-registry-all",
+            &format!("Show all {} agents", ordered.len()),
+            t.dim(0.8),
+            t,
+            |s: &mut State| s.settings.registry_all = true,
         ));
     }
-    vec![
-        section(
+    out.push(footer);
+    if let Some(confirm) = confirm {
+        out.push(confirm);
+    }
+    out
+}
+
+/// Compaction (v1 CompactionSection): idle choice, then
+/// one aligned row per available agent — auto-compact
+/// threshold select + background switch — token-cost
+/// footer with the "How it works" disclosure.
+fn compaction_section(s: &State, t: Tokens) -> El {
+    let st = &s.settings;
+    const IDLE: [(&str, &str, &str); 3] = [
+        (
+            "when_you_return",
+            "When you return",
+            "When you come back to a long thread after its cache expired, the agent offers to compact it first.",
+        ),
+        (
+            "before_cache_expires",
+            "Before the cache expires",
+            "Threads over 200K tokens are compacted about 2 minutes before their prompt cache expires, while the history is still cached.",
+        ),
+        (
+            "never",
+            "Never",
+            "Long idle threads are left as they are; the next message pays to re-read them.",
+        ),
+    ];
+    const AUTO: [&str; 4] = ["claude-code", "codex", "opencode", "omp"];
+    const BACKGROUND: [&str; 5] = ["claude-code", "codex", "opencode", "pi", "omp"];
+    const CHOICES: [Option<u64>; 9] = [
+        None,
+        Some(100_000),
+        Some(150_000),
+        Some(200_000),
+        Some(300_000),
+        Some(400_000),
+        Some(500_000),
+        Some(750_000),
+        Some(1_000_000),
+    ];
+    let idle_idx = IDLE
+        .iter()
+        .position(|(v, _, _)| *v == st.compaction_idle)
+        .unwrap_or(0);
+    let mut rows = vec![setting_row(
+        "Compact idle threads",
+        IDLE[idle_idx].2,
+        select(
+            "settings-idle-compaction",
+            IDLE[idle_idx].1,
+            t,
+            |s: &mut State| {
+                let cur = IDLE
+                    .iter()
+                    .position(|(v, _, _)| *v == s.settings.compaction_idle)
+                    .unwrap_or(0);
+                let next = IDLE[(cur + 1) % IDLE.len()].0;
+                s.settings.compaction_idle = next.to_owned();
+                s.settings.patch("compaction.idle", next);
+            },
+        ),
+        t,
+    )];
+    let agents: Vec<&crate::daemon::ProviderRow> = s
+        .catalog
+        .iter()
+        .filter(|p| {
+            p.available
+                && (AUTO.contains(&p.kind.as_str()) || BACKGROUND.contains(&p.kind.as_str()))
+        })
+        .collect();
+    if !agents.is_empty() {
+        rows.push(
+            row()
+                .items_center()
+                .px(18.0)
+                .py(10.0)
+                .child(label("Agent", 12.0, 500.0, t.dim(0.62)).grow(1.0))
+                .child(el().w(140.0).center().child(label(
+                    "Auto-compact at",
+                    12.0,
+                    500.0,
+                    t.dim(0.62),
+                )))
+                .child(el().w(116.0).center().child(label(
+                    "Background (Labs)",
+                    12.0,
+                    500.0,
+                    t.dim(0.62),
+                ))),
+        );
+    }
+    for provider in &agents {
+        let kind = provider.kind.clone();
+        let tokens = st
+            .compaction_tokens
+            .iter()
+            .find(|(k, _)| k == &kind)
+            .map(|(_, n)| *n);
+        let limit = if AUTO.contains(&kind.as_str()) {
+            let label_text = tokens.map_or_else(
+                || "Default".to_owned(),
+                |n| {
+                    if n >= 1_000_000 {
+                        "1M".to_owned()
+                    } else {
+                        format!("{}K", n / 1000)
+                    }
+                },
+            );
+            let kind2 = kind.clone();
+            select(
+                &format!("settings-auto-compact-{kind}"),
+                &label_text,
+                t,
+                move |s: &mut State| {
+                    let cur = s
+                        .settings
+                        .compaction_tokens
+                        .iter()
+                        .find(|(k, _)| k == &kind2)
+                        .map(|(_, n)| *n);
+                    let idx = CHOICES.iter().position(|c| *c == cur).unwrap_or(0);
+                    let next = CHOICES[(idx + 1) % CHOICES.len()];
+                    s.settings.compaction_tokens.retain(|(k, _)| k != &kind2);
+                    if let Some(n) = next {
+                        s.settings.compaction_tokens.push((kind2.clone(), n));
+                    }
+                    let value =
+                        next.map_or_else(|| format!("{kind2}="), |n| format!("{kind2}={n}"));
+                    s.settings.patch("compaction.auto_compact_tokens", &value);
+                },
+            )
+        } else {
+            label("Agent default", 13.0, 400.0, t.dim(0.45))
+        };
+        let background = if BACKGROUND.contains(&kind.as_str()) {
+            let on = st.compaction_background.contains(&kind);
+            let kind2 = kind.clone();
+            switch(
+                &format!("settings-background-compaction-{kind}"),
+                on.into(),
+                t,
+                move |s: &mut State| {
+                    if s.settings.compaction_background.contains(&kind2) {
+                        s.settings.compaction_background.retain(|k| k != &kind2);
+                    } else {
+                        s.settings.compaction_background.push(kind2.clone());
+                    }
+                    let value = s.settings.compaction_background.join(",");
+                    s.settings.patch("compaction.background", &value);
+                },
+            )
+        } else {
+            el().size(0.0, 0.0)
+        };
+        rows.push(
+            row()
+                .items_center()
+                .h(46.0)
+                .px(18.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .grow(1.0)
+                        .shrink()
+                        .child(agent_tile(&provider.display_name, &kind, 16.0, t))
+                        .child(label(&provider.display_name, 14.0, 500.0, t.text).truncate()),
+                )
+                .child(el().w(140.0).center().child(limit))
+                .child(el().w(116.0).center().child(background)),
+        );
+    }
+    if !agents.is_empty() {
+        let mut footer = col().gap(8.0).px(18.0).py(12.0).child(
+            row()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    label(
+                        "Background compaction uses extra tokens to summarize while you work. Changes apply when the agent next starts.",
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .font(font(13.0, 400.0).lh(19.0))
+                    .wrap()
+                    .grow(1.0)
+                    .shrink(),
+                )
+                .child(ghost_btn(
+                    "settings-compaction-details",
+                    if st.compaction_details {
+                        "Hide details"
+                    } else {
+                        "How it works"
+                    },
+                    t.dim(0.8),
+                    t,
+                    |s: &mut State| {
+                        s.settings.compaction_details = !s.settings.compaction_details;
+                    },
+                )),
+        );
+        if st.compaction_details {
+            footer = footer.child(
+                label(
+                    "Default uses the agent’s own token limit. Koko discards a prepared copy if the thread changes. Codex and OpenCode 2.3.1 or later write their own summaries. Custom Codex providers and proxies need remote compaction v2.",
+                    13.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .font(font(13.0, 400.0).lh(19.0))
+                .wrap(),
+            );
+        }
+        rows.push(footer);
+        if !st.compaction_background.is_empty() {
+            rows.push(setting_row(
+                "Start preparing at",
+                "Start the background summary at this percentage of the auto-compact limit.",
+                select(
+                    "settings-background-compaction-start",
+                    &format!("{}%", st.compaction_start),
+                    t,
+                    |s: &mut State| {
+                        const STARTS: [u64; 8] = [50, 60, 70, 75, 80, 85, 90, 95];
+                        let idx = STARTS
+                            .iter()
+                            .position(|n| *n == s.settings.compaction_start)
+                            .unwrap_or(3);
+                        let next = STARTS[(idx + 1) % STARTS.len()];
+                        s.settings.compaction_start = next;
+                        s.settings
+                            .patch("compaction.background_start_percent", &next.to_string());
+                    },
+                ),
+                t,
+            ));
+        }
+    }
+    section("Compaction", rows, t)
+}
+
+fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
+    let st = &s.settings;
+    match st.agent_page {
+        // Models: OMP profiles (image/audio support owed).
+        1 => vec![section(
+            "OMP profiles",
+            vec![setting_row(
+                "Default profile",
+                "For new chats.",
+                select(
+                    "settings-omp-profile",
+                    "Use environment",
+                    t,
+                    |s: &mut State| {
+                        s.settings.patch("omp_profile", "default");
+                    },
+                ),
+                t,
+            )],
+            t,
+        )],
+        // Behavior: delegation + compaction + questions.
+        2 => vec![
+            section(
+                "Delegation",
+                vec![setting_row(
+                    "Active agents per thread",
+                    "At this limit, the thread waits for an agent to finish before delegating again.",
+                    select(
+                        "settings-max-agents",
+                        &format!("{} agents", st.max_active_children),
+                        t,
+                        |s: &mut State| {
+                            s.settings.max_active_children =
+                                s.settings.max_active_children % 16 + 1;
+                            let n = s.settings.max_active_children;
+                            s.settings.patch("max_active_children", &n.to_string());
+                        },
+                    ),
+                    t,
+                )],
+                t,
+            ),
+            compaction_section(s, t),
+            section(
+                "Questions",
+                vec![switch_row(
+                    "Let agents answer for you after a deadline",
+                    "An agent may set a default and a wait. Koko shows the countdown and picks the default when it ends. Off, questions wait for you.",
+                    "ask_deadlines",
+                    st,
+                    t,
+                )],
+                t,
+            ),
+        ],
+        // Coordinator defaults are not ported yet; say so
+        // rather than painting controls that do nothing.
+        3 => vec![section(
+            "Coordinator",
+            vec![setting_row(
+                "Coordinator defaults",
+                "Not ported yet. Coordinator settings still live in Koko v1.",
+                el().size(0.0, 0.0),
+                t,
+            )],
+            t,
+        )],
+        // Updates: the pre-redesign section, now its page.
+        4 => vec![section(
             "Updates",
             vec![
                 switch_row(
@@ -2050,73 +3507,329 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
                 ),
                 setting_row(
                     "kokod",
-                    "parity · linux x86_64",
-                    row()
-                        .items_center()
-                        .gap(14.0)
-                        .child(label("0.3.2", 13.0, 400.0, t.dim(0.62)))
-                        .child(button(
-                            "daemon-check",
-                            "Check for updates",
-                            t,
-                            |s: &mut State| {
-                                s.settings.patch("daemon_check", "run");
-                            },
-                        )),
+                    "Bundled with the app and updated with it.",
+                    label("0.3.2", 13.0, 400.0, t.dim(0.62)),
                     t,
                 ),
             ],
             t,
-        ),
-        section(
-            "OMP profiles",
-            vec![setting_row(
-                "Default profile",
-                "For new chats.",
-                select(
-                    "settings-omp-profile",
-                    "Use environment",
-                    t,
-                    |s: &mut State| {
-                        s.settings.patch("omp_profile", "default");
-                    },
+        )],
+        // Agents (opens here): installed first, then the
+        // registry grid.
+        _ => {
+            let mut out = vec![installed_section(s, t)];
+            out.extend(registry_section(s, t));
+            out
+        }
+    }
+}
+
+/// Paired devices (v1 PairedDevices): pair card with the
+/// page's one primary action, reach strip, your-devices
+/// list with revoke, revoked disclosure, and the
+/// empty/loading/offline states.
+fn devices_pane(s: &State, t: Tokens) -> Vec<El> {
+    let st = &s.settings;
+    let connected = matches!(s.conn, crate::daemon::Conn::Connected);
+    // Reach strip: this machine first, then the rest.
+    let mut machines: Vec<&crate::rest::Machine> =
+        s.rest.machines.iter().filter(|m| m.local).collect();
+    machines.extend(s.rest.machines.iter().filter(|m| !m.local));
+    let names: Vec<String> = if machines.is_empty() {
+        vec!["This computer".to_owned()]
+    } else {
+        machines.iter().map(|m| m.name.clone()).collect()
+    };
+    let mut dots = row().items_center().gap(3.0).px(2.0);
+    for i in 0u8..5 {
+        dots = dots.child(
+            el().size(2.0, 2.0)
+                .radius(1.0)
+                .fill(t.wash(0.18 + f32::from(i) * 0.07)),
+        );
+    }
+    let mut badges = row().items_center().gap(3.0);
+    for machine in machines.iter().take(4) {
+        badges = badges.child(agent_tile(&machine.name, "", 18.0, t));
+    }
+    let mut strip = row()
+        .items_center()
+        .gap(16.0)
+        .px(22.0)
+        .py(13.0)
+        .fill(t.wash(if t.dark { 0.018 } else { 0.012 }))
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .grow(1.0)
+                .shrink()
+                .child(icon(&PHONE, 15.0).color(t.dim(0.62)))
+                .child(dots)
+                .child(badges)
+                .child(
+                    label(
+                        &format!("Reaches {}", reach_text(&names)),
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .truncate()
+                    .shrink(),
                 ),
-                t,
-            )],
-            t,
-        ),
-        section("Installed agents", installed, t),
-        section(
-            "Delegation",
-            vec![setting_row(
-                "Active agents per thread",
-                "How many delegated agents one thread can have working at once. At the limit, the thread waits for one to finish before delegating again.",
-                select(
-                    "settings-max-agents",
-                    &format!("{} agents", st.max_active_children),
-                    t,
-                    |s: &mut State| {
-                        s.settings.max_active_children = s.settings.max_active_children % 16 + 1;
-                        let n = s.settings.max_active_children;
-                        s.settings.patch("max_active_children", &n.to_string());
+        );
+    if let Some(anywhere) = st.exposure_tailscale {
+        strip = strip.child(
+            row()
+                .items_center()
+                .gap(7.0)
+                .child(el().size(7.0, 7.0).radius(4.0).fill(if anywhere {
+                    hue(0x0022_C55E)
+                } else {
+                    hue(0x00D9_7706)
+                }))
+                .child(label(
+                    if anywhere {
+                        "From anywhere, over Tailscale"
+                    } else {
+                        "Only on this network"
                     },
+                    13.0,
+                    400.0,
+                    t.dim(0.62),
+                )),
+        );
+    }
+    let mut pair_rows = vec![
+        row()
+            .items_center()
+            .gap(24.0)
+            .padding(22.0)
+            .child(
+                col()
+                    .gap(6.0)
+                    .grow(1.0)
+                    .shrink()
+                    .child(label("Bring your workspace to your phone", 16.0, 600.0, t.text))
+                    .child(
+                        label(
+                            "Scan a one-time code with the Koko app. You choose what the phone can do, and you can revoke it here at any time.",
+                            14.0,
+                            400.0,
+                            t.dim(0.62),
+                        )
+                        .font(font(14.0, 400.0).lh(21.7))
+                        .wrap()
+                        .w(460.0)
+                        .shrink(),
+                    ),
+            )
+            .child(
+                row()
+                    .key("paired-devices-open")
+                    .role("button")
+                    .label("Pair a device")
+                    .h(32.0)
+                    .items_center()
+                    .gap(6.0)
+                    .px(14.0)
+                    .radius(8.0)
+                    .fill(if connected { t.text } else { t.wash(0.12) })
+                    .hover(t.dim(0.85))
+                    .on_press(|s: &mut State| {
+                        // The pair dialog itself is not ported
+                        // yet; say so under the card instead
+                        // of faking a QR code.
+                        s.settings.pair_note = true;
+                        s.settings.patch("device_pair", "open");
+                    })
+                    .child(icon(&PLUS, 13.0).color(t.content))
+                    .child(label("Pair a device", 13.5, 500.0, t.content)),
+            ),
+        el().h(1.0).fill(t.wash(0.09)),
+        strip,
+    ];
+    if st.pair_note {
+        pair_rows.push(
+            label(
+                "Pairing from Rune isn't ported yet — pair from Koko on this machine, then manage the device here.",
+                13.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .px(22.0)
+            .py(12.0)
+            .wrap(),
+        );
+    }
+    let pair_card = section("Pair a device", pair_rows, t);
+    // Your devices.
+    if !connected && st.devices.is_none() {
+        return vec![
+            pair_card,
+            section(
+                "Your devices",
+                vec![setting_row(
+                    "Not connected",
+                    "Connect to this machine to see and manage the devices paired with it.",
+                    el().size(0.0, 0.0),
+                    t,
+                )],
+                t,
+            ),
+        ];
+    }
+    let devices = st.devices.as_deref().unwrap_or(&[]);
+    let active: Vec<&DeviceRow> = devices.iter().filter(|d| !d.revoked).collect();
+    let revoked: Vec<&DeviceRow> = devices.iter().filter(|d| d.revoked).collect();
+    let mut rows = Vec::new();
+    if active.is_empty() {
+        rows.push(
+            row()
+                .items_center()
+                .gap(12.0)
+                .px(18.0)
+                .py(14.0)
+                .child(
+                    el().size(32.0, 32.0)
+                        .radius(9.0)
+                        .center()
+                        .fill(t.wash(if t.dark { 0.06 } else { 0.05 }))
+                        .child(icon(&PHONE, 16.0).color(t.dim(0.62))),
+                )
+                .child(
+                    col()
+                        .gap(1.0)
+                        .child(label(
+                            if st.devices.is_some() {
+                                "No devices yet"
+                            } else {
+                                "Loading…"
+                            },
+                            14.0,
+                            500.0,
+                            t.text,
+                        ))
+                        .child(if st.devices.is_some() {
+                            label("Devices you pair show up here.", 13.0, 400.0, t.dim(0.62))
+                        } else {
+                            el().size(0.0, 0.0)
+                        }),
                 ),
-                t,
-            )],
+        );
+    }
+    for device in &active {
+        let id = device.id.clone();
+        rows.push(
+            row()
+                .items_center()
+                .gap(12.0)
+                .px(18.0)
+                .py(14.0)
+                .child(
+                    el().size(32.0, 32.0)
+                        .radius(9.0)
+                        .center()
+                        .fill(t.wash(if t.dark { 0.06 } else { 0.05 }))
+                        .child(icon(&PHONE, 16.0).color(t.dim(0.62))),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(1.0)
+                        .child(label(&device.label, 14.0, 500.0, t.text).truncate())
+                        .child(label(&device.caption, 13.0, 400.0, t.dim(0.62)).truncate()),
+                )
+                .child(ghost_btn(
+                    &format!("revoke-{}", device.id),
+                    "Revoke",
+                    t.red,
+                    t,
+                    move |s: &mut State| {
+                        s.settings.queue_call(Call::Revoke(id.clone()));
+                    },
+                )),
+        );
+    }
+    if !revoked.is_empty() {
+        let mut block = col().gap(6.0).px(18.0).py(14.0).child(
+            row()
+                .key("paired-devices-revoked")
+                .role("button")
+                .label(format!("{} revoked", revoked.len()))
+                .items_center()
+                .gap(6.0)
+                .on_press(|s: &mut State| {
+                    s.settings.show_revoked = !s.settings.show_revoked;
+                })
+                .child(
+                    icon(if st.show_revoked { &CHEV_D } else { &CHEV_R }, 12.0).color(t.dim(0.62)),
+                )
+                .child(label(
+                    &format!("{} revoked", revoked.len()),
+                    13.0,
+                    500.0,
+                    t.dim(0.62),
+                )),
+        );
+        if st.show_revoked {
+            let mut list = col().gap(2.0).pl(16.0);
+            for device in &revoked {
+                let role = match device.role.as_str() {
+                    "viewer" => "Viewer",
+                    "agent" => "Agent",
+                    "operator" => "Operator",
+                    "admin" => "Admin",
+                    other => other,
+                };
+                list = list.child(label(
+                    &if role.is_empty() {
+                        device.label.clone()
+                    } else {
+                        format!("{} · {role}", device.label)
+                    },
+                    13.0,
+                    400.0,
+                    t.dim(0.45),
+                ));
+            }
+            block = block.child(list);
+        }
+        rows.push(block);
+    }
+    if let Some(error) = &st.devices_error {
+        rows.push(
+            label(
+                &format!("Couldn't list the paired devices. {error}"),
+                13.0,
+                400.0,
+                t.red,
+            )
+            .px(18.0)
+            .py(14.0)
+            .wrap(),
+        );
+    }
+    let title = if active.is_empty() {
+        "Your devices".to_owned()
+    } else {
+        format!("Your devices · {}", active.len())
+    };
+    let accessory = if active.len() > 1 {
+        Some(ghost_btn(
+            "revoke-all",
+            "Revoke all",
+            t.red,
             t,
-        ),
-        section(
-            "Questions",
-            vec![switch_row(
-                "Let agents answer for you after a deadline",
-                "An agent may set a default and a wait. Koko shows the countdown and picks the default when it ends. Off, questions wait for you.",
-                "ask_deadlines",
-                st,
-                t,
-            )],
-            t,
-        ),
-    ]
+            |s: &mut State| {
+                s.settings.queue_call(Call::RevokeAll);
+            },
+        ))
+    } else {
+        None
+    };
+    vec![pair_card, section_trailing(&title, accessory, rows, t)]
 }
 
 fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
@@ -2422,26 +4135,6 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
                 t,
             ),
         ],
-        "devices" => vec![section(
-            "Paired devices",
-            vec![
-                value_row(
-                    "No paired devices",
-                    "Pair a phone to reach all your machines.",
-                    "",
-                    t,
-                ),
-                setting_row(
-                    "Pair a device",
-                    "Show a QR code for the phone app.",
-                    button("devices-pair", "Pair device", t, |s: &mut State| {
-                        s.settings.patch("device_pair", "open")
-                    }),
-                    t,
-                ),
-            ],
-            t,
-        )],
         "background" => vec![section(
             "Background",
             vec![
@@ -2758,11 +4451,52 @@ fn pane(s: &State, t: Tokens) -> Vec<El> {
         "notifications" => notifications_pane(s, t),
         "keyboard" => keyboard_pane(s, t),
         "agents" => agents_pane(s, t),
+        "devices" => devices_pane(s, t),
         "accounts" => accounts_pane(s, t),
         "machines" => machines_sections(s, t),
         "storage" => storage_pane(s, t),
         id => generic_pane(s, t, id),
     }
+}
+
+/// Agent-providers sub-pages (v1 AGENT_PAGES segmented,
+/// fill): Agents / Models / Behavior / Coordinator /
+/// Updates. Opens on Agents.
+fn agent_pages(s: &State, t: Tokens) -> El {
+    const PAGES: [&str; 5] = ["Agents", "Models", "Behavior", "Coordinator", "Updates"];
+    let mut track = row()
+        .key("agent-page")
+        .h(34.0)
+        .items_center()
+        .padding(3.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.05 }));
+    for (i, name) in PAGES.iter().enumerate() {
+        let on = i == s.settings.agent_page;
+        track = track.child(
+            row()
+                .key(format!("agent-page-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .a11y_selected(on)
+                .h(28.0)
+                .grow(1.0)
+                .center()
+                .radius(7.0)
+                .fill(if on { t.popover } else { Color::TRANSPARENT })
+                .shadow(if on { 1.0 } else { 0.0 }, 3.0, Color::BLACK.alpha(0.10))
+                .hover(t.wash(0.04))
+                .on_press(move |s: &mut State| s.settings.agent_page = i)
+                .child(label(
+                    name,
+                    13.0,
+                    if on { 500.0 } else { 400.0 },
+                    if on { t.text } else { t.dim(0.68) },
+                )),
+        );
+    }
+    track
 }
 
 /// Whole settings page inside the card (nav + content pane).
@@ -2794,10 +4528,20 @@ pub fn view(s: &State, t: Tokens) -> El {
         );
     }
     let mut heading = col()
-        .gap(9.0)
-        .pb(if tab.desc.is_empty() { 34.0 } else { 38.0 })
+        .gap(if tab.id == "agents" { 16.0 } else { 9.0 })
+        .pb(if tab.id == "agents" {
+            20.0
+        } else if tab.desc.is_empty() {
+            34.0
+        } else {
+            38.0
+        })
         .child(title_row);
-    if !tab.desc.is_empty() {
+    if tab.id == "agents" {
+        // v1 agent-page header: title + fill segmented
+        // (Agents opens first), no description line.
+        heading = heading.child(agent_pages(s, t));
+    } else if !tab.desc.is_empty() {
         heading = heading.child(label(tab.desc, 14.0, 400.0, t.dim(0.62)).wrap());
     }
     column = column.child(heading);
@@ -2907,16 +4651,12 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 .items_center()
                 .px(7.0)
                 .radius(10.0)
-                .fill(accent(t).alpha(if t.dark { 0.20 } else { 0.10 }))
+                .fill(accent(t).alpha(if t.dark { 0.16 } else { 0.10 }))
                 .child(label(
                     &format!("1 of {}", st.requests.len()),
                     11.5,
                     600.0,
-                    if t.dark {
-                        hue(0x008C_C1F4)
-                    } else {
-                        hue(0x0001_60BD)
-                    },
+                    accent_fg(t),
                 )),
         );
     }
@@ -2973,15 +4713,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     let mut rows = col().mt(10.0).mx(-8.0).gap(2.0);
     for (i, (name, _kind)) in front.options.iter().enumerate() {
         let highlighted = i == 0;
-        let fg = if highlighted {
-            if t.dark {
-                hue(0x008C_C1F4)
-            } else {
-                hue(0x0001_60BD)
-            }
-        } else {
-            t.text
-        };
+        let fg = if highlighted { accent_fg(t) } else { t.text };
         rows = rows.child(
             row()
                 .key(format!("request-option-{i}"))
@@ -2994,7 +4726,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 .py(7.0)
                 .radius(10.0)
                 .fill(if highlighted {
-                    accent(t).alpha(if t.dark { 0.17 } else { 0.09 })
+                    accent(t).alpha(if t.dark { 0.16 } else { 0.09 })
                 } else {
                     Color::TRANSPARENT
                 })
@@ -3589,5 +5321,81 @@ mod tests {
         assert!(visible.iter().any(|&i| TABS[i].id == "appearance"));
         st.query = TextEdit::new("zzzz");
         assert!(st.visible_tabs().is_empty());
+    }
+    #[test]
+    fn registry_order_popular_first_and_search_covers_all() {
+        let mut st = Settings::default();
+        st.seed_agents();
+        let agents = st.registry.as_ref().unwrap();
+        assert_eq!(agents.len(), 37);
+        let ordered = registry_order(agents, "");
+        assert_eq!(ordered[0].id, "gemini");
+        assert_eq!(ordered[5].id, "opencode");
+        // Search reaches past the popular six.
+        let hits = registry_order(agents, "agent 37");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "agent-37");
+        assert!(registry_order(agents, "zzzz").is_empty());
+    }
+
+    #[test]
+    fn devices_parse_caption_revoke_and_reach_text() {
+        let value = serde_json::json!({"tokens": [
+            {"id": "boot", "label": "bootstrap", "revoked": false},
+            {"id": "t1", "label": "Phone", "role": "operator", "revoked": false,
+             "expires_at": "2027-01-22T00:00:00Z"},
+        ]});
+        let rows = parse_devices(&value, 0);
+        assert_eq!(rows.len(), 1, "bootstrap hidden");
+        assert_eq!(rows[0].caption, "Operator · never used · expires Jan 22");
+        let mut st = Settings {
+            devices: Some(rows),
+            ..Settings::default()
+        };
+        st.apply_call(&Call::Revoke("t1".to_owned()), Ok(serde_json::json!({})));
+        assert!(st.devices.as_ref().unwrap()[0].revoked);
+        assert_eq!(reach_text(&["Studio".to_owned()]), "Studio");
+        assert_eq!(
+            reach_text(&["Studio".to_owned(), "Laptop".to_owned(), "Mini".to_owned()]),
+            "Studio, Laptop and Mini"
+        );
+        assert_eq!(
+            reach_text(&[
+                "A".to_owned(),
+                "B".to_owned(),
+                "C".to_owned(),
+                "D".to_owned()
+            ]),
+            "A and 3 other machines"
+        );
+    }
+
+    #[test]
+    fn compaction_and_disabled_providers_round_trip_doc() {
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({
+            "disabled_providers": ["pi"],
+            "compaction": {"idle": "never",
+                "auto_compact_tokens": {"codex": 200000},
+                "background": ["claude-code"],
+                "background_start_percent": 80},
+        }));
+        assert_eq!(st.disabled_providers, Some(vec!["pi".to_owned()]));
+        assert_eq!(st.compaction_idle, "never");
+        assert_eq!(st.compaction_tokens, vec![("codex".to_owned(), 200_000)]);
+        assert_eq!(st.compaction_background, vec!["claude-code".to_owned()]);
+        assert_eq!(st.compaction_start, 80);
+        st.patch("compaction.auto_compact_tokens", "codex=");
+        st.patch("disabled_providers", "");
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(doc.pointer("/compaction/auto_compact_tokens/codex"), None);
+        assert_eq!(
+            doc.pointer("/compaction/idle"),
+            Some(&serde_json::json!("never"))
+        );
+        assert_eq!(
+            doc.pointer("/disabled_providers"),
+            Some(&serde_json::json!([]))
+        );
     }
 }

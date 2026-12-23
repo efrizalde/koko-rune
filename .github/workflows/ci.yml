@@ -74,6 +74,8 @@ jobs:
           cargo run -- --snap settings-appearance-dark.png --scene settings-appearance-dark --scale 1
           cargo run -- --snap settings-agents.png --scene settings-agents --scale 1
           cargo run -- --snap settings-agents-dark.png --scene settings-agents-dark --scale 1
+          cargo run -- --snap settings-devices.png --scene settings-devices --scale 1
+          cargo run -- --snap settings-devices-dark.png --scene settings-devices-dark --scale 1
           cargo run -- --snap settings-accounts.png --scene settings-accounts --scale 1
           cargo run -- --snap settings-accounts-dark.png --scene settings-accounts-dark --scale 1
           cargo run -- --snap schedules.png --scene schedules --scale 1
@@ -103,12 +105,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Bundled kokod: v1 daemon built from the pinned rev
-      # (b482d8f, v0.3.2). Package `koko`, bin `kokod`
+      # (8e4c057, v0.4.0). Package `koko`, bin `kokod`
       # (crates/koko/src/bin/kokod.rs -> koko_daemon::run).
       - uses: actions/checkout@v4
         with:
           repository: efrizalde/koko
-          ref: b482d8f493096d9081b78b3f6c6bad2edab4e5f8
+          ref: 8e4c057e07a7ae309201960f01e203c30782d128
           path: kokod-src
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "1.100.1", targets: "x86_64-pc-windows-msvc" }

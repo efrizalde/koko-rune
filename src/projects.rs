@@ -342,6 +342,7 @@ pub fn submit_create(s: &mut State) {
         threads: Vec::new(),
         archived: false,
         collapsed: false,
+        settled_open: false,
         group,
         checkout_machines: Some(Vec::new()),
     });
@@ -408,6 +409,7 @@ pub fn submit_sheet(s: &mut State) {
         threads: Vec::new(),
         archived: false,
         collapsed: false,
+        settled_open: false,
         group: true,
         checkout_machines: Some(Vec::new()),
     });
@@ -715,6 +717,7 @@ mod tests {
             threads: Vec::new(),
             archived: false,
             collapsed: false,
+            settled_open: false,
             group: false,
             checkout_machines: Some(Vec::new()),
         });
