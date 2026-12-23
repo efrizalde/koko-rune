@@ -4445,7 +4445,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     let narrow = s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2;
     let mut tab = row()
         .key("composer-modes")
-        .h(35.0)
+        .h(36.0)
         .items_center()
         .gap(2.0)
         // Ref tab left edge is straight (x898 wide /
@@ -4454,10 +4454,11 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         // leftwards without moving its contents.
         .pl(if narrow { 18.0 } else { 30.0 })
         .pr(8.0)
-        .mt(-1.0)
         .corners([0.0, 0.0, 10.0, 10.0])
         .fill(t.composer)
-        .border(1.0, t.wash(0.08))
+        // No top border: the tab hangs off the pill
+        // (refs paint white straight through y758).
+        .border_sides([0.0, 1.0, 1.0, 1.0], t.wash(0.08))
         .child(el().size(13.0, 13.0).radius(6.5).border(1.5, t.dim(0.25)))
         .child(el().w(4.0))
         .child(chip(
@@ -5229,7 +5230,6 @@ fn content(s: &State, t: Tokens) -> El {
             )
             .child(el().grow(1.0))
             .child(settings::requests_view(s, t))
-            .child(el().h(2.0))
             .child(composer(s, t));
         return body;
     }
