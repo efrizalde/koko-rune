@@ -90,6 +90,15 @@
 //! Keyboard entry rides Rune `on_key_preview` at the root:
 //! ⌘K palette, ⌘F find, ⌘G/⇧⌘G step, palette
 //! ↑↓/Enter/Ctrl+Tab, Escape closes (F2 rename still owed).
+//! Palette intent commands are real (docs/palette-commands.md):
+//! split right (second pane, cached inactive transcript),
+//! go-back stack, settle (`threads.update {settle:true}` live,
+//! local seeded), mark unread + attention order (blocked >
+//! failed > unread), copy surface via Rune `Tx::copy_then`,
+//! new space dialog (`spaces.create`/`spaces.list` live,
+//! local seeded) appearing in the rail. v1 source was not on
+//! disk; behaviour recorded from koko-v2's v1-judged core
+//! (attention/org/spaces) + the audit in docs/.
 
 use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 
@@ -426,6 +435,51 @@ pub enum Dialog {
     AddMachine,
     /// Snooze the selected thread (`dialogs/Snooze.tsx`).
     Snooze,
+    /// Name a new space (v1 new-space entry; commit sends
+    /// `spaces.create {name}` live, appends locally seeded).
+    NewSpace,
+}
+
+/// One space (`spaces.list`/`spaces.create` subset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Space {
+    /// Daemon space id (`local-space-N` for seeded creates).
+    pub id: String,
+    /// Display name.
+    pub name: String,
+}
+
+/// A palette-command daemon call queued for the client
+/// (poll drains; offline settles named, never faked).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteCall {
+    /// `threads.update {thread_id, settle: true}`.
+    Settle {
+        /// Thread to settle into Older/Settled.
+        thread_id: String,
+    },
+    /// `spaces.create {name}`.
+    CreateSpace {
+        /// Trimmed space name.
+        name: String,
+    },
+    /// `spaces.list {}` (rail refresh on dialog open).
+    ListSpaces,
+}
+
+/// One back-stack surface (thread + page flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NavEntry {
+    /// Flat selected thread index.
+    pub selected: usize,
+    /// Rest page (Home/Tasks).
+    pub page: Page,
+    /// New-chat surface was showing.
+    pub new_chat: bool,
+    /// Settings was open.
+    pub settings_open: bool,
+    /// Schedules was open.
+    pub schedules_open: bool,
 }
 
 /// R4 rest state, owned by `State`.
@@ -556,6 +610,27 @@ pub struct Rest {
     /// Daemon-shaped intents recorded, in order. No daemon
     /// write is claimed for any of these.
     pub intents: Vec<String>,
+    /// Back stack of opened threads/pages (Go back pops).
+    pub nav_back: Vec<NavEntry>,
+    /// Split panes as flat thread indices; empty = single
+    /// pane, two = split right (active pane is the main
+    /// content/composer, inactive paints its cached turns).
+    pub panes: Vec<usize>,
+    /// Which pane the main content shows (0 left, 1 right).
+    pub active_pane: usize,
+    /// Inactive pane's transcript, swapped on focus.
+    pub split_cache: Vec<crate::transcript::Turn>,
+    /// Spaces for the rail (daemon list/create, local seeded).
+    pub spaces: Vec<Space>,
+    /// Active space id; `None` = all spaces (v1 filter).
+    pub active_space: Option<String>,
+    /// A `spaces.create` is in flight (dialog busy guard).
+    pub space_busy: bool,
+    /// Palette daemon calls queued for the client.
+    pub palette_outbox: Vec<PaletteCall>,
+    /// Toast-equivalent notice pill (copy/settle/space
+    /// outcomes); press dismisses. No toast surface yet.
+    pub notice: Option<String>,
 }
 
 impl Default for Rest {
@@ -635,6 +710,15 @@ impl Default for Rest {
             rename_thread: None,
             rename_input: TextEdit::default(),
             intents: Vec::new(),
+            nav_back: Vec::new(),
+            panes: Vec::new(),
+            active_pane: 0,
+            split_cache: Vec::new(),
+            spaces: Vec::new(),
+            active_space: None,
+            space_busy: false,
+            palette_outbox: Vec::new(),
+            notice: None,
         }
     }
 }
@@ -1926,58 +2010,340 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
     items
 }
 
-fn run_palette(s: &mut State, action: PaletteAction) {
+/// Fold one settled palette daemon call. `Ok` carries the
+/// spaces the call answered (create: the new space, list:
+/// all spaces, settle: none). Errors name themselves in the
+/// dialog (create) or the notice pill; nothing is faked.
+impl Rest {
+    pub fn apply_palette(&mut self, call: &PaletteCall, result: Result<Vec<Space>, String>) {
+        match (call, result) {
+            (PaletteCall::Settle { .. }, Ok(_)) => {
+                self.notice = Some("Thread settled.".to_owned());
+            }
+            (PaletteCall::Settle { .. }, Err(reason)) => {
+                self.notice = Some(format!("Settle failed: {reason}"));
+            }
+            (PaletteCall::CreateSpace { name }, Ok(spaces)) => {
+                self.space_busy = false;
+                let created = spaces.into_iter().next().unwrap_or(Space {
+                    id: format!("space-{}", self.spaces.len() + 1),
+                    name: name.clone(),
+                });
+                self.active_space = Some(created.id.clone());
+                if let Some(existing) = self.spaces.iter_mut().find(|sp| sp.id == created.id) {
+                    *existing = created;
+                } else {
+                    self.spaces.push(created);
+                }
+                if self.dialog == Some(Dialog::NewSpace) {
+                    self.dialog = None;
+                    self.dialog_error = None;
+                }
+                self.notice = Some(format!("Space “{name}” created."));
+            }
+            (PaletteCall::CreateSpace { .. }, Err(reason)) => {
+                self.space_busy = false;
+                self.dialog_error = Some(reason);
+            }
+            (PaletteCall::ListSpaces, Ok(spaces)) => {
+                // The daemon list is the truth; a locally
+                // created seeded space only exists with no
+                // client, so it never meets this fold.
+                self.spaces = spaces;
+                if self
+                    .active_space
+                    .as_ref()
+                    .is_some_and(|id| !self.spaces.iter().any(|sp| &sp.id == id))
+                {
+                    self.active_space = None;
+                }
+            }
+            (PaletteCall::ListSpaces, Err(reason)) => {
+                self.notice = Some(format!("Spaces failed to load: {reason}"));
+            }
+        }
+    }
+}
+
+/// Open the new-space name entry (palette + rail plus).
+/// Live, the rail list refreshes from `spaces.list` first.
+pub(crate) fn open_new_space(s: &mut State) {
+    s.rest.dialog = Some(Dialog::NewSpace);
+    s.rest.dialog_input = TextEdit::default();
+    s.rest.dialog_error = None;
+    if s.client.is_some() {
+        s.rest.palette_outbox.push(PaletteCall::ListSpaces);
+    }
+}
+
+/// Commit the new-space entry: empty name is a no-op with
+/// the error named; live sends `spaces.create` (busy until
+/// its settle), seeded/no-client appends locally and makes
+/// it active, exactly as seeded tasks mutate locally.
+pub(crate) fn commit_new_space(s: &mut State) {
+    if s.rest.space_busy {
+        return;
+    }
+    let name = s.rest.dialog_input.text.trim().to_owned();
+    if name.is_empty() {
+        s.rest.dialog_error = Some("Enter a space name.".to_owned());
+        return;
+    }
+    s.rest.dialog_error = None;
+    if s.client.is_some() {
+        s.rest.space_busy = true;
+        s.rest
+            .palette_outbox
+            .push(PaletteCall::CreateSpace { name });
+        return;
+    }
+    let mut n = s.rest.spaces.len() + 1;
+    while s
+        .rest
+        .spaces
+        .iter()
+        .any(|sp| sp.id == format!("local-space-{n}"))
+    {
+        n += 1;
+    }
+    let space = Space {
+        id: format!("local-space-{n}"),
+        name: name.clone(),
+    };
+    s.rest.active_space = Some(space.id.clone());
+    s.rest.spaces.push(space);
+    s.rest.dialog = None;
+    s.rest.notice = Some(format!("Space “{name}” created."));
+}
+
+/// Go back: pop the back stack to the previous thread/page
+/// (entries naming the current surface are skipped).
+pub(crate) fn go_back(s: &mut State) {
+    while let Some(entry) = s.rest.nav_back.pop() {
+        if entry == s.nav_entry() {
+            continue;
+        }
+        s.selected = entry.selected.min(s.thread_count().saturating_sub(1));
+        s.rest.page = entry.page;
+        s.new_chat = entry.new_chat;
+        s.settings.open = entry.settings_open;
+        s.settings.schedules_open = entry.schedules_open;
+        if s.rest.panes.len() == 2
+            && let Some(pane) = s.rest.panes.get_mut(s.rest.active_pane)
+        {
+            *pane = s.selected;
+        }
+        if !s.new_chat
+            && let Some(th) = s.thread_at_mut(s.selected)
+        {
+            th.unread = false;
+        }
+        s.request_open();
+        return;
+    }
+}
+
+/// Focus the inactive split pane (header press): cached
+/// turns swap into the main content, selection follows.
+pub(crate) fn focus_split(s: &mut State) {
+    if s.rest.panes.len() != 2 {
+        return;
+    }
+    let inactive = 1 - s.rest.active_pane.min(1);
+    let idx = s.rest.panes[inactive];
+    s.record_nav();
+    std::mem::swap(&mut s.transcript, &mut s.rest.split_cache);
+    s.rest.active_pane = inactive;
+    s.selected = idx;
+    s.new_chat = false;
+    s.rest.page = Page::Home;
+    if let Some(th) = s.thread_at_mut(idx) {
+        th.unread = false;
+    }
+    s.request_open();
+}
+
+/// Close the split (inactive pane header X); the active
+/// pane stays as the single content.
+pub(crate) fn close_split(s: &mut State) {
+    s.rest.panes.clear();
+    s.rest.split_cache.clear();
+    s.rest.active_pane = 0;
+}
+
+/// Sidebar mark-all-read (v1 section tool): clears every
+/// unread signal.
+pub(crate) fn mark_all_read(s: &mut State) {
+    for th in s
+        .projects
+        .iter_mut()
+        .flat_map(|p| p.threads.iter_mut())
+        .chain(s.recents.iter_mut())
+    {
+        th.unread = false;
+    }
+}
+
+/// The link/path Copy surface puts on the clipboard: an
+/// open dock file's path wins (v1 "link or path"), else a
+/// `koko://` link naming the surface. The exact v1 link
+/// spelling is not in the recorded sources (leftover in
+/// docs/palette-commands.md); the clipboard write itself
+/// is real Rune `Tx::copy_then`.
+fn surface_copy_text(s: &State) -> String {
+    if s.dock.open {
+        let path = s.dock.surface_path();
+        if !path.is_empty() {
+            return path.to_owned();
+        }
+    }
+    if s.settings.open {
+        return format!("koko://settings/{}", s.settings.tab_label().to_lowercase());
+    }
+    if s.settings.schedules_open {
+        return "koko://schedules".to_owned();
+    }
+    if s.rest.page == Page::Tasks {
+        return "koko://tasks".to_owned();
+    }
+    if s.new_chat {
+        return "koko://new-chat".to_owned();
+    }
+    let id = crate::current_thread_id(s);
+    if !id.is_empty() {
+        return format!("koko://thread/{id}");
+    }
+    format!("koko://thread/{}", crate::selected_title(s))
+}
+
+/// Attention rank (v1 `attention_kind`): blocked/pending
+/// first, then failed, then unread (done). Settled and
+/// running threads never ask.
+fn attention_rank(th: &crate::Thread) -> Option<u8> {
+    if th.settled {
+        return None;
+    }
+    match th.status {
+        Status::Pending => Some(0),
+        Status::Failed => Some(1),
+        Status::Idle | Status::Pinned if th.unread => Some(2),
+        Status::Idle | Status::Pinned | Status::Running => None,
+    }
+}
+
+/// Run one palette command. Returns the clipboard payload
+/// for Copy surface (the caller owns the `Tx` that writes
+/// it); every other command completes here.
+fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
     s.rest.close_palette();
     match action {
         PaletteAction::ResumeSession => {
             // Back to the last open thread (the sidebar row
             // of the same name); no session list yet.
+            s.record_nav();
             s.rest.page = Page::Home;
             s.settings.open = false;
             s.settings.schedules_open = false;
             s.new_chat = false;
             s.request_open();
         }
-        // No split/nav-history/space/clipboard-write model
-        // in the app yet (Rune paste is inbound only): the
-        // commands record their intent, nothing is faked.
-        PaletteAction::SplitRight => s.rest.intent("nav.split-right".to_owned()),
-        PaletteAction::GoBack => s.rest.intent("nav.go-back".to_owned()),
+        PaletteAction::SplitRight => {
+            // Second pane mirrors the open thread until
+            // another is picked into the active pane (v1/v2
+            // split); the inactive pane paints the cached
+            // turns read-only, header press focuses it.
+            if s.rest.panes.len() == 2 {
+                focus_split(s);
+            } else if s.thread_count() > 0 {
+                s.rest.split_cache = s.transcript.clone();
+                s.rest.panes = vec![s.selected, s.selected];
+                s.rest.active_pane = 1;
+                s.rest.page = Page::Home;
+                s.settings.open = false;
+                s.settings.schedules_open = false;
+                s.new_chat = false;
+            }
+        }
+        PaletteAction::GoBack => go_back(s),
         PaletteAction::SettleThread => {
-            s.rest.intent("threads.settle { thread_id }".to_owned());
+            // v1 settle refusals the local model can see:
+            // running/waiting/already settled. Live, the
+            // daemon is the judge (`threads.update
+            // {settle:true}`); the flag paints optimistically
+            // and rolls back on its error settle.
+            let th = s.thread_at(s.selected)?;
+            let (status, settled, id, title) =
+                (th.status, th.settled, th.id.clone(), th.title.clone());
+            let refusal = if settled {
+                Some("Thread is already settled.")
+            } else if status == Status::Running {
+                Some("Thread is running — settle refused.")
+            } else if status == Status::Pending {
+                Some("Thread is waiting on you — settle refused.")
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                s.rest.notice = Some(reason.to_owned());
+                return None;
+            }
+            if let Some(th) = s.thread_at_mut(s.selected) {
+                th.settled = true;
+                th.unread = false;
+            }
+            if s.client.is_some() && !id.is_empty() {
+                s.rest
+                    .palette_outbox
+                    .push(PaletteCall::Settle { thread_id: id });
+            } else {
+                s.rest.notice = Some(format!("“{title}” settled."));
+            }
         }
         PaletteAction::MarkUnread => {
-            s.rest
-                .intent("threads.mark-unread { thread_id }".to_owned());
+            if let Some(th) = s.thread_at_mut(s.selected) {
+                th.unread = true;
+                th.settled = false;
+            }
         }
         PaletteAction::NextAttention => {
-            // Next pending/failed thread after the selection,
-            // wrapping (v1 attention order subset: no unread
-            // model yet).
-            let statuses: Vec<Status> = s
+            // v1 order: blocked > failed > unread, cycling
+            // after the current thread in that list, wrapping
+            // (within a rank, sidebar order — no updated_at
+            // in the local row yet).
+            let mut items: Vec<(u8, usize)> = s
                 .projects
                 .iter()
                 .flat_map(|p| p.threads.iter())
                 .chain(s.recents.iter())
-                .map(|th| th.status)
+                .enumerate()
+                .filter_map(|(i, th)| attention_rank(th).map(|rank| (rank, i)))
                 .collect();
-            let next = (1..=statuses.len())
-                .map(|step| (s.selected + step) % statuses.len().max(1))
-                .find(|&i| matches!(statuses.get(i), Some(Status::Pending | Status::Failed)));
-            if let Some(i) = next {
+            items.sort();
+            if items.is_empty() {
+                s.rest.notice = Some("Nothing needs attention.".to_owned());
+                return None;
+            }
+            let at = items.iter().position(|&(_, i)| i == s.selected);
+            let next = match at {
+                Some(pos) => items[(pos + 1) % items.len()].1,
+                None => items[0].1,
+            };
+            // Selecting clears its unread (v1); a lone
+            // unread current thread cycles to itself.
+            if next == s.selected {
+                if let Some(th) = s.thread_at_mut(next) {
+                    th.unread = false;
+                }
                 s.rest.page = Page::Home;
-                s.settings.open = false;
-                s.settings.schedules_open = false;
-                s.selected = i;
                 s.new_chat = false;
-                s.request_open();
+            } else {
+                s.select_thread(next);
             }
         }
-        PaletteAction::CopySurface => {
-            s.rest.intent("surface.copy-link-or-path".to_owned());
-        }
-        PaletteAction::NewSpace => s.rest.intent("spaces.create".to_owned()),
+        PaletteAction::CopySurface => return Some(surface_copy_text(s)),
+        PaletteAction::NewSpace => open_new_space(s),
         PaletteAction::NewChat => {
+            s.record_nav();
             s.rest.page = Page::Home;
             s.settings.open = false;
             s.settings.schedules_open = false;
@@ -1985,11 +2351,13 @@ fn run_palette(s: &mut State, action: PaletteAction) {
             s.transcript.clear();
         }
         PaletteAction::OpenTasks => {
+            s.record_nav();
             s.rest.page = Page::Tasks;
             s.settings.open = false;
             s.settings.schedules_open = false;
         }
         PaletteAction::NewTask => {
+            s.record_nav();
             s.rest.page = Page::Tasks;
             s.rest.task_quick_open = true;
         }
@@ -2024,21 +2392,21 @@ fn run_palette(s: &mut State, action: PaletteAction) {
         }
         PaletteAction::SnoozeThread => s.rest.dialog = Some(Dialog::Snooze),
         PaletteAction::OpenSettings => {
+            s.record_nav();
             s.settings.open = true;
             s.settings.schedules_open = false;
         }
-        PaletteAction::OpenMachines => open_machines(s),
-        PaletteAction::ReplayWelcome => s.rest.onboard = Some(0),
-        PaletteAction::Thread(idx) => {
-            s.rest.page = Page::Home;
-            s.selected = idx;
-            s.new_chat = false;
-            s.request_open();
+        PaletteAction::OpenMachines => {
+            s.record_nav();
+            open_machines(s);
         }
+        PaletteAction::ReplayWelcome => s.rest.onboard = Some(0),
+        PaletteAction::Thread(idx) => s.select_thread(idx),
         PaletteAction::ArchivedThread(id) => {
             // Viewing an archived thread never un-archives
             // it (v1); it is not in the sidebar lists, so
             // open it by id directly.
+            s.record_nav();
             s.rest.page = Page::Home;
             s.settings.open = false;
             s.settings.schedules_open = false;
@@ -2050,32 +2418,46 @@ fn run_palette(s: &mut State, action: PaletteAction) {
             }
         }
         PaletteAction::Project(pi) => {
-            s.rest.page = Page::Home;
             if let Some(p) = s.projects.get_mut(pi) {
                 p.collapsed = false;
             }
             let first: usize = s.projects[..pi].iter().map(|p| p.threads.len()).sum();
             if s.projects.get(pi).is_some_and(|p| !p.threads.is_empty()) {
-                s.selected = first;
-                s.new_chat = false;
-                s.request_open();
+                s.select_thread(first);
             }
         }
         PaletteAction::Task(i) => {
+            s.record_nav();
             s.rest.page = Page::Tasks;
             s.rest.task_open = Some(i);
         }
     }
+    None
+}
+
+/// Run a palette command with the handler `Tx`: Copy
+/// surface writes the real system clipboard through Rune
+/// (`Tx::copy_then`), outcome named in the notice pill.
+fn run_palette_tx(s: &mut State, action: PaletteAction, tx: &mut rune::Tx) {
+    if let Some(text) = run_palette(s, action) {
+        let shown = text.clone();
+        tx.copy_then(text, move |s: &mut State, result, _| {
+            s.rest.notice = Some(match result {
+                Ok(()) => format!("Copied {shown}"),
+                Err(err) => format!("Copy failed: {err}"),
+            });
+        });
+    }
 }
 
 /// Enter in the palette: run the highlighted row (v1).
-fn run_highlighted(s: &mut State) {
+fn run_highlighted(s: &mut State, tx: &mut rune::Tx) {
     let items = palette_items(s);
     if items.is_empty() {
         return;
     }
     let at = s.rest.palette_highlight.min(items.len() - 1);
-    run_palette(s, items[at].action.clone());
+    run_palette_tx(s, items[at].action.clone(), tx);
 }
 
 /// Root keyboard entry (Rune `on_key_preview`, capture
@@ -2086,7 +2468,7 @@ fn run_highlighted(s: &mut State) {
 /// the machine menu, then palette, then find. Returns
 /// true when consumed. ⌘ is Ctrl off macOS (Rune
 /// `Key::Command`, as v1 `platform/keys.ts`).
-pub fn key(s: &mut State, ev: &KeyEvent) -> bool {
+pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     if ev.is_command('k') && !ev.mods.shift && !ev.mods.alt {
         if s.rest.palette_open {
             s.rest.close_palette();
@@ -2125,6 +2507,28 @@ pub fn key(s: &mut State, ev: &KeyEvent) -> bool {
             local,
         );
         return true;
+    }
+    // Palette command chords (caps in the Suggested rows):
+    // Ctrl+\\ split, Alt+← back, Ctrl+Shift+U unread,
+    // Ctrl+Shift+A next attention, Ctrl+Shift+C copy surface.
+    if !s.rest.palette_open && s.rest.dialog.is_none() {
+        let chord = if ev.key == Key::Left && ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd {
+            Some(PaletteAction::GoBack)
+        } else if ev.is_command('\\') && !ev.mods.shift && !ev.mods.alt {
+            Some(PaletteAction::SplitRight)
+        } else if ev.is_command('u') && ev.mods.shift && !ev.mods.alt {
+            Some(PaletteAction::MarkUnread)
+        } else if ev.is_command('a') && ev.mods.shift && !ev.mods.alt {
+            Some(PaletteAction::NextAttention)
+        } else if ev.is_command('c') && ev.mods.shift && !ev.mods.alt {
+            Some(PaletteAction::CopySurface)
+        } else {
+            None
+        };
+        if let Some(action) = chord {
+            run_palette_tx(s, action, tx);
+            return true;
+        }
     }
     if s.rest.palette_open {
         match &ev.key {
@@ -2382,7 +2786,9 @@ fn palette(s: &State, t: Tokens) -> El {
                 )
                 .hover(t.wash(0.035))
                 .press_fill(t.wash(0.06))
-                .on_press(move |s: &mut State| run_palette(s, action.clone()))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    run_palette_tx(s, action.clone(), tx)
+                })
                 .child(
                     el().size(20.0, 20.0)
                         .center()
@@ -2431,7 +2837,7 @@ fn palette(s: &State, t: Tokens) -> El {
                             t.dim(0.42),
                         )
                         .on_edit(|s: &mut State| &mut s.rest.palette_query)
-                        .on_submit(|s: &mut State, _| run_highlighted(s))
+                        .on_submit(|s: &mut State, tx: &mut rune::Tx| run_highlighted(s, tx))
                         .grow(1.0)
                         .shrink(),
                 ),
@@ -5299,6 +5705,75 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                 t,
             )
         }
+        Some(Dialog::NewSpace) => {
+            // v1 name entry: one field, Create commits
+            // (`spaces.create` live, local seeded); busy
+            // until the daemon settles, error stays inline.
+            let mut body = col().px(16.0).pb(4.0).gap(12.0).child(
+                col()
+                    .gap(6.0)
+                    .child(label("Space name", 12.0, 500.0, t.dim(0.62)))
+                    .child(
+                        row()
+                            .h(38.0)
+                            .items_center()
+                            .px(12.0)
+                            .radius(9.0)
+                            .fill(t.popover_field)
+                            .border(1.0, t.wash(0.08))
+                            .child(
+                                text_input(&s.rest.dialog_input, font(15.0, 400.0))
+                                    .single_line()
+                                    .key("new-space-name")
+                                    .label("Space name")
+                                    .color(t.text)
+                                    .placeholder("e.g. Work", t.dim(0.4))
+                                    .on_edit(|s: &mut State| &mut s.rest.dialog_input)
+                                    .on_submit(|s: &mut State, _| commit_new_space(s))
+                                    .grow(1.0)
+                                    .shrink(),
+                            ),
+                    ),
+            );
+            if let Some(error) = &s.rest.dialog_error {
+                body = body.child(
+                    label(error, 13.0, 400.0, t.red)
+                        .key("new-space-error")
+                        .wrap(),
+                );
+            }
+            dialog_shell(
+                "New space",
+                "Spaces group projects in the rail. Name this one.",
+                body,
+                row()
+                    .gap(8.0)
+                    .child(dialog_button(
+                        "dialog-cancel",
+                        "Cancel",
+                        DialogButton::Secondary,
+                        t,
+                        |s: &mut State| {
+                            if !s.rest.space_busy {
+                                s.rest.dialog = None;
+                                s.rest.dialog_error = None;
+                            }
+                        },
+                    ))
+                    .child(dialog_button(
+                        "dialog-confirm",
+                        if s.rest.space_busy {
+                            "Creating…"
+                        } else {
+                            "Create space"
+                        },
+                        DialogButton::Primary,
+                        t,
+                        commit_new_space,
+                    )),
+                t,
+            )
+        }
         None => el().size(0.0, 0.0),
     }
 }
@@ -5723,7 +6198,8 @@ mod tests {
             },
         };
         let mut s = State::default();
-        assert!(key(&mut s, &cmd('k')), "cmd-K consumed");
+        let mut tx = rune::Tx::default();
+        assert!(key(&mut s, &cmd('k'), &mut tx), "cmd-K consumed");
         assert!(s.rest.palette_open);
         assert_eq!(s.rest.palette_tab, PaletteTab::Active);
         // Ctrl+Tab steps tabs, clamped; Escape closes.
@@ -5734,28 +6210,28 @@ mod tests {
                 ..Mods::default()
             },
         };
-        assert!(key(&mut s, &tab));
+        assert!(key(&mut s, &tab, &mut tx));
         assert_eq!(s.rest.palette_tab, PaletteTab::Archived);
-        assert!(key(&mut s, &tab));
-        assert!(key(&mut s, &tab));
+        assert!(key(&mut s, &tab, &mut tx));
+        assert!(key(&mut s, &tab, &mut tx));
         assert_eq!(s.rest.palette_tab, PaletteTab::All, "clamped");
         let esc = KeyEvent {
             key: Key::Escape,
             mods: Mods::default(),
         };
-        assert!(key(&mut s, &esc));
+        assert!(key(&mut s, &esc, &mut tx));
         assert!(!s.rest.palette_open);
         // Cmd-F seeded (no client) opens the local fold;
         // Escape closes it. Plain typing is never consumed.
-        assert!(key(&mut s, &cmd('f')));
+        assert!(key(&mut s, &cmd('f'), &mut tx));
         assert!(s.rest.find_open);
-        assert!(key(&mut s, &esc));
+        assert!(key(&mut s, &esc, &mut tx));
         assert!(!s.rest.find_open);
         let plain = KeyEvent {
             key: Key::Text("k".to_owned()),
             mods: Mods::default(),
         };
-        assert!(!key(&mut s, &plain));
+        assert!(!key(&mut s, &plain, &mut tx));
     }
     #[test]
     fn machines_live_fold_and_single_flight() {
@@ -5851,16 +6327,207 @@ mod tests {
         run_palette(&mut state, PaletteAction::NextAttention);
         assert_eq!(state.selected, 3);
         assert!(!state.rest.palette_open);
-        // Unwired commands record intent, never fake a run.
+        // Settle is real locally (seeded): flag + notice,
+        // no intent recorded. New space opens its dialog.
         run_palette(&mut state, PaletteAction::SettleThread);
+        assert!(state.thread_at(3).is_some_and(|th| th.settled));
         run_palette(&mut state, PaletteAction::NewSpace);
+        assert_eq!(state.rest.dialog, Some(Dialog::NewSpace));
+        assert!(state.rest.intents.is_empty());
+    }
+
+    #[test]
+    fn palette_split_right_mirrors_then_focus_swaps() {
+        let mut s = State {
+            transcript: vec![crate::transcript::Turn {
+                user: "hi".to_owned(),
+                ..crate::transcript::Turn::default()
+            }],
+            ..State::default()
+        };
+        run_palette(&mut s, PaletteAction::SplitRight);
+        assert_eq!(s.rest.panes, vec![2, 2]);
+        assert_eq!(s.rest.active_pane, 1);
+        assert_eq!(s.rest.split_cache.len(), 1, "inactive pane cached");
+        // Picking another thread loads the active pane.
+        s.select_thread(3);
+        assert_eq!(s.rest.panes, vec![2, 3]);
+        s.transcript.clear(); // pane 3 loaded (no turns)
+        // Header focus swaps back to the cached thread.
+        focus_split(&mut s);
+        assert_eq!(s.selected, 2);
+        assert_eq!(s.rest.active_pane, 0);
+        assert_eq!(s.transcript.len(), 1);
+        assert!(s.rest.split_cache.is_empty());
+        close_split(&mut s);
+        assert!(s.rest.panes.is_empty());
+    }
+
+    #[test]
+    fn palette_go_back_walks_threads_and_pages() {
+        let mut s = State::default();
+        s.select_thread(3);
+        s.select_thread(8);
+        run_palette(&mut s, PaletteAction::OpenTasks);
+        assert_eq!(s.rest.page, Page::Tasks);
+        run_palette(&mut s, PaletteAction::GoBack);
+        assert_eq!(s.rest.page, Page::Home);
+        assert_eq!(s.selected, 8);
+        go_back(&mut s);
+        assert_eq!(s.selected, 3);
+        go_back(&mut s);
+        assert_eq!(s.selected, 2);
+        go_back(&mut s);
+        assert_eq!(s.selected, 2, "empty stack is a no-op");
+    }
+
+    #[test]
+    fn palette_unread_and_next_attention_v1_order() {
+        let mut s = State::default();
+        // Mark unread sets the signal; selecting clears it.
+        run_palette(&mut s, PaletteAction::MarkUnread);
+        assert!(s.thread_at(2).is_some_and(|th| th.unread));
+        s.select_thread(3);
+        s.select_thread(2);
+        assert!(!s.thread_at(2).is_some_and(|th| th.unread));
+        // Order: pending (5) > failed (3) > unread (8),
+        // cycling after current in that list, wrapping.
+        s.projects[1].threads[2].status = Status::Pending; // flat 5
+        s.recents[0].unread = true; // flat 8
+        run_palette(&mut s, PaletteAction::NextAttention);
+        assert_eq!(s.selected, 5, "blocked first");
+        run_palette(&mut s, PaletteAction::NextAttention);
+        assert_eq!(s.selected, 3, "then failed");
+        run_palette(&mut s, PaletteAction::NextAttention);
+        assert_eq!(s.selected, 8, "then unread");
+        assert!(!s.thread_at(8).is_some_and(|th| th.unread), "select reads");
+        run_palette(&mut s, PaletteAction::NextAttention);
+        assert_eq!(s.selected, 5, "wraps");
+        // Mark-all-read clears every signal.
+        s.recents[1].unread = true;
+        mark_all_read(&mut s);
+        assert!(!s.thread_at(9).is_some_and(|th| th.unread));
+    }
+
+    #[test]
+    fn palette_settle_refusals_and_live_outbox_rollback() {
+        let mut s = State::default();
+        s.projects[0].threads[2].status = Status::Pending;
+        run_palette(&mut s, PaletteAction::SettleThread);
+        assert!(!s.thread_at(2).is_some_and(|th| th.settled));
         assert!(
-            state
-                .rest
-                .intents
-                .iter()
-                .any(|i| i.starts_with("threads.settle"))
+            s.rest
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("waiting"))
         );
-        assert!(state.rest.intents.iter().any(|i| i == "spaces.create"));
+        s.projects[0].threads[2].status = Status::Idle;
+        run_palette(&mut s, PaletteAction::SettleThread);
+        assert!(s.thread_at(2).is_some_and(|th| th.settled));
+        run_palette(&mut s, PaletteAction::SettleThread);
+        assert!(
+            s.rest
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("already settled"))
+        );
+        // Live: optimistic flag + queued threads.update,
+        // daemon error rolls it back with the notice named.
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+        s.client = Some(crate::daemon::Handle {
+            events: ev_rx,
+            commands: cmd_tx,
+        });
+        s.projects[1].threads[1].id = "t-live".to_owned(); // flat 4
+        s.select_thread(4);
+        run_palette(&mut s, PaletteAction::SettleThread);
+        assert!(s.thread_at(4).is_some_and(|th| th.settled));
+        assert_eq!(
+            s.rest.palette_outbox,
+            vec![PaletteCall::Settle {
+                thread_id: "t-live".to_owned()
+            }]
+        );
+        s.apply(crate::daemon::Event::Palette {
+            call: Box::new(PaletteCall::Settle {
+                thread_id: "t-live".to_owned(),
+            }),
+            result: Err("refused".to_owned()),
+        });
+        assert!(!s.thread_at(4).is_some_and(|th| th.settled), "rolled back");
+        assert!(
+            s.rest
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Settle failed"))
+        );
+    }
+
+    #[test]
+    fn palette_new_space_dialog_local_and_live() {
+        let mut s = State::default();
+        run_palette(&mut s, PaletteAction::NewSpace);
+        assert_eq!(s.rest.dialog, Some(Dialog::NewSpace));
+        // Empty name: error named, dialog stays, no space.
+        commit_new_space(&mut s);
+        assert!(s.rest.spaces.is_empty());
+        assert!(s.rest.dialog_error.is_some());
+        s.rest.dialog_input = TextEdit::new("  Work  ");
+        commit_new_space(&mut s);
+        assert_eq!(s.rest.spaces.len(), 1);
+        assert_eq!(s.rest.spaces[0].name, "Work");
+        assert_eq!(s.rest.active_space.as_deref(), Some("local-space-1"));
+        assert!(s.rest.dialog.is_none());
+        // Live: commit queues spaces.create busy; the settle
+        // folds the daemon space and closes the dialog.
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+        s.client = Some(crate::daemon::Handle {
+            events: ev_rx,
+            commands: cmd_tx,
+        });
+        open_new_space(&mut s);
+        assert_eq!(s.rest.palette_outbox, vec![PaletteCall::ListSpaces]);
+        s.rest.palette_outbox.clear();
+        s.rest.dialog_input = TextEdit::new("Play");
+        commit_new_space(&mut s);
+        assert!(s.rest.space_busy);
+        commit_new_space(&mut s);
+        assert_eq!(s.rest.palette_outbox.len(), 1, "no twin create");
+        s.rest.apply_palette(
+            &PaletteCall::CreateSpace {
+                name: "Play".to_owned(),
+            },
+            Ok(vec![Space {
+                id: "sp2".to_owned(),
+                name: "Play".to_owned(),
+            }]),
+        );
+        assert!(!s.rest.space_busy && s.rest.dialog.is_none());
+        assert_eq!(s.rest.active_space.as_deref(), Some("sp2"));
+        assert!(s.rest.spaces.iter().any(|sp| sp.id == "sp2"));
+    }
+
+    #[test]
+    fn palette_copy_surface_payload_per_surface() {
+        let mut s = State::default();
+        s.projects[0].threads[2].id = "t-42".to_owned();
+        assert_eq!(
+            run_palette(&mut s, PaletteAction::CopySurface).as_deref(),
+            Some("koko://thread/t-42")
+        );
+        run_palette(&mut s, PaletteAction::OpenTasks);
+        assert_eq!(
+            run_palette(&mut s, PaletteAction::CopySurface).as_deref(),
+            Some("koko://tasks")
+        );
+        s.settings.open = true;
+        assert!(
+            run_palette(&mut s, PaletteAction::CopySurface)
+                .is_some_and(|text| text.starts_with("koko://settings/"))
+        );
+        // No intent is recorded for a real copy.
+        assert!(s.rest.intents.is_empty());
     }
 }

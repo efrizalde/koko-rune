@@ -193,6 +193,7 @@ glyphs! {
     PANEL = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9.5 4v16" stroke="currentColor" stroke-width="1.7"/>"#;
     CHEV_D = r#"<path d="m5.5 9.5 6.5 6.5 6.5-6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SEARCH = r#"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
+    MAIL = r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
     BELL = r#"<path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 3h-15Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M10 21a2.2 2.2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
     LAPTOP = r#"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3 19h18l-1.5-3h-15Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#;
     EDIT = r#"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 8v7M8.5 11.5h7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -235,6 +236,7 @@ enum Status {
     Pinned,
     Failed,
     Pending,
+    Running,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +244,12 @@ struct Thread {
     id: String,
     title: String,
     status: Status,
+    /// Marked unread locally (v1 read-state signal; selecting
+    /// the thread clears it, palette Mark unread sets it).
+    unread: bool,
+    /// Settled into Older/Settled (daemon `older_at`, or the
+    /// palette Settle command before its RPC settles).
+    settled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,6 +288,8 @@ impl From<&SeedThread> for Thread {
             id: String::new(),
             title: seed.title.to_owned(),
             status: seed.status,
+            unread: false,
+            settled: false,
         }
     }
 }
@@ -1088,6 +1098,89 @@ impl State {
         self.projects.iter().map(|p| p.threads.len()).sum::<usize>() + self.recents.len()
     }
 
+    /// Flat thread by sidebar index (projects then recents).
+    fn thread_at(&self, idx: usize) -> Option<&Thread> {
+        self.projects
+            .iter()
+            .flat_map(|p| p.threads.iter())
+            .chain(self.recents.iter())
+            .nth(idx)
+    }
+
+    fn thread_at_mut(&mut self, idx: usize) -> Option<&mut Thread> {
+        self.projects
+            .iter_mut()
+            .flat_map(|p| p.threads.iter_mut())
+            .chain(self.recents.iter_mut())
+            .nth(idx)
+    }
+
+    /// Current surface snapshot for the back stack.
+    fn nav_entry(&self) -> rest::NavEntry {
+        rest::NavEntry {
+            selected: self.selected,
+            page: self.rest.page,
+            new_chat: self.new_chat,
+            settings_open: self.settings.open,
+            schedules_open: self.settings.schedules_open,
+        }
+    }
+
+    /// Record the current surface before leaving it (v1
+    /// go-back: one previous selection, here a stack so
+    /// repeated Alt+← walks back through threads/pages).
+    fn record_nav(&mut self) {
+        let entry = self.nav_entry();
+        if self.rest.nav_back.last() == Some(&entry) {
+            return;
+        }
+        self.rest.nav_back.push(entry);
+        if self.rest.nav_back.len() > 50 {
+            self.rest.nav_back.remove(0);
+        }
+    }
+
+    /// Open a thread by flat index: back-stack entry, unread
+    /// cleared (v1 select), split pane follows/focuses.
+    fn select_thread(&mut self, idx: usize) {
+        if idx >= self.thread_count() {
+            return;
+        }
+        if idx == self.selected
+            && !self.new_chat
+            && self.rest.page == rest::Page::Home
+            && !self.settings.open
+            && !self.settings.schedules_open
+        {
+            if let Some(th) = self.thread_at_mut(idx) {
+                th.unread = false;
+            }
+            return;
+        }
+        self.record_nav();
+        self.rest.page = rest::Page::Home;
+        self.settings.open = false;
+        self.settings.schedules_open = false;
+        self.new_chat = false;
+        // Split: picking the inactive pane's thread focuses
+        // that pane (cached transcript swaps in); picking any
+        // other thread loads it into the active pane.
+        if self.rest.panes.len() == 2 {
+            let inactive = 1 - self.rest.active_pane.min(1);
+            if self.rest.panes[inactive] == idx && idx != self.selected {
+                std::mem::swap(&mut self.transcript, &mut self.rest.split_cache);
+                self.rest.active_pane = inactive;
+            } else if let Some(pane) = self.rest.panes.get_mut(self.rest.active_pane) {
+                *pane = idx;
+            }
+        }
+        self.selected = idx;
+        if let Some(th) = self.thread_at_mut(idx) {
+            th.unread = false;
+        }
+        self.request_open();
+    }
+
     /// Folds one daemon-client event into app state.
     fn apply(&mut self, event: daemon::Event) {
         match event {
@@ -1309,6 +1402,25 @@ impl State {
             daemon::Event::Machines { action, result } => {
                 self.rest.apply_machines(&action, result);
             }
+            daemon::Event::Palette { call, result } => {
+                // A refused settle rolls the optimistic
+                // settled flag back; the notice names it.
+                if result.is_err()
+                    && let rest::PaletteCall::Settle { thread_id } = &*call
+                {
+                    for th in self
+                        .projects
+                        .iter_mut()
+                        .flat_map(|p| p.threads.iter_mut())
+                        .chain(self.recents.iter_mut())
+                    {
+                        if &th.id == thread_id {
+                            th.settled = false;
+                        }
+                    }
+                }
+                self.rest.apply_palette(&call, result);
+            }
             daemon::Event::UploadSettled { key, result } => {
                 if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
                     att.state = match result {
@@ -1345,16 +1457,36 @@ impl State {
     /// Free chats land in Recents; child/archived threads hide.
     fn apply_lists(&mut self, lists: &daemon::Lists) {
         self.last_seq = self.last_seq.max(lists.head_seq);
-        let row = |t: &daemon::ThreadRow| Thread {
-            id: t.id.clone(),
-            title: t.title.clone(),
-            status: if t.failed {
-                Status::Failed
-            } else if t.pinned {
-                Status::Pinned
-            } else {
-                Status::Idle
-            },
+        // Local read/settle signals survive a list refresh
+        // by thread id (unread is a client signal in v1;
+        // settled also folds the daemon's `older_at`).
+        let prior: Vec<(String, bool, bool)> = self
+            .projects
+            .iter()
+            .flat_map(|p| p.threads.iter())
+            .chain(self.recents.iter())
+            .filter(|th| !th.id.is_empty())
+            .map(|th| (th.id.clone(), th.unread, th.settled))
+            .collect();
+        let row = |t: &daemon::ThreadRow| {
+            let kept = prior.iter().find(|(id, _, _)| id == &t.id);
+            Thread {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                status: if t.pending {
+                    Status::Pending
+                } else if t.running {
+                    Status::Running
+                } else if t.failed {
+                    Status::Failed
+                } else if t.pinned {
+                    Status::Pinned
+                } else {
+                    Status::Idle
+                },
+                unread: kept.is_some_and(|(_, unread, _)| *unread),
+                settled: t.settled || kept.is_some_and(|(_, _, settled)| *settled),
+            }
         };
         let visible = |t: &daemon::ThreadRow| !t.child && !t.archived;
         self.projects = lists
@@ -1392,6 +1524,13 @@ impl State {
             self.selected = 0;
         } else if self.selected >= count {
             self.selected = count - 1;
+        }
+        // Split panes naming threads the refresh dropped
+        // close instead of pointing at another row.
+        if self.rest.panes.iter().any(|&pane| pane >= count) {
+            self.rest.panes.clear();
+            self.rest.split_cache.clear();
+            self.rest.active_pane = 0;
         }
         self.request_open();
     }
@@ -1515,7 +1654,12 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .child(label("Koko", 17.0, 700.0, t.text))
                 .child(icon(&CHEV_D, 12.0).color(hue(0x003B_82F6))),
         )
-        .child(chrome_button("tb-back", &ARROW_L, t, hue(0x005B_8DEF)))
+        .child(
+            chrome_button("tb-back", &ARROW_L, t, hue(0x005B_8DEF))
+                .role("button")
+                .label("Go back")
+                .on_press(|s: &mut State| rest::go_back(s)),
+        )
         .child(
             el().key("tb-forward")
                 .size(28.0, 28.0)
@@ -1740,16 +1884,19 @@ fn rail(s: &State, t: Tokens) -> El {
             .child(icon(glyph, 15.0).color(hue(*color)));
         dest = match i {
             0 => dest.on_press(|s: &mut State| {
+                s.record_nav();
                 s.settings.open = false;
                 s.settings.schedules_open = false;
                 s.rest.page = rest::Page::Home;
             }),
             1 => dest.on_press(|s: &mut State| {
+                s.record_nav();
                 s.settings.open = false;
                 s.settings.schedules_open = false;
                 s.rest.page = rest::Page::Tasks;
             }),
             3 => dest.on_press(|s: &mut State| {
+                s.record_nav();
                 s.settings.open = false;
                 s.settings.schedules_open = true;
             }),
@@ -1757,14 +1904,51 @@ fn rail(s: &State, t: Tokens) -> El {
         };
         col_ = col_.child(dest);
     }
+    // Spaces (v1 rail): initial buttons under the
+    // destinations, active filled; plus opens New space.
+    for space in &s.rest.spaces {
+        let active = s.rest.active_space.as_deref() == Some(space.id.as_str());
+        let id = space.id.clone();
+        let initial = space
+            .name
+            .chars()
+            .next()
+            .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
+        col_ = col_.child(
+            el().key(format!("rail-space-{id}"))
+                .role("button")
+                .label(space.name.clone())
+                .a11y_selected(active)
+                .size(36.0, 36.0)
+                .radius(10.0)
+                .center()
+                .fill(if active {
+                    t.wash(0.105)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.037))
+                .on_press(move |s: &mut State| {
+                    s.rest.active_space = if s.rest.active_space.as_deref() == Some(id.as_str()) {
+                        None
+                    } else {
+                        Some(id.clone())
+                    };
+                })
+                .child(label(&initial, 14.0, 600.0, hue(0x005B_8DEF))),
+        );
+    }
     col_.child(el().h(12.0))
         .child(
             el().key("rail-plus")
+                .role("button")
+                .label("New space")
                 .size(36.0, 36.0)
                 .radius(10.0)
                 .center()
                 .fill(t.wash(0.06))
                 .hover(t.wash(0.08))
+                .on_press(|s: &mut State| rest::open_new_space(s))
                 .child(icon(&PLUS, 15.0).color(hue(0x003B_82F6))),
         )
         .child(el().grow(1.0))
@@ -1784,6 +1968,7 @@ fn rail(s: &State, t: Tokens) -> El {
                 })
                 .hover(t.wash(0.037))
                 .on_press(|s: &mut State| {
+                    s.record_nav();
                     s.settings.schedules_open = false;
                     s.settings.open = true;
                 })
@@ -1847,14 +2032,18 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             );
     }
     let selected = idx == s.selected;
+    // v1 glyph priority: pending > working > failed >
+    // unread (envelope, link ink) > pinned; settled dims.
     let trailing = match th.status {
-        Status::Pinned => icon(&PIN, 12.0).color(hue(0x00E5_6B9A)),
-        Status::Failed => icon(&OCTAGON, 13.0).color(t.red),
         Status::Pending => row()
             .items_center()
             .gap(4.0)
             .child(label("Pending", 12.0, 500.0, hue(0x00D9_7A2B)))
             .child(icon(&PIN, 11.0).color(hue(0x00E5_6B9A))),
+        Status::Running => icon(&SPINNER, 13.0).color(t.dim(0.65)),
+        Status::Failed => icon(&OCTAGON, 13.0).color(t.red),
+        Status::Pinned | Status::Idle if th.unread => icon(&MAIL, 13.0).color(hue(0x0052_6D28)),
+        Status::Pinned => icon(&PIN, 12.0).color(hue(0x00E5_6B9A)),
         Status::Idle => el().size(0.0, 0.0),
     };
     row()
@@ -1867,7 +2056,11 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .items_center()
         .gap(4.0)
         .pl(2.0 + depth * 8.0)
-        .pr(if th.status == Status::Idle { 14.0 } else { 8.0 })
+        .pr(if th.status == Status::Idle && !th.unread {
+            14.0
+        } else {
+            8.0
+        })
         .radius(8.0)
         .fill(if selected {
             t.wash(0.037)
@@ -1876,11 +2069,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         })
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
-        .on_press(move |s: &mut State| {
-            s.selected = idx;
-            s.new_chat = false;
-            s.request_open();
-        })
+        .on_press(move |s: &mut State| s.select_thread(idx))
         .child(
             el().size(16.0, 16.0)
                 .center()
@@ -1890,8 +2079,14 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             label(
                 &th.title,
                 14.0,
-                400.0,
-                if selected { t.text } else { t.dim(0.95) },
+                if th.unread { 600.0 } else { 400.0 },
+                if th.settled && !selected {
+                    t.dim(0.52)
+                } else if selected {
+                    t.text
+                } else {
+                    t.dim(0.95)
+                },
             )
             .grow(1.0)
             .shrink()
@@ -2032,6 +2227,7 @@ fn action_row(key: &str, glyph: &'static Icon, name: &str, s: &State, t: Tokens,
         .hover(t.wash(0.037));
     if key == "new-chat" {
         row_ = row_.on_press(|s: &mut State| {
+            s.record_nav();
             s.new_chat = true;
             s.transcript.clear();
             s.picker_open = false;
@@ -2183,6 +2379,20 @@ fn sidebar(s: &State, t: Tokens) -> El {
             .child(label("·", 14.0, 400.0, t.dim(0.58)))
             .child(label(summary, 14.0, 400.0, t.dim(0.7)).truncate());
     }
+    // Active space name follows the section label (v1,
+    // 12px secondary) once a space exists.
+    if let Some(space) = s
+        .rest
+        .active_space
+        .as_ref()
+        .and_then(|id| s.rest.spaces.iter().find(|sp| &sp.id == id))
+    {
+        section = section.child(
+            label(&space.name, 12.0, 400.0, t.dim(0.62))
+                .key("section-space")
+                .truncate(),
+        );
+    }
     let mut section = section.child(el().grow(1.0));
     if ui.view == projects::View::Activity {
         section = section.child(press_button(
@@ -2191,13 +2401,20 @@ fn sidebar(s: &State, t: Tokens) -> El {
             t,
             hue(0x00E5_6B9A),
             |s: &mut State| {
+                s.record_nav();
                 s.new_chat = true;
                 s.transcript.clear();
             },
         ));
     }
     let section = section
-        .child(icon_button("mark-all-read", &CHECKS, t, hue(0x0022_9E6B)))
+        .child(press_button(
+            "mark-all-read",
+            &CHECKS,
+            t,
+            hue(0x0022_9E6B),
+            |s: &mut State| rest::mark_all_read(s),
+        ))
         .child(
             press_button("filter", &FILTER, t, hue(0x003B_82F6), |s: &mut State| {
                 s.projects_ui.menu = if s.projects_ui.menu == projects::Menu::Filter {
@@ -2635,7 +2852,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             ),
     );
     // Narrow (dock open): v1's footer tab keeps only the icons.
-    let narrow = s.dock.open || s.rest.terminal_open;
+    let narrow = s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2;
     let mut tab = row()
         .key("composer-modes")
         .h(35.0)
@@ -3253,6 +3470,126 @@ fn content(s: &State, t: Tokens) -> El {
     }
 }
 
+/// Inactive split pane (Split right): header press focuses
+/// it into the main content, X closes the split. Body paints
+/// the pane's cached turns read-only; the composer stays
+/// with the active pane, as the single transcript model
+/// allows (docs/palette-commands.md).
+fn split_pane(s: &State, t: Tokens) -> El {
+    let inactive = 1 - s.rest.active_pane.min(1);
+    let idx = s.rest.panes.get(inactive).copied().unwrap_or(s.selected);
+    let title = s
+        .thread_at(idx)
+        .map_or_else(|| "Thread".to_owned(), |th| th.title.clone());
+    let header = row()
+        .key("split-header")
+        .h(46.0)
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .pl(14.0)
+        .pr(8.0)
+        .border_sides([0.0, 0.0, 0.6, 0.0], t.card_edge)
+        .child(
+            row()
+                .key("split-focus")
+                .role("button")
+                .label(title.clone())
+                .grow(1.0)
+                .h_full()
+                .items_center()
+                .gap(6.0)
+                .hover(t.wash(0.037))
+                .on_press(|s: &mut State| rest::focus_split(s))
+                .child(icon(&MARK, 12.0).color(CLAUDE))
+                .child(
+                    label(&title, 14.0, 500.0, t.text)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                ),
+        )
+        .child(
+            el().key("split-close")
+                .role("button")
+                .label("Close split pane")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.wash(0.05))
+                .on_press(|s: &mut State| rest::close_split(s))
+                .child(icon(&X, 13.0).color(t.dim(0.65))),
+        );
+    let mut body = col().key("split-body").w_full().px(18.0).py(14.0).gap(14.0);
+    if s.rest.split_cache.is_empty() {
+        body = body.child(label(&title, 15.0, 600.0, t.text).wrap()).child(
+            label(
+                "No messages loaded in this pane yet. Press its header to open it.",
+                13.5,
+                400.0,
+                t.dim(0.62),
+            )
+            .wrap(),
+        );
+    }
+    for (i, turn) in s.rest.split_cache.iter().enumerate() {
+        if !turn.user.is_empty() {
+            body = body.child(
+                col()
+                    .key(format!("split-turn-user-{i}"))
+                    .gap(3.0)
+                    .child(label("You", 11.5, 600.0, t.dim(0.5)))
+                    .child(label(&turn.user, 14.0, 400.0, t.text).wrap()),
+            );
+        }
+        if !turn.assistant.is_empty() {
+            body = body.child(
+                label(&turn.assistant, 14.0, 400.0, t.dim(0.95))
+                    .key(format!("split-turn-{i}"))
+                    .wrap(),
+            );
+        }
+    }
+    col()
+        .key("split-pane")
+        .w(380.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.content)
+        .border_sides([0.0, 0.0, 0.0, 0.6], t.card_edge)
+        .child(header)
+        .child(body.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+}
+
+/// Notice pill (toast equivalent): copy/settle/space
+/// outcomes, press dismisses.
+fn notice_pill(s: &State, t: Tokens) -> Option<El> {
+    let notice = s.rest.notice.as_ref()?;
+    Some(
+        row()
+            .key("notice-row")
+            .w_full()
+            .center()
+            .absolute(0.0, 54.0)
+            .child(
+                row()
+                    .key("notice")
+                    .role("button")
+                    .label(notice.clone())
+                    .h(36.0)
+                    .px(16.0)
+                    .items_center()
+                    .radius(18.0)
+                    .fill(t.composer)
+                    .border(1.0, t.wash(0.10))
+                    .shadow(2.0, 12.0, Color::BLACK.alpha(0.08))
+                    .hover(t.wash(0.04))
+                    .on_press(|s: &mut State| s.rest.notice = None)
+                    .child(label(notice, 13.5, 400.0, t.dim(0.9)).truncate()),
+            ),
+    )
+}
+
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = Tokens::of(s.mode);
     let mut card = row()
@@ -3269,6 +3606,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         card = card.child(rest::tasks_view(s, t));
     } else {
         card = card.child(sidebar(s, t)).child(content(s, t));
+        if s.rest.panes.len() == 2 {
+            card = card.child(split_pane(s, t));
+        }
         if s.rest.terminal_open {
             card = card.child(rest::terminal_view(s, t));
         } else if s.dock.open {
@@ -3281,7 +3621,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(t.frame)
-        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, _| rest::key(s, ev))
+        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| rest::key(s, ev, tx))
         .child(titlebar(s, t))
         .child(row().grow(1.0).w_full().child(rail(s, t)).child(card));
     if s.picker_open {
@@ -3295,6 +3635,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     }
     if let Some(overlay) = rest::overlay(s, t) {
         root = root.child(overlay);
+    }
+    if let Some(notice) = notice_pill(s, t) {
+        root = root.child(notice);
     }
     root
 }
@@ -3536,6 +3879,56 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    // Palette-command calls queued by settle/space dialog.
+    // Offline mutations settle named (never faked applied);
+    // a dropped list refresh is silent (next open re-reads).
+    if !s.rest.palette_outbox.is_empty() {
+        let outbox = std::mem::take(&mut s.rest.palette_outbox);
+        for call in outbox {
+            if s.conn != daemon::Conn::Connected {
+                if !matches!(call, rest::PaletteCall::ListSpaces) {
+                    // Roll the optimistic settle back too.
+                    if let rest::PaletteCall::Settle { thread_id } = &call {
+                        for th in s
+                            .projects
+                            .iter_mut()
+                            .flat_map(|p| p.threads.iter_mut())
+                            .chain(s.recents.iter_mut())
+                        {
+                            if &th.id == thread_id {
+                                th.settled = false;
+                            }
+                        }
+                    }
+                    s.rest.apply_palette(
+                        &call,
+                        Err("Not connected to kokod — change not sent.".to_owned()),
+                    );
+                    changed = true;
+                }
+                continue;
+            }
+            let sent = s.client.as_ref().is_some_and(|client| {
+                client
+                    .commands
+                    .send(daemon::Command::Palette(Box::new(call.clone())))
+                    .is_ok()
+            });
+            if !sent {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                if !matches!(call, rest::PaletteCall::ListSpaces) {
+                    s.rest.apply_palette(
+                        &call,
+                        Err("Daemon client stopped — change not sent.".to_owned()),
+                    );
+                }
+                changed = true;
+            }
+        }
+    }
     if s.pending_catalog_refresh {
         s.pending_catalog_refresh = false;
         if let Some(client) = &s.client
@@ -3627,6 +4020,8 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             id: String::new(),
             title: (*title).to_owned(),
             status: *status,
+            unread: false,
+            settled: false,
         })
         .collect();
 }
@@ -4492,6 +4887,9 @@ mod tests {
                     title: "Live thread".to_owned(),
                     pinned: true,
                     failed: false,
+                    pending: false,
+                    running: false,
+                    settled: false,
                     archived: false,
                     child: false,
                 },
@@ -4501,6 +4899,9 @@ mod tests {
                     title: "Free chat".to_owned(),
                     pinned: false,
                     failed: true,
+                    pending: false,
+                    running: false,
+                    settled: false,
                     archived: false,
                     child: false,
                 },
@@ -4510,6 +4911,9 @@ mod tests {
                     title: "Hidden child".to_owned(),
                     pinned: false,
                     failed: false,
+                    pending: false,
+                    running: false,
+                    settled: false,
                     archived: false,
                     child: true,
                 },

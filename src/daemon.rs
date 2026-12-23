@@ -35,7 +35,7 @@ use crate::dock_rpc::{
     parse_issues, parse_notes, parse_pulls, parse_search, parse_tree, parse_turns, publish_prompt,
 };
 use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
-use crate::rest::{Task, TaskCall, TaskStatus, relative_when, split_criteria};
+use crate::rest::{PaletteCall, Space, Task, TaskCall, TaskStatus, relative_when, split_criteria};
 use crate::search_rpc::{SearchData, SearchFetch, parse_archived, parse_find};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
@@ -109,6 +109,12 @@ pub struct ThreadRow {
     pub pinned: bool,
     /// Last turn failed (red octagon glyph).
     pub failed: bool,
+    /// Waiting on the user (`awaiting-approval`).
+    pub pending: bool,
+    /// A turn is running.
+    pub running: bool,
+    /// Settled into Older (`older_at` present).
+    pub settled: bool,
     /// Archived threads hide from the list.
     pub archived: bool,
     /// Subagent/delegated child: hidden from top-level lists.
@@ -396,6 +402,15 @@ pub enum Event {
         /// Parsed status/code, or the daemon's error line.
         result: Result<MachineOutcome, String>,
     },
+    /// A palette-command call settled; `call` echoes the
+    /// request. `Ok` carries answered spaces (create: the
+    /// new space, list: all, settle: none).
+    Palette {
+        /// The call that settled.
+        call: Box<PaletteCall>,
+        /// Answered spaces, or the daemon's error line.
+        result: Result<Vec<Space>, String>,
+    },
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -457,6 +472,8 @@ pub enum Command {
     Tasks(Box<TaskCall>),
     /// Run one machines/network call (`crate::machines_rpc`).
     Machines(Box<MachineAction>),
+    /// Run one palette-command call (settle / spaces).
+    Palette(Box<PaletteCall>),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -836,6 +853,65 @@ fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
+/// The RPC a palette call becomes (v1 shapes).
+fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
+    match call {
+        PaletteCall::Settle { thread_id } => (
+            "threads.update",
+            json!({ "thread_id": thread_id, "settle": true }),
+        ),
+        PaletteCall::CreateSpace { name } => ("spaces.create", json!({ "name": name })),
+        PaletteCall::ListSpaces => ("spaces.list", json!({})),
+    }
+}
+
+/// One space row; blank id/name names no space.
+fn parse_space(value: &Value) -> Option<Space> {
+    let id = str_field(value, "id").trim();
+    let name = str_field(value, "name").trim();
+    if id.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(Space {
+        id: id.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
+/// Palette result fold: settle answers no spaces, create
+/// answers the space (bare or wrapped), list answers
+/// `{spaces: [...]}` sorted by daemon position when given.
+fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<Vec<Space>, String> {
+    match call {
+        PaletteCall::Settle { .. } => Ok(Vec::new()),
+        PaletteCall::CreateSpace { .. } => {
+            let space = parse_space(value)
+                .or_else(|| value.get("space").and_then(parse_space))
+                .ok_or_else(|| "spaces.create answered without a space".to_owned())?;
+            Ok(vec![space])
+        }
+        PaletteCall::ListSpaces => {
+            let rows = value
+                .get("spaces")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "spaces.list answered without spaces".to_owned())?;
+            let mut spaces: Vec<(i64, Space)> = rows
+                .iter()
+                .filter_map(|row| {
+                    parse_space(row).map(|space| {
+                        (
+                            row.get("position").and_then(Value::as_i64).unwrap_or(0),
+                            space,
+                        )
+                    })
+                })
+                .collect();
+            spaces.sort_by_key(|(position, _)| *position);
+            Ok(spaces.into_iter().map(|(_, space)| space).collect())
+        }
+    }
+}
+
 /// Decodes `projects.list` + `threads.list` results, skipping
 /// rows that do not carry the fields the sidebar paints.
 fn parse_lists(projects: &Value, threads: &Value) -> Lists {
@@ -864,6 +940,9 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                     title: str_field(row, "title").to_owned(),
                     pinned: row.get("pinned").and_then(Value::as_bool).unwrap_or(false),
                     failed: str_field(row, "status").trim() == "failed",
+                    pending: str_field(row, "status").trim() == "awaiting-approval",
+                    running: str_field(row, "status").trim() == "running",
+                    settled: !str_field(row, "older_at").trim().is_empty(),
                     archived: str_field(row, "status").trim() == "archived",
                     child: row.get("subagent").is_some_and(|v| !v.is_null())
                         || row.get("delegation").is_some_and(|v| !v.is_null()),
@@ -1246,6 +1325,10 @@ struct Client<'a> {
     /// its settle is posted as a connection-lost error instead
     /// of leaving the page/dialog busy forever.
     machines_in_flight: Option<MachineAction>,
+    /// A palette-command call is out; session end settles
+    /// it connection-lost (settle rolls back, space dialog
+    /// unbusies with the error named).
+    palette_in_flight: Option<PaletteCall>,
     next_id: i64,
     events: &'a Sender<Event>,
     commands: &'a Receiver<Command>,
@@ -1740,9 +1823,34 @@ impl Client<'_> {
                 Ok(())
             }
             Command::Tasks(call) => self.run_tasks(*call),
+            Command::Palette(call) => self.run_palette(*call),
             // Handled in poll_command; never queued.
             Command::Reconnect | Command::OpenThread(_) => Ok(()),
         }
+    }
+
+    /// Runs one palette-command call, settling into
+    /// [`Event::Palette`]: settle is `threads.update
+    /// {thread_id, settle: true}` (v1 org effect), space
+    /// create/list are `spaces.create {name}` /
+    /// `spaces.list {}`. RPC errors settle named; transport
+    /// loss ends the session and `session` posts the
+    /// connection-lost settle via `palette_in_flight`.
+    fn run_palette(&mut self, call: PaletteCall) -> Result<(), End> {
+        let (method, params) = palette_call_rpc(&call);
+        self.palette_in_flight = Some(call.clone());
+        let answered = self.call_rpc(method, params);
+        self.palette_in_flight = None;
+        let result = answered?.and_then(|value| parse_palette_result(&call, &value));
+        if result.is_ok() && matches!(call, PaletteCall::Settle { .. }) {
+            // The settled thread's `older_at` lands with the
+            // next list refresh.
+            self.lists_dirty = true;
+        }
+        self.post(Event::Palette {
+            call: Box::new(call),
+            result,
+        })
     }
 
     /// Runs one terminal request, settling into
@@ -2392,6 +2500,7 @@ fn session(
         search_in_flight: None,
         term_in_flight: None,
         machines_in_flight: None,
+        palette_in_flight: None,
         next_id: 1,
         events,
         commands,
@@ -2456,6 +2565,16 @@ fn session(
                     "connection lost while updating machines \u{2014} change may not have applied"
                         .to_owned(),
                 ),
+            },
+        );
+    }
+    if let Some(call) = client.palette_in_flight.take() {
+        let _ = emit(
+            events,
+            waker,
+            Event::Palette {
+                call: Box::new(call),
+                result: Err("connection lost \u{2014} the change may not have applied".to_owned()),
             },
         );
     }
@@ -4666,6 +4785,124 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("machine is busy"), "{err}");
         assert!(run(&handle, MachineAction::Refresh).is_ok());
+        drop(handle);
+        server.join().unwrap();
+    }
+
+    /// Palette commands over a real socket: settle is
+    /// `threads.update {settle:true}`, space create/list
+    /// round-trip, an RPC error settles named.
+    #[test]
+    fn palette_session_against_fake_daemon() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            loop {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    return;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let params = &req["params"];
+                let result = match req["method"].as_str().unwrap() {
+                    "daemon.info" => json!({"protocol_version": 1, "hostname": "fake"}),
+                    "projects.list" => json!({"projects": []}),
+                    "threads.list" => json!({"threads": [], "head_seq": 0}),
+                    "events.subscribe" => json!({"subscription_id": "s1", "head_seq": 0}),
+                    "providers.list" => json!({"providers": []}),
+                    "settings.get" => json!({}),
+                    "schedules.list" => json!({"schedules": []}),
+                    "tasks.items.list" => json!({"tasks": []}),
+                    "network.status" => json!({"enabled": false, "members": [
+                        {"machine_id": "m-self", "name": "fake", "is_self": true,
+                         "status": "online"}]}),
+                    "threads.update" => {
+                        assert_eq!(params, &json!({"thread_id": "t1", "settle": true}));
+                        json!({"id": "t1", "older_at": "2026-12-23T00:00:00Z"})
+                    }
+                    "spaces.create" => {
+                        assert_eq!(params, &json!({"name": "Work"}));
+                        json!({"id": "sp1", "name": "Work", "position": 1})
+                    }
+                    "spaces.list" => {
+                        assert_eq!(params, &json!({}));
+                        json!({"spaces": [
+                            {"id": "sp1", "name": "Work", "position": 1},
+                            {"id": "sp0", "name": "Default", "position": 0,
+                             "is_default": true}]})
+                    }
+                    other => {
+                        assert_eq!(other, "<known method>", "unexpected method");
+                        json!(null)
+                    }
+                };
+                let frame = json!({"id": id, "result": result}).to_string();
+                ws.send(Message::Text(frame.into())).unwrap();
+            }
+        });
+        let waker: rune::Waker = Arc::new(|| {});
+        let handle = start_at(
+            waker,
+            Some(Endpoint {
+                ws_url: format!("ws://{addr}/ws"),
+                token: "test".into(),
+            }),
+        );
+        let next = |handle: &Handle| {
+            handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+        };
+        loop {
+            if matches!(next(&handle), Event::Machines { .. }) {
+                break;
+            }
+        }
+        let run = |handle: &Handle, call: PaletteCall| {
+            handle
+                .commands
+                .send(Command::Palette(Box::new(call)))
+                .unwrap();
+            loop {
+                match next(handle) {
+                    Event::Palette { result, .. } => return result,
+                    // Settle marks lists dirty; its refresh may
+                    // land before the next palette settle.
+                    Event::Lists(_) => {}
+                    other => unreachable!("expected palette settle, got {other:?}"),
+                }
+            }
+        };
+        assert!(
+            run(
+                &handle,
+                PaletteCall::Settle {
+                    thread_id: "t1".into()
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let created = run(
+            &handle,
+            PaletteCall::CreateSpace {
+                name: "Work".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(created[0].id, "sp1");
+        let listed = run(&handle, PaletteCall::ListSpaces).unwrap();
+        assert_eq!(
+            listed.iter().map(|sp| sp.id.as_str()).collect::<Vec<_>>(),
+            ["sp0", "sp1"],
+            "position order"
+        );
         drop(handle);
         server.join().unwrap();
     }
