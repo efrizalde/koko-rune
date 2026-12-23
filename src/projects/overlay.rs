@@ -26,24 +26,21 @@ static ACTIVITY: Icon = glyph(
 );
 pub static FOLDERS: Icon = glyph(
     "folders",
-    r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="#FE9D5B" stroke-width="2.1" stroke-linejoin="round"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#FE9D5B" stroke-width="1.4" stroke-linejoin="round"/>"##,
+    r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##,
 );
-/// v1 folder mark is filled, not outline (b482d8f refs:
-/// yellow front, orange back tab, thin dark outline).
-/// Front paints `currentColor` so callers pick the pack
-/// yellow (`Tokens::pack(0x00FE_C844)`).
+/// v1 folder mark is a muted outline (8e4c057 refs).
 pub static FOLDER_FILLED: Icon = glyph(
     "folder-filled",
-    r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="#fea467"/><path d="M3 10.5h18V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#41375a" stroke-width="0.9" stroke-linejoin="round"/>"##,
+    r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M3 10.5h18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##,
 );
 pub static FOLDERS_FILLED: Icon = glyph(
     "folders-filled",
-    r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="#fea467"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="#fea467"/><path d="M3 12h14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#41375a" stroke-width="0.9" stroke-linejoin="round"/>"##,
+    r##"<path d="M8 5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M3 9a2 2 0 0 1 2-2h4l2 2.5h4a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9"/> stroke-linejoin="round"/>"##,
 );
 
 static FOLDER_PLUS: Icon = glyph(
     "folder-plus",
-    r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="currentColor" stroke="#FE9D5B" stroke-width="1.4" stroke-linejoin="round"/><path d="M12 11v5M9.5 13.5h5" stroke="#fff" stroke-width="2.1" stroke-linecap="round"/>"##,
+    r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 11v5M9.5 13.5h5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
 
 fn menu_panel(key: &str, w: f32, t: Tokens) -> El {

@@ -27,25 +27,25 @@ static COPY: Icon = glyph(
 );
 static PIN_DIAG: Icon = glyph(
     "pin-diag",
-    r#"<path d="M15.5 2.5 21.5 8.5l-2.8 1.2-4.6 4.6-3.4.4-.4-3.4 4.6-4.6Z" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m10.3 14.7-5.8 5.8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#,
+    r#"<path d="M15.5 2.5 21.5 8.5l-2.8 1.2-4.6 4.6-3.4.4-.4-3.4 4.6-4.6Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m10.3 14.7-5.8 5.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+static BRANCH_Y: Icon = glyph(
+    "branch-y",
+    r#"<circle cx="6" cy="5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="18" cy="5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6 7.6c0 4 6 3.4 6 7.4v4M18 7.6c0 4-6 3.4-6 7.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+static EDIT_SQ: Icon = glyph(
+    "edit-sq",
+    r#"<path d="M12 20h9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#,
 );
 static FORK: Icon = glyph(
     "fork",
     r#"<circle cx="6" cy="5" r="3" fill="currentColor"/><circle cx="18" cy="5" r="3" fill="currentColor"/><circle cx="12" cy="19" r="3" fill="currentColor"/><path d="M6 7.6v2.9a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7.6M12 12.5v3.9" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
-);
-static RETRY: Icon = glyph(
-    "retry",
-    r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4.4h-4.4" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 // Last-turn-only regenerate (rich-bottom footer 4 carries a
 // sixth icon; earlier footers carry five).
 static REGEN: Icon = glyph(
     "regen",
     r#"<path d="M20.5 12a8.5 8.5 0 0 1-14.9 5.7M3.5 12a8.5 8.5 0 0 1 14.9-5.7M18.6 2.8v3.9h-3.9M5.4 21.2v-3.9h3.9" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
-);
-static BOOKMARK: Icon = glyph(
-    "bookmark",
-    r#"<path d="M5 3.5h14V21l-7-4.6L5 21Z" fill="currentColor" fill-opacity="0.45" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
 static WRENCH: Icon = glyph(
     "wrench",
@@ -57,7 +57,19 @@ static WRAP_ICON: Icon = glyph(
 );
 static FILE_ICON: Icon = glyph(
     "file",
-    r##"<path d="M6 3h8l4 4v14H6Z" fill="#FFF5EC" fill-opacity="0.9" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M14 3v4h4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##,
+    r##"<path d="M6 3h8l4 4v14H6Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M14 3v4h4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"##,
+);
+static EXTERNAL: Icon = glyph(
+    "external",
+    r#"<path d="M14 4h6v6M20 4l-9 9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M19 13.5V19a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 4 19V7A1.5 1.5 0 0 1 5.5 5.5H11" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+);
+static DOTS_H: Icon = glyph(
+    "dots-h",
+    r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#,
+);
+static UNDO_ARROW: Icon = glyph(
+    "undo-arrow",
+    r#"<path d="M9 14 4 9l5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
 static TERM: Icon = glyph(
     "term",
@@ -923,20 +935,21 @@ enum FooterKind {
 }
 
 fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
+    // 8e4c057 refs: footer glyphs are muted ink, 32px pitch.
     let mut row = row()
         .key(key.to_owned())
         .h(20.0)
         .pt(2.0)
         .items_center()
-        .gap(18.0)
-        .child(icon(&RETRY, 13.0).color(t.pack(0x0070_B8F3)));
+        .gap(19.0)
+        .child(icon(&BRANCH_Y, 13.0).color(t.dim(0.58)));
     if kind == FooterKind::Last {
-        row = row.child(icon(&REGEN, 13.0).color(t.pack(0x0070_B8F3)));
+        row = row.child(icon(&REGEN, 13.0).color(t.dim(0.58)));
     }
-    row.child(icon(&COPY, 13.0).color(t.pack(0x0070_B8F3)))
-        .child(icon(&FORK, 13.0).color(t.pack(0x007F_D7A0)))
-        .child(icon(&BOOKMARK, 13.0).color(t.pack(0x00FC_A3C1)))
-        .child(icon(&PIN_DIAG, 13.0).color(t.pack(0x00FC_7E92)))
+    row.child(icon(&COPY, 13.0).color(t.dim(0.58)))
+        .child(icon(&FORK, 13.0).color(t.dim(0.58)))
+        .child(icon(&EDIT_SQ, 13.0).color(t.dim(0.58)))
+        .child(icon(&PIN_DIAG, 13.0).color(t.dim(0.58)))
         .child(label(at, 12.5, 400.0, t.dim(0.58)))
 }
 
@@ -1066,17 +1079,18 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -
 /// Edited-files card (v1 turn diff card): header + one row per
 /// file in the seeded thread diff. `rows` selects a slice for
 /// the scrolled-off previous card in the dock framing.
-/// The palette-ref full column paints full file names
-/// with the diff stats trailing; the dock column truncates.
+/// The full column (rich-bottom/palette refs) paints full
+/// file names with the diff stats trailing; the dock column
+/// truncates. Glyphs are muted ink (8e4c057 refs).
 fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
     let header = rows.start == 0;
     let wide = matches!(slice, Slice::Palette | Slice::Tail);
     // (wide name, dock-truncated name, adds, dels, generated)
     const FILES: [(&str, &str, &str, &str, bool); 4] = [
-        ("src/payments/webhook.rs", "src/pa…", "+42", "−18", false),
-        ("src/payments/retry.rs", "src/pay…", "+87", "−0", false),
-        ("tests/webhook_retry.rs", "tests/w…", "+64", "−6", false),
-        ("Cargo.lock", "", "+12", "−12", true),
+        ("src/payments/webhook.rs", "src/pa…", "+42", "-18", false),
+        ("src/payments/retry.rs", "src/pay…", "+87", "-0", false),
+        ("tests/webhook_retry.rs", "tests/w…", "+64", "-6", false),
+        ("Cargo.lock", "", "+12", "-12", true),
     ];
     let mut card = col()
         .key(if header {
@@ -1086,17 +1100,15 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
         })
         .w_full()
         .radius(12.0)
-        .fill(if slice == Slice::Dock {
-            Color::TRANSPARENT
-        } else {
-            t.wash(0.025)
-        })
+        // Ref card interior is the content surface; only
+        // the hairline border/divider paint.
+        .fill(Color::TRANSPARENT)
         .border(
             1.0,
             if slice == Slice::Dock {
                 Color::TRANSPARENT
             } else {
-                t.wash(0.07)
+                t.wash(0.05)
             },
         );
     if header {
@@ -1121,6 +1133,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                         ),
                 )
                 .child(label("Undo", 13.0, 400.0, t.dim(0.68)))
+                .child(icon(&UNDO_ARROW, 13.0).color(t.dim(0.55)))
                 .child(
                     row()
                         .h(26.0)
@@ -1150,10 +1163,10 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                 },
             )
             .items_center()
-            .gap(8.0)
-            .pl(12.0)
+            .gap(10.0)
+            .pl(16.0)
             .pr(12.0)
-            .child(icon(&crate::CHEV_R, 11.0).color(t.pack(0x0070_B8F3)))
+            .child(icon(&crate::CHEV_R, 11.0).color(t.dim(0.45)))
             .child({
                 // Registry mark + colour at 16px
                 // (00aa03d EditedFiles row).
@@ -1161,8 +1174,18 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                 icon(glyph, 16.0).color(color)
             });
         if wide {
-            // Name + generated pill sit together; stats trail.
-            row_ = row_.child(label(wide_name, 13.5, 400.0, t.text).shrink().truncate());
+            // v1 dims the directory, filename stays ink;
+            // generated pill sits with the name.
+            let (dir, base) = match wide_name.rfind('/') {
+                Some(i) => (&wide_name[..=i], &wide_name[i + 1..]),
+                None => ("", *wide_name),
+            };
+            row_ = row_.child(
+                row()
+                    .shrink()
+                    .child(label(dir, 13.5, 400.0, t.dim(0.55)).truncate())
+                    .child(label(base, 13.5, 400.0, t.text).truncate()),
+            );
             if *generated {
                 row_ = row_.child(
                     row()
@@ -1174,26 +1197,30 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                         .child(label("generated", 11.0, 400.0, t.dim(0.55))),
                 );
             }
+            row_ = row_.child(el().grow(1.0));
         } else if narrow_name.is_empty() {
-            row_ = row_.child(
-                row()
-                    .h(18.0)
-                    .items_center()
-                    .px(7.0)
-                    .radius(9.0)
-                    .fill(t.wash(0.06))
-                    .child(label("generated", 11.0, 400.0, t.dim(0.55))),
-            );
+            row_ = row_
+                .child(
+                    row()
+                        .h(18.0)
+                        .items_center()
+                        .px(7.0)
+                        .radius(9.0)
+                        .fill(t.wash(0.06))
+                        .child(label("generated", 11.0, 400.0, t.dim(0.55))),
+                )
+                .child(el().grow(1.0));
         } else {
-            row_ = row_.child(label(narrow_name, 13.5, 400.0, t.text).w(62.0).truncate());
+            row_ = row_
+                .child(label(narrow_name, 13.5, 400.0, t.text).w(62.0).truncate())
+                .child(el().grow(1.0));
         }
         row_ = row_
             .child(el().grow(1.0))
             .child(label(adds, 12.5, 500.0, t.green))
-            .child(label(dels, 12.5, 500.0, t.red));
-        row_ = row_
-            .child(icon(&FILE_ICON, 13.0).color(t.pack(0x00FC_D065)))
-            .child(icon(&crate::PANEL_R, 14.0).color(t.pack(0x006C_B4EE)));
+            .child(label(dels, 12.5, 500.0, t.red))
+            .child(icon(&EXTERNAL, 13.0).color(t.dim(0.55)))
+            .child(icon(&DOTS_H, 13.0).color(t.dim(0.55)));
         card = card.child(row_);
     }
     card
@@ -1681,7 +1708,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
             column = column
                 .child(el().h(16.0))
                 .child(edited_card(t, 2..4, Slice::Dock))
-                .child(el().h(2.0))
+                .child(el().h(3.0))
                 .child(footer(
                     "9:15 AM",
                     t,
@@ -1698,7 +1725,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
             // Palette ref: previous card rows 1..4 at the
             // top, its footer, then the last turn whole.
             column = column
-                .child(el().h(14.0))
+                .child(el().h(15.0))
                 .child(edited_card(t, 1..4, Slice::Palette))
                 .child(el().h(8.0))
                 .child(footer(

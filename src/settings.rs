@@ -66,11 +66,11 @@ static HALF: Icon = glyph(
 );
 static USERS: Icon = glyph(
     "users",
-    r##"<circle cx="9" cy="8.5" r="3.5" fill="#FF8DB6" stroke="currentColor" stroke-width="2.1"/><path d="M3 20c.6-3.2 3-5 6-5s5.4 1.8 6 5Z" fill="#FF8DB6" fill-opacity="0.7" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M16 5.6a3.5 3.5 0 0 1 0 5.9M17.8 15.4c1.7.7 2.8 2.2 3.2 4.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
+    r##"<circle cx="9" cy="8.5" r="3.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M3 20c.6-3.2 3-5 6-5s5.4 1.8 6 5Z" fill="currentColor" fill-opacity="0.35" fill-opacity="0.7" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M16 5.6a3.5 3.5 0 0 1 0 5.9M17.8 15.4c1.7.7 2.8 2.2 3.2 4.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
 static ROBOT: Icon = glyph(
     "robot",
-    r##"<rect x="4.5" y="8" width="15" height="11" rx="2.5" fill="#FFC740" stroke="currentColor" stroke-width="2.1"/><path d="M12 8V4.5M9 4.5h6" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="9.5" cy="13" r="1.1" fill="currentColor"/><circle cx="14.5" cy="13" r="1.1" fill="currentColor"/><path d="M9.5 16.5h5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
+    r##"<rect x="4.5" y="8" width="15" height="11" rx="2.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1"/><path d="M12 8V4.5M9 4.5h6" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="9.5" cy="13" r="1.1" fill="currentColor"/><circle cx="14.5" cy="13" r="1.1" fill="currentColor"/><path d="M9.5 16.5h5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
 static PLUG: Icon = glyph(
     "plug",
@@ -82,7 +82,7 @@ static PUZZLE: Icon = glyph(
 );
 static BOOK: Icon = glyph(
     "book",
-    r##"<path d="M12 6c-1.8-1.6-4.2-2.2-7.5-2.2v14c3.3 0 5.7.6 7.5 2.2 1.8-1.6 4.2-2.2 7.5-2.2v-14C16.2 3.8 13.8 4.4 12 6Z" fill="#FFF5EC" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 6v13.8" stroke="currentColor" stroke-width="2.1"/>"##,
+    r##"<path d="M12 6c-1.8-1.6-4.2-2.2-7.5-2.2v14c3.3 0 5.7.6 7.5 2.2 1.8-1.6 4.2-2.2 7.5-2.2v-14C16.2 3.8 13.8 4.4 12 6Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 6v13.8" stroke="currentColor" stroke-width="2.1"/>"##,
 );
 static MOUSE: Icon = glyph(
     "mouse",
@@ -2603,16 +2603,10 @@ fn value_row(title: &str, desc: &str, value: &str, t: Tokens) -> El {
     setting_row(title, desc, label(value, 14.0, 400.0, t.dim(0.62)), t)
 }
 
-/// Nav glyph hues: v1's icon-pack glyphs paint in colour
-/// (the ref nav is not monochrome); nearest hue per tab.
-fn tab_hue(id: &str, t: Tokens) -> Color {
-    match id {
-        "appearance" | "notifications" | "projects" => hue(0x00FF_C740),
-        "keyboard" => hue(0x005F_CF8C),
-        "plugins" => hue(0x00FF_8DB6),
-        "tools" => t.dim(0.75),
-        _ => hue(0x004B_A8F5),
-    }
+/// Nav glyph ink: 8e4c057 refs paint the settings nav
+/// glyphs muted, not in icon-pack colour.
+fn tab_hue(_id: &str, t: Tokens) -> Color {
+    t.dim(0.75)
 }
 
 /// Settings nav column (256, panel fill).
@@ -2639,7 +2633,7 @@ fn nav(s: &State, t: Tokens) -> El {
                 .radius(8.0)
                 .hover(t.wash(0.037))
                 .on_press(|s: &mut State| s.settings.open = false)
-                .child(icon(&ARROW_L, 17.0).color(t.pack(0x006C_B4EE)))
+                .child(icon(&ARROW_L, 17.0).color(t.dim(0.75)))
                 .child(label("Back to workspace", 14.0, 400.0, t.text)),
         )
         .child(
@@ -2656,7 +2650,7 @@ fn nav(s: &State, t: Tokens) -> El {
                 .child(
                     el().size(14.0, 14.0)
                         .center()
-                        .child(icon(&SEARCH, 16.0).color(t.pack(0x00FA_CE63))),
+                        .child(icon(&SEARCH, 16.0).color(t.dim(0.62))),
                 )
                 .child(
                     text_input(&st.query, font(14.0, 400.0))
@@ -3626,7 +3620,7 @@ fn installed_section(s: &State, t: Tokens) -> El {
                 },
             ));
         }
-        let mut row_el = col().pl(8.0).pr(18.0).py(12.0).gap(8.0).child(head);
+        let mut row_el = col().pl(8.0).pr(18.0).py(14.0).gap(8.0).child(head);
         if expanded && let Some(path) = &provider.binary_path {
             row_el = row_el.child(
                 label(path, 12.0, 400.0, t.dim(0.62))
@@ -3725,7 +3719,7 @@ fn registry_lines(agent: &RegistryAgent, size: f32, t: Tokens) -> El {
     col_
 }
 
-/// "Agents you can add" (v1 Registry): six popular in a
+/// "More agents" (v1 Registry): six popular in a
 /// 3-column card grid, search + Show all switch to the
 /// full list. Catalog is the daemon's `acp.registry.list`;
 /// an older daemon gets v1's update row, a failure its
@@ -3769,7 +3763,7 @@ fn registry_section(s: &State, t: Tokens) -> Vec<El> {
                 )];
             }
             return vec![section(
-                "Agents you can add",
+                "More agents",
                 vec![setting_row(
                     "Couldn't load the agents you can add",
                     error,
@@ -3784,7 +3778,7 @@ fn registry_section(s: &State, t: Tokens) -> Vec<El> {
             )];
         }
         return vec![section(
-            "Agents you can add",
+            "More agents",
             vec![setting_row("Loading agents…", "", el().size(0.0, 0.0), t)],
             t,
         )];
@@ -3798,7 +3792,7 @@ fn registry_section(s: &State, t: Tokens) -> Vec<El> {
     let heading = if searching {
         format!("Results ({})", ordered.len())
     } else {
-        format!("Agents you can add ({})", ordered.len())
+        "More agents".to_owned()
     };
     let confirm = st.install_confirm.as_ref().and_then(|id| {
         agents.iter().find(|a| &a.id == id).map(|agent| {
@@ -3881,7 +3875,7 @@ fn registry_section(s: &State, t: Tokens) -> Vec<El> {
         }
         let mut out = vec![section_trailing(
             &heading,
-            Some(registry_search(s, t)),
+            (!ordered.is_empty() || searching).then(|| registry_search(s, t)),
             rows,
             t,
         )];
@@ -3892,14 +3886,15 @@ fn registry_section(s: &State, t: Tokens) -> Vec<El> {
     }
     // Popular grid: heading + search, 3-col cards, footer.
     let mut out = Vec::new();
-    out.push(
-        row()
-            .h(36.0)
-            .pb(12.0)
-            .items_center()
-            .child(label(&heading, 14.0, 600.0, t.text).pl(2.0).grow(1.0))
-            .child(registry_search(s, t)),
-    );
+    let mut heading_row = row()
+        .h(36.0)
+        .pb(12.0)
+        .items_center()
+        .child(label(&heading, 14.0, 600.0, t.text).pl(2.0).grow(1.0));
+    if !ordered.is_empty() {
+        heading_row = heading_row.child(registry_search(s, t));
+    }
+    out.push(heading_row);
     let shown = &ordered[..ordered.len().min(6)];
     if shown.is_empty() {
         out.push(
@@ -5232,11 +5227,11 @@ fn agent_pages(s: &State, t: Tokens) -> El {
     const PAGES: [&str; 5] = ["Agents", "Models", "Behavior", "Coordinator", "Updates"];
     let mut track = row()
         .key("agent-page")
-        .h(34.0)
+        .h(28.0)
         .items_center()
-        .padding(3.0)
+        .padding(2.0)
         .gap(2.0)
-        .radius(10.0)
+        .radius(9.0)
         .fill(t.wash(if t.dark { 0.06 } else { 0.05 }));
     for (i, name) in PAGES.iter().enumerate() {
         let on = i == s.settings.agent_page;
@@ -5246,7 +5241,7 @@ fn agent_pages(s: &State, t: Tokens) -> El {
                 .role("button")
                 .label((*name).to_owned())
                 .a11y_selected(on)
-                .h(28.0)
+                .h(24.0)
                 .grow(1.0)
                 .center()
                 .radius(7.0)
