@@ -46,3 +46,9 @@ AA/LCD fringe (shift tests lose). Estimated mean
 1/18 surfaces); full 48-frame re-measure owed at
 merge/report. Not release-ready: unsigned, no
 device test.
+
+Merged with round8 parity-sweep8 (global divider shift
++ header pb10, general 94.95/94.79 alone): combined
+general **95.20/95.05**, appearance 95.55, agents
+95.75, accounts 96.76, projects 94.36/94.14,
+editor 92.57, history 93.26, terminal 94.35.
