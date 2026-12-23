@@ -185,6 +185,11 @@ pub struct ProviderRow {
     pub available: bool,
     /// Why the provider is unavailable, when reported.
     pub unavailable_reason: Option<String>,
+    /// Installed version beside the name (`version`).
+    pub version: Option<String>,
+    /// Executable path behind the row chevron
+    /// (`binary_path`).
+    pub binary_path: Option<String>,
     /// Fallback efforts when the catalog does not vary by model.
     pub supported_efforts: Vec<String>,
     /// Models the installed harness reports.
@@ -445,6 +450,15 @@ pub enum Event {
         /// Answered spaces, or the daemon's error line.
         result: Result<Vec<Space>, String>,
     },
+    /// A settings-pane call settled (registry / paired
+    /// devices / harness check, `crate::settings::Call`);
+    /// `call` echoes the request.
+    SettingsCall {
+        /// The call that settled.
+        call: Box<crate::settings::Call>,
+        /// Raw daemon result, or its error line.
+        result: Result<Value, String>,
+    },
 }
 
 /// UI → client commands, checked between read ticks. Dropping
@@ -511,6 +525,8 @@ pub enum Command {
     AddProject(Box<crate::projects::AddRequest>),
     /// Run one palette-command call (settle / spaces).
     Palette(Box<PaletteCall>),
+    /// Run one settings-pane call (`crate::settings::Call`).
+    SettingsCall(Box<crate::settings::Call>),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -1132,6 +1148,8 @@ fn parse_providers(result: &Value) -> Vec<ProviderRow> {
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     unavailable_reason: opt_str(row, "unavailable_reason"),
+                    version: opt_str(row, "version"),
+                    binary_path: opt_str(row, "binary_path"),
                     supported_efforts: str_list(row, "supported_efforts"),
                     models: row
                         .get("models")
@@ -1985,6 +2003,11 @@ impl Client<'_> {
                 })
             }
             Command::Palette(call) => self.run_palette(*call),
+            Command::SettingsCall(call) => {
+                let (method, params) = call.rpc();
+                let result = self.call_rpc(method, params)?;
+                self.post(Event::SettingsCall { call, result })
+            }
             // Handled in poll_command; never queued.
             Command::Reconnect | Command::OpenThread(_) => Ok(()),
         }

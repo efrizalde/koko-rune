@@ -74,6 +74,8 @@ jobs:
           cargo run -- --snap settings-appearance-dark.png --scene settings-appearance-dark --scale 1
           cargo run -- --snap settings-agents.png --scene settings-agents --scale 1
           cargo run -- --snap settings-agents-dark.png --scene settings-agents-dark --scale 1
+          cargo run -- --snap settings-devices.png --scene settings-devices --scale 1
+          cargo run -- --snap settings-devices-dark.png --scene settings-devices-dark --scale 1
           cargo run -- --snap settings-accounts.png --scene settings-accounts --scale 1
           cargo run -- --snap settings-accounts-dark.png --scene settings-accounts-dark --scale 1
           cargo run -- --snap schedules.png --scene schedules --scale 1
