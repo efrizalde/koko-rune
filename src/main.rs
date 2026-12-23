@@ -1766,10 +1766,15 @@ impl State {
                 }
             }
             daemon::Event::SettingsDoc(doc) => self.settings.apply_doc(doc),
-            daemon::Event::Schedules(rows) => {
+            daemon::Event::Schedules { rows, time_zone } => {
                 // Name the project in each line once lists
-                // know it (listLine: timing · project).
-                self.settings.schedules = rows
+                // know it (listLine: timing · project), then
+                // fold: editor adoption + PastRuns reload on
+                // a changed last_run (settings.rs).
+                if !time_zone.is_empty() {
+                    self.settings.schedules_time_zone = time_zone;
+                }
+                let rows = rows
                     .into_iter()
                     .map(|mut row| {
                         if row.enabled
@@ -1781,6 +1786,7 @@ impl State {
                         row
                     })
                     .collect();
+                self.settings.apply_schedules_list(rows);
             }
             daemon::Event::DaemonSeq { seq } => {
                 self.last_seq = self.last_seq.max(seq);
