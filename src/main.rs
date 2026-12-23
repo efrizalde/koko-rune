@@ -4483,7 +4483,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
 }
 
 /// Seeded transcript scene: full-profile sidebar, fixture
-/// selected, tail framed like the b482d8f rich-bottom ref.
+/// selected, tail framed like the 8e4c057 rich-bottom ref.
 fn seed_transcript(s: &mut State, mode: Mode, slice: transcript::Slice) {
     s.mode = mode;
     seed_alpha(s, SeedProfile::Full);
@@ -4497,6 +4497,12 @@ fn seed_transcript(s: &mut State, mode: Mode, slice: transcript::Slice) {
         transcript::Slice::Top => transcript::seed_top(),
         transcript::Slice::Work | transcript::Slice::Live => transcript::seed_work(),
     };
+    if slice == transcript::Slice::Tail
+        && let Some(last) = s.transcript.last_mut()
+    {
+        // 8e4c057 rich-bottom: thread-diff card on the last turn.
+        last.edited_card = true;
+    }
     s.hover_turn = None;
 }
 
@@ -5558,7 +5564,13 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         assert!(rt.find("transcript-column").is_some());
-        assert!(rt.find("user-3").is_some());
+        // 8e4c057 rich-bottom: previous card tail + footer,
+        // then only the last turn whole with its card.
+        assert!(rt.find("edited-card-prev").is_some());
+        assert!(rt.find("footer-tail-prev").is_some());
+        assert!(rt.find("user-4").is_some());
+        assert!(rt.find("user-3").is_none(), "earlier turns scrolled off");
+        assert!(rt.find("edited-card").is_some());
         assert!(rt.find("user-footer").is_none(), "no hover in ref framing");
         assert!(rt.find("footer-4").is_some());
         assert!(rt.find("composer").is_some(), "attached composer");
