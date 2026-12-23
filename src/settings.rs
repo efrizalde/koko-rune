@@ -3593,13 +3593,13 @@ fn mark_inner(kind: &str, glyph: f32, t: Tokens) -> Option<El> {
         // Hollow frame (62b5248 ref: 4px walls, empty
         // centre), ink flips with theme.
         el().size(glyph, glyph).radius(3.0).fill(t.text).child(
-            el().size(glyph * 0.5, glyph * 0.62)
+            el().size(glyph * 0.44, glyph * 0.56)
                 .fill(if t.dark {
                     hue(0x0030_3030)
                 } else {
-                    Color::WHITE
+                    hue(0x00D8_D8D8)
                 })
-                .absolute(glyph * 0.25, glyph * 0.19),
+                .absolute(glyph * 0.28, glyph * 0.22),
         )
     } else if kind == "omp" {
         // Ref π is magenta-pink, not violet.
@@ -4844,7 +4844,16 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                     .on_press(move |s: &mut State| {
                         s.settings.account_sel = i;
                     })
-                    .child(agent_tile(provider, kinds[i], 32.0, t))
+                    .child(
+                        el().size(32.0, 32.0)
+                            .radius(8.0)
+                            .center()
+                            .fill(t.wash(0.06))
+                            .child(
+                                mark_inner(kinds[i], 18.0, t)
+                                    .unwrap_or_else(|| el().size(18.0, 18.0)),
+                            ),
+                    )
                     .child(
                         col()
                             .gap(1.0)
@@ -4859,7 +4868,15 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
         row()
             .items_center()
             .gap(12.0)
-            .child(agent_tile(provider, kinds[sel], 40.0, t))
+            .child(
+                el().size(40.0, 40.0)
+                    .radius(10.0)
+                    .center()
+                    .fill(t.wash(0.06))
+                    .child(
+                        mark_inner(kinds[sel], 22.0, t).unwrap_or_else(|| el().size(22.0, 22.0)),
+                    ),
+            )
             .child(
                 col()
                     .gap(1.0)
@@ -8829,14 +8846,14 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                                 .radius(8.0)
                                 .fill(t.card)
                                 .border(1.0, t.wash(0.10))
-                                .absolute(-7.0, 2.0),
+                                .absolute(-4.0, 1.0),
                         )
                         .child(
                             el().size(36.0, 36.0)
                                 .radius(8.0)
                                 .fill(t.card)
                                 .border(1.0, t.wash(0.10))
-                                .absolute(7.0, 2.0),
+                                .absolute(4.0, 1.0),
                         )
                         .child(
                             el().size(36.0, 36.0)

@@ -266,11 +266,11 @@ glyphs! {
     ALERT = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 7.5v5.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="16.4" r="1.2" fill="currentColor"/>"#;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
-    SWAP = r#"<path d="M4.5 12h15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><path d="M8 7 3.5 12 8 17M16 7l4.5 5L16 17" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    SWAP = r#"<path d="M5.5 12h13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M9 8 5.5 12 9 16M15 8l3.5 4L15 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SPINNER = r#"<path d="M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
     ARROW_UP = r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    CHAT = r#"<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#;
+    CHAT = r#"<path d="M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H9l-5 4V5a1 1 0 0 1 1-1Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#;
     KEYBOARD = r#"<rect x="2.5" y="6" width="19" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     SHIELD = r#"<path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m9 11.5 2.2 2.2L15.5 9.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_L = r#"<path d="M19.5 12h-15M10 5.5 4.5 12l5.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -2237,7 +2237,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .pr(20.0)
             .child(chrome_button("tb-swap", &SWAP, t, t.pack(0x0065_B1F0)))
             .child(chrome_button("tb-term", &DOTS, t, t.pack(0x00F8_CC60)))
-            .child(chrome_button("tb-split", &PANEL, t, t.dim(0.72)))
+            .child(chrome_button("tb-split", &PANEL_R, t, t.dim(0.72)))
             .child(
                 el().key("tb-dock")
                     .role("button")
@@ -2245,7 +2245,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     .size(30.0, 30.0)
                     .radius(9.0)
                     .center()
-                    .fill(t.pack(0x00D7_E3E8))
+                    .fill(hue(if t.dark { 0x0049_4E3E } else { 0x00C6_D1D5 }))
                     .hover(t.wash(0.08))
                     .on_press(|s: &mut State| s.dock.toggle())
                     .child(icon(&PANEL_R, 18.0).color(hue(if t.dark {

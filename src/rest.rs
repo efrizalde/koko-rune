@@ -1363,7 +1363,7 @@ impl Rest {
                 "Spike: on-device summarization budget",
                 TaskStatus::Inbox,
                 0,
-                "Gamma Experiments",
+                "Gamma Experiments With A Long Project Name",
                 "2w",
             ),
             task(
@@ -3642,7 +3642,6 @@ fn palette(s: &State, t: Tokens) -> El {
         .radius(16.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.055))
-        .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
         .clip_rounded(16.0)
         .child(
             row()
@@ -3699,7 +3698,14 @@ fn palette(s: &State, t: Tokens) -> El {
         // AA mismatch under the scrim costs more Δ8 than
         // the 2/255 bg error; revisit when bg closes.
         .fill(Color::BLACK.alpha(if t.dark { 0.62 } else { 0.61 }))
-        .child(panel)
+        // Shadow on the wrapper: clip_rounded on the panel
+        // itself clips its own shadow (ref band below the
+        // panel is ~11/255 darker than the flat scrim).
+        .child(
+            el().radius(16.0)
+                .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
+                .child(panel),
+        )
         .absolute(0.0, 0.0)
 }
 
