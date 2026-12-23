@@ -1237,6 +1237,14 @@ struct State {
     hover_turn: Option<usize>,
     /// Running-turn checklist expanded (#1590).
     checklist_open: bool,
+    /// Silence-notice Stop sent, awaiting its settle
+    /// (v1 "Stopping…"); cleared on settle/error.
+    stopping: bool,
+    /// Epoch ms stamped by poll while a turn is live, so
+    /// "Working for {elapsed}" ticks once a second.
+    live_epoch_ms: i64,
+    /// Frame-clock ms for the orbit loader phase.
+    orbit_ms: f64,
     /// Message ids the daemon confirmed steered into the
     /// running turn (#1587 `message_steered` events); folded
     /// onto turns by id/text across transcript refetches.
@@ -1344,6 +1352,9 @@ impl Default for State {
             slice: transcript::Slice::Live,
             hover_turn: None,
             checklist_open: false,
+            stopping: false,
+            live_epoch_ms: 0,
+            orbit_ms: 0.0,
             steered_ids: Vec::new(),
             shield_shown: false,
             shield_since: None,
@@ -1707,6 +1718,17 @@ impl State {
                             self.send_error = Some(format!("Model target failed: {reason}"));
                         }
                     }
+                }
+            }
+            daemon::Event::InterruptSettled { thread_id, result } => {
+                // Answered: the header unmounts when the turn
+                // settles; failed: Stop is offered again and
+                // the failure is named, never faked stopped.
+                if let Err(reason) = result
+                    && thread_id == current_thread_id(self)
+                {
+                    self.stopping = false;
+                    self.send_error = Some(format!("Stop failed: {reason}"));
                 }
             }
             daemon::Event::PermissionSettled { thread_id, result } => {
@@ -6239,6 +6261,32 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else if s.shield_since.is_some() || s.shield_shown {
         s.shield_since = None;
         s.shield_shown = false;
+        changed = true;
+    }
+    // Live turn header: orbit phase + elapsed/silence tick
+    // while the latest turn works (v1 loader second); the
+    // Stop guard clears once no turn is live.
+    let thread_run = if s
+        .thread_at(s.selected)
+        .is_some_and(|th| th.status == Status::Running)
+    {
+        transcript::ThreadRun::Running
+    } else {
+        transcript::ThreadRun::Settled
+    };
+    let live_turn = !s.transcript.is_empty()
+        && transcript::turn_is_live(&s.transcript, s.transcript.len() - 1, thread_run);
+    if live_turn {
+        s.orbit_ms = now * 1000.0;
+        s.live_epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+            });
+        changed = true;
+        tx.request_poll();
+    } else if s.stopping {
+        s.stopping = false;
         changed = true;
     }
     let spinning = matches!(s.conn, daemon::Conn::Connecting)
