@@ -168,6 +168,19 @@ above. v1 `Terminal.tsx`/`keys.ts`/`history.ts` at
   closed, screen unfocused, same geometry): snap Δ8 vs
   b482d8f refs not re-measured this lane.
 
+## Parity (feat/terminal-parity-062)
+
+Against `parity/r5/reference-62b5248/` (v1 62b5248):
+header label 13/500 on the ref ink span, screen text
+x759 at ~0.70 ink alpha, header hairline at y92 wash
+0.04, pane card edge top/right/bottom only (left is the
+content pane's divider column). Whole-frame Δ8 light/dark
+92.91/92.75 -> 93.25/93.13 (mean 92.83 -> 93.19), local
+CPU painter, snaps `parity/terminal{,-dark}.png`
+refreshed; pane eye-checked v1-like vs ref, remaining
+whole-frame delta is mostly transcript wrap/sidebar
+glyphs outside the pane.
+
 ## Owed / leftovers
 
 - Copy/find/latest/explain/fix/select-all surfaces:

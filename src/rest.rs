@@ -5545,22 +5545,29 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
     // Ctrl+Shift+H (terminal_command), not a header icon.
     // The session tab strip only paints with >1 session.
     let alive = term.active_session().is_some_and(|s| s.info.alive);
+    // Header ink (62b5248 ref): glyph x749-760, label
+    // x768-819 at 13/500 (dock tab size), close x830-836;
+    // trailing +/panel glyphs already land on the ref.
     let header = row()
         .key("terminal-header")
         .h(44.0)
         .items_center()
         .gap(7.0)
-        .pl(15.0)
+        .pl(14.0)
         .pr(10.0)
         .child(icon(&TERM, 15.0).color(t.dim(0.78)))
-        .child(label(
-            "Terminal",
-            13.5,
-            500.0,
-            if alive { t.text } else { t.dim(0.65) },
-        ))
+        .child(
+            label(
+                "Terminal",
+                13.0,
+                500.0,
+                if alive { t.text } else { t.dim(0.65) },
+            )
+            .ml(-2.0),
+        )
         .child(
             el().key("terminal-close-session")
+                .ml(-3.0)
                 .role("button")
                 .label("Close terminal session")
                 .size(20.0, 20.0)
@@ -5598,9 +5605,10 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 }
             },
         ));
-    // v1 screen (r5 ref): first line cap y113 under the
-    // 44 header, mono pitch 21, text x760 (24 from pane
-    // edge), one ink tone for prompt and output alike.
+    // v1 screen (62b5248 ref): first line cap y113, mono
+    // pitch 21, text ink x759 (25 from pane edge), one
+    // ink tone for prompt and output alike at ~0.70 alpha
+    // (ref ink core ~92 light / ~181 dark, not near-black).
     let mono = font(12.0, 400.0).mono().lh(21.0).tracking(-0.3);
     // v1 screen is the keyboard host (`tabIndex={0}`,
     // role textbox): click focuses it, keys preview here
@@ -5617,9 +5625,9 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         })
         .grow(1.0)
         .min_h(0.0)
-        .pl(26.0)
+        .pl(25.0)
         .pr(12.0)
-        .pt(17.0);
+        .pt(15.0);
     if let Some(error) = &term.error {
         screen = screen.child(
             label(error, 12.0, 400.0, t.red)
@@ -5640,7 +5648,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         Some(session) => {
             for (i, line) in session.lines.iter().enumerate() {
                 screen = screen.child(
-                    label(line, 12.0, 400.0, t.dim(0.88))
+                    label(line, 12.0, 400.0, t.dim(0.70))
                         .key(format!("terminal-line-{i}"))
                         .font(mono)
                         .truncate(),
@@ -5648,7 +5656,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             }
             if !session.partial.is_empty() {
                 screen = screen.child(
-                    label(&session.partial, 12.0, 400.0, t.dim(0.88))
+                    label(&session.partial, 12.0, 400.0, t.dim(0.70))
                         .key("terminal-partial")
                         .font(mono)
                         .truncate(),
@@ -5677,6 +5685,12 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             );
         }
     }
+    // Pane edges (62b5248 ref): card edge on top/right/
+    // bottom (216 light / 39 dark), left is the single
+    // soft divider column the content pane already paints
+    // at x733 — no second border column inside. Header
+    // hairline sits at y92 (233/30, wash ~0.04), 2px under
+    // the 44 header; screen pt above compensates.
     let mut pane = col()
         .key("dock-terminal")
         .w(538.0)
@@ -5684,10 +5698,10 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .min_h(0.0)
         .fill(t.content)
         .corners([0.0, 12.0, 12.0, 0.0])
-        .border_sides([0.0, 0.0, 0.0, 0.6], t.dim(0.08))
+        .border_sides([0.6, 0.6, 0.6, 0.0], t.dim(0.10))
         .clip_rounded(12.0)
         .child(header)
-        .child(el().h(1.0).fill(t.wash(0.07)));
+        .child(el().h(1.0).mt(2.0).fill(t.wash(0.04)));
     if term.sessions.len() > 1 {
         pane = pane.child(strip);
     }
