@@ -1763,15 +1763,17 @@ impl Features {
 
     /// Folds one settled call. Errors land named on their
     /// surface; a dismissed aside's late answer is dropped.
-    /// Returns a notice line when one should paint (migrate,
-    /// pull-follow). `prefs` (incl. master) gates followed
-    /// notices (per-event switches + master setting, v1).
+    /// Returns an announcement when one should paint
+    /// (migrate, pull-follow). `prefs` (incl. master) gates
+    /// followed notices (per-event switches + master
+    /// setting, v1); pull-follow announcements also carry
+    /// the OS-notification fields (src/notify.rs).
     pub fn apply(
         &mut self,
         call: &Call,
         result: Result<Value, String>,
         prefs: &NotifyPrefs,
-    ) -> Option<String> {
+    ) -> Option<crate::notify::Announce> {
         match (call, result) {
             (Call::Aside { card, .. }, Ok(value)) => {
                 if let Some(aside) = self.asides.iter_mut().find(|a| a.id == *card) {
@@ -1885,10 +1887,12 @@ impl Features {
                 // Archive refusal is named, never buried: the
                 // new thread runs either way (v1).
                 match value.get("archive_error").and_then(Value::as_str) {
-                    Some(reason) => Some(format!(
+                    Some(reason) => Some(crate::notify::Announce::plain(format!(
                         "Migrated. The original thread was not archived: {reason}"
+                    ))),
+                    None => Some(crate::notify::Announce::plain(
+                        "Migrated to the new project.".to_owned(),
                     )),
-                    None => Some("Migrated to the new project.".to_owned()),
                 }
             }
             (Call::Migrate { .. }, Err(reason)) => {

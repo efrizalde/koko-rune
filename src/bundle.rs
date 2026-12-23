@@ -59,6 +59,14 @@ pub const KOKOD_PIN: &str = "62b52489c48d3662eae1000b52d964bf8acfbd4e";
 /// set `KOKOD_BUNDLE_PATH` (see `build.rs`).
 static PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kokod.payload"));
 
+/// Whether this is a shipped payload build (embedded
+/// kokod), as opposed to a dev build. Shipped builds own
+/// the `koko://` handler and the notification identity;
+/// dev builds take suffixed identities and steal neither.
+pub fn shipped() -> bool {
+    !PAYLOAD.is_empty()
+}
+
 const HEALTH_WAIT: Duration = Duration::from_secs(30);
 const PROBE_WAIT: Duration = Duration::from_secs(2);
 
