@@ -2738,7 +2738,7 @@ fn segmented(
                     } else {
                         // Inactive segment ink: ref core
                         // ~113 light at dim 0.62's ~98.
-                        t.dim(0.52)
+                        t.dim(if t.dark { 0.54 } else { 0.52 })
                     },
                 )),
         );
@@ -2772,13 +2772,16 @@ fn search(
         } else {
             t.wash(0.04)
         })
-        .child(icon(&SEARCH, 14.0).color(t.dim(if t.dark { 0.30 } else { 0.34 })))
+        .child(icon(&SEARCH, 14.0).color(t.dim(if t.dark { 0.28 } else { 0.34 })))
         .child(
             text_input(edit, font(if small { 12.0 } else { 13.0 }, 400.0))
                 .key(format!("{key}-input"))
                 .label(placeholder.to_owned())
                 .color(t.text)
-                .placeholder(placeholder.to_owned(), t.dim(0.41))
+                .placeholder(
+                    placeholder.to_owned(),
+                    t.dim(if t.dark { 0.39 } else { 0.41 }),
+                )
                 .on_edit(on_edit)
                 .grow(1.0)
                 .shrink(),
@@ -2862,11 +2865,16 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
         .on_press(move |s: &mut State| s.dock.choose(tab))
         .child(el().size(14.0, 14.0).center().child(
             // Kit Tabs icon ink: active text, else
-            // textSecondary (v1 kit/Tabs.tsx).
+            // textSecondary (v1 kit/Tabs.tsx). Inactive
+            // dim 0.58: ref core #9d9d99 dark / #6e6e6c
+            // light in the 8b581ff editor refs; the old
+            // 0.32/0.38 painted #5f5f5f / #9a9a96 (r19).
+            // Light text alpha 0.985: solid stems a step
+            // over the LCD-spread ref cores.
             icon(tab.icon(), 14.0).color(if active {
-                t.text
+                t.text.alpha(if t.dark { 1.0 } else { 0.985 })
             } else {
-                t.dim(if t.dark { 0.32 } else { 0.38 })
+                t.dim(0.58)
             }),
         ))
         .child({
@@ -2885,9 +2893,9 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             // upright 13px advance paints it (to x947).
             let size = if preview { 12.5 } else { 13.0 };
             rich(name, spans).font(font(size, 500.0)).color(if active {
-                t.text
+                t.text.alpha(if t.dark { 1.0 } else { 0.985 })
             } else {
-                t.dim(if t.dark { 0.32 } else { 0.38 })
+                t.dim(0.58)
             })
         });
     if tab == Tab::Changes {
@@ -2937,7 +2945,11 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
                     // 12.5px glyph: ref close ink
                     // x955-961 y66-72 (33px), 11px
                     // painted y67-73 (15px).
-                    .child(icon(&X, 12.5).color(t.dim(0.45)).mt(-1.0))
+                    .child(
+                        icon(&X, 12.5)
+                            .color(t.dim(if t.dark { 0.45 } else { 0.42 }))
+                            .mt(-1.0),
+                    )
             } else {
                 el().size(11.0, 11.0)
             }),
@@ -3001,7 +3013,7 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
                 "dock-add",
                 &PLUS,
                 t,
-                t.dim(if t.dark { 0.71 } else { 0.59 }),
+                t.dim(if t.dark { 0.71 } else { 0.56 }),
                 |s| {
                     s.dock.add_open = !s.dock.add_open;
                 },
@@ -3013,7 +3025,7 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
                 "dock-collapse",
                 &PANEL_R,
                 t,
-                t.dim(if t.dark { 0.71 } else { 0.59 }),
+                t.dim(if t.dark { 0.71 } else { 0.56 }),
                 |s| {
                     s.dock.open = false;
                     s.dock.add_open = false;
@@ -3114,6 +3126,12 @@ fn empty_pane(dock: &Dock, t: Tokens) -> El {
 
 // --- Changes (+ commit history) --------------------------------
 
+// Light primary ink at alpha 0.98 in env/change/commit
+// rows: hinted solid stems sit a step over v1's
+// LCD-spread cores on light (measured r19, history
+// +0.05 / changes +0.02); dark keeps solid text
+// (alpha there measured sharply worse).
+
 fn env_row(
     key: &str,
     glyph: &'static Icon,
@@ -3135,22 +3153,27 @@ fn env_row(
             el().size(16.0, 16.0)
                 .mt(-0.5)
                 .center()
-                .child(icon(glyph, 16.0).color(t.text)),
+                .child(icon(glyph, 16.0).color(t.text.alpha(if t.dark { 1.0 } else { 0.98 }))),
         )
         .child(
-            label(text, 14.0, 400.0, t.text)
-                .h(21.0)
-                .pt(1.5)
-                .grow(1.0)
-                .shrink()
-                .truncate(),
+            label(
+                text,
+                14.0,
+                400.0,
+                t.text.alpha(if t.dark { 1.0 } else { 0.98 }),
+            )
+            .h(21.0)
+            .pt(1.5)
+            .grow(1.0)
+            .shrink()
+            .truncate(),
         );
     if let Some(trailing) = trailing.filter(|text| !text.is_empty()) {
         row_ = row_.child(label(
             trailing,
             14.0,
             400.0,
-            t.dim(if t.dark { 0.59 } else { 0.575 }),
+            t.dim(if t.dark { 0.56 } else { 0.575 }),
         ));
     }
     if let Some(action) = action {
@@ -3175,7 +3198,7 @@ fn section_label(text: &str, size: f32, t: Tokens) -> El {
     } else {
         (27.5, 6.0)
     };
-    label(text, size, 400.0, t.dim(0.23))
+    label(text, size, 400.0, t.dim(if t.dark { 0.21 } else { 0.23 }))
         .h(height)
         .pl(8.0)
         .pt(top)
@@ -3448,14 +3471,28 @@ fn change_row(
             let (glyph, color) = crate::file_icons::paint_for_path(path, t);
             icon(glyph, 14.0).color(color)
         })
-        .child(label(name, 13.0, 400.0, t.text).shrink().truncate());
+        .child(
+            label(
+                name,
+                13.0,
+                400.0,
+                t.text.alpha(if t.dark { 1.0 } else { 0.98 }),
+            )
+            .shrink()
+            .truncate(),
+        );
     if !folder.is_empty() {
-        row_ = row_.child(label(folder, 12.0, 400.0, t.dim(0.34)).shrink().truncate());
+        row_ = row_.child(
+            label(folder, 12.0, 400.0, t.dim(if t.dark { 0.32 } else { 0.34 }))
+                .shrink()
+                .truncate(),
+        );
     }
     if generated {
         row_ = row_.child(
             row()
                 .items_center()
+                .ml(1.0)
                 .px(6.0)
                 .radius(10.0)
                 // Ref chip fill #e9e8e2 light / #171717
@@ -3467,7 +3504,15 @@ fn change_row(
                 } else {
                     hue(0x00E9_E8E2)
                 })
-                .child(label("generated", 10.0, 400.0, t.dim(0.62)).h(16.0)),
+                .child(
+                    label(
+                        "generated",
+                        10.0,
+                        400.0,
+                        t.dim(if t.dark { 0.60 } else { 0.62 }),
+                    )
+                    .h(16.0),
+                ),
         );
     }
     row_ = row_.child(el().grow(1.0));
@@ -3846,8 +3891,16 @@ fn files_header(
         .gap(6.0)
         .pl(14.0)
         .pr(8.0)
-        .child(icon(&PENCIL, 14.0).color(t.text))
-        .child(label(title, 14.0, 400.0, t.text).grow(1.0))
+        .child(icon(&PENCIL, 14.0).color(t.text.alpha(if t.dark { 1.0 } else { 0.98 })))
+        .child(
+            label(
+                title,
+                14.0,
+                400.0,
+                t.text.alpha(if t.dark { 1.0 } else { 0.98 }),
+            )
+            .grow(1.0),
+        )
         .child(label(&format!("+{additions}"), 11.0, 400.0, stat_ink(t).0).mt(1.0))
         .child(label(&format!("\u{2212}{deletions}"), 11.0, 400.0, stat_ink(t).1).mt(1.0))
         .child(button(
@@ -3903,9 +3956,14 @@ fn commit_row(
         subject
     };
     let mut title = row().items_center().gap(5.0).child(
-        label(subject, 13.0, if selected { 500.0 } else { 400.0 }, t.text)
-            .shrink()
-            .truncate(),
+        label(
+            subject,
+            13.0,
+            if selected { 475.0 } else { 400.0 },
+            t.text.alpha(if t.dark { 1.0 } else { 0.98 }),
+        )
+        .shrink()
+        .truncate(),
     );
     if head {
         title = title.child(
@@ -3923,7 +3981,7 @@ fn commit_row(
                 .pr(6.0)
                 .radius(8.0)
                 .fill(head_fill)
-                .child(label("HEAD", 10.0, 600.0, head_c).mt(1.0)),
+                .child(label("HEAD", 10.0, 500.0, head_c).mt(1.0)),
         );
     }
     for reference in refs.iter().take(2) {
@@ -3937,7 +3995,15 @@ fn commit_row(
                 .pr(6.0)
                 .radius(8.0)
                 .fill(chip_fill)
-                .child(label(reference, 10.0, 400.0, t.dim(0.50)).mt(1.0)),
+                .child(
+                    label(
+                        reference,
+                        10.0,
+                        400.0,
+                        t.dim(if t.dark { 0.53 } else { 0.50 }),
+                    )
+                    .mt(1.0),
+                ),
         );
     }
     if refs.len() > 2 {
@@ -4529,13 +4595,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             move |s: &mut State, i: usize| s.dock.pick_source(sources[i]),
         ))
         .child(el().grow(1.0))
-        .child(icon_btn(
-            "diff-display",
-            &SLIDERS,
-            t,
-            t.dim(if t.dark { 0.55 } else { 0.575 }),
-            |_| {},
-        ));
+        .child(icon_btn("diff-display", &SLIDERS, t, t.dim(0.55), |_| {}));
     let _ = &mut source_row;
     let mut caption = row().items_center().gap(6.0).child(
         label(
@@ -5145,13 +5205,15 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
 /// constructor orange, field/`self` blue, function purple,
 /// plain types and `async`/`await` in text ink.
 fn highlight(line: &str, t: Tokens) -> Vec<Span> {
-    // v1's editor theme, measured off the 49fe014 refs:
-    // Primer light (keyword #cf222e, variable #953800,
-    // constant #0969da, entity #8250df, comment #6e7781)
-    // saturated-pixel medians in the refs sit on these,
-    // not the older GitHub palette. Dark keeps the newer
-    // GitHub hues (#ff7b72/#f0883e/#58a6ff/#bc8cff/
-    // #8b949e): dark-dimmed variants measured -0.15.
+    // v1's editor theme: Primer light hues stepped a
+    // shade darker than the token values (keyword
+    // #cc202c, variable #803000, constant #0853b4,
+    // entity #7f4cdb, comment #6a737c) — hinted solid
+    // stems vs v1 LCD spread, measured +0.08 editor
+    // light vs the 8b581ff refs (r19); a further step
+    // measured worse. Dark keeps the newer GitHub hues
+    // (#ff7b72/#f0883e/#58a6ff/#bc8cff/#8b949e):
+    // dark-dimmed and lightened variants both worse.
     let (keyword, orange, blue, func, comment, string) = if let Some(syn) = t.syntax {
         // Non-default color theme: v1 curated/derived slots
         // (theme/syntax.ts), contrast-floored on the surface.
@@ -5181,11 +5243,11 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
         )
     } else {
         (
-            hue(0x00CF_222E),
-            hue(0x0095_3800),
-            hue(0x0009_69DA),
-            hue(0x0082_50DF),
-            hue(0x006E_7781),
+            hue(0x00CC_202C),
+            hue(0x0080_3000),
+            hue(0x0008_53B4),
+            hue(0x007F_4CDB),
+            hue(0x006A_737C),
             hue(0x000A_3069),
         )
     };
@@ -5671,7 +5733,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                                 &format!("{}", i + 1),
                                 12.0,
                                 400.0,
-                                t.dim(if t.dark { 0.32 } else { 0.38 }),
+                                t.dim(if t.dark { 0.32 } else { 0.36 }),
                             )
                             .font(font(12.0, 400.0).mono()),
                         ),
@@ -6788,7 +6850,7 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
                     &format!("{}", index + 1),
                     12.0,
                     400.0,
-                    t.dim(if t.dark { 0.32 } else { 0.38 }),
+                    t.dim(if t.dark { 0.32 } else { 0.36 }),
                 )
                 .font(font(12.0, 400.0).mono()),
             ),
@@ -6798,10 +6860,15 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
                 .mt(-1.0)
                 .font(font(12.0, 400.0).mono().lh(20.0))
                 // Plain code ink is the text token in v1;
-                // dark ref cores sit a step under it
-                // (hinted solid stems vs v1 LCD spread).
-                // Light dim 0.98 measured -0.04, text kept.
-                .color(if t.dark { t.dim(0.94) } else { t.text })
+                // ref cores sit a step under it (hinted
+                // solid stems vs v1 LCD spread): dark dim
+                // 0.94, light alpha 0.985 (r19; dim 0.98
+                // measured worse in an earlier round).
+                .color(if t.dark {
+                    t.dim(0.94)
+                } else {
+                    t.text.alpha(0.985)
+                })
                 .truncate(),
         )
 }
