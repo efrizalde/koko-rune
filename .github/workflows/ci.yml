@@ -23,17 +23,18 @@ jobs:
               done
             done
           }
-          run_variant base
-          run_variant hint-tt KOKO_AA_HINT=tt
-          run_variant hint-vertical KOKO_AA_HINT=vertical
-          run_variant hint-none KOKO_AA_HINT=none
-          run_variant hint-mono KOKO_AA_HINT=mono
-          run_variant expl090 KOKO_AA_EXP_LIGHT=0.90
-          run_variant expl110 KOKO_AA_EXP_LIGHT=1.10
-          run_variant expd090 KOKO_AA_EXP_DARK=0.90
-          run_variant expd110 KOKO_AA_EXP_DARK=1.10
-          run_variant off027 KOKO_AA_OFFSET=0.27
-          run_variant off033 KOKO_AA_OFFSET=0.3333
+          run_variant none KOKO_AA_HINT=none
+          run_variant none-expl090 KOKO_AA_HINT=none KOKO_AA_EXP_LIGHT=0.90
+          run_variant none-expl095 KOKO_AA_HINT=none KOKO_AA_EXP_LIGHT=0.95
+          run_variant none-expl105 KOKO_AA_HINT=none KOKO_AA_EXP_LIGHT=1.05
+          run_variant none-expd090 KOKO_AA_HINT=none KOKO_AA_EXP_DARK=0.90
+          run_variant none-expd095 KOKO_AA_HINT=none KOKO_AA_EXP_DARK=0.95
+          run_variant none-expd105 KOKO_AA_HINT=none KOKO_AA_EXP_DARK=1.05
+          run_variant none-off027 KOKO_AA_HINT=none KOKO_AA_OFFSET=0.27
+          run_variant none-off0285 KOKO_AA_HINT=none KOKO_AA_OFFSET=0.285
+          run_variant none-off0315 KOKO_AA_HINT=none KOKO_AA_OFFSET=0.315
+          run_variant none-exp095 KOKO_AA_HINT=none KOKO_AA_EXP=0.95
+          run_variant none-exp105 KOKO_AA_HINT=none KOKO_AA_EXP=1.05
           ls aa/*/*.png | wc -l
       - uses: actions/upload-artifact@v4
         with: { name: aa-variants, path: "aa" }
