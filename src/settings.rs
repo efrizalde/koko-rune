@@ -2536,9 +2536,6 @@ pub struct Settings {
     pub check_harness_versions: bool,
     pub ask_deadlines: bool,
     pub max_active_children: usize,
-    // Accounts / sharing
-    pub share_codex: bool,
-    pub share_opencode: bool,
     // Background
     pub save_power_on_battery: bool,
     pub keep_awake_while_working: bool,
@@ -2669,6 +2666,14 @@ pub struct Settings {
     /// schedules (v1 store `timeZone`).
     pub schedules_time_zone: String,
     pub account_sel: usize,
+    /// Daemon `update_track` is `dev` (v1 About.tsx;
+    /// absent/`stable` paints Stable).
+    pub update_track_dev: bool,
+    /// Device-local prefs file (`device-prefs.json`),
+    /// set by `load_device_prefs` live only; `None` in
+    /// seeded scenes/tests, where device-local switches
+    /// record locally and write nothing.
+    pub device_prefs_path: Option<std::path::PathBuf>,
     /// Last daemon `settings.get`/`settings.update` document;
     /// `None` in seeded scenes (patches record locally only).
     pub doc: Option<serde_json::Value>,
@@ -2734,8 +2739,6 @@ impl Default for Settings {
             check_harness_versions: true,
             ask_deadlines: true,
             max_active_children: 4,
-            share_codex: true,
-            share_opencode: false,
             save_power_on_battery: false,
             keep_awake_while_working: true,
             extra: (0..24).map(|i| i != 9).collect(), // 9: daemon auto-update off
@@ -2795,6 +2798,8 @@ impl Default for Settings {
             schedule_edits: vec![TextEdit::default(); 4],
             schedules_time_zone: String::new(),
             account_sel: 0,
+            update_track_dev: false,
+            device_prefs_path: None,
             doc: None,
             base_doc: None,
             outbox: Vec::new(),
@@ -2830,6 +2835,79 @@ impl Settings {
             apply_patch_to_doc(doc, key, value);
             self.outbox.push(Out::SettingsDoc);
         }
+        // Device-local switches (v1 app.json / shell
+        // persist, never daemon settings) write through
+        // to `device-prefs.json` once loaded live.
+        if let Some((pref_key, pref_value)) = device_pref(key, value)
+            && let Some(path) = self.device_prefs_path.clone()
+            && let Err(reason) = save_device_pref(&path, pref_key, pref_value)
+        {
+            eprintln!("device preference {pref_key} not saved: {reason}");
+        }
+    }
+
+    /// Loads the device-local switches from
+    /// `device-prefs.json` beside `notify-prefs.json`
+    /// (live only, from the shell setup; seeded scenes
+    /// keep the v1 defaults). Keys are v1's exact
+    /// app.json / shell-persist names.
+    pub fn load_device_prefs(&mut self) {
+        let path = crate::bundle::data_dir()
+            .parent()
+            .map(|root| root.join("device-prefs.json"));
+        if let Some(path) = path {
+            self.load_device_prefs_from(path);
+        }
+    }
+
+    fn load_device_prefs_from(&mut self, path: std::path::PathBuf) {
+        let text = std::fs::read_to_string(&path).ok();
+        let doc = text
+            .as_deref()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+            .filter(serde_json::Value::is_object);
+        // v1 privacy/setting.ts: an existing but
+        // unreadable prefs file keeps masking on rather
+        // than flashing secrets; a missing file is the
+        // plain defaults.
+        if text.is_some() && doc.is_none() {
+            self.mask_sensitive = true;
+        }
+        if let Some(doc) = &doc {
+            let get = |key: &str| doc.get(key).and_then(serde_json::Value::as_bool);
+            if let Some(v) = get("koko.askBeforeClose") {
+                self.ask_before_close = v;
+            }
+            if let Some(v) = get("koko.files.wrap") {
+                self.wrap_lines = v;
+            }
+            if let Some(v) = get("privacy.maskSensitive") {
+                self.mask_sensitive = v;
+            }
+            if let Some(v) = get("markdown.math") {
+                self.typeset_math = v;
+            }
+            // v1 dock/autosave.ts: only literal true is on.
+            self.autosave = get("editor.autosave") == Some(true);
+            if let Some(v) = get("composer.translucent") {
+                self.composer_translucent = v;
+            }
+            // v1 shell/osBadge.ts normalizeBadgeEnabled:
+            // non-boolean reads as on.
+            self.badge_count = get("badge.enabled").unwrap_or(true);
+            // v1 composer/surface.ts `composer.shape`;
+            // rune's control has Attached/Flat only, so
+            // v1 `legacy` paints Flat until re-picked.
+            match doc
+                .get("composer.shape")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("flat" | "legacy") => self.composer_style = 1,
+                Some("attached") => self.composer_style = 0,
+                _ => {}
+            }
+        }
+        self.device_prefs_path = Some(path);
     }
 
     /// Adopts a daemon settings document: known fields land
@@ -2857,6 +2935,39 @@ impl Settings {
         }
         if let Some(v) = get_bool("auto_update_harnesses") {
             self.auto_update_harnesses = v;
+        }
+        // Optional daemon booleans read with v1's absent
+        // defaults (primary.tsx `?? true/false`), so an
+        // older daemon paints the same switch v1 would.
+        self.fetch_base_branch = get_bool("fetch_base_branch").unwrap_or(true);
+        self.automatic_worktree_cleanup = get_bool("automatic_worktree_cleanup").unwrap_or(false);
+        self.check_harness_versions = get_bool("check_harness_versions").unwrap_or(true);
+        // Updates page extra row 9 is daemon
+        // `auto_update_daemon` (v1 primary.tsx).
+        if let Some(slot) = self.extra.get_mut(9) {
+            *slot = get_bool("auto_update_daemon").unwrap_or(false);
+        }
+        self.update_track_dev =
+            doc.get("update_track").and_then(serde_json::Value::as_str) == Some("dev");
+        // `ask_deadlines` is an object; absent reads as
+        // v1 ASK_DEADLINE_DEFAULTS (enabled, 15 min).
+        self.ask_deadlines = doc
+            .pointer("/ask_deadlines/enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        if let Some(background) = doc.get("background").filter(|b| b.is_object()) {
+            if let Some(v) = background
+                .get("save_power_on_battery")
+                .and_then(serde_json::Value::as_bool)
+            {
+                self.save_power_on_battery = v;
+            }
+            if let Some(v) = background
+                .get("keep_awake_while_working")
+                .and_then(serde_json::Value::as_bool)
+            {
+                self.keep_awake_while_working = v;
+            }
         }
         if let Some(kind) = doc
             .get("default_provider")
@@ -4453,9 +4564,58 @@ impl Settings {
     }
 }
 
+/// Device-local switch keys and their v1 preference names
+/// (04b022b): `platform/prefs.ts` app.json keys, plus the
+/// two shell-persist keys (`koko.askBeforeClose`,
+/// `koko.files.wrap`). These never enter daemon settings;
+/// `patch` writes them to `device-prefs.json` instead.
+/// `None` = not a device-local switch.
+fn device_pref(key: &str, value: &str) -> Option<(&'static str, serde_json::Value)> {
+    let boolean = serde_json::Value::Bool(value == "true");
+    Some(match key {
+        "ask_before_close" => ("koko.askBeforeClose", boolean),
+        "wrap_lines" => ("koko.files.wrap", boolean),
+        "mask_sensitive" => ("privacy.maskSensitive", boolean),
+        "typeset_math" => ("markdown.math", boolean),
+        "autosave" => ("editor.autosave", boolean),
+        "composer_translucent" => ("composer.translucent", boolean),
+        "badge_count" => ("badge.enabled", boolean),
+        "composer_style" => (
+            "composer.shape",
+            serde_json::Value::String(value.to_owned()),
+        ),
+        _ => return None,
+    })
+}
+
+/// Writes one device preference, preserving sibling keys;
+/// temp file + rename so a crash mid-write keeps the old
+/// file (v1 platform/prefs.ts `writePref`).
+fn save_device_pref(
+    path: &std::path::Path,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let mut doc = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert(key.to_owned(), value);
+    }
+    let root = path.parent().ok_or("no app data directory")?;
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
 /// Writes one recorded patch into the settings document at
 /// its v1 field. Keys with no daemon field (appearance,
-/// icon pack, local rows) stay local records only.
+/// icon pack, device-local switches, local rows) stay out
+/// of the document: device-local ones persist through
+/// `device_pref`, the rest are local records only.
 fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
     let Some(obj) = doc.as_object_mut() else {
         return;
@@ -4463,13 +4623,49 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
     let boolean = |v: &str| serde_json::Value::Bool(v == "true");
     match key {
         "worktrees_default"
+        | "fetch_base_branch"
+        | "automatic_worktree_cleanup"
         | "generate_titles"
         | "tell_agents_about_koko"
         | "notifications"
         | "notifications_needs_you_only"
         | "terminal_notifications"
-        | "auto_update_harnesses" => {
+        | "auto_update_harnesses"
+        | "check_harness_versions" => {
             obj.insert(key.to_owned(), boolean(value));
+        }
+        // Updates extra row 9 (v1 primary.tsx
+        // `auto_update_daemon`, top-level daemon bool).
+        "extra_9" => {
+            obj.insert("auto_update_daemon".to_owned(), boolean(value));
+        }
+        "update_track" if matches!(value, "stable" | "dev") => {
+            obj.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+        }
+        "ask_deadlines" => {
+            // v1 updateSettings({ask_deadlines:
+            // {...(ask_deadlines ?? ASK_DEADLINE_DEFAULTS),
+            // enabled}}): max_seconds sibling kept, absent
+            // object starts from the defaults (900s).
+            let deadlines = obj
+                .entry("ask_deadlines".to_owned())
+                .or_insert_with(|| serde_json::json!({"enabled": true, "max_seconds": 900}));
+            if let Some(d) = deadlines.as_object_mut() {
+                d.insert("enabled".to_owned(), boolean(value));
+            }
+        }
+        "save_power_on_battery" | "keep_awake_while_working" => {
+            // v1 secondary.tsx update({background:
+            // {...background, ...patch}}): nested, siblings
+            // kept. No background object = older daemon
+            // without the section; write nothing rather
+            // than inventing a partial one.
+            if let Some(background) = obj
+                .get_mut("background")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                background.insert(key.to_owned(), boolean(value));
+            }
         }
         "default_provider" => {
             if let Some(i) = AGENTS.iter().position(|a| *a == value) {
@@ -4961,8 +5157,6 @@ fn value_of(st: &Settings, key: &str) -> bool {
         "auto_update_harnesses" => st.auto_update_harnesses,
         "check_harness_versions" => st.check_harness_versions,
         "ask_deadlines" => st.ask_deadlines,
-        "share_codex" => st.share_codex,
-        "share_opencode" => st.share_opencode,
         "save_power_on_battery" => st.save_power_on_battery,
         "keep_awake_while_working" => st.keep_awake_while_working,
         _ => false,
@@ -5008,8 +5202,6 @@ fn apply_toggle(st: &mut Settings, key: &str) {
         "auto_update_harnesses" => flip(&mut st.auto_update_harnesses),
         "check_harness_versions" => flip(&mut st.check_harness_versions),
         "ask_deadlines" => flip(&mut st.ask_deadlines),
-        "share_codex" => flip(&mut st.share_codex),
-        "share_opencode" => flip(&mut st.share_opencode),
         "save_power_on_battery" => flip(&mut st.save_power_on_battery),
         "keep_awake_while_working" => flip(&mut st.keep_awake_while_working),
         _ => return,
@@ -5022,8 +5214,17 @@ fn flip(slot: &mut bool) -> &'static str {
     if *slot { "true" } else { "false" }
 }
 
-/// Generic switch row for panes whose daemon wiring is a
-/// later slice; still records its patch locally.
+/// Generic switch row. Only index 9 has a v1 daemon
+/// field (`auto_update_daemon`, wired in
+/// `apply_patch_to_doc`/`apply_doc`). The rest have no
+/// v1 switch at 04b022b — Offer connectors / Copy
+/// missing skills / Review before installing are
+/// list-pane actions there, Stop dev servers / Clean
+/// build output are per-project
+/// `thread_cleanup[project]`, Ask before using an app
+/// is the `computer_use.foreground` select — so they
+/// flip locally and record only, never faked into an
+/// invented field (docs/settings-persist.md).
 fn extra_row(idx: usize, title: &str, desc: &str, st: &Settings, t: Tokens) -> El {
     let on = st.extra.get(idx).copied().unwrap_or(true);
     setting_row(
@@ -8726,9 +8927,20 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
                     setting_row(
                         "Update track",
                         "Dev gets new features first and may have rough edges. Stable gets them once they have settled.",
-                        select("settings-update-track", "Stable", t, |s: &mut State| {
-                            s.settings.patch("update_track", "dev")
-                        }),
+                        select(
+                            "settings-update-track",
+                            if st.update_track_dev { "Dev" } else { "Stable" },
+                            t,
+                            |s: &mut State| {
+                                s.settings.update_track_dev = !s.settings.update_track_dev;
+                                let track = if s.settings.update_track_dev {
+                                    "dev"
+                                } else {
+                                    "stable"
+                                };
+                                s.settings.patch("update_track", track);
+                            },
+                        ),
                         t,
                     ),
                     // v1 About.tsx setup-again (04b022b):
@@ -15125,6 +15337,135 @@ mod tests {
                 decision: "deny".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn daemon_switches_persist_at_v1_fields() {
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({
+            "fetch_base_branch": false,
+            "automatic_worktree_cleanup": true,
+            "check_harness_versions": false,
+            "auto_update_daemon": true,
+            "update_track": "dev",
+            "ask_deadlines": {"enabled": false, "max_seconds": 600},
+            "background": {
+                "save_power_on_battery": true,
+                "keep_awake_while_working": false,
+                "session_idle_minutes": 30,
+            },
+        }));
+        assert!(!st.fetch_base_branch);
+        assert!(st.automatic_worktree_cleanup);
+        assert!(!st.check_harness_versions);
+        assert_eq!(st.extra.get(9), Some(&true));
+        assert!(st.update_track_dev);
+        assert!(!st.ask_deadlines);
+        assert!(st.save_power_on_battery);
+        assert!(!st.keep_awake_while_working);
+        for key in [
+            "fetch_base_branch",
+            "automatic_worktree_cleanup",
+            "check_harness_versions",
+            "ask_deadlines",
+            "save_power_on_battery",
+            "keep_awake_while_working",
+        ] {
+            apply_toggle(&mut st, key);
+        }
+        st.patch("extra_9", "false");
+        st.patch("update_track", "stable");
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(doc["fetch_base_branch"], serde_json::json!(true));
+        assert_eq!(doc["automatic_worktree_cleanup"], serde_json::json!(false));
+        assert_eq!(doc["check_harness_versions"], serde_json::json!(true));
+        assert_eq!(doc["auto_update_daemon"], serde_json::json!(false));
+        assert_eq!(doc["update_track"], serde_json::json!("stable"));
+        // Nested writes keep their siblings.
+        assert_eq!(
+            doc["ask_deadlines"],
+            serde_json::json!({"enabled": true, "max_seconds": 600})
+        );
+        assert_eq!(
+            doc["background"]["save_power_on_battery"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            doc["background"]["keep_awake_while_working"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            doc["background"]["session_idle_minutes"],
+            serde_json::json!(30)
+        );
+        // Absent fields read as v1 defaults; a missing
+        // background object writes nothing.
+        let mut bare = Settings::default();
+        bare.apply_doc(serde_json::json!({}));
+        assert!(bare.fetch_base_branch);
+        assert!(!bare.automatic_worktree_cleanup);
+        assert!(bare.check_harness_versions);
+        assert!(bare.ask_deadlines);
+        assert!(!bare.update_track_dev);
+        apply_toggle(&mut bare, "ask_deadlines");
+        apply_toggle(&mut bare, "save_power_on_battery");
+        let doc = bare.doc.as_ref().unwrap();
+        assert_eq!(
+            doc["ask_deadlines"],
+            serde_json::json!({"enabled": false, "max_seconds": 900})
+        );
+        assert!(doc.get("background").is_none());
+    }
+
+    #[test]
+    fn device_local_switches_round_trip() {
+        let dir =
+            std::env::temp_dir().join(format!("koko-rune-device-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device-prefs.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "koko.askBeforeClose": false,
+                "privacy.maskSensitive": true,
+                "editor.autosave": "yes",
+                "badge.enabled": "sometimes",
+                "composer.shape": "legacy",
+                "sibling": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut st = Settings::default();
+        st.load_device_prefs_from(path.clone());
+        assert!(!st.ask_before_close);
+        assert!(st.mask_sensitive);
+        assert!(!st.autosave, "only literal true is on");
+        assert!(st.badge_count, "non-boolean badge reads on");
+        assert_eq!(st.composer_style, 1, "legacy paints Flat");
+        apply_toggle(&mut st, "wrap_lines");
+        apply_toggle(&mut st, "mask_sensitive");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["koko.files.wrap"], serde_json::json!(false));
+        assert_eq!(saved["privacy.maskSensitive"], serde_json::json!(false));
+        assert_eq!(saved["sibling"], serde_json::json!(1), "siblings kept");
+        // Existing but unreadable: masking stays on.
+        std::fs::write(&path, "not json").unwrap();
+        let mut st = Settings::default();
+        st.load_device_prefs_from(path.clone());
+        assert!(st.mask_sensitive);
+        // Missing file: plain defaults, toggles create it.
+        std::fs::remove_file(&path).unwrap();
+        let mut st = Settings::default();
+        st.load_device_prefs_from(path.clone());
+        assert!(!st.mask_sensitive);
+        apply_toggle(&mut st, "badge_count");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["badge.enabled"], serde_json::json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
