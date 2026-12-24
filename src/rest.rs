@@ -4112,6 +4112,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
     } else {
         t.popover_field
     };
+    // Faint find ink (From/To/Showing/when): ref glyph
+    // cores ~8 darker light / ~4 brighter dark than
+    // dim 0.34/0.29 painted; 0.38/0.31 matches.
+    let faint = t.dim(if t.dark { 0.31 } else { 0.38 });
     let date_field =
         |key: &str, name: &str, edit: &TextEdit, pick: fn(&mut State) -> &mut TextEdit| {
             let invalid = !edit.text.is_empty() && find_day(&edit.text).is_none();
@@ -4130,7 +4134,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         .key(format!("{key}-input"))
                         .label(name.to_owned())
                         .color(t.text)
-                        .placeholder("YYYY-MM-DD", t.dim(0.40))
+                        .placeholder("YYYY-MM-DD", t.dim(0.42))
                         .on_edit(pick)
                         .grow(1.0)
                         .shrink(),
@@ -4213,7 +4217,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         &count,
                         12.0,
                         400.0,
-                        if failed { t.red } else { t.dim(0.55) },
+                        if failed { t.red } else { t.dim(0.58) },
                     )
                     .key("thread-find-count")
                     .pl(4.0)
@@ -4261,30 +4265,27 @@ fn find_bar(s: &State, t: Tokens) -> El {
                 .items_center()
                 .gap(6.0)
                 .pl(2.0)
-                .child(label(
-                    "From",
-                    11.0,
-                    400.0,
-                    t.dim(if t.dark { 0.29 } else { 0.34 }),
-                ))
+                // Ref date-row label ink y104-111; centred
+                // labels sat y103-110, mt2 nets +1.
+                .child(label("From", 11.0, 400.0, faint).mt(2.0))
                 .child(date_field(
                     "thread-find-from",
                     "Find from date",
                     &s.rest.find_from,
                     |s: &mut State| &mut s.rest.find_from,
                 ))
-                .child(label(
-                    "To",
-                    11.0,
-                    400.0,
-                    t.dim(if t.dark { 0.29 } else { 0.34 }),
-                ))
-                .child(date_field(
-                    "thread-find-to",
-                    "Find to date",
-                    &s.rest.find_to,
-                    |s: &mut State| &mut s.rest.find_to,
-                ))
+                .child(label("To", 11.0, 400.0, faint).mt(2.0))
+                // Ref second field x985, ours x984 (the
+                // fractional To width rounds up in v1).
+                .child(
+                    date_field(
+                        "thread-find-to",
+                        "Find to date",
+                        &s.rest.find_to,
+                        |s: &mut State| &mut s.rest.find_to,
+                    )
+                    .ml(1.0),
+                )
                 .child(if rows.is_empty() {
                     el().size(0.0, 0.0)
                 } else {
@@ -4293,13 +4294,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         || format!("{}{}", rows.len(), if more_loaded { "+" } else { "" }),
                         |total| total.to_string(),
                     );
-                    label(
-                        &format!("Showing {shown} of {of}"),
-                        11.0,
-                        400.0,
-                        t.dim(if t.dark { 0.29 } else { 0.34 }),
-                    )
-                    .truncate()
+                    label(&format!("Showing {shown} of {of}"), 11.0, 400.0, faint)
+                        .mt(2.0)
+                        .truncate()
                 }),
         );
     if !rows.is_empty() {
@@ -4329,17 +4326,16 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         row()
                             .gap(6.0)
                             .child(
-                                label(&hit.role, 11.0, 500.0, t.dim(0.55))
+                                label(&hit.role, 11.0, 500.0, t.dim(0.58))
                                     .font(font(11.0, 500.0).lh(18.0)),
                             )
                             .child(
-                                label(
-                                    &hit.when,
-                                    11.0,
-                                    400.0,
-                                    t.dim(if t.dark { 0.29 } else { 0.34 }),
-                                )
-                                .font(font(11.0, 400.0).lh(18.0)),
+                                // Ref when ink x886, ours
+                                // x885 (role width rounds
+                                // up in v1).
+                                label(&hit.when, 11.0, 400.0, faint)
+                                    .font(font(11.0, 400.0).lh(18.0))
+                                    .ml(1.0),
                             ),
                     )
                     .child(
