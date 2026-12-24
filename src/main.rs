@@ -10612,6 +10612,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    s.dock.autosave = s.settings.autosave;
     changed |= s.dock.tick(now);
     if s.dock.needs_tick() {
         tx.request_poll();

@@ -84,13 +84,21 @@ publishing / failed / completed).
   Try again), dirty buffers stashed per path across file
   switches/tab close, clean buffer follows disk on
   refresh (`adoptRead`). Seeded editor scene unchanged.
-  Owed, honestly: ⌘S (keyboard routing is rest.rs
-  `rest::key`; seam: call `dock.save_file(On::No)` on
-  primary+s while the file tab is active — the Save
-  button is the reachable save until then), autosave
-  (v1 opt-in per-device pref, default off; settings seam),
-  file-actions menu (Save/Wrap/Reopen-as/Open-in),
-  2s disk poll + gone/deleted bar, close-dirty dialog,
+  Editor timers/chord landed R5 (feat/editor-r28): ⌘S /
+  Ctrl+S on the editor pane saves the buffer; the open
+  file re-reads every 2s (clean follows disk, dirty
+  raises conflict, not-found raises the gone bar with
+  Save-to-recreate / Discard; transient poll errors keep
+  the editor painted); autosave honours the persisted
+  `editor.autosave` device pref (default off, 1s after
+  typing stops, never over a conflict/convert/gone
+  choice); closing a dirty tab asks Save / Discard /
+  Keep editing as a bar (save closes only once it lands
+  clean, discard drops the draft, file switches still
+  stash silently).
+  Owed, honestly: file-actions menu
+  (Save/Wrap/Reopen-as/Open-in), the autosave delay
+  slider (`editor.autosaveDelayMs`, 1s fixed here),
   multi-buffer tabs, syntax spans inside the live field
   (Rune field paints plain mono ink; seeded rows keep the
   tint), find-in-file, worktree threads still read/write
