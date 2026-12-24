@@ -1,0 +1,81 @@
+# Report: round-17 merge — 2026-12-24
+
+Merged to main `5511162` (from `a4708ca`):
+`feat/refs-8b581ff` `de17c8b` (pin/refs/bundled
+kokod chased to latest koko main `8b581ff`,
+48 reference frames filed), `feat/theme-studio-port`
+`1a66ccc` (color theme catalog, picker, appearance
+pages; its CI 51565135012 linux + windows success),
+`feat/term-find-proj-r15` `09b5fe5` (CI 51556708728
+success). Latest koko main re-verified `8b581ff`
+at merge time; every number below is vs the
+`8b581ff` refs, not a stale pin.
+
+Gate: `cargo fmt --check` clean locally; merged-main
+CI 51573640162 linux success (fmt, clippy
+`--workspace --all-targets -D warnings`,
+`cargo test --workspace`, snap capture). Local
+clippy/test were cut short under swarm load
+(1.5 CPU, prior lane's test still holding the
+worktree lock); CI linux is the gate of record.
+
+## Exact measure vs 8b581ff refs
+
+Seeded snaps from merged-main CI 51573640162 linux
+`snaps` artifact (69 scenes, `--scale 1`), Δ8
+whole-frame 1280x820, 48 frames, per-frame 2dp,
+vs `parity/*/reference-8b581ff/`:
+
+- **18-surface mean 95.3137% — 4.6863 behind**
+- **per-image mean 95.1629% — 4.8371 behind**
+
+(Refs lane measured 94.9216 / 94.7160 vs 8b581ff
+before the theme port landed; settings-appearance
+76.970 -> 79.835 is the gain.) Per surface:
+composer 97.780, sidebar 97.665, settings-agents
+97.260, settings-accounts 97.030, tasks 96.965,
+schedules 96.660, machines 96.630, onboarding
+96.540, requests 96.385, palette 96.060,
+settings-general 95.785, picker 95.580, transcript
+95.390, projects 95.245, find 95.185, terminal
+94.940, dock 94.7107 (files 95.305, notes 95.265,
+pulls 94.605, changes 94.600, previews 94.555,
+history 94.425, editor 94.220 worst tab;
+editor-dark 93.80 worst non-appearance frame),
+settings-appearance 79.835 worst surface
+(light 81.12, dark 78.55 worst frames).
+
+Eye-checked settings-appearance light vs ref:
+v1-like — All/Theme/Background/Interface/Workspace
+tabs, 64px theme cards, Color theme catalog with
+Koko Bone selected. Remaining visible delta: an
+extra "Window material" heading row shifts the
+pane down vs v1 (toggle sits left, no heading),
+and share/+ icons plus Customize/Copy code are
+missing (theme-studio owed slices,
+`docs/theme-studio-port.md`). `parity/*.png`
+refreshed from these snaps (4 changed:
+settings-appearance + terminal, both themes).
+
+## CI + windows deliverables
+
+Merged-main CI 51573640162 linux success; windows
+still in progress at report time (bundled-kokod
+build step, pin-change cache miss; the refs-lane
+and `a4708ca` windows jobs are equally long).
+Workspace zips are therefore still the round-16
+pair from CI 51561609231 at `6f6c43e` (bundled
+kokod `5c88952`, hashes in
+`docs/report-r16-merge.md`) — refresh
+`~/workspace/koko-rune-windows-single.zip` +
+`-installer.zip` from the `koko-windows` artifact
+of the first green CI at/after `5511162` and
+record size/sha256 here. The refreshed pair will
+carry bundled kokod `8b581ff` (0.4.4) embedded,
+own KokoRune data/port/token, v1 `~/.koko` never
+read, single-entry, no JS/TS/Python.
+
+Unsigned (SmartScreen may warn), Grope's Windows
+device test still zero — not release-ready.
+Literal 100.00% is not reachable (text AA/LCD
+fringe + brand glyphs); do not promise it.
