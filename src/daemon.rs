@@ -370,6 +370,16 @@ pub enum Event {
         environment_id: String,
         /// `daemon.info.scopes` (access_write gate).
         scopes: Vec<String>,
+        /// `daemon.info.version` (About > Daemon; empty
+        /// where an older daemon does not report it).
+        version: String,
+        /// `daemon.info.protocol_version` (About).
+        protocol_version: u64,
+        /// `daemon.info.os` / `arch` (About > Host).
+        os: String,
+        arch: String,
+        /// `daemon.info.data_dir` (About > Data).
+        data_dir: String,
     },
     /// Project/thread lists loaded or refreshed.
     Lists(Box<Lists>),
@@ -4063,6 +4073,11 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
                     .collect()
             })
             .unwrap_or_default(),
+        version: str_field(&info, "version").to_owned(),
+        protocol_version: version,
+        os: str_field(&info, "os").to_owned(),
+        arch: str_field(&info, "arch").to_owned(),
+        data_dir: str_field(&info, "data_dir").to_owned(),
     })?;
     let lists = client.fetch_lists()?;
     client.last_seq = lists.head_seq;

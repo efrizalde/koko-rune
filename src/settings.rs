@@ -1437,6 +1437,12 @@ pub enum Call {
     /// `schedules.mark_seen {id}`: opening clears the
     /// unseen-failed count (v1 markScheduleSeen).
     ScheduleMarkSeen(String),
+    /// `storage.stats {}`: Storage sizes (v1 Storage.tsx
+    /// `useResource('storage.stats', {})` on tab entry).
+    StorageStats,
+    /// `storage.reclaim {}`: start compacting (v1
+    /// Reclaim space / Try again press).
+    StorageReclaim,
 }
 
 impl Call {
@@ -1531,6 +1537,8 @@ impl Call {
                 json!({ "id": id, "content_hash": content_hash }),
             ),
             Self::ScheduleMarkSeen(id) => ("schedules.mark_seen", json!({ "id": id })),
+            Self::StorageStats => ("storage.stats", json!({})),
+            Self::StorageReclaim => ("storage.reclaim", json!({})),
         }
     }
 
@@ -1547,6 +1555,7 @@ impl Call {
                 | Self::ToolsOperations(_)
                 | Self::ScheduleRuns(_)
                 | Self::SchedulePreview { .. }
+                | Self::StorageStats
         )
     }
 }
@@ -2573,6 +2582,22 @@ pub struct Settings {
     /// A `terminals.history.clear` press is awaiting its
     /// settle (v1 `clearing` busy guard).
     pub history_clearing: bool,
+    /// Last `storage.stats` answer; `None` = sizes not
+    /// read yet (v1 loading "…" values).
+    pub storage: Option<crate::storage_rpc::StorageStats>,
+    /// The stats read refused (v1 error line under
+    /// Reclaim space while no sizes are held).
+    pub storage_error: bool,
+    /// A `storage.reclaim` press is awaiting its settle
+    /// (v1 `starting` busy guard).
+    pub storage_starting: bool,
+    /// `daemon.info` facts for About (v1 About.tsx
+    /// Daemon/Protocol/Host/Data rows); empty/0 until
+    /// info lands, painted "…" meanwhile.
+    pub daemon_version: String,
+    pub daemon_protocol: u64,
+    pub daemon_host: String,
+    pub daemon_data_dir: String,
     /// Agent-providers sub-page (v1 AGENT_PAGES): 0 Agents
     /// (opens here), 1 Models, 2 Behavior, 3 Coordinator,
     /// 4 Updates.
@@ -2761,6 +2786,13 @@ impl Default for Settings {
             follow_updates: None,
             history_confirming: false,
             history_clearing: false,
+            storage: None,
+            storage_error: false,
+            storage_starting: false,
+            daemon_version: String::new(),
+            daemon_protocol: 0,
+            daemon_host: String::new(),
+            daemon_data_dir: String::new(),
             agent_page: 0,
             expanded_path: None,
             disabled_providers: None,
@@ -4008,6 +4040,33 @@ impl Settings {
             // Best effort (v1): the count stays until the
             // next open.
             (Call::ScheduleMarkSeen(_), Err(_)) => {}
+            (Call::StorageStats, Ok(value)) => {
+                self.storage = Some(crate::storage_rpc::StorageStats::parse(&value));
+                self.storage_error = false;
+            }
+            (Call::StorageStats, Err(_)) => {
+                // Held sizes stay painted (v1 keeps the
+                // last stats); the error line only shows
+                // while nothing was ever read.
+                self.storage_error = true;
+            }
+            (Call::StorageReclaim, Ok(value)) => {
+                self.storage_starting = false;
+                if let Some(stats) = &mut self.storage {
+                    stats.reclaim = crate::storage_rpc::Reclaim::parse(&value);
+                }
+                // v1 start() finally refreshes the sizes.
+                self.queue_call(Call::StorageStats);
+            }
+            (Call::StorageReclaim, Err(_)) => {
+                self.storage_starting = false;
+                // v1 catch: the row paints failed, data
+                // unchanged, Try again offered.
+                if let Some(stats) = &mut self.storage {
+                    stats.reclaim = crate::storage_rpc::Reclaim::Failed;
+                }
+                self.queue_call(Call::StorageStats);
+            }
             (Call::Registry, Ok(value)) => {
                 self.registry = Some(parse_registry(&value));
                 self.registry_error = None;
@@ -5048,6 +5107,17 @@ impl Settings {
         self.history_clearing = true;
         true
     }
+
+    /// "Reclaim space" pressed: true when the caller
+    /// should queue `storage.reclaim` (v1 guard: no
+    /// client or already starting = no call).
+    fn press_reclaim(&mut self, connected: On) -> bool {
+        if connected == On::No || self.storage_starting {
+            return false;
+        }
+        self.storage_starting = true;
+        true
+    }
 }
 
 /// Destructive button (v1 kit Button `destructive`: red
@@ -5518,6 +5588,17 @@ fn nav(s: &State, t: Tokens) -> El {
                                 query: None,
                                 failures_only: false,
                             });
+                        }
+                        // v1 Storage mounts useStorageStats:
+                        // fresh sizes on every entry (the
+                        // reclaim row follows the answer).
+                        let stats_asked = s
+                            .settings
+                            .outbox
+                            .iter()
+                            .any(|out| matches!(out, Out::Call(Call::StorageStats)));
+                        if s.client.is_some() && !stats_asked {
+                            s.settings.queue_call(Call::StorageStats);
                         }
                     }
                 })
@@ -8399,7 +8480,16 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
                 setting_row(
                     "kokod",
                     "Bundled with the app and updated with it.",
-                    label("0.3.2", 13.0, 400.0, t.dim(0.62)),
+                    label(
+                        if st.daemon_version.is_empty() {
+                            "…"
+                        } else {
+                            &st.daemon_version
+                        },
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    ),
                     t,
                 ),
             ],
@@ -8904,8 +8994,114 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
     ]
 }
 
+/// Computer > Allowed apps value: the daemon document's
+/// `computer.always_allowed_apps` count live (v1
+/// Computer.tsx allowed list); seeded scenes keep the
+/// reference "None yet".
+fn allowed_apps_value(st: &Settings) -> String {
+    let Some(doc) = &st.doc else {
+        return "None yet".to_owned();
+    };
+    match doc
+        .pointer("/computer/always_allowed_apps")
+        .and_then(serde_json::Value::as_array)
+    {
+        Some(apps) if !apps.is_empty() => {
+            if apps.len() == 1 {
+                "1 app".to_owned()
+            } else {
+                format!("{} apps", apps.len())
+            }
+        }
+        _ => "None yet".to_owned(),
+    }
+}
+
+/// About rows (v1 About.tsx): app version (this build),
+/// update track, daemon facts from `daemon.info`
+/// (Daemon/Protocol/Host/Data, "…" until info lands),
+/// Setup Again. Protocol/Host/Data paint only once info
+/// has landed, so seeded scenes keep their shape.
+fn about_rows(st: &Settings, t: Tokens) -> Vec<El> {
+    let mut rows = vec![
+        value_row(
+            "Koko",
+            "App version and update status.",
+            env!("CARGO_PKG_VERSION"),
+            t,
+        ),
+        value_row(
+            "Daemon",
+            "Bundled with the app and updated with it.",
+            if st.daemon_version.is_empty() {
+                "…"
+            } else {
+                &st.daemon_version
+            },
+            t,
+        ),
+    ];
+    if st.daemon_protocol > 0 {
+        rows.push(value_row(
+            "Protocol",
+            "Wire protocol the daemon speaks.",
+            &st.daemon_protocol.to_string(),
+            t,
+        ));
+        if !st.daemon_host.is_empty() {
+            rows.push(value_row("Host", "This computer.", &st.daemon_host, t));
+        }
+        if !st.daemon_data_dir.is_empty() {
+            rows.push(value_row(
+                "Data",
+                "Where the daemon keeps its data.",
+                &st.daemon_data_dir,
+                t,
+            ));
+        }
+    }
+    rows.push(setting_row(
+        "Update track",
+        "Dev gets new features first and may have rough edges. Stable gets them once they have settled.",
+        select(
+            "settings-update-track",
+            if st.update_track_dev { "Dev" } else { "Stable" },
+            t,
+            |s: &mut State| {
+                s.settings.update_track_dev = !s.settings.update_track_dev;
+                let track = if s.settings.update_track_dev {
+                    "dev"
+                } else {
+                    "stable"
+                };
+                s.settings.patch("update_track", track);
+            },
+        ),
+        t,
+    ));
+    // v1 About.tsx setup-again (04b022b): closes
+    // settings, restarts the flow at hero, saved data
+    // intact.
+    rows.push(setting_row(
+        "Setup Again",
+        "Run Koko’s setup flow again. Your projects, chats, and settings stay intact.",
+        button("about-setup-again", "Setup Again", t, |s: &mut State| {
+            crate::onboarding::reopen(s);
+        }),
+        t,
+    ));
+    rows
+}
+
 fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
     let st = &s.settings;
+    // Live = a daemon settings document is held. The
+    // seeded scenes paint the v1 reference seed; live,
+    // rows with no daemon read yet paint the honest
+    // unknown (v1 loading "…"/"Checking…") instead of a
+    // hardcoded claim (docs/storage-r29.md).
+    let live = st.doc.is_some();
+    let claim = |seeded: &'static str| if live { "…" } else { seeded };
     match id {
         "integrations" => vec![section(
             "Connectors",
@@ -8917,16 +9113,48 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
                     st,
                     t,
                 ),
-                value_row("GitHub", "Connected · This computer", "Connected", t),
-                value_row("Linear", "Not connected", "Connect", t),
+                value_row(
+                    "GitHub",
+                    if live {
+                        "This computer"
+                    } else {
+                        "Connected · This computer"
+                    },
+                    claim("Connected"),
+                    t,
+                ),
+                value_row(
+                    "Linear",
+                    if live { "…" } else { "Not connected" },
+                    claim("Connect"),
+                    t,
+                ),
             ],
             t,
         )],
         "skills" => vec![section(
             "Skills",
             vec![
-                value_row("ohmyrust", "This computer · in sync", "Synced", t),
-                value_row("ponytail", "This computer · in sync", "Synced", t),
+                value_row(
+                    "ohmyrust",
+                    if live {
+                        "This computer"
+                    } else {
+                        "This computer · in sync"
+                    },
+                    claim("Synced"),
+                    t,
+                ),
+                value_row(
+                    "ponytail",
+                    if live {
+                        "This computer"
+                    } else {
+                        "This computer · in sync"
+                    },
+                    claim("Synced"),
+                    t,
+                ),
                 extra_row(
                     2,
                     "Copy missing skills",
@@ -8943,7 +9171,7 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
                 value_row(
                     "Marketplaces",
                     "Sources your agents read plugins from.",
-                    "2 sources",
+                    claim("2 sources"),
                     t,
                 ),
                 extra_row(
@@ -9002,7 +9230,7 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
                     value_row(
                         "Allowed apps",
                         "Apps agents may use without asking.",
-                        "None yet",
+                        &allowed_apps_value(st),
                         t,
                     ),
                 ],
@@ -9013,7 +9241,7 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
                 vec![value_row(
                     "Driver",
                     "Accessibility and screen recording for agent control.",
-                    "Ready",
+                    if live { "Checking…" } else { "Ready" },
                     t,
                 )],
                 t,
@@ -9043,55 +9271,20 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
         "storage" => Vec::new(),
         _ => vec![
             // About
-            section(
-                "About",
-                vec![
-                    value_row("Koko", "App version and update status.", "0.3.2", t),
-                    value_row(
-                        "Daemon",
-                        "Bundled with the app and updated with it.",
-                        "kokod",
-                        t,
-                    ),
-                    setting_row(
-                        "Update track",
-                        "Dev gets new features first and may have rough edges. Stable gets them once they have settled.",
-                        select(
-                            "settings-update-track",
-                            if st.update_track_dev { "Dev" } else { "Stable" },
-                            t,
-                            |s: &mut State| {
-                                s.settings.update_track_dev = !s.settings.update_track_dev;
-                                let track = if s.settings.update_track_dev {
-                                    "dev"
-                                } else {
-                                    "stable"
-                                };
-                                s.settings.patch("update_track", track);
-                            },
-                        ),
-                        t,
-                    ),
-                    // v1 About.tsx setup-again (04b022b):
-                    // closes settings, restarts the flow at
-                    // hero, saved data intact.
-                    setting_row(
-                        "Setup Again",
-                        "Run Koko’s setup flow again. Your projects, chats, and settings stay intact.",
-                        button("about-setup-again", "Setup Again", t, |s: &mut State| {
-                            crate::onboarding::reopen(s);
-                        }),
-                        t,
-                    ),
-                ],
-                t,
-            ),
+            section("About", about_rows(st, t), t),
             section(
                 "Command line",
                 vec![value_row(
                     "Terminal command",
                     "The koko command in your terminal.",
-                    "Installed",
+                    // No cli-status seam in this build yet
+                    // (v1 platform/cli.ts); say so live
+                    // instead of claiming Installed.
+                    if live {
+                        "Not available in this build."
+                    } else {
+                        "Installed"
+                    },
                     t,
                 )],
                 t,
@@ -9100,12 +9293,12 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
     }
 }
 
-/// Settings > Storage (v1 settings/Storage.tsx): the
-/// sizes card in its loading state — `storage.stats` /
-/// `storage.reclaim` have no daemon command seam yet, so
-/// no sizes or reclaim action are faked (v1 loading paints
-/// "…" values, "Reading sizes…", and no button) — then
-/// Terminal command history, wired for real: entering the
+/// Settings > Storage (v1 settings/Storage.tsx): sizes
+/// from `storage.stats` (asked on tab entry; "…" +
+/// "Reading sizes…" until it answers, the v1 error line
+/// when it refuses), the Reclaim row per v1
+/// `reclaimView` with `storage.reclaim` behind the
+/// button, then Terminal command history, wired for real: entering the
 /// tab asks `terminals.history.list` for the kept count,
 /// "Clear history" (disabled at zero/unanswered) swaps to
 /// the destructive "Clear all" + ghost "Keep" confirm,
@@ -9113,6 +9306,239 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
 /// terminal outbox the poll already drains. A refused
 /// clear names itself under the description (v1 toasts;
 /// no toast surface here) and the confirm stays up.
+/// A 4px accent meter on an ink-12% track, 451 wide
+/// (v1 Storage `Progress`), with its tertiary line.
+fn storage_meter(fraction: f32, line: Option<String>, t: Tokens) -> El {
+    let mut meter = col().gap(6.0).pt(8.0).w(451.0).child(
+        el().w(451.0).h(4.0).radius(2.0).fill(t.wash(0.12)).child(
+            el().w(451.0 * fraction.clamp(0.0, 1.0))
+                .h(4.0)
+                .radius(2.0)
+                .fill(accent(t)),
+        ),
+    );
+    if let Some(line) = line {
+        meter = meter.child(
+            label(&line, 12.0, 400.0, t.dim(0.5))
+                .font(font(12.0, 400.0).lh(16.0))
+                .wrap()
+                .w(451.0)
+                .shrink(),
+        );
+    }
+    meter
+}
+
+/// One Storage row with a description column that may
+/// carry a meter / extra line under it (v1 `Described`).
+fn storage_row(title: &str, desc: El, control: El, t: Tokens) -> El {
+    row()
+        .items_center()
+        .gap(20.0)
+        .pl(19.0)
+        .pr(19.0)
+        .pt(17.0)
+        .pb(15.0)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(4.0)
+                .child(
+                    label(title, 14.0, 500.0, t.text)
+                        .font(font(14.0, 500.0).lh(21.0))
+                        .wrap(),
+                )
+                .child(desc),
+        )
+        .child(control)
+}
+
+fn storage_desc(text: &str, t: Tokens) -> El {
+    label(text, 14.0, 400.0, t.dim(0.57))
+        .font(font(14.0, 400.0).lh(22.4))
+        .wrap()
+        .w(451.0)
+        .shrink()
+}
+
+/// The sizes card rows (v1 `StorageView`): Database,
+/// Images and files (media-rewrite meter while moving),
+/// Terminal history when scrollback is held, and the
+/// Reclaim row for the current `reclaimView`.
+fn storage_rows(s: &State, t: Tokens) -> Vec<El> {
+    use crate::storage_rpc::{ReclaimView, format_bytes, reclaim_view};
+    let st = &s.settings;
+    let stats = st.storage.as_ref();
+    let value = |bytes: Option<u64>| bytes.map_or_else(|| "…".to_owned(), format_bytes);
+    let mut rows = vec![value_row(
+        "Database",
+        "Threads, their history and settings.",
+        &value(stats.map(|stats| stats.database_bytes)),
+        t,
+    )];
+    let moving = stats.filter(|stats| !stats.media_done);
+    if let Some(stats) = moving {
+        let line = if stats.media_total > 0 {
+            format!(
+                "Moving images out of the database · {} of {}",
+                format_count(
+                    u32::try_from(stats.media_processed.min(stats.media_total)).unwrap_or(u32::MAX)
+                ),
+                format_count(u32::try_from(stats.media_total).unwrap_or(u32::MAX)),
+            )
+        } else {
+            "Moving images out of the database".to_owned()
+        };
+        let fraction = crate::storage_rpc::fraction(stats.media_processed, stats.media_total);
+        rows.push(storage_row(
+            "Images and files",
+            col()
+                .child(storage_desc(
+                    "Screenshots, pasted images and documents agents read.",
+                    t,
+                ))
+                .child(storage_meter(fraction, Some(line), t)),
+            label(&format_bytes(stats.files_bytes), 14.0, 400.0, t.dim(0.62)),
+            t,
+        ));
+    } else {
+        rows.push(value_row(
+            "Images and files",
+            "Screenshots, pasted images and documents agents read.",
+            &value(stats.map(|stats| stats.files_bytes)),
+            t,
+        ));
+    }
+    if let Some(stats) = stats.filter(|stats| stats.terminal_scrollback_bytes > 0) {
+        rows.push(value_row(
+            "Terminal history",
+            "Kept in memory so terminals can reconnect mid-scroll.",
+            &format_bytes(stats.terminal_scrollback_bytes),
+            t,
+        ));
+    }
+    let reclaim_button = |text: &'static str| {
+        button("storage-reclaim", text, t, |s: &mut State| {
+            if s.settings.press_reclaim(s.client.is_some().into()) {
+                s.settings.queue_call(Call::StorageReclaim);
+            }
+        })
+    };
+    let (desc, control): (El, El) = match reclaim_view(stats) {
+        ReclaimView::Loading => (
+            storage_desc(
+                if st.storage_error {
+                    "Koko could not read the sizes. Reopen this page to try again."
+                } else {
+                    "Reading sizes…"
+                },
+                t,
+            ),
+            el(),
+        ),
+        ReclaimView::Idle { free } => (
+            storage_desc(
+                &format!(
+                    "Compacts the database to free about {}. It takes a few minutes, and you can keep working.",
+                    format_bytes(free)
+                ),
+                t,
+            ),
+            if st.storage_starting {
+                disabled_button("storage-reclaim", "Reclaim space", t)
+            } else {
+                reclaim_button("Reclaim space")
+            },
+        ),
+        ReclaimView::Moving => (
+            storage_desc(
+                "Available once images finish moving out of the database. Older threads keep showing their images.",
+                t,
+            ),
+            disabled_button("storage-reclaim", "Reclaim space", t),
+        ),
+        ReclaimView::Reclaiming { written, total } => {
+            let fraction =
+                written.map_or(1.0, |written| crate::storage_rpc::fraction(written, total));
+            let line = written.map(|written| {
+                format!(
+                    "{} of {} written",
+                    format_bytes(written),
+                    format_bytes(total)
+                )
+            });
+            (
+                col()
+                    .child(storage_desc(
+                        "Compacting the database. You can keep working; new messages may wait a few seconds at the end.",
+                        t,
+                    ))
+                    .child(storage_meter(fraction, line, t)),
+                disabled_button("storage-reclaim", "Reclaim space", t),
+            )
+        }
+        ReclaimView::Done { freed } => (
+            label(
+                &format!("Freed {}.", format_bytes(freed)),
+                14.0,
+                400.0,
+                t.text,
+            )
+            .font(font(14.0, 400.0).lh(22.4))
+            .wrap()
+            .w(451.0)
+            .shrink(),
+            el(),
+        ),
+        ReclaimView::LowDisk { need, free } => (
+            storage_desc(
+                &format!(
+                    "Needs about {} free to run, and this computer has {}. Free up some space, then try again.",
+                    format_bytes(need),
+                    format_bytes(free)
+                ),
+                t,
+            ),
+            el(),
+        ),
+        ReclaimView::Nothing => (
+            storage_desc("Nothing to reclaim. The database has no unused space.", t),
+            el(),
+        ),
+        ReclaimView::Failed => (
+            col()
+                .child(
+                    label(
+                        "Reclaiming stopped before it finished.",
+                        14.0,
+                        400.0,
+                        if t.dark {
+                            hue(0x00FF_8A83)
+                        } else {
+                            hue(0x00C4_2520)
+                        },
+                    )
+                    .font(font(14.0, 400.0).lh(22.4))
+                    .wrap()
+                    .w(451.0)
+                    .shrink(),
+                )
+                .child(storage_desc(
+                    "Your data is unchanged. Try again, and keep Koko open until it’s done.",
+                    t,
+                )),
+            if st.storage_starting {
+                disabled_button("storage-reclaim", "Try again", t)
+            } else {
+                reclaim_button("Try again")
+            },
+        ),
+    };
+    rows.push(storage_row("Reclaim space", desc, control, t));
+    rows
+}
+
 fn storage_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     let total = s.rest.term.history_total;
@@ -9183,20 +9609,7 @@ fn storage_pane(s: &State, t: Tokens) -> Vec<El> {
         );
     }
     vec![
-        section(
-            "Storage",
-            vec![
-                value_row("Database", "Threads, their history and settings.", "…", t),
-                value_row(
-                    "Images and files",
-                    "Screenshots, pasted images and documents agents read.",
-                    "…",
-                    t,
-                ),
-                setting_row("Reclaim space", "Reading sizes…", el(), t),
-            ],
-            t,
-        ),
+        section("Storage", storage_rows(s, t), t),
         section(
             "Terminal command history",
             vec![
@@ -15994,6 +16407,81 @@ mod tests {
         assert!(!history_clear_busy(On::Yes, Some((0, 5000)), On::No));
         assert!(!history_clear_busy(On::Yes, Some((12, 5000)), On::Yes));
         assert!(!history_clear_busy(On::No, Some((12, 5000)), On::No));
+    }
+
+    #[test]
+    fn storage_stats_and_reclaim_fold_like_v1() {
+        use crate::storage_rpc::Reclaim;
+        let mut st = Settings::default();
+        assert_eq!(
+            Call::StorageStats.rpc(),
+            ("storage.stats", serde_json::json!({}))
+        );
+        assert!(!Call::StorageStats.is_mutation());
+        assert!(Call::StorageReclaim.is_mutation());
+        // Refused read with nothing held: error line.
+        st.apply_call(&Call::StorageStats, Err("nope".to_owned()));
+        assert!(st.storage.is_none() && st.storage_error);
+        st.apply_call(
+            &Call::StorageStats,
+            Ok(serde_json::json!({
+                "database_bytes": 2_500_000,
+                "files_bytes": 512,
+                "reclaimable_bytes": 40_000_000,
+                "needed_disk_bytes": 5_000_000,
+                "media_rewrite": {"processed": 3, "total": 3, "done": true},
+                "reclaim": {"state": "idle"},
+            })),
+        );
+        assert!(!st.storage_error);
+        assert_eq!(
+            st.storage.as_ref().map(|stats| stats.database_bytes),
+            Some(2_500_000)
+        );
+        // Press guard: no client / already starting.
+        assert!(!st.press_reclaim(On::No));
+        assert!(st.press_reclaim(On::Yes));
+        assert!(!st.press_reclaim(On::Yes));
+        // Settle merges the status and refreshes sizes
+        // (v1 start() finally).
+        st.apply_call(
+            &Call::StorageReclaim,
+            Ok(serde_json::json!({
+                "state": "running", "written_bytes": 5, "total_bytes": 9,
+            })),
+        );
+        assert!(!st.storage_starting);
+        assert_eq!(
+            st.storage.as_ref().map(|stats| &stats.reclaim),
+            Some(&Reclaim::Running {
+                written_bytes: Some(5),
+                total_bytes: 9,
+                finishing: false,
+            })
+        );
+        assert_eq!(st.outbox.last(), Some(&Out::Call(Call::StorageStats)));
+        // Refused reclaim paints failed (v1 catch).
+        st.apply_call(&Call::StorageReclaim, Err("nope".to_owned()));
+        assert_eq!(
+            st.storage.as_ref().map(|stats| &stats.reclaim),
+            Some(&Reclaim::Failed)
+        );
+    }
+
+    #[test]
+    fn allowed_apps_value_reads_the_doc() {
+        let mut st = Settings::default();
+        assert_eq!(allowed_apps_value(&st), "None yet");
+        st.doc = Some(serde_json::json!({}));
+        assert_eq!(allowed_apps_value(&st), "None yet");
+        st.doc = Some(serde_json::json!({
+            "computer": {"always_allowed_apps": ["Finder"]}
+        }));
+        assert_eq!(allowed_apps_value(&st), "1 app");
+        st.doc = Some(serde_json::json!({
+            "computer": {"always_allowed_apps": ["Finder", "Safari"]}
+        }));
+        assert_eq!(allowed_apps_value(&st), "2 apps");
     }
 
     #[test]
