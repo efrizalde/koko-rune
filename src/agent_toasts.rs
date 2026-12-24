@@ -666,6 +666,25 @@ impl Toasts {
         });
     }
 
+    /// Paint one terminal notice as a toast (v1
+    /// `toast(title, {description, duration: 6000,
+    /// action: Open terminal})`): same stack, 6s.
+    /// `thread_id` is the Open target's thread; the
+    /// terminal id rides the toast id.
+    pub fn show_terminal(&mut self, notice: &crate::terminal::Notice, seq: u64) {
+        let id = format!("terminal:{}:{seq}", notice.terminal_id);
+        self.visible.retain(|t| t.id != id);
+        self.visible.push(Toast {
+            id,
+            thread_id: notice.thread_id.clone().unwrap_or_default(),
+            title: notice.title.clone(),
+            body: notice.body.clone(),
+            kind: Kind::Done,
+            approval_id: None,
+            remaining: Some(TOAST_SECS),
+        });
+    }
+
     pub fn dismiss(&mut self, id: &str) {
         self.visible.retain(|t| t.id != id);
     }

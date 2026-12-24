@@ -6629,31 +6629,60 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
     for (i, session) in term.sessions.iter().enumerate() {
         let on = term.active.as_deref() == Some(session.info.id.as_str());
         let name = session.label();
+        // v1 kit Tabs sm: label, then the unseen-outcome
+        // detail word (Done/Failed/Idle, text3) on a
+        // background tab, then a 16px close slot (glyph
+        // 11, radius 5) that keeps its room. Rune has no
+        // per-tab hover state here, so the glyph paints
+        // faint on inactive tabs instead of hover-only.
+        let marker = if on {
+            None
+        } else {
+            term.marker(&session.info.id)
+        };
+        let mut tab = row()
+            .key(format!("terminal-tab-{i}"))
+            .role("button")
+            .label(name.clone())
+            .a11y_selected(on)
+            .h(26.0)
+            .items_center()
+            .gap(6.0)
+            .pl(9.0)
+            .pr(4.0)
+            .radius(7.0)
+            .fill(if on { t.wash(0.07) } else { Color::TRANSPARENT })
+            .hover(t.wash(0.045))
+            .on_press(move |s: &mut State| s.rest.term.select(i))
+            .child(icon(&TERM, 14.0).color(t.pack(0x0079_D29C)))
+            .child(label(
+                &name,
+                12.5,
+                500.0,
+                if on && session.info.alive {
+                    t.text
+                } else {
+                    t.dim(0.65)
+                },
+            ));
+        if let Some(marker) = marker {
+            tab = tab.child(label(marker, 11.0, 500.0, t.dim(0.5)));
+        }
         strip = strip.child(
-            row()
-                .key(format!("terminal-tab-{i}"))
-                .role("button")
-                .label(name.clone())
-                .a11y_selected(on)
-                .h(26.0)
-                .items_center()
-                .gap(6.0)
-                .px(9.0)
-                .radius(7.0)
-                .fill(if on { t.wash(0.07) } else { Color::TRANSPARENT })
-                .hover(t.wash(0.045))
-                .on_press(move |s: &mut State| s.rest.term.select(i))
-                .child(icon(&TERM, 14.0).color(t.pack(0x0079_D29C)))
-                .child(label(
-                    &name,
-                    12.5,
-                    500.0,
-                    if on && session.info.alive {
-                        t.text
-                    } else {
-                        t.dim(0.65)
-                    },
-                )),
+            tab.child(
+                el().key(format!("terminal-tab-close-{i}"))
+                    .role("button")
+                    .label(format!("Close {name}"))
+                    .size(16.0, 16.0)
+                    .radius(5.0)
+                    .center()
+                    .hover(t.wash(0.10))
+                    .press_fill(t.wash(0.14))
+                    .on_press(move |s: &mut State| {
+                        s.rest.term.close_tab(i);
+                    })
+                    .child(icon(&X, 11.0).color(t.dim(if on { 0.65 } else { 0.35 }))),
+            ),
         );
     }
     // v1 dock tab chrome (62b5248 terminal ref): the
@@ -6894,7 +6923,12 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .min_h(0.0)
         .pl(24.0)
         .pr(12.0)
-        .pt(14.0);
+        .pt(14.0)
+        // Pane resize (v1 observeElementBounds -> fit):
+        // window/dock resizes refit the PTY grid.
+        .on_layout(|s: &mut State, rect: [f32; 4]| {
+            s.rest.term.resize_pane(rect[2], rect[3]);
+        });
     if let Some(error) = &term.error {
         screen = screen.child(
             label(error, 12.0, 400.0, t.red)

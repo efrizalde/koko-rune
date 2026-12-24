@@ -22,7 +22,19 @@
 //! `terminals.history.list{query?, thread_id?, failures_only,
 //! limit}` -> `{entries:[{command, display_command,
 //! exit_code, ...}], total, cap}`;
-//! `terminals.history.clear{}` -> `{cleared}`.
+//! `terminals.history.clear{}` -> `{cleared}`;
+//! `terminals.visibility{visible}` (feature
+//! `terminal.visibility.v1`) votes this window's
+//! occlusion state so the daemon pauses terminal
+//! polling only while every client is hidden (v1
+//! `nav/live.ts`); `terminals.activity.set{enabled}`
+//! (feature `terminals.activity.v1`) opts this
+//! connection into `terminal.activity` reports, which
+//! feed the attention tracker below (v1
+//! `terminal/attention.ts` + `notify.ts`): long-command
+//! / exited / sustained-then-quiet notices, Done/Failed/
+//! Idle tab markers until viewed. Per-tab close and
+//! pane-fit resize port v1 `Terminal.tsx`/`fit.ts`.
 //! Listed/created terminals subscribe once (replay), input is
 //! the typed line + `\r`, a failed input restores the line.
 //!
@@ -170,10 +182,15 @@ pub enum Out {
         /// Thread scope.
         thread_id: Option<String>,
     },
-    /// `terminals.create` in a thread scope.
+    /// `terminals.create` in a thread scope, at the
+    /// pane's fitted size (v1 `cols()`/`rows: 24`).
     Create {
         /// Thread scope.
         thread_id: Option<String>,
+        /// Fitted columns.
+        cols: u16,
+        /// Fitted rows.
+        rows: u16,
     },
     /// `terminals.subscribe` with scrollback replay.
     Subscribe {
@@ -205,6 +222,17 @@ pub enum Out {
         /// Terminal to close.
         terminal_id: String,
     },
+    /// `terminals.visibility`: this window's vote.
+    Visibility {
+        /// Window on screen (not occluded/minimized).
+        visible: bool,
+    },
+    /// `terminals.activity.set`: activity reports on/off
+    /// for this connection.
+    ActivitySet {
+        /// Reports wanted.
+        enabled: bool,
+    },
     /// `terminals.history.list`: the v1 panel ask.
     History {
         /// Thread scope (`None` = all projects).
@@ -231,10 +259,14 @@ impl Out {
     pub fn call(&self) -> (&'static str, Value) {
         match self {
             Self::List { thread_id } => ("terminals.list", scoped(thread_id)),
-            Self::Create { thread_id } => {
+            Self::Create {
+                thread_id,
+                cols,
+                rows,
+            } => {
                 let mut params = scoped(thread_id);
-                params["cols"] = json!(COLS);
-                params["rows"] = json!(ROWS);
+                params["cols"] = json!(cols);
+                params["rows"] = json!(rows);
                 ("terminals.create", params)
             }
             Self::Subscribe { terminal_id } => (
@@ -276,6 +308,10 @@ impl Out {
                 params["limit"] = json!(HISTORY_LIMIT);
                 ("terminals.history.list", params)
             }
+            Self::Visibility { visible } => ("terminals.visibility", json!({ "visible": visible })),
+            Self::ActivitySet { enabled } => {
+                ("terminals.activity.set", json!({ "enabled": enabled }))
+            }
             Self::HistoryClear => ("terminals.history.clear", json!({})),
             Self::AskHistory { thread_id } => (
                 "terminals.history.list",
@@ -315,6 +351,14 @@ impl Out {
             },
             Self::Close { terminal_id } => In::Closed {
                 terminal_id: terminal_id.clone(),
+                result: Err(reason),
+            },
+            Self::Visibility { visible } => In::VisibilitySettled {
+                visible: *visible,
+                result: Err(reason),
+            },
+            Self::ActivitySet { enabled } => In::ActivitySettled {
+                enabled: *enabled,
                 result: Err(reason),
             },
             Self::History { .. } => In::History(Err(reason)),
@@ -387,6 +431,30 @@ pub enum In {
         /// PTY bytes, may split a UTF-8 char across chunks.
         bytes: Vec<u8>,
     },
+    /// `terminals.visibility` settled; a failure rolls
+    /// the applied vote back so the next sync retries
+    /// (v1 `.catch(() => {})` + re-vote on open).
+    VisibilitySettled {
+        /// Vote that was sent.
+        visible: bool,
+        /// Ok, or the daemon's error line.
+        result: Result<(), String>,
+    },
+    /// `terminals.activity.set` settled; same rollback.
+    ActivitySettled {
+        /// Setting that was sent.
+        enabled: bool,
+        /// Ok, or the daemon's error line.
+        result: Result<(), String>,
+    },
+    /// `terminal.activity`: name/outcome only, never
+    /// output text (v1 attention wiring).
+    Activity {
+        /// Terminal reporting.
+        terminal_id: String,
+        /// What happened.
+        kind: ActivityKind,
+    },
     /// `terminal.exited` / activity `exited`.
     Exited {
         /// Terminal that exited.
@@ -394,6 +462,67 @@ pub enum In {
         /// Exit code, when reported.
         exit_code: Option<i32>,
     },
+}
+
+/// One `terminal.activity` report kind (v1
+/// `TerminalActivityNotification`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityKind {
+    /// Output heartbeat: bytes since the last report.
+    Output {
+        /// Bytes written.
+        bytes: u64,
+    },
+    /// A shell-reported command finished.
+    CommandFinished {
+        /// Exit code, when reported.
+        exit_code: Option<i32>,
+        /// How long it ran.
+        duration_ms: u64,
+    },
+    /// The program exited on its own.
+    Exited {
+        /// Exit code, when reported.
+        exit_code: Option<i32>,
+    },
+}
+
+/// Tab marker outcome (v1 `TerminalOutcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Finished cleanly.
+    Done,
+    /// Finished with a non-zero exit.
+    Failed,
+    /// Sustained output went quiet.
+    Idle,
+}
+
+impl Outcome {
+    /// The tab strip's marker word (v1 `terminalMarker`).
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::Done => "Done",
+            Self::Failed => "Failed",
+            Self::Idle => "Idle",
+        }
+    }
+}
+
+/// One attention notice for the caller to announce
+/// (toast / OS post, gated by the terminal
+/// notifications setting; the marker is passive and
+/// stays either way, v1 `deliver`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// Terminal that finished.
+    pub terminal_id: String,
+    /// Owning thread, when scoped (toast Open target).
+    pub thread_id: Option<String>,
+    /// Terminal name (tab label).
+    pub title: String,
+    /// Outcome line (v1 `terminalNoticeText` body).
+    pub body: String,
 }
 
 /// One completed terminal line. `exit_code` is the OSC 133
@@ -3542,6 +3671,65 @@ pub struct Terminals {
     /// Alternate-screen wheel remainder toward the next
     /// arrow key (v1 `arrowDelta`).
     arrow_delta: f32,
+    /// Fitted pane size from the last layout report;
+    /// `(0, 0)` = not laid out yet, read as
+    /// [`COLS`]/[`ROWS`] (the seeded geometry).
+    pane: (u16, u16),
+    /// Visibility vote last sent on this connection;
+    /// `None` = fresh connection, nothing voted yet
+    /// (the daemon starts a connection visible, v1).
+    voted_visible: Option<bool>,
+    /// Activity setting last sent on this connection.
+    activity_applied: Option<bool>,
+    /// Reader is looking at the active tab right now
+    /// (pane open, window visible + focused; caller
+    /// told). Viewing settles markers/notices silently.
+    viewing: bool,
+    /// Output episodes per terminal (v1 attention).
+    episodes: Vec<(String, Episode)>,
+    /// Unseen outcomes per terminal: the tab marker.
+    unseen: Vec<(String, Outcome)>,
+    /// Notices waiting for the caller to announce.
+    pub notices: Vec<Notice>,
+}
+
+/// One sustained-output episode (v1 attention
+/// `Episode`): first/last report ms + byte total.
+#[derive(Debug, Clone, Copy)]
+struct Episode {
+    first_ms: u64,
+    last_ms: u64,
+    bytes: u64,
+}
+
+/// v1 attention thresholds (`terminal/attention.ts`):
+/// a shell command must run 30s to be news; output
+/// must span 20s and 512 bytes, then stay quiet 10s.
+const COMMAND_MIN_MS: u64 = 30_000;
+const SUSTAINED_MS: u64 = 20_000;
+const SUSTAINED_BYTES: u64 = 512;
+const QUIET_MS: u64 = 10_000;
+
+/// Columns/rows xterm.js picks for a host of this size
+/// (v1 `fitTerminal`, CELL 7 / ROW 21.5): pane padding
+/// 12, xterm padding 12/10, 14px scrollbar reserved.
+pub fn fit_terminal(width: f32, height: f32) -> (u16, u16) {
+    let host_w = (width - 24.0).round().max(0.0);
+    let host_h = (height - 12.0).round();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "fitted size clamped to the grid range next"
+    )]
+    let cols = (((host_w - 24.0 - 14.0) / 7.0).floor() as i32).clamp(2, 512);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "fitted size clamped to the grid range next"
+    )]
+    let rows = (((host_h - 20.0) / 21.5).floor() as i32).clamp(1, 256);
+    (
+        u16::try_from(cols).unwrap_or(COLS),
+        u16::try_from(rows).unwrap_or(ROWS),
+    )
 }
 
 impl Terminals {
@@ -3626,7 +3814,16 @@ impl Terminals {
     /// Connection (re)established while the pane is open:
     /// subscriptions died with the socket, so re-list and let
     /// subscribe-on-list replay scrollback.
+    /// Fresh connection: it starts visible with reports
+    /// on at the daemon, so both votes re-send (v1
+    /// onOpen + link re-apply).
+    pub fn connection_reset(&mut self) {
+        self.voted_visible = None;
+        self.activity_applied = None;
+    }
+
     pub fn relist(&mut self) {
+        self.connection_reset();
         if self.seeded {
             return;
         }
@@ -3642,6 +3839,7 @@ impl Terminals {
     /// Connection dropped: output stops; named in the pane
     /// only through the app-level connection surface.
     pub fn disconnected(&mut self) {
+        self.connection_reset();
         for session in &mut self.sessions {
             session.subscribed = false;
         }
@@ -3656,17 +3854,250 @@ impl Terminals {
         }
         self.loading = true;
         self.error = None;
+        let (cols, rows) = self.pane_size();
         self.outbox.push(Out::Create {
             thread_id: self.scope.clone().flatten(),
+            cols: cols.max(20),
+            rows,
         });
     }
 
-    /// Tab picked.
+    /// Tab picked. Looking at it clears its marker
+    /// (v1 `terminalAttention.viewed`).
     pub fn select(&mut self, index: usize) {
         if let Some(session) = self.sessions.get(index) {
             self.active = Some(session.info.id.clone());
+            let id = session.info.id.clone();
+            self.unseen.retain(|(seen, _)| *seen != id);
             self.ensure_subscribed(index);
             self.ensure_pane_size(index);
+        }
+    }
+
+    /// The fitted pane size; seeded geometry until the
+    /// first layout report lands.
+    pub fn pane_size(&self) -> (u16, u16) {
+        if self.pane.0 == 0 {
+            (COLS, ROWS)
+        } else {
+            self.pane
+        }
+    }
+
+    /// Host laid out at this size (v1 `fit()` on
+    /// bounds change): refit the grid and tell the
+    /// daemon, only when the fitted size changed.
+    /// Seeded scenes never resize (parity geometry).
+    pub fn resize_pane(&mut self, width: f32, height: f32) {
+        if self.seeded || width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let size = fit_terminal(width, height);
+        if size == self.pane_size() {
+            self.pane = size;
+            return;
+        }
+        self.pane = size;
+        if let Some(at) = self
+            .active
+            .as_ref()
+            .and_then(|id| self.sessions.iter().position(|s| &s.info.id == id))
+        {
+            self.ensure_pane_size(at);
+        }
+    }
+
+    /// Vote this window's visibility (v1
+    /// `voteVisibility`): feature-gated by the caller,
+    /// deduped per connection, re-sent after a
+    /// reconnect clears the applied vote.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn vote_visibility(&mut self, visible: bool, supported: bool) {
+        if self.seeded || !supported || self.voted_visible == Some(visible) {
+            return;
+        }
+        self.voted_visible = Some(visible);
+        self.outbox.push(Out::Visibility { visible });
+    }
+
+    /// Opt this connection into activity reports (v1
+    /// `terminals.activity.set` gate): the local
+    /// machine is always shown, so reports stay on;
+    /// deduped per connection like the vote.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn set_activity(&mut self, enabled: bool, supported: bool) {
+        if self.seeded || !supported || self.activity_applied == Some(enabled) {
+            return;
+        }
+        self.activity_applied = Some(enabled);
+        self.outbox.push(Out::ActivitySet { enabled });
+    }
+
+    /// Caller-told viewing state (pane open + window
+    /// visible/focused). Becoming viewing clears the
+    /// active tab's marker (v1 settle tick).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn set_viewing(&mut self, viewing: bool) {
+        self.viewing = viewing;
+        if viewing && let Some(active) = self.active.clone() {
+            self.unseen.retain(|(id, _)| *id != active);
+        }
+    }
+
+    /// The marker a tab carries until viewed, if any.
+    pub fn marker(&self, terminal_id: &str) -> Option<&'static str> {
+        self.unseen
+            .iter()
+            .find(|(id, _)| id == terminal_id)
+            .map(|(_, outcome)| outcome.marker())
+    }
+
+    /// An output episode is open: poll must keep
+    /// ticking for the quiet check.
+    pub fn needs_attention_tick(&self) -> bool {
+        !self.episodes.is_empty()
+    }
+
+    /// Quiet check (v1 attention `tick`, 1s timer):
+    /// sustained output gone quiet announces once per
+    /// episode; the viewed terminal settles silently.
+    pub fn tick_attention(&mut self, now_ms: u64) {
+        let mut notices = Vec::new();
+        let mut keep = Vec::new();
+        for (id, episode) in std::mem::take(&mut self.episodes) {
+            if now_ms.saturating_sub(episode.last_ms) < QUIET_MS {
+                keep.push((id, episode));
+                continue;
+            }
+            let viewing = self.viewing && self.active.as_deref() == Some(&id);
+            if viewing
+                || episode.last_ms.saturating_sub(episode.first_ms) < SUSTAINED_MS
+                || episode.bytes < SUSTAINED_BYTES
+            {
+                continue;
+            }
+            if let Some(notice) = self.announce(
+                &id,
+                Outcome::Idle,
+                "Output stopped. It may have finished.".to_owned(),
+            ) {
+                notices.push(notice);
+            }
+        }
+        self.episodes = keep;
+        self.notices.extend(notices);
+    }
+
+    /// Record an unseen outcome + build its notice,
+    /// unless the reader is looking at that terminal
+    /// (then it settles silently, marker included).
+    fn announce(&mut self, terminal_id: &str, outcome: Outcome, body: String) -> Option<Notice> {
+        let session = self.sessions.iter().find(|s| s.info.id == terminal_id)?;
+        let notice = Notice {
+            terminal_id: terminal_id.to_owned(),
+            thread_id: session.info.thread_id.clone(),
+            title: session.label(),
+            body,
+        };
+        if self.viewing && self.active.as_deref() == Some(terminal_id) {
+            self.unseen.retain(|(id, _)| id != terminal_id);
+            return None;
+        }
+        self.unseen.retain(|(id, _)| id != terminal_id);
+        self.unseen.push((terminal_id.to_owned(), outcome));
+        Some(notice)
+    }
+
+    /// Fold one activity report (v1 `onActivity`):
+    /// unknown terminals (sign-in sheet, agent runs)
+    /// never announce; there is no tab to focus.
+    fn apply_activity(&mut self, terminal_id: &str, kind: ActivityKind, now_ms: u64) {
+        if !self.sessions.iter().any(|s| s.info.id == terminal_id) {
+            return;
+        }
+        match kind {
+            ActivityKind::Output { bytes } => {
+                match self.episodes.iter_mut().find(|(id, _)| id == terminal_id) {
+                    Some((_, episode)) if now_ms.saturating_sub(episode.last_ms) < QUIET_MS => {
+                        episode.last_ms = now_ms;
+                        episode.bytes = episode.bytes.saturating_add(bytes);
+                    }
+                    Some((_, episode)) => {
+                        *episode = Episode {
+                            first_ms: now_ms,
+                            last_ms: now_ms,
+                            bytes,
+                        };
+                    }
+                    None => self.episodes.push((
+                        terminal_id.to_owned(),
+                        Episode {
+                            first_ms: now_ms,
+                            last_ms: now_ms,
+                            bytes,
+                        },
+                    )),
+                }
+            }
+            ActivityKind::CommandFinished {
+                exit_code,
+                duration_ms,
+            } => {
+                self.episodes.retain(|(id, _)| id != terminal_id);
+                if duration_ms < COMMAND_MIN_MS {
+                    return;
+                }
+                let failed = exit_code.is_some_and(|code| code != 0);
+                let body = if failed {
+                    format!(
+                        "Command failed with exit code {}.",
+                        exit_code.unwrap_or_default()
+                    )
+                } else {
+                    "Command finished.".to_owned()
+                };
+                let outcome = if failed {
+                    Outcome::Failed
+                } else {
+                    Outcome::Done
+                };
+                if let Some(notice) = self.announce(terminal_id, outcome, body) {
+                    self.notices.push(notice);
+                }
+            }
+            ActivityKind::Exited { exit_code } => {
+                self.episodes.retain(|(id, _)| id != terminal_id);
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.info.id == terminal_id)
+                    && session.info.alive
+                {
+                    session.info.alive = false;
+                    session.info.exit_code = exit_code;
+                    session.exit_line(exit_code);
+                }
+                let failed = exit_code.is_some_and(|code| code != 0);
+                let body = match (failed, exit_code) {
+                    (true, Some(code)) => format!("Failed with exit code {code}."),
+                    (false, None) => "Exited.".to_owned(),
+                    _ => "Finished.".to_owned(),
+                };
+                let outcome = if failed {
+                    Outcome::Failed
+                } else {
+                    Outcome::Done
+                };
+                if let Some(notice) = self.announce(terminal_id, outcome, body) {
+                    self.notices.push(notice);
+                }
+            }
         }
     }
 
@@ -3979,6 +4410,43 @@ impl Terminals {
         true
     }
 
+    /// Per-tab close (v1 tab ✕ / `close(id)`): remove
+    /// now, tell the daemon, forget its marker; closing
+    /// the last tab opens a fresh shell (the pane always
+    /// shows a live terminal). A refusal is named and
+    /// the next list restores it.
+    pub fn close_tab(&mut self, index: usize) -> bool {
+        let Some(session) = self.sessions.get(index) else {
+            return false;
+        };
+        let id = session.info.id.clone();
+        let was_active = self.active.as_deref() == Some(&id);
+        self.sessions.remove(index);
+        self.unseen.retain(|(seen, _)| *seen != id);
+        self.episodes.retain(|(seen, _)| *seen != id);
+        if was_active {
+            self.active = self
+                .sessions
+                .get(index.min(self.sessions.len().saturating_sub(1)))
+                .map(|s| s.info.id.clone());
+            if let Some(at) = self
+                .active
+                .as_ref()
+                .and_then(|active| self.sessions.iter().position(|s| &s.info.id == active))
+            {
+                self.ensure_subscribed(at);
+                self.ensure_pane_size(at);
+            }
+        }
+        if !id.is_empty() && !self.seeded {
+            self.outbox.push(Out::Close { terminal_id: id });
+            if self.sessions.is_empty() {
+                self.create();
+            }
+        }
+        true
+    }
+
     /// History panel opened: v1 resets the query and asks
     /// (scope/failures keep their toggles).
     pub fn load_history(&mut self) {
@@ -4076,18 +4544,18 @@ impl Terminals {
         if self.seeded {
             return;
         }
+        let (cols, rows) = self.pane_size();
         if let Some(session) = self.sessions.get_mut(index)
-            && session.info.alive
             && !session.info.id.is_empty()
-            && (session.info.cols != COLS || session.info.rows != ROWS)
+            && (session.info.cols != cols || session.info.rows != rows)
         {
-            session.resize_grid(COLS, ROWS);
-            session.info.cols = COLS;
-            session.info.rows = ROWS;
+            session.resize_grid(cols, rows);
+            session.info.cols = cols;
+            session.info.rows = rows;
             self.outbox.push(Out::Resize {
                 terminal_id: session.info.id.clone(),
-                cols: COLS,
-                rows: ROWS,
+                cols,
+                rows,
             });
         }
     }
@@ -4095,6 +4563,16 @@ impl Terminals {
     /// Folds one daemon settle/notification. Returns a typed
     /// line to restore into the input box on input failure.
     pub fn apply(&mut self, incoming: In) -> Option<String> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or_default();
+        self.apply_at(incoming, now_ms)
+    }
+
+    /// [`Self::apply`] with the attention clock fed by
+    /// the caller (v1 attention is clock-fed/testable).
+    pub fn apply_at(&mut self, incoming: In, now_ms: u64) -> Option<String> {
         match incoming {
             In::Listed(Ok(infos)) => {
                 self.loading = false;
@@ -4120,6 +4598,10 @@ impl Terminals {
                     }
                 }
                 self.sessions = sessions;
+                self.unseen
+                    .retain(|(id, _)| self.sessions.iter().any(|s| &s.info.id == id));
+                self.episodes
+                    .retain(|(id, _)| self.sessions.iter().any(|s| &s.info.id == id));
                 if self
                     .active
                     .as_ref()
@@ -4202,6 +4684,22 @@ impl Terminals {
                 if let Err(reason) = result {
                     self.error = Some(format!("Terminal close failed: {reason}"));
                 }
+                None
+            }
+            In::VisibilitySettled { visible, result } => {
+                if result.is_err() && self.voted_visible == Some(visible) {
+                    self.voted_visible = None;
+                }
+                None
+            }
+            In::ActivitySettled { enabled, result } => {
+                if result.is_err() && self.activity_applied == Some(enabled) {
+                    self.activity_applied = None;
+                }
+                None
+            }
+            In::Activity { terminal_id, kind } => {
+                self.apply_activity(&terminal_id, kind, now_ms);
                 None
             }
             In::History(Ok(page)) => {
@@ -4704,7 +5202,12 @@ mod tests {
             ("terminals.list", json!({ "thread_id": "t1" }))
         );
         assert_eq!(
-            Out::Create { thread_id: None }.call(),
+            Out::Create {
+                thread_id: None,
+                cols: COLS,
+                rows: ROWS,
+            }
+            .call(),
             ("terminals.create", json!({ "cols": COLS, "rows": ROWS }))
         );
         let (method, params) = Out::Input {
@@ -5043,7 +5546,9 @@ mod tests {
         assert_eq!(
             term.outbox,
             [Out::Create {
-                thread_id: Some("t1".into())
+                thread_id: Some("t1".into()),
+                cols: COLS,
+                rows: ROWS,
             }]
         );
         term.outbox.clear();
@@ -5833,5 +6338,182 @@ mod tests {
         assert!(term.tick_sync());
         assert!(!term.sync_held());
         assert!(!term.active_session().unwrap().synchronized_output());
+    }
+
+    #[test]
+    fn votes_dedupe_rollback_and_resend_on_reconnect() {
+        let mut term = Terminals::default();
+        term.vote_visibility(true, false);
+        term.set_activity(true, false);
+        assert!(term.outbox.is_empty(), "unsupported daemon: no votes");
+        term.vote_visibility(true, true);
+        term.vote_visibility(true, true);
+        term.set_activity(true, true);
+        assert_eq!(
+            term.outbox,
+            [
+                Out::Visibility { visible: true },
+                Out::ActivitySet { enabled: true },
+            ]
+        );
+        assert_eq!(
+            Out::Visibility { visible: false }.call(),
+            ("terminals.visibility", json!({ "visible": false }))
+        );
+        assert_eq!(
+            Out::ActivitySet { enabled: false }.call(),
+            ("terminals.activity.set", json!({ "enabled": false }))
+        );
+        // A refused vote rolls back so the next sync retries.
+        term.apply(In::VisibilitySettled {
+            visible: true,
+            result: Err("nope".into()),
+        });
+        term.outbox.clear();
+        term.vote_visibility(true, true);
+        assert_eq!(term.outbox, [Out::Visibility { visible: true }]);
+        // Reconnect: fresh connection re-votes both.
+        term.connection_reset();
+        term.outbox.clear();
+        term.vote_visibility(true, true);
+        term.set_activity(true, true);
+        assert_eq!(term.outbox.len(), 2);
+    }
+
+    #[test]
+    fn close_tab_removes_marker_and_last_tab_recreates() {
+        let mut term = Terminals::default();
+        term.apply(In::Listed(Ok(vec![info("term-1"), info("term-2")])));
+        term.outbox.clear();
+        // Background finish marks term-2.
+        term.apply_at(
+            In::Activity {
+                terminal_id: "term-2".into(),
+                kind: ActivityKind::CommandFinished {
+                    exit_code: Some(1),
+                    duration_ms: 60_000,
+                },
+            },
+            1_000,
+        );
+        assert_eq!(term.marker("term-2"), Some("Failed"));
+        assert_eq!(term.notices.len(), 1);
+        assert_eq!(term.notices[0].body, "Command failed with exit code 1.");
+        // Selecting it clears the marker; closing the
+        // background tab keeps the active one.
+        term.select(1);
+        assert_eq!(term.marker("term-2"), None);
+        term.outbox.clear();
+        assert!(term.close_tab(0));
+        assert_eq!(term.active.as_deref(), Some("term-2"));
+        assert_eq!(
+            term.outbox,
+            [Out::Close {
+                terminal_id: "term-1".into()
+            }]
+        );
+        // Last tab: close + fresh shell (v1).
+        term.outbox.clear();
+        assert!(term.close_tab(0));
+        assert!(term.sessions.is_empty());
+        assert!(matches!(term.outbox[0], Out::Close { .. }));
+        assert!(matches!(term.outbox[1], Out::Create { .. }));
+        assert!(!term.close_tab(0));
+    }
+
+    #[test]
+    fn attention_thresholds_viewing_and_quiet() {
+        let mut term = Terminals::default();
+        term.apply(In::Listed(Ok(vec![info("term-1"), info("term-2")])));
+        term.outbox.clear();
+        // Short command: silent. Unknown terminal: silent.
+        for (id, duration_ms) in [("term-2", 5_000), ("ghost", 90_000)] {
+            term.apply_at(
+                In::Activity {
+                    terminal_id: id.into(),
+                    kind: ActivityKind::CommandFinished {
+                        exit_code: Some(0),
+                        duration_ms,
+                    },
+                },
+                0,
+            );
+        }
+        assert!(term.notices.is_empty() && term.marker("term-2").is_none());
+        // Sustained output then quiet: one Idle notice.
+        term.apply_at(
+            In::Activity {
+                terminal_id: "term-2".into(),
+                kind: ActivityKind::Output { bytes: 300 },
+            },
+            0,
+        );
+        term.apply_at(
+            In::Activity {
+                terminal_id: "term-2".into(),
+                kind: ActivityKind::Output { bytes: 300 },
+            },
+            21_000,
+        );
+        term.tick_attention(30_000);
+        assert!(term.notices.is_empty(), "not quiet yet");
+        term.tick_attention(31_000);
+        assert_eq!(term.marker("term-2"), Some("Idle"));
+        assert_eq!(term.notices.len(), 1);
+        term.tick_attention(60_000);
+        assert_eq!(term.notices.len(), 1, "once per episode");
+        // Viewing the active tab settles its exit silently
+        // but still marks it exited.
+        term.set_viewing(true);
+        term.apply_at(
+            In::Activity {
+                terminal_id: "term-1".into(),
+                kind: ActivityKind::Exited { exit_code: Some(0) },
+            },
+            70_000,
+        );
+        assert_eq!(term.notices.len(), 1);
+        assert_eq!(term.marker("term-1"), None);
+        assert!(!term.sessions[0].info.alive);
+    }
+
+    #[test]
+    fn pane_fit_and_resize_propagation() {
+        // v1 fitTerminal at the 538-wide dock host.
+        assert_eq!(fit_terminal(538.0, 800.0), (68, 35));
+        assert_eq!(fit_terminal(10.0, 10.0), (2, 1));
+        let mut term = Terminals::default();
+        term.apply(In::Listed(Ok(vec![info("term-1")])));
+        term.outbox.clear();
+        term.resize_pane(538.0, 800.0);
+        assert_eq!(term.pane_size(), (68, 35));
+        assert_eq!(
+            term.outbox,
+            [Out::Resize {
+                terminal_id: "term-1".into(),
+                cols: 68,
+                rows: 35,
+            }]
+        );
+        // Same fitted size: no repeat resize.
+        term.resize_pane(540.0, 805.0);
+        assert_eq!(term.outbox.len(), 1);
+        // Create uses the fitted size.
+        term.outbox.clear();
+        term.create();
+        assert!(matches!(
+            term.outbox[0],
+            Out::Create {
+                cols: 68,
+                rows: 35,
+                ..
+            }
+        ));
+        // Seeded scenes never resize.
+        let mut seeded = Terminals::default();
+        seeded.seed(vec!["hi".into()]);
+        seeded.resize_pane(538.0, 800.0);
+        assert_eq!(seeded.pane_size(), (COLS, ROWS));
+        assert!(seeded.outbox.is_empty());
     }
 }
