@@ -810,15 +810,156 @@ fn parse_custom(value: &Value, fallback_name: &str) -> Option<ThemeDef> {
     })
 }
 
-/// Import a Koko share code or a `themes/*.json` body (v1
-/// `parseKokoPayload` core; Codex/VS Code/Zed/Ghostty/base16
-/// importers are slice 5). Surface/ink/accent must be valid
-/// hex here, unlike the tolerant file load.
+/// Import a theme from pasted text (v1
+/// `importThemeFromText`): Koko/Codex share codes, VS Code
+/// JSON, Zed JSON, Ghostty config, base16 JSON/YAML, and
+/// plain `themes/*.json` bodies. Error wording is v1's.
 pub fn import_text(raw: &str) -> Result<ThemeDef, String> {
     let text = raw.trim();
-    let json_text = text.strip_prefix("koko-theme-v1:").unwrap_or(text);
-    let value: Value = serde_json::from_str(json_text)
-        .map_err(|_| "That doesn't look like a Koko theme code or theme JSON.".to_owned())?;
+    if text.is_empty() {
+        return Err("Paste a theme share code, JSON file, or Ghostty config first.".to_owned());
+    }
+    if let Some(rest) = text.strip_prefix("koko-theme-v1:") {
+        let rest = rest.trim();
+        let json_text = if rest.starts_with('{') {
+            rest.to_owned()
+        } else {
+            percent_decode(rest)
+        };
+        let value: Value = serde_json::from_str(&json_text)
+            .map_err(|_| "The Koko theme code does not contain valid JSON.".to_owned())?;
+        if !value.is_object() {
+            return Err("Invalid Koko theme payload.".to_owned());
+        }
+        return import_koko(&value);
+    }
+    if let Some(rest) = text.strip_prefix("codex-theme-v1:") {
+        let rest = rest.trim();
+        let json_text = if rest.starts_with('{') {
+            rest.to_owned()
+        } else {
+            percent_decode(rest)
+        };
+        let value: Value = serde_json::from_str(&json_text)
+            .map_err(|_| "Theme share string does not contain valid JSON.".to_owned())?;
+        let code_id = value
+            .get("codeThemeId")
+            .and_then(Value::as_str)
+            .unwrap_or("codex")
+            .to_owned();
+        let theme = value.get("theme").cloned().unwrap_or_else(|| json!({}));
+        let mut payload = json!({ "seed": theme });
+        if let Some(variant) = value.get("variant") {
+            payload["variant"] = variant.clone();
+        }
+        let mut def = import_koko(&payload)?;
+        def.name = code_id
+            .split('-')
+            .map(|word| {
+                let mut chars = word.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    first.to_uppercase().collect::<String>() + chars.as_str()
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        def.id = slug(&code_id);
+        return Ok(def);
+    }
+    if text.starts_with('{') {
+        // VS Code JSONC: strip full-line comments and
+        // trailing commas lightly (v1 does the same).
+        let stripped: String = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut cleaned = String::with_capacity(stripped.len());
+        let mut chars = stripped.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == ',' {
+                let mut lookahead = chars.clone();
+                let next = loop {
+                    match lookahead.next() {
+                        Some(next) if next.is_whitespace() => {}
+                        other => break other,
+                    }
+                };
+                if matches!(next, Some('}' | ']')) {
+                    continue;
+                }
+            }
+            cleaned.push(ch);
+        }
+        let value: Value = serde_json::from_str(&cleaned)
+            .map_err(|_| "Could not parse theme JSON. Check for syntax errors.".to_owned())?;
+        if !value.is_object() {
+            return Err("Theme JSON must be an object.".to_owned());
+        }
+        if value.get("seed").is_some_and(Value::is_object) {
+            return import_koko(&value);
+        }
+        if value.get("themes").is_some_and(Value::is_array) {
+            return import_zed(&value);
+        }
+        if value.get("colors").is_some_and(Value::is_object) {
+            return import_vscode(&value);
+        }
+        if value.get("base00").is_some_and(Value::is_string)
+            && value.get("base05").is_some_and(Value::is_string)
+        {
+            let map: std::collections::HashMap<String, String> = value
+                .as_object()
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(key, val)| {
+                            val.as_str().map(|val| (key.clone(), val.to_owned()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return import_base16(&map);
+        }
+        return Err(
+            "Unrecognized theme JSON format. Supported: Koko, VS Code, Zed, and Base16.".to_owned(),
+        );
+    }
+    if let Some(def) = import_ghostty(text) {
+        return Ok(def);
+    }
+    if text.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("base00")
+            .is_some_and(|rest| rest.trim_start().starts_with(':'))
+    }) {
+        let mut map = std::collections::HashMap::new();
+        for line in text.lines() {
+            if let Some((key, val)) = line.split_once(':') {
+                let key = key.trim();
+                if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    let val = val
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_matches(['\'', '"'])
+                        .trim()
+                        .to_owned();
+                    map.insert(key.to_owned(), val);
+                }
+            }
+        }
+        return import_base16(&map);
+    }
+    Err(
+        "Unrecognized theme format. Supported: Koko share code, Codex share code, VS Code JSON, Zed JSON, Ghostty, and Base16."
+            .to_owned(),
+    )
+}
+
+/// Koko payload core (v1 `parseKokoPayload`): surface/ink/
+/// accent must be valid hex, unlike the tolerant file load.
+fn import_koko(value: &Value) -> Result<ThemeDef, String> {
     let seed = value
         .get("seed")
         .filter(|seed| seed.is_object())
@@ -831,23 +972,350 @@ pub fn import_text(raw: &str) -> Result<ThemeDef, String> {
             );
         }
     }
-    let mut def = parse_custom(&value, "Custom theme")
+    let mut def = parse_custom(value, "Custom theme")
         .ok_or_else(|| "Missing theme colors in Koko theme data.".to_owned())?;
-    // v1 infers the variant from the surface when undeclared.
     if !matches!(
         value.get("variant").and_then(Value::as_str),
         Some("light" | "dark")
     ) {
-        def.variant = if luminance(def.surface) > 0.45 {
-            Variant::Light
-        } else {
-            Variant::Dark
-        };
+        def.variant = infer_variant(def.surface, None);
     }
     if def.name.trim().is_empty() {
         def.name = "Custom theme".to_owned();
     }
     Ok(def)
+}
+
+/// Imported-theme constructor for the foreign-format
+/// importers (v1 `importExport.ts`): custom category,
+/// slug id, syntax slots as hex strings.
+fn imported(name: String, variant: Variant, seed: [u32; 6], syntax: Vec<(&str, u32)>) -> ThemeDef {
+    ThemeDef {
+        id: slug(&name),
+        name,
+        description: None,
+        variant,
+        category: Category::Custom,
+        builtin: false,
+        surface: seed[0],
+        ink: seed[1],
+        accent: seed[2],
+        diff_added: seed[3],
+        diff_removed: seed[4],
+        skill: seed[5],
+        contrast: 0,
+        custom_file: None,
+        seed_rest: json!({}),
+        syntax: (!syntax.is_empty()).then(|| {
+            Value::Object(
+                syntax
+                    .into_iter()
+                    .map(|(key, rgb)| (key.to_owned(), json!(hex_string(rgb))))
+                    .collect(),
+            )
+        }),
+    }
+}
+
+fn infer_variant(surface: u32, declared: Option<&str>) -> Variant {
+    match declared {
+        Some("light") => Variant::Light,
+        Some("dark") => Variant::Dark,
+        _ if luminance(surface) > 0.45 => Variant::Light,
+        _ => Variant::Dark,
+    }
+}
+
+fn clean_name(value: Option<&Value>, fallback: &str) -> String {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| fallback.to_owned(), |name| truncate_chars(name, 48))
+}
+
+fn first_hex<'a>(values: impl IntoIterator<Item = Option<&'a Value>>) -> Option<u32> {
+    values.into_iter().find_map(clean_hex)
+}
+
+/// v1 `parseVsCodeTheme`.
+fn import_vscode(value: &Value) -> Result<ThemeDef, String> {
+    let colors = value.get("colors");
+    let get = |key: &str| colors.and_then(|c| c.get(key));
+    let surface = first_hex([get("editor.background"), get("sideBar.background")]);
+    let ink = first_hex([get("editor.foreground"), get("foreground")]);
+    let (Some(surface), Some(ink)) = (surface, ink) else {
+        return Err(
+            "VS Code theme JSON is missing editor.background or editor.foreground.".to_owned(),
+        );
+    };
+    let declared = match value.get("type").and_then(Value::as_str) {
+        Some("light" | "vs") => Some("light"),
+        Some("dark" | "vs-dark" | "hc-black") => Some("dark"),
+        _ => None,
+    };
+    let variant = infer_variant(surface, declared);
+    let dark = variant.is_dark();
+    let accent = first_hex([
+        get("button.background"),
+        get("focusBorder"),
+        get("textLink.foreground"),
+        get("activityBarBadge.background"),
+    ])
+    .unwrap_or(if dark { 0xD8_F795 } else { 0x01_69CC });
+    let diff_added = first_hex([
+        get("gitDecoration.addedResourceForeground"),
+        get("terminal.ansiGreen"),
+    ])
+    .unwrap_or(if dark { 0x40_C977 } else { 0x00_A240 });
+    let diff_removed = first_hex([
+        get("gitDecoration.deletedResourceForeground"),
+        get("editorError.foreground"),
+        get("terminal.ansiRed"),
+    ])
+    .unwrap_or(if dark { 0xFA_423E } else { 0xBA_2623 });
+    let skill = first_hex([
+        get("terminal.ansiMagenta"),
+        get("symbolIcon.functionForeground"),
+    ])
+    .unwrap_or(accent);
+    let mut syntax: Vec<(&str, u32)> = Vec::new();
+    if let Some(tokens) = value.get("tokenColors").and_then(Value::as_array) {
+        for entry in tokens {
+            let Some(fg) = clean_hex(
+                entry
+                    .get("settings")
+                    .and_then(|settings| settings.get("foreground")),
+            ) else {
+                continue;
+            };
+            let scopes: Vec<String> = match entry.get("scope") {
+                Some(Value::Array(list)) => list
+                    .iter()
+                    .filter_map(|scope| scope.as_str().map(str::to_owned))
+                    .collect(),
+                Some(Value::String(scope)) => scope.split(',').map(str::to_owned).collect(),
+                _ => Vec::new(),
+            };
+            for raw in scopes {
+                let scope = raw.trim().to_lowercase();
+                let slot = if scope.contains("comment") {
+                    Some("comment")
+                } else if scope == "keyword" || scope.starts_with("keyword.control") {
+                    Some("keyword")
+                } else if scope.starts_with("string") {
+                    Some("string")
+                } else if scope.starts_with("constant") {
+                    Some("constant")
+                } else if scope.starts_with("entity.name.type") || scope.starts_with("support.type")
+                {
+                    Some("entity")
+                } else if scope.starts_with("entity.name.function") {
+                    Some("fn")
+                } else if scope.starts_with("entity.name.tag") {
+                    Some("tag")
+                } else {
+                    None
+                };
+                if let Some(slot) = slot
+                    && !syntax.iter().any(|(key, _)| *key == slot)
+                {
+                    syntax.push((slot, fg));
+                }
+            }
+        }
+    }
+    Ok(imported(
+        clean_name(value.get("name"), "VS Code theme"),
+        variant,
+        [surface, ink, accent, diff_added, diff_removed, skill],
+        syntax,
+    ))
+}
+
+/// v1 `parseZedTheme`.
+fn import_zed(value: &Value) -> Result<ThemeDef, String> {
+    let first = value
+        .get("themes")
+        .and_then(Value::as_array)
+        .and_then(|list| list.iter().find(|item| item.is_object()));
+    let style = first
+        .and_then(|first| first.get("style"))
+        .filter(|s| s.is_object());
+    let (Some(first), Some(style)) = (first, style) else {
+        return Err("Zed theme JSON is missing themes[0].style.".to_owned());
+    };
+    let get = |key: &str| style.get(key);
+    let surface = first_hex([
+        get("editor.background"),
+        get("background"),
+        get("surface.background"),
+    ]);
+    let ink = first_hex([get("text"), get("editor.foreground")]);
+    let (Some(surface), Some(ink)) = (surface, ink) else {
+        return Err("Zed theme JSON is missing background or text colors.".to_owned());
+    };
+    let variant = infer_variant(surface, first.get("appearance").and_then(Value::as_str));
+    let dark = variant.is_dark();
+    let accent = first_hex([
+        get("text.accent"),
+        get("border.focused"),
+        get("element.selected"),
+    ])
+    .unwrap_or(if dark { 0xD8_F795 } else { 0x01_69CC });
+    let diff_added = clean_hex(get("created")).unwrap_or(if dark { 0x40_C977 } else { 0x00_A240 });
+    let diff_removed = first_hex([get("deleted"), get("error")]).unwrap_or(if dark {
+        0xFA_423E
+    } else {
+        0xBA_2623
+    });
+    let skill = clean_hex(get("terminal.ansi.magenta")).unwrap_or(accent);
+    let zed_syntax = style.get("syntax");
+    let mut syntax: Vec<(&str, u32)> = Vec::new();
+    for (slot, keys) in [
+        ("comment", &["comment", "comment.doc"][..]),
+        ("keyword", &["keyword"][..]),
+        ("string", &["string"][..]),
+        ("constant", &["constant", "number"][..]),
+        ("entity", &["type"][..]),
+        ("fn", &["function"][..]),
+        ("tag", &["tag", "property"][..]),
+    ] {
+        if let Some(rgb) = keys.iter().find_map(|key| {
+            clean_hex(
+                zed_syntax
+                    .and_then(|syntax| syntax.get(key))
+                    .and_then(|entry| entry.get("color")),
+            )
+        }) {
+            syntax.push((slot, rgb));
+        }
+    }
+    Ok(imported(
+        clean_name(first.get("name").or_else(|| value.get("name")), "Zed theme"),
+        variant,
+        [surface, ink, accent, diff_added, diff_removed, skill],
+        syntax,
+    ))
+}
+
+/// v1 `parseBase16Map` over a string map (JSON or YAML).
+fn import_base16(map: &std::collections::HashMap<String, String>) -> Result<ThemeDef, String> {
+    let get = |key: &str| {
+        let raw = map.get(key)?.trim().trim_matches(['\'', '"']);
+        clean_hex(Some(&json!(if raw.starts_with('#') {
+            raw.to_owned()
+        } else {
+            format!("#{raw}")
+        })))
+    };
+    let (Some(surface), Some(ink)) = (get("base00"), get("base05")) else {
+        return Err("Base16 scheme is missing base00 or base05.".to_owned());
+    };
+    let variant = infer_variant(surface, None);
+    let dark = variant.is_dark();
+    let accent =
+        get("base0D")
+            .or_else(|| get("base0B"))
+            .unwrap_or(if dark { 0xD8_F795 } else { 0x01_69CC });
+    let diff_added = get("base0B").unwrap_or(if dark { 0x40_C977 } else { 0x00_A240 });
+    let diff_removed = get("base08").unwrap_or(if dark { 0xFA_423E } else { 0xBA_2623 });
+    let skill = get("base0E").unwrap_or(accent);
+    let name = map
+        .get("scheme")
+        .or_else(|| map.get("name"))
+        .map(|name| truncate_chars(name.trim(), 48))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Base16 theme".to_owned());
+    let mut syntax: Vec<(&str, u32)> = Vec::new();
+    for (slot, key) in [
+        ("comment", "base03"),
+        ("keyword", "base0E"),
+        ("string", "base0B"),
+        ("constant", "base09"),
+        ("entity", "base0A"),
+        ("fn", "base0D"),
+        ("tag", "base0C"),
+        ("invalid", "base08"),
+    ] {
+        if let Some(rgb) = get(key) {
+            syntax.push((slot, rgb));
+        }
+    }
+    Ok(imported(
+        name,
+        variant,
+        [surface, ink, accent, diff_added, diff_removed, skill],
+        syntax,
+    ))
+}
+
+/// v1 `parseGhosttyConfig`; `None` when it is not one.
+fn import_ghostty(text: &str) -> Option<ThemeDef> {
+    let mut surface = None;
+    let mut ink = None;
+    let mut palette: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, val) = (key.trim().to_lowercase(), val.trim());
+        match key.as_str() {
+            "background" => surface = clean_hex(Some(&json!(val))),
+            "foreground" => ink = clean_hex(Some(&json!(val))),
+            "palette" => {
+                if let Some((index, hex)) = val.split_once('=')
+                    && let Ok(index) = index.trim().parse::<u32>()
+                    && let Some(rgb) = clean_hex(Some(&json!(hex.trim())))
+                {
+                    palette.insert(index, rgb);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (surface, ink) = (surface?, ink?);
+    let variant = infer_variant(surface, None);
+    let dark = variant.is_dark();
+    let pick = |keys: [u32; 2]| keys.iter().find_map(|key| palette.get(key).copied());
+    let accent = pick([4, 12])
+        .or_else(|| palette.get(&2).copied())
+        .unwrap_or(if dark { 0xD8_F795 } else { 0x01_69CC });
+    let diff_added = pick([2, 10]).unwrap_or(if dark { 0x40_C977 } else { 0x00_A240 });
+    let diff_removed = pick([1, 9]).unwrap_or(if dark { 0xFA_423E } else { 0xBA_2623 });
+    let skill = pick([5, 13]).unwrap_or(accent);
+    Some(imported(
+        "Ghostty theme".to_owned(),
+        variant,
+        [surface, ink, accent, diff_added, diff_removed, skill],
+        Vec::new(),
+    ))
+}
+
+/// Percent-decode a share payload (v1 `decodeURIComponent`
+/// for the non-JSON form).
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(byte) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// v1 `hexToHsl`: hue 0..=360, saturation/lightness percent.
@@ -1674,5 +2142,38 @@ mod tests {
             assert!(want.abs_diff(got) <= 8, "{want} vs {got}");
         }
         assert_eq!(hex_to_hsl(0x808080).1, 0);
+    }
+    #[test]
+    fn foreign_importers() {
+        let vscode = import_text(
+            r##"{"name":"Mine","type":"dark","colors":{"editor.background":"#101010","editor.foreground":"#eeeeee","button.background":"#ff0000"},"tokenColors":[{"scope":"keyword.control","settings":{"foreground":"#00ff00"}}]}"##,
+        )
+        .expect("vscode");
+        assert_eq!(vscode.surface, 0x101010);
+        assert_eq!(vscode.accent, 0xFF0000);
+        assert_eq!(vscode.variant, Variant::Dark);
+        let zed = import_text(
+            r##"{"themes":[{"name":"Z","appearance":"light","style":{"background":"#ffffff","text":"#111111","syntax":{"keyword":{"color":"#0000ff"}}}}]}"##,
+        )
+        .expect("zed");
+        assert_eq!(zed.variant, Variant::Light);
+        assert_eq!(zed.name, "Z");
+        let ghostty =
+            import_text("background = #101010\nforeground = #eeeeee\npalette = 4=#ff0000\n")
+                .expect("ghostty");
+        assert_eq!(ghostty.accent, 0xFF0000);
+        let base16 = import_text(
+            "scheme: \"Mine\"\nbase00: \"101010\"\nbase05: \"eeeeee\"\nbase0D: \"ff0000\"\n",
+        )
+        .expect("base16 yaml");
+        assert_eq!(base16.accent, 0xFF0000);
+        assert_eq!(base16.name, "Mine");
+        let codex = import_text(
+            r##"codex-theme-v1:{"codeThemeId":"tokyo-night","variant":"dark","theme":{"surface":"#101010","ink":"#eeeeee","accent":"#ff0000"}}"##,
+        )
+        .expect("codex");
+        assert_eq!(codex.name, "Tokyo Night");
+        assert!(import_text("nonsense").is_err());
+        assert!(import_text("").is_err());
     }
 }

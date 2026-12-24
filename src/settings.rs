@@ -9517,7 +9517,7 @@ fn theme_sheet_view(s: &State, t: Tokens) -> Option<El> {
             "Import theme".to_owned(),
             // Codex/VS Code/Zed/Ghostty/base16 importers are
             // slice 5; the copy names only what parses today.
-            "Supports Koko codes and Koko theme JSON.".to_owned(),
+            "Supports Koko and Codex codes, VS Code, Zed, Ghostty, and Base16 themes.".to_owned(),
         )
     } else if sheet.is_new {
         (
