@@ -56,6 +56,10 @@ static SUN: Icon = glyph(
     "sun",
     r#"<circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2 19 19M19 5l-1.8 1.8M6.8 17.2 5 19" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
+static UPLOAD: Icon = glyph(
+    "upload-01",
+    r#"<path d="M12 15V4m0 0L8 8m4-4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 16v3a1.5 1.5 0 0 0 1.5 1.5h13A1.5 1.5 0 0 0 20 19v-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+);
 static DOTS_S: Icon = glyph(
     "dots",
     r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#,
@@ -2327,6 +2331,126 @@ fn timing_for(preset: &str, from: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Theme studio sheet (v1 `ThemeStudioSheet`): edit/create
+/// a custom theme with live window preview, or import a
+/// share code / theme JSON. The draft colors live in
+/// `draft`; the hex text fields override per-field when
+/// they hold a valid `#rrggbb` (v1 ColorField commits on
+/// valid hex, invalid text just marks the field).
+pub struct ThemeSheet {
+    /// Import body instead of the editor.
+    pub import: bool,
+    /// Creating from a preset (name gets " Custom", id is
+    /// slugged from the name) vs editing a custom theme.
+    pub is_new: bool,
+    /// Name the sheet opened with (edit title / delete).
+    pub initial_name: String,
+    pub initial_id: String,
+    /// Variant the stored custom theme lives under; the
+    /// draft variant may flip in the sheet before delete.
+    pub initial_variant: crate::theme::Variant,
+    pub draft: crate::theme::ThemeDef,
+    pub name: TextEdit,
+    /// Six hex fields in v1 order (Background..Highlight).
+    pub hex: Vec<TextEdit>,
+    /// Expanded color field (quick swatches + HSL sliders).
+    pub open_color: Option<usize>,
+    pub error: Option<String>,
+    pub import_text: TextEdit,
+    pub import_name: TextEdit,
+}
+
+/// Create-from-preset vs edit-custom (clippy: no raw bool
+/// params in this crate).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ThemeSheetKind {
+    Create,
+    Edit,
+}
+
+impl ThemeSheet {
+    fn edit(initial: crate::theme::ThemeDef, kind: ThemeSheetKind) -> Self {
+        let is_new = kind == ThemeSheetKind::Create;
+        let name = if is_new {
+            format!("{} Custom", initial.name)
+        } else {
+            initial.name.clone()
+        };
+        let hex = initial
+            .colors()
+            .iter()
+            .map(|rgb| TextEdit::new(crate::theme::hex_string(*rgb)))
+            .collect();
+        Self {
+            import: false,
+            is_new,
+            initial_name: initial.name.clone(),
+            initial_id: initial.id.clone(),
+            initial_variant: initial.variant,
+            draft: initial,
+            name: TextEdit::new(&name),
+            hex,
+            open_color: None,
+            error: None,
+            import_text: TextEdit::default(),
+            import_name: TextEdit::default(),
+        }
+    }
+
+    fn import() -> Self {
+        let mut sheet = Self::edit(
+            crate::theme::ThemeDef::from(crate::theme::find(
+                crate::theme::DEFAULT_ID,
+                crate::theme::Variant::Dark,
+            )),
+            ThemeSheetKind::Create,
+        );
+        sheet.import = true;
+        sheet
+    }
+
+    /// The draft as it would save/preview: name from the
+    /// field (blank reads "Custom theme" in preview, v1),
+    /// valid hex fields over the stored colors, id slugged
+    /// from the name for a new theme.
+    pub fn draft_def(&self) -> crate::theme::ThemeDef {
+        let mut def = self.draft.clone();
+        let name = self.name.text.trim();
+        def.name = if name.is_empty() {
+            "Custom theme".to_owned()
+        } else {
+            name.to_owned()
+        };
+        if self.is_new {
+            def.id = crate::theme::slug(&def.name);
+            def.custom_file = None;
+        }
+        for (index, field) in self.hex.iter().enumerate() {
+            let text = field.text.trim();
+            let with_hash = if text.starts_with('#') || text.is_empty() {
+                text.to_owned()
+            } else {
+                format!("#{text}")
+            };
+            if let Some(rgb) = crate::theme::parse_hex6(&with_hash) {
+                def.set_color(index, rgb);
+            }
+        }
+        def.category = crate::theme::Category::Custom;
+        def.builtin = false;
+        def
+    }
+
+    /// Sets one draft color and its hex field together
+    /// (swatch / HSL slider commits, v1 ColorField).
+    pub fn set_color(&mut self, index: usize, rgb: u32) {
+        self.draft.set_color(index, rgb);
+        if let Some(field) = self.hex.get_mut(index) {
+            *field = TextEdit::new(crate::theme::hex_string(rgb));
+        }
+    }
+}
+
 /// Settings + requests + schedules state. Field names track
 /// the v1 daemon settings keys they patch.
 pub struct Settings {
@@ -2365,6 +2489,8 @@ pub struct Settings {
     /// Picker variant being edited; `None` follows the
     /// current mode (v1 target state syncs to the variant).
     pub theme_target: Option<crate::theme::Variant>,
+    /// Theme studio sheet; `None` = closed.
+    pub theme_sheet: Option<ThemeSheet>,
     /// Window-material variant being edited; `None` follows
     /// the current mode.
     pub window_variant: Option<crate::theme::Variant>,
@@ -2579,6 +2705,7 @@ impl Default for Settings {
             appearance_page: 1,
             theme_category: 0,
             theme_target: None,
+            theme_sheet: None,
             window_variant: None,
             sidebar_opacity: crate::theme::DEFAULT_SIDEBAR_OPACITY,
             icon_pack: 0,
@@ -3222,6 +3349,90 @@ impl Settings {
             None => self.schedules.push(row),
         }
         self.open_schedule = self.schedules.iter().position(|row| row.id == id);
+    }
+
+    /// Opens the theme studio editor on a preset (Customize
+    /// / Create, `is_new`) or a custom theme (Edit).
+    pub fn open_theme_sheet(&mut self, initial: crate::theme::ThemeDef, kind: ThemeSheetKind) {
+        self.theme_sheet = Some(ThemeSheet::edit(initial, kind));
+    }
+
+    pub fn open_theme_import(&mut self) {
+        self.theme_sheet = Some(ThemeSheet::import());
+    }
+
+    /// Saves the studio draft (v1 `save`): blank name and
+    /// file failures stay on the sheet; success closes it
+    /// and returns the toast text.
+    pub fn save_theme_sheet(&mut self) -> Option<String> {
+        let sheet = self.theme_sheet.as_ref()?;
+        if sheet.name.text.trim().is_empty() {
+            if let Some(sheet) = &mut self.theme_sheet {
+                sheet.error = Some("Give your theme a name first.".to_owned());
+            }
+            return None;
+        }
+        let draft = sheet.draft_def();
+        match self.theme_studio.save_custom(&draft) {
+            Ok(saved) => {
+                self.theme_sheet = None;
+                Some(format!("{} saved and applied.", saved.name))
+            }
+            Err(_) => {
+                if let Some(sheet) = &mut self.theme_sheet {
+                    sheet.error = Some("Could not save the theme file.".to_owned());
+                }
+                None
+            }
+        }
+    }
+
+    /// Deletes the custom theme being edited (v1 `remove`).
+    pub fn delete_theme_sheet(&mut self) -> Option<String> {
+        let sheet = self.theme_sheet.as_ref()?;
+        let (id, variant, name) = (
+            sheet.initial_id.clone(),
+            sheet.initial_variant,
+            sheet.initial_name.clone(),
+        );
+        self.theme_studio.delete_custom(&id, variant);
+        self.theme_sheet = None;
+        Some(format!("{name} deleted."))
+    }
+
+    /// Commits the import sheet (v1 `commit`): the parsed
+    /// theme saves under the override name (or its own) and
+    /// applies. Parse/save failures stay on the sheet.
+    pub fn commit_theme_import(&mut self) -> Option<String> {
+        let sheet = self.theme_sheet.as_ref()?;
+        let parsed = match crate::theme::import_text(&sheet.import_text.text) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                if let Some(sheet) = &mut self.theme_sheet {
+                    sheet.error = Some(error);
+                }
+                return None;
+            }
+        };
+        let mut def = parsed;
+        let override_name = sheet.import_name.text.trim();
+        if !override_name.is_empty() {
+            def.name = override_name.to_owned();
+        }
+        def.id = crate::theme::slug(&def.name);
+        def.custom_file = None;
+        match self.theme_studio.save_custom(&def) {
+            Ok(saved) => {
+                self.theme_sheet = None;
+                Some(format!("{} imported and applied.", saved.name))
+            }
+            Err(_) => {
+                if let Some(sheet) = &mut self.theme_sheet {
+                    sheet.error = Some("Could not save the theme file.".to_owned());
+                }
+                None
+            }
+        }
     }
 
     /// Opens the pair dialog fresh (v1 mounts per open)
@@ -5207,9 +5418,9 @@ fn appearance_pages(s: &State, t: Tokens) -> El {
 }
 
 /// Color theme picker (v1 `ThemePicker`): category filter,
-/// Dark/Light target, active bar, preset grid with swatch
-/// previews. Customize/Edit, import/create, and copy-code
-/// wait for the studio sheet slice — no dead buttons.
+/// Dark/Light target, active bar with Customize/Edit, Copy
+/// code and Delete, preset + custom grid with swatch
+/// previews, Import/Create in the section header.
 fn theme_picker(s: &State, t: Tokens) -> El {
     use crate::theme::{Category, Variant};
     let st = &s.settings;
@@ -5218,7 +5429,7 @@ fn theme_picker(s: &State, t: Tokens) -> El {
     } else {
         Variant::Light
     });
-    let all = crate::theme::list(target);
+    let all = st.theme_studio.list(target);
     let active = st.theme_studio.active(target);
     let categories: [(&str, Option<Category>); 5] = [
         ("All", None),
@@ -5264,13 +5475,22 @@ fn theme_picker(s: &State, t: Tokens) -> El {
         );
     }
     let filter = categories[st.theme_category.min(4)].1;
-    let filtered: Vec<&crate::theme::Def> = all
+    let filtered: Vec<crate::theme::ThemeDef> = all
         .iter()
-        .copied()
         .filter(|d| filter.is_none_or(|cat| d.category == cat))
+        .cloned()
         .collect();
     let dot = |rgb: u32, size: f32| el().size(size, size).radius(size / 2.0).fill(hue(rgb));
-    let active_bar = row()
+    // Active bar: seed dots, name, description, then
+    // Customize/Edit + Copy code (+ Delete for custom).
+    let edit_def = active.clone();
+    let edit_kind = if active.builtin {
+        ThemeSheetKind::Create
+    } else {
+        ThemeSheetKind::Edit
+    };
+    let copy_def = active.clone();
+    let mut active_bar = row()
         .h(36.0)
         .items_center()
         .gap(8.0)
@@ -5287,19 +5507,60 @@ fn theme_picker(s: &State, t: Tokens) -> El {
                 .child(dot(active.accent, 9.0))
                 .child(dot(active.skill, 9.0)),
         )
-        .child(label(active.name, 12.0, 600.0, t.text))
-        .child(label(
-            if active.description.is_empty() {
-                "Built-in preset"
-            } else {
-                active.description
+        .child(label(&active.name, 12.0, 600.0, t.text))
+        .child(
+            label(
+                active.description.as_deref().unwrap_or(if active.builtin {
+                    "Built-in preset"
+                } else {
+                    "Custom theme"
+                }),
+                12.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+        )
+        .child(ghost_btn(
+            &format!("theme-customize-{}", active.id),
+            if active.builtin { "Customize" } else { "Edit" },
+            t.dim(0.8),
+            t,
+            move |s: &mut State| {
+                s.settings.open_theme_sheet(edit_def.clone(), edit_kind);
             },
-            12.0,
-            400.0,
-            t.dim(0.62),
+        ))
+        .child(ghost_btn(
+            &format!("theme-copy-{}", active.id),
+            "Copy code",
+            t.dim(0.8),
+            t,
+            move |s: &mut State| {
+                s.rest.notice = Some(
+                    match crate::copy_file::write_clipboard_text(&copy_def.share_string()) {
+                        Ok(()) => format!("{} code copied.", copy_def.name),
+                        Err(_) => "Could not copy the theme code.".to_owned(),
+                    },
+                );
+            },
         ));
-    let card = |def: &'static crate::theme::Def| {
-        let selected = def.id == active.id;
+    if !active.builtin {
+        let (id, variant, name) = (active.id.clone(), active.variant, active.name.clone());
+        active_bar = active_bar.child(ghost_btn(
+            &format!("theme-delete-{}", active.id),
+            "Delete",
+            t.red,
+            t,
+            move |s: &mut State| {
+                s.settings.theme_studio.delete_custom(&id, variant);
+                s.rest.notice = Some(format!("{name} deleted."));
+            },
+        ));
+    }
+    let card = |def: crate::theme::ThemeDef| {
+        let selected = def.id == active.id && def.builtin == active.builtin;
         let sidebar = crate::theme::mix(
             def.surface,
             if def.variant.is_dark() {
@@ -5347,24 +5608,28 @@ fn theme_picker(s: &State, t: Tokens) -> El {
             );
         let mut name_row = row().items_center().gap(6.0).child(
             label(
-                def.name,
+                &def.name,
                 12.0,
                 if selected { 600.0 } else { 500.0 },
                 if selected { accent_fg(t) } else { t.text },
             )
-            .grow(1.0),
+            .grow(1.0)
+            .shrink()
+            .truncate(),
         );
         if selected {
             name_row = name_row.child(el().size(7.0, 7.0).radius(4.0).fill(accent(t)));
         }
+        let (variant, id) = (def.variant, def.id.clone());
         col()
             .key(format!(
-                "theme-card-{}-{}",
+                "theme-card-{}-{}-{}",
                 if def.variant.is_dark() {
                     "dark"
                 } else {
                     "light"
                 },
+                if def.builtin { "b" } else { "c" },
                 def.id
             ))
             .role("button")
@@ -5393,7 +5658,7 @@ fn theme_picker(s: &State, t: Tokens) -> El {
             )
             .hover(t.wash(0.05))
             .on_press(move |s: &mut State| {
-                s.settings.theme_studio.select(def.variant, def.id);
+                s.settings.theme_studio.select(variant, &id);
             })
             .child(preview)
             .child(name_row)
@@ -5436,7 +5701,7 @@ fn theme_picker(s: &State, t: Tokens) -> El {
         for chunk in filtered.chunks(3) {
             let mut grid_row = row().gap(10.0);
             for def in chunk {
-                grid_row = grid_row.child(card(def));
+                grid_row = grid_row.child(card(def.clone()));
             }
             for _ in chunk.len()..3 {
                 grid_row = grid_row.child(el().grow(1.0));
@@ -5452,12 +5717,44 @@ fn theme_picker(s: &State, t: Tokens) -> El {
             t.red,
         ));
     }
+    // Section header with Import / Create icon buttons
+    // (v1 SectionHeading accessory).
+    let create_def = active.clone();
+    let header_btn = |key: &str, name: &str, glyph: &'static Icon, secondary: bool| {
+        el().key(key.to_owned())
+            .role("button")
+            .label(name.to_owned())
+            .size(28.0, 28.0)
+            .radius(8.0)
+            .center()
+            .fill(if secondary {
+                t.wash(if t.dark { 0.075 } else { 0.05 })
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.wash(0.08))
+            .child(icon(glyph, 15.0).color(t.dim(0.8)))
+    };
     col()
         .child(
-            label("Color theme", 14.0, 600.0, t.text)
+            row()
+                .items_center()
                 .pl(2.0)
                 .pb(12.0)
-                .h(36.0),
+                .h(36.0)
+                .child(label("Color theme", 14.0, 600.0, t.text).grow(1.0))
+                .child(
+                    header_btn("theme-open-import", "Import theme", &UPLOAD, false)
+                        .on_press(|s: &mut State| s.settings.open_theme_import()),
+                )
+                .child(
+                    header_btn("theme-open-create", "Create theme", &PLUS, true).on_press(
+                        move |s: &mut State| {
+                            s.settings
+                                .open_theme_sheet(create_def.clone(), ThemeSheetKind::Create);
+                        },
+                    ),
+                ),
         )
         .child(body)
 }
@@ -5933,6 +6230,80 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
             |c, d| c.blur = u32::try_from((i64::from(c.blur) + d).clamp(0, 40)).unwrap_or(0),
         ));
     }
+    if bg.kind != Kind::None {
+        rows.push(setting_row(
+            "Match theme to background",
+            "Extract a custom theme from the backdrop colors and apply it.",
+            button(
+                "settings-background-match-theme",
+                "Match theme",
+                t,
+                |s: &mut State| {
+                    let target = s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                        Variant::Dark
+                    } else {
+                        Variant::Light
+                    });
+                    let config = s.settings.backgrounds.get(target).clone();
+                    let active_name = s.settings.theme_studio.active(target).name;
+                    let stops: Vec<u32> = match config.kind {
+                        Kind::Gradient => config.stops,
+                        Kind::Live => {
+                            let def = s.settings.theme_studio.active(target);
+                            crate::background::frame(
+                                &config,
+                                target,
+                                def.surface,
+                                def.accent,
+                                def.skill,
+                                1.5,
+                                0.0,
+                                16,
+                                9,
+                            )
+                        }
+                        Kind::Image => config
+                            .image_path
+                            .as_deref()
+                            .filter(|path| path.to_lowercase().ends_with(".svg"))
+                            .and_then(|path| std::fs::read_to_string(path).ok())
+                            .map(|svg| {
+                                svg.split('#')
+                                    .skip(1)
+                                    .filter_map(|part| {
+                                        let hex: String = part
+                                            .chars()
+                                            .take_while(|c| c.is_ascii_hexdigit())
+                                            .collect();
+                                        crate::theme::parse_hex6(&format!("#{hex}"))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        Kind::None => Vec::new(),
+                    };
+                    if stops.is_empty() {
+                        s.settings.backgrounds.error = Some(
+                            "Could not extract colors from this image format. Try a PNG or SVG image."
+                                .to_owned(),
+                        );
+                        return;
+                    }
+                    let name = format!("{active_name} Match");
+                    let mut def = crate::theme::extract_from_stops(&stops, target, &name);
+                    def.id = crate::theme::slug(&format!(
+                        "{name}-{}",
+                        if target.is_dark() { "dark" } else { "light" }
+                    ));
+                    match s.settings.theme_studio.save_custom(&def) {
+                        Ok(_) => s.settings.backgrounds.error = None,
+                        Err(error) => s.settings.backgrounds.error = Some(error),
+                    }
+                },
+            ),
+            t,
+        ));
+    }
     if let Some(error) = &st.backgrounds.error {
         rows.push(setting_row("", error, el().size(0.0, 0.0), t));
     }
@@ -5994,7 +6365,7 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
     let light_def = st.theme_studio.active(Variant::Light);
     let dark_def = st.theme_studio.active(Variant::Dark);
     let preview = |i: usize| {
-        let def = if i == 1 { dark_def } else { light_def };
+        let def = if i == 1 { &dark_def } else { &light_def };
         let sidebar = crate::theme::mix(
             def.surface,
             if def.variant.is_dark() {
@@ -8879,6 +9250,745 @@ fn parse_mcp_view(v: &serde_json::Value) -> McpView {
     }
 }
 
+/// Mini theme preview (v1 `MiniPreview`): sidebar + content
+/// bars and accent/semantic chips from the seed.
+fn theme_mini_preview(def: &crate::theme::ThemeDef) -> El {
+    let step = if def.variant.is_dark() {
+        0xFF_FFFF
+    } else {
+        0x00_0000
+    };
+    let sidebar = crate::theme::mix(def.surface, step, 0.05);
+    let card = crate::theme::mix(def.surface, step, 0.09);
+    let bar = |h: f32, w: f32, rgb: u32, a: f32| el().h(h).w(w).radius(2.0).fill(hue(rgb).alpha(a));
+    row()
+        .h(88.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .fill(hue(def.surface))
+        .border(1.0, hue(crate::theme::mix(def.surface, def.ink, 0.16)))
+        .child(
+            col()
+                .w(120.0)
+                .padding(10.0)
+                .gap(6.0)
+                .fill(hue(sidebar))
+                .child(bar(5.0, 72.0, def.accent, 1.0))
+                .child(bar(4.0, 88.0, def.ink, 0.35))
+                .child(bar(4.0, 64.0, def.ink, 0.25)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .padding(12.0)
+                .gap(7.0)
+                .child(bar(6.0, 150.0, def.ink, 0.85))
+                .child(bar(4.0, 240.0, def.ink, 0.45))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .mt(4.0)
+                        .child(el().size(52.0, 18.0).radius(5.0).fill(hue(def.accent)))
+                        .child(el().size(34.0, 18.0).radius(5.0).fill(hue(card)))
+                        .child(bar(6.0, 16.0, def.diff_added, 1.0))
+                        .child(bar(6.0, 16.0, def.diff_removed, 1.0)),
+                ),
+        )
+}
+
+/// Boxed text field for the studio sheet (v1 kit TextField).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "field paint inputs mirror v1 TextField props"
+)]
+fn theme_text(
+    edit: &TextEdit,
+    key: &str,
+    label_text: &str,
+    placeholder: &str,
+    width: f32,
+    mono: On,
+    invalid: On,
+    t: Tokens,
+    on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
+) -> El {
+    let mut input = text_input(
+        edit,
+        if mono == On::Yes {
+            font(13.0, 400.0).mono()
+        } else {
+            font(13.0, 400.0)
+        },
+    );
+    input = input.single_line();
+    row()
+        .w(width)
+        .h(32.0)
+        .items_center()
+        .px(10.0)
+        .radius(8.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+        .border(
+            1.0,
+            if invalid == On::Yes {
+                t.red
+            } else {
+                t.wash(0.09)
+            },
+        )
+        .child(
+            input
+                .key(key.to_owned())
+                .label(label_text.to_owned())
+                .color(t.text)
+                .placeholder(placeholder.to_owned(), t.dim(0.4))
+                .on_edit(on_edit)
+                .grow(1.0)
+                .shrink(),
+        )
+}
+
+/// Slider (v1 kit Slider): 220 track, accent fill, thumb,
+/// value label trailing. Drag reports 0..=max.
+fn theme_slider(
+    key: &str,
+    label_text: &str,
+    value: f32,
+    max: f32,
+    value_label: String,
+    t: Tokens,
+    on_value: impl Fn(&mut State, f32) + 'static,
+) -> El {
+    let frac = (value / max).clamp(0.0, 1.0);
+    row()
+        .items_center()
+        .gap(8.0)
+        .child(
+            row()
+                .key(key.to_owned())
+                .role("slider")
+                .label(label_text.to_owned())
+                .w(220.0)
+                .h(20.0)
+                .items_center()
+                .on_drag(
+                    move |s: &mut State, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
+                        on_value(s, (drag.x / 220.0).clamp(0.0, 1.0) * max);
+                    },
+                )
+                .child(
+                    row()
+                        .w(220.0)
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(t.wash(0.14))
+                        .child(el().w(220.0 * frac).h(4.0).radius(2.0).fill(accent(t))),
+                )
+                .child(
+                    // Knob rides the fill end: pulled back
+                    // over the 220px track by negative margin
+                    // (no absolute positioning in this tree).
+                    el().size(14.0, 14.0)
+                        .radius(7.0)
+                        .ml(220.0 * frac - 227.0)
+                        .mr(213.0 - 220.0 * frac)
+                        .fill(t.text)
+                        .border(1.0, t.wash(0.2)),
+                ),
+        )
+        .child(label(&value_label, 12.0, 400.0, t.dim(0.62)).w(36.0))
+}
+
+/// One studio color field (v1 `ColorField`): label, swatch
+/// toggle, hex entry; expanded quick swatches + HSL sliders.
+fn theme_color_field(s: &State, index: usize, name: &'static str, t: Tokens) -> El {
+    let Some(sheet) = &s.settings.theme_sheet else {
+        return el().size(0.0, 0.0);
+    };
+    let def = sheet.draft_def();
+    let value = def.colors()[index];
+    let field = sheet.hex.get(index).cloned().unwrap_or_default();
+    let text = field.text.trim();
+    let with_hash = if text.starts_with('#') || text.is_empty() {
+        text.to_owned()
+    } else {
+        format!("#{text}")
+    };
+    let invalid = crate::theme::parse_hex6(&with_hash).is_none();
+    let open = sheet.open_color == Some(index);
+    let test_id = [
+        "theme-color-surface",
+        "theme-color-ink",
+        "theme-color-accent",
+        "theme-color-added",
+        "theme-color-removed",
+        "theme-color-skill",
+    ][index];
+    let mut col_el = col().gap(6.0).child(
+        row()
+            .items_center()
+            .gap(12.0)
+            .child(label(name, 13.0, 500.0, t.text).grow(1.0))
+            .child(
+                el().key(format!("{test_id}-swatch"))
+                    .role("button")
+                    .label(format!("Adjust {name} color"))
+                    .a11y_selected(open)
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .fill(hue(value))
+                    .border(1.0, if open { accent(t) } else { t.wash(0.24) })
+                    .on_press(move |s: &mut State| {
+                        if let Some(sheet) = &mut s.settings.theme_sheet {
+                            sheet.open_color = if sheet.open_color == Some(index) {
+                                None
+                            } else {
+                                Some(index)
+                            };
+                        }
+                    }),
+            )
+            .child(theme_text(
+                &field,
+                test_id,
+                &format!("{name} hex color"),
+                "#151515",
+                92.0,
+                On::Yes,
+                invalid.into(),
+                t,
+                move |s: &mut State| match &mut s.settings.theme_sheet {
+                    Some(sheet) => {
+                        if index >= sheet.hex.len() {
+                            sheet.hex.resize(index + 1, TextEdit::default());
+                        }
+                        &mut sheet.hex[index]
+                    }
+                    None => &mut s.settings.query,
+                },
+            )),
+    );
+    if open {
+        const QUICK: [u32; 12] = [
+            0xD8F795, 0x526D28, 0x151515, 0xF1F0EA, 0x0169CC, 0xCBA6F7, 0x7AA2F7, 0xFF79C6,
+            0x40C977, 0xFA423E, 0xE6B450, 0x88C0D0,
+        ];
+        let mut swatches = row().gap(6.0).items_center();
+        for rgb in QUICK {
+            swatches = swatches.child(
+                el().key(format!("{test_id}-quick-{rgb:06x}"))
+                    .role("button")
+                    .label(format!("Pick {}", crate::theme::hex_string(rgb)))
+                    .a11y_selected(value == rgb)
+                    .size(18.0, 18.0)
+                    .radius(4.0)
+                    .fill(hue(rgb))
+                    .border(
+                        if value == rgb { 2.0 } else { 1.0 },
+                        if value == rgb {
+                            accent(t)
+                        } else {
+                            t.wash(0.16)
+                        },
+                    )
+                    .on_press(move |s: &mut State| {
+                        if let Some(sheet) = &mut s.settings.theme_sheet {
+                            sheet.set_color(index, rgb);
+                        }
+                    }),
+            );
+        }
+        let (h, sat, light) = crate::theme::hex_to_hsl(value);
+        let hsl_row = |label_text: &'static str,
+                       key: String,
+                       value: f32,
+                       max: f32,
+                       value_label: String,
+                       pick: fn(u16, u8, u8, f32) -> u32| {
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(label(label_text, 11.0, 400.0, t.dim(0.62)).w(64.0))
+                .child(theme_slider(
+                    &key,
+                    &format!("{name} {}", label_text.to_lowercase()),
+                    value,
+                    max,
+                    value_label,
+                    t,
+                    move |s: &mut State, next: f32| {
+                        if let Some(sheet) = &mut s.settings.theme_sheet {
+                            let current = sheet.draft_def().colors()[index];
+                            let (h, sat, light) = crate::theme::hex_to_hsl(current);
+                            sheet.set_color(index, pick(h, sat, light, next));
+                        }
+                    },
+                ))
+        };
+        col_el = col_el.child(
+            col()
+                .gap(8.0)
+                .padding(10.0)
+                .radius(8.0)
+                .fill(t.wash(0.04))
+                .border(1.0, t.border_light())
+                .child(swatches)
+                .child(hsl_row(
+                    "Hue",
+                    format!("{test_id}-hue"),
+                    f32::from(h),
+                    360.0,
+                    format!("{h}°"),
+                    |_, sat, light, next| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "slider value clamped to 0..=360"
+                        )]
+                        crate::theme::hsl_to_hex(next.round() as u16, sat, light)
+                    },
+                ))
+                .child(hsl_row(
+                    "Saturation",
+                    format!("{test_id}-saturation"),
+                    f32::from(sat),
+                    100.0,
+                    format!("{sat}%"),
+                    |h, _, light, next| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "slider value clamped to 0..=100"
+                        )]
+                        crate::theme::hsl_to_hex(h, next.round() as u8, light)
+                    },
+                ))
+                .child(hsl_row(
+                    "Lightness",
+                    format!("{test_id}-lightness"),
+                    f32::from(light),
+                    100.0,
+                    format!("{light}%"),
+                    |h, sat, _, next| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "slider value clamped to 0..=100"
+                        )]
+                        crate::theme::hsl_to_hex(h, sat, next.round() as u8)
+                    },
+                )),
+        );
+    }
+    col_el
+}
+
+/// Theme studio sheet (v1 `ThemeStudioSheet`, width 480):
+/// editor with live preview, or the import body. Hosted as
+/// a right-docked panel over a scrim like the tools sheet.
+fn theme_sheet_view(s: &State, t: Tokens) -> Option<El> {
+    let sheet = s.settings.theme_sheet.as_ref()?;
+    let (title, desc) = if sheet.import {
+        (
+            "Import theme".to_owned(),
+            // Codex/VS Code/Zed/Ghostty/base16 importers are
+            // slice 5; the copy names only what parses today.
+            "Supports Koko and Codex codes, VS Code, Zed, Ghostty, and Base16 themes.".to_owned(),
+        )
+    } else if sheet.is_new {
+        (
+            "Create custom theme".to_owned(),
+            "Changes preview live on this window until you save or cancel.".to_owned(),
+        )
+    } else {
+        (
+            format!("Edit {}", sheet.initial_name),
+            "Changes preview live on this window until you save or cancel.".to_owned(),
+        )
+    };
+    let mut body = col().px(24.0).pt(4.0).pb(24.0).gap(16.0);
+    let mut footer = row().items_center().gap(8.0).px(24.0).py(16.0);
+    if sheet.import {
+        let parsed = if sheet.import_text.text.trim().is_empty() {
+            None
+        } else {
+            Some(crate::theme::import_text(&sheet.import_text.text))
+        };
+        body = body.child(
+            col()
+                .gap(14.0)
+                .child(
+                    row().justify_end().child(
+                        row()
+                            .key("theme-import-file")
+                            .role("button")
+                            .label("Choose file…".to_owned())
+                            .h(28.0)
+                            .items_center()
+                            .px(12.0)
+                            .radius(8.0)
+                            .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
+                            .hover(t.wash(0.09))
+                            .on_press(|_: &mut State, tx: &mut rune::Tx| {
+                                let options = rune::FileDialogOptions {
+                                    title: "Choose theme file".into(),
+                                    ..Default::default()
+                                };
+                                tx.open_files(options, |s: &mut State, result, _| match result {
+                                    Ok(Some(files)) => {
+                                        if let Some(path) = files.first() {
+                                            match std::fs::read_to_string(path) {
+                                                Ok(content) => {
+                                                    if let Some(sheet) = &mut s.settings.theme_sheet
+                                                    {
+                                                        sheet.import_text = TextEdit::new(&content);
+                                                        sheet.error = None;
+                                                    }
+                                                }
+                                                Err(_) => {
+                                                    if let Some(sheet) = &mut s.settings.theme_sheet
+                                                    {
+                                                        sheet.error = Some(
+                                                            "Could not read the selected file."
+                                                                .to_owned(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        if let Some(sheet) = &mut s.settings.theme_sheet {
+                                            sheet.error = Some(
+                                                "Could not read the selected file.".to_owned(),
+                                            );
+                                        }
+                                    }
+                                });
+                            })
+                            .child(label("Choose file…", 13.0, 500.0, t.text)),
+                    ),
+                )
+                .child(
+                    row()
+                        .h(132.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                        .border(1.0, t.wash(0.09))
+                        .child(
+                            text_input(&sheet.import_text, font(13.0, 400.0).mono())
+                                .key("theme-import-text".to_owned())
+                                .label("Theme source".to_owned())
+                                .color(t.text)
+                                .placeholder(
+                                    "Paste koko-theme-v1:... or Koko theme JSON".to_owned(),
+                                    t.dim(0.4),
+                                )
+                                .on_edit(|s: &mut State| match &mut s.settings.theme_sheet {
+                                    Some(sheet) => &mut sheet.import_text,
+                                    None => &mut s.settings.query,
+                                })
+                                .grow(1.0)
+                                .shrink(),
+                        ),
+                ),
+        );
+        match &parsed {
+            Some(Ok(def)) => {
+                let mut preview = def.clone();
+                let override_name = sheet.import_name.text.trim();
+                if !override_name.is_empty() {
+                    preview.name = override_name.to_owned();
+                }
+                body = body.child(
+                    col()
+                        .gap(10.0)
+                        .child(label(
+                            &format!("Detected KOKO {} theme", def.variant.name()),
+                            12.0,
+                            400.0,
+                            t.dim(0.62),
+                        ))
+                        .child(theme_mini_preview(&preview))
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(12.0)
+                                .child(label("Name", 13.0, 500.0, t.text).grow(1.0))
+                                .child(theme_text(
+                                    &sheet.import_name,
+                                    "theme-import-name",
+                                    "Imported theme name",
+                                    &def.name,
+                                    240.0,
+                                    On::No,
+                                    On::No,
+                                    t,
+                                    |s: &mut State| match &mut s.settings.theme_sheet {
+                                        Some(sheet) => &mut sheet.import_name,
+                                        None => &mut s.settings.query,
+                                    },
+                                )),
+                        ),
+                );
+            }
+            Some(Err(error)) => {
+                body = body.child(label(error, 12.0, 400.0, t.red).wrap());
+            }
+            None => {}
+        }
+        if let Some(error) = &sheet.error {
+            body = body.child(label(error, 12.0, 400.0, t.red).wrap());
+        }
+        let can_import = matches!(parsed, Some(Ok(_)));
+        footer = footer
+            .child(el().grow(1.0))
+            .child(button(
+                "theme-import-cancel",
+                "Cancel",
+                t,
+                |s: &mut State| {
+                    s.settings.theme_sheet = None;
+                },
+            ))
+            .child(
+                primary_btn("theme-import-submit", "Import theme", t, |s: &mut State| {
+                    if let Some(notice) = s.settings.commit_theme_import() {
+                        s.rest.notice = Some(notice);
+                    }
+                })
+                .opacity(if can_import { 1.0 } else { 0.45 }),
+            );
+    } else {
+        let def = sheet.draft_def();
+        let ratio = crate::theme::contrast(def.ink, def.surface);
+        let grade = if ratio >= 7.0 {
+            "AAA"
+        } else if ratio >= 4.5 {
+            "AA"
+        } else {
+            "Low"
+        };
+        let grade_color = if ratio >= 4.5 {
+            t.green
+        } else {
+            hue(0x00D9_7706)
+        };
+        let copy_def = def.clone();
+        let mut fields = col().gap(12.0);
+        for (index, name) in [
+            "Background",
+            "Text",
+            "Accent",
+            "Added / Diff +",
+            "Removed / Diff -",
+            "Highlight",
+        ]
+        .iter()
+        .enumerate()
+        {
+            fields = fields.child(theme_color_field(s, index, name, t));
+        }
+        body = body
+            .child(theme_mini_preview(&def))
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .child(label("Name", 13.0, 500.0, t.text).grow(1.0))
+                    .child(theme_text(
+                        &sheet.name,
+                        "theme-studio-name",
+                        "Theme name",
+                        "My Koko theme",
+                        240.0,
+                        On::No,
+                        On::No,
+                        t,
+                        |s: &mut State| match &mut s.settings.theme_sheet {
+                            Some(sheet) => &mut sheet.name,
+                            None => &mut s.settings.query,
+                        },
+                    )),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .child(label("Base mode", 13.0, 500.0, t.text).grow(1.0))
+                    .child(segmented(
+                        "theme-studio-variant",
+                        &["Dark", "Light"],
+                        usize::from(!def.variant.is_dark()),
+                        t,
+                        |s, i| {
+                            if let Some(sheet) = &mut s.settings.theme_sheet {
+                                sheet.draft.variant = if i == 0 {
+                                    crate::theme::Variant::Dark
+                                } else {
+                                    crate::theme::Variant::Light
+                                };
+                            }
+                        },
+                    )),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .pt(4.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
+                    .child(
+                        label(
+                            &format!("Text contrast: {ratio:.1}:1 ({grade})"),
+                            12.0,
+                            400.0,
+                            grade_color,
+                        )
+                        .grow(1.0),
+                    )
+                    .child(ghost_btn(
+                        "theme-studio-copy-code",
+                        "Copy code",
+                        t.dim(0.8),
+                        t,
+                        move |s: &mut State| match crate::copy_file::write_clipboard_text(
+                            &copy_def.share_string(),
+                        ) {
+                            Ok(()) => {
+                                s.rest.notice = Some("Theme share code copied.".to_owned());
+                            }
+                            Err(_) => {
+                                if let Some(sheet) = &mut s.settings.theme_sheet {
+                                    sheet.error =
+                                        Some("Could not copy to the clipboard.".to_owned());
+                                }
+                            }
+                        },
+                    )),
+            )
+            .child(fields)
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .pt(6.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], t.border_light())
+                    .child(label("Contrast", 13.0, 500.0, t.text).grow(1.0))
+                    .child(theme_slider(
+                        "theme-studio-contrast",
+                        "Theme contrast",
+                        f32::from(def.contrast),
+                        100.0,
+                        format!("{}%", def.contrast),
+                        t,
+                        |s: &mut State, next: f32| {
+                            if let Some(sheet) = &mut s.settings.theme_sheet {
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    clippy::cast_sign_loss,
+                                    reason = "slider value clamped to 0..=100"
+                                )]
+                                let contrast = next.round() as u8;
+                                sheet.draft.contrast = contrast;
+                            }
+                        },
+                    )),
+            );
+        if let Some(error) = &sheet.error {
+            body = body.child(label(error, 12.0, 400.0, t.red).wrap());
+        }
+        if !sheet.is_new {
+            footer = footer.child(ghost_btn(
+                "theme-studio-delete",
+                "Delete",
+                t.red,
+                t,
+                |s: &mut State| {
+                    if let Some(notice) = s.settings.delete_theme_sheet() {
+                        s.rest.notice = Some(notice);
+                    }
+                },
+            ));
+        }
+        footer = footer
+            .child(el().grow(1.0))
+            .child(button(
+                "theme-studio-cancel",
+                "Cancel",
+                t,
+                |s: &mut State| {
+                    s.settings.theme_sheet = None;
+                },
+            ))
+            .child(primary_btn(
+                "theme-studio-save",
+                "Save theme",
+                t,
+                |s: &mut State| {
+                    if let Some(notice) = s.settings.save_theme_sheet() {
+                        s.rest.notice = Some(notice);
+                    }
+                },
+            ));
+    }
+    let panel = col()
+        .key("theme-studio-sheet")
+        .w(480.0)
+        .h_full()
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
+        .child(
+            row()
+                .px(24.0)
+                .pt(24.0)
+                .pb(12.0)
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(8.0)
+                        .child(label(&title, 20.0, 600.0, t.text))
+                        .child(label(&desc, 14.0, 400.0, t.dim(0.62)).wrap()),
+                )
+                .child(
+                    el().key("theme-studio-close")
+                        .role("button")
+                        .label("Close".to_owned())
+                        .size(32.0, 32.0)
+                        .radius(8.0)
+                        .center()
+                        .hover(t.wash(0.05))
+                        .on_press(|s: &mut State| s.settings.theme_sheet = None)
+                        .child(label("×", 20.0, 400.0, t.dim(0.62))),
+                ),
+        )
+        .child(
+            body.scroll(ScrollSpec::default())
+                .shrink()
+                .min_h(0.0)
+                .grow(1.0),
+        )
+        .child(el().h(1.0).fill(t.wash(0.09)))
+        .child(footer);
+    Some(
+        row()
+            .key("theme-studio-scrim")
+            .w_full()
+            .h_full()
+            .justify_end()
+            .fill(Color::BLACK.alpha(0.6))
+            .child(panel)
+            .absolute(0.0, 0.0),
+    )
+}
+
 /// Tools server sheet form (v1 ServerForm); text lives in
 /// `Settings::tools_edits` slots (0 name, 1 command,
 /// 2 args, 3 cwd, 4 url, then key/value pairs) so
@@ -9829,6 +10939,9 @@ fn code_digits(code: &str, expired: On, t: Tokens) -> El {
 pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     if s.settings.pair.is_some() {
         return Some(pair_dialog(s, t));
+    }
+    if s.settings.theme_sheet.is_some() {
+        return theme_sheet_view(s, t);
     }
     tools_sheet(s, t)
 }

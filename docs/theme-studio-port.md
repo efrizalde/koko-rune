@@ -1,8 +1,9 @@
 # Theme studio port (v1 `8b581ff`, PR #1715)
 
-Audit: `docs/v1-8b581ff-theme-delta.md` (slices 1–9). This
-lane lands the coherent core of slices 1–3; the rest is owed
-below, in audit priority order. Nothing here needs daemon
+Audit: `docs/v1-8b581ff-theme-delta.md` (slices 1–9).
+Slices 1–3 core landed first; slice 4 (studio sheet +
+custom persistence) landed on `feat/theme-studio-sheet`.
+The rest is owed below, in audit priority order. Nothing here needs daemon
 work; all persistence is client-local under this app's own
 root, never v1's config dir.
 
@@ -39,8 +40,38 @@ root, never v1's config dir.
   (seed dots, name, description), preset grid with swatch
   previews and active mark. Selecting applies immediately
   and persists; a save failure is named in the pane. The
-  Custom filter shows v1's empty text (no custom themes can
-  exist until slice 4).
+  Custom filter shows v1's empty text when no custom theme
+  exists for the variant.
+
+- **Theme studio sheet + custom persistence (slice 4).**
+  Picker header Import/Create icon buttons and active-bar
+  Customize/Edit, Copy code, Delete (custom only) wired.
+  Sheet (480, right-docked): mini preview, name, base mode
+  Dark/Light, `Text contrast: N.N:1 (AAA/AA/Low)`, six
+  color fields (Background/Text/Accent/Added-Diff+/
+  Removed-Diff-/Highlight) with hex entry, quick swatches
+  and HSL sliders, contrast slider (seed contrast now
+  strengthens raised-surface/border token steps; 0 is
+  unchanged), Copy code, Delete (edit only), Cancel/Save.
+  The draft previews live on the whole window (same
+  variant only) and never persists until save. Custom
+  themes are real files: `themes/{variant}-{id}.json`
+  under this app's root, atomic write, tolerant load (bad
+  files skipped, name/id sanitized via v1 slug, invalid
+  seed colors fall back to variant defaults, syntax slots
+  hex-validated; fonts/syntax/other seed keys preserved
+  verbatim on save). Save activates; delete removes the
+  file and resets an active variant to default Koko.
+  `koko-theme-v1:` share codes export and import (paste or
+  native file picker, name override, detected preview);
+  plain `themes/*.json` bodies import too. Slice 5 also
+  landed on this branch: Codex / VS Code / Zed / Ghostty
+  / base16 importers through the same sheet, palette
+  extraction, and "Match theme to background" on the
+  Background page. Deviations, named: flipping base mode
+  on edit drops the stale old-variant row immediately
+  (v1 leaves it until reload).
+  Scene `settings-theme-studio-dark` seeds the sheet.
 
 - **Search ids + deep links (slice 1 remainder, part).**
   The theme-studio entries of v1 `sections.ts` are indexed
@@ -72,31 +103,24 @@ root, never v1's config dir.
    sections (pre-existing gap in this pane), window
    material model (opacity/blur sliders painting the 80
    default).
-2. Slice 4: theme studio sheet (name, base mode, six color
-   fields, contrast slider + WCAG grade, live preview,
-   save/delete/share-code) and `themes/*.json` custom-theme
-   load/save; picker Customize/Edit/Import/Create buttons
-   land with it (omitted now rather than dead).
-3. Slice 5: `koko-theme-v1:` share strings, Codex / VS Code
-   / Zed / Ghostty / base16 importers, problem-sentence
-   error wording, palette extraction (image PNG decode,
-   gradient, live preset).
-4. Slice 6: curated/derived syntax palettes into diff
-   syntax (contrast floors), derived ANSI terminal palette
-   + OSC 4/10/11/12 reporting. Theme fonts (Linear/Raycast/
-   Vercel/Matrix UI/code fonts) and contrast seed also wait
-   here — seeds currently carry colors only.
-5. Slice 7: backgrounds model + Background page (type,
-   scope, gradient presets/angle/colors, image import with
-   quota/fit, blur/scrim) and sidebar/window/draft layers
-   with accessibility gating. The Background page currently
-   states plainly that backdrops are not ported and the
-   backdrop stays None.
-6. Slice 8: live backgrounds (64×36 `liveEngine` port, six
-   presets, speed/intensity/react-to-agents/pause), with
-   idle-cost measurement.
-7. Slice 9 remainder: palette Live background item (Koko
-   Lime Aurora) once live backdrops (slice 8) exist.
+2. Slice 5 remainder: share strings carrying a
+   background, problem-sentence error wording audit,
+   sheet-side Match background parity vs v1 (extraction
+   + Background-page match landed on this branch).
+3. Slice 6 remainder: theme fonts (Linear/Raycast/Vercel/
+   Matrix UI/code fonts) — custom seeds preserve
+   fonts/syntax verbatim but nothing renders fonts yet;
+   built-in catalog contrast values were not re-audited
+   (all 0 here). Syntax/terminal palettes + OSC reporting
+   landed on main (`src/syntax_palette.rs`).
+4. Slice 7/8 remainder: backgrounds model, Background
+   page, gradient/live rendering landed on main
+   (`src/background.rs`); image backdrops paint their
+   extracted dominant tint until Rune has an image layer,
+   and live idle cost is unmeasured.
+5. Slice 9 remainder: palette Live background item (Koko
+   Lime Aurora) — live backdrops exist now, the palette
+   row does not.
 
 Refs: `settings-appearance{,-dark}` frames change by
 design (segmented header, 64px cards, Window material,
