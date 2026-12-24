@@ -103,3 +103,38 @@ release-ready**, no such claim without that test.
 3. Owed features in `docs/handoff-opus.md`.
 4. Grope device test, code signing (his cert
    decision), signed APK/mobile later.
+
+## Round 15 deliver (2026-12-24)
+
+Windows zips refreshed from the first green CI at
+>= `0238e8f` on main: CI run 51531002868, head
+`0238e8fc4f2632e62b19ec1fbcd404fcd3ec7255`,
+linux + windows both success (main had not
+advanced past 0238e8f when checked after green).
+Downloaded the run's `koko-windows` artifact,
+verified, and copied byte-identical to:
+
+- `~/workspace/koko-rune-windows-single.zip`
+  53,922,442 B, sha256
+  `9e8ccb096c9982f789e9eeaf788ba10b6d29c2a9539add5c33b8fbd6dee7c78b`
+  — single entry `koko-rune.exe`
+  (136,840,192 B), `unzip -t` clean.
+- `~/workspace/koko-rune-windows-installer.zip`
+  58,544,869 B, sha256
+  `201a55ed6b459b6b5fed1c21e0666e0fd2371b2dbcf390c2f3cd47125b0ce871`
+  — single entry `koko-rune-setup.exe`
+  (59,079,453 B), `unzip -t` clean.
+
+No JS/TS/Python in either zip (exe only).
+Bundled kokod in this build: pin
+`4f45f35b6b44cab0ce3e64782cbf95632a47c874`
+(`.github/workflows/ci.yml` at 0238e8f) — this
+supersedes the stale 49fe014 bundled kokod in
+the previous on-disk zips (9a394c9 / CI
+51522429421). Koko main at deliver time:
+`5c889523ed4f3dfa008d4b44fd1492c7cb88a2c1`
+(0.4.4), i.e. 8 commits past the 4f45f35 pin;
+pin bump to 5c88952 still owed (separate lane),
+so nothing here is labelled vs 5c88952 refs.
+Unsigned (SmartScreen may warn), Grope's Windows
+device test still zero — not release-ready.
