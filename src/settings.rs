@@ -2155,7 +2155,7 @@ pub struct Settings {
     /// `backgrounds`), loaded live only.
     pub backgrounds: crate::background::BackgroundState,
     /// Background image import path field (transient).
-    pub background_image_path: String,
+    pub background_image_path: TextEdit,
     /// Appearance sub-page (v1 APPEARANCE_PAGES): 0 All,
     /// 1 Theme (opens here), 2 Background, 3 Interface,
     /// 4 Workspace.
@@ -2368,7 +2368,7 @@ impl Default for Settings {
             theme: 0,
             theme_studio: crate::theme::ThemeState::default(),
             backgrounds: crate::background::BackgroundState::default(),
-            background_image_path: String::new(),
+            background_image_path: TextEdit::default(),
             appearance_page: 1,
             theme_category: 0,
             theme_target: None,
@@ -5607,7 +5607,7 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
                     t,
                     |s: &mut State| {
                         let source =
-                            std::path::PathBuf::from(s.settings.background_image_path.trim());
+                            std::path::PathBuf::from(s.settings.background_image_path.text.trim());
                         match crate::background::import_image(&source) {
                             Ok((path, name)) => {
                                 let target =
@@ -5621,7 +5621,7 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
                                 config.image_path = Some(path);
                                 config.image_label = name;
                                 s.settings.backgrounds.save();
-                                s.settings.background_image_path.clear();
+                                s.settings.background_image_path = TextEdit::default();
                             }
                             Err(error) => s.settings.backgrounds.error = Some(error),
                         }
