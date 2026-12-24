@@ -2848,8 +2848,14 @@ impl Settings {
     fn patch(&mut self, key: &str, value: &str) {
         self.patches.push(format!("{key}={value}"));
         if let Some(doc) = &mut self.doc {
+            // Local/device rows have no daemon field:
+            // queue a doc write only when the patch
+            // actually changed the document.
+            let before = doc.clone();
             apply_patch_to_doc(doc, key, value);
-            self.outbox.push(Out::SettingsDoc);
+            if *doc != before {
+                self.outbox.push(Out::SettingsDoc);
+            }
         }
         // Device-local switches (v1 app.json / shell
         // persist, never daemon settings) write through
