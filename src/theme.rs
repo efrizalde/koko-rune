@@ -51,13 +51,6 @@ impl Category {
     }
 }
 
-/// Default sidebar opacity for translucent window material
-/// (v1 `defaultVariantMaterial` at `8b581ff`: 80, down from
-/// 90; the sharp-Linux 97 case waits for the material model,
-/// which is not ported yet — the window stays solid, so no
-/// seeded frame paints this yet).
-pub const DEFAULT_SIDEBAR_OPACITY: u8 = 80;
-
 /// One theme definition: identity plus the seed colors the
 /// chrome derives from (v1 `KokoThemeDefinition.seed` subset:
 /// surface/ink/accent + semantic diff/skill colors; fonts and
@@ -2102,9 +2095,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_opacity_default_is_80() {
-        // v1 8b581ff defaultVariantMaterial (was 90).
-        assert_eq!(DEFAULT_SIDEBAR_OPACITY, 80);
+    fn category_ids_match_v1() {
         assert_eq!(Category::Signature.id(), "signature");
     }
 
