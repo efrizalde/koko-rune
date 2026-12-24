@@ -444,6 +444,9 @@ pub enum Event {
     /// `usage.limits.changed`: re-ask pooled limits cached
     /// while the Limits tab is open (v1 UsagePage effect).
     LimitsChanged,
+    /// `providers.accounts.login.changed`: params are a
+    /// full AccountLogin for the account sheet.
+    AccountLogin(Box<Value>),
     /// A queue/hold-relevant thread event arrived; the
     /// open thread's queue re-reads (v1 onThreadEvent).
     QueueChanged {
@@ -1781,6 +1784,9 @@ impl Client<'_> {
             }
             "usage.limits.changed" => {
                 self.post(Event::LimitsChanged)?;
+            }
+            "providers.accounts.login.changed" => {
+                self.post(Event::AccountLogin(Box::new(params.clone())))?;
             }
             "tasks.items.changed" => {
                 self.post(Event::TasksChanged {

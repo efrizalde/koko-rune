@@ -2155,6 +2155,9 @@ impl State {
                 // v1 re-asks pooled cached (rail rings + Limits).
                 self.features.limits_requested = false;
             }
+            daemon::Event::AccountLogin(value) => {
+                self.features.account_login_changed(&value);
+            }
             daemon::Event::QueueChanged { thread_id } => {
                 if thread_id == self.features.queued_thread || thread_id == current_thread_id(self)
                 {
@@ -2682,17 +2685,33 @@ fn titlebar(s: &State, t: Tokens) -> El {
             )));
     }
     if s.rest.terminal_open && !s.dock.open {
-        // Terminal pane open (r5 ref): plain thread title,
-        // Hand off gives way to the window icon cluster.
+        // Terminal pane open (49fe014 ref): plain thread
+        // title, Hand off gives way to the dock-open
+        // cluster (swap, overflow, panel, active pill).
         let cluster = row()
             .key("titlebar-right")
             .items_center()
             .gap(8.0)
-            .pr(21.0)
-            .child(chrome_button("tb-swap", &SWAP, t, t.dim(0.72)))
-            .child(chrome_button("tb-term", &WINDOW, t, t.dim(0.72)))
+            .pr(20.0)
+            .child(chrome_button("tb-swap", &SWAP, t, t.pack(0x0065_B1F0)))
+            .child(chrome_button("tb-term", &DOTS, t, t.pack(0x00F8_CC60)))
             .child(chrome_button("tb-split", &PANEL_R, t, t.dim(0.72)))
-            .child(chrome_button("tb-window", &WINDOW, t, t.dim(0.72)));
+            .child(
+                el().key("tb-dock")
+                    .role("button")
+                    .label("Toggle right sidebar")
+                    .size(30.0, 30.0)
+                    .radius(9.0)
+                    .center()
+                    .fill(hue(if t.dark { 0x0049_4E3E } else { 0x00C6_D1D5 }))
+                    .hover(t.wash(0.08))
+                    .on_press(|s: &mut State| s.dock.toggle())
+                    .child(icon(&PANEL_R, 18.0).color(hue(if t.dark {
+                        0x00B3_CB7E
+                    } else {
+                        0x0041_84C4
+                    }))),
+            );
         return row()
             .key("titlebar")
             .h(46.0)
@@ -3534,13 +3553,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)))
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(hue(0x00FA_CE63))
-                .absolute(15.0, 2.0),
-        );
+        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)));
     // Audit 2.1 header row: machine filter (flex-grow) + search + bell,
     // padding 8/4/6/8. App-menu lives in the titlebar (see titlebar()).
     // Trigger label (v1 MachineFilter): the chosen machine,
@@ -5459,10 +5472,10 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     el().size(30.0, 30.0)
                         .radius(15.0)
                         .center()
-                        .fill(hue(0x0012_9E6E))
+                        .fill(hue(0x0000_876F))
                         .border(1.0, t.wash(0.12))
                         .shadow(1.0, 4.0, Color::BLACK.alpha(0.15))
-                        .child(icon(&GLOBE, 26.0).color(Color::WHITE.alpha(0.85)))
+                        .child(icon(&GLOBE, 24.0).color(hue(0x00BF_FFEA).alpha(0.55)))
                 } else {
                     el().size(4.0, 4.0).radius(2.0).fill(t.dim(0.35))
                 }),
@@ -6511,6 +6524,758 @@ fn quota_edit(at: usize) -> fn(&mut State) -> &mut TextEdit {
     }
 }
 
+/// Account sheet (v1 `dialogs/Account.tsx` at 49fe014,
+/// single machine): 448 dialog, pick agent + name, then
+/// browser / paste / device / terminal sign-in steps,
+/// duplicate + someone-else + error + success. Footer
+/// Cancel left of the primary; close X cancels a running
+/// sign-in (features::close_account_sheet).
+fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
+    let sheet = s.features.account_sheet.as_ref()?;
+    let kind = sheet.kind.clone().unwrap_or_default();
+    let agent = features::provider_name(&kind).to_owned();
+    let login = sheet.login.as_ref();
+    let step = features::login_step(login);
+    let verifying = login.is_some_and(|login| login.phase == "verifying");
+    let mut body = col().gap(12.0).px(16.0).pt(16.0).pb(16.0);
+    let mut footer = row()
+        .items_center()
+        .gap(8.0)
+        .px(16.0)
+        .py(12.0)
+        .child(el().grow(1.0))
+        .child(dialog_button(
+            "account-cancel",
+            "Cancel",
+            DialogButton::Secondary,
+            settings::On::Yes,
+            t,
+            |s: &mut State| s.features.close_account_sheet(),
+        ));
+    let title = |text: &str, center: bool| {
+        let mut el = label(text, 18.0, 600.0, t.text)
+            .font(font(18.0, 600.0).lh(22.5))
+            .wrap();
+        if center {
+            el = el.center();
+        }
+        el
+    };
+    let desc = |text: &str, center: bool| {
+        let mut el = label(text, 14.0, 400.0, t.dim(0.62))
+            .font(font(14.0, 400.0).lh(19.25))
+            .wrap();
+        if center {
+            el = el.center();
+        }
+        el
+    };
+    let quiet = |key: &str, text: &str, on_press: fn(&mut State)| {
+        row()
+            .key(key.to_owned())
+            .role("button")
+            .label(text.to_owned())
+            .h(26.0)
+            .items_center()
+            .px(8.0)
+            .radius(7.0)
+            .hover(t.wash(0.05))
+            .on_press(on_press)
+            .child(label(text, 12.5, 500.0, t.dim(0.75)))
+    };
+    if let Some(done) = &sheet.done_title {
+        body = body
+            .items_center()
+            .gap(8.0)
+            .child(
+                el().size(40.0, 40.0)
+                    .radius(20.0)
+                    .center()
+                    .fill(hue(0x0022_C55E).alpha(0.12))
+                    .child(label("\u{2713}", 20.0, 600.0, hue(0x0022_C55E))),
+            )
+            .child(title(done, true));
+        footer = row()
+            .items_center()
+            .gap(8.0)
+            .px(16.0)
+            .py(12.0)
+            .child(el().grow(1.0))
+            .child(dialog_button(
+                "account-done",
+                "Done",
+                DialogButton::Primary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| s.features.close_account_sheet(),
+            ));
+    } else if sheet.failure.is_some() || sheet.lost.is_some() || step == Some("error") {
+        let (head, message) = if let Some(failure) = &sheet.failure {
+            ("Unable to sign in".to_owned(), failure.clone())
+        } else if sheet.lost == Some("offline") {
+            (
+                "Lost the connection to this computer".to_owned(),
+                "Try again when it\u{2019}s back.".to_owned(),
+            )
+        } else if sheet.lost == Some("ended") {
+            (
+                "The sign-in ended".to_owned(),
+                "This computer restarted or stopped waiting for it. Try again.".to_owned(),
+            )
+        } else {
+            (
+                "Unable to sign in".to_owned(),
+                login
+                    .and_then(|login| login.error.clone())
+                    .unwrap_or_else(|| "Try again, or show the terminal.".to_owned()),
+            )
+        };
+        body = body
+            .items_center()
+            .gap(8.0)
+            .child(
+                el().size(40.0, 40.0)
+                    .radius(20.0)
+                    .center()
+                    .fill(t.red.alpha(0.10))
+                    .child(label("!", 20.0, 600.0, t.red)),
+            )
+            .child(title(&head, true))
+            .child(desc(&message, true).key("account-error"));
+        if sheet.lost.is_none() && login.is_some_and(|login| login.mode != "terminal") {
+            footer = footer.child(dialog_button(
+                "account-show-terminal",
+                "Show terminal",
+                DialogButton::Secondary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| s.features.account_sheet_restart("terminal"),
+            ));
+        }
+        footer = footer.child(dialog_button(
+            "account-retry",
+            "Try again",
+            DialogButton::Primary,
+            settings::On::Yes,
+            t,
+            |s: &mut State| s.features.account_sheet_retry(),
+        ));
+    } else if let Some(other) = &sheet.other_email {
+        let added_as = login
+            .and_then(|login| login.duplicate_of.clone())
+            .map(|dup| {
+                if dup == "default" {
+                    "the terminal login".to_owned()
+                } else {
+                    let name = sheet
+                        .accounts
+                        .iter()
+                        .find(|a| a.kind == kind && a.instance.as_deref() == Some(dup.as_str()))
+                        .map(|a| a.name.clone());
+                    features::account_display_name(Some(&dup), name.as_deref())
+                }
+            });
+        let note = if let Some(added) = &added_as {
+            format!("It\u{2019}s already added as {added}.")
+        } else if let Some(previous) = login.and_then(|login| login.previous_email.clone()) {
+            let target = sheet.target_name.clone().unwrap_or_else(|| agent.clone());
+            format!("{target} was {previous}.")
+        } else {
+            String::new()
+        };
+        body = body
+            .items_center()
+            .gap(8.0)
+            .child(account_avatar(
+                &kind,
+                None,
+                sheet.instance.as_deref(),
+                32.0,
+                t,
+            ))
+            .child(title(&format!("This computer signed in as {other}"), true))
+            .child(desc(&note, true));
+        if added_as.is_none() {
+            footer = footer.child(dialog_button(
+                "account-keep",
+                "Keep",
+                DialogButton::Secondary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| s.features.account_sheet_keep(),
+            ));
+        }
+        footer = footer.child(dialog_button(
+            "account-retry",
+            "Try again",
+            DialogButton::Primary,
+            settings::On::Yes,
+            t,
+            |s: &mut State| {
+                if let Some(sheet) = &mut s.features.account_sheet {
+                    sheet.other_email = None;
+                    sheet.handled_id = None;
+                }
+                let mode = s
+                    .features
+                    .account_sheet
+                    .as_ref()
+                    .and_then(|sheet| sheet.params.as_ref().map(|p| p.mode.clone()))
+                    .unwrap_or_else(|| "browser".to_owned());
+                s.features.account_sheet_restart(&mode);
+            },
+        ));
+    } else if let Some(finish_error) = &sheet.finish_error {
+        body = body
+            .items_center()
+            .gap(8.0)
+            .child(
+                el().size(40.0, 40.0)
+                    .radius(20.0)
+                    .center()
+                    .fill(t.red.alpha(0.10))
+                    .child(label("!", 20.0, 600.0, t.red)),
+            )
+            .child(title("Couldn\u{2019}t save the account", true))
+            .child(desc(finish_error, true).key("account-error"));
+        footer = footer.child(dialog_button(
+            "account-retry",
+            "Try again",
+            DialogButton::Primary,
+            settings::On::Yes,
+            t,
+            |s: &mut State| {
+                if let Some(sheet) = &mut s.features.account_sheet {
+                    sheet.finish_error = None;
+                }
+                // Re-settle the signed-in login.
+                s.features.account_sheet_retry();
+            },
+        ));
+    } else if step == Some("duplicate")
+        && let Some(login) = login
+    {
+        let dup = login.duplicate_of.clone().unwrap_or_default();
+        let existing = sheet
+            .accounts
+            .iter()
+            .find(|a| a.kind == kind && a.instance.as_deref() == Some(dup.as_str()));
+        let is_cli = dup == "default";
+        let existing_name =
+            features::account_display_name(Some(&dup), existing.map(|a| a.name.as_str()));
+        body = body
+            .items_center()
+            .gap(8.0)
+            .child(account_avatar(
+                &kind,
+                existing.and_then(|a| a.color.as_deref()),
+                Some(&dup),
+                32.0,
+                t,
+            ))
+            .child(title(
+                &if is_cli {
+                    "Already signed in on this computer".to_owned()
+                } else {
+                    format!("Already added as {existing_name}")
+                },
+                true,
+            ))
+            .child(desc(
+                &if is_cli {
+                    format!("This is the account your {agent} terminal login uses.")
+                } else {
+                    format!(
+                        "{} is {agent}\u{2019}s {existing_name} account.",
+                        login.email.as_deref().unwrap_or("This email")
+                    )
+                },
+                true,
+            ));
+        footer = row()
+            .items_center()
+            .gap(8.0)
+            .px(16.0)
+            .py(12.0)
+            .child(el().grow(1.0))
+            .child(dialog_button(
+                "account-done",
+                "Done",
+                DialogButton::Primary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| s.features.close_account_sheet(),
+            ));
+    } else if !sheet.direct() && login.is_none() && !sheet.starting {
+        // Pick step (v1 PickDialog + PickStep).
+        body = body.child(title("Add an account", false));
+        let mut tiles = col().key("account-provider").gap(8.0);
+        for chunk in features::SIGN_IN_KINDS.chunks(3) {
+            let mut line = row().gap(8.0);
+            for option in chunk {
+                let option = *option;
+                let available = s
+                    .catalog
+                    .iter()
+                    .find(|row| row.kind == option)
+                    .is_none_or(|row| row.available);
+                let selected = sheet.kind.as_deref() == Some(option);
+                line = line.child(
+                    col()
+                        .key(format!("account-provider-{option}"))
+                        .role("radio")
+                        .label(features::provider_name(option).to_owned())
+                        .a11y_selected(selected)
+                        .w(131.0)
+                        .gap(8.0)
+                        .padding(12.0)
+                        .radius(12.0)
+                        .border(1.0, if selected { t.text } else { t.wash(0.10) })
+                        .fill(if selected {
+                            t.wash(0.06)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover(t.wash(0.04))
+                        .on_press(move |s: &mut State| {
+                            let available = s
+                                .catalog
+                                .iter()
+                                .find(|row| row.kind == option)
+                                .is_none_or(|row| row.available);
+                            if !available {
+                                // v1: not installed goes to
+                                // Settings > Agents.
+                                s.features.close_account_sheet();
+                                s.settings.open = true;
+                                s.settings.tab = settings::AGENTS_TAB;
+                                return;
+                            }
+                            if let Some(sheet) = &mut s.features.account_sheet {
+                                sheet.kind = Some(option.to_owned());
+                            }
+                        })
+                        .child(settings::provider_mark(option, 18.0, t))
+                        .child(label(
+                            features::provider_name(option),
+                            14.0,
+                            500.0,
+                            if available { t.text } else { t.dim(0.55) },
+                        ))
+                        .child(if available {
+                            el().size(0.0, 0.0)
+                        } else {
+                            label("Not installed", 13.0, 400.0, t.dim(0.62))
+                        }),
+                );
+            }
+            tiles = tiles.child(line);
+        }
+        body = body.child(tiles);
+        if sheet.kind.is_some() && kind != "antigravity" {
+            let name = s.features.account_name.text.clone();
+            let name_ok = name.trim().is_empty() || features::is_name_valid(&name);
+            body = body.child(usage_text_field(
+                "account-name",
+                "Name",
+                &s.features.account_name,
+                "Same as the email",
+                None,
+                t,
+                |s: &mut State| &mut s.features.account_name,
+            ));
+            if !name_ok {
+                body = body.child(label("Use up to 120 characters.", 13.0, 400.0, t.red));
+            }
+        }
+        if sheet.kind.is_some() && kind != "antigravity" {
+            body = body.child(quiet(
+                "account-advanced",
+                if sheet.advanced_open {
+                    "Advanced \u{2304}"
+                } else {
+                    "Advanced \u{2303}"
+                },
+                |s: &mut State| {
+                    if let Some(sheet) = &mut s.features.account_sheet {
+                        sheet.advanced_open = !sheet.advanced_open;
+                    }
+                },
+            ));
+            if sheet.advanced_open {
+                let placeholder = match kind.as_str() {
+                    "claude-code" => "~/.claude-work",
+                    "codex" => "~/.codex-work",
+                    _ => "~/.agent-work",
+                };
+                body = body
+                    .child(label(
+                        "Use an existing folder on this machine",
+                        13.0,
+                        500.0,
+                        t.dim(0.8),
+                    ))
+                    .child(usage_text_field(
+                        "account-folder",
+                        "Folder",
+                        &s.features.account_folder,
+                        placeholder,
+                        None,
+                        t,
+                        |s: &mut State| &mut s.features.account_folder,
+                    ))
+                    .child(desc(
+                        "Koko uses the sign-in already saved in this folder and never deletes it.",
+                        false,
+                    ));
+            }
+        }
+        let name = s.features.account_name.text.clone();
+        let name_ok = name.trim().is_empty() || features::is_name_valid(&name);
+        let available = sheet.kind.as_ref().is_some_and(|kind| {
+            s.catalog
+                .iter()
+                .find(|row| &row.kind == kind)
+                .is_none_or(|row| row.available)
+        });
+        let ready = sheet.kind.is_some() && available && name_ok;
+        footer = footer.child(dialog_button(
+            "account-start",
+            if sheet
+                .kind
+                .as_deref()
+                .is_some_and(features::supports_browser_login)
+            {
+                "Continue in browser"
+            } else {
+                "Continue"
+            },
+            DialogButton::Primary,
+            ready.into(),
+            t,
+            |s: &mut State| s.features.account_sheet_go(),
+        ));
+    } else if step == Some("waiting")
+        && let Some(login) = login
+    {
+        let host = features::login_host(login.url.as_deref());
+        let head = if sheet.reauth() {
+            let target = sheet.target_name.clone().unwrap_or_else(|| agent.clone());
+            format!("Sign in again to {target}")
+        } else {
+            "Finish signing in in your browser".to_owned()
+        };
+        body = body
+            .items_center()
+            .gap(8.0)
+            .pt(20.0)
+            .child(account_avatar(
+                &kind,
+                None,
+                sheet.instance.as_deref(),
+                32.0,
+                t,
+            ))
+            .child(title(&head, true));
+        if let Some(host) = host {
+            body = body.child(desc(
+                &format!("We opened {host}. Come back here when you\u{2019}re done."),
+                true,
+            ));
+        }
+        if verifying {
+            body = body.child(desc("Checking the sign-in\u{2026}", true));
+        }
+        if let Some(url) = login.url.clone() {
+            body = body.child(
+                row()
+                    .key("account-reopen")
+                    .role("button")
+                    .label("Open browser again")
+                    .h(26.0)
+                    .items_center()
+                    .px(8.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.05))
+                    .on_press(move |_s: &mut State, tx: &mut Tx| {
+                        let _ = tx.open_url_then(&url, |s: &mut State, result, _| {
+                            if result.is_err() {
+                                s.rest.notice = Some("Could not open the sign-in page.".to_owned());
+                            }
+                        });
+                    })
+                    .child(label("Open browser again", 12.5, 500.0, t.dim(0.75))),
+            );
+        }
+        if features::supports_paste_code(&kind) {
+            body = body.child(quiet(
+                "account-code-instead",
+                "Paste code instead",
+                |s: &mut State| s.features.account_sheet_restart("paste"),
+            ));
+        } else if features::supports_device_code(&kind) {
+            body = body.child(quiet(
+                "account-code-instead",
+                "Use a code instead",
+                |s: &mut State| s.features.account_sheet_restart("device_code"),
+            ));
+        }
+        body = body.child(quiet(
+            "account-show-terminal",
+            "Having trouble? Show terminal",
+            |s: &mut State| s.features.account_sheet_restart("terminal"),
+        ));
+    } else if step == Some("paste")
+        && let Some(login) = login
+    {
+        body = body.child(title("Paste the sign-in code", false));
+        if let Some(url) = login.url.clone() {
+            let copy_url = url.clone();
+            body = body.child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .key("account-open-page")
+                            .role("button")
+                            .label("Open sign-in page")
+                            .h(30.0)
+                            .items_center()
+                            .px(12.0)
+                            .radius(8.0)
+                            .fill(t.wash(0.05))
+                            .hover(t.wash(0.09))
+                            .on_press(move |_s: &mut State, tx: &mut Tx| {
+                                let _ = tx.open_url_then(&url, |s: &mut State, result, _| {
+                                    if result.is_err() {
+                                        s.rest.notice =
+                                            Some("Could not open the sign-in page.".to_owned());
+                                    }
+                                });
+                            })
+                            .child(label("Open sign-in page", 13.0, 500.0, t.text)),
+                    )
+                    .child(
+                        row()
+                            .key("account-copy-link")
+                            .role("button")
+                            .label("Copy link")
+                            .h(30.0)
+                            .items_center()
+                            .px(12.0)
+                            .radius(8.0)
+                            .hover(t.wash(0.05))
+                            .on_press(move |_s: &mut State, tx: &mut Tx| {
+                                tx.copy_then(copy_url.clone(), |s: &mut State, result, _| {
+                                    s.rest.notice = Some(match result {
+                                        Ok(()) => "Copied".to_owned(),
+                                        Err(err) => format!("Copy failed: {err}"),
+                                    });
+                                });
+                            })
+                            .child(label("Copy link", 13.0, 500.0, t.dim(0.75))),
+                    ),
+            );
+        }
+        body = body.child(usage_text_field(
+            "account-code",
+            "Code from the page",
+            &s.features.account_code,
+            "Paste code",
+            None,
+            t,
+            |s: &mut State| &mut s.features.account_code,
+        ));
+        if sheet.code_state == "wrong" {
+            body = body.child(
+                label(
+                    "That code didn\u{2019}t work. Open the sign-in page again and paste the new code. Each code works only with the newest link.",
+                    13.0,
+                    400.0,
+                    t.red,
+                )
+                .font(font(13.0, 400.0).lh(19.0))
+                .wrap(),
+            );
+        }
+        if sheet.code_state == "unsent" {
+            body = body.child(label(
+                "Couldn\u{2019}t send the code to this computer. Try again.",
+                13.0,
+                400.0,
+                t.red,
+            ));
+        }
+        body = body.child(quiet(
+            "account-show-terminal",
+            "Having trouble? Show terminal",
+            |s: &mut State| s.features.account_sheet_restart("terminal"),
+        ));
+        let sending = sheet.code_state == "sending" || verifying;
+        footer = footer.child(dialog_button(
+            "account-paste-submit",
+            if sending {
+                "Signing in\u{2026}"
+            } else {
+                "Sign in"
+            },
+            DialogButton::Primary,
+            (!sending).into(),
+            t,
+            |s: &mut State| s.features.account_sheet_submit_code(),
+        ));
+    } else if step == Some("device")
+        && let Some(login) = login
+    {
+        let host = features::login_host(login.url.as_deref());
+        body = body.child(title("Enter this code to sign in", false));
+        let mut card = col()
+            .items_center()
+            .gap(12.0)
+            .padding(20.0)
+            .radius(12.0)
+            .border(1.0, t.wash(0.10));
+        if let Some(code) = &login.user_code {
+            card = card.child(label(code, 30.0, 500.0, t.text).font(font(30.0, 500.0).lh(30.0)));
+        } else {
+            card = card.child(el().w(192.0).h(32.0).radius(6.0).fill(t.wash(0.06)));
+        }
+        let mut actions = row().gap(8.0);
+        if let Some(code) = login.user_code.clone() {
+            actions = actions.child(
+                row()
+                    .key("account-copy")
+                    .role("button")
+                    .label("Copy code")
+                    .h(30.0)
+                    .items_center()
+                    .px(12.0)
+                    .radius(8.0)
+                    .fill(t.wash(0.05))
+                    .hover(t.wash(0.09))
+                    .on_press(move |_s: &mut State, tx: &mut Tx| {
+                        tx.copy_then(code.clone(), |s: &mut State, result, _| {
+                            s.rest.notice = Some(match result {
+                                Ok(()) => "Copied".to_owned(),
+                                Err(err) => format!("Copy failed: {err}"),
+                            });
+                        });
+                    })
+                    .child(label("Copy code", 13.0, 500.0, t.text)),
+            );
+        }
+        if let Some(url) = login.url.clone() {
+            let text = format!("Open {}", host.as_deref().unwrap_or("sign-in page"));
+            actions = actions.child(
+                row()
+                    .key("account-open-page")
+                    .role("button")
+                    .label(text.clone())
+                    .h(30.0)
+                    .items_center()
+                    .px(12.0)
+                    .radius(8.0)
+                    .fill(t.wash(0.05))
+                    .hover(t.wash(0.09))
+                    .on_press(move |_s: &mut State, tx: &mut Tx| {
+                        let _ = tx.open_url_then(&url, |s: &mut State, result, _| {
+                            if result.is_err() {
+                                s.rest.notice = Some("Could not open the sign-in page.".to_owned());
+                            }
+                        });
+                    })
+                    .child(label(&text, 13.0, 500.0, t.text)),
+            );
+        }
+        card = card.child(actions);
+        body = body
+            .child(card)
+            .child(desc("The code expires in 15 minutes.", true));
+        if verifying {
+            body = body.child(desc("Checking the sign-in\u{2026}", true));
+        }
+        body = body.child(quiet(
+            "account-show-terminal",
+            "Having trouble? Show terminal",
+            |s: &mut State| s.features.account_sheet_restart("terminal"),
+        ));
+    } else if step == Some("terminal") {
+        let copy = if kind == "antigravity" && !sheet.own() {
+            "Open the Google link below, then paste the code from Google\u{2019}s page into the terminal."
+        } else if kind == "antigravity" {
+            "Antigravity opens your browser to finish signing in with Google. Koko checks the sign-in when it finishes."
+        } else {
+            // Named deviation: the login terminal itself
+            // is not embedded yet (owed); the daemon still
+            // runs it and this sheet follows the result.
+            "Follow the agent\u{2019}s prompts in its terminal. Koko checks the sign-in when it finishes."
+        };
+        body = body
+            .child(title("Finish in the terminal", false))
+            .child(desc(copy, false))
+            .child(
+                col()
+                    .key("account-terminal")
+                    .h(256.0)
+                    .radius(8.0)
+                    .border(1.0, t.wash(0.10))
+                    .fill(t.wash(0.04))
+                    .center()
+                    .child(desc(
+                        "The sign-in terminal runs on this computer; this sheet updates when it finishes.",
+                        true,
+                    )),
+            );
+        if verifying {
+            body = body.child(desc("Checking the sign-in\u{2026}", true));
+        }
+    } else {
+        // Starting / saving skeleton (v1 loading body).
+        body = body
+            .child(title(
+                &if sheet.finish_busy {
+                    "Saving the account\u{2026}".to_owned()
+                } else {
+                    format!("Sign in to {agent}")
+                },
+                false,
+            ))
+            .child(el().h(64.0).radius(6.0).fill(t.wash(0.06)));
+    }
+    let card = col()
+        .key("add-account")
+        .w(448.0)
+        .radius(14.0)
+        .fill(t.content)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+        .child(body)
+        .child(footer)
+        .child(
+            el().key("account-close")
+                .role("button")
+                .label("Close")
+                .size(32.0, 32.0)
+                .radius(10.0)
+                .center()
+                .hover(t.wash(0.06))
+                .on_press(|s: &mut State| s.features.close_account_sheet())
+                .child(label("\u{d7}", 16.0, 400.0, t.dim(0.62)))
+                .absolute(408.0, 8.0),
+        );
+    Some(
+        col()
+            .key("add-account-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(card)
+            .absolute(0.0, 0.0),
+    )
+}
+
 /// Usage dialogs (pooled/redeem/pricing/quota; v1 `usage/PooledDialogs.tsx` (v1 `usage/PooledDialogs.tsx`
 /// at 49fe014): 512 dialog, header 18/600 + description,
 /// body px16, footer right. Redeem spends a banked credit
@@ -7103,6 +7868,8 @@ fn usage_dialog_overlay(s: &State, t: Tokens) -> Option<El> {
                                     editing.provider = kind.to_owned();
                                 }
                             })
+                            .gap(6.0)
+                            .child(settings::provider_mark(kind, 14.0, t))
                             .child(label(features::provider_name(kind), 12.5, 500.0, t.text)),
                     );
                 }
@@ -7330,6 +8097,59 @@ fn usage_tabs(s: &State, t: Tokens) -> El {
     tabs
 }
 
+/// Account mark stack (v1 `AccountMarkStack`): provider
+/// mark with the account colour dot beside it at the
+/// top-right, never on the mark; CLI/unknown colour
+/// paints no dot.
+fn account_mark_stack(
+    kind: &str,
+    color: Option<&str>,
+    instance: Option<&str>,
+    size: f32,
+    t: Tokens,
+) -> El {
+    let mut stack = row()
+        .items_start()
+        .gap(1.0)
+        .child(settings::provider_mark(kind, size, t));
+    if !features::is_cli_instance(instance)
+        && let Some(rgb) = features::account_color_rgb(color, t.dark)
+    {
+        stack = stack.child(el().size(6.0, 6.0).radius(3.0).fill(hue(rgb)));
+    }
+    stack
+}
+
+/// Account avatar tile (v1 `AccountAvatar`): colour-tinted
+/// rounded tile, mark centred at half size; CLI accounts
+/// keep the plain wash + border.
+fn account_avatar(
+    kind: &str,
+    color: Option<&str>,
+    instance: Option<&str>,
+    size: f32,
+    t: Tokens,
+) -> El {
+    let cli = features::is_cli_instance(instance);
+    let rgb = if cli {
+        None
+    } else {
+        features::account_color_rgb(color, t.dark)
+    };
+    el().size(size, size)
+        .radius(if size <= 20.0 {
+            6.0
+        } else if size >= 40.0 {
+            10.0
+        } else {
+            8.0
+        })
+        .center()
+        .fill(rgb.map_or(t.wash(0.06), |rgb| hue(rgb).alpha(0.14)))
+        .border(1.0, rgb.map_or(t.wash(0.09), |rgb| hue(rgb).alpha(0.4)))
+        .child(settings::provider_mark(kind, (size * 0.5).round(), t))
+}
+
 /// One pooled account card (v1 LimitCard): header, window
 /// bars with pace tick, reset credits, stale caption,
 /// pooled/machine line.
@@ -7345,12 +8165,22 @@ fn limit_card(
     let entry = card.entry;
     let now = daemon::now_unix();
     let fill_mode = s.features.limits_fill;
-    let mut head = row().items_center().gap(8.0).child(
-        label(&features::limit_card_title(card), 13.0, 500.0, t.text)
-            .grow(1.0)
-            .shrink()
-            .truncate(),
-    );
+    let mut head = row()
+        .items_center()
+        .gap(8.0)
+        .child(account_mark_stack(
+            &entry.provider,
+            card.account.and_then(|a| a.color.as_deref()),
+            entry.instance.as_deref(),
+            20.0,
+            t,
+        ))
+        .child(
+            label(&features::limit_card_title(card), 13.0, 500.0, t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
     if show_default && card.account.is_some_and(|a| a.is_default) {
         head = head.child(label("Default", 11.0, 400.0, t.dim(0.62)));
     }
@@ -7535,13 +8365,11 @@ fn limit_card(
     }
     if let Some((provider, instance)) = features::stale_fix(entry) {
         // Sign-in action (v1 `staleFix` + `sign_in`): the
-        // account sheet (`useAccountLogin`) is not ported
-        // yet, so this takes v1's own fallback —
-        // Settings > Accounts, provider preselected where
-        // the pane knows it — never a dead button. The
-        // instance rides the key/label so the card names
-        // which account is signed out.
-        let _ = &instance;
+        // account sheet, instance signing in again; no
+        // instance adds an account of that kind.
+        // Antigravity's own login is the terminal login,
+        // which only Settings > Accounts signs in (v1
+        // fallback, provider preselected).
         body = body.child(
             row()
                 .key(format!(
@@ -7557,13 +8385,20 @@ fn limit_card(
                 .radius(6.0)
                 .hover(t.wash(0.05))
                 .on_press(move |s: &mut State| {
-                    s.settings.open = true;
-                    s.settings.tab = settings::ACCOUNTS_TAB;
-                    if let Some(at) = ["codex", "claude-code", "cursor", "antigravity"]
-                        .iter()
-                        .position(|kind| *kind == provider)
-                    {
-                        s.settings.account_sel = at;
+                    if provider == "antigravity" && instance.as_deref() == Some("default") {
+                        s.settings.open = true;
+                        s.settings.tab = settings::ACCOUNTS_TAB;
+                        s.settings.account_sel = 3;
+                    } else {
+                        let target = instance
+                            .as_deref()
+                            .map(|instance| features::account_display_name(Some(instance), None));
+                        s.features.open_account_sheet(
+                            Some(provider.clone()),
+                            instance.clone(),
+                            false,
+                            target,
+                        );
                     }
                 })
                 .child(label("Sign in", 12.0, 500.0, t.text)),
@@ -7693,6 +8528,7 @@ fn limits_view(s: &State, t: Tokens) -> El {
                     )
                     .w(16.0),
                 )
+                .child(settings::provider_mark(kind, 16.0, t))
                 .child(label(
                     features::provider_name(kind),
                     13.0,
@@ -7833,15 +8669,18 @@ fn limits_view(s: &State, t: Tokens) -> El {
                 sections = sections.child(machines);
             }
             for (kind, cards) in groups {
-                let mut group = col()
-                    .key(format!("usage-limits-{kind}"))
-                    .gap(10.0)
-                    .child(label(
-                        features::provider_name(kind),
-                        12.0,
-                        500.0,
-                        t.dim(0.62),
-                    ));
+                let mut group = col().key(format!("usage-limits-{kind}")).gap(10.0).child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(settings::provider_mark(kind, 14.0, t))
+                        .child(label(
+                            features::provider_name(kind),
+                            12.0,
+                            500.0,
+                            t.dim(0.62),
+                        )),
+                );
                 // v1 wraps 248-basis cards; two per row here.
                 for pair in cards.chunks(2) {
                     let mut line = row().gap(14.0);
@@ -7909,6 +8748,7 @@ fn limits_view(s: &State, t: Tokens) -> El {
                         let mut head = row()
                             .items_center()
                             .gap(8.0)
+                            .child(settings::provider_mark(target.provider, 14.0, t))
                             .child(label(name, 13.0, 600.0, t.text).grow(1.0));
                         if target.split {
                             let mut segmented = row()
@@ -8343,22 +9183,25 @@ fn usage_view(s: &State, t: Tokens) -> El {
                         .py(7.0)
                         .px(8.0)
                         .radius(8.0)
-                        .hover(t.wash(0.04))
-                        .child(
-                            label(
-                                if usage_row.key.is_empty() {
-                                    "—"
-                                } else {
-                                    &usage_row.key
-                                },
-                                14.0,
-                                500.0,
-                                t.text,
-                            )
-                            .grow(1.0)
-                            .shrink()
-                            .truncate(),
-                        );
+                        .hover(t.wash(0.04));
+                    if f.usage_group == 0 && !usage_row.key.is_empty() {
+                        line = line.child(settings::provider_mark(&usage_row.key, 14.0, t));
+                    }
+                    line = line.child(
+                        label(
+                            if usage_row.key.is_empty() {
+                                "—"
+                            } else {
+                                &usage_row.key
+                            },
+                            14.0,
+                            500.0,
+                            t.text,
+                        )
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                    );
                     if f.usage_group == 1 && usage_row.unpriced {
                         let model = usage_row.key.clone();
                         line = line.child(usage_ghost_button(
@@ -8506,6 +9349,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = usage_dialog_overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = account_sheet_overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(notice) = notice_pill(s, t) {
@@ -8668,6 +9514,19 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if s.rest.needs_tick(live) {
         tx.request_poll();
+    }
+    // Account sheet: 1s login poll while live, and the
+    // browser page adopt queued (v1 openExternal).
+    if s.features.tick_account_sheet(now) {
+        tx.request_poll();
+    }
+    if let Some(url) = s.features.open_url_pending.take() {
+        let _ = tx.open_url_then(&url, |s: &mut State, result, _| {
+            if result.is_err() {
+                s.rest.notice =
+                    Some("Could not open the sign-in page. Use Open browser again.".to_owned());
+            }
+        });
     }
     if s.client.is_some() {
         for fetch in s.rest.take_pending() {
@@ -10413,6 +11272,59 @@ mod tests {
         assert!(matches!(
             rt.state.features.outbox.last(),
             Some(features::Call::PricingLoad)
+        ));
+        // Account sheet paints pick tiles; choosing an
+        // agent + Continue queues the login start.
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        state.features.open_account_sheet(None, None, false, None);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("add-account").is_some(), "account sheet paints");
+        let (ax, ay) = rt
+            .find("account-provider-claude-code")
+            .expect("claude tile paints");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("account-name").is_some(), "name field paints");
+        let (sx, sy) = rt.find("account-start").expect("continue paints");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(2.0 / 60.0);
+        assert!(matches!(
+            rt.state.features.outbox.last(),
+            Some(features::Call::LoginStart { params })
+                if params.kind == "claude-code" && params.mode == "browser"
+        ));
+        // Sign-in card press opens the sheet directly.
+        let mut state = State {
+            conn: daemon::Conn::Connected,
+            ..State::default()
+        };
+        state.rest.page = rest::Page::Usage;
+        state.features.limits_tab = true;
+        state.features.limits = features::parse_limits(&serde_json::json!({
+            "providers": [{ "provider": "codex", "instance": "work",
+                "stale": "signed_out",
+                "limits": [{ "name": "primary", "used_percent": 10.0,
+                             "window_minutes": 300 }] }],
+            "accounts": [], "machines": [], "account_summaries": [],
+        }));
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (sx, sy) = rt.find("usage-sign-in-codex-work").expect("sign in paints");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("add-account").is_some(), "sheet opens from card");
+        assert!(matches!(
+            rt.state.features.outbox.last(),
+            Some(features::Call::LoginStart { params })
+                if params.kind == "codex"
+                    && params.instance.as_deref() == Some("work")
         ));
         // Dialog surfaces paint from a preset state (first
         // frame), like the seeded picker scene.

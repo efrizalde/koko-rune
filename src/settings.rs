@@ -313,6 +313,7 @@ const TABS: &[Tab] = &[
 /// Index of the Accounts tab in `TABS` (v1 order); the
 /// usage sign-in action lands here (v1 `openSettingsTab
 /// ('accounts')` fallback when no account sheet runs).
+pub const AGENTS_TAB: usize = 4;
 pub const ACCOUNTS_TAB: usize = 5;
 
 /// Index of the Machines tab in `TABS` (v1 order); the
@@ -4189,7 +4190,7 @@ fn select_mark(
         trigger = trigger.child(icon(glyph, 14.0).color(color));
     }
     trigger
-        .child(label(value, 13.5, 400.0, t.text).truncate())
+        .child(label(value, 13.5, 400.0, t.text).truncate().grow(1.0))
         .child(icon(&CHEV_D, 12.0).color(t.dim(0.5)))
 }
 
@@ -4752,7 +4753,7 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                             s.settings.patch("default_provider", name);
                         },
                     )
-                    .min_w(160.0),
+                    .w(144.0),
                     t,
                 ),
                 setting_row(
@@ -4769,7 +4770,7 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                             s.settings.patch("default_permission_mode", name);
                         },
                     )
-                    .min_w(160.0),
+                    .w(144.0),
                     t,
                 ),
                 switch_row(
@@ -4874,7 +4875,7 @@ fn segmented(
                 .a11y_selected(on)
                 .h(24.0)
                 .items_center()
-                .px(11.0)
+                .px(13.0)
                 .radius(12.0)
                 .fill(if on {
                     accent(t).alpha(if t.dark { 0.16 } else { 0.12 })
@@ -5530,14 +5531,28 @@ static MARK_ANTIGRAVITY: Icon = Icon {
     body: "<path d=\"M4.5 19.5 12 4.5\" fill=\"none\" stroke=\"#4285f4\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><path d=\"M12 4.5 19.5 19.5\" fill=\"none\" stroke=\"#34a853\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><path d=\"M8.2 14.5h7.6\" fill=\"none\" stroke=\"#fbbc04\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>",
 };
 
+/// Bot fallback mark (v1 ProviderMark unknown kind).
+static MARK_BOT: Icon = Icon {
+    name: "bot",
+    view: 24.0,
+    body: "<path d=\"M12 3v3M5 10a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linejoin=\"round\"/><circle cx=\"9\" cy=\"13.5\" r=\"1.2\" fill=\"currentColor\"/><circle cx=\"15\" cy=\"13.5\" r=\"1.2\" fill=\"currentColor\"/>",
+};
+
+/// Provider mark at `size` px (v1 `ProviderMark`):
+/// real brand paths/raster approximations, Claude in
+/// #D97757, bot for a kind with no mark.
+pub(crate) fn provider_mark(kind: &str, size: f32, t: Tokens) -> El {
+    mark_inner(kind, size, t).unwrap_or_else(|| icon(&MARK_BOT, size).color(t.dim(0.62)))
+}
+
 /// Brand mark alone at `glyph` px, when the kind has one
 /// (accounts headers paint it without the tile).
 fn mark_inner(kind: &str, glyph: f32, t: Tokens) -> Option<El> {
     let mark: Option<(&'static Icon, Color)> = match kind {
-        "claude-code" => Some((&MARK_CLAUDE, hue(0x00D9_7757))),
+        "claude-code" | "claudeAgent" => Some((&MARK_CLAUDE, hue(0x00D9_7757))),
         "codex" => Some((&MARK_CODEX, t.text)),
         "cursor" => Some((&MARK_CURSOR, t.text)),
-        "grok-build" => Some((&MARK_GROK, t.text)),
+        "grok-build" | "grok" => Some((&MARK_GROK, t.text)),
         "pi" => Some((&MARK_PI, t.text)),
         _ => None,
     };
@@ -6920,12 +6935,33 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                     )),
             );
     } else {
-        right = right.child(label(
-            "Sign in to use this agent on this machine.",
-            14.0,
-            400.0,
-            t.dim(0.62),
-        ));
+        let kind = kinds[sel].to_owned();
+        right = right
+            .child(label(
+                "Sign in to use this agent on this machine.",
+                14.0,
+                400.0,
+                t.dim(0.62),
+            ))
+            .child(
+                row()
+                    .key("account-sign-in")
+                    .role("button")
+                    .label("Sign in")
+                    .h(30.0)
+                    .items_center()
+                    .px(12.0)
+                    .radius(8.0)
+                    .fill(t.text)
+                    .hover(t.wash(0.09))
+                    .on_press(move |s: &mut State| {
+                        // The agent's own login on this
+                        // computer (v1 Accounts ownLogin).
+                        s.features
+                            .open_account_sheet(Some(kind.clone()), None, true, None);
+                    })
+                    .child(label("Sign in", 13.0, 500.0, t.content)),
+            );
     }
     vec![
         row()
@@ -7453,7 +7489,7 @@ pub fn view(s: &State, t: Tokens) -> El {
                 .radius(8.0)
                 .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
                 .hover(t.wash(0.09))
-                .on_press(|s: &mut State| s.settings.patch("account_add", "open"))
+                .on_press(|s: &mut State| s.features.open_account_sheet(None, None, false, None))
                 .child(icon(&USERS, 14.0).color(t.pack(0x00FF_8DB6)))
                 .child(label("Add account", 13.0, 500.0, t.text)),
         );
@@ -10817,7 +10853,6 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .items_center()
             .px(5.0)
             .radius(5.0)
-            .fill(t.wash(0.06))
             .border(1.0, t.wash(0.10))
             .child(label(keys, 11.0, 500.0, t.dim(0.50)))
     };
@@ -12506,14 +12541,14 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         .child(
                             el().size(36.0, 36.0)
                                 .radius(8.0)
-                                .fill(t.card)
+                                .fill(hue(if t.dark { 0x0017_1717 } else { 0x00F3_F3EE }))
                                 .border(1.0, t.wash(0.10))
                                 .absolute(-4.0, 1.0),
                         )
                         .child(
                             el().size(36.0, 36.0)
                                 .radius(8.0)
-                                .fill(t.card)
+                                .fill(hue(if t.dark { 0x0017_1717 } else { 0x00F3_F3EE }))
                                 .border(1.0, t.wash(0.10))
                                 .absolute(4.0, 1.0),
                         )
@@ -12521,7 +12556,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                             el().size(36.0, 36.0)
                                 .radius(8.0)
                                 .center()
-                                .fill(t.card)
+                                .fill(hue(if t.dark { 0x0017_1717 } else { 0x00F3_F3EE }))
                                 .border(1.0, t.wash(0.10))
                                 .shadow(1.0, 3.0, Color::BLACK.alpha(0.05))
                                 .child(icon(&CAL_LINES, 18.0).color(t.dim(0.75))),
