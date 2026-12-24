@@ -52,16 +52,18 @@ mod markdown_preview;
 mod notify;
 mod projects;
 mod pull_follow;
+mod quote;
 mod rest;
 mod search_rpc;
+mod secret;
 mod sessions;
 mod settings;
 mod terminal;
 mod transcript;
 
 use rune::{
-    App, AppSpec, ClipboardContent, Color, Cx, El, FontSmoothing, Icon, ScrollSpec, TextEdit,
-    TextStyle, Tx, auto_grow, col, el, icon, row, text, text_input,
+    App, AppSpec, ClipboardContent, Color, Cx, El, FontSmoothing, Icon, Key, KeyEvent, ScrollSpec,
+    TextEdit, TextStyle, Tx, auto_grow, col, el, icon, row, text, text_input,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -678,17 +680,32 @@ fn effort_label(wire: &str) -> String {
     }
 }
 
+/// Quote chips held by the open thread's draft
+/// (v1: a chip belongs to its thread's composer).
+fn current_quotes(s: &State) -> Vec<&quote::TerminalQuote> {
+    let thread_id = current_thread_id(s);
+    if thread_id.is_empty() {
+        return Vec::new();
+    }
+    s.quotes
+        .iter()
+        .filter(|quote| quote.thread_id == thread_id)
+        .collect()
+}
+
 /// Send gate: not busy (send or model/permission switch —
 /// a send racing a switch could land on the old target),
-/// every attachment uploaded, and a non-empty draft or at
-/// least one ready attachment.
+/// every attachment uploaded, and a non-empty draft, a
+/// ready attachment, or a staged quote chip.
 fn can_send(s: &State) -> bool {
     !s.send_busy
         && !s.target_busy
         && s.attachments
             .iter()
             .all(|a| matches!(a.state, AttachState::Ready { .. }))
-        && (!s.draft.text.trim().is_empty() || !s.attachments.is_empty())
+        && (!s.draft.text.trim().is_empty()
+            || !s.attachments.is_empty()
+            || !current_quotes(s).is_empty())
 }
 
 /// Selected thread id, when the selection is a live row.
@@ -894,7 +911,17 @@ fn send(s: &mut State) {
         model: s.model_id.clone(),
         effort: s.effort.clone(),
         permission_mode: Some(PERMISSION_WIRE[s.permission].to_owned()),
-        text: s.draft.text.trim().to_owned(),
+        // Quote chips serialize ahead of the user's
+        // words (v1 `quoteParts`).
+        text: {
+            let quoted = quote::serialize_all(&current_quotes(s));
+            let draft = s.draft.text.trim();
+            match (quoted.is_empty(), draft.is_empty()) {
+                (true, _) => draft.to_owned(),
+                (false, true) => quoted,
+                (false, false) => format!("{quoted}\n\n{draft}"),
+            }
+        },
         attachments: s
             .attachments
             .iter()
@@ -942,6 +969,7 @@ fn send(s: &mut State) {
     s.send_error = None;
     s.send_text = s.draft.text.trim().to_owned();
     s.send_keys = s.attachments.iter().map(|a| a.key).collect();
+    s.send_quote_ids = current_quotes(s).iter().map(|quote| quote.id).collect();
 }
 
 /// Opens the goal editor for a thread (v1 GoalDialog):
@@ -1509,6 +1537,16 @@ struct State {
     draft: TextEdit,
     attachments: Vec<Attachment>,
     next_attach_key: u64,
+    /// Staged terminal citation chips (v1 #104),
+    /// each held by its thread's draft; only the
+    /// open thread's paint and send.
+    quotes: Vec<quote::TerminalQuote>,
+    next_quote_key: u64,
+    /// Chip whose comment editor is open (v1
+    /// QuoteChips `editing`), with its field text
+    /// mirrored into the chip as typed.
+    quote_editing: Option<u64>,
+    quote_comment: TextEdit,
     /// Live `providers.list` catalog; empty = seeded rail.
     catalog: Vec<daemon::ProviderRow>,
     /// Ask the client for a force-refresh on the next poll.
@@ -1519,6 +1557,9 @@ struct State {
     /// attaching while busy is the next draft, not this one.
     send_text: String,
     send_keys: Vec<u64>,
+    /// Quote chips the in-flight send carries;
+    /// cleared only on success, like attachments.
+    send_quote_ids: Vec<u64>,
     /// Last send/attach failure line, painted over the pill.
     send_error: Option<String>,
     /// Index into the rail; v1 fresh-install default is Claude Code.
@@ -1624,11 +1665,16 @@ impl Default for State {
             draft: TextEdit::default(),
             attachments: Vec::new(),
             next_attach_key: 1,
+            quotes: Vec::new(),
+            next_quote_key: 1,
+            quote_editing: None,
+            quote_comment: TextEdit::default(),
             catalog: Vec::new(),
             pending_catalog_refresh: false,
             send_busy: false,
             send_text: String::new(),
             send_keys: Vec::new(),
+            send_quote_ids: Vec::new(),
             send_error: None,
             agent: 1,
             model: None,
@@ -1975,6 +2021,14 @@ impl State {
                         }
                         let sent_keys = std::mem::take(&mut self.send_keys);
                         self.attachments.retain(|a| !sent_keys.contains(&a.key));
+                        let sent_quotes = std::mem::take(&mut self.send_quote_ids);
+                        self.quotes.retain(|q| !sent_quotes.contains(&q.id));
+                        if self
+                            .quote_editing
+                            .is_some_and(|id| sent_quotes.contains(&id))
+                        {
+                            self.quote_editing = None;
+                        }
                         self.send_error = None;
                         self.new_chat = false;
                         if outcome.thread_id != self.open_thread {
@@ -2080,6 +2134,9 @@ impl State {
             }
             daemon::Event::Search { fetch, result } => {
                 self.rest.apply(&fetch, result);
+            }
+            daemon::Event::Terminal(terminal::In::AskHistory(page)) => {
+                rest::stage_term_ask(self, page.ok());
             }
             daemon::Event::Terminal(incoming) => {
                 if let Some(line) = self.rest.term.apply(incoming)
@@ -4034,6 +4091,241 @@ fn agent_mark_sized(agent: usize, t: Tokens, size: f32) -> El {
     }
 }
 
+/// Quote glyph (v1 transcript `T.quote`).
+static QUOTE_MARK: Icon = glyph(
+    "quote-mark",
+    r#"<path d="M5 16c-1.7 0-3-1.3-3-3V7c0-1.7 1.3-3 3-3h3c.6 0 1 .4 1 1v3c0 .6-.4 1-1 1H6v2c0 1.1.9 2 2 2v2c0 .6-.4 1-1 1H5Zm10 0c-1.7 0-3-1.3-3-3V7c0-1.7 1.3-3 3-3h3c.6 0 1 .4 1 1v3c0 .6-.4 1-1 1h-2v2c0 1.1.9 2 2 2v2c0 .6-.4 1-1 1h-2Z" fill="currentColor" fill-opacity="0.55"/>"#,
+);
+
+/// Staged terminal quote chips above the editor
+/// (v1 QuoteChips): one row per chip — preview +
+/// source, comment pencil, remove; the face expands
+/// to exactly what will be sent, the comment (the
+/// explain/fix ask preset) edits under the row.
+fn quote_chips(s: &State, t: Tokens) -> El {
+    let mut list = col().key("quote-chips").w_full().gap(6.0).pb(8.0);
+    for quote in current_quotes(s) {
+        let id = quote.id;
+        let editing = s.quote_editing == Some(id);
+        let mut chip = col()
+            .key(format!("quote-chip-{id}"))
+            .radius(9.0)
+            .border(1.0, t.wash(0.09))
+            .fill(t.wash(0.03))
+            .pl(10.0)
+            .pr(6.0)
+            .py(6.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(icon(&QUOTE_MARK, 13.0).color(t.dim(0.45)))
+                    .child(
+                        row()
+                            .key(format!("quote-jump-{id}"))
+                            .role("button")
+                            .label(if quote.expanded {
+                                "Hide terminal selection"
+                            } else {
+                                "Show exactly what will be sent"
+                            })
+                            .items_center()
+                            .gap(6.0)
+                            .grow(1.0)
+                            .shrink()
+                            .on_press(move |s: &mut State| {
+                                if let Some(quote) = s.quotes.iter_mut().find(|q| q.id == id) {
+                                    quote.expanded = !quote.expanded;
+                                }
+                            })
+                            .child(
+                                label(&quote.preview(), 12.5, 400.0, t.text)
+                                    .shrink()
+                                    .truncate(),
+                            )
+                            .child(label(&quote.source_label(), 11.5, 400.0, t.dim(0.45))),
+                    )
+                    .child(
+                        el().key(format!("quote-comment-{id}"))
+                            .role("button")
+                            .label(if quote.comment.is_empty() {
+                                "Add comment"
+                            } else {
+                                "Edit comment"
+                            })
+                            .size(24.0, 24.0)
+                            .radius(6.0)
+                            .center()
+                            .hover(t.wash(0.06))
+                            .on_press(move |s: &mut State| {
+                                if s.quote_editing == Some(id) {
+                                    save_quote_comment(s);
+                                    s.quote_editing = None;
+                                } else {
+                                    s.quote_comment = TextEdit::new(
+                                        s.quotes
+                                            .iter()
+                                            .find(|q| q.id == id)
+                                            .map_or_else(String::new, |q| q.comment.clone()),
+                                    );
+                                    s.quote_editing = Some(id);
+                                }
+                            })
+                            .child(icon(&DRAFT_PENCIL, 12.0).color(
+                                if editing || !quote.comment.is_empty() {
+                                    t.text
+                                } else {
+                                    t.dim(0.55)
+                                },
+                            )),
+                    )
+                    .child(
+                        el().key(format!("quote-remove-{id}"))
+                            .role("button")
+                            .label("Remove quote")
+                            .size(24.0, 24.0)
+                            .radius(6.0)
+                            .center()
+                            .hover(t.wash(0.06))
+                            .on_press(move |s: &mut State| {
+                                s.quotes.retain(|q| q.id != id);
+                                if s.quote_editing == Some(id) {
+                                    s.quote_editing = None;
+                                }
+                            })
+                            .child(icon(&X, 11.0).color(t.dim(0.6))),
+                    ),
+            );
+        if quote.expanded {
+            let mut body = col().pl(21.0).pr(6.0).gap(2.0);
+            let meta = quote.meta();
+            if !meta.is_empty() {
+                body = body.child(label(&meta, 11.5, 400.0, t.dim(0.45)).wrap());
+            }
+            body = body.child(
+                label(&quote.text, 13.0, 400.0, t.text)
+                    .font(font(13.0, 400.0).lh(19.0))
+                    .wrap(),
+            );
+            chip = chip.child(body.max_h(160.0).scroll(ScrollSpec::default()).shrink());
+        }
+        if !quote.comment.is_empty() && !editing {
+            chip = chip.child(
+                label(&quote.comment, 12.0, 400.0, t.dim(0.72))
+                    .pl(21.0)
+                    .pt(2.0)
+                    .wrap(),
+            );
+        }
+        if editing {
+            chip = chip.child(
+                col()
+                    .pl(21.0)
+                    .pt(6.0)
+                    .pb(2.0)
+                    .gap(6.0)
+                    .child(
+                        text_input(&s.quote_comment, font(13.5, 400.0))
+                            .key(format!("quote-comment-input-{id}"))
+                            .label("Comment on this quote")
+                            .color(t.text)
+                            .placeholder("Your comment on this quote…", t.dim(0.4))
+                            .on_edit(|s: &mut State| &mut s.quote_comment)
+                            .on_key_preview(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
+                                match ev.key {
+                                    // Escape closes like Save
+                                    // (v1): the comment is
+                                    // held, never discarded.
+                                    Key::Escape => {
+                                        save_quote_comment(s);
+                                        s.quote_editing = None;
+                                        true
+                                    }
+                                    Key::Enter if ev.mods.logo || ev.mods.ctrl => {
+                                        save_quote_comment(s);
+                                        s.quote_editing = None;
+                                        send(s);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            })
+                            .on_submit(|s: &mut State, _: &mut Tx| {
+                                save_quote_comment(s);
+                                s.quote_editing = None;
+                            })
+                            .w_full(),
+                    )
+                    .child(
+                        row()
+                            .justify_end()
+                            .gap(6.0)
+                            .child(
+                                row()
+                                    .key(format!("quote-comment-save-{id}"))
+                                    .role("button")
+                                    .label("Save")
+                                    .h(28.0)
+                                    .items_center()
+                                    .gap(6.0)
+                                    .px(10.0)
+                                    .radius(7.0)
+                                    .hover(t.wash(0.05))
+                                    .on_press(|s: &mut State| {
+                                        save_quote_comment(s);
+                                        s.quote_editing = None;
+                                    })
+                                    .child(label("Save", 13.0, 500.0, t.dim(0.85)))
+                                    .child(label("↵", 12.0, 400.0, t.dim(0.5))),
+                            )
+                            .child(
+                                row()
+                                    .key(format!("quote-comment-send-{id}"))
+                                    .role("button")
+                                    .label("Send")
+                                    .h(28.0)
+                                    .items_center()
+                                    .gap(6.0)
+                                    .px(10.0)
+                                    .radius(7.0)
+                                    .fill(t.text)
+                                    .hover(t.dim(0.85))
+                                    .on_press(|s: &mut State| {
+                                        save_quote_comment(s);
+                                        s.quote_editing = None;
+                                        send(s);
+                                    })
+                                    .child(label("Send", 13.0, 500.0, t.composer))
+                                    .child(label(
+                                        if cfg!(target_os = "macos") {
+                                            "⌘↵"
+                                        } else {
+                                            "⌃↵"
+                                        },
+                                        12.0,
+                                        400.0,
+                                        t.composer.alpha(0.7),
+                                    )),
+                            ),
+                    ),
+            );
+        }
+        list = list.child(chip);
+    }
+    list
+}
+
+/// The comment field's text into its chip (v1 holds
+/// it in the draft as typed; here Save/Escape/Send
+/// commit the field).
+fn save_quote_comment(s: &mut State) {
+    if let Some(id) = s.quote_editing
+        && let Some(quote) = s.quotes.iter_mut().find(|q| q.id == id)
+    {
+        quote.comment = s.quote_comment.text.clone();
+    }
+}
+
 /// Attachments row inside the editor pill: 28px chips with a
 /// remove button, v1 compact attachment chips.
 fn attachments_row(s: &State, t: Tokens) -> El {
@@ -4560,6 +4852,9 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         .fill(t.composer)
         .border(1.0, t.wash(0.08))
         .shadow(1.0, 6.0, Color::BLACK.alpha(0.03));
+    if !current_quotes(s).is_empty() {
+        pill = pill.child(quote_chips(s, t));
+    }
     if !s.attachments.is_empty() {
         pill = pill.child(attachments_row(s, t));
     }
