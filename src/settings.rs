@@ -4190,7 +4190,7 @@ fn select_mark(
         trigger = trigger.child(icon(glyph, 14.0).color(color));
     }
     trigger
-        .child(label(value, 13.5, 400.0, t.text).truncate().grow(1.0))
+        .child(label(value, 13.0, 400.0, t.text).truncate().grow(1.0))
         .child(icon(&CHEV_D, 12.0).color(t.dim(0.5)))
 }
 
@@ -5115,20 +5115,28 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
         ]
     };
     let in_use = |t: Tokens| label("In use now", 13.0, 400.0, t.dim(0.62));
+    // Section-header button is the small pill (49fe014
+    // appearance refs: 105x24), not the 28px row button.
     let use_button = |name: &'static str, t: Tokens| {
-        button(
-            &format!("settings-use-{name}"),
-            &format!("Use {name} theme"),
-            t,
-            move |s: &mut State| {
+        row()
+            .key(format!("settings-use-{name}"))
+            .role("button")
+            .label(format!("Use {name} theme"))
+            .h(24.0)
+            .items_center()
+            .px(9.0)
+            .radius(8.0)
+            .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
+            .hover(t.wash(0.09))
+            .on_press(move |s: &mut State| {
                 s.mode = if name == "dark" {
                     Mode::Dark
                 } else {
                     Mode::Light
                 };
                 s.settings.patch("appearance", name);
-            },
-        )
+            })
+            .child(label(&format!("Use {name} theme"), 12.5, 500.0, t.text))
     };
     let light_trailing = if t.dark {
         row()
@@ -5588,17 +5596,29 @@ fn mark_inner(kind: &str, glyph: f32, t: Tokens) -> Option<El> {
     Some(if let Some((mark, color)) = mark {
         icon(mark, glyph).color(color)
     } else if kind == "opencode" {
-        // Hollow frame (62b5248 ref: 4px walls, empty
+        // Narrow frame (49fe014 agents ref: 16x20 at
+        // glyph 22, white top strip over grey lower
         // centre), ink flips with theme.
-        el().size(glyph, glyph).radius(3.0).fill(t.text).child(
-            el().size(glyph * 0.44, glyph * 0.56)
-                .fill(if t.dark {
-                    hue(0x0030_3030)
-                } else {
-                    hue(0x00D8_D8D8)
-                })
-                .absolute(glyph * 0.28, glyph * 0.22),
-        )
+        el().size(glyph * 0.73, glyph * 0.91)
+            .fill(if t.dark {
+                hue(0x00DE_DEDE)
+            } else {
+                hue(0x0021_2121)
+            })
+            .child(
+                el().size(glyph * 0.36, glyph * 0.55)
+                    .fill(if t.dark {
+                        hue(0x0043_4343)
+                    } else {
+                        hue(0x00BC_BCBC)
+                    })
+                    .absolute(glyph * 0.185, glyph * 0.18)
+                    .child(el().size(glyph * 0.36, glyph * 0.18).fill(if t.dark {
+                        hue(0x0030_3030)
+                    } else {
+                        hue(0x00FA_FAFA)
+                    })),
+            )
     } else if kind == "omp" {
         // Ref π is magenta-pink, not violet.
         label("\u{3c0}", glyph, 700.0, hue(0x00D6_336C))

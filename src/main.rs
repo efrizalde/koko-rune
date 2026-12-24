@@ -3094,7 +3094,7 @@ fn rail(s: &State, t: Tokens) -> El {
                     s.settings.schedules_open = false;
                     s.settings.open = true;
                 })
-                .child(icon(&GEAR, 17.0).color(t.pack(0x0069_B3EF))),
+                .child(icon(&GEAR, 18.0).color(t.pack(0x0069_B3EF))),
         )
 }
 
@@ -5769,12 +5769,13 @@ fn content(s: &State, t: Tokens) -> El {
                     .role("button")
                     .label("Free chat")
                     .h(30.0)
+                    .mt(3.0)
                     .items_center()
                     .gap(6.0)
                     .child(label("Free chat", 24.0, 500.0, t.text))
                     .child(icon(&CHEV_D, 14.0).color(t.dim(0.45))),
             )
-            .child(el().h(22.0))
+            .child(el().h(19.0))
             .child(composer(s, t))
             .child(el().grow(1.0));
     } else {
