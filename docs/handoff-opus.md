@@ -1,22 +1,40 @@
-# Handoff to Opus — koko-rune, 2026-12-24 (final)
+# Handoff to Opus — koko-rune, 2026-12-24 (round 16 merge)
 
-Final deadline measure: `docs/report-final-2026-12-24.md`.
-Current koko main `5c889523ed4f3dfa008d4b44fd1492c7cb88a2c1`
-(0.4.4). Refs/kokod/harness at `4f45f35`; the
-4f45f35->5c88952 delta is mobile-find + 0.4.4
-version/release-history only (audited in the final
-report), pin bump to 5c88952 owed first. Exact
-mean vs 4f45f35 refs (48 frames, build `272928f`):
-**18-surface 95.9803% (4.0197 behind), per-image
-95.5127% (4.4873 behind)**. Worst dock 94.11
-(editor 93.20/92.85), terminal 94.69, find 94.75.
-Windows zips: see final report (272928f artifact
-refresh; round-13 9a5be28 zips until it lands).
-Unsigned, device test zero, not release-ready.
-The round-13 state below is superseded where it
-conflicts with this section.
+Round-16 merge on main `6f6c43e`: pin-5c88952-finish,
+aa-r15 (unhinted LCD, rune 447f8e0), dock-editor-r15,
+pin-deliver-r15, worst-r15. Report:
+`docs/report-r16-merge.md`. Exact vs 5c88952 refs
+(48 frames): **18-surface 96.2295% (3.7705 behind),
+per-image 95.8525% (4.1475 behind)**; worst dock
+94.7214 (editor-dark 93.95), terminal 94.935,
+find 95.185. Main CI 51561609231 linux + windows
+green; zips refreshed from it (single sha256
+f0f09605…, installer 9ba5d67c…, bundled kokod
+5c88952). `parity/*.png` refreshed, byte-identical
+to CI snaps.
+
+Koko main has moved again: latest
+`8b581ff47460bc4f7a1307dbdbca21e2eaa9c5f4`
+(theme studio PR #1715) — the number above is
+NOT vs latest. Vs captured 8b581ff refs (44/48
+frames; composer/picker missing from the r2
+artifact), appearance drops to 82.09/72.21 and
+the bounded mean is 95.1642 / per-image 95.0508
+holding composer/picker at 5c88952 scores.
+In flight, merge next: `feat/refs-8b581ff`
+`6561455` (pin chase, all refs workflows green,
+composer artifact gap to fix), `feat/theme-studio-port`
+`1a66ccc` (slices 1-3; studio/import-export/
+syntax+terminal/backdrops/palette owed),
+`feat/term-find-proj-r15` `09b5fe5` (green,
+measured, unmerged). Then re-measure exact vs
+8b581ff refs and refresh zips (bundled kokod
+8b581ff). Unsigned, device test zero, not
+release-ready. Older sections below are
+superseded where they conflict.
 
 ---
+
 
 # Handoff to Opus — koko-rune, 2026-12-24 (round 13)
 
