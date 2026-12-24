@@ -37,7 +37,8 @@ use crate::dock_rpc::{
 };
 use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
 use crate::rest::{
-    PaletteCall, Space, Task, TaskCall, TaskRun, TaskStatus, relative_when, split_criteria,
+    PaletteCall, PaletteOutcome, Space, Task, TaskCall, TaskRun, TaskStatus, relative_when,
+    split_criteria,
 };
 use crate::search_rpc::{SearchData, SearchFetch, parse_archived, parse_find};
 use tungstenite::client::IntoClientRequest;
@@ -536,7 +537,7 @@ pub enum Event {
         /// The call that settled.
         call: Box<PaletteCall>,
         /// Answered spaces, or the daemon's error line.
-        result: Result<Vec<Space>, String>,
+        result: Result<PaletteOutcome, String>,
     },
     /// A settings-pane call settled (registry / paired
     /// devices / harness check, `crate::settings::Call`);
@@ -1139,6 +1140,47 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
         ),
         PaletteCall::CreateSpace { name } => ("spaces.create", json!({ "name": name })),
         PaletteCall::ListSpaces => ("spaces.list", json!({})),
+        PaletteCall::UpdateSpace {
+            space_id,
+            name,
+            color,
+        } => (
+            "spaces.update",
+            json!({ "space_id": space_id, "name": name, "color": color }),
+        ),
+        PaletteCall::DeleteSpace { space_id, .. } => {
+            ("spaces.delete", json!({ "space_id": space_id }))
+        }
+        // v1 `moveProjectToSpace`: `spaces.place` with the
+        // project descriptor when the instance is known,
+        // else `projects.update {space_id}`. Repo identity
+        // is not carried by our project rows yet, so the
+        // descriptor omits the optional `repo`/`repos`.
+        PaletteCall::PlaceProject {
+            project_id,
+            group,
+            machine_id: Some(machine_id),
+            space_id,
+            ..
+        } => (
+            "spaces.place",
+            json!({
+                "project": {
+                    "machine_id": machine_id,
+                    "project_id": project_id,
+                    "kind": if *group { "group" } else { "single" },
+                },
+                "space_id": space_id,
+            }),
+        ),
+        PaletteCall::PlaceProject {
+            project_id,
+            space_id,
+            ..
+        } => (
+            "projects.update",
+            json!({ "project_id": project_id, "space_id": space_id }),
+        ),
     }
 }
 
@@ -1149,29 +1191,55 @@ fn parse_space(value: &Value) -> Option<Space> {
     if id.is_empty() || name.is_empty() {
         return None;
     }
+    let color = str_field(value, "color").trim();
     Some(Space {
         id: id.to_owned(),
         name: name.to_owned(),
+        color: if color.is_empty() {
+            "blue".to_owned()
+        } else {
+            color.to_owned()
+        },
+        is_default: value
+            .get("is_default")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
 /// Palette result fold: settle answers no spaces, create
 /// answers the space (bare or wrapped), list answers
 /// `{spaces: [...]}` sorted by daemon position when given.
-fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<Vec<Space>, String> {
+fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<PaletteOutcome, String> {
     match call {
         PaletteCall::Settle { .. }
         | PaletteCall::Snooze { .. }
         | PaletteCall::Wake { .. }
         | PaletteCall::Archive { .. }
-        | PaletteCall::Rename { .. } => Ok(Vec::new()),
-        PaletteCall::CreateSpace { .. } => {
+        | PaletteCall::Rename { .. } => Ok(PaletteOutcome::default()),
+        PaletteCall::CreateSpace { .. } | PaletteCall::UpdateSpace { .. } => {
             let space = parse_space(value)
                 .or_else(|| value.get("space").and_then(parse_space))
-                .ok_or_else(|| "spaces.create answered without a space".to_owned())?;
-            Ok(vec![space])
+                .ok_or_else(|| "spaces call answered without a space".to_owned())?;
+            Ok(vec![space].into())
         }
-        PaletteCall::ListSpaces => {
+        PaletteCall::DeleteSpace { .. } => {
+            let moved_to = str_field(value, "moved_to").trim();
+            if moved_to.is_empty() {
+                return Err("spaces.delete answered without moved_to".to_owned());
+            }
+            Ok(PaletteOutcome {
+                spaces: Vec::new(),
+                moved_to: Some(moved_to.to_owned()),
+            })
+        }
+        // `spaces.place` answers the whole list (adopted);
+        // the `projects.update` fallback answers the
+        // project, which carries no spaces list.
+        PaletteCall::PlaceProject { .. } if value.get("spaces").is_none() => {
+            Ok(PaletteOutcome::default())
+        }
+        PaletteCall::ListSpaces | PaletteCall::PlaceProject { .. } => {
             let rows = value
                 .get("spaces")
                 .and_then(Value::as_array)
@@ -1188,7 +1256,11 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<Vec<Space>,
                 })
                 .collect();
             spaces.sort_by_key(|(position, _)| *position);
-            Ok(spaces.into_iter().map(|(_, space)| space).collect())
+            Ok(spaces
+                .into_iter()
+                .map(|(_, space)| space)
+                .collect::<Vec<_>>()
+                .into())
         }
     }
 }
@@ -2804,6 +2876,8 @@ impl Client<'_> {
                     | PaletteCall::Wake { .. }
                     | PaletteCall::Archive { .. }
                     | PaletteCall::Rename { .. }
+                    | PaletteCall::DeleteSpace { .. }
+                    | PaletteCall::PlaceProject { .. }
             )
         {
             // The settled thread's `older_at` lands with the
@@ -5426,7 +5500,7 @@ mod tests {
             unreachable!("expected spaces list");
         };
         assert_eq!(*call, PaletteCall::ListSpaces);
-        assert!(result.unwrap().is_empty());
+        assert!(result.unwrap().spaces.is_empty());
         // Machines bootstrap: network.status members fold.
         let Event::Machines { action, result } = next(&handle) else {
             unreachable!("expected machines status");
@@ -6524,6 +6598,89 @@ mod tests {
     /// `threads.update {title}`, archive is
     /// `threads.archive`, space create/list round-trip.
     #[test]
+    fn space_calls_carry_v1_rpc_shapes() {
+        let update = PaletteCall::UpdateSpace {
+            space_id: "sp1".into(),
+            name: "Job".into(),
+            color: "pink".into(),
+        };
+        assert_eq!(
+            palette_call_rpc(&update),
+            (
+                "spaces.update",
+                json!({"space_id": "sp1", "name": "Job", "color": "pink"})
+            )
+        );
+        let parsed = parse_palette_result(
+            &update,
+            &json!({"id": "sp1", "name": "Job", "color": "pink", "is_default": false}),
+        )
+        .unwrap();
+        assert_eq!(parsed.spaces[0].color, "pink");
+        let delete = PaletteCall::DeleteSpace {
+            space_id: "sp1".into(),
+            name: "Job".into(),
+        };
+        assert_eq!(
+            palette_call_rpc(&delete),
+            ("spaces.delete", json!({"space_id": "sp1"}))
+        );
+        let parsed =
+            parse_palette_result(&delete, &json!({"moved_to": "sp0", "moved_projects": 2}))
+                .unwrap();
+        assert_eq!(parsed.moved_to.as_deref(), Some("sp0"));
+        assert!(parse_palette_result(&delete, &json!({})).is_err());
+        // Known self machine: spaces.place descriptor;
+        // unknown: v1's projects.update fallback.
+        let place = PaletteCall::PlaceProject {
+            project_id: "p1".into(),
+            project_name: "Alpha".into(),
+            group: true,
+            machine_id: Some("m-self".into()),
+            space_id: "sp0".into(),
+            space_name: "Personal".into(),
+            previous: Some("sp1".into()),
+        };
+        assert_eq!(
+            palette_call_rpc(&place),
+            (
+                "spaces.place",
+                json!({
+                    "project": {"machine_id": "m-self", "project_id": "p1", "kind": "group"},
+                    "space_id": "sp0",
+                })
+            )
+        );
+        let fallback = PaletteCall::PlaceProject {
+            project_id: "p1".into(),
+            project_name: "Alpha".into(),
+            group: true,
+            machine_id: None,
+            space_id: "sp0".into(),
+            space_name: "Personal".into(),
+            previous: Some("sp1".into()),
+        };
+        assert_eq!(
+            palette_call_rpc(&fallback),
+            (
+                "projects.update",
+                json!({"project_id": "p1", "space_id": "sp0"})
+            )
+        );
+        // place answers the list; fallback answers a project.
+        let parsed = parse_palette_result(
+            &place,
+            &json!({"spaces": [{"id": "sp0", "name": "Personal", "color": "blue",
+                                 "is_default": true, "position": 0}]}),
+        )
+        .unwrap();
+        assert!(parsed.spaces[0].is_default);
+        let parsed =
+            parse_palette_result(&fallback, &json!({"id": "p1", "space_id": "sp0"})).unwrap();
+        assert!(parsed.spaces.is_empty());
+    }
+
+    #[test]
     fn palette_session_against_fake_daemon() {
         use std::net::TcpListener;
         use std::sync::Arc;
@@ -6626,6 +6783,7 @@ mod tests {
                 }
             )
             .unwrap()
+            .spaces
             .is_empty()
         );
         assert!(
@@ -6638,6 +6796,7 @@ mod tests {
                 }
             )
             .unwrap()
+            .spaces
             .is_empty()
         );
         assert!(
@@ -6648,6 +6807,7 @@ mod tests {
                 }
             )
             .unwrap()
+            .spaces
             .is_empty()
         );
         let created = run(
@@ -6657,10 +6817,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(created[0].id, "sp1");
+        assert_eq!(created.spaces[0].id, "sp1");
         let listed = run(&handle, PaletteCall::ListSpaces).unwrap();
         assert_eq!(
-            listed.iter().map(|sp| sp.id.as_str()).collect::<Vec<_>>(),
+            listed
+                .spaces
+                .iter()
+                .map(|sp| sp.id.as_str())
+                .collect::<Vec<_>>(),
             ["sp0", "sp1"],
             "position order"
         );
