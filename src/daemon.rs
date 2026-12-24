@@ -2492,6 +2492,9 @@ impl Client<'_> {
             (Out::History { .. }, result) => {
                 In::History(result.map(|value| crate::terminal::parse_history(&value)))
             }
+            (Out::AskHistory { .. }, result) => {
+                In::AskHistory(result.map(|value| crate::terminal::parse_history(&value)))
+            }
             (Out::HistoryClear, result) => In::HistoryCleared(
                 result.map(|value| crate::terminal::parse_history_cleared(&value)),
             ),

@@ -61,9 +61,11 @@
 //! `lines`/`partial` stay as a synced legacy view;
 //! paint reads styled runs. Selection/copy/find and
 //! mouse click/wheel wiring landed round10
-//! (docs/owed-term-signin-r10.md). Owed:
-//! synchronized-output frame hold, blink/overline paint
-//! (docs/terminal-r5.md).
+//! (docs/owed-term-signin-r10.md); explain/fix
+//! staging, the right-click menu, SGR-pixels and
+//! the synchronized-output hold landed round11
+//! (docs/owed-staging-r11.md). Owed: blink/overline
+//! paint (docs/terminal-r5.md).
 
 use serde_json::{Value, json};
 
@@ -106,6 +108,10 @@ pub struct Info {
 /// One recorded command (`terminals.history.list` entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
+    /// Terminal the command ran in (v1
+    /// `terminal_id`); explain/fix staging finds the
+    /// latest entry for its terminal by it.
+    pub terminal_id: String,
     /// Command as typed, for insert/run (v1 `command`).
     pub command: String,
     /// Masked-when-secret command text lists show.
@@ -211,6 +217,14 @@ pub enum Out {
     },
     /// `terminals.history.clear` (v1 Settings > Storage).
     HistoryClear,
+    /// `terminals.history.list` for explain/fix
+    /// staging (v1 `stageAsk`): thread scope, no
+    /// query, failures unfiltered; the answer stages
+    /// the chip, it never paints the history panel.
+    AskHistory {
+        /// Thread scope.
+        thread_id: String,
+    },
 }
 
 impl Out {
@@ -264,6 +278,14 @@ impl Out {
                 ("terminals.history.list", params)
             }
             Self::HistoryClear => ("terminals.history.clear", json!({})),
+            Self::AskHistory { thread_id } => (
+                "terminals.history.list",
+                json!({
+                    "thread_id": thread_id,
+                    "failures_only": false,
+                    "limit": HISTORY_LIMIT,
+                }),
+            ),
         }
     }
 
@@ -298,6 +320,10 @@ impl Out {
             },
             Self::History { .. } => In::History(Err(reason)),
             Self::HistoryClear => In::HistoryCleared(Err(reason)),
+            // History is context, not a requirement
+            // (v1 `stageAsk` catch): the chip stages
+            // without it.
+            Self::AskHistory { .. } => In::AskHistory(Err(reason)),
         }
     }
 }
@@ -351,6 +377,10 @@ pub enum In {
     History(Result<HistoryPage, String>),
     /// `terminals.history.clear` settled: rows cleared.
     HistoryCleared(Result<u32, String>),
+    /// Staging history settled; the caller stages
+    /// the explain/fix chip from it (or without it
+    /// on error, v1 `stageAsk`).
+    AskHistory(Result<HistoryPage, String>),
     /// `terminal.output`: raw PTY bytes (base64 decoded).
     Output {
         /// Terminal that wrote.
@@ -568,6 +598,7 @@ struct Grid {
     cursor_shape: CursorShape,
     mouse_tracking: u16,
     mouse_sgr: bool,
+    mouse_pixels: bool,
     synchronized: bool,
     application_keypad: bool,
     dec_g0: bool,
@@ -679,6 +710,11 @@ pub struct Wheel {
     pub shift: bool,
     /// xterm modifier bits (Alt 8, Ctrl 16).
     pub mods: u8,
+    /// Pointer in text-area pixels, for SGR-pixels
+    /// (DECSET 1016) reports.
+    pub px: f32,
+    /// Pointer in text-area pixels, vertical.
+    pub py: f32,
 }
 
 /// A text selection (v1 `TerminalSelection`).
@@ -702,7 +738,7 @@ struct SelRow {
 const WORD_SEPARATORS: &str = " ()[]{}'\",`";
 
 /// One live (or seeded) terminal session's paint state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Session {
     /// Daemon info; seeded scenes use an empty id.
     pub info: Info,
@@ -758,6 +794,20 @@ pub struct Session {
     /// code 0/1/2 (drag-motion reports name it, v1
     /// `pressedButton`).
     pub pressed_button: Option<u8>,
+    /// Synchronized-output frame hold (DECSET 2026,
+    /// v1 `changed`): while the program holds its
+    /// update, paint keeps the frame from before the
+    /// hold; the grid itself keeps folding.
+    held_frame: Option<HeldFrame>,
+}
+
+/// The frame paint keeps during a synchronized
+/// hold, with when the hold began (v1's 1s guard).
+#[derive(Debug, Clone)]
+struct HeldFrame {
+    rows: Vec<PaintRow>,
+    cursor: Option<(usize, usize, CursorShape)>,
+    since: std::time::Instant,
 }
 
 /// Friendly shell name when `raw` is just a shell
@@ -975,6 +1025,7 @@ impl Session {
             selecting: false,
             find_match: None,
             pressed_button: None,
+            held_frame: None,
         }
     }
 
@@ -1035,7 +1086,23 @@ impl Session {
                 }
             }
         }
+        // Synchronized output (v1 `changed`): a chunk
+        // that ends with the hold on keeps painting
+        // the frame from before it; the chunk that
+        // ends it paints whole.
+        let before = self.held_frame.is_none().then(|| HeldFrame {
+            rows: self.paint_rows(),
+            cursor: self.cursor_paint(),
+            since: std::time::Instant::now(),
+        });
         self.push_text(&text);
+        if self.grid.synchronized {
+            if self.held_frame.is_none() {
+                self.held_frame = before;
+            }
+        } else {
+            self.held_frame = None;
+        }
     }
 
     /// Syncs the legacy lines/partial view from the grid:
@@ -1068,6 +1135,9 @@ impl Session {
     /// seeded lines when no output ever landed (seeded
     /// scenes paint exactly as before).
     pub fn paint_rows(&self) -> Vec<PaintRow> {
+        if let Some(held) = &self.held_frame {
+            return held.rows.clone();
+        }
         let seeded = self.grid.history.is_empty()
             && self.grid.buf().screen.iter().all(GridRow::is_blank)
             && !self.lines.is_empty();
@@ -1102,6 +1172,9 @@ impl Session {
     /// Cursor paint position (row index into paint_rows,
     /// column, shape), when visible on a live grid.
     pub fn cursor_paint(&self) -> Option<(usize, usize, CursorShape)> {
+        if let Some(held) = &self.held_frame {
+            return held.cursor;
+        }
         if !self.grid.cursor_visible || self.info.id.is_empty() {
             return None;
         }
@@ -1391,6 +1464,7 @@ impl Session {
         clippy::fn_params_excessive_bools,
         reason = "v1-shaped flag parameter; an enum would only rename it"
     )]
+    #[expect(clippy::too_many_arguments, reason = "v1 terminalMouse event fields")]
     pub fn mouse_report(
         &self,
         button: u8,
@@ -1399,9 +1473,11 @@ impl Session {
         pressed: bool,
         motion: bool,
         mods: u8,
+        px: f32,
+        py: f32,
     ) -> Option<Vec<u8>> {
         self.grid
-            .mouse_report(button, col, row, pressed, motion, mods)
+            .mouse_report(button, col, row, pressed, motion, mods, px, py)
     }
 
     /// Reflows completed rows to a new width (pane resize).
@@ -1559,6 +1635,7 @@ impl Grid {
             cursor_shape: CursorShape::Default,
             mouse_tracking: 0,
             mouse_sgr: false,
+            mouse_pixels: false,
             synchronized: false,
             application_keypad: false,
             dec_g0: false,
@@ -2320,7 +2397,20 @@ impl Grid {
             1000 => self.mouse_tracking = if on { 1000 } else { 0 },
             1002 => self.mouse_tracking = if on { 1002 } else { 0 },
             1003 => self.mouse_tracking = if on { 1003 } else { 0 },
-            1006 | 1016 => self.mouse_sgr = on,
+            // v1 vt.ts: 1006 on drops pixels; 1016
+            // on takes SGR with it, off leaves SGR.
+            1006 => {
+                self.mouse_sgr = on;
+                if on {
+                    self.mouse_pixels = false;
+                }
+            }
+            1016 => {
+                self.mouse_pixels = on;
+                if on {
+                    self.mouse_sgr = true;
+                }
+            }
             1004 => {
                 // Focus reporting flag lives on the session;
                 // enabling while focused replies at once.
@@ -2464,6 +2554,7 @@ impl Grid {
         clippy::fn_params_excessive_bools,
         reason = "v1-shaped flag parameter; an enum would only rename it"
     )]
+    #[expect(clippy::too_many_arguments, reason = "v1 terminalMouse event fields")]
     fn mouse_report(
         &self,
         button: u8,
@@ -2472,6 +2563,8 @@ impl Grid {
         pressed: bool,
         motion: bool,
         mods: u8,
+        px: f32,
+        py: f32,
     ) -> Option<Vec<u8>> {
         let tracking = self.mouse_tracking;
         if tracking == 0 {
@@ -2493,8 +2586,23 @@ impl Grid {
             button
         };
         let code = base + if motion { 32 } else { 0 } + modifier;
-        let x = col + 1;
-        let y = row + 1;
+        // SGR-pixels (1016): text-area pixel point
+        // instead of the cell (v1 `terminalMouse`
+        // px/py; v1 passes the window point, ours is
+        // screen-relative as DECSET 1016 spells).
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "pixel point clamped non-negative"
+        )]
+        #[expect(clippy::cast_sign_loss, reason = "pixel point clamped non-negative")]
+        let (x, y) = if self.mouse_pixels {
+            (
+                (px.max(0.0).floor() as usize) + 1,
+                (py.max(0.0).floor() as usize) + 1,
+            )
+        } else {
+            (col + 1, row + 1)
+        };
         if self.mouse_sgr {
             let end = if pressed || motion { 'M' } else { 'm' };
             Some(format!("\u{1b}[<{code};{x};{y}{end}").into_bytes())
@@ -2742,6 +2850,8 @@ impl Session {
                 25 => i64::from(self.grid.cursor_visible),
                 47 | 1047 | 1049 => i64::from(self.grid.alternate),
                 1004 => i64::from(self.focus_reporting),
+                1006 => i64::from(self.grid.mouse_sgr),
+                1016 => i64::from(self.grid.mouse_pixels),
                 2004 => i64::from(self.bracketed_paste),
                 2026 => i64::from(self.grid.synchronized),
                 _ => 0,
@@ -3210,8 +3320,27 @@ impl Terminals {
             selecting: false,
             find_match: None,
             pressed_button: None,
+            held_frame: None,
         }];
         self.active = Some(String::new());
+    }
+
+    /// Thread scope the pane listed for, when scoped
+    /// (v1 Terminal `threadId` prop).
+    pub fn scope_thread(&self) -> Option<&str> {
+        self.scope.as_ref().and_then(|scope| scope.as_deref())
+    }
+
+    /// Explain/fix staging context ask (v1
+    /// `stageAsk` history leg). Seeded scenes never
+    /// dial; the caller stages without context then.
+    pub fn ask_staging_history(&mut self, thread_id: &str) {
+        if self.seeded {
+            return;
+        }
+        self.outbox.push(Out::AskHistory {
+            thread_id: thread_id.to_owned(),
+        });
     }
 
     /// Seeded parity scene: keys stay local, never dial.
@@ -3364,6 +3493,7 @@ impl Terminals {
         clippy::fn_params_excessive_bools,
         reason = "v1-shaped flag parameter; an enum would only rename it"
     )]
+    #[expect(clippy::too_many_arguments, reason = "v1 terminalMouse event fields")]
     pub fn send_mouse(
         &mut self,
         button: u8,
@@ -3372,11 +3502,12 @@ impl Terminals {
         pressed: bool,
         motion: bool,
         mods: u8,
+        px: f32,
+        py: f32,
     ) -> bool {
-        let Some(bytes) = self
-            .active_session()
-            .and_then(|session| session.mouse_report(button, col, row, pressed, motion, mods))
-        else {
+        let Some(bytes) = self.active_session().and_then(|session| {
+            session.mouse_report(button, col, row, pressed, motion, mods, px, py)
+        }) else {
             return false;
         };
         self.send_raw(&bytes)
@@ -3401,6 +3532,8 @@ impl Terminals {
             precise,
             shift,
             mods,
+            px,
+            py,
         } = wheel;
         let Some((alternate, tracking, application_cursor)) =
             self.active_session().map(|session| {
@@ -3458,7 +3591,7 @@ impl Terminals {
         if count > 0
             && let Some(bytes) = self
                 .active_session()
-                .and_then(|s| s.mouse_report(button, col, row, true, false, mods))
+                .and_then(|s| s.mouse_report(button, col, row, true, false, mods, px, py))
         {
             let repeated = bytes.repeat(usize::try_from(count).unwrap_or(0));
             self.send_raw(&repeated);
@@ -3471,6 +3604,32 @@ impl Terminals {
     pub fn selected_text(&self) -> String {
         self.active_session()
             .map_or_else(String::new, Session::selected_text)
+    }
+
+    /// Synchronized-hold guard (v1: at most a
+    /// second): a hold older than 1s releases —
+    /// the mode clears and paint catches up. True
+    /// when a frame changed.
+    pub fn tick_sync(&mut self) -> bool {
+        let mut changed = false;
+        for session in &mut self.sessions {
+            if session
+                .held_frame
+                .as_ref()
+                .is_some_and(|held| held.since.elapsed().as_secs_f64() >= 1.0)
+            {
+                session.held_frame = None;
+                session.grid.synchronized = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// A synchronized hold is up: poll must keep
+    /// ticking for the guard.
+    pub fn sync_held(&self) -> bool {
+        self.sessions.iter().any(|s| s.held_frame.is_some())
     }
 
     /// Select all rows of the active session.
@@ -3798,6 +3957,7 @@ impl Terminals {
                 self.history_error = Some(format!("Command history failed: {reason}"));
                 None
             }
+            In::AskHistory(_) => None,
             In::HistoryCleared(Ok(_cleared)) => {
                 self.history.clear();
                 if let Some((total, _cap)) = &mut self.history_total {
@@ -3927,6 +4087,7 @@ pub fn parse_history(result: &Value) -> HistoryPage {
                             .to_owned()
                     };
                     Some(HistoryEntry {
+                        terminal_id: text("terminal_id"),
                         command: command.unwrap_or(&display_command).to_owned(),
                         display_command,
                         exit_code: row
@@ -5043,33 +5204,37 @@ mod tests {
         out(&mut term, b"\x1b[?1000h\x1b[?1006h");
         let session = term.active_session().unwrap();
         assert_eq!(
-            session.mouse_report(0, 4, 2, true, false, 0),
+            session.mouse_report(0, 4, 2, true, false, 0, 0.0, 0.0),
             Some(b"\x1b[<0;5;3M".to_vec())
         );
         assert_eq!(
-            session.mouse_report(0, 4, 2, false, false, 0),
+            session.mouse_report(0, 4, 2, false, false, 0, 0.0, 0.0),
             Some(b"\x1b[<0;5;3m".to_vec())
         );
         out(&mut term, b"\x1b[?1006l");
         let session = term.active_session().unwrap();
         assert_eq!(
-            session.mouse_report(0, 4, 2, true, false, 0),
+            session.mouse_report(0, 4, 2, true, false, 0, 0.0, 0.0),
             Some(vec![0x1b, b'[', b'M', 32, 37, 35])
         );
         out(&mut term, b"\x1b[?1000l");
         assert_eq!(
             term.active_session()
                 .unwrap()
-                .mouse_report(0, 0, 0, true, false, 0),
+                .mouse_report(0, 0, 0, true, false, 0, 0.0, 0.0),
             None
         );
-        // Synchronized + cursor visibility modes.
+        // Synchronized + cursor visibility modes: the
+        // hold keeps the previous frame (cursor still
+        // painted) until it ends.
         out(&mut term, b"\x1b[?2026h\x1b[?25l");
         let session = term.active_session().unwrap();
         assert!(session.synchronized_output());
-        assert_eq!(session.cursor_paint(), None);
-        out(&mut term, b"\x1b[?2026l\x1b[?25h");
+        assert!(session.cursor_paint().is_some(), "held frame");
+        out(&mut term, b"\x1b[?2026l");
         assert!(!term.active_session().unwrap().synchronized_output());
+        assert_eq!(term.active_session().unwrap().cursor_paint(), None);
+        out(&mut term, b"\x1b[?25h");
         // OSC 8 link pen + palette override query.
         out(
             &mut term,
@@ -5166,24 +5331,30 @@ mod tests {
         let session = term.active_session().unwrap();
         assert_eq!(session.mouse_tracking(), 1000);
         assert_eq!(
-            session.mouse_report(2, 4, 2, false, false, 0),
+            session.mouse_report(2, 4, 2, false, false, 0, 0.0, 0.0),
             Some(vec![0x1b, b'[', b'M', 35, 37, 35])
         );
-        assert_eq!(session.mouse_report(0, 300, 2, true, false, 0), None);
+        assert_eq!(
+            session.mouse_report(0, 300, 2, true, false, 0, 0.0, 0.0),
+            None
+        );
         out(&mut term, b"\x1b[?1000l\x1b[?9h");
         let session = term.active_session().unwrap();
         assert_eq!(
-            session.mouse_report(0, 0, 0, true, false, 24),
+            session.mouse_report(0, 0, 0, true, false, 24, 0.0, 0.0),
             Some(vec![0x1b, b'[', b'M', 32, 33, 33]),
             "X10 drops modifier bits"
         );
-        assert_eq!(session.mouse_report(0, 0, 0, false, false, 0), None);
+        assert_eq!(
+            session.mouse_report(0, 0, 0, false, false, 0, 0.0, 0.0),
+            None
+        );
         // send_mouse queues through the ordered stream.
         out(&mut term, b"\x1b[?9l\x1b[?1002h\x1b[?1006h");
         term.outbox.clear();
-        assert!(term.send_mouse(0, 4, 2, true, false, 0));
-        assert!(term.send_mouse(0, 5, 2, true, true, 8));
-        assert!(term.send_mouse(0, 5, 2, false, false, 0));
+        assert!(term.send_mouse(0, 4, 2, true, false, 0, 0.0, 0.0));
+        assert!(term.send_mouse(0, 5, 2, true, true, 8, 0.0, 0.0));
+        assert!(term.send_mouse(0, 5, 2, false, false, 0, 0.0, 0.0));
         assert_eq!(sent(&term), b"\x1b[<0;5;3M\x1b[<40;6;3M\x1b[<0;6;3m");
         // Wheel under tracking: one report per notch,
         // remainder kept; shift declines (scrollback).
@@ -5194,7 +5365,9 @@ mod tests {
             dy: -20.0,
             precise: false,
             shift: false,
-            mods: 0
+            mods: 0,
+            px: 0.0,
+            py: 0.0
         }));
         assert_eq!(sent(&term), b"\x1b[<64;5;3M");
         term.outbox.clear();
@@ -5204,7 +5377,9 @@ mod tests {
             dy: 10.0,
             precise: false,
             shift: false,
-            mods: 0
+            mods: 0,
+            px: 0.0,
+            py: 0.0
         }));
         assert!(sent(&term).is_empty(), "half notch held");
         assert!(term.send_wheel(Wheel {
@@ -5213,7 +5388,9 @@ mod tests {
             dy: 10.0,
             precise: false,
             shift: false,
-            mods: 0
+            mods: 0,
+            px: 0.0,
+            py: 0.0
         }));
         assert_eq!(sent(&term), b"\x1b[<65;5;3M");
         assert!(!term.send_wheel(Wheel {
@@ -5222,7 +5399,9 @@ mod tests {
             dy: -20.0,
             precise: false,
             shift: true,
-            mods: 0
+            mods: 0,
+            px: 0.0,
+            py: 0.0
         }));
         // Alternate screen without tracking: wheel becomes
         // cursor keys; shift scrolls instead.
@@ -5234,7 +5413,9 @@ mod tests {
             dy: -60.0,
             precise: true,
             shift: false,
-            mods: 0
+            mods: 0,
+            px: 0.0,
+            py: 0.0
         }));
         assert_eq!(sent(&term), b"\x1b[B\x1b[B");
         term.outbox.clear();
@@ -5244,7 +5425,9 @@ mod tests {
             dy: -60.0,
             precise: true,
             shift: true,
-            mods: 0
+            mods: 0,
+            px: 0.0,
+            py: 0.0
         }));
         assert!(sent(&term).is_empty());
         out(&mut term, b"\x1b[?1049l");
@@ -5255,9 +5438,83 @@ mod tests {
                 dy: -60.0,
                 precise: true,
                 shift: false,
-                mods: 0
+                mods: 0,
+                px: 0.0,
+                py: 0.0
             }),
             "normal screen, no tracking: scrollback scrolls"
         );
+    }
+
+    #[test]
+    fn sgr_pixels_and_synchronized_hold() {
+        let mut term = Terminals::default();
+        term.apply(In::Listed(Ok(vec![info("term-1")])));
+        term.outbox.clear();
+        let out = |term: &mut Terminals, bytes: &[u8]| {
+            term.apply(In::Output {
+                terminal_id: "term-1".into(),
+                bytes: bytes.to_vec(),
+            });
+        };
+        // SGR-pixels (1016): pixel point, not the
+        // cell; 1006 on drops back to cells, 1016
+        // off leaves SGR (v1 vt.ts).
+        out(&mut term, b"\x1b[?1000h\x1b[?1016h");
+        let session = term.active_session().unwrap();
+        assert_eq!(
+            session.mouse_report(0, 4, 2, true, false, 0, 30.7, 45.2),
+            Some(b"\x1b[<0;31;46M".to_vec())
+        );
+        out(&mut term, b"\x1b[?1016l");
+        let session = term.active_session().unwrap();
+        assert_eq!(
+            session.mouse_report(0, 4, 2, true, false, 0, 30.7, 45.2),
+            Some(b"\x1b[<0;5;3M".to_vec()),
+            "1016 off keeps SGR cells"
+        );
+        out(&mut term, b"\x1b[?1016h\x1b[?1006h");
+        let session = term.active_session().unwrap();
+        assert_eq!(
+            session.mouse_report(0, 4, 2, true, false, 0, 30.7, 45.2),
+            Some(b"\x1b[<0;5;3M".to_vec()),
+            "1006 on drops pixels"
+        );
+        // Synchronized output: paint holds the frame
+        // from before the hold until it ends; the
+        // grid keeps folding underneath.
+        out(&mut term, b"before\r\n");
+        out(&mut term, b"\x1b[?2026hheld text");
+        let session = term.active_session().unwrap();
+        assert!(session.synchronized_output());
+        assert!(
+            session
+                .paint_rows()
+                .iter()
+                .all(|row| !row.runs.iter().any(|run| run.text.contains("held"))),
+            "held frame paints"
+        );
+        assert!(term.sync_held());
+        out(&mut term, b" more\x1b[?2026l");
+        let session = term.active_session().unwrap();
+        assert!(
+            session.paint_rows().iter().any(|row| row
+                .runs
+                .iter()
+                .any(|run| run.text.contains("held text more"))),
+            "release paints whole"
+        );
+        assert!(!term.sync_held());
+        // The 1s guard releases a stuck hold.
+        out(&mut term, b"\x1b[?2026hstuck");
+        assert!(term.sync_held());
+        if let Some(session) = term.active_session_mut()
+            && let Some(held) = &mut session.held_frame
+        {
+            held.since -= std::time::Duration::from_secs(2);
+        }
+        assert!(term.tick_sync());
+        assert!(!term.sync_held());
+        assert!(!term.active_session().unwrap().synchronized_output());
     }
 }

@@ -233,7 +233,8 @@ marks only, no VT emulator:
 
 - Copy/find/latest/select-all surfaces landed round10
   (docs/owed-term-signin-r10.md); explain/fix staging
-  still claimed-only.
+  + right-click menu landed round11
+  (docs/owed-staging-r11.md).
 - Real-kokod verification of create/list/input against the
   bundled daemon (device test still zero; fake-daemon
   frames only). `data` vs `text` is settled by v1 source.
@@ -247,9 +248,11 @@ marks only, no VT emulator:
   marks by row identity through scroll/reflow). Paint
   reads styled runs + shape-aware cursor. Mouse click/
   wheel wiring + selection/copy/find landed round10
-  (docs/owed-term-signin-r10.md). Still owed:
-  synchronized-output frame hold, blink/overline paint,
-  right-click context menu, SGR-pixels coordinates.
+  (docs/owed-term-signin-r10.md); SGR-pixels
+  coordinates + synchronized-output frame hold
+  landed round11 (docs/owed-staging-r11.md).
+  Still owed: blink/overline paint, paste-from
+  menu (machines clipboard model).
 - `terminals.visibility` / `activity.set` votes, agent-CLI
   menu, per-tab close buttons, activity badges on
   background tabs.

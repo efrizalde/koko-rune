@@ -95,7 +95,8 @@
 //! The focused terminal screen previews its own keys after
 //! the root (v1 `onKeyDown`): terminal commands claimed
 //! first (history/paste/copy/find/latest/select-all real
-//! round10; explain/fix claimed), raw key
+//! round10; explain/fix staging + right-click menu
+//! round11), raw key
 //! bytes to the shell via `terminal::send_key`, root
 //! palette chords yielding while it holds focus. The
 //! history panel is v1's palette: search (120 ms debounce),
@@ -652,6 +653,16 @@ pub struct Rest {
     pub term_history_query: TextEdit,
     seen_term_history_query: String,
     term_history_query_at: f64,
+    /// Right-click context menu at this window point
+    /// (v1 `menuAt`), when open.
+    pub term_menu: Option<(f32, f32)>,
+    /// A selection that looks like it holds a secret
+    /// (v1 `secretHold`): held, not staged, until
+    /// the person says so.
+    pub term_secret_hold: Option<TermSecretHold>,
+    /// Explain/fix ask waiting on its history leg
+    /// (v1 `stageAsk` await).
+    pub term_ask_pending: Option<TermAsk>,
     /// Scrollback find bar open (v1 `search !== null`).
     pub term_find_open: bool,
     /// Find bar field (v1 `search` text).
@@ -782,6 +793,9 @@ impl Default for Rest {
             term_history_query: TextEdit::default(),
             seen_term_history_query: String::new(),
             term_history_query_at: 0.0,
+            term_menu: None,
+            term_secret_hold: None,
+            term_ask_pending: None,
             term_find_open: false,
             term_find_query: TextEdit::default(),
             seen_term_find_query: String::new(),
@@ -1013,7 +1027,8 @@ impl Rest {
             }
             find_changed = true;
         }
-        self.pending.len() != before || history_asked || find_changed
+        let sync_changed = self.term.tick_sync();
+        self.pending.len() != before || history_asked || find_changed || sync_changed
     }
 
     /// Queue the current find criteria unless that exact
@@ -1060,7 +1075,7 @@ impl Rest {
     /// until it fires.
     pub fn needs_tick(&self, live: Link) -> bool {
         if live != Link::Online {
-            return false;
+            return self.term.sync_held();
         }
         let palette = self.archived_wanted()
             && self.archived_key.as_deref() != Some(self.palette_query.text.trim());
@@ -1068,7 +1083,7 @@ impl Rest {
             && self.find_criteria().is_some_and(|(query, from, to)| {
                 self.find_key.as_ref() != Some(&(self.find_thread.clone(), query, from, to))
             });
-        palette || find
+        palette || find || self.term.sync_held()
     }
 
     /// Folds one settled search fetch into surface state.
@@ -5452,6 +5467,169 @@ fn terminal_command(ev: &KeyEvent) -> Option<TermCommand> {
     None
 }
 
+/// A secret-looking selection held back from the
+/// draft (v1 `secretHold`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermSecretHold {
+    intent: crate::quote::Intent,
+    text: String,
+    provider: &'static str,
+}
+
+/// An explain/fix ask in flight (v1 `stageAsk`):
+/// the selection plus where it ran, waiting on the
+/// history leg for the last command's context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermAsk {
+    intent: crate::quote::Intent,
+    text: String,
+    thread_id: String,
+    terminal_id: String,
+    cwd: String,
+}
+
+/// Explain / fix the selection (v1 `ask`): no
+/// thread or a blank selection does nothing; a
+/// secret-looking selection is held for the bar;
+/// anything else stages.
+fn ask_term(s: &mut State, intent: crate::quote::Intent) {
+    let Some(thread_id) = s.rest.term.scope_thread().map(str::to_owned) else {
+        return;
+    };
+    let text = s.rest.term.selected_text();
+    if text.trim().is_empty() {
+        return;
+    }
+    if let Some(secret) = crate::secret::find_secret(&text) {
+        s.rest.term_secret_hold = Some(TermSecretHold {
+            intent,
+            text,
+            provider: secret.provider,
+        });
+        return;
+    }
+    stage_term_ask_now(s, intent, text, thread_id);
+}
+
+/// Queue the staging history leg (v1 `stageAsk`
+/// first half). A seeded pane never dials, so it
+/// stages without command context at once.
+fn stage_term_ask_now(
+    s: &mut State,
+    intent: crate::quote::Intent,
+    text: String,
+    thread_id: String,
+) {
+    let terminal_id = s
+        .rest
+        .term
+        .active_session()
+        .map_or_else(String::new, |session| session.info.id.clone());
+    let cwd = s
+        .rest
+        .term
+        .active_session()
+        .map_or_else(String::new, |session| session.info.cwd.clone());
+    s.rest.term_ask_pending = Some(TermAsk {
+        intent,
+        text,
+        thread_id: thread_id.clone(),
+        terminal_id,
+        cwd,
+    });
+    if s.rest.term.is_seeded() {
+        stage_term_ask(s, None);
+    } else {
+        s.rest.term.ask_staging_history(&thread_id);
+    }
+}
+
+/// Stage the pending ask as a chip in the thread's
+/// draft (v1 `stageAsk` second half): the latest
+/// recorded command in this terminal rides as
+/// context when history answered; a failed or
+/// absent history stages without it. Nothing is
+/// sent and nothing runs.
+pub fn stage_term_ask(s: &mut State, page: Option<crate::terminal::HistoryPage>) {
+    let Some(ask) = s.rest.term_ask_pending.take() else {
+        return;
+    };
+    let (mut command, mut exit_code, mut cwd) = (None, None, ask.cwd);
+    if let Some(page) = page
+        && let Some(latest) = page
+            .entries
+            .iter()
+            .find(|entry| entry.terminal_id == ask.terminal_id)
+    {
+        command = Some(latest.display_command.clone());
+        exit_code = latest.exit_code;
+        if !latest.cwd.is_empty() {
+            cwd = latest.cwd.clone();
+        }
+    }
+    let id = s.next_quote_key;
+    let Some(quote) = crate::quote::make_terminal_quote(
+        id,
+        ask.thread_id.clone(),
+        ask.intent,
+        cwd,
+        command,
+        exit_code,
+        &ask.text,
+    ) else {
+        return;
+    };
+    // One draft holds MAX_QUOTES chips (v1
+    // `mergeQuote`); past that nothing is replaced
+    // and the notice says why.
+    let held = s
+        .quotes
+        .iter()
+        .filter(|held| held.thread_id == ask.thread_id)
+        .count();
+    if held >= crate::quote::MAX_QUOTES {
+        s.rest.notice = Some(format!(
+            "This draft already holds {} quote chips; send or remove one first.",
+            crate::quote::MAX_QUOTES
+        ));
+        return;
+    }
+    s.next_quote_key += 1;
+    let truncated_note = if quote.truncated {
+        format!(" (truncated, {} characters omitted)", quote.omitted)
+    } else {
+        String::new()
+    };
+    s.quotes.push(quote);
+    s.rest.notice = Some(format!(
+        "{} added to the draft{truncated_note}, review and send when ready",
+        ask.intent.verb()
+    ));
+}
+
+/// Paste into the shell (v1 `paste`): clipboard
+/// text through the ordered input stream, newlines
+/// to carriage returns, bracketed when the program
+/// asked. A dead session pastes nothing (the menu
+/// disables the row; the chord keeps v1's write to
+/// the exited pty, which the daemon settles named).
+fn paste_term(_s: &mut State, tx: &mut rune::Tx) {
+    tx.read_clipboard(|s: &mut State, content, _| {
+        let mode = if s
+            .rest
+            .term
+            .active_session()
+            .is_some_and(|session| session.bracketed_paste)
+        {
+            crate::terminal::Paste::Bracketed
+        } else {
+            crate::terminal::Paste::Plain
+        };
+        let bytes = crate::terminal::paste_bytes(content.text(), mode);
+        s.rest.term.send_raw(&bytes);
+    });
+}
+
 /// Open the history panel (v1 `openHistory`): query reset,
 /// ask, search field focused.
 fn open_term_history(s: &mut State, tx: &mut rune::Tx) {
@@ -5643,6 +5821,14 @@ fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune
         .saturating_sub(offset)
         .min(usize::from(crate::terminal::ROWS) - 1);
     let report = tracking != 0 && !mods.shift && !mods.logo;
+    // Text-area pixel point for SGR-pixels (1016):
+    // row-local x, screen-row y plus the within-row
+    // offset the drag travelled.
+    #[expect(clippy::cast_precision_loss, reason = "screen row <= 24")]
+    let (px, py) = (
+        drag.x.max(0.0),
+        screen_row as f32 * 21.0 + drag.y.rem_euclid(21.0),
+    );
     match drag.phase {
         rune::Phase::Down => {
             if let Some(session) = s.rest.term.active_session_mut() {
@@ -5656,6 +5842,8 @@ fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune
                     true,
                     false,
                     mouse_mods(mods),
+                    px,
+                    py,
                 );
             } else if button == 0 {
                 let col = if drag.clicks > 1 { mouse_col } else { sel_col };
@@ -5666,9 +5854,16 @@ fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune
         }
         rune::Phase::Move => {
             if report {
-                s.rest
-                    .term
-                    .send_mouse(button, mouse_col, screen_row, true, true, mouse_mods(mods));
+                s.rest.term.send_mouse(
+                    button,
+                    mouse_col,
+                    screen_row,
+                    true,
+                    true,
+                    mouse_mods(mods),
+                    px,
+                    py,
+                );
             } else if button == 0
                 && let Some(session) = s.rest.term.active_session_mut()
             {
@@ -5693,7 +5888,14 @@ fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune
                     false,
                     false,
                     mouse_mods(mods),
+                    px,
+                    py,
                 );
+            } else if button == 2 {
+                // Right-click menu (v1 onAuxClick):
+                // tracking programs hear the button
+                // instead, shift overrides to the menu.
+                s.rest.term_menu = Some((drag.window[0], drag.window[1]));
             } else if button == 0
                 && let Some(session) = s.rest.term.active_session_mut()
             {
@@ -5710,8 +5912,8 @@ fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune
 /// from the pane. ⌘/Super never reaches the shell.
 /// Shift+PageUp/Down stay unconsumed (v1 viewport scroll;
 /// Rune scrolls the screen). Copy/find/latest/select-all
-/// and history/paste are real (round10); explain/fix are
-/// claimed with no staging surface yet.
+/// and history/paste are real (round10); explain/fix
+/// stage a quote chip in the draft (round11).
 fn terminal_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     if s.rest.palette_open || s.rest.dialog.is_some() || s.rest.find_open {
         return false;
@@ -5719,27 +5921,13 @@ fn terminal_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     if let Some(command) = terminal_command(ev) {
         match command {
             TermCommand::History => open_term_history(s, tx),
-            TermCommand::Paste => {
-                tx.read_clipboard(|s: &mut State, content, _| {
-                    let mode = if s
-                        .rest
-                        .term
-                        .active_session()
-                        .is_some_and(|session| session.bracketed_paste)
-                    {
-                        crate::terminal::Paste::Bracketed
-                    } else {
-                        crate::terminal::Paste::Plain
-                    };
-                    let bytes = crate::terminal::paste_bytes(content.text(), mode);
-                    s.rest.term.send_raw(&bytes);
-                });
-            }
+            TermCommand::Paste => paste_term(s, tx),
             TermCommand::Copy => copy_term_selection(s, tx),
             TermCommand::Find => open_term_find(s, tx),
             TermCommand::SelectAll => s.rest.term.select_all(),
             TermCommand::Latest => term_latest(s, tx),
-            TermCommand::Explain | TermCommand::Fix => {}
+            TermCommand::Explain => ask_term(s, crate::quote::Intent::Explain),
+            TermCommand::Fix => ask_term(s, crate::quote::Intent::Fix),
         }
         return true;
     }
@@ -6040,12 +6228,29 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 precise: e.precise,
                 shift: e.mods.shift,
                 mods: mouse_mods(e.mods),
+                px: (e.x - 25.0).max(0.0),
+                py: (e.y - 15.0).max(0.0),
             })
         })
         // Any-motion tracking (`CSI ?1003h`): hover moves
         // report with no button held (v1 move with
         // `pressedButton` undefined -> code 3+32); drag
         // motion rides the row drag instead.
+        // Right-click anywhere on the screen opens
+        // the menu (v1 host onAuxClick), unless a
+        // tracking program owns the button and shift
+        // is not held. Row drags open it too; both
+        // set the same point.
+        .on_secondary_press_local(|s: &mut State, e: rune::PointerEvent, tx: &mut rune::Tx| {
+            let tracking = s
+                .rest
+                .term
+                .active_session()
+                .is_some_and(|session| session.mouse_tracking() != 0);
+            if !tracking || tx.mods().shift {
+                s.rest.term_menu = Some((e.window_x, e.window_y));
+            }
+        })
         .on_pointer_move_local(|s: &mut State, e: rune::PointerEvent, tx: &mut rune::Tx| {
             if e.pressing {
                 return;
@@ -6086,9 +6291,16 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             let screen_row = paint_row
                 .saturating_sub(offset)
                 .min(usize::from(crate::terminal::ROWS) - 1);
-            s.rest
-                .term
-                .send_mouse(3, col, screen_row, true, true, mouse_mods(mods));
+            s.rest.term.send_mouse(
+                3,
+                col,
+                screen_row,
+                true,
+                true,
+                mouse_mods(mods),
+                (e.x - 25.0).max(0.0),
+                (e.y - 15.0).max(0.0),
+            );
         })
         .grow(1.0)
         .min_h(0.0)
@@ -6560,6 +6772,83 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         };
         pane = pane
             .child(panel.child(label(&footer, 10.0, 400.0, t.dim(0.45))))
+            .child(el().h(1.0).fill(t.wash(0.08)));
+    }
+    if let Some(hold) = &s.rest.term_secret_hold {
+        // Secret hold bar (v1): the selection has not
+        // been added to the draft or sent anywhere.
+        let what = match hold.provider {
+            "a key" | "a private key" | "a JWT" | "a service URL" => hold.provider.to_owned(),
+            provider => format!("a {provider} key"),
+        };
+        pane = pane
+            .child(
+                row()
+                    .key("terminal-secret-hold")
+                    .items_center()
+                    .gap(6.0)
+                    .px(8.0)
+                    .py(6.0)
+                    .child(
+                        label(
+                            &format!(
+                                "This selection looks like it contains {what}. It has not been added to the draft or sent anywhere."
+                            ),
+                            12.0,
+                            400.0,
+                            t.text,
+                        )
+                        .grow(1.0)
+                        .shrink()
+                        .wrap(),
+                    )
+                    .child(
+                        row()
+                            .key("terminal-secret-cancel")
+                            .role("button")
+                            .label("Cancel")
+                            .h(28.0)
+                            .items_center()
+                            .px(10.0)
+                            .radius(7.0)
+                            .hover(t.wash(0.05))
+                            .on_press(|s: &mut State| {
+                                s.rest.term_secret_hold = None;
+                            })
+                            .child(label("Cancel", 13.0, 400.0, t.dim(0.85))),
+                    )
+                    .child(
+                        row()
+                            .key("terminal-secret-anyway")
+                            .role("button")
+                            .label("Add to draft anyway")
+                            .h(28.0)
+                            .items_center()
+                            .px(10.0)
+                            .radius(7.0)
+                            .fill(t.text)
+                            .hover(t.dim(0.85))
+                            .on_press(|s: &mut State| {
+                                if let Some(hold) = s.rest.term_secret_hold.take()
+                                    && let Some(thread_id) =
+                                        s.rest.term.scope_thread().map(str::to_owned)
+                                {
+                                    stage_term_ask_now(
+                                        s,
+                                        hold.intent,
+                                        hold.text,
+                                        thread_id,
+                                    );
+                                }
+                            })
+                            .child(label(
+                                "Add to draft anyway",
+                                13.0,
+                                500.0,
+                                t.composer,
+                            )),
+                    ),
+            )
             .child(el().h(1.0).fill(t.wash(0.08)));
     }
     pane.child(
@@ -7967,6 +8256,176 @@ fn dialog_view(s: &State, t: Tokens) -> El {
     }
 }
 
+/// Right-click context menu (v1 ContextMenu +
+/// MenuItem at the pointer, 192 wide): Find,
+/// Command history, Copy, Explain this, Fix this
+/// command, Paste, Scroll to latest, with v1
+/// shortcut labels and enablement. Paste-from…
+/// waits on a machines clipboard model (v1 shows
+/// it only when clipboard sources exist).
+fn term_menu(s: &State, t: Tokens) -> Option<El> {
+    let (x, y) = s.rest.term_menu?;
+    let mac = cfg!(target_os = "macos");
+    let has_thread = s.rest.term.scope_thread().is_some();
+    let has_selection = !s.rest.term.selected_text().trim().is_empty();
+    let exited = s
+        .rest
+        .term
+        .active_session()
+        .is_some_and(|session| !session.info.alive);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Enabled {
+        Yes,
+        No,
+    }
+    fn item(
+        key: &str,
+        name: &str,
+        shortcut: &str,
+        enabled: Enabled,
+        t: Tokens,
+        on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+    ) -> El {
+        let mut row_ = row()
+            .key(key.to_owned())
+            .role("menuitem")
+            .label(name.to_owned())
+            .min_h(26.0)
+            .items_center()
+            .gap(8.0)
+            .px(8.0)
+            .py(1.0)
+            .radius(8.0)
+            .child(
+                label(
+                    name,
+                    13.5,
+                    400.0,
+                    if enabled == Enabled::Yes {
+                        t.text
+                    } else {
+                        t.dim(0.45)
+                    },
+                )
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+            )
+            .child(label(shortcut, 12.0, 500.0, t.dim(0.55)));
+        if enabled == Enabled::Yes {
+            row_ = row_.hover(t.wash(0.05)).on_press(on_press);
+        }
+        row_
+    }
+    let explain_enabled = if has_thread && has_selection {
+        Enabled::Yes
+    } else {
+        Enabled::No
+    };
+    let panel = col()
+        .key("terminal-menu")
+        .w(192.0)
+        .padding(4.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .child(item(
+            "terminal-find",
+            "Find",
+            if mac { "⌘F" } else { "⌃⇧F" },
+            Enabled::Yes,
+            t,
+            |s: &mut State, tx: &mut rune::Tx| {
+                s.rest.term_menu = None;
+                open_term_find(s, tx);
+            },
+        ))
+        .child(item(
+            "terminal-history-menu",
+            "Command history",
+            if mac { "⌘⇧H" } else { "⌃⇧H" },
+            Enabled::Yes,
+            t,
+            |s: &mut State, tx: &mut rune::Tx| {
+                s.rest.term_menu = None;
+                open_term_history(s, tx);
+            },
+        ))
+        .child(item(
+            "terminal-copy",
+            "Copy",
+            if mac { "⌘C" } else { "⌃⇧C" },
+            Enabled::Yes,
+            t,
+            |s: &mut State, tx: &mut rune::Tx| {
+                s.rest.term_menu = None;
+                copy_term_selection(s, tx);
+            },
+        ))
+        .child(item(
+            "terminal-explain",
+            "Explain this",
+            // v1 SHORTCUT spells ⌘⇧I/X on every
+            // platform, though the chord off macOS
+            // is Ctrl+Shift (keys.ts).
+            "⌘⇧I",
+            explain_enabled,
+            t,
+            |s: &mut State, _tx: &mut rune::Tx| {
+                s.rest.term_menu = None;
+                ask_term(s, crate::quote::Intent::Explain);
+            },
+        ))
+        .child(item(
+            "terminal-fix",
+            "Fix this command",
+            "⌘⇧X",
+            explain_enabled,
+            t,
+            |s: &mut State, _tx: &mut rune::Tx| {
+                s.rest.term_menu = None;
+                ask_term(s, crate::quote::Intent::Fix);
+            },
+        ))
+        .child(item(
+            "terminal-paste",
+            "Paste",
+            if mac { "⌘V" } else { "⌃⇧V" },
+            if exited { Enabled::No } else { Enabled::Yes },
+            t,
+            |s: &mut State, tx: &mut rune::Tx| {
+                s.rest.term_menu = None;
+                paste_term(s, tx);
+            },
+        ))
+        .child(item(
+            "terminal-bottom",
+            "Scroll to latest",
+            if mac { "⌘End" } else { "⌃⇧End" },
+            Enabled::Yes,
+            t,
+            |s: &mut State, tx: &mut rune::Tx| {
+                s.rest.term_menu = None;
+                term_latest(s, tx);
+            },
+        ));
+    // Opens down-right from the pointer, kept inside
+    // the seeded window size like the field menu.
+    let x = x.clamp(0.0, 1280.0 - 192.0 - 8.0);
+    let y = y.clamp(0.0, 820.0 - 7.0 * 28.0 - 20.0);
+    Some(
+        el().key("terminal-menu-scrim")
+            .w_full()
+            .h_full()
+            .on_press(|s: &mut State| {
+                s.rest.term_menu = None;
+            })
+            .child(panel.absolute(x, y))
+            .absolute(0.0, 0.0),
+    )
+}
+
 /// Root overlay: onboarding > dialog > palette > find >
 /// machine menu. Pages (tasks/machines/terminal) are laid out
 /// by `view` in main.rs, not here.
@@ -7997,6 +8456,9 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     }
     if s.rest.find_open {
         return Some(find_bar(s, t));
+    }
+    if let Some(menu) = term_menu(s, t) {
+        return Some(menu);
     }
     if s.rest.machine_menu_open {
         return Some(machine_menu(s, t));
@@ -8549,6 +9011,7 @@ mod tests {
         );
         // Answer folds; ↑↓ move, Shift+Enter runs + closes.
         let entry = |command: &str| HistoryEntry {
+            terminal_id: "term-1".to_owned(),
             command: command.to_owned(),
             display_command: command.to_owned(),
             exit_code: Some(0),
@@ -9441,5 +9904,126 @@ mod tests {
         );
         // No intent is recorded for a real copy.
         assert!(s.rest.intents.is_empty());
+    }
+
+    #[test]
+    fn terminal_explain_fix_staging_and_secret_hold() {
+        use crate::terminal::{HistoryEntry, HistoryPage, In, Info, Out};
+        use rune::Mods;
+        let ev = |key: Key, mods: Mods| KeyEvent { key, mods };
+        let shifted = if cfg!(target_os = "macos") {
+            Mods {
+                logo: true,
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            }
+        } else {
+            Mods {
+                ctrl: true,
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            }
+        };
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        s.rest.terminal_open = true;
+        s.rest.term.open(Some("t1".to_owned()));
+        s.rest.term.apply(In::Listed(Ok(vec![Info {
+            id: "term-1".to_owned(),
+            thread_id: Some("t1".to_owned()),
+            cwd: "/home/grope/koko".to_owned(),
+            cols: 69,
+            rows: 24,
+            title: "zsh".to_owned(),
+            alive: true,
+            exit_code: None,
+        }])));
+        s.rest.term.apply(In::Output {
+            terminal_id: "term-1".into(),
+            bytes: b"error: boom\r\nsecond".to_vec(),
+        });
+        // Blank selection: explain does nothing.
+        assert!(terminal_key(
+            &mut s,
+            &ev(Key::Command('i'), shifted),
+            &mut tx
+        ));
+        assert!(s.quotes.is_empty() && s.rest.term_ask_pending.is_none());
+        // Select all, explain: history leg queues with
+        // v1's stageAsk shape, chip waits for it.
+        s.rest.term.select_all();
+        s.rest.term.outbox.clear();
+        assert!(terminal_key(
+            &mut s,
+            &ev(Key::Command('i'), shifted),
+            &mut tx
+        ));
+        assert!(matches!(
+            s.rest.term.outbox.last(),
+            Some(Out::AskHistory { thread_id }) if thread_id == "t1"
+        ));
+        assert!(s.quotes.is_empty(), "nothing staged before history");
+        // History answers: latest entry for this
+        // terminal rides as context, chip lands.
+        stage_term_ask(
+            &mut s,
+            Some(HistoryPage {
+                entries: vec![
+                    HistoryEntry {
+                        terminal_id: "other".to_owned(),
+                        command: "ls".to_owned(),
+                        display_command: "ls".to_owned(),
+                        exit_code: Some(0),
+                        project_name: None,
+                        cwd: "/elsewhere".to_owned(),
+                        secret_like: false,
+                        started_at: String::new(),
+                        finished: true,
+                    },
+                    HistoryEntry {
+                        terminal_id: "term-1".to_owned(),
+                        command: "cargo test".to_owned(),
+                        display_command: "cargo test".to_owned(),
+                        exit_code: Some(101),
+                        project_name: None,
+                        cwd: "/home/grope/koko".to_owned(),
+                        secret_like: false,
+                        started_at: String::new(),
+                        finished: true,
+                    },
+                ],
+                total: 2,
+                cap: 500,
+            }),
+        );
+        assert_eq!(s.quotes.len(), 1);
+        let quote = &s.quotes[0];
+        assert_eq!(quote.thread_id, "t1");
+        assert_eq!(quote.command.as_deref(), Some("cargo test"));
+        assert_eq!(quote.exit_code, Some(101));
+        assert!(quote.serialize().contains("> error: boom"));
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("Explain added to the draft, review and send when ready")
+        );
+        // Secret-looking selection: held, not staged,
+        // until Add to draft anyway.
+        let key = format!("ghp_{}", "a".repeat(36));
+        s.rest.term.apply(In::Output {
+            terminal_id: "term-1".into(),
+            bytes: format!("\r\n{key}").into_bytes(),
+        });
+        s.rest.term.select_all();
+        ask_term(&mut s, crate::quote::Intent::Fix);
+        let hold = s.rest.term_secret_hold.as_ref().expect("held");
+        assert_eq!(hold.provider, "GitHub");
+        assert_eq!(s.quotes.len(), 1, "held selection not staged");
+        // Menu paints only when open; explain row
+        // enablement follows selection + thread.
+        assert!(term_menu(&s, Tokens::of(crate::Mode::Light)).is_none());
+        s.rest.term_menu = Some((900.0, 300.0));
+        assert!(term_menu(&s, Tokens::of(crate::Mode::Light)).is_some());
     }
 }
