@@ -654,7 +654,9 @@ pub fn since_rfc3339(now_unix: i64, days: i64) -> String {
 // dialogs, tracked providers and the cross-account
 // forecast landed round9 (docs/usage-r9.md); fill/tab
 // persistence + sign-in action landed round10
-// (docs/owed-term-signin-r10.md). Owed: provider marks.
+// (docs/owed-term-signin-r10.md); provider marks +
+// account sheet landed round11
+// (docs/owed-account-marks-r11.md).
 
 /// One plan window (v1 `ProviderUsage.limits[]`).
 #[derive(Debug, Clone, PartialEq)]
@@ -714,6 +716,10 @@ pub struct LimitAccount {
     pub name: String,
     /// Identity plan, when reported.
     pub plan: Option<String>,
+    /// Account colour key, when assigned.
+    pub color: Option<String>,
+    /// Identity email, when reported.
+    pub email: Option<String>,
     /// The default account of its kind.
     pub is_default: bool,
 }
@@ -1170,6 +1176,11 @@ pub fn parse_limits(value: &Value) -> Option<UsageLimits> {
                             name: opt_str(row, "name").unwrap_or_default(),
                             plan: row
                                 .pointer("/identity/plan")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            color: opt_str(row, "color"),
+                            email: row
+                                .pointer("/identity/email")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned),
                             is_default: row
@@ -2403,6 +2414,390 @@ pub fn stale_fix(entry: &ProviderLimits) -> Option<(String, Option<String>)> {
     Some((entry.provider.clone(), entry.instance.clone()))
 }
 
+// ---------------------------------------------------------------- account sheet + provider marks
+//
+// v1 Add account sheet at 49fe014 (`dialogs/Account.tsx` +
+// `useAccountLogin.ts`, `shared/lib/accounts.ts`,
+// `usage/AccountMark.tsx`, `ui.tsx` ProviderMark): one
+// sign-in on this computer through
+// `providers.accounts.login.*` (browser / pasted code /
+// device code / terminal), followed by the
+// `providers.accounts.login.changed` notification plus a
+// 1s poll, whichever arrives first. The multi-machine
+// queue, borrow and authorize-only handoff legs are owed
+// (named in docs/owed-account-marks-r11.md); nothing here
+// fakes them.
+
+/// Agents with an account to sign in to (v1
+/// `SIGN_IN_KINDS`): omp/OpenCode/pi use whatever keys
+/// the machine has, Grok Build signs in as itself.
+pub const SIGN_IN_KINDS: [&str; 4] = ["claude-code", "codex", "cursor", "antigravity"];
+
+/// Whether `kind` has a Koko sign-in (v1 `hasSignIn`).
+pub fn has_sign_in(kind: &str) -> bool {
+    SIGN_IN_KINDS.contains(&kind)
+}
+
+/// Browser sign-in kinds (v1 `supportsBrowserLogin`).
+pub fn supports_browser_login(kind: &str) -> bool {
+    matches!(kind, "claude-code" | "codex" | "cursor")
+}
+
+/// Paste-code kinds (v1 `supportsPasteCode`).
+pub fn supports_paste_code(kind: &str) -> bool {
+    kind == "claude-code"
+}
+
+/// Device-code kinds (v1 `supportsDeviceCode`).
+pub fn supports_device_code(kind: &str) -> bool {
+    kind == "codex"
+}
+
+/// How a local sign-in starts (v1 `initialLoginMode`,
+/// local leg): Antigravity and no-sign-in kinds run in a
+/// terminal, the rest open the browser.
+pub fn initial_login_mode(kind: &str) -> &'static str {
+    if kind == "antigravity" || !has_sign_in(kind) {
+        "terminal"
+    } else {
+        "browser"
+    }
+}
+
+/// Account colour palette in assignment order (v1
+/// `ACCOUNT_COLORS`; red/orange left out on purpose).
+pub const ACCOUNT_COLORS: [&str; 6] = ["blue", "green", "purple", "pink", "teal", "amber"];
+
+/// Whether `color` is a palette key (v1 `isAccountColor`).
+pub fn is_account_color(color: Option<&str>) -> bool {
+    color.is_some_and(|color| ACCOUNT_COLORS.contains(&color))
+}
+
+/// Account colour as sRGB (v1 `ACCOUNT_RGB`, light/dark);
+/// `None` for an unknown key (no dot is drawn).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
+pub fn account_color_rgb(color: Option<&str>, dark: bool) -> Option<u32> {
+    let (light, dark_rgb) = match color? {
+        "blue" => (0x0001_69CC, 0x0033_86D6),
+        "green" => (0x0000_A240, 0x002F_BF63),
+        "purple" => (0x0075_1ED9, 0x00B0_6DFF),
+        "pink" => (0x00C2_307A, 0x00E8_6AA6),
+        "teal" => (0x000F_8F86, 0x0033_BFB3),
+        "amber" => (0x00D9_7706, 0x00F5_B44A),
+        _ => return None,
+    };
+    Some(if dark { dark_rgb } else { light })
+}
+
+/// First palette key no other account uses; cycles once
+/// all six are taken (v1 `nextFreeColor`).
+pub fn next_free_color(used: &[Option<String>]) -> &'static str {
+    for color in ACCOUNT_COLORS {
+        if !used.iter().any(|entry| entry.as_deref() == Some(color)) {
+            return color;
+        }
+    }
+    ACCOUNT_COLORS[used.len() % ACCOUNT_COLORS.len()]
+}
+
+/// The implicit CLI instance (v1 `isCliInstance`).
+pub fn is_cli_instance(instance: Option<&str>) -> bool {
+    instance.is_none_or(|instance| instance == "default")
+}
+
+/// "CLI account" for the implicit instance, else the
+/// account's own name (v1 `accountDisplayName`).
+pub fn account_display_name(instance: Option<&str>, name: Option<&str>) -> String {
+    if is_cli_instance(instance) {
+        return "CLI account".to_owned();
+    }
+    name.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Account unavailable")
+        .to_owned()
+}
+
+/// Name validity (v1 `isNameValid`): 1..=120 trimmed.
+pub fn is_name_valid(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty() && trimmed.chars().count() <= 120
+}
+
+/// Host of a sign-in URL, `www.` dropped (v1 `loginHost`).
+pub fn login_host(url: Option<&str>) -> Option<String> {
+    let url = url?;
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default();
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(host.strip_prefix("www.").unwrap_or(host).to_owned())
+}
+
+/// One daemon sign-in record (v1 `AccountLogin`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountLogin {
+    /// Login id.
+    pub id: String,
+    /// Provider kind.
+    pub kind: String,
+    /// Account instance, when it signs one in again.
+    pub instance: Option<String>,
+    /// browser / paste / device_code / terminal.
+    pub mode: String,
+    /// starting / waiting / verifying / signed_in /
+    /// failed / canceled.
+    pub phase: String,
+    /// Sign-in page, when issued.
+    pub url: Option<String>,
+    /// Device code to enter, when issued.
+    pub user_code: Option<String>,
+    /// Terminal running a terminal-mode sign-in.
+    pub terminal_id: Option<String>,
+    /// Signed-in email, when known.
+    pub email: Option<String>,
+    /// Suggested account name on success.
+    pub suggested_name: Option<String>,
+    /// Suggested account colour on success.
+    pub suggested_color: Option<String>,
+    /// Instance this sign-in duplicates, when it does.
+    pub duplicate_of: Option<String>,
+    /// Email the account had before, on a re-sign-in.
+    pub previous_email: Option<String>,
+    /// Daemon failure words, when failed.
+    pub error: Option<String>,
+}
+
+impl AccountLogin {
+    /// Still running (v1 `isLive`).
+    pub fn is_live(&self) -> bool {
+        matches!(self.phase.as_str(), "starting" | "waiting" | "verifying")
+    }
+}
+
+/// Parses an `AccountLogin`; `None` without id/kind/mode/
+/// phase (named by the caller, never painted as idle).
+pub fn parse_login(value: &Value) -> Option<AccountLogin> {
+    Some(AccountLogin {
+        id: opt_str(value, "id").filter(|id| !id.is_empty())?,
+        kind: opt_str(value, "kind")?,
+        instance: opt_str(value, "instance"),
+        mode: opt_str(value, "mode")?,
+        phase: opt_str(value, "phase")?,
+        url: opt_str(value, "url"),
+        user_code: opt_str(value, "user_code"),
+        terminal_id: value
+            .pointer("/terminal/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        email: value
+            .pointer("/identity/email")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        suggested_name: opt_str(value, "suggested_name"),
+        suggested_color: opt_str(value, "suggested_color"),
+        duplicate_of: opt_str(value, "duplicate_of"),
+        previous_email: opt_str(value, "previous_email"),
+        error: opt_str(value, "error"),
+    })
+}
+
+fn phase_rank(phase: &str) -> u8 {
+    match phase {
+        "starting" => 0,
+        "waiting" => 1,
+        "verifying" => 2,
+        _ => 3,
+    }
+}
+
+/// Whether `next` replaces `previous` (v1
+/// `acceptLoginUpdate`): a late poll never pulls a login
+/// back, but a new error at the same phase gets through.
+pub fn accept_login_update(previous: Option<&AccountLogin>, next: &AccountLogin) -> bool {
+    match previous {
+        None => true,
+        Some(previous) if previous.id != next.id => true,
+        Some(previous) => {
+            phase_rank(&next.phase) >= phase_rank(&previous.phase) || next.error != previous.error
+        }
+    }
+}
+
+/// Sheet step for a login (v1 `stepFor`); `None` =
+/// canceled, nothing to show.
+pub fn login_step(login: Option<&AccountLogin>) -> Option<&'static str> {
+    let Some(login) = login else {
+        return Some("pick");
+    };
+    match login.phase.as_str() {
+        "signed_in" => Some(if login.duplicate_of.is_some() {
+            "duplicate"
+        } else {
+            "success"
+        }),
+        "failed" => Some("error"),
+        "canceled" => None,
+        _ => Some(match login.mode.as_str() {
+            "paste" => "paste",
+            "device_code" => "device",
+            "terminal" => "terminal",
+            _ => "waiting",
+        }),
+    }
+}
+
+/// Start parameters kept for restart/retry (v1
+/// `paramsRef`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginParams {
+    /// Provider kind.
+    pub kind: String,
+    /// Instance signing in again; `default` for the
+    /// agent's own login, named explicitly.
+    pub instance: Option<String>,
+    /// Mode this attempt runs in.
+    pub mode: String,
+    /// Existing folder to adopt, when picked.
+    pub directory: Option<String>,
+    /// Antigravity named account, apart from `agy`'s own.
+    pub named: bool,
+}
+
+/// Open Add account / sign-in sheet (single machine).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountSheet {
+    /// Picked agent kind (pick step).
+    pub kind: Option<String>,
+    /// Instance signing in again; direct sheets skip pick.
+    pub instance: Option<String>,
+    /// The agent's own terminal login (Accounts page).
+    pub own_login: bool,
+    /// Name typed on the pick step ("" = same as email).
+    pub name_value: String,
+    /// Display name of the account signing in again.
+    pub target_name: Option<String>,
+    /// Accounts of this machine as last read (colours,
+    /// duplicate names, default) for the finish values.
+    pub accounts: Vec<LimitAccount>,
+    /// Advanced folder section open (pick step).
+    pub advanced_open: bool,
+    /// Current sign-in record, once started.
+    pub login: Option<AccountLogin>,
+    /// Parameters of the current attempt.
+    pub params: Option<LoginParams>,
+    /// A start call is in flight (one attempt at a time).
+    pub starting: bool,
+    /// Start/finish failure words, when they didn't land.
+    pub failure: Option<String>,
+    /// Running sign-in that can't be followed: `ended`
+    /// (machine no longer knows it) or `offline`.
+    pub lost: Option<&'static str>,
+    /// Pasted-code state: idle/sending/wrong/unsent.
+    pub code_state: &'static str,
+    /// Codes refused so far (field clears on each).
+    pub wrong_codes: u32,
+    /// Code field shown in plain text.
+    pub code_shown: bool,
+    /// A code is on its way: `sent`, or `unsure` when the
+    /// connection dropped while sending it.
+    pub submitted: Option<&'static str>,
+    /// Login id whose browser page was already opened.
+    pub opened_id: Option<String>,
+    /// Attempt a restart replaced; its cancel stays silent.
+    pub replaced_id: Option<String>,
+    /// Signed in as someone else: the email to ask about.
+    pub other_email: Option<String>,
+    /// Finish (save) call in flight.
+    pub finish_busy: bool,
+    /// Finish failure words; retry saves again.
+    pub finish_error: Option<String>,
+    /// Login id already settled (finish/done) once.
+    pub handled_id: Option<String>,
+    /// Saved (or saving): closing leaves it alone.
+    pub kept: bool,
+    /// Success summary title, once done.
+    pub done_title: Option<String>,
+    /// Next poll instant (seconds, poll clock).
+    pub poll_due: f64,
+    /// A poll get is in flight since this instant.
+    pub poll_sent_at: Option<f64>,
+    /// First unanswered poll instant (offline clock).
+    pub silent_since: Option<f64>,
+    /// Lost-retry get in flight: pick up or restart.
+    pub retry_pickup: bool,
+}
+
+impl AccountSheet {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    fn new(kind: Option<String>, instance: Option<String>, own_login: bool) -> Self {
+        Self {
+            kind,
+            instance,
+            own_login,
+            name_value: String::new(),
+            target_name: None,
+            accounts: Vec::new(),
+            advanced_open: false,
+            login: None,
+            params: None,
+            starting: false,
+            failure: None,
+            lost: None,
+            code_state: "idle",
+            wrong_codes: 0,
+            code_shown: false,
+            submitted: None,
+            opened_id: None,
+            replaced_id: None,
+            other_email: None,
+            finish_busy: false,
+            finish_error: None,
+            handled_id: None,
+            kept: false,
+            done_title: None,
+            poll_due: 0.0,
+            poll_sent_at: None,
+            silent_since: None,
+            retry_pickup: false,
+        }
+    }
+
+    /// Direct sheets (re-sign-in / own login) skip pick.
+    pub fn direct(&self) -> bool {
+        self.instance.is_some() || self.own_login
+    }
+
+    /// The agent's own login: nothing to name or finish.
+    pub fn own(&self) -> bool {
+        self.own_login
+            || self.instance.as_deref() == Some("default")
+            || self.kind.as_deref() == Some("grok-build")
+    }
+
+    /// Signing an existing named account in again.
+    pub fn reauth(&self) -> bool {
+        self.instance
+            .as_deref()
+            .is_some_and(|instance| instance != "default")
+    }
+}
+
 // ---------------------------------------------------------------- queued follow-ups
 //
 // v1 composer tray queued section (ComposerTray.tsx at
@@ -2728,7 +3123,7 @@ impl From<&QuotaSourceView> for QuotaSourceInput {
 
 /// Bearer edit field, debug-redacted: the typed value
 /// goes to the daemon and nowhere else.
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 pub struct BearerEdit(pub TextEdit);
 
 impl std::fmt::Debug for BearerEdit {
@@ -3013,6 +3408,45 @@ pub enum Call {
         /// Archive the original after creation.
         archive: bool,
     },
+    /// `providers.accounts.list {}` for the account
+    /// sheet's finish values (colours/default/duplicates).
+    AccountList,
+    /// `providers.accounts.login.start` (account sheet).
+    LoginStart {
+        /// Start parameters.
+        params: LoginParams,
+    },
+    /// `providers.accounts.login.get {id}` (1s poll /
+    /// lost retry pickup).
+    LoginGet {
+        /// Login id.
+        id: String,
+    },
+    /// `providers.accounts.login.input {id, code}`.
+    /// Debug-redacted: the code never prints.
+    LoginInput {
+        /// Login id.
+        id: String,
+        /// Pasted code (single use).
+        code: Box<BearerEdit>,
+    },
+    /// `providers.accounts.login.cancel {id}`.
+    LoginCancel {
+        /// Login id.
+        id: String,
+    },
+    /// `providers.accounts.login.finish {id, name,
+    /// color, make_default}` saving a new account.
+    LoginFinish {
+        /// Login id.
+        id: String,
+        /// Account name to save.
+        name: String,
+        /// Account colour key, when assigned.
+        color: Option<String>,
+        /// Become the kind's default account.
+        make_default: bool,
+    },
     /// `github.pr.detail {project_id, number, repo?}` —
     /// one pull-follow poller read (v1 `prCall`).
     PullDetail {
@@ -3173,6 +3607,42 @@ impl Call {
                 ("queue.remove", json!({ "thread_id": thread_id, "id": id }))
             }
             Self::Migrate { .. } => ("threads.create", self.migrate_create_params()),
+            Self::AccountList => ("providers.accounts.list", json!({})),
+            Self::LoginStart { params } => {
+                let mut body = json!({ "kind": params.kind, "mode": params.mode });
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(instance) = &params.instance {
+                        obj.insert("instance".into(), json!(instance));
+                    }
+                    if let Some(directory) = &params.directory {
+                        obj.insert("directory".into(), json!(directory));
+                    }
+                    if params.named {
+                        obj.insert("named".into(), json!(true));
+                    }
+                }
+                ("providers.accounts.login.start", body)
+            }
+            Self::LoginGet { id } => ("providers.accounts.login.get", json!({ "id": id })),
+            Self::LoginInput { id, code } => (
+                "providers.accounts.login.input",
+                json!({ "id": id, "code": code.0.text.trim() }),
+            ),
+            Self::LoginCancel { id } => ("providers.accounts.login.cancel", json!({ "id": id })),
+            Self::LoginFinish {
+                id,
+                name,
+                color,
+                make_default,
+            } => (
+                "providers.accounts.login.finish",
+                json!({
+                    "id": id,
+                    "name": name,
+                    "color": color,
+                    "make_default": make_default,
+                }),
+            ),
             Self::PullDetail { target } => {
                 let mut params = json!({
                     "project_id": target.project_id,
@@ -3434,6 +3904,17 @@ pub struct Features {
     pub queue_pause_supported: bool,
     /// Pull-follow poller (records + schedule).
     pub follow: crate::pull_follow::Follow,
+    /// Open account sheet, when one is up.
+    pub account_sheet: Option<AccountSheet>,
+    /// Pick-step name field (sheet).
+    pub account_name: TextEdit,
+    /// Pick-step advanced folder field (sheet).
+    pub account_folder: TextEdit,
+    /// Pasted-code field (sheet, single use).
+    pub account_code: TextEdit,
+    /// Browser page poll must open (v1 `openExternal` on
+    /// adopt; the settle path has no `Tx`).
+    pub open_url_pending: Option<String>,
     /// Queued calls for poll to drain.
     pub outbox: Vec<Call>,
 }
@@ -3489,6 +3970,11 @@ impl Default for Features {
             queued_editing: None,
             queue_pause_supported: false,
             follow: crate::pull_follow::Follow::default(),
+            account_sheet: None,
+            account_name: TextEdit::default(),
+            account_folder: TextEdit::default(),
+            account_code: TextEdit::default(),
+            open_url_pending: None,
             outbox: Vec::new(),
         }
     }
@@ -3825,6 +4311,484 @@ impl Features {
         self.untracked.clone()
     }
 
+    // ------------------------------------------------ account sheet
+
+    /// Opens the sheet. With an instance (or the agent's
+    /// own login) it signs in at once, v1 direct items;
+    /// without one it picks agent + name first. Accounts
+    /// are read either way for the finish values.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn open_account_sheet(
+        &mut self,
+        kind: Option<String>,
+        instance: Option<String>,
+        own_login: bool,
+        target_name: Option<String>,
+    ) {
+        self.account_name = TextEdit::default();
+        self.account_folder = TextEdit::default();
+        self.account_code = TextEdit::default();
+        let mut sheet = AccountSheet::new(kind, instance, own_login);
+        sheet.target_name = target_name;
+        let direct = sheet.direct();
+        self.account_sheet = Some(sheet);
+        self.outbox.push(Call::AccountList);
+        if direct {
+            self.start_sheet_login(None);
+        }
+    }
+
+    /// Pick-step Continue: name + folder ride the start
+    /// (Antigravity always makes a named account, v1).
+    pub fn account_sheet_go(&mut self) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        let Some(kind) = sheet.kind.clone() else {
+            return;
+        };
+        if kind != "antigravity" {
+            sheet.name_value = self.account_name.text.trim().to_owned();
+        }
+        self.start_sheet_login(None);
+    }
+
+    /// Starts (or restarts in `mode`) the sheet's sign-in.
+    /// One attempt at a time (v1 `startingRef`).
+    fn start_sheet_login(&mut self, mode: Option<&str>) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        if sheet.starting {
+            return;
+        }
+        let Some(kind) = sheet.kind.clone() else {
+            return;
+        };
+        let params = LoginParams {
+            mode: mode
+                .map(str::to_owned)
+                .unwrap_or_else(|| initial_login_mode(&kind).to_owned()),
+            instance: if sheet.own_login {
+                Some("default".to_owned())
+            } else {
+                sheet.instance.clone()
+            },
+            directory: if sheet.reauth() || sheet.own() {
+                None
+            } else {
+                let folder = self.account_folder.text.trim().to_owned();
+                (!folder.is_empty()).then_some(folder)
+            },
+            named: kind == "antigravity" && !sheet.reauth() && !sheet.own(),
+            kind,
+        };
+        sheet.params = Some(params.clone());
+        sheet.starting = true;
+        sheet.failure = None;
+        sheet.finish_error = None;
+        sheet.other_email = None;
+        sheet.lost = None;
+        sheet.done_title = None;
+        sheet.handled_id = None;
+        sheet.kept = false;
+        if sheet.code_state != "wrong" {
+            sheet.code_state = "idle";
+        }
+        self.outbox.push(Call::LoginStart { params });
+    }
+
+    /// Restart in another mode (paste/device/terminal):
+    /// cancel the current attempt, start the new one; the
+    /// replaced cancel stays silent (v1 `restart`).
+    pub fn account_sheet_restart(&mut self, mode: &str) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        sheet.replaced_id = sheet.login.as_ref().map(|login| login.id.clone());
+        if let Some(login) = &sheet.login {
+            let id = login.id.clone();
+            self.outbox.push(Call::LoginCancel { id });
+        }
+        if let Some(sheet) = &mut self.account_sheet {
+            sheet.submitted = None;
+            sheet.code_state = "idle";
+            sheet.login = None;
+        }
+        self.account_code = TextEdit::default();
+        self.start_sheet_login(Some(mode));
+    }
+
+    /// Try again (v1 `retry`): a lost sign-in is picked
+    /// up first if the machine still has it, else the
+    /// same parameters start over.
+    pub fn account_sheet_retry(&mut self) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        sheet.failure = None;
+        if sheet.finish_error.take().is_some() {
+            // Saving failed after sign-in: retry the save,
+            // not the whole sign-in (handled was cleared).
+            self.settle_signed_in();
+            return;
+        }
+        if sheet.lost.is_some()
+            && let Some(login) = &sheet.login
+        {
+            let id = login.id.clone();
+            sheet.retry_pickup = true;
+            self.outbox.push(Call::LoginGet { id });
+            return;
+        }
+        if sheet.login.is_none() {
+            self.start_sheet_login(None);
+            return;
+        }
+        let mode = sheet
+            .params
+            .as_ref()
+            .map(|params| params.mode.clone())
+            .unwrap_or_else(|| "browser".to_owned());
+        self.account_sheet_restart(&mode);
+    }
+
+    /// Sends the pasted code (v1 `submitCode`).
+    pub fn account_sheet_submit_code(&mut self) {
+        let code = self.account_code.text.trim().to_owned();
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        let Some(login) = &sheet.login else {
+            return;
+        };
+        if code.is_empty() || sheet.code_state == "sending" {
+            return;
+        }
+        let id = login.id.clone();
+        sheet.submitted = Some("sent");
+        sheet.code_state = "sending";
+        self.outbox.push(Call::LoginInput {
+            id,
+            code: Box::new(BearerEdit(TextEdit::new(&code))),
+        });
+    }
+
+    /// Keep a re-sign-in that landed on someone else
+    /// (v1 `keep`): name/colour stay, never default.
+    pub fn account_sheet_keep(&mut self) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        let Some(login) = sheet.login.clone() else {
+            return;
+        };
+        sheet.other_email = None;
+        let target = sheet
+            .accounts
+            .iter()
+            .find(|account| account.kind == login.kind && account.instance == sheet.instance)
+            .cloned();
+        let name = target
+            .as_ref()
+            .map(|account| account.name.clone())
+            .filter(|name| !name.is_empty())
+            .or_else(|| sheet.target_name.clone())
+            .unwrap_or_else(|| account_display_name(sheet.instance.as_deref(), None));
+        let color = target.and_then(|account| account.color);
+        sheet.kept = true;
+        sheet.finish_busy = true;
+        self.outbox.push(Call::LoginFinish {
+            id: login.id,
+            name,
+            color,
+            make_default: false,
+        });
+    }
+
+    /// Closes the sheet (v1 `abandon`): a running sign-in
+    /// cancels, a finished unsaved one saves (signing in
+    /// counted as consent), a settled own/reauth login
+    /// needs no cancel unless it ended on someone else
+    /// or a duplicate (the daemon holds the old identity
+    /// until told).
+    pub fn close_account_sheet(&mut self) {
+        let Some(sheet) = self.account_sheet.take() else {
+            return;
+        };
+        let own = sheet.own();
+        let Some(login) = sheet.login.clone() else {
+            return;
+        };
+        if sheet.kept || sheet.done_title.is_some() {
+            return;
+        }
+        let already_saved = own || login.instance.is_some();
+        if login.phase == "signed_in"
+            && !already_saved
+            && login.duplicate_of.is_none()
+            && sheet.other_email.is_none()
+            && sheet.handled_id.as_deref() != Some(login.id.as_str())
+        {
+            // Save on close; the settle refreshes limits
+            // even with the sheet gone.
+            let (name, color, make_default) = self.finish_values(&sheet, &login);
+            self.outbox.push(Call::LoginFinish {
+                id: login.id,
+                name,
+                color,
+                make_default,
+            });
+            return;
+        }
+        let settled = login.phase == "signed_in"
+            && login.instance.is_some()
+            && login.previous_email.is_none()
+            && login.duplicate_of.is_none()
+            && sheet.other_email.is_none();
+        if login.phase != "canceled" && !settled {
+            self.outbox.push(Call::LoginCancel { id: login.id });
+        }
+    }
+
+    /// Finish values for a new account (v1
+    /// `finishValues` + `successDefaults`): typed name,
+    /// else email, else suggested; suggested colour when
+    /// free, else next free; first usable account of the
+    /// kind becomes default.
+    fn finish_values(
+        &self,
+        sheet: &AccountSheet,
+        login: &AccountLogin,
+    ) -> (String, Option<String>, bool) {
+        let used: Vec<Option<String>> = sheet
+            .accounts
+            .iter()
+            .filter(|account| account.kind == login.kind)
+            .map(|account| account.color.clone())
+            .collect();
+        let suggested = login.suggested_color.as_deref();
+        let color = if is_account_color(suggested)
+            && !used.iter().any(|entry| entry.as_deref() == suggested)
+        {
+            suggested.unwrap_or_default().to_owned()
+        } else {
+            next_free_color(&used).to_owned()
+        };
+        let name = if !sheet.name_value.trim().is_empty() {
+            sheet.name_value.trim().to_owned()
+        } else if let Some(email) = &login.email {
+            email.clone()
+        } else {
+            login
+                .suggested_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("New account")
+                .to_owned()
+        };
+        let make_default = !sheet
+            .accounts
+            .iter()
+            .any(|account| account.kind == login.kind && account.is_default);
+        (name, Some(color), make_default)
+    }
+
+    /// Adopts one login report (start/get/input settle or
+    /// the changed notification; v1 `adopt` + settle).
+    fn adopt_login(&mut self, next: AccountLogin) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        if !accept_login_update(sheet.login.as_ref(), &next) {
+            return;
+        }
+        // Canceled by nobody here: it failed, whatever
+        // the machine calls it (v1 words only).
+        if next.phase == "canceled" && sheet.replaced_id.as_deref() != Some(next.id.as_str()) {
+            sheet.failure = Some("The sign-in stopped before it finished. Try again.".to_owned());
+        }
+        if sheet.replaced_id.as_deref() != Some(next.id.as_str()) && next.is_live() {
+            sheet.replaced_id = None;
+            sheet.failure = None;
+        }
+        sheet.lost = None;
+        sheet.silent_since = None;
+        // The browser opens on this machine (poll drains).
+        if next.mode == "browser"
+            && next.phase != "failed"
+            && let Some(url) = &next.url
+            && sheet.opened_id.as_deref() != Some(next.id.as_str())
+        {
+            sheet.opened_id = Some(next.id.clone());
+            self.open_url_pending = Some(url.clone());
+        }
+        if matches!(next.phase.as_str(), "verifying" | "signed_in") && sheet.code_state == "unsent"
+        {
+            sheet.code_state = "idle";
+        }
+        // Wrong-code reading (v1): a failed paste attempt
+        // that reached the daemon, or an error report
+        // outside verifying/failed, means the code was
+        // refused; each refusal clears the field and a
+        // failed attempt restarts in the same mode.
+        let mut restart = false;
+        if next.mode == "paste" && sheet.submitted.is_some() {
+            if next.phase == "signed_in" {
+                sheet.submitted = None;
+            } else if (next.phase == "failed" && sheet.submitted == Some("sent"))
+                || (next.error.is_some() && next.phase != "verifying" && next.phase != "failed")
+            {
+                sheet.submitted = None;
+                sheet.code_state = "wrong";
+                sheet.wrong_codes += 1;
+                self.account_code = TextEdit::default();
+                restart = next.phase == "failed";
+            }
+        }
+        let signed_in = next.phase == "signed_in";
+        sheet.login = Some(next);
+        if restart {
+            let mode = self
+                .account_sheet
+                .as_ref()
+                .and_then(|sheet| sheet.params.as_ref().map(|params| params.mode.clone()))
+                .unwrap_or_else(|| "paste".to_owned());
+            // The refused attempt is replaced silently.
+            if let Some(sheet) = &mut self.account_sheet {
+                sheet.replaced_id = sheet.login.as_ref().map(|login| login.id.clone());
+                sheet.login = None;
+            }
+            self.start_sheet_login(Some(&mode));
+            return;
+        }
+        if signed_in {
+            self.settle_signed_in();
+        }
+    }
+
+    /// A signed-in login settles once (v1 effect): ask
+    /// about someone else, report a duplicate, save a
+    /// new account, or finish an own/reauth login.
+    fn settle_signed_in(&mut self) {
+        let Some(sheet) = self.account_sheet.clone() else {
+            return;
+        };
+        let Some(login) = sheet.login.clone() else {
+            return;
+        };
+        if sheet.handled_id.as_deref() == Some(login.id.as_str()) {
+            return;
+        }
+        // Someone else: ask before saving it as this
+        // account (duplicate-of-new still reports itself).
+        let other = match (&login.previous_email, &login.email) {
+            (Some(previous), Some(email)) if !previous.eq_ignore_ascii_case(email) => {
+                Some(email.clone())
+            }
+            _ => None,
+        };
+        if let Some(sheet) = &mut self.account_sheet {
+            sheet.handled_id = Some(login.id.clone());
+        }
+        if let Some(other) = other
+            && !(login.duplicate_of.is_some() && !sheet.reauth())
+        {
+            if let Some(sheet) = &mut self.account_sheet {
+                sheet.other_email = Some(other);
+            }
+            return;
+        }
+        if login.duplicate_of.is_some() && !sheet.reauth() {
+            return; // duplicate step paints; Done closes
+        }
+        let already_saved = sheet.own() || login.instance.is_some();
+        if already_saved {
+            self.finish_sheet_done(&login);
+            return;
+        }
+        let (name, color, make_default) = self.finish_values(&sheet, &login);
+        if let Some(sheet) = &mut self.account_sheet {
+            sheet.kept = true;
+            sheet.finish_busy = true;
+        }
+        self.outbox.push(Call::LoginFinish {
+            id: login.id.clone(),
+            name,
+            color,
+            make_default,
+        });
+    }
+
+    /// Success summary + limits re-read (v1 `reread`).
+    fn finish_sheet_done(&mut self, login: &AccountLogin) {
+        let title = match &login.email {
+            Some(email) => format!("Signed in as {email}"),
+            None => format!("{} is signed in", provider_name(&login.kind)),
+        };
+        if let Some(sheet) = &mut self.account_sheet {
+            sheet.done_title = Some(title);
+            sheet.finish_busy = false;
+            sheet.kept = true;
+        }
+        self.limits_loading = true;
+        self.limits_requested = true;
+        let call = self.limits_call(true);
+        self.outbox.push(call);
+    }
+
+    /// Changed notification (`providers.accounts.login.
+    /// changed`, params are a full AccountLogin).
+    pub fn account_login_changed(&mut self, value: &Value) {
+        let Some(next) = parse_login(value) else {
+            return;
+        };
+        let mine = self
+            .account_sheet
+            .as_ref()
+            .and_then(|sheet| sheet.login.as_ref().map(|login| login.id.clone()));
+        if mine.as_deref() == Some(next.id.as_str()) {
+            self.adopt_login(next);
+        }
+    }
+
+    /// 1s poll while a sign-in is live (v1 interval):
+    /// one question at a time; 10s of silence is lost.
+    /// Returns true while the sheet needs the poll clock.
+    pub fn tick_account_sheet(&mut self, now: f64) -> bool {
+        let Some(sheet) = &mut self.account_sheet else {
+            return false;
+        };
+        let live = sheet.login.as_ref().is_some_and(|login| login.is_live())
+            && sheet.lost.is_none()
+            && sheet.done_title.is_none();
+        if !live {
+            return sheet.starting || sheet.finish_busy;
+        }
+        if let Some(sent_at) = sheet.poll_sent_at {
+            if now - sent_at >= 10.0 {
+                sheet.lost = Some("offline");
+                sheet.poll_sent_at = None;
+            }
+            return true;
+        }
+        if now >= sheet.poll_due {
+            sheet.poll_due = now + 1.0;
+            sheet.poll_sent_at = Some(now);
+            let id = sheet
+                .login
+                .as_ref()
+                .map(|login| login.id.clone())
+                .unwrap_or_default();
+            self.outbox.push(Call::LoginGet { id });
+        }
+        true
+    }
+
     /// Folds one settled call. Errors land named on their
     /// surface; a dismissed aside's late answer is dropped.
     /// Returns an announcement when one should paint
@@ -4142,6 +5106,199 @@ impl Features {
             (Call::Migrate { .. }, Err(reason)) => {
                 self.migrate_busy = None;
                 self.migrate_error = Some(format!("Couldn't migrate the thread. {reason}"));
+                None
+            }
+            (Call::AccountList, Ok(value)) => {
+                // Finish values read the machine's accounts;
+                // a failure leaves them unknown, never faked.
+                let rows = value
+                    .get("accounts")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let accounts: Vec<LimitAccount> = rows
+                    .iter()
+                    .filter_map(|row| {
+                        Some(LimitAccount {
+                            key: opt_str(row, "key"),
+                            kind: row
+                                .pointer("/provider/kind")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)?,
+                            instance: row
+                                .pointer("/provider/instance")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            name: opt_str(row, "name").unwrap_or_default(),
+                            plan: row
+                                .pointer("/identity/plan")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            color: opt_str(row, "color"),
+                            email: row
+                                .pointer("/identity/email")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            is_default: row
+                                .get("is_default")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect();
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.accounts = accounts;
+                }
+                None
+            }
+            (Call::AccountList, Err(_)) => None,
+            (Call::LoginStart { .. }, Ok(value)) => {
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.starting = false;
+                    sheet.lost = None;
+                }
+                match parse_login(&value) {
+                    Some(login) => self.adopt_login(login),
+                    None => {
+                        if let Some(sheet) = &mut self.account_sheet {
+                            sheet.failure = Some(
+                                "The daemon answered the sign-in in a shape this build cannot read."
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+                None
+            }
+            (Call::LoginStart { .. }, Err(reason)) => {
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.starting = false;
+                    sheet.failure = Some(reason);
+                }
+                None
+            }
+            (Call::LoginGet { id }, Ok(value)) => {
+                let pickup = self
+                    .account_sheet
+                    .as_ref()
+                    .is_some_and(|sheet| sheet.retry_pickup);
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.poll_sent_at = None;
+                    sheet.retry_pickup = false;
+                }
+                match parse_login(&value) {
+                    Some(login) if &login.id == id => {
+                        if pickup && !login.is_live() && login.phase != "signed_in" {
+                            // It ended while lost: start over.
+                            let mode = self
+                                .account_sheet
+                                .as_ref()
+                                .and_then(|sheet| sheet.params.as_ref().map(|p| p.mode.clone()))
+                                .unwrap_or_else(|| "browser".to_owned());
+                            if let Some(sheet) = &mut self.account_sheet {
+                                sheet.lost = None;
+                                sheet.login = Some(login);
+                            }
+                            self.account_sheet_restart(&mode);
+                        } else {
+                            self.adopt_login(login);
+                        }
+                    }
+                    _ => {}
+                }
+                None
+            }
+            (Call::LoginGet { .. }, Err(reason)) => {
+                // Answered error = the machine no longer
+                // knows it (ended); transport loss counts
+                // as silence toward the 10s offline line.
+                let answered = !reason.starts_with("connection lost")
+                    && !reason.starts_with("Not connected")
+                    && !reason.contains("daemon client stopped");
+                let mut restart = false;
+                if let Some(sheet) = &mut self.account_sheet {
+                    let pickup = sheet.retry_pickup;
+                    sheet.retry_pickup = false;
+                    sheet.poll_sent_at = None;
+                    if pickup {
+                        restart = true;
+                        sheet.lost = None;
+                    } else if answered {
+                        sheet.lost = Some("ended");
+                    } else if sheet.silent_since.is_none() {
+                        sheet.silent_since = Some(sheet.poll_due);
+                    }
+                }
+                if restart {
+                    let mode = self
+                        .account_sheet
+                        .as_ref()
+                        .and_then(|sheet| sheet.params.as_ref().map(|p| p.mode.clone()))
+                        .unwrap_or_else(|| "browser".to_owned());
+                    self.account_sheet_restart(&mode);
+                }
+                None
+            }
+            (Call::LoginInput { .. }, Ok(value)) => {
+                if let Some(sheet) = &mut self.account_sheet
+                    && sheet.code_state == "sending"
+                {
+                    sheet.code_state = "idle";
+                }
+                if let Some(login) = parse_login(&value) {
+                    self.adopt_login(login);
+                }
+                None
+            }
+            (Call::LoginInput { id, .. }, Err(reason)) => {
+                // Only the sign-in itself says a code is
+                // wrong; a failed call keeps the code.
+                let answered = !reason.starts_with("connection lost")
+                    && !reason.starts_with("Not connected")
+                    && !reason.contains("daemon client stopped");
+                if let Some(sheet) = &mut self.account_sheet {
+                    if answered {
+                        sheet.submitted = None;
+                    } else {
+                        sheet.submitted = Some("unsure");
+                    }
+                    sheet.code_state = "unsent";
+                }
+                if answered {
+                    // See whether the sign-in is still there.
+                    self.outbox.push(Call::LoginGet { id: id.clone() });
+                }
+                None
+            }
+            (Call::LoginCancel { .. }, _) => None,
+            (Call::LoginFinish { .. }, Ok(value)) => {
+                // Saved: summary from the login we held,
+                // limits re-read (also when sheet closed).
+                let login = self
+                    .account_sheet
+                    .as_ref()
+                    .and_then(|sheet| sheet.login.clone())
+                    .or_else(|| parse_login(&value));
+                match login {
+                    Some(login) if self.account_sheet.is_some() => {
+                        self.finish_sheet_done(&login);
+                    }
+                    _ => {
+                        self.limits_loading = true;
+                        self.limits_requested = true;
+                        let call = self.limits_call(true);
+                        self.outbox.push(call);
+                    }
+                }
+                None
+            }
+            (Call::LoginFinish { .. }, Err(reason)) => {
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.finish_busy = false;
+                    sheet.kept = false;
+                    sheet.handled_id = None;
+                    sheet.finish_error = Some(reason);
+                }
                 None
             }
             (Call::PullDetail { target }, result) => {
@@ -4855,5 +6012,229 @@ mod tests {
             Some(Call::Limits { untracked, .. }) if untracked == &["pi".to_owned()]
         ));
         assert!(f.toggle_tracked("pi").is_empty());
+    }
+
+    #[test]
+    fn account_sheet_pick_start_browser_finish() {
+        let mut f = Features::default();
+        f.open_account_sheet(None, None, false, None);
+        assert!(matches!(f.outbox.last(), Some(Call::AccountList)));
+        if let Some(sheet) = &mut f.account_sheet {
+            sheet.kind = Some("claude-code".into());
+            sheet.accounts = vec![LimitAccount {
+                key: None,
+                kind: "claude-code".into(),
+                instance: Some("work".into()),
+                name: "Work".into(),
+                plan: None,
+                color: Some("blue".into()),
+                email: None,
+                is_default: true,
+            }];
+        }
+        f.account_name = TextEdit::new("Home");
+        f.account_sheet_go();
+        let start = f.outbox.pop().expect("start queued");
+        let (method, params) = start.rpc();
+        assert_eq!(method, "providers.accounts.login.start");
+        assert_eq!(params["kind"], "claude-code");
+        assert_eq!(params["mode"], "browser");
+        assert!(params.get("instance").is_none(), "new account: {params}");
+        // Waiting with a page: browser opens once.
+        f.apply(
+            &start,
+            Ok(
+                json!({ "id": "l1", "kind": "claude-code", "mode": "browser",
+                       "phase": "waiting", "url": "https://www.claude.com/auth",
+                       "expires_at": "2026-12-24T00:00:00Z" }),
+            ),
+            &NotifyPrefs::default(),
+        );
+        assert_eq!(
+            f.open_url_pending.as_deref(),
+            Some("https://www.claude.com/auth")
+        );
+        assert_eq!(
+            login_host(Some("https://www.claude.com/auth")).as_deref(),
+            Some("claude.com")
+        );
+        // Poll tick queues one get; signed_in saves with
+        // typed name + next free colour, not default.
+        f.open_url_pending = None;
+        assert!(f.tick_account_sheet(10.0));
+        assert!(matches!(f.outbox.last(), Some(Call::LoginGet { id }) if id == "l1"));
+        f.account_login_changed(&json!({
+            "id": "l1", "kind": "claude-code", "mode": "browser",
+            "phase": "signed_in", "identity": { "email": "a@example.com" },
+            "suggested_name": "A", "suggested_color": "blue",
+            "expires_at": "2026-12-24T00:00:00Z" }));
+        let finish = f.outbox.pop().expect("finish queued");
+        let (method, params) = finish.rpc();
+        assert_eq!(method, "providers.accounts.login.finish");
+        assert_eq!(params["name"], "Home");
+        assert_eq!(params["color"], "green", "blue taken, cycles next free");
+        assert_eq!(params["make_default"], false);
+        f.apply(
+            &finish,
+            Ok(json!({ "kind": "claude-code", "instance": "home" })),
+            &NotifyPrefs::default(),
+        );
+        let sheet = f.account_sheet.as_ref().expect("sheet stays for summary");
+        assert_eq!(
+            sheet.done_title.as_deref(),
+            Some("Signed in as a@example.com")
+        );
+        assert!(matches!(
+            f.outbox.last(),
+            Some(Call::Limits { refresh: true, .. })
+        ));
+        f.close_account_sheet();
+        assert!(f.account_sheet.is_none());
+    }
+
+    #[test]
+    fn account_sheet_paste_wrong_code_and_lost() {
+        let mut f = Features::default();
+        f.open_account_sheet(Some("claude-code".into()), Some("work".into()), false, None);
+        let start = f.outbox.pop().expect("direct start");
+        assert_eq!(start.rpc().1["instance"], "work");
+        f.apply(
+            &start,
+            Ok(
+                json!({ "id": "l2", "kind": "claude-code", "instance": "work",
+                       "mode": "browser", "phase": "waiting",
+                       "url": "https://claude.com/auth",
+                       "expires_at": "2026-12-24T00:00:00Z" }),
+            ),
+            &NotifyPrefs::default(),
+        );
+        // Paste instead: cancel + restart in paste mode.
+        f.account_sheet_restart("paste");
+        assert!(
+            f.outbox
+                .iter()
+                .any(|c| matches!(c, Call::LoginCancel { id } if id == "l2"))
+        );
+        let start = f.outbox.pop().expect("paste start");
+        assert_eq!(start.rpc().1["mode"], "paste");
+        f.apply(
+            &start,
+            Ok(
+                json!({ "id": "l3", "kind": "claude-code", "instance": "work",
+                       "mode": "paste", "phase": "waiting",
+                       "url": "https://claude.com/auth",
+                       "expires_at": "2026-12-24T00:00:00Z" }),
+            ),
+            &NotifyPrefs::default(),
+        );
+        f.account_code = TextEdit::new("  wrong-code  ");
+        f.account_sheet_submit_code();
+        let input = f.outbox.pop().expect("input queued");
+        assert_eq!(input.rpc().1["code"], "wrong-code");
+        assert!(
+            !format!("{input:?}").contains("wrong-code"),
+            "code redacted"
+        );
+        // Failed after a sent code = wrong code: field
+        // clears, attempt restarts in paste mode.
+        f.apply(
+            &input,
+            Ok(
+                json!({ "id": "l3", "kind": "claude-code", "instance": "work",
+                       "mode": "paste", "phase": "failed", "error": "bad code",
+                       "expires_at": "2026-12-24T00:00:00Z" }),
+            ),
+            &NotifyPrefs::default(),
+        );
+        let sheet = f.account_sheet.as_ref().expect("sheet");
+        assert_eq!(sheet.code_state, "wrong");
+        assert_eq!(sheet.wrong_codes, 1);
+        assert_eq!(f.account_code.text, "");
+        let restart = f.outbox.pop().expect("restart queued");
+        assert_eq!(restart.rpc().1["mode"], "paste");
+        f.apply(
+            &restart,
+            Ok(
+                json!({ "id": "l4", "kind": "claude-code", "instance": "work",
+                       "mode": "paste", "phase": "waiting",
+                       "expires_at": "2026-12-24T00:00:00Z" }),
+            ),
+            &NotifyPrefs::default(),
+        );
+        // Answered poll error = ended; retry picks up,
+        // still gone = restart.
+        assert!(f.tick_account_sheet(20.0));
+        let get = f.outbox.pop().expect("poll get");
+        f.apply(&get, Err("unknown login".into()), &NotifyPrefs::default());
+        assert_eq!(f.account_sheet.as_ref().expect("sheet").lost, Some("ended"));
+        f.account_sheet_retry();
+        let pickup = f.outbox.pop().expect("pickup get");
+        assert!(matches!(pickup, Call::LoginGet { .. }));
+        f.apply(
+            &pickup,
+            Err("unknown login".into()),
+            &NotifyPrefs::default(),
+        );
+        assert!(
+            f.outbox
+                .iter()
+                .any(|c| matches!(c, Call::LoginCancel { .. }))
+        );
+        assert!(matches!(f.outbox.last(), Some(Call::LoginStart { .. })));
+        // Provider marks helpers.
+        assert!(has_sign_in("cursor") && !has_sign_in("omp"));
+        assert_eq!(initial_login_mode("antigravity"), "terminal");
+        assert_eq!(initial_login_mode("codex"), "browser");
+        assert_eq!(account_color_rgb(Some("blue"), false), Some(0x0001_69CC));
+        assert_eq!(account_color_rgb(Some("red"), false), None);
+        assert_eq!(next_free_color(&[Some("blue".into())]), "green");
+        assert_eq!(account_display_name(Some("default"), None), "CLI account");
+        assert!(is_name_valid("Work") && !is_name_valid("  "));
+    }
+
+    #[test]
+    fn account_sheet_close_cancels_and_saves() {
+        // Running sign-in cancels on close.
+        let mut f = Features::default();
+        f.open_account_sheet(Some("codex".into()), Some("default".into()), false, None);
+        let start = f.outbox.pop().expect("start");
+        assert_eq!(start.rpc().1["mode"], "browser");
+        f.apply(
+            &start,
+            Ok(json!({ "id": "l5", "kind": "codex", "instance": "default",
+                       "mode": "browser", "phase": "waiting",
+                       "expires_at": "2026-12-24T00:00:00Z" })),
+            &NotifyPrefs::default(),
+        );
+        f.close_account_sheet();
+        assert!(matches!(f.outbox.last(), Some(Call::LoginCancel { id }) if id == "l5"));
+        // Canceled by nobody = failure words, not idle.
+        let mut f = Features::default();
+        f.open_account_sheet(Some("cursor".into()), None, false, None);
+        f.account_sheet_go();
+        let start = f.outbox.pop().expect("start");
+        f.apply(
+            &start,
+            Ok(json!({ "id": "l6", "kind": "cursor", "mode": "browser",
+                       "phase": "canceled",
+                       "expires_at": "2026-12-24T00:00:00Z" })),
+            &NotifyPrefs::default(),
+        );
+        assert_eq!(
+            f.account_sheet.as_ref().expect("sheet").failure.as_deref(),
+            Some("The sign-in stopped before it finished. Try again.")
+        );
+        // Stale poll never pulls signed_in back.
+        let signed = parse_login(&json!({ "id": "l6", "kind": "cursor",
+            "mode": "browser", "phase": "signed_in",
+            "expires_at": "2026-12-24T00:00:00Z" }))
+        .expect("login");
+        let waiting = parse_login(&json!({ "id": "l6", "kind": "cursor",
+            "mode": "browser", "phase": "waiting",
+            "expires_at": "2026-12-24T00:00:00Z" }))
+        .expect("login");
+        assert!(!accept_login_update(Some(&signed), &waiting));
+        assert_eq!(login_step(Some(&signed)), Some("success"));
+        assert_eq!(login_step(None), Some("pick"));
     }
 }
