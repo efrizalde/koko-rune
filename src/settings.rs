@@ -2148,6 +2148,22 @@ pub struct Settings {
     pub wrap_lines: bool,
     // Appearance
     pub theme: usize, // 0 Light, 1 Dark, 2 System
+    /// Color themes (v1 theme studio): per-variant active
+    /// ids, persisted in `theme-studio.json` live only.
+    pub theme_studio: crate::theme::ThemeState,
+    /// Appearance sub-page (v1 APPEARANCE_PAGES): 0 All,
+    /// 1 Theme (opens here), 2 Background, 3 Interface,
+    /// 4 Workspace.
+    pub appearance_page: usize,
+    /// Color-theme picker filter: 0 All, 1 Koko, 2 Editor,
+    /// 3 Minimal, 4 Custom.
+    pub theme_category: usize,
+    /// Picker variant being edited; `None` follows the
+    /// current mode (v1 target state syncs to the variant).
+    pub theme_target: Option<crate::theme::Variant>,
+    /// Window-material variant being edited; `None` follows
+    /// the current mode.
+    pub window_variant: Option<crate::theme::Variant>,
     pub icon_pack: usize,
     pub mask_sensitive: bool,
     pub typeset_math: bool,
@@ -2345,6 +2361,11 @@ impl Default for Settings {
             ask_before_close: true,
             wrap_lines: true,
             theme: 0,
+            theme_studio: crate::theme::ThemeState::default(),
+            appearance_page: 1,
+            theme_category: 0,
+            theme_target: None,
+            window_variant: None,
             icon_pack: 0,
             mask_sensitive: false,
             typeset_math: true,
@@ -4100,11 +4121,7 @@ const PERMISSION_HINTS: [&str; 4] = [
 /// 235,234,228 light, 32,32,32 dark), not the white popover
 /// card (`t.card` is 32,32,31).
 fn card_fill(t: Tokens) -> Color {
-    if t.dark {
-        hue(0x0020_2020)
-    } else {
-        hue(0x00EB_EAE4)
-    }
+    t.settings_card
 }
 
 fn accent(t: Tokens) -> Color {
@@ -4895,7 +4912,306 @@ fn segmented(
     track
 }
 
+/// Appearance sub-pages (v1 `APPEARANCE_PAGES` segmented
+/// under the heading; Theme opens first).
+fn appearance_pages(s: &State, t: Tokens) -> El {
+    const PAGES: [&str; 5] = ["All", "Theme", "Background", "Interface", "Workspace"];
+    let mut track = row()
+        .key("appearance-page")
+        .h(28.0)
+        .items_center()
+        .padding(2.0)
+        .gap(2.0)
+        .radius(9.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.05 }));
+    for (i, name) in PAGES.iter().enumerate() {
+        let on = i == s.settings.appearance_page;
+        track = track.child(
+            row()
+                .key(format!("appearance-page-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .a11y_selected(on)
+                .h(24.0)
+                .grow(1.0)
+                .center()
+                .radius(7.0)
+                .fill(if on {
+                    accent(t).alpha(if t.dark { 0.18 } else { 0.12 })
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.04))
+                .on_press(move |s: &mut State| s.settings.appearance_page = i)
+                .child(label(
+                    name,
+                    13.0,
+                    500.0,
+                    if on { accent_fg(t) } else { t.dim(0.68) },
+                )),
+        );
+    }
+    track
+}
+
+/// Color theme picker (v1 `ThemePicker`): category filter,
+/// Dark/Light target, active bar, preset grid with swatch
+/// previews. Customize/Edit, import/create, and copy-code
+/// wait for the studio sheet slice — no dead buttons.
+fn theme_picker(s: &State, t: Tokens) -> El {
+    use crate::theme::{Category, Variant};
+    let st = &s.settings;
+    let target = st.theme_target.unwrap_or(if t.dark {
+        Variant::Dark
+    } else {
+        Variant::Light
+    });
+    let all = crate::theme::list(target);
+    let active = st.theme_studio.active(target);
+    let categories: [(&str, Option<Category>); 5] = [
+        ("All", None),
+        ("Koko", Some(Category::Signature)),
+        ("Editor", Some(Category::Editor)),
+        ("Minimal", Some(Category::Minimal)),
+        ("Custom", Some(Category::Custom)),
+    ];
+    let mut pills = row().gap(6.0).items_center();
+    for (i, (name, cat)) in categories.iter().enumerate() {
+        let count = match cat {
+            None => all.len(),
+            Some(cat) => all.iter().filter(|d| d.category == *cat).count(),
+        };
+        let on = i == st.theme_category;
+        pills = pills.child(
+            row()
+                .key(format!("theme-category-{}", name.to_lowercase()))
+                .role("button")
+                .label(format!("{name} ({count})"))
+                .a11y_selected(on)
+                .h(26.0)
+                .items_center()
+                .px(10.0)
+                .radius(999.0)
+                .fill(if on { t.wash(0.08) } else { t.wash(0.05) })
+                .border(
+                    1.0,
+                    if on {
+                        accent(t).alpha(0.4)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .hover(t.wash(0.08))
+                .on_press(move |s: &mut State| s.settings.theme_category = i)
+                .child(label(
+                    &format!("{name} ({count})"),
+                    12.0,
+                    if on { 600.0 } else { 500.0 },
+                    if on { accent_fg(t) } else { t.dim(0.68) },
+                )),
+        );
+    }
+    let filter = categories[st.theme_category.min(4)].1;
+    let filtered: Vec<&crate::theme::Def> = all
+        .iter()
+        .copied()
+        .filter(|d| filter.is_none_or(|cat| d.category == cat))
+        .collect();
+    let dot = |rgb: u32, size: f32| el().size(size, size).radius(size / 2.0).fill(hue(rgb));
+    let active_bar = row()
+        .h(36.0)
+        .items_center()
+        .gap(8.0)
+        .pl(12.0)
+        .pr(8.0)
+        .radius(9.0)
+        .fill(t.wash(0.03))
+        .border(1.0, t.border_light())
+        .child(
+            row()
+                .gap(4.0)
+                .items_center()
+                .child(dot(active.surface, 9.0).border(1.0, t.wash(0.24)))
+                .child(dot(active.accent, 9.0))
+                .child(dot(active.skill, 9.0)),
+        )
+        .child(label(active.name, 12.0, 600.0, t.text))
+        .child(label(
+            if active.description.is_empty() {
+                "Built-in preset"
+            } else {
+                active.description
+            },
+            12.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    let card = |def: &'static crate::theme::Def| {
+        let selected = def.id == active.id;
+        let sidebar = crate::theme::mix(
+            def.surface,
+            if def.variant.is_dark() {
+                0xFF_FFFF
+            } else {
+                0x00_0000
+            },
+            0.06,
+        );
+        let bar =
+            |w: f32, h: f32, rgb: u32, a: f32| el().w(w).h(h).radius(2.0).fill(hue(rgb).alpha(a));
+        let preview = row()
+            .h(44.0)
+            .radius(6.0)
+            .clip_rounded(6.0)
+            .fill(hue(def.surface))
+            .border(1.0, hue(crate::theme::mix(def.surface, def.ink, 0.16)))
+            .child(
+                col()
+                    .w(57.0)
+                    .padding(6.0)
+                    .gap(4.0)
+                    .fill(hue(sidebar))
+                    .child(bar(32.0, 4.0, def.accent, 1.0))
+                    .child(bar(38.0, 3.0, def.ink, 0.35))
+                    .child(bar(27.0, 3.0, def.ink, 0.2)),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .padding(7.0)
+                    .gap(3.0)
+                    .child(bar(80.0, 4.0, def.ink, 0.85))
+                    .child(bar(106.0, 3.0, def.ink, 0.35))
+                    .child(el().grow(1.0))
+                    .child(
+                        row()
+                            .gap(4.0)
+                            .items_center()
+                            .child(dot(def.accent, 10.0))
+                            .child(dot(def.diff_added, 8.0))
+                            .child(dot(def.diff_removed, 8.0))
+                            .child(dot(def.skill, 8.0)),
+                    ),
+            );
+        let mut name_row = row().items_center().gap(6.0).child(
+            label(
+                def.name,
+                12.0,
+                if selected { 600.0 } else { 500.0 },
+                if selected { accent_fg(t) } else { t.text },
+            )
+            .grow(1.0),
+        );
+        if selected {
+            name_row = name_row.child(el().size(7.0, 7.0).radius(4.0).fill(accent(t)));
+        }
+        col()
+            .key(format!(
+                "theme-card-{}-{}",
+                if def.variant.is_dark() {
+                    "dark"
+                } else {
+                    "light"
+                },
+                def.id
+            ))
+            .role("button")
+            .label(format!(
+                "{} {} theme",
+                def.name,
+                if def.variant.is_dark() {
+                    "dark"
+                } else {
+                    "light"
+                }
+            ))
+            .a11y_selected(selected)
+            .grow(1.0)
+            .gap(6.0)
+            .padding(8.0)
+            .radius(10.0)
+            .fill(if selected {
+                accent(t).alpha(if t.dark { 0.06 } else { 0.04 })
+            } else {
+                t.wash(0.02)
+            })
+            .border(
+                if selected { 1.5 } else { 1.0 },
+                if selected { accent(t) } else { t.wash(0.10) },
+            )
+            .hover(t.wash(0.05))
+            .on_press(move |s: &mut State| {
+                s.settings.theme_studio.select(def.variant, def.id);
+            })
+            .child(preview)
+            .child(name_row)
+    };
+    let mut body = col()
+        .gap(12.0)
+        .pb(30.0)
+        .child(
+            row()
+                .items_center()
+                .gap(10.0)
+                .child(pills)
+                .child(el().grow(1.0))
+                .child(segmented(
+                    "theme-picker-variant",
+                    &["Dark", "Light"],
+                    usize::from(!target.is_dark()),
+                    t,
+                    |s, i| {
+                        s.settings.theme_target = Some(if i == 0 {
+                            crate::theme::Variant::Dark
+                        } else {
+                            crate::theme::Variant::Light
+                        });
+                    },
+                )),
+        )
+        .child(active_bar);
+    if filtered.is_empty() {
+        body = body.child(
+            label(
+                "No custom themes for this mode yet. Create one or import a theme file.",
+                13.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .py(12.0),
+        );
+    } else {
+        for chunk in filtered.chunks(3) {
+            let mut grid_row = row().gap(10.0);
+            for def in chunk {
+                grid_row = grid_row.child(card(def));
+            }
+            for _ in chunk.len()..3 {
+                grid_row = grid_row.child(el().grow(1.0));
+            }
+            body = body.child(grid_row);
+        }
+    }
+    if let Some(error) = &st.theme_studio.error {
+        body = body.child(label(
+            &format!("Couldn't save the theme choice. {error}"),
+            12.0,
+            400.0,
+            t.red,
+        ));
+    }
+    col()
+        .child(
+            label("Color theme", 14.0, 600.0, t.text)
+                .pl(2.0)
+                .pb(12.0)
+                .h(36.0),
+        )
+        .child(body)
+}
+
 fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
+    use crate::theme::Variant;
     let st = &s.settings;
     // Icon pack cards: Anime (default) / Kubai / downloadable.
     let packs: [(&str, &str); 3] = [
@@ -4942,78 +5258,89 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                 .child(label(note, 12.5, 400.0, t.dim(0.58))),
         );
     }
-    // Theme preview cards (v1 Appearance.tsx): 112 high,
-    // radius 10, pad 10; sidebar skeleton 28% with divider,
-    // content bars 48%/76%, composer box, bottom bar.
-    // Frame #f7f7f8/#202023, ink #27272a/#ededf0, System
-    // ink #929299 over a split frame (v1 diagonal gradient,
-    // approximated by strips under one skeleton).
+    // Theme preview cards (v1 Appearance.tsx at 8b581ff):
+    // 64 high, radius 10, painted from the resolved
+    // per-variant theme seeds; System is a hard light/dark
+    // split at ~28%.
+    let light_def = st.theme_studio.active(Variant::Light);
+    let dark_def = st.theme_studio.active(Variant::Dark);
     let preview = |i: usize| {
-        let frame = if i == 1 {
-            hue(0x0020_2023)
-        } else {
-            hue(0x00F7_F7F8)
-        };
-        let ink = match i {
-            1 => hue(0x00ED_EDF0),
-            2 => hue(0x0092_9299),
-            _ => hue(0x0027_272A),
-        };
-        let bar = |w: f32, a: f32| el().w(w).h(4.0).radius(2.0).fill(ink.alpha(a));
+        let def = if i == 1 { dark_def } else { light_def };
+        let sidebar = crate::theme::mix(
+            def.surface,
+            if def.variant.is_dark() {
+                0xFF_FFFF
+            } else {
+                0x00_0000
+            },
+            0.06,
+        );
+        let bar =
+            |w: f32, h: f32, rgb: u32, a: f32| el().w(w).h(h).radius(2.0).fill(hue(rgb).alpha(a));
+        let bar_ink = if i == 2 { dark_def.ink } else { def.ink };
         let mut card = row()
             .grow(1.0)
-            .h(112.0)
+            .h(64.0)
             .radius(10.0)
             .clip_rounded(10.0)
-            .fill(frame)
-            .padding(10.0);
+            .fill(hue(def.surface));
         if i == 2 {
-            // v1 diagonal gradient split, approximated with
-            // 4px strips under the skeleton (no gradient fill
-            // in Rune; a rotated slab pivots on its corner).
-            for strip in 0..28_u8 {
-                let y = f32::from(strip) * 4.0;
-                let x = 123.0 - 30.0 * (y / 112.0);
-                card = card.child(
-                    el().w(217.0 - x)
-                        .h(4.0)
-                        .fill(hue(0x0020_2023))
-                        .absolute(x, y),
-                );
-            }
+            // Hard split at 28.2% of the 217px card.
+            card = card.child(
+                el().w(217.0 - 61.0)
+                    .h(64.0)
+                    .fill(hue(dark_def.surface))
+                    .absolute(61.0, 0.0),
+            );
         }
         card.child(
             col()
-                .w(55.0)
-                .pt(15.0)
-                .pr(7.0)
-                .gap(9.0)
-                .child(bar(48.0, 0.25))
-                .child(bar(48.0, 0.25))
-                .child(bar(48.0, 0.25)),
+                .w(61.0)
+                .padding(8.0)
+                .gap(6.0)
+                .fill(if i == 2 {
+                    Color::TRANSPARENT
+                } else {
+                    hue(sidebar)
+                })
+                .child(bar(31.0, 4.0, def.accent, 1.0))
+                .child(bar(38.0, 3.0, def.ink, 0.3))
+                .child(bar(28.0, 3.0, def.ink, 0.2)),
         )
-        .child(el().w(1.0).fill(ink.alpha(0.25)))
         .child(
             col()
                 .grow(1.0)
-                .pt(17.0)
-                .pl(12.0)
-                .child(bar(62.0, 0.6).mb(7.0))
-                .child(bar(98.0, 0.25).mb(7.0))
+                .padding(8.0)
+                .pl(if i == 2 { 14.0 } else { 8.0 })
+                .gap(5.0)
+                .child(bar(62.0, 4.0, bar_ink, 0.65))
+                .child(bar(92.0, 3.0, bar_ink, 0.28))
+                .child(el().grow(1.0))
                 .child(
-                    el().h(24.0)
-                        .radius(4.0)
-                        .border(1.0, ink.alpha(0.15))
-                        .mt(5.0)
-                        .mb(12.0),
-                )
-                .child(bar(98.0, 0.25)),
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            el().grow(1.0)
+                                .h(14.0)
+                                .radius(4.0)
+                                .border(1.0, hue(bar_ink).alpha(0.16)),
+                        )
+                        .child(el().size(9.0, 9.0).radius(5.0).fill(hue(if i == 2 {
+                            dark_def.accent
+                        } else {
+                            def.accent
+                        }))),
+                ),
         )
     };
-    let mut theme_cards = row().gap(14.0);
+    let mut theme_cards = row().gap(12.0);
     for (i, name) in ["Light", "Dark", "System"].iter().enumerate() {
         let on = i == st.theme;
-        let card = preview(i).border(1.0, if on { accent(t) } else { t.wash(0.10) });
+        let card = preview(i).border(
+            if on { 1.5 } else { 1.0 },
+            if on { accent(t) } else { t.wash(0.10) },
+        );
         let mut theme_col = col()
             .key(format!("settings-theme-{i}"))
             .role("button")
@@ -5030,8 +5357,8 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
             .child(
                 row()
                     .items_center()
-                    .gap(7.0)
-                    .pt(15.0)
+                    .gap(6.0)
+                    .pt(8.0)
                     .child(
                         icon(
                             match i {
@@ -5039,35 +5366,32 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                                 2 => &DEVICES,
                                 _ => &SUN,
                             },
-                            16.0,
+                            14.0,
                         )
-                        // Ref marks are mono outline ink;
-                        // only the selected System is accent.
-                        .color(if i == 2 { accent(t) } else { t.text }),
+                        .color(if on { accent_fg(t) } else { t.text }),
                     )
                     .child(label(
                         name,
-                        13.0,
-                        if on { 600.0 } else { 400.0 },
-                        if on { accent(t) } else { t.text },
+                        12.0,
+                        if on { 600.0 } else { 500.0 },
+                        if on { accent_fg(t) } else { t.text },
                     )),
             );
         if on {
-            // Selected card carries a 2px accent ring at
-            // 30% outside the border in the refs; the
-            // card's own clip would eat an inner overlay.
+            // Selected ring: 2px accent at 28% outside the
+            // border (v1 boxShadow spread).
             theme_col = theme_col.child(
                 el().w(221.0)
-                    .h(116.0)
+                    .h(68.0)
                     .radius(12.0)
-                    .border(2.0, accent(t).alpha(0.30))
+                    .border(2.0, accent(t).alpha(0.28))
                     .absolute(-2.0, -2.0),
             );
         }
         theme_cards = theme_cards.child(theme_col);
     }
     let theme_section = col()
-        .pb(33.0)
+        .pb(22.0)
         .child(label("Theme", 14.0, 600.0, t.text).pl(2.0).pb(12.0).h(36.0))
         .child(theme_cards)
         .child(
@@ -5077,111 +5401,105 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                 400.0,
                 t.dim(0.62),
             )
-            .font(font(12.0, 400.0).lh(19.2))
-            .pt(12.0),
+            .pt(10.0),
         );
-    let window_rows = |t: Tokens| {
-        vec![
-            setting_row(
-                "Window",
-                "Translucent turns the sidebar, menus and composer to glass. On this system the window itself stays solid.",
-                segmented(
-                    "settings-window-material",
-                    &["Solid", "Translucent"],
-                    0,
-                    t,
-                    |s, i| {
-                        s.settings
-                            .patch("window_material", ["solid", "translucent"][i]);
-                    },
-                ),
+    // Window material: one section, Dark/Light variant
+    // toggle in the header (v1 WindowMaterialSection).
+    let window_variant = st.window_variant.unwrap_or(if t.dark {
+        Variant::Dark
+    } else {
+        Variant::Light
+    });
+    let window_active = window_variant.is_dark() == t.dark;
+    let window_rows = vec![
+        setting_row(
+            "Window",
+            "Translucent turns the sidebar, menus and composer to glass. On this system the window itself stays solid.",
+            segmented(
+                "settings-window-material",
+                &["Solid", "Translucent"],
+                0,
                 t,
-            )
-            // Divider paints 1px above the shared
-            // section divider shift in this pane;
-            // Advanced margin below compensates flow.
-            .mb(-1.0),
+                |s, i| {
+                    s.settings
+                        .patch("window_material", ["solid", "translucent"][i]);
+                },
+            ),
+            t,
+        )
+        .mb(-1.0),
+        row()
+            .items_center()
+            .gap(8.0)
+            .px(18.0)
+            .py(14.0)
+            .mb(1.0)
+            .child(icon(&CHEV_R, 12.0).color(t.dim(0.62)))
+            .child(label("Advanced", 14.0, 500.0, t.text).grow(1.0))
+            .child(label("Contrast 0%", 13.0, 400.0, t.dim(0.62))),
+    ];
+    let use_name = if window_variant.is_dark() {
+        "dark"
+    } else {
+        "light"
+    };
+    let mut window_trailing = row().items_center().gap(10.0).child(segmented(
+        "settings-window-variant",
+        &["Dark theme", "Light theme"],
+        usize::from(!window_variant.is_dark()),
+        t,
+        |s, i| {
+            s.settings.window_variant = Some(if i == 0 {
+                crate::theme::Variant::Dark
+            } else {
+                crate::theme::Variant::Light
+            });
+        },
+    ));
+    if window_active {
+        window_trailing = window_trailing.child(label("In use now", 12.0, 400.0, t.dim(0.62)));
+    } else {
+        window_trailing = window_trailing.child(
             row()
+                .key(format!("settings-use-{use_name}"))
+                .role("button")
+                .label(format!("Use {use_name} theme"))
+                .h(24.0)
                 .items_center()
-                .gap(8.0)
-                .px(18.0)
-                .py(14.0)
-                // Chevron is mono dim, not accent
-                // (49fe014 appearance refs).
-                .mb(1.0)
-                .child(icon(&CHEV_R, 12.0).color(t.dim(0.62)))
-                .child(label("Advanced", 14.0, 500.0, t.text).grow(1.0))
-                .child(label("Contrast 0%", 13.0, 400.0, t.dim(0.62))),
-        ]
-    };
-    let in_use = |t: Tokens| label("In use now", 13.0, 400.0, t.dim(0.62));
-    // Section-header button is the small pill (49fe014
-    // appearance refs: 105x24), not the 28px row button.
-    let use_button = |name: &'static str, t: Tokens| {
-        row()
-            .key(format!("settings-use-{name}"))
-            .role("button")
-            .label(format!("Use {name} theme"))
-            .h(24.0)
-            .items_center()
-            .px(9.0)
-            .radius(8.0)
-            .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
-            .hover(t.wash(0.09))
-            .on_press(move |s: &mut State| {
-                s.mode = if name == "dark" {
-                    Mode::Dark
-                } else {
-                    Mode::Light
-                };
-                s.settings.patch("appearance", name);
-            })
-            .child(label(&format!("Use {name} theme"), 12.5, 500.0, t.text))
-    };
-    let light_trailing = if t.dark {
-        row()
-            .items_center()
-            .gap(10.0)
-            .child(label(
-                "Used when your system switches to light",
-                13.0,
-                400.0,
-                t.dim(0.62),
-            ))
-            .child(use_button("light", t))
-    } else {
-        row().child(in_use(t))
-    };
-    let dark_trailing = if t.dark {
-        row().child(in_use(t))
-    } else {
-        row()
-            .items_center()
-            .gap(10.0)
-            .child(label(
-                "Used when your system switches to dark",
-                13.0,
-                400.0,
-                t.dim(0.62),
-            ))
-            .child(use_button("dark", t))
-    };
-    // In-use theme section first (v1 orders by current mode).
-    let (first, second) = if t.dark {
-        (
-            section_trailing("Dark theme", Some(dark_trailing), window_rows(t), t),
-            section_trailing("Light theme", Some(light_trailing), window_rows(t), t),
-        )
-    } else {
-        (
-            section_trailing("Light theme", Some(light_trailing), window_rows(t), t),
-            section_trailing("Dark theme", Some(dark_trailing), window_rows(t), t),
-        )
-    };
-    vec![
+                .px(9.0)
+                .radius(8.0)
+                .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
+                .hover(t.wash(0.09))
+                .on_press(move |s: &mut State| {
+                    s.mode = if use_name == "dark" {
+                        Mode::Dark
+                    } else {
+                        Mode::Light
+                    };
+                    s.settings.theme = if use_name == "dark" { 1 } else { 0 };
+                    s.settings.patch("appearance", use_name);
+                })
+                .child(label(&format!("Use {use_name} theme"), 12.5, 500.0, t.text)),
+        );
+    }
+    let theme_page = vec![
         theme_section,
-        first,
-        second,
+        section_trailing("Window material", Some(window_trailing), window_rows, t),
+        theme_picker(s, t),
+    ];
+    // Background page: backdrops are an owed slice (docs/
+    // theme-studio-port.md); say so plainly, no fake controls.
+    let background_page = vec![section(
+        "Background",
+        vec![setting_row(
+            "Window backdrop",
+            "Gradient, image, and live backdrops are not ported yet. The backdrop stays None, as in a fresh v1 profile.",
+            el().size(0.0, 0.0),
+            t,
+        )],
+        t,
+    )];
+    let interface_page = vec![
         section("Icons", vec![pack_row], t),
         section(
             "Privacy",
@@ -5194,17 +5512,8 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
             )],
             t,
         ),
-        section(
-            "Reading",
-            vec![switch_row(
-                "Typeset math",
-                "Render formulas in replies and Markdown previews as math. Off shows the TeX source as plain text.",
-                "typeset_math",
-                st,
-                t,
-            )],
-            t,
-        ),
+    ];
+    let workspace_page = vec![
         section(
             "Composer style",
             vec![setting_row(
@@ -5225,6 +5534,17 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
             t,
         ),
         section(
+            "Reading",
+            vec![switch_row(
+                "Typeset math",
+                "Render formulas in replies and Markdown previews as math. Off shows the TeX source as plain text.",
+                "typeset_math",
+                st,
+                t,
+            )],
+            t,
+        ),
+        section(
             "Editor",
             vec![switch_row(
                 "Autosave",
@@ -5235,7 +5555,14 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
             )],
             t,
         ),
-    ]
+    ];
+    match st.appearance_page {
+        0 => [theme_page, background_page, interface_page, workspace_page].concat(),
+        2 => background_page,
+        3 => interface_page,
+        4 => workspace_page,
+        _ => theme_page,
+    }
 }
 
 fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
@@ -7555,6 +7882,10 @@ pub fn view(s: &State, t: Tokens) -> El {
         heading = heading.child(agent_pages(s, t));
     } else if !tab.desc.is_empty() {
         heading = heading.child(label(tab.desc, 14.0, 400.0, t.dim(0.57)).wrap());
+    }
+    if tab.id == "appearance" {
+        // v1 8b581ff: page segmented under the heading.
+        heading = heading.child(appearance_pages(s, t));
     }
     column = column.child(heading);
     for section_el in pane(s, t) {

@@ -59,6 +59,7 @@ mod secret;
 mod sessions;
 mod settings;
 mod terminal;
+mod theme;
 mod transcript;
 
 use rune::{
@@ -99,6 +100,19 @@ pub(crate) struct Tokens {
     rail_selected: Color,
     /// Settings card surface (`--app-settings-card-surface`).
     card: Color,
+    /// Interaction accent / accent ink / ink on accent fill.
+    /// Default Koko: light blue / deep blue / white, dark
+    /// lime / lime / carbon; a color theme seeds all three.
+    accent_c: Color,
+    accent_fg_c: Color,
+    on_accent_c: Color,
+    /// Hairline + settings page edge (see `border_light` /
+    /// `page_edge`); stored so a theme seed can move them.
+    border_light_c: Color,
+    page_edge_c: Color,
+    /// Settings section card fill: measured #EBEAE4 /
+    /// #202020 on the default theme, seed-derived otherwise.
+    pub(crate) settings_card: Color,
 }
 
 impl Tokens {
@@ -121,6 +135,12 @@ impl Tokens {
                 popover_field: Color::srgb(0x00EA_E9E4),
                 rail_selected: Color::srgb(0x00D7_E3E8),
                 card: Color::srgb(0x00FA_FAF7),
+                accent_c: Color::srgb(0x0001_69CC),
+                accent_fg_c: Color::srgb(0x0001_60BD),
+                on_accent_c: Color::WHITE,
+                border_light_c: Color::srgb(0x00E4_E3DD),
+                page_edge_c: Color::srgb(0x00C7_C6C1),
+                settings_card: Color::srgb(0x00EB_EAE4),
             },
             Mode::Dark => Self {
                 dark: true,
@@ -139,7 +159,57 @@ impl Tokens {
                 popover_field: Color::srgb(0x0034_3433),
                 rail_selected: Color::srgb(0x0049_4E3E),
                 card: Color::srgb(0x0020_201F),
+                accent_c: Color::srgb(0x00D8_F795),
+                accent_fg_c: Color::srgb(0x00D8_F795),
+                on_accent_c: Color::srgb(0x0015_1515),
+                border_light_c: Color::srgb(0x001F_1F1F),
+                page_edge_c: Color::srgb(0x003B_3B3B),
+                settings_card: Color::srgb(0x0020_2020),
             },
+        }
+    }
+
+    /// Tokens for a color theme (v1 theme studio): the
+    /// default Koko theme is the exact pre-delta token set;
+    /// any other seed re-derives the chrome with v1's steps
+    /// (`theme.logic.ts`: sidebar 4%, frame 9%, dark raised
+    /// chrome 5.5/9/10.7% toward white, settings card
+    /// 4.8/2.5%, editor bg, accent-background selection).
+    fn of_theme(mode: Mode, def: &theme::Def) -> Self {
+        if def.id == theme::DEFAULT_ID {
+            return Self::of(mode);
+        }
+        let dark = mode == Mode::Dark;
+        let step = if dark { 0xFF_FFFF } else { 0x00_0000 };
+        let mix = theme::mix;
+        let surface = def.surface;
+        Self {
+            dark,
+            frame: hue(mix(surface, step, 0.09)),
+            sidebar: hue(mix(surface, step, 0.04)),
+            content: hue(surface),
+            composer: hue(mix(surface, 0xFF_FFFF, 0.09)),
+            text: hue(def.ink),
+            ink: hue(def.ink),
+            card_edge: hue(def.ink).alpha(if dark { 20.0 / 255.0 } else { 26.0 / 255.0 }),
+            red: hue(def.diff_removed),
+            green: hue(def.diff_added),
+            bubble: hue(mix(surface, def.ink, 0.04)),
+            code_bg: hue(if dark {
+                mix(surface, def.ink, 0.07)
+            } else {
+                mix(surface, 0xFF_FFFF, 0.12)
+            }),
+            popover: hue(mix(surface, 0xFF_FFFF, if dark { 0.107 } else { 0.16 })),
+            popover_field: hue(mix(surface, 0xFF_FFFF, 0.09)),
+            rail_selected: hue(mix(surface, def.accent, 0.14)),
+            card: hue(mix(surface, step, if dark { 0.048 } else { 0.025 })),
+            accent_c: hue(def.accent),
+            accent_fg_c: hue(theme::ensure_contrast(def.accent, surface, 4.5)),
+            on_accent_c: hue(theme::on_accent(def.accent)),
+            border_light_c: hue(mix(surface, def.ink, if dark { 0.04 } else { 0.07 })),
+            page_edge_c: hue(mix(surface, def.ink, 0.16)),
+            settings_card: hue(mix(surface, step, if dark { 0.048 } else { 0.025 })),
         }
     }
 
@@ -148,31 +218,19 @@ impl Tokens {
     /// focus and caret handles paint this; dark tints use
     /// it at 16% (was 24% blue).
     pub(crate) fn accent(self) -> Color {
-        if self.dark {
-            Color::srgb(0x00D8_F795)
-        } else {
-            Color::srgb(0x0001_69CC)
-        }
+        self.accent_c
     }
 
     /// Accent as foreground ink on a tint/surface: light
     /// deep blue, dark lime (already pale on dark).
     pub(crate) fn accent_fg(self) -> Color {
-        if self.dark {
-            Color::srgb(0x00D8_F795)
-        } else {
-            Color::srgb(0x0001_60BD)
-        }
+        self.accent_fg_c
     }
 
     /// Glyph ink on a solid accent fill: white on light
     /// blue, dark on solid lime (#1583).
     pub(crate) fn on_accent(self) -> Color {
-        if self.dark {
-            Color::srgb(0x0015_1515)
-        } else {
-            Color::WHITE
-        }
+        self.on_accent_c
     }
 
     /// Alpha wash over the surface (hover/selected/fills).
@@ -194,11 +252,7 @@ impl Tokens {
         // Opaque, not alpha: the dock divider column sits
         // over the frame, where an alpha ink would composite
         // a step too dark.
-        if self.dark {
-            Color::srgb(0x001F_1F1F)
-        } else {
-            Color::srgb(0x00E4_E3DD)
-        }
+        self.border_light_c
     }
 
     /// Settings page shell edge (62b5248 refs): the
@@ -206,11 +260,7 @@ impl Tokens {
     /// the workspace `card_edge` alpha — #c7c6c1 light /
     /// #3b3b3b dark on every side, nav and content alike.
     pub(crate) fn page_edge(self) -> Color {
-        if self.dark {
-            Color::srgb(0x003B_3B3B)
-        } else {
-            Color::srgb(0x00C7_C6C1)
-        }
+        self.page_edge_c
     }
 
     /// Titlebar chrome glyph ink: refs paint #949490
@@ -230,13 +280,7 @@ impl Tokens {
     /// twin; the forward disc is a plain wash.
     pub(crate) fn pack(self, light: u32) -> Color {
         match light {
-            0x00D7_E3E8 => {
-                if self.dark {
-                    hue(0x0049_4E3E)
-                } else {
-                    hue(0x00D7_E3E8)
-                }
-            }
+            0x00D7_E3E8 => self.rail_selected,
             0x00B0_CDE0 => self.wash(0.14),
             _ => self.dim(0.72),
         }
@@ -9884,7 +9928,12 @@ fn usage_view(s: &State, t: Tokens) -> El {
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    let t = Tokens::of(s.mode);
+    let variant = if s.mode == Mode::Dark {
+        theme::Variant::Dark
+    } else {
+        theme::Variant::Light
+    };
+    let t = Tokens::of_theme(s.mode, s.settings.theme_studio.active(variant));
     let mut card = row()
         .key("card")
         .grow(1.0)
@@ -9999,6 +10048,9 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Local notification prefs (quiet hours etc.) load
     // live only; seeded scenes keep the defaults.
     s.settings.notify = features::NotifyPrefs::load();
+    // Active color themes (theme-studio.json) load live
+    // only; seeded scenes keep the default Koko theme.
+    s.settings.theme_studio = theme::ThemeState::load();
     // Usage fill/tab prefs load live only; seeded scenes
     // keep remaining + Usage tab.
     s.features.load_usage_prefs();
@@ -11446,6 +11498,10 @@ fn main() {
             }),
             ("settings-appearance-dark", |s: &mut State| {
                 seed_settings_tab(s, Mode::Dark, 1);
+            }),
+            ("settings-theme-catppuccin-dark", |s: &mut State| {
+                seed_settings_tab(s, Mode::Dark, 1);
+                s.settings.theme_studio.dark_id = "catppuccin".to_owned();
             }),
             ("settings-agents", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, 4)
