@@ -1,3 +1,103 @@
+# Report: koko-rune `0a4badf` vs v1 refs `49fe014` (0.4.3) — round 12 final
+
+Round-12 pin+deliver lane (final), 2026-12-24. Pin chase
+past 49fe014: koko main via `git ls-remote` and the
+GitHub API is still exactly
+`49fe0143281d34c0b9e910aac54c499b6442cd5e` (0.4.3,
+merge PR #1673, 2026-12-23T17:09:43Z) — not past
+it — so no refs/kokod bump owed or made; refs,
+bundled kokod pin (`.github/workflows/ci.yml`) and
+harness stay at 49fe014, which remains latest koko
+main at write time. Re-chase the moment main moves
+past 49fe014 with code: bump refs
+(`parity/*/reference-<pin>/`), bundled kokod ref and
+harness together, never quote a stale-pin mean as
+latest.
+
+Measured build: merged main `0a4badf` (round-11
+account marks + parity sweep11 + dock history/editor
+r11b merges). CI 51505406695 completed success,
+linux + windows both green (linux
+2026-12-24T04:01:36–04:04:24Z, windows
+04:01:30–04:53:44Z). Snaps artifact (69 PNGs) copied
+to `parity/*.png`: 62 tracked names byte-identical
+to the artifact, 56 changed vs previous main, 7
+untracked snap names not added, as before.
+Eye-checked sidebar-selected light, picker-open
+light, dock-editor dark: v1-like, no clipping or
+breakage; dock editor/history text AA remains the
+tell.
+
+Exact mean, all 48 frames under
+`parity/{sidebar,transcript,composer,dock,r4,r5}/reference-49fe014/`
+vs the `0a4badf` CI snaps, `xtask compare` Δ8
+whole-frame 1280x820, per-frame 2dp, means from
+those: **18-surface mean 95.9492%** (95.95,
+**4.0508 behind**), up from 95.9246 at `77d76f3` on
+the same refs; **per-image mean 95.4646%** (95.46,
+4.5354 behind), up from 95.4429. Exact vs 49fe014 =
+latest koko main at write time. Literal 100.00% is
+not reachable (text AA/LCD fringe vs v1); residual
+is that fringe plus brand glyphs.
+
+Per-surface (light/dark, mean): composer
+97.50/97.39 (97.44), sidebar 97.46/97.35 (97.41),
+settings-agents 97.06/96.88 (96.97), tasks
+97.02/96.87 (96.94), settings-accounts
+96.86/96.81 (96.84), schedules 96.86/96.63
+(96.74), onboarding 96.68/96.39 (96.54), machines
+96.45/96.34 (96.40), requests 96.23/96.09 (96.16),
+settings-appearance 96.06/95.92 (95.99), palette
+95.80/95.49 (95.64), settings-general 95.52/95.37
+(95.44), picker 95.42/95.26 (95.34), transcript
+95.19/95.01 (95.10), projects 94.85/94.70 (94.78),
+find 94.80/94.60 (94.70), terminal 94.75/94.54
+(94.64), dock 94.01 (7 tabs: files 95.00/94.75,
+notes 94.75/94.51, previews 94.33/94.11, pulls
+94.09/93.89, changes 94.05/93.74, history
+93.66/93.36, editor 93.12/92.79 worst tab;
+editor-dark worst frame).
+
+Windows zips refreshed from `0a4badf` itself
+(`koko-windows` artifact, CI 51505406695 success,
+linux + windows green), verified byte-identical to
+the artifact download, single-entry, `unzip -t`
+clean both: `~/workspace/koko-rune-windows-single.zip`
+53,806,074 B sha256
+`9106c1096a8afbdae3047c19e575c492d6a7afb929b9b55eaad5c4edddd14d25`
+(exactly `koko-rune.exe`, 136,489,984 B, double-click,
+bundled kokod 49fe014 embedded, own KokoRune
+data/port/token, v1 `~/.koko` never read);
+`~/workspace/koko-rune-windows-installer.zip`
+58,495,437 B sha256
+`573aae72c8daa598cff58f4222a193fd709c65758d6b0384cbab25953d787050`
+(exactly `koko-rune-setup.exe`, 59,030,038 B,
+per-user, no admin). These supersede the round-11
+`89bfa60` zips and carry the round-11 merges.
+Unsigned, SmartScreen may warn (More info → Run
+anyway); Grope device test still zero — not
+release-ready, and no release-ready claim without
+that device test.
+
+In flight at write time, NOT in `0a4badf` or these
+zips: round-12 lanes `feat/dock-hist-editor-r12`,
+`feat/term-find-proj-r12`, `feat/parity-sweep12`
+(CI in progress). Their merges will move main past
+`0a4badf`; re-measure + re-zip from the new main's
+green CI before quoting a newer number.
+
+Owed, in order: (1) merge/re-measure round-12 lanes,
+zip refresh from that main; (2) re-chase pin if koko
+main moves past 49fe014 (refs + bundled kokod +
+harness bump); (3) parity worst-first dock
+editor/history, terminal, find, projects,
+transcript (text AA/LCD fringe is the residual);
+(4) owed feature list in `docs/handoff-opus.md`;
+(5) Grope Windows device test, code signing
+(Grope's cert decision), signed APK/mobile later.
+
+---
+
 # Report: koko-rune `77d76f3` vs v1 refs `49fe014` (0.4.3) — round 11
 
 Round-11 pin+deliver lane, 2026-12-24. Pin chase past
