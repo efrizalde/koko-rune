@@ -78,3 +78,26 @@ Seeded scenes/tests never load or write the file.
   this row's meaning, so it is not mapped onto either.
 
 These rows still flip locally and record their patch only.
+
+## r28: schedules suggestions + Cancel turn
+
+- Extra rows re-checked: row 9 (`auto_update_daemon`)
+  already persisted above; rows 0/2/3/4/5/6 still have
+  no v1 field and now have a test proving their patches
+  never reach the settings document or queue a write.
+- Schedules "Not now" hides Suggested for the run only
+  (v1 `hideSuggestions`, deliberately not persisted);
+  the row X dismisses that template for good (v1
+  `dismissSuggestion`), persisted as
+  `{"dismissed": [ids]}` in `schedules-suggestions.json`
+  beside `device-prefs.json`, loaded live only. A
+  template with a like-named schedule is no longer
+  suggested (v1 `suggestedTemplates`); v1's
+  loaded/failed gate has no rune equivalent because the
+  seeded list paints, so suggestions paint with it.
+- Requests "Cancel turn" sends `threads.interrupt
+  {thread_id}` for the front request's thread (v1
+  `cancelTurn`), settling through the same
+  `InterruptSettled` arm as silence Stop; the card
+  clears when the daemon settles the turn. A front
+  request with no thread (seeded rows) sends nothing.

@@ -10444,6 +10444,9 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Device-local switches (device-prefs.json) load
     // live only; seeded scenes keep the v1 defaults.
     s.settings.load_device_prefs();
+    // Dismissed suggested schedules load live only;
+    // seeded scenes offer all three templates.
+    s.settings.load_suggestions();
     // Active color themes (theme-studio.json) load live
     // only; seeded scenes keep the default Koko theme.
     s.settings.theme_studio = theme::ThemeState::load();
@@ -10832,6 +10835,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 },
                 settings::Out::Respond { id, decision } => {
                     Some(daemon::Command::RespondApproval { id, decision })
+                }
+                settings::Out::Interrupt { thread_id } => {
+                    // Cancel turn settles through the same
+                    // InterruptSettled arm as silence Stop.
+                    if s.client.is_some() && thread_id == current_thread_id(s) {
+                        s.stopping = true;
+                    }
+                    Some(daemon::Command::Interrupt { thread_id })
                 }
                 settings::Out::ScheduleEnabled { id, enabled } => {
                     Some(daemon::Command::SetScheduleEnabled { id, enabled })
