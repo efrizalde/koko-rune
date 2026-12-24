@@ -111,3 +111,34 @@ delta is share/+ icons, Customize/Copy code (studio
 lane), and the Advanced row suffix. Windows job still
 in progress at measure time; zips refresh from the
 first green windows CI at/after `dacbbc6`.
+
+## Round-17c: studio sheet + importers + extraction + dock
+
+Merged to main `6ab4f13`: `feat/theme-studio-sheet`
+`b7548b8` (studio sheet, custom `themes/*.json`
+persistence, `koko-theme-v1:` share codes,
+Codex/VS Code/Zed/Ghostty/base16 importers, palette
+extraction + Match theme to background) and
+`feat/dock-editor-r17` (dock editor/history parity).
+All theme-studio slices 1-9 now have a landed core;
+named remainders in `docs/theme-studio-port.md`
+(PNG/JPG extraction decode, image backdrop layer,
+theme fonts, slice-1 remainder items).
+
+Exact measure vs `8b581ff` refs (koko latest main
+re-verified `8b581ff`), snaps from main CI
+51584262151 linux success, Δ8, 48 frames:
+
+- **18-surface mean 95.7056% — 4.2944 behind**
+- **per-image mean 95.4604% — 4.5396 behind**
+
+settings-appearance 86.875 (light 87.28, dark 86.47;
+share/+ icons and Customize/Copy code now present,
+eye-checked v1-like), dock 94.725 (editor 94.26,
+editor-dark 93.82 worst non-appearance frame),
+composer 97.780, sidebar 97.665, settings-agents
+97.260, tasks 96.965, settings-accounts 97.030,
+schedules 96.660, machines 96.630, onboarding 96.540,
+requests 96.385, palette 96.060, settings-general
+95.785, picker 95.580, transcript 95.390, projects
+95.245, find 95.185, terminal 94.940.
