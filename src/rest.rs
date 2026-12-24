@@ -600,6 +600,29 @@ pub enum Dialog {
     /// Name a new space (v1 new-space entry; commit sends
     /// `spaces.create {name}` live, appends locally seeded).
     NewSpace,
+    /// Edit a space (v1 `SpaceEditor` rename/recolor subset;
+    /// commit sends `spaces.update`, delete opens
+    /// [`Dialog::DeleteSpace`]). `color` is the picked
+    /// swatch slug, seeded from the space.
+    EditSpace {
+        /// Space being edited.
+        space_id: String,
+        /// Picked swatch slug (v1 `SpaceColor`).
+        color: String,
+    },
+    /// Confirm deleting a space (v1 `DeleteSpace`); confirm
+    /// sends `spaces.delete` and folds `moved_to`.
+    DeleteSpace {
+        /// Space being deleted.
+        space_id: String,
+    },
+    /// Move a project to another space (v1 project-menu
+    /// `MoveToSpace` subset as a dialog; picking a row
+    /// sends `spaces.place`).
+    MoveProject {
+        /// Project being moved (daemon id).
+        project_id: String,
+    },
 }
 
 /// One space (`spaces.list`/`spaces.create` subset).
@@ -609,6 +632,72 @@ pub struct Space {
     pub id: String,
     /// Display name.
     pub name: String,
+    /// Swatch slug (v1 `SpaceColor`); unknown slugs paint
+    /// blue, as v1 `SpaceLogo` does.
+    pub color: String,
+    /// The default space: renamable, never deletable
+    /// (v1 `canDeleteSpace`). Older daemons omit it.
+    pub is_default: bool,
+}
+
+/// Swatch slugs in v1 order (`SPACE_COLORS`): the order a
+/// new space picks its default colour in.
+pub const SPACE_COLORS: [&str; 8] = [
+    "blue", "green", "purple", "pink", "teal", "amber", "red", "graphite",
+];
+
+/// Tile fill + ink per swatch (v1 `SWATCHES`, both themes).
+#[must_use]
+pub fn space_swatch(color: &str) -> (u32, u32) {
+    match color {
+        "green" => (0x0017_8A49, 0x00FF_FFFF),
+        "purple" => (0x0073_46DB, 0x00FF_FFFF),
+        "pink" => (0x00C9_3A75, 0x00FF_FFFF),
+        "teal" => (0x000F_8A83, 0x00FF_FFFF),
+        "amber" => (0x00E0_9A1A, 0x001F_1405),
+        "red" => (0x00D2_3F33, 0x00FF_FFFF),
+        "graphite" => (0x005B_6270, 0x00FF_FFFF),
+        // Blue, and any colour this client does not know.
+        _ => (0x002F_6FEB, 0x00FF_FFFF),
+    }
+}
+
+/// The first swatch no space uses, else the next in
+/// rotation (v1 `nextSpaceColor`).
+#[must_use]
+pub fn next_space_color(spaces: &[Space]) -> &'static str {
+    SPACE_COLORS
+        .iter()
+        .find(|color| spaces.iter().all(|space| space.color != **color))
+        .copied()
+        .unwrap_or(SPACE_COLORS[spaces.len() % SPACE_COLORS.len()])
+}
+
+/// Tile text for a name (v1 `spaceInitials`): `Side
+/// Projects` -> `SP`, `Work` -> `W`; words not starting
+/// with a letter or number are skipped, empty when none
+/// is left (the tile draws `?` then, v1 draws a star).
+#[must_use]
+pub fn space_initials(name: &str) -> String {
+    name.trim()
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.'))
+        .filter_map(|word| word.chars().next())
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase()
+}
+
+/// Where a deleted space's projects go (v1 `deleteTarget`):
+/// the default space, when it is not the one deleted.
+#[must_use]
+pub fn space_delete_target<'a>(spaces: &'a [Space], id: &str) -> Option<&'a Space> {
+    if spaces.len() < 2 || !spaces.iter().any(|space| space.id == id) {
+        return None;
+    }
+    spaces
+        .iter()
+        .find(|space| space.is_default && space.id != id)
 }
 
 /// A palette-command daemon call queued for the client
@@ -658,6 +747,67 @@ pub enum PaletteCall {
     },
     /// `spaces.list {}` (rail refresh on dialog open).
     ListSpaces,
+    /// `spaces.update {space_id, name, color}` (v1
+    /// `updateSpace`; only changed fields are sent by the
+    /// editor, both ride here for the fold's notice).
+    UpdateSpace {
+        /// Space being edited.
+        space_id: String,
+        /// New name (trimmed, non-empty).
+        name: String,
+        /// Picked swatch slug.
+        color: String,
+    },
+    /// `spaces.delete {space_id}` (v1 `deleteSpace`); the
+    /// settle folds `moved_to` over the projects.
+    DeleteSpace {
+        /// Space being deleted.
+        space_id: String,
+        /// Its name, for the deleted notice.
+        name: String,
+    },
+    /// Move a project to a space (v1 `moveProjectToSpace`):
+    /// `spaces.place {project, space_id}` when the self
+    /// machine is known, else v1's own fallback
+    /// `projects.update {project_id, space_id}`. Painted
+    /// optimistically; a refusal rolls `previous` back.
+    PlaceProject {
+        /// Project being moved (daemon id).
+        project_id: String,
+        /// Its name, for the moved/refused notice.
+        project_name: String,
+        /// Group project (`kind: "group"` in the descriptor).
+        group: bool,
+        /// Self machine id when known (`spaces.place`
+        /// descriptor); `None` takes the fallback call.
+        machine_id: Option<String>,
+        /// Target space id.
+        space_id: String,
+        /// Target space name, for the moved notice.
+        space_name: String,
+        /// Space before the move, restored on refusal.
+        previous: Option<String>,
+    },
+}
+
+/// What a settled palette call answered: the spaces it
+/// carried (create/update: the space, list/place: all,
+/// thread calls: none) plus a delete's `moved_to`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaletteOutcome {
+    /// Answered spaces, daemon order.
+    pub spaces: Vec<Space>,
+    /// `spaces.delete` result: where its projects went.
+    pub moved_to: Option<String>,
+}
+
+impl From<Vec<Space>> for PaletteOutcome {
+    fn from(spaces: Vec<Space>) -> Self {
+        Self {
+            spaces,
+            moved_to: None,
+        }
+    }
 }
 
 /// One back-stack surface (thread + page flags).
@@ -897,6 +1047,10 @@ pub struct Rest {
     pub active_space: Option<String>,
     /// A `spaces.create` is in flight (dialog busy guard).
     pub space_busy: bool,
+    /// Active-space prefs were loaded from disk (live
+    /// only): only then do switches persist back, so
+    /// seeded scenes/tests never write the real file.
+    space_prefs_loaded: bool,
     /// Palette daemon calls queued for the client.
     pub palette_outbox: Vec<PaletteCall>,
     /// Toast-equivalent notice pill (copy/settle/space
@@ -1019,6 +1173,7 @@ impl Default for Rest {
             split_cache: Vec::new(),
             spaces: Vec::new(),
             active_space: None,
+            space_prefs_loaded: false,
             space_busy: false,
             palette_outbox: Vec::new(),
             notice: None,
@@ -2348,6 +2503,10 @@ enum PaletteAction {
     NextAttention,
     CopySurface,
     NewSpace,
+    /// Switch the active space (v1 palette `switchTo`).
+    SwitchSpace(String),
+    /// Edit the active space (v1 palette `paletteRename`).
+    RenameSpace,
     NewChat,
     OpenTasks,
     NewTask,
@@ -3020,6 +3179,55 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 items.push(item);
             }
         }
+        // Spaces (v1 palette switch rows + Rename space…):
+        // one Switch row per other space, rename for the
+        // active one. No spaces known = no rows, so seeded
+        // palette scenes stay byte-identical.
+        if s.rest.spaces.len() >= 2 {
+            for space in &s.rest.spaces {
+                if s.rest.active_space.as_deref() == Some(space.id.as_str()) {
+                    continue;
+                }
+                let label = format!("Switch to {}", space.name);
+                let item = PaletteItem {
+                    group: "Spaces",
+                    keywords: format!("space switch {}", space.name),
+                    highlights: query.label_ranges(&label),
+                    label,
+                    meta: String::new(),
+                    updated_at: String::new(),
+                    keys: &[],
+                    glyph: &PLUS,
+                    color: space_swatch(&space.color).0,
+                    action: PaletteAction::SwitchSpace(space.id.clone()),
+                };
+                if let Some((_, item)) = palette_ranked(&query, item) {
+                    items.push(item);
+                }
+            }
+        }
+        if let Some(active) = s
+            .rest
+            .active_space
+            .as_ref()
+            .and_then(|id| s.rest.spaces.iter().find(|sp| &sp.id == id))
+        {
+            let item = PaletteItem {
+                group: "Spaces",
+                label: "Rename space…".to_owned(),
+                keywords: format!("space rename edit colour color {}", active.name),
+                highlights: query.label_ranges("Rename space…"),
+                meta: active.name.clone(),
+                updated_at: String::new(),
+                keys: &[],
+                glyph: &PENCIL,
+                color: space_swatch(&active.color).0,
+                action: PaletteAction::RenameSpace,
+            };
+            if let Some((_, item)) = palette_ranked(&query, item) {
+                items.push(item);
+            }
+        }
         // Themes (v1 themeItems at 8b581ff): toggle row
         // first (meta naming the destination variant, sun
         // in dark / moon in light), then one `Theme: {name}`
@@ -3106,7 +3314,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
 /// all spaces, settle: none). Errors name themselves in the
 /// dialog (create) or the notice pill; nothing is faked.
 impl Rest {
-    pub fn apply_palette(&mut self, call: &PaletteCall, result: Result<Vec<Space>, String>) {
+    pub fn apply_palette(&mut self, call: &PaletteCall, result: Result<PaletteOutcome, String>) {
         match (call, result) {
             (PaletteCall::Settle { .. }, Ok(_)) => {
                 self.notice = Some("Thread settled.".to_owned());
@@ -3143,13 +3351,15 @@ impl Rest {
             (PaletteCall::Rename { .. }, Err(reason)) => {
                 self.notice = Some(format!("Rename failed: {reason}"));
             }
-            (PaletteCall::CreateSpace { name }, Ok(spaces)) => {
+            (PaletteCall::CreateSpace { name }, Ok(outcome)) => {
                 self.space_busy = false;
-                let created = spaces.into_iter().next().unwrap_or(Space {
+                let created = outcome.spaces.into_iter().next().unwrap_or(Space {
                     id: format!("space-{}", self.spaces.len() + 1),
                     name: name.clone(),
+                    color: next_space_color(&self.spaces).to_owned(),
+                    is_default: false,
                 });
-                self.active_space = Some(created.id.clone());
+                self.set_active_space(Some(created.id.clone()));
                 if let Some(existing) = self.spaces.iter_mut().find(|sp| sp.id == created.id) {
                     *existing = created;
                 } else {
@@ -3165,7 +3375,8 @@ impl Rest {
                 self.space_busy = false;
                 self.dialog_error = Some(reason);
             }
-            (PaletteCall::ListSpaces, Ok(spaces)) => {
+            (PaletteCall::ListSpaces, Ok(outcome)) => {
+                let spaces = outcome.spaces;
                 // The daemon list is the truth; a locally
                 // created seeded space only exists with no
                 // client, so it never meets this fold. The
@@ -3179,11 +3390,87 @@ impl Rest {
                     .as_ref()
                     .is_none_or(|id| !self.spaces.iter().any(|sp| &sp.id == id))
                 {
-                    self.active_space = self.spaces.first().map(|sp| sp.id.clone());
+                    // v1 `reconcile` writes the fallback back
+                    // so it persists; `set_active_space` does.
+                    let first = self.spaces.first().map(|sp| sp.id.clone());
+                    self.set_active_space(first);
                 }
             }
             (PaletteCall::ListSpaces, Err(reason)) => {
                 self.notice = Some(format!("Spaces failed to load: {reason}"));
+            }
+            (PaletteCall::UpdateSpace { space_id, .. }, Ok(outcome)) => {
+                self.space_busy = false;
+                // The daemon's row is the truth (v1
+                // `updateSpace` adopts the answer).
+                if let Some(updated) = outcome.spaces.into_iter().next()
+                    && let Some(existing) = self.spaces.iter_mut().find(|sp| sp.id == updated.id)
+                {
+                    *existing = updated;
+                }
+                if matches!(&self.dialog, Some(Dialog::EditSpace { space_id: open, .. }) if open == space_id)
+                {
+                    self.dialog = None;
+                    self.dialog_error = None;
+                }
+            }
+            (PaletteCall::UpdateSpace { .. }, Err(reason)) => {
+                self.space_busy = false;
+                // v1 editor keeps the popover open with the
+                // error inline; nothing was renamed.
+                self.dialog_error = Some(reason);
+            }
+            (PaletteCall::DeleteSpace { space_id, name }, Ok(outcome)) => {
+                self.space_busy = false;
+                self.spaces.retain(|sp| &sp.id != space_id);
+                // The projects' `space_id` fold to
+                // `moved_to` lives in main's Palette fold
+                // (projects are State's); here the active
+                // space settles on it (v1 `DeleteSpace`).
+                if self.active_space.as_deref() == Some(space_id.as_str()) {
+                    let moved = outcome
+                        .moved_to
+                        .filter(|id| self.spaces.iter().any(|sp| &sp.id == id))
+                        .or_else(|| self.spaces.first().map(|sp| sp.id.clone()));
+                    self.set_active_space(moved);
+                }
+                if matches!(&self.dialog, Some(Dialog::DeleteSpace { space_id: open }) if open == space_id)
+                {
+                    self.dialog = None;
+                    self.dialog_error = None;
+                }
+                self.notice = Some(format!("Deleted {name}"));
+            }
+            (PaletteCall::DeleteSpace { .. }, Err(reason)) => {
+                self.space_busy = false;
+                self.dialog = None;
+                self.notice = Some(format!(
+                    "Unable to delete the space. Check the connection and try again. ({reason})"
+                ));
+            }
+            (
+                PaletteCall::PlaceProject {
+                    project_name,
+                    space_name,
+                    ..
+                },
+                Ok(outcome),
+            ) => {
+                // `spaces.place` answers the whole list;
+                // adopt it, active space untouched. The
+                // fallback `projects.update` answers the
+                // project, carrying no spaces.
+                if !outcome.spaces.is_empty() {
+                    self.spaces = outcome.spaces;
+                }
+                self.notice = Some(format!("Moved {project_name} to {space_name}"));
+            }
+            (PaletteCall::PlaceProject { project_name, .. }, Err(_reason)) => {
+                // v1 `moveFailure` toast; main's fold rolls
+                // the optimistic placement back.
+                self.notice = Some(format!(
+                    "Unable to move {project_name}. Check the connection and try again."
+                ));
             }
         }
     }
@@ -3233,11 +3520,208 @@ pub(crate) fn commit_new_space(s: &mut State) {
     let space = Space {
         id: format!("local-space-{n}"),
         name: name.clone(),
+        color: next_space_color(&s.rest.spaces).to_owned(),
+        is_default: false,
     };
-    s.rest.active_space = Some(space.id.clone());
+    let id = space.id.clone();
     s.rest.spaces.push(space);
+    s.rest.set_active_space(Some(id));
     s.rest.dialog = None;
     s.rest.notice = Some(format!("Space “{name}” created."));
+}
+
+/// Device-local active-space file (`space-prefs.json`
+/// beside `usage-prefs.json`, own KokoRune root, never
+/// v1's `~/.koko`): v1 persists `spaceId` in its shell
+/// persist; the key spelling is ours, the behaviour v1's
+/// (persisted id scopes while `spaces.list` is in flight,
+/// a stale id falls back to the first space and the
+/// fallback is written back).
+fn space_prefs_path() -> Option<std::path::PathBuf> {
+    crate::bundle::data_dir()
+        .parent()
+        .map(|root| root.join("space-prefs.json"))
+}
+
+/// Tolerant read: a missing/blank/non-string id is none.
+fn space_prefs_parse(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("space-id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn load_active_space_from(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| space_prefs_parse(&value))
+}
+
+fn save_active_space_to(path: &std::path::Path, id: Option<&str>) -> Result<(), String> {
+    if let Some(root) = path.parent() {
+        std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    }
+    let doc = serde_json::json!({ "space-id": id });
+    std::fs::write(path, doc.to_string()).map_err(|e| e.to_string())
+}
+
+impl Rest {
+    /// Adopts the persisted active space at live startup
+    /// (shell setup; seeded scenes never load it, so snaps
+    /// keep no active space) and arms persistence.
+    pub fn load_active_space(&mut self) {
+        self.space_prefs_loaded = true;
+        if let Some(path) = space_prefs_path() {
+            self.active_space = load_active_space_from(&path);
+        }
+    }
+
+    /// Makes `id` the active space and persists it once
+    /// loaded live; a failed write is named in the notice
+    /// (the switch still holds this run), never faked
+    /// stuck. Seeded/test state writes nothing.
+    pub fn set_active_space(&mut self, id: Option<String>) {
+        if self.active_space == id {
+            return;
+        }
+        self.active_space = id;
+        if self.space_prefs_loaded
+            && let Some(path) = space_prefs_path()
+            && let Err(reason) = save_active_space_to(&path, self.active_space.as_deref())
+        {
+            self.notice = Some(format!("Active space not saved: {reason}"));
+        }
+    }
+}
+
+/// Open the space editor for `space_id` (rail tile
+/// secondary press, palette Rename space…): name field
+/// and swatch seeded from the space.
+pub(crate) fn open_edit_space(s: &mut State, space_id: &str) {
+    let Some(space) = s.rest.spaces.iter().find(|sp| sp.id == space_id) else {
+        return;
+    };
+    s.rest.dialog_input = TextEdit::new(&space.name);
+    s.rest.dialog_error = None;
+    s.rest.dialog = Some(Dialog::EditSpace {
+        space_id: space.id.clone(),
+        color: space.color.clone(),
+    });
+}
+
+/// Commit the space editor: empty/overlong name is a
+/// no-op with the error named (v1 name rules); live sends
+/// `spaces.update` with only the changed fields riding
+/// the call (busy until its settle, error stays inline);
+/// seeded/no-client refuses named, never fakes a rename.
+pub(crate) fn commit_edit_space(s: &mut State) {
+    if s.rest.space_busy {
+        return;
+    }
+    let Some(Dialog::EditSpace { space_id, color }) = s.rest.dialog.clone() else {
+        return;
+    };
+    let name = s.rest.dialog_input.text.trim().to_owned();
+    if name.is_empty() {
+        s.rest.dialog_error = Some("Give the space a name.".to_owned());
+        return;
+    }
+    if name.chars().count() > 32 {
+        s.rest.dialog_error = Some("Space names can be up to 32 characters.".to_owned());
+        return;
+    }
+    if s.client.is_none() {
+        s.rest.dialog_error = Some("Not connected to kokod — change not sent.".to_owned());
+        return;
+    }
+    s.rest.dialog_error = None;
+    s.rest.space_busy = true;
+    s.rest.palette_outbox.push(PaletteCall::UpdateSpace {
+        space_id,
+        name,
+        color,
+    });
+}
+
+/// Confirm deleting the dialog's space: the default space
+/// never reaches here (editor hides Delete, v1
+/// `canDeleteSpace`); seeded/no-client refuses named.
+pub(crate) fn commit_delete_space(s: &mut State) {
+    if s.rest.space_busy {
+        return;
+    }
+    let Some(Dialog::DeleteSpace { space_id }) = s.rest.dialog.clone() else {
+        return;
+    };
+    let Some(space) = s.rest.spaces.iter().find(|sp| sp.id == space_id) else {
+        s.rest.dialog = None;
+        return;
+    };
+    if space.is_default {
+        s.rest.dialog_error = Some("Your default space can't be deleted.".to_owned());
+        return;
+    }
+    if s.client.is_none() {
+        s.rest.dialog_error = Some("Not connected to kokod — change not sent.".to_owned());
+        return;
+    }
+    let name = space.name.clone();
+    s.rest.dialog_error = None;
+    s.rest.space_busy = true;
+    s.rest
+        .palette_outbox
+        .push(PaletteCall::DeleteSpace { space_id, name });
+}
+
+/// Move a project to `space_id` (move dialog row):
+/// optimistic placement (v1), `spaces.place` live with
+/// the self machine when known, refusal rolls back in
+/// main's fold. Seeded/no-client and already-there refuse
+/// named / no-op; free chat is never in a space.
+pub(crate) fn move_project_to_space(s: &mut State, project_id: &str, space_id: &str) {
+    let Some(space) = s.rest.spaces.iter().find(|sp| sp.id == space_id) else {
+        return;
+    };
+    let space_name = space.name.clone();
+    let Some(project) = s.projects.iter_mut().find(|p| p.id == project_id) else {
+        return;
+    };
+    if project.id.is_empty() || project.id == crate::daemon::FREE_CHAT_PROJECT_ID {
+        return;
+    }
+    if project.space_id.as_deref() == Some(space_id) {
+        s.rest.dialog = None;
+        return;
+    }
+    if s.client.is_none() {
+        s.rest.dialog = None;
+        s.rest.notice = Some("Not connected to kokod — change not sent.".to_owned());
+        return;
+    }
+    let previous = project.space_id.clone();
+    let project_name = project.name.clone();
+    let group = project.group;
+    project.space_id = Some(space_id.to_owned());
+    let machine_id = s
+        .rest
+        .machines
+        .iter()
+        .find(|machine| machine.local)
+        .map(|machine| machine.id.clone())
+        .filter(|id| !id.is_empty());
+    s.rest.dialog = None;
+    s.rest.palette_outbox.push(PaletteCall::PlaceProject {
+        project_id: project_id.to_owned(),
+        project_name,
+        group,
+        machine_id,
+        space_id: space_id.to_owned(),
+        space_name,
+        previous,
+    });
 }
 
 /// Go back: pop the back stack to the previous thread/page
@@ -3579,6 +4063,19 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         }
         PaletteAction::CopySurface => return Some(surface_copy_text(s)),
         PaletteAction::NewSpace => open_new_space(s),
+        PaletteAction::SwitchSpace(id) => {
+            // v1 `switchSpace`: another space becomes
+            // active (persisted); per-space remembered
+            // chat owed.
+            if s.rest.spaces.iter().any(|sp| sp.id == id) {
+                s.rest.set_active_space(Some(id));
+            }
+        }
+        PaletteAction::RenameSpace => {
+            if let Some(id) = s.rest.active_space.clone() {
+                open_edit_space(s, &id);
+            }
+        }
         PaletteAction::NewChat => {
             s.record_nav();
             s.rest.page = Page::Home;
@@ -8637,6 +9134,241 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                 t,
             )
         }
+        Some(Dialog::EditSpace { space_id, color }) => {
+            // v1 SpaceEditor subset: name field + the eight
+            // swatches; logo/icon grid owed. Save sends
+            // `spaces.update`; Delete (non-default only)
+            // opens the confirm.
+            let space = s.rest.spaces.iter().find(|sp| &sp.id == space_id);
+            let can_delete = space.is_some_and(|sp| !sp.is_default);
+            let mut swatches = row().gap(8.0);
+            for slug in SPACE_COLORS {
+                let (fill, _) = space_swatch(slug);
+                let picked = color == slug;
+                swatches = swatches.child(
+                    el().key(format!("space-swatch-{slug}"))
+                        .role("button")
+                        .label(format!("{slug} space colour"))
+                        .a11y_selected(picked)
+                        .size(28.0, 28.0)
+                        .radius(14.0)
+                        .fill(crate::hue(fill))
+                        .border(
+                            if picked { 2.0 } else { 1.0 },
+                            if picked { t.text } else { t.wash(0.12) },
+                        )
+                        .hover(t.wash(0.08))
+                        .on_press(move |s: &mut State| {
+                            if let Some(Dialog::EditSpace { color, .. }) = &mut s.rest.dialog {
+                                *color = slug.to_owned();
+                            }
+                        }),
+                );
+            }
+            let mut body = col()
+                .px(16.0)
+                .pb(4.0)
+                .gap(12.0)
+                .child(
+                    col()
+                        .gap(6.0)
+                        .child(label("Space name", 12.0, 500.0, t.dim(0.62)))
+                        .child(
+                            row()
+                                .h(38.0)
+                                .items_center()
+                                .px(12.0)
+                                .radius(9.0)
+                                .fill(t.popover_field)
+                                .border(1.0, t.wash(0.08))
+                                .child(
+                                    text_input(&s.rest.dialog_input, font(15.0, 400.0))
+                                        .single_line()
+                                        .key("edit-space-name")
+                                        .label("Space name")
+                                        .color(t.text)
+                                        .placeholder("Name", t.dim(0.4))
+                                        .on_edit(|s: &mut State| &mut s.rest.dialog_input)
+                                        .on_submit(|s: &mut State, _| commit_edit_space(s))
+                                        .grow(1.0)
+                                        .shrink(),
+                                ),
+                        ),
+                )
+                .child(swatches);
+            if let Some(error) = &s.rest.dialog_error {
+                body = body.child(
+                    label(error, 13.0, 400.0, t.red)
+                        .key("edit-space-error")
+                        .wrap(),
+                );
+            }
+            let delete_id = space_id.clone();
+            let mut footer = row().gap(8.0);
+            if can_delete {
+                footer = footer.child(dialog_button(
+                    "dialog-delete-space",
+                    "Delete space…",
+                    DialogButton::Destructive,
+                    t,
+                    move |s: &mut State| {
+                        s.rest.dialog_error = None;
+                        s.rest.dialog = Some(Dialog::DeleteSpace {
+                            space_id: delete_id.clone(),
+                        });
+                    },
+                ));
+            }
+            footer = footer
+                .child(dialog_button(
+                    "dialog-cancel",
+                    "Cancel",
+                    DialogButton::Secondary,
+                    t,
+                    |s: &mut State| {
+                        if !s.rest.space_busy {
+                            s.rest.dialog = None;
+                            s.rest.dialog_error = None;
+                        }
+                    },
+                ))
+                .child(dialog_button(
+                    "dialog-confirm",
+                    if s.rest.space_busy {
+                        "Saving…"
+                    } else {
+                        "Save"
+                    },
+                    DialogButton::Primary,
+                    t,
+                    commit_edit_space,
+                ));
+            dialog_shell("Edit space", "Rename it or pick a colour.", body, footer, t)
+        }
+        Some(Dialog::DeleteSpace { space_id }) => {
+            // v1 DeleteSpace copy: where its projects go.
+            let space = s.rest.spaces.iter().find(|sp| &sp.id == space_id);
+            let (title, desc) = match space {
+                Some(space) => {
+                    let target = space_delete_target(&s.rest.spaces, space_id)
+                        .map_or_else(String::new, |sp| sp.name.clone());
+                    let inside: Vec<&str> = s
+                        .projects
+                        .iter()
+                        .filter(|p| p.space_id.as_deref() == Some(space_id.as_str()))
+                        .map(|p| p.name.as_str())
+                        .collect();
+                    let desc = match inside.len() {
+                        0 => "This space has no projects.".to_owned(),
+                        1 => format!(
+                            "{} moves to {target}, with its threads, notes and tasks.",
+                            inside[0]
+                        ),
+                        n => format!(
+                            "Its {n} projects move to {target}, with their threads, notes and tasks."
+                        ),
+                    };
+                    (format!("Delete “{}”?", space.name), desc)
+                }
+                None => ("Delete space?".to_owned(), String::new()),
+            };
+            let mut body = col().px(16.0).pb(4.0);
+            if let Some(error) = &s.rest.dialog_error {
+                body = body.child(
+                    label(error, 13.0, 400.0, t.red)
+                        .key("delete-space-error")
+                        .wrap(),
+                );
+            }
+            dialog_shell(
+                &title,
+                &desc,
+                body,
+                row()
+                    .gap(8.0)
+                    .child(dialog_button(
+                        "dialog-cancel",
+                        "Cancel",
+                        DialogButton::Secondary,
+                        t,
+                        |s: &mut State| {
+                            if !s.rest.space_busy {
+                                s.rest.dialog = None;
+                                s.rest.dialog_error = None;
+                            }
+                        },
+                    ))
+                    .child(dialog_button(
+                        "dialog-confirm",
+                        if s.rest.space_busy {
+                            "Deleting…"
+                        } else {
+                            "Delete space"
+                        },
+                        DialogButton::Destructive,
+                        t,
+                        commit_delete_space,
+                    )),
+                t,
+            )
+        }
+        Some(Dialog::MoveProject { project_id }) => {
+            // v1 MoveToSpace rows: every other space, tile
+            // initials on its swatch. "New space…" owed.
+            let project = s.projects.iter().find(|p| &p.id == project_id);
+            let mut rows = col().px(8.0).pb(4.0);
+            for space in
+                s.rest.spaces.iter().filter(|sp| {
+                    Some(sp.id.as_str()) != project.and_then(|p| p.space_id.as_deref())
+                })
+            {
+                let (fill, ink) = space_swatch(&space.color);
+                let initials = space_initials(&space.name);
+                let pid = project_id.clone();
+                let sid = space.id.clone();
+                rows = rows.child(
+                    row()
+                        .key(format!("move-to-space-{}", space.id))
+                        .role("button")
+                        .label(space.name.clone())
+                        .h(36.0)
+                        .items_center()
+                        .gap(10.0)
+                        .px(10.0)
+                        .radius(9.0)
+                        .hover(t.wash(0.05))
+                        .on_press(move |s: &mut State| {
+                            move_project_to_space(s, &pid, &sid);
+                        })
+                        .child(
+                            el().size(20.0, 20.0)
+                                .radius(6.0)
+                                .center()
+                                .fill(crate::hue(fill))
+                                .child(label(
+                                    if initials.is_empty() { "?" } else { &initials },
+                                    10.0,
+                                    600.0,
+                                    crate::hue(ink),
+                                )),
+                        )
+                        .child(label(&space.name, 14.0, 400.0, t.text)),
+                );
+            }
+            dialog_shell(
+                "Move to space",
+                &project.map_or_else(String::new, |p| p.name.clone()),
+                rows,
+                dialog_button(
+                    "dialog-cancel",
+                    "Cancel",
+                    DialogButton::Secondary,
+                    t,
+                    |s: &mut State| s.rest.dialog = None,
+                ),
+                t,
+            )
+        }
         None => el().size(0.0, 0.0),
     }
 }
@@ -10523,7 +11255,7 @@ mod tests {
             call: Box::new(PaletteCall::Archive {
                 thread_id: "t-live".to_owned(),
             }),
-            result: Ok(Vec::new()),
+            result: Ok(Vec::new().into()),
         });
         assert_eq!(s.thread_count(), count - 1, "row dropped on settle");
         assert!(flat_thread_index(&s, "t-live").is_none());
@@ -10632,7 +11364,7 @@ mod tests {
             &PaletteCall::Archive {
                 thread_id: "t-live".to_owned(),
             },
-            Ok(Vec::new()),
+            Ok(Vec::new().into()),
         );
         assert!(s.rest.archived_key.is_none());
         assert!(matches!(s.rest.archived, Load::Idle));
@@ -10696,7 +11428,10 @@ mod tests {
             Ok(vec![Space {
                 id: "sp2".to_owned(),
                 name: "Play".to_owned(),
-            }]),
+                color: "green".to_owned(),
+                is_default: false,
+            }]
+            .into()),
         );
         assert!(!s.rest.space_busy && s.rest.dialog.is_none());
         assert_eq!(s.rest.active_space.as_deref(), Some("sp2"));
@@ -10722,12 +11457,17 @@ mod tests {
                 Space {
                     id: "sp-work".to_owned(),
                     name: "Work".to_owned(),
+                    color: "blue".to_owned(),
+                    is_default: true,
                 },
                 Space {
                     id: "sp-play".to_owned(),
                     name: "Play".to_owned(),
+                    color: "pink".to_owned(),
+                    is_default: false,
                 },
-            ]),
+            ]
+            .into()),
         );
         assert_eq!(s.rest.active_space.as_deref(), Some("sp-work"));
         assert!(s.project_in_space(&s.projects[0]));
@@ -10764,10 +11504,215 @@ mod tests {
             Ok(vec![Space {
                 id: "sp-play".to_owned(),
                 name: "Play".to_owned(),
-            }]),
+                color: "pink".to_owned(),
+                is_default: true,
+            }]
+            .into()),
         );
         assert_eq!(s.rest.active_space.as_deref(), Some("sp-play"));
         assert!(s.project_in_space(&s.projects[1]));
+    }
+
+    fn space(id: &str, name: &str, color: &str) -> Space {
+        Space {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            color: color.to_owned(),
+            is_default: false,
+        }
+    }
+
+    fn default_space(id: &str, name: &str, color: &str) -> Space {
+        Space {
+            is_default: true,
+            ..space(id, name, color)
+        }
+    }
+
+    #[test]
+    fn space_helpers_match_v1() {
+        // spaceInitials / nextSpaceColor / deleteTarget.
+        assert_eq!(space_initials("Side Projects"), "SP");
+        assert_eq!(space_initials("Work"), "W");
+        assert_eq!(space_initials("  my-cool_space.name "), "MC");
+        assert_eq!(space_initials("🎉 party"), "P");
+        assert_eq!(space_initials("🎉"), "");
+        let spaces = vec![
+            default_space("a", "Personal", "blue"),
+            space("b", "Work", "green"),
+        ];
+        assert_eq!(next_space_color(&spaces), "purple");
+        assert_eq!(
+            space_delete_target(&spaces, "b").map(|sp| sp.id.as_str()),
+            Some("a")
+        );
+        assert!(space_delete_target(&spaces, "a").is_none());
+        assert!(space_delete_target(&spaces[..1], "a").is_none());
+        // Unknown colour paints blue (v1 SpaceLogo).
+        assert_eq!(space_swatch("chartreuse"), space_swatch("blue"));
+        assert_eq!(space_swatch("amber").1, 0x001F_1405);
+    }
+
+    #[test]
+    fn space_editor_delete_and_move_refuse_seeded_and_fold_live() {
+        let mut s = State::default();
+        s.rest.spaces = vec![
+            default_space("sp-home", "Personal", "blue"),
+            space("sp-work", "Work", "green"),
+        ];
+        s.rest.active_space = Some("sp-work".to_owned());
+        s.projects[0].id = "p-alpha".to_owned();
+        s.projects[0].space_id = Some("sp-work".to_owned());
+        // Seeded/no-client: rename, delete and move refuse
+        // named; nothing changes, nothing queues.
+        open_edit_space(&mut s, "sp-work");
+        s.rest.dialog_input = TextEdit::new("Job");
+        commit_edit_space(&mut s);
+        assert!(s.rest.dialog_error.is_some());
+        assert_eq!(s.rest.spaces[1].name, "Work");
+        s.rest.dialog = Some(Dialog::DeleteSpace {
+            space_id: "sp-work".to_owned(),
+        });
+        commit_delete_space(&mut s);
+        assert!(s.rest.dialog_error.is_some());
+        assert_eq!(s.rest.spaces.len(), 2);
+        move_project_to_space(&mut s, "p-alpha", "sp-home");
+        assert_eq!(s.projects[0].space_id.as_deref(), Some("sp-work"));
+        assert!(s.rest.palette_outbox.is_empty());
+        assert!(s.rest.notice.is_some());
+        // Default space never deletes, even live.
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+        s.client = Some(crate::daemon::Handle {
+            events: ev_rx,
+            commands: cmd_tx,
+        });
+        s.rest.dialog = Some(Dialog::DeleteSpace {
+            space_id: "sp-home".to_owned(),
+        });
+        commit_delete_space(&mut s);
+        assert!(s.rest.palette_outbox.is_empty());
+        // Live rename/recolor queues spaces.update; the
+        // settle adopts the daemon row and closes.
+        open_edit_space(&mut s, "sp-work");
+        s.rest.dialog_input = TextEdit::new("  Job  ");
+        if let Some(Dialog::EditSpace { color, .. }) = &mut s.rest.dialog {
+            *color = "pink".to_owned();
+        }
+        commit_edit_space(&mut s);
+        assert!(s.rest.space_busy);
+        assert_eq!(
+            s.rest.palette_outbox,
+            vec![PaletteCall::UpdateSpace {
+                space_id: "sp-work".to_owned(),
+                name: "Job".to_owned(),
+                color: "pink".to_owned(),
+            }]
+        );
+        s.rest.palette_outbox.clear();
+        s.rest.apply_palette(
+            &PaletteCall::UpdateSpace {
+                space_id: "sp-work".to_owned(),
+                name: "Job".to_owned(),
+                color: "pink".to_owned(),
+            },
+            Ok(vec![space("sp-work", "Job", "pink")].into()),
+        );
+        assert!(!s.rest.space_busy && s.rest.dialog.is_none());
+        assert_eq!(s.rest.spaces[1].name, "Job");
+        assert_eq!(s.rest.spaces[1].color, "pink");
+        // A refused update keeps the editor open, named.
+        open_edit_space(&mut s, "sp-work");
+        s.rest.apply_palette(
+            &PaletteCall::UpdateSpace {
+                space_id: "sp-work".to_owned(),
+                name: "Job".to_owned(),
+                color: "pink".to_owned(),
+            },
+            Err("You already have a space named Job.".to_owned()),
+        );
+        assert!(s.rest.dialog.is_some());
+        assert!(s.rest.dialog_error.is_some());
+        // Live move: optimistic, queues spaces.place shape
+        // (no self machine known -> fallback fields), the
+        // settle notices; already-there is a no-op.
+        s.rest.dialog = None;
+        move_project_to_space(&mut s, "p-alpha", "sp-home");
+        assert_eq!(s.projects[0].space_id.as_deref(), Some("sp-home"));
+        assert!(matches!(
+            s.rest.palette_outbox.as_slice(),
+            [PaletteCall::PlaceProject { machine_id: None, previous: Some(prev), .. }]
+                if prev == "sp-work"
+        ));
+        let call = s.rest.palette_outbox.remove(0);
+        s.rest.apply_palette(&call, Ok(PaletteOutcome::default()));
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("Moved Alpha Service to Personal")
+        );
+        move_project_to_space(&mut s, "p-alpha", "sp-home");
+        assert!(s.rest.palette_outbox.is_empty());
+        // Live delete settle: space drops, active settles
+        // on moved_to, notice names it.
+        s.projects[0].space_id = Some("sp-work".to_owned());
+        s.rest.dialog = Some(Dialog::DeleteSpace {
+            space_id: "sp-work".to_owned(),
+        });
+        commit_delete_space(&mut s);
+        let call = s.rest.palette_outbox.remove(0);
+        s.rest.apply_palette(
+            &call,
+            Ok(PaletteOutcome {
+                spaces: Vec::new(),
+                moved_to: Some("sp-home".to_owned()),
+            }),
+        );
+        assert_eq!(s.rest.spaces.len(), 1);
+        assert_eq!(s.rest.active_space.as_deref(), Some("sp-home"));
+        assert_eq!(s.rest.notice.as_deref(), Some("Deleted Job"));
+        assert!(s.rest.dialog.is_none());
+    }
+
+    #[test]
+    fn palette_space_switch_and_rename_rows() {
+        let mut s = State::default();
+        // No spaces: no rows (seeded palette unchanged).
+        let labels: Vec<String> = palette_items(&s).iter().map(|i| i.label.clone()).collect();
+        assert!(!labels.iter().any(|l| l.starts_with("Switch to")));
+        assert!(!labels.iter().any(|l| l == "Rename space…"));
+        s.rest.spaces = vec![
+            default_space("sp-home", "Personal", "blue"),
+            space("sp-work", "Work", "green"),
+        ];
+        s.rest.active_space = Some("sp-home".to_owned());
+        let labels: Vec<String> = palette_items(&s).iter().map(|i| i.label.clone()).collect();
+        assert!(labels.iter().any(|l| l == "Switch to Work"));
+        assert!(!labels.iter().any(|l| l == "Switch to Personal"));
+        assert!(labels.iter().any(|l| l == "Rename space…"));
+        run_palette(&mut s, PaletteAction::SwitchSpace("sp-work".to_owned()));
+        assert_eq!(s.rest.active_space.as_deref(), Some("sp-work"));
+        run_palette(&mut s, PaletteAction::RenameSpace);
+        assert!(matches!(
+            s.rest.dialog,
+            Some(Dialog::EditSpace { ref space_id, .. }) if space_id == "sp-work"
+        ));
+    }
+
+    #[test]
+    fn active_space_prefs_roundtrip_and_tolerant_read() {
+        let dir =
+            std::env::temp_dir().join(format!("koko-rune-space-prefs-{}", std::process::id()));
+        let path = dir.join("space-prefs.json");
+        assert_eq!(load_active_space_from(&path), None);
+        save_active_space_to(&path, Some("sp-work")).unwrap();
+        assert_eq!(load_active_space_from(&path).as_deref(), Some("sp-work"));
+        save_active_space_to(&path, None).unwrap();
+        assert_eq!(load_active_space_from(&path), None);
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load_active_space_from(&path), None);
+        std::fs::write(&path, r#"{"space-id": "  "}"#).unwrap();
+        assert_eq!(load_active_space_from(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2497,6 +2497,30 @@ impl State {
                         }
                     }
                 }
+                // A settled delete folds its projects to
+                // `moved_to` at once (v1 `deleteSpace`; the
+                // projects notification follows). A refused
+                // move rolls the optimistic placement back.
+                if let Ok(outcome) = &result
+                    && let rest::PaletteCall::DeleteSpace { space_id, .. } = &*call
+                    && let Some(moved_to) = &outcome.moved_to
+                {
+                    for p in &mut self.projects {
+                        if p.space_id.as_deref() == Some(space_id.as_str()) {
+                            p.space_id = Some(moved_to.clone());
+                        }
+                    }
+                }
+                if result.is_err()
+                    && let rest::PaletteCall::PlaceProject {
+                        project_id,
+                        previous,
+                        ..
+                    } = &*call
+                    && let Some(p) = self.projects.iter_mut().find(|p| &p.id == project_id)
+                {
+                    p.space_id = previous.clone();
+                }
                 self.rest.apply_palette(&call, result);
             }
             daemon::Event::SettingsCall { call, result } => {
@@ -3287,11 +3311,11 @@ fn rail(s: &State, t: Tokens) -> El {
     } {
         let active = s.rest.active_space.as_deref() == Some(space.id.as_str());
         let id = space.id.clone();
-        let initial = space
-            .name
-            .chars()
-            .next()
-            .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
+        let edit_id = space.id.clone();
+        // v1 SpaceLogo tile: initials on the swatch fill;
+        // the active tile keeps the rail wash behind it.
+        let (fill, ink) = rest::space_swatch(&space.color);
+        let initials = rest::space_initials(&space.name);
         col_ = col_.child(
             el().key(format!("rail-space-{id}"))
                 .role("button")
@@ -3307,9 +3331,29 @@ fn rail(s: &State, t: Tokens) -> El {
                 })
                 .hover(t.wash(0.037))
                 .on_press(move |s: &mut State| {
-                    s.rest.active_space = Some(id.clone());
+                    s.rest.set_active_space(Some(id.clone()));
                 })
-                .child(label(&initial, 14.0, 600.0, t.pack(0x006C_B4EE))),
+                .on_secondary_press_local(
+                    move |s: &mut State, _e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                        rest::open_edit_space(s, &edit_id);
+                    },
+                )
+                .child(
+                    el().size(32.0, 32.0)
+                        .radius(9.0)
+                        .center()
+                        .fill(hue(fill))
+                        .child(label(
+                            if initials.is_empty() { "?" } else { &initials },
+                            if initials.chars().count() > 1 {
+                                13.0
+                            } else {
+                                15.0
+                            },
+                            600.0,
+                            hue(ink),
+                        )),
+                ),
         );
     }
     col_.child(el().w(24.0).h(1.0).my(8.0).fill(t.dim(0.12)))
@@ -3592,6 +3636,21 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 p.collapsed = !p.collapsed;
             }
         })
+        // v1 project context menu's Move to space, as a
+        // dialog (no context-menu surface yet): secondary
+        // press on the header, only once spaces exist.
+        .on_secondary_press_local(
+            move |s: &mut State, _e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                if s.rest.spaces.len() >= 2
+                    && let Some(p) = s.projects.get(pi)
+                    && !p.id.is_empty()
+                    && p.id != daemon::FREE_CHAT_PROJECT_ID
+                {
+                    let project_id = p.id.clone();
+                    s.rest.dialog = Some(rest::Dialog::MoveProject { project_id });
+                }
+            },
+        )
         .child(
             // v1 ProjectMark: group layers-01, open
             // folder-open, closed folder-01, ink 0.95.
@@ -10454,6 +10513,10 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Usage fill/tab prefs load live only; seeded scenes
     // keep remaining + Usage tab.
     s.features.load_usage_prefs();
+    // Persisted active space (space-prefs.json) loads
+    // live only; seeded scenes keep no active space. It
+    // scopes already while spaces.list is in flight (v1).
+    s.rest.load_active_space();
     // Agent toasts: nothing predating this window announces.
     s.toasts.started_unix = daemon::now_unix();
     s.settings.load_question_drafts();
@@ -11162,6 +11225,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                                 th.settled = false;
                             }
                         }
+                    }
+                    if let rest::PaletteCall::PlaceProject {
+                        project_id,
+                        previous,
+                        ..
+                    } = &call
+                        && let Some(p) = s.projects.iter_mut().find(|p| &p.id == project_id)
+                    {
+                        p.space_id = previous.clone();
                     }
                     s.rest.apply_palette(
                         &call,
