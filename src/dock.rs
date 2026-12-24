@@ -3451,7 +3451,15 @@ fn change_row(
                 .items_center()
                 .px(6.0)
                 .radius(10.0)
-                .fill(t.wash(0.05))
+                // Ref chip fill #e9e8e2 light / #171717
+                // dark (8b581ff changes); wash 0.05 painted
+                // #e6e5df / #212121, the dark pill a step
+                // too visible against the card.
+                .fill(if t.dark {
+                    hue(0x0017_1717)
+                } else {
+                    hue(0x00E9_E8E2)
+                })
                 .child(label("generated", 10.0, 400.0, t.dim(0.62)).h(16.0)),
         );
     }
@@ -3940,7 +3948,14 @@ fn commit_row(
     }
     // Graph lane: line through, node centred on the row
     // (HEAD filled, no line above the first commit).
-    let node_color = if head { head_c } else { t.dim(0.30) };
+    // Dim split: ref lane/ring cores #b0afab light /
+    // #525250 dark in the 8b581ff refs; dim 0.30 painted
+    // #adaca8 / #5b5b5b, the dark core 9 over the ref.
+    let node_color = if head {
+        head_c
+    } else {
+        t.dim(if t.dark { 0.265 } else { 0.285 })
+    };
     let lane_color = node_color;
     let lane = col()
         .w(14.0)
@@ -4027,7 +4042,10 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
             "history-scope",
             &["Current", "All"],
             usize::from(dock.history_all),
-            8.0,
+            // 7.5: ref track x1172-1262 with Current ink
+            // x1182-1223 (8b581ff history); pad 8 sat the
+            // track 2px left and 2px wide.
+            7.5,
             Tone::Accent,
             t,
             |s: &mut State, i: usize| {
@@ -4566,14 +4584,20 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             None => (0, 0),
         }
     };
-    let mut filter_row = row().items_center().gap(6.0).child(search(
-        "diff-files-filter",
-        &dock.changes_filter,
-        "Filter files",
-        24.0,
-        t,
-        |s: &mut State| &mut s.dock.changes_filter,
-    ));
+    // mr7: ref filter field ends x1256, 7px short of the
+    // header padding edge (8b581ff changes/history);
+    // full-width ours ended x1263.
+    let mut filter_row = row().items_center().gap(6.0).child(
+        search(
+            "diff-files-filter",
+            &dock.changes_filter,
+            "Filter files",
+            24.0,
+            t,
+            |s: &mut State| &mut s.dock.changes_filter,
+        )
+        .mr(7.0),
+    );
     if filtering && shown == 0 && total > 0 {
         filter_row = filter_row.child(
             label(&format!("{shown} of {total}"), 11.0, 400.0, t.dim(0.45))
@@ -5145,6 +5169,18 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
             hue(0x000A_3069),
         )
     };
+    // Light syntax ink a step under the Primer cores:
+    // hinted solid stems vs v1 LCD spread (alpha 0.95
+    // measured +0.02 editor light, dark neutral).
+    let a = if t.dark { 1.0 } else { 0.95 };
+    let (keyword, orange, blue, func, comment, string) = (
+        keyword.alpha(a),
+        orange.alpha(a),
+        blue.alpha(a),
+        func.alpha(a),
+        comment.alpha(a),
+        string.alpha(a),
+    );
     const KEYWORDS: &[&str] = &[
         "use", "pub", "struct", "impl", "fn", "let", "mut", "match", "if", "else", "return",
         "crate", "enum", "trait", "type", "const", "static", "ref", "move", "loop", "while", "for",
@@ -6742,8 +6778,10 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
                 .mt(-1.0)
                 .font(font(12.0, 400.0).mono().lh(20.0))
                 // Plain code ink is the text token in v1;
-                // dark ref cores sit a step under it.
-                .color(if t.dark { t.dim(0.95) } else { t.text })
+                // dark ref cores sit a step under it
+                // (hinted solid stems vs v1 LCD spread).
+                // Light dim 0.98 measured -0.04, text kept.
+                .color(if t.dark { t.dim(0.94) } else { t.text })
                 .truncate(),
         )
 }
