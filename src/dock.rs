@@ -3325,7 +3325,8 @@ fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
             section = section.child(
                 label(sub, 12.0, 400.0, t.dim(if t.dark { 0.31 } else { 0.38 }))
                     .h(21.0)
-                    .pt(3.0)
+                    // pt2: ref detail ink y221, pt3 sat y222.
+                    .pt(2.0)
                     .pl(32.0)
                     .mt(-2.0),
             );
@@ -3889,6 +3890,9 @@ fn files_header(
         .h(38.0)
         .items_center()
         .gap(6.0)
+        // pb2: header ink sat 1px under the refs
+        // (changes y522 vs 521, history y794 vs 793).
+        .pb(2.0)
         .pl(14.0)
         .pr(8.0)
         .child(icon(&PENCIL, 14.0).color(t.text.alpha(if t.dark { 1.0 } else { 0.98 })))
@@ -7278,14 +7282,17 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
         .min_h(0.0)
         .child(
             col()
-                .padding(12.0)
+                .pl(12.0)
+                .pr(13.0)
+                .pt(12.0)
+                .pb(12.0)
                 .gap(8.0)
                 .child(
                     row()
                         .items_center()
                         .gap(8.0)
-                        // mt-2: ref track y105-128 top-aligned
-                        // in the 28px row; centered sat y107.
+                        // mt-3: ref track y105-128; mt-2 sat
+                        // y106-129 (04b022b pulls).
                         .child(
                             segmented(
                                 "dock-links-kind",
@@ -7296,7 +7303,7 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                                 t,
                                 |s: &mut State, i: usize| s.dock.links_pick(Some(i), None),
                             )
-                            .mt(-2.0),
+                            .mt(-3.0),
                         )
                         .child(
                             label(project, 12.0, 400.0, t.dim(0.62))
@@ -7320,7 +7327,9 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                             "dock-links-state",
                             &["Open", "Closed", "All"],
                             dock.links_state,
-                            9.0,
+                            // 9.35: ref track ends x890,
+                            // ours x888 at pad 9.
+                            9.35,
                             Tone::Neutral,
                             t,
                             |s: &mut State, i: usize| s.dock.links_pick(None, Some(i)),
@@ -7334,7 +7343,7 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                                 .items_center()
                                 .gap(2.0)
                                 .pl(8.0)
-                                .pr(6.0)
+                                .pr(7.0)
                                 .radius(8.0)
                                 .fill(t.wash(0.05))
                                 .hover(t.wash(0.08))
@@ -7344,18 +7353,23 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                                 .child(label("Sort", 12.0, 500.0, t.text))
                                 .child(icon(&CHEV_D, 12.0).color(t.dim(0.62))),
                         )
-                        .child(search(
-                            "dock-links-search",
-                            &dock.links_search,
-                            if dock.links_kind == 0 {
-                                "Search pull requests"
-                            } else {
-                                "Search issues"
-                            },
-                            24.0,
-                            t,
-                            |s: &mut State| &mut s.dock.links_search,
-                        )),
+                        .child(
+                            search(
+                                "dock-links-search",
+                                &dock.links_search,
+                                if dock.links_kind == 0 {
+                                    "Search pull requests"
+                                } else {
+                                    "Search issues"
+                                },
+                                24.0,
+                                t,
+                                |s: &mut State| &mut s.dock.links_search,
+                            )
+                            // Ref Sort-to-search gap is ~2px,
+                            // not the row's 8 (search x952).
+                            .ml(-6.0),
+                        ),
                 ),
         )
         .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
@@ -7447,7 +7461,10 @@ fn artifact_card(
         .ml(12.0)
         .mr(13.0)
         .mb(12.0)
-        .padding(12.0)
+        .pt(12.0)
+        .pb(12.0)
+        .pl(13.0)
+        .pr(11.0)
         .radius(14.0)
         .fill(t.wash(0.035))
         .border(1.0, t.dim(0.08))
