@@ -325,3 +325,108 @@ Unsigned (SmartScreen may warn), Grope's Windows
 device test still zero — not release-ready.
 Literal 100.00% not reachable (text AA/LCD
 fringe); do not promise it.
+
+## r25 merge: `2962731` -> `3a08825` — 2026-12-25
+
+Latest koko main re-verified unchanged at merge and
+at report time: `04b022b1c907021d032c49e50e300ce0875c1948`
+(v0.4.5); no pin/refs/kokod chase owed. Merged all
+three r25 lanes (off `2962731`) onto main, no
+conflicts, keeping both sides: `feat/dock-r25`
+`6d9ceb6` (search/button 1px geometry),
+`feat/term-find-r25` `458f25f` (trailing +/panel
+header ink), `feat/sweep-r25` `8fe4b9a`
+(picker/general/onboarding/transcript). Head
+`3a08825`.
+
+Gate, local: `cargo fmt --check` clean, `cargo
+clippy --workspace --all-targets -- -D warnings`
+clean, `cargo test --workspace` green (297 + 11),
+ohmyrust audit 0 errors / 56 warnings, normalized
+score 96. CI 51656971892 at `3a08825`: linux +
+windows success (bundled kokod `04b022b`, daemon
+smoke, upgrade smoke, silent install/uninstall).
+
+Exact measure from CI 51656971892 linux `snaps`
+(69 scenes), Δ8 whole-frame 1280x820, 48 frames,
+unrounded per-frame, vs `parity/*/reference-04b022b/`:
+
+- **18-surface mean 96.3057% — 3.6943 behind**
+- **per-image mean 95.9930% — 4.0070 behind**
+
+Up from `8f42c37` 96.2393 / 95.9157 (same refs;
+delta includes r23/r24 landed since): dock
+94.9448 -> 95.0551, onboarding 95.5525 -> 95.9115,
+picker 96.0338 -> 96.1227, terminal 95.1496 ->
+95.2238, find 95.3179 -> 95.3878, settings-general
+95.7820 -> 95.8541, transcript 95.4899 -> 95.5597,
+projects 95.3422 -> 95.4121, sidebar 97.6653 ->
+97.7352, composer 97.7797 -> 97.8498. Worst surface
+dock 95.0551, then terminal 95.2238, find 95.3878;
+worst frame dock-editor-dark 94.1399; best composer
+97.8498.
+
+| surface | mean | light | dark |
+|---|---:|---:|---:|
+| composer | 97.8498 | 97.92 | 97.78 |
+| sidebar | 97.7352 | 97.82 | 97.65 |
+| settings-agents | 97.2657 | 97.43 | 97.10 |
+| settings-accounts | 97.0334 | 97.12 | 96.94 |
+| tasks | 96.9629 | 97.07 | 96.86 |
+| schedules | 96.6590 | 96.83 | 96.49 |
+| machines | 96.6348 | 96.75 | 96.51 |
+| requests | 96.4582 | 96.57 | 96.35 |
+| palette | 96.2119 | 96.36 | 96.06 |
+| settings-appearance | 96.1645 | 96.23 | 96.10 |
+| picker | 96.1227 | 96.24 | 96.01 |
+| onboarding | 95.9115 | 96.35 | 95.48 |
+| settings-general | 95.8541 | 95.98 | 95.72 |
+| transcript | 95.5597 | 95.70 | 95.42 |
+| projects | 95.4121 | 95.56 | 95.26 |
+| find | 95.3878 | 95.54 | 95.23 |
+| terminal | 95.2238 | 95.38 | 95.07 |
+| dock | 95.0551 | — | — |
+
+Dock tabs: files 95.5840 (95.76/95.41), notes
+95.4400 (95.63/95.25), previews 95.2345
+(95.45/95.02), pulls 94.9361 (95.11/94.76),
+changes 94.9295 (95.13/94.73), history 94.7229
+(94.97/94.47), editor 94.5391 (94.94/94.14).
+
+Eye-checked `parity/dock-editor-dark.png` vs ref:
+v1-like (Explorer/webhook.rs editor, syntax ink,
+transcript column, sidebar projects); residual
+glyph AA + sidebar truncation widths.
+`parity/*.png` refreshed from the `3a08825` CI
+snaps (48 tracked PNGs changed).
+
+Windows zips refreshed from green CI 51656971892
+at `3a08825` (linux + windows success, bundled
+kokod `04b022b`), single-entry, `unzip -t` clean,
+sha256-verified against the artifact copies:
+
+- `~/workspace/koko-rune-windows-single.zip`
+  54,224,051 B sha256
+  `6ab09c5b84cf74d8eb578ed0c0d584b74d36a04fa4358a852f57acfe68bda0cf`
+  (single `koko-rune.exe` 137,828,352 B, kokod
+  embedded, own KokoRune data/port/token, v1
+  `~/.koko` never read)
+- `~/workspace/koko-rune-windows-installer.zip`
+  58,725,405 B sha256
+  `226cb553e22335ec5e2a858c998769c0b64a4ba5a5ec8c27939ab7d7754aa8ee`
+  (single `koko-rune-setup.exe` 59,259,949 B,
+  per-user Inno Setup, no admin)
+
+Origin main moved during the CI wait (`3a08825`
+-> `06e6585`: tasks-r25, onboarding-r25,
+thread-r26, setpersist-r26 merges; the `8c84d1a`
+CI linux job failed — not this lane's code);
+this report commit rebased onto it. Measure and
+zips above are `3a08825` exactly; re-measure +
+zip refresh at current head owed to the next
+finisher.
+
+Unsigned (SmartScreen may warn), Grope's Windows
+device test still zero — not release-ready.
+Literal 100.00% not reachable (text AA/LCD
+fringe); do not promise it.
