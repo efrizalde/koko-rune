@@ -183,7 +183,9 @@ const TABS: &[Tab] = &[
     Tab {
         id: "appearance",
         label: "Appearance",
-        desc: "Make Koko feel at home on your desktop.",
+        // v1 8b581ff: no description line; page segmented
+        // sits under the heading instead.
+        desc: "",
         group: "Personal",
         glyph: &SUN,
         keywords: "look feel theme icons privacy",
@@ -5941,9 +5943,14 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
         },
     ));
     if window_active {
-        window_trailing = window_trailing.child(label("In use now", 12.0, 400.0, t.dim(0.62)));
+        window_trailing = window_trailing.child(el().grow(1.0)).child(label(
+            "In use now",
+            12.0,
+            400.0,
+            t.dim(0.62),
+        ));
     } else {
-        window_trailing = window_trailing.child(
+        window_trailing = window_trailing.child(el().grow(1.0)).child(
             row()
                 .key(format!("settings-use-{use_name}"))
                 .role("button")
@@ -5966,11 +5973,33 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                 .child(label(&format!("Use {use_name} theme"), 12.5, 500.0, t.text)),
         );
     }
-    let theme_page = vec![
-        theme_section,
-        section_trailing("Window material", Some(window_trailing), window_rows, t),
-        theme_picker(s, t),
-    ];
+    // v1 WindowMaterialSection header: variant toggle
+    // left, "In use now"/Use button right, no heading text.
+    let window_section = {
+        let hairline = t.wash(if t.dark { 0.082 } else { 0.072 });
+        let mut card = col()
+            .radius(12.0)
+            .fill(card_fill(t))
+            .border(1.0, hairline)
+            .clip_rounded(12.0);
+        for (i, row_el) in window_rows.into_iter().enumerate() {
+            if i > 0 {
+                card = card.child(el().h(1.0).mt(1.0).mb(-1.0).fill(hairline));
+            }
+            card = card.child(row_el);
+        }
+        col()
+            .pb(30.0)
+            .child(
+                row()
+                    .h(40.0)
+                    .pb(12.0)
+                    .items_center()
+                    .child(window_trailing.grow(1.0)),
+            )
+            .child(card)
+    };
+    let theme_page = vec![theme_section, window_section, theme_picker(s, t)];
     let background_page = background_page(s, t);
     let interface_page = vec![
         section("Icons", vec![pack_row], t),
@@ -8340,8 +8369,14 @@ pub fn view(s: &State, t: Tokens) -> El {
         );
     }
     let mut heading = col()
-        .gap(if tab.id == "agents" { 15.0 } else { 11.0 })
-        .pb(if tab.id == "agents" {
+        .gap(if tab.id == "agents" {
+            15.0
+        } else if tab.id == "appearance" {
+            26.0
+        } else {
+            11.0
+        })
+        .pb(if tab.id == "agents" || tab.id == "appearance" {
             20.0
         } else if tab.desc.is_empty() {
             33.0
