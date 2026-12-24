@@ -23,7 +23,7 @@ pub use overlay::overlay;
 
 use rune::{Color, El, TextEdit, col, el, icon, row};
 
-use crate::{MARK, State, Status, Tokens, label};
+use crate::{State, Status, Tokens, label};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
@@ -563,7 +563,7 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         .child(
             el().size(16.0, 16.0)
                 .center()
-                .child(icon(&MARK, 13.0).color(crate::CLAUDE)),
+                .child(crate::settings::provider_mark("claude-code", 13.0, t)),
         )
         .child(col().grow(1.0).shrink().child(top).child(bottom))
 }

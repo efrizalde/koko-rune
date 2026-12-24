@@ -420,14 +420,6 @@ fn backdrop_layer(s: &State, t: Tokens) -> Option<El> {
     Some(layer)
 }
 
-// Claude provider mark #D97757, in linear sRGB.
-const CLAUDE: Color = Color {
-    r: 0.693,
-    g: 0.183,
-    b: 0.098,
-    a: 1.0,
-};
-
 /// Brand/status hues (provider marks, Pending, alerts).
 pub(crate) fn hue(rgb: u32) -> Color {
     Color::srgb(rgb)
@@ -494,7 +486,6 @@ glyphs! {
     CHAT_PLUS = r#"<path d="M3 21 V5.5 A2 2 0 0 1 5 3.5 H19 A2 2 0 0 1 21 5.5 V15.5 A2 2 0 0 1 19 17.5 H6.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 7 V14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M8.5 10.5 H15.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
     ALERT = r#"<path d="M7.76 3.51 A1.75 1.75 0 0 1 9 3 L15 3 A1.75 1.75 0 0 1 16.24 3.51 L20.49 7.76 A1.75 1.75 0 0 1 21 9 L21 15 A1.75 1.75 0 0 1 20.49 16.24 L16.24 20.49 A1.75 1.75 0 0 1 15 21 L9 21 A1.75 1.75 0 0 1 7.76 20.49 L3.51 16.24 A1.75 1.75 0 0 1 3 15 L3 9 A1.75 1.75 0 0 1 3.51 7.76 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 9 L15 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M15 9 L9 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
     PLUS_CIRCLE = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8v8M8 12h8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
     SWAP = r#"<path d="M5.5 12h13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M9 8 5.5 12 9 16M15 8l3.5 4L15 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SPINNER = r#"<path d="M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
@@ -511,17 +502,11 @@ glyphs! {
     BOLT = r#"<path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     SPARKLE = r#"<path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M19 16.5l.8 2.2 2.2.8-2.2.8L19 22.5l-.8-2.2-2.2-.8 2.2-.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>"#;
     GLOBE = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3 12h18M12 3c2.7 2.6 4 5.6 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.6-4-9s1.3-6.4 4-9Z" fill="none" stroke="currentColor" stroke-width="1.7"/>"#;
-    KNOT = r#"<circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 2.8a9.2 9.2 0 0 1 8 4.6M20.8 15a9.2 9.2 0 0 1-6 6.2M8 20.6A9.2 9.2 0 0 1 3.2 12M4.6 6.4A9.2 9.2 0 0 1 12 2.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    PI_MARK = r#"<path d="M4 7.5h16M8.5 7.5v9a3 3 0 0 0 3 3M15.5 7.5v12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
-    A_MARK = r#"<path d="M12 3.5 20.5 20h-4.7L12 11.5 8.2 20H3.5Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#;
-    SWIRL = r#"<path d="M20.5 12a8.5 8.5 0 1 1-2.5-6M20.8 3.8v4.4h-4.4" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/>"#;
-    OC_MARK = r##"<rect x="4.5" y="4.5" width="15" height="15" rx="2" fill="currentColor"/><rect x="9" y="9" width="6" height="6" fill="#fff" fill-opacity="0.85"/>"##;
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X = r#"<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     HAND = r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.8-3.2L3 13.6a1.6 1.6 0 0 1 2.7-1.7L8 14.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHECK = r#"<path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     LOCK_OPEN = r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M8 10.5V7a4 4 0 0 1 7.8-1.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
-    CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
     CLOCK_Q = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHEV_U = r#"<path d="m5.5 14.5 6.5-6.5 6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     PENCIL_Q = r##"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
@@ -705,7 +690,10 @@ const AGENTS: [&str; 8] = [
 /// Other agents show Agent default until providers.list wiring.
 const CODEX_MODELS: [(&str, &str); 6] = [
     ("GPT-6.1-Sol", "Latest workhorse model for coding"),
-    ("GPT-6-Astra", "Frontier intelligence for the hardest tasks"),
+    (
+        "GPT-6-Astra",
+        "Frontier intelligence for the most demanding work",
+    ),
     ("GPT-6-Sol", "Previous generation workhorse model"),
     ("GPT-6-Luna", "Fast and affordable model for everyday tasks"),
     ("GPT-5.6-Sol", "Older generation workhorse model"),
@@ -2778,7 +2766,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .items_center()
         .gap(6.0)
         .pl(25.0)
-        .child(icon(&MARK, 16.0).color(CLAUDE))
+        .child(settings::provider_mark("claude-code", 16.0, t))
         .child(label(selected_title(s), 14.0, 400.0, t.text));
     let right = row()
         .key("titlebar-right")
@@ -2791,7 +2779,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .gap(7.0)
                 .mr(12.0)
                 .child(icon(&SWAP, 16.0).color(t.chrome()))
-                .child(label("Hand off", 13.0, 400.0, t.dim(0.68))),
+                .child(label("Hand off", 13.0, 400.0, t.dim(0.72))),
         )
         .child(chrome_button("tb-more", &DOTS, t, t.chrome()))
         .child(
@@ -2927,7 +2915,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .ml(19.0)
             .radius(9.0)
             .fill(t.wash(0.05))
-            .child(icon(&MARK, 14.0).color(CLAUDE))
+            .child(settings::provider_mark("claude-code", 14.0, t))
             .child(label(selected_title(s), 13.0, 500.0, t.text));
         let cluster = row()
             .key("titlebar-right")
@@ -3356,11 +3344,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .pr(10.0)
             .radius(8.0)
             .fill(t.wash(0.037))
-            .child(
-                el().size(16.0, 16.0)
-                    .center()
-                    .child(icon(&MARK, 14.0).color(CLAUDE)),
-            )
+            .child(el().size(16.0, 16.0).center().child(thread_mark(th, t)))
             .child(
                 text_input(&s.rest.rename_input, font(14.0, 400.0))
                     .single_line()
@@ -3452,11 +3436,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
         .on_press(move |s: &mut State| s.select_thread(idx))
-        .child(
-            el().size(16.0, 16.0)
-                .center()
-                .child(icon(&MARK, 14.0).color(CLAUDE)),
-        )
+        .child(el().size(16.0, 16.0).center().child(thread_mark(th, t)))
         .child(
             label(
                 &th.title,
@@ -4226,7 +4206,7 @@ fn connecting(s: &State, t: Tokens) -> El {
         .items_center()
         .center()
         .gap(16.0)
-        .child(icon(&MARK, 30.0).color(CLAUDE))
+        .child(settings::provider_mark("claude-code", 30.0, t))
         .child(status)
 }
 
@@ -4239,7 +4219,7 @@ fn unavailable(t: Tokens, reason: &str) -> El {
         .items_center()
         .center()
         .gap(10.0)
-        .child(icon(&MARK, 30.0).color(CLAUDE))
+        .child(settings::provider_mark("claude-code", 30.0, t))
         .child(el().h(6.0))
         .child(label(
             "This environment is unavailable.",
@@ -4299,20 +4279,26 @@ fn agent_mark(agent: usize, t: Tokens) -> El {
 /// Provider mark at a given size (rail rings paint 11px,
 /// v1 `ProviderMark size={11}`; picker/composer 13-14).
 fn agent_mark_sized(agent: usize, t: Tokens, size: f32) -> El {
-    // Brand marks in rail order (62b5248 picker refs):
-    // Codex knot, Claude asterisk, OpenCode square, pi,
-    // Oh My Pi (purple pi), Cursor cube, Antigravity A,
-    // Grok swirl.
-    match agent {
-        0 => icon(&KNOT, size + 1.0).color(t.dim(0.8)),
-        1 => icon(&MARK, size).color(CLAUDE),
-        2 => icon(&OC_MARK, size).color(t.dim(0.85)),
-        3 => icon(&PI_MARK, size).color(t.dim(0.85)),
-        4 => icon(&PI_MARK, size).color(hue(0x008C_74CC)),
-        5 => icon(&CUBE, size).color(t.dim(0.75)),
-        6 => icon(&A_MARK, size).color(hue(0x003B_82C4)),
-        _ => icon(&SWIRL, size).color(t.dim(0.8)),
-    }
+    // Real provider brand marks (v1 ProviderMark, shared
+    // with settings), boxed so rail labels stay aligned
+    // whatever the mark's own aspect (OpenCode frame, omp
+    // pi). Generic glyphs read as placeholders vs the
+    // 04b022b picker refs.
+    let kind = AGENT_KINDS.get(agent).copied().unwrap_or("grok-build");
+    el().size(size + 1.0, size + 1.0)
+        .center()
+        .child(settings::provider_mark(kind, size + 1.0, t))
+}
+
+/// Sidebar thread mark: the thread's provider brand mark
+/// (v1 ProviderMark), Claude for seeded/unattributed rows.
+fn thread_mark(th: &Thread, t: Tokens) -> El {
+    let kind = if th.provider_kind.is_empty() {
+        "claude-code"
+    } else {
+        th.provider_kind.as_str()
+    };
+    settings::provider_mark(kind, 14.0, t)
 }
 
 /// Quote glyph (v1 transcript `T.quote`).
@@ -5464,7 +5450,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .hover(t.wash(0.05))
                 .on_press(|s: &mut State| s.picker_agent = agent_count(s))
                 .child(icon(&STAR_O, 13.0).color(t.dim(0.62)))
-                .child(label("Favorites", 13.0, 500.0, t.dim(0.55))),
+                .child(label("Favorites", 13.0, 500.0, t.dim(0.60))),
         )
         .child(el().h(1.0).mx(6.0).mt(5.0).mb(4.0).fill(t.wash(0.07)));
     for i in 0..agent_count(s) {
@@ -5497,7 +5483,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     } else if selected {
                         hue(0x002B_6CB0)
                     } else {
-                        t.dim(0.52)
+                        t.dim(0.60)
                     },
                 )),
         );
@@ -5517,7 +5503,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                 .radius(6.0)
                 .hover(t.wash(0.05))
                 .child(icon(&PLUS, 14.0).color(t.pack(0x00F8_9FBE)))
-                .child(label("Add Provider", 13.0, 500.0, t.dim(0.72))),
+                .child(label("Add Provider", 13.0, 500.0, t.dim(0.70))),
         );
     let query = s.picker_search.text.to_lowercase();
     let mut list = col()
@@ -5626,7 +5612,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                                         el().size(0.0, 0.0)
                                     }),
                             )
-                            .child(label(&choice.desc, 12.5, 400.0, t.dim(0.45)).truncate()),
+                            .child(label(&choice.desc, 12.5, 400.0, t.dim(0.34)).truncate()),
                     )
                     .child(el().grow(1.0))
                     .child(kbd("Ctrl", t))
@@ -5752,7 +5738,7 @@ fn model_picker(s: &State, t: Tokens) -> El {
                                     } else {
                                         format!("Search {} models", agent_name(s, viewed))
                                     },
-                                    t.dim(0.5),
+                                    t.dim(0.42),
                                 )
                                 .on_edit(|s: &mut State| &mut s.picker_search)
                                 .grow(1.0)
@@ -6053,7 +6039,7 @@ fn split_pane(s: &State, t: Tokens) -> El {
                 .gap(6.0)
                 .hover(t.wash(0.037))
                 .on_press(|s: &mut State| rest::focus_split(s))
-                .child(icon(&MARK, 12.0).color(CLAUDE))
+                .child(settings::provider_mark("claude-code", 12.0, t))
                 .child(
                     label(&title, 14.0, 500.0, t.text)
                         .grow(1.0)
@@ -11225,9 +11211,9 @@ fn seed_draft(s: &mut State, mode: Mode) {
 /// (b482d8f model-picker refs).
 fn seed_picker(s: &mut State, mode: Mode) {
     seed_draft(s, mode);
-    // 62b5248 model-picker refs carry the full-profile
-    // sidebar order, not the composer-draft order.
-    seed_alpha(s, SeedProfile::Full);
+    // 04b022b model-picker refs carry the composer-draft
+    // sidebar order (Streaming second), like the draft
+    // refs; the 62b5248 full-profile override is stale.
     s.picker_agent = 0;
     s.picker_open = true;
 }
