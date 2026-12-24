@@ -3718,13 +3718,11 @@ pub fn fit_terminal(width: f32, height: f32) -> (u16, u16) {
     let host_h = (height - 12.0).round();
     #[expect(
         clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
         reason = "fitted size clamped to the grid range next"
     )]
     let cols = (((host_w - 24.0 - 14.0) / 7.0).floor() as i32).clamp(2, 512);
     #[expect(
         clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
         reason = "fitted size clamped to the grid range next"
     )]
     let rows = (((host_h - 20.0) / 21.5).floor() as i32).clamp(1, 256);
@@ -3913,6 +3911,10 @@ impl Terminals {
     /// `voteVisibility`): feature-gated by the caller,
     /// deduped per connection, re-sent after a
     /// reconnect clears the applied vote.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn vote_visibility(&mut self, visible: bool, supported: bool) {
         if self.seeded || !supported || self.voted_visible == Some(visible) {
             return;
@@ -3925,6 +3927,10 @@ impl Terminals {
     /// `terminals.activity.set` gate): the local
     /// machine is always shown, so reports stay on;
     /// deduped per connection like the vote.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn set_activity(&mut self, enabled: bool, supported: bool) {
         if self.seeded || !supported || self.activity_applied == Some(enabled) {
             return;
@@ -3936,6 +3942,10 @@ impl Terminals {
     /// Caller-told viewing state (pane open + window
     /// visible/focused). Becoming viewing clears the
     /// active tab's marker (v1 settle tick).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn set_viewing(&mut self, viewing: bool) {
         self.viewing = viewing;
         if viewing && let Some(active) = self.active.clone() {
