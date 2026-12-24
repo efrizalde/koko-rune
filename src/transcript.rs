@@ -1608,8 +1608,18 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                     .child(label(base, 13.5, 400.0, t.text).truncate()),
             );
             if *generated {
-                // Plain dim word in the ref, no pill fill.
-                row_ = row_.child(label("generated", 11.5, 400.0, t.dim(0.5)).pl(2.0));
+                // Pill in the 49fe014 ref: x558-616 y164-179,
+                // code_bg fill, 10px dim(0.31) word.
+                row_ = row_.child(
+                    row()
+                        .items_center()
+                        .h(16.0)
+                        .px(7.0)
+                        .ml(-2.0)
+                        .radius(8.0)
+                        .fill(t.code_bg)
+                        .child(label("generated", 10.0, 400.0, t.dim(0.31))),
+                );
             }
             row_ = row_.child(el().grow(1.0));
         } else {

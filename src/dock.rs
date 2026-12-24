@@ -2899,13 +2899,7 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
                 })
         };
         if let Some((adds, dels)) = stats {
-            // Tab stat hues measured off the 49fe014 refs
-            // (muted green / rose, not the lime/red tokens).
-            let (adds_ink, dels_ink) = if t.dark {
-                (hue(0x002A_B465), hue(0x00EE_2E22))
-            } else {
-                (hue(0x0016_AA6A), hue(0x00BC_2643))
-            };
+            let (adds_ink, dels_ink) = stat_ink(t);
             content = content
                 .child(label(&format!("+{adds}"), 10.0, 400.0, adds_ink))
                 .child(label(&format!("\u{2212}{dels}"), 10.0, 400.0, dels_ink));
@@ -2942,7 +2936,8 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
     // strip holds more than one tab (single-tab refs
     // paint none). In layout, not absolute: the strip
     // is 47 tall, content 28 at pt 10, line at 43..45
-    // via gap 5 (pt9.5 measured worse dock-wide).
+    // via gap 5 (pt9.5 and pt9/gap6 both measured
+    // worse dock-wide, r11b/r12).
     let lined = active && dock.tabs.len() > 1;
     col()
         .key(format!("dock-tab-wrap-{}", tab.key()))
@@ -2957,6 +2952,17 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
                 .mr(7.0)
                 .fill(if lined { accent(t) } else { Color::TRANSPARENT }),
         )
+}
+
+/// Diff-stat ink measured off the 49fe014 refs (muted
+/// green / rose, not the success/danger tokens): tab,
+/// change, history and pull rows all paint these hues.
+fn stat_ink(t: Tokens) -> (Color, Color) {
+    if t.dark {
+        (hue(0x002A_B465), hue(0x00EE_2E22))
+    } else {
+        (hue(0x0016_AA6A), hue(0x00BC_2643))
+    }
 }
 
 fn tab_strip(dock: &Dock, t: Tokens) -> El {
@@ -3144,10 +3150,12 @@ fn section_label(text: &str, size: f32, t: Tokens) -> El {
     // carries the line box Rune's label would otherwise
     // shrink, which drifted every row below by 1-2px.
     // Section ink is faint: core #bcbcb7 on light.
+    // Ink sits 2px below the label box top in the refs
+    // (Environment y106-115, Repository y291-301).
     let (height, top) = if size > 13.5 {
-        (25.0, 2.0)
+        (25.0, 4.0)
     } else {
-        (27.5, 4.0)
+        (27.5, 6.0)
     };
     label(text, size, 400.0, t.dim(0.23))
         .h(height)
@@ -3438,10 +3446,15 @@ fn change_row(
     }
     row_ = row_.child(el().grow(1.0));
     if additions > 0 {
-        row_ = row_.child(label(&format!("+{additions}"), 11.0, 400.0, t.green));
+        row_ = row_.child(label(&format!("+{additions}"), 11.0, 400.0, stat_ink(t).0));
     }
     if deletions > 0 {
-        row_ = row_.child(label(&format!("\u{2212}{deletions}"), 11.0, 400.0, t.red));
+        row_ = row_.child(label(
+            &format!("\u{2212}{deletions}"),
+            11.0,
+            400.0,
+            stat_ink(t).1,
+        ));
     }
     row_
 }
@@ -3809,8 +3822,13 @@ fn files_header(
         .pr(6.0)
         .child(icon(&PENCIL, 14.0).color(t.text))
         .child(label(title, 14.0, 400.0, t.text).grow(1.0))
-        .child(label(&format!("+{additions}"), 11.0, 400.0, t.green))
-        .child(label(&format!("\u{2212}{deletions}"), 11.0, 400.0, t.red))
+        .child(label(&format!("+{additions}"), 11.0, 400.0, stat_ink(t).0))
+        .child(label(
+            &format!("\u{2212}{deletions}"),
+            11.0,
+            400.0,
+            stat_ink(t).1,
+        ))
         .child(button(
             "dock-diff-open-all",
             "Open all",
@@ -6772,10 +6790,15 @@ fn pull_row(
     if additions.is_some() || deletions.is_some() {
         let mut diff = row().gap(6.0);
         if let Some(additions) = additions {
-            diff = diff.child(label(&format!("+{additions}"), 12.0, 400.0, t.green));
+            diff = diff.child(label(&format!("+{additions}"), 12.0, 400.0, stat_ink(t).0));
         }
         if let Some(deletions) = deletions {
-            diff = diff.child(label(&format!("\u{2212}{deletions}"), 12.0, 400.0, t.red));
+            diff = diff.child(label(
+                &format!("\u{2212}{deletions}"),
+                12.0,
+                400.0,
+                stat_ink(t).1,
+            ));
         }
         stats = stats.child(diff);
     }
@@ -6784,7 +6807,10 @@ fn pull_row(
         .role("button")
         .label(title.to_owned())
         .mx(8.0)
-        .px(10.0)
+        .pl(10.0)
+        // Stats ink ends x1252 in the refs, 7px right of
+        // a symmetric px10 row.
+        .pr(3.0)
         // pt10/pb9/gap3: title and chip land on the ref
         // rows, 58 pitch kept.
         .pt(10.0)
@@ -7110,15 +7136,20 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                     row()
                         .items_center()
                         .gap(8.0)
-                        .child(segmented(
-                            "dock-links-kind",
-                            &["Pull requests", "Issues"],
-                            dock.links_kind,
-                            9.0,
-                            Tone::Neutral,
-                            t,
-                            |s: &mut State, i: usize| s.dock.links_pick(Some(i), None),
-                        ))
+                        // mt-2: ref track y105-128 top-aligned
+                        // in the 28px row; centered sat y107.
+                        .child(
+                            segmented(
+                                "dock-links-kind",
+                                &["Pull requests", "Issues"],
+                                dock.links_kind,
+                                9.0,
+                                Tone::Neutral,
+                                t,
+                                |s: &mut State, i: usize| s.dock.links_pick(Some(i), None),
+                            )
+                            .mt(-2.0),
+                        )
                         .child(
                             label(project, 12.0, 400.0, t.dim(0.62))
                                 .grow(1.0)

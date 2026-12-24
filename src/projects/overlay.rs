@@ -45,14 +45,23 @@ pub static FOLDER_PLUS: Icon = glyph(
 );
 
 fn menu_panel(key: &str, w: f32, t: Tokens) -> El {
+    // v1 composer/Menu.tsx popoverStyle: radius 10.4
+    // (0.65rem), border t.border, surfaceShadow (light
+    // y4 blur18 spread-6 rgba(13,13,13,.07); dark y6
+    // blur24 spread-10 rgba(0,0,0,.30); Rune shadow has
+    // no spread, alpha carries it).
     col()
         .key(key.to_owned())
         .w(w)
         .padding(4.0)
-        .radius(12.0)
+        .radius(10.4)
         .fill(t.popover)
-        .border(1.0, t.wash(0.10))
-        .shadow(2.0, 16.0, Color::BLACK.alpha(0.10))
+        .border(1.0, t.wash(0.07))
+        .shadow(
+            if t.dark { 6.0 } else { 4.0 },
+            if t.dark { 24.0 } else { 18.0 },
+            Color::BLACK.alpha(if t.dark { 0.24 } else { 0.07 }),
+        )
 }
 
 /// v1 MenuItem: 26px, radius 8, icon 16, 12px check trailing.
