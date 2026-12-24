@@ -80,26 +80,31 @@ macro_rules! glyphs {
 glyphs! {
     DIFF = r##"<path d="M6 3.5h8L19 8.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V5A1.5 1.5 0 0 1 6.5 3.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8.5 12h7M8.5 15.5h7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"##;
     FOLDER = r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
-    PR = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 8.1v7.8M18 15.9V9.5M15 12l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    PR = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 8.1v7.8M18 15.9V7.8M14.8 10.8l3.2-3.2 3.2 3.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##;
     // Lucide monitor-smartphone + book-marked (49fe014
     // environment rows: monitor with phone at lower
     // right; book with bookmark ribbon, not a laptop/doc).
-    MONITOR = r#"<path d="M18 8V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 19v-4M7 19h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><rect x="16" y="12" width="6" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/>"#;
-    BOOK = r#"<path d="M10 2v8l3-3 3 3V2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    MONITOR = r#"<path d="M18 6.5V4.5a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 17.5v-4M7 17.5h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><rect x="16" y="10.5" width="6" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/>"#;
+    BOOK = r#"<path d="M10 2v8l3-3 3 3V2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 18v-13.5A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v16.5a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-3.5H20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#;
     PANEL_R = r#"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 3v18" stroke="currentColor" stroke-width="1.8"/>"#;
     CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
-    BRANCH = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
-    COMMIT = r##"<circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M2.5 12h6.3M15.2 12h6.3" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"##;
+    // Branch: circles top-left/top-right/bottom-left
+    // with the curve dropping from the top-right circle
+    // (4f45f35 env row); the bottom-right-circle variant
+    // painted a top bar the refs do not have.
+    BRANCH = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 8.1v7.8M18 8.1v1.4a7 7 0 0 1-7 7H8.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"##;
+    COMMIT = r##"<circle cx="12" cy="12" r="3.8" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M2 12h6.2M15.8 12h6.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"##;
     ARROW_UP = r#"<path d="M12 20V4.5M5.5 11 12 4.5 18.5 11" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    // Two-row sliders (49fe014 history ref ink x1243-1254
-    // y437-448): knob left on top, right below, one-sided
-    // tracks — not the three-row variant.
-    SLIDERS = r#"<path d="M9.6 8h10.4M4 16h10.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="7" cy="8" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="17" cy="16" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/>"#;
+    // Two-row sliders (4f45f35 history ref ink x1242-1255
+    // y437-448, knob centres ~(1245,440)/(1253,446)):
+    // knob left on top, right below, one-sided tracks —
+    // not the three-row variant.
+    SLIDERS = r#"<path d="M9.5 10h11M3.5 18.5h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="5.5" cy="10" r="3.8" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="17" cy="18.5" r="3.8" fill="none" stroke="currentColor" stroke-width="1.7"/>"#;
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    PENCIL = r##"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
+    PENCIL = r##"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
     CLOCK = r##"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##;
     CHECK_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m8.5 12.5 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m9.5 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
@@ -2731,7 +2736,9 @@ fn segmented(
                     if active {
                         if neutral { t.text } else { accent_fg(t) }
                     } else {
-                        t.dim(0.62)
+                        // Inactive segment ink: ref core
+                        // ~113 light at dim 0.62's ~98.
+                        t.dim(0.52)
                     },
                 )),
         );
@@ -2781,7 +2788,7 @@ fn search(
 fn divider(t: Tokens) -> El {
     // mb5: source strip top lands on the changes ref row
     // (divider y421, strip y430).
-    el().h(1.0).mx(6.0).mt(3.0).mb(5.0).fill(t.border_light())
+    el().h(1.0).mx(6.0).mt(4.0).mb(5.0).fill(t.border_light())
 }
 
 /// Skeleton lines while a pane reads (v1 `LoadingLines`:
@@ -3317,7 +3324,7 @@ fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
                 .child(env_row("env-repo", &BOOK, repo, None, t, None));
         }
         section = section
-            .child(el().h(1.0).mt(3.0).mb(5.0).fill(t.border_light()))
+            .child(el().h(1.0).mt(3.0).mb(4.0).fill(t.border_light()))
             .child(section_label("Pull request", 13.0, t));
         section = match &env.pull_request {
             Some(pr) => section.child(env_row("dock-pr", &PR, pr, None, t, None)),
@@ -3830,16 +3837,11 @@ fn files_header(
         .items_center()
         .gap(6.0)
         .pl(14.0)
-        .pr(6.0)
+        .pr(8.0)
         .child(icon(&PENCIL, 14.0).color(t.text))
         .child(label(title, 14.0, 400.0, t.text).grow(1.0))
-        .child(label(&format!("+{additions}"), 11.0, 400.0, stat_ink(t).0))
-        .child(label(
-            &format!("\u{2212}{deletions}"),
-            11.0,
-            400.0,
-            stat_ink(t).1,
-        ))
+        .child(label(&format!("+{additions}"), 11.0, 400.0, stat_ink(t).0).mt(1.0))
+        .child(label(&format!("\u{2212}{deletions}"), 11.0, 400.0, stat_ink(t).1).mt(1.0))
         .child(button(
             "dock-diff-open-all",
             "Open all",
@@ -4431,7 +4433,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
         // refs (strip y429, no line at y421); the spacer
         // keeps the strip on that row.
         .child(if dock.source == Source::Commit {
-            el().h(8.0)
+            el().h(9.0)
         } else {
             divider(t)
         });
