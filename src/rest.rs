@@ -5874,7 +5874,7 @@ fn mouse_mods(mods: rune::Mods) -> u8 {
 /// triple = line, shift-click extends). Row travel comes
 /// from the drag's local y over the 21px row pitch, so a
 /// drag captured by one row reaches the others. Cell is
-/// 7.2px (pane mono math); selection columns round like
+/// 7px (v1 `CELL`); selection columns round like
 /// v1 `column`, mouse columns floor like `mouseColumn`.
 fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune::Tx) {
     tx.focus("terminal-screen", false);
@@ -5902,13 +5902,13 @@ fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune
         reason = "pointer cell clamped to grid columns"
     )]
     let mouse_col =
-        usize::try_from(((drag.x / 7.2).floor() as i32).clamp(0, cols as i32 - 1)).unwrap_or(0);
+        usize::try_from(((drag.x / 7.0).floor() as i32).clamp(0, cols as i32 - 1)).unwrap_or(0);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "pointer cell clamped to grid columns"
     )]
     let sel_col =
-        usize::try_from(((drag.x / 7.2).round() as i32).clamp(0, cols as i32)).unwrap_or(0);
+        usize::try_from(((drag.x / 7.0).round() as i32).clamp(0, cols as i32)).unwrap_or(0);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "pointer row clamped to paint rows"
@@ -6262,14 +6262,13 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 }
             },
         ));
-    // v1 screen: first line cap y113, mono pitch 21,
-    // text ink x759 (25 from pane edge), one ink tone
-    // for prompt and output alike (ref core ~97 light /
-    // ~180 dark at 49fe014, not near-black); tracking
-    // -0.22 lands the line extents on the ref stems.
-    // Weight 400: 500 over-inked every glyph vs the
-    // 8b581ff refs; 400 matches the ref ink weight.
-    let mono = font(12.0, 400.0).mono().lh(21.0).tracking(-0.22);
+    // v1 screen (Terminal.tsx): JetBrains Mono sized
+    // 12 * CELL / 7.2 = 11.667 so a glyph advances one
+    // 7px cell, weight 300 (bold 500), text 24px from
+    // the dock edge (PAD_X), first line cap y113 on the
+    // 8b581ff refs, pitch 21. Foreground is the palette
+    // colour at full opacity, not an alpha wash.
+    let mono = font(12.0 * 7.0 / 7.2, 300.0).mono().lh(21.0);
     // v1 screen is the keyboard host (`tabIndex={0}`,
     // role textbox): click focuses it, keys preview here
     // before the line field edits, raw bytes go to the
@@ -6295,7 +6294,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         // into cursor keys, otherwise the scrollback
         // scrolls (declined). Padding clamps to the edge
         // cell (v1 `terminalWheelCell`); text starts at
-        // pl 25 / pt 15, cell 7.2, row 21.
+        // pl 24 / pt 14, cell 7, row 21.
         .on_wheel(|s: &mut State, e: rune::WheelEvent, _tx: &mut rune::Tx| {
             if e.mods.logo {
                 return false;
@@ -6316,14 +6315,14 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 reason = "pointer cell clamped to grid columns"
             )]
             let col =
-                usize::try_from((((e.x - 25.0) / 7.2).floor() as i32).clamp(0, cols as i32 - 1))
+                usize::try_from((((e.x - 24.0) / 7.0).floor() as i32).clamp(0, cols as i32 - 1))
                     .unwrap_or(0);
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "pointer row clamped to paint rows"
             )]
             let paint_row = usize::try_from(
-                (((e.y - 15.0) / 21.0).floor() as i32).clamp(0, rows_len as i32 - 1),
+                (((e.y - 14.0) / 21.0).floor() as i32).clamp(0, rows_len as i32 - 1),
             )
             .unwrap_or(0);
             let screen_row = paint_row
@@ -6336,8 +6335,8 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 precise: e.precise,
                 shift: e.mods.shift,
                 mods: mouse_mods(e.mods),
-                px: (e.x - 25.0).max(0.0),
-                py: (e.y - 15.0).max(0.0),
+                px: (e.x - 24.0).max(0.0),
+                py: (e.y - 14.0).max(0.0),
             })
         })
         // Any-motion tracking (`CSI ?1003h`): hover moves
@@ -6386,14 +6385,14 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 reason = "pointer cell clamped to grid columns"
             )]
             let col =
-                usize::try_from((((e.x - 25.0) / 7.2).floor() as i32).clamp(0, cols as i32 - 1))
+                usize::try_from((((e.x - 24.0) / 7.0).floor() as i32).clamp(0, cols as i32 - 1))
                     .unwrap_or(0);
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "pointer row clamped to paint rows"
             )]
             let paint_row = usize::try_from(
-                (((e.y - 15.0) / 21.0).floor() as i32).clamp(0, rows_len as i32 - 1),
+                (((e.y - 14.0) / 21.0).floor() as i32).clamp(0, rows_len as i32 - 1),
             )
             .unwrap_or(0);
             let screen_row = paint_row
@@ -6406,15 +6405,15 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 true,
                 true,
                 mouse_mods(mods),
-                (e.x - 25.0).max(0.0),
-                (e.y - 15.0).max(0.0),
+                (e.x - 24.0).max(0.0),
+                (e.y - 14.0).max(0.0),
             );
         })
         .grow(1.0)
         .min_h(0.0)
-        .pl(25.0)
+        .pl(24.0)
         .pr(12.0)
-        .pt(15.0);
+        .pt(14.0);
     if let Some(error) = &term.error {
         screen = screen.child(
             label(error, 12.0, 400.0, t.red)
@@ -6441,7 +6440,14 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 let mut text = String::new();
                 let mut spans: Vec<Span> = Vec::new();
                 let mut strikes: Vec<(usize, usize)> = Vec::new();
+                // Drawn underlines (v1 underline.ts): styled
+                // or coloured underlines paint as rects at
+                // (column, columns, style, colour).
+                let mut underlines: Vec<(usize, usize, Option<u8>, Color)> = Vec::new();
+                let mut column = 0_usize;
                 for run in &paint_row.runs {
+                    let run_column = column;
+                    column += run.columns;
                     let start = text.len();
                     text.push_str(&run.text);
                     let end = text.len();
@@ -6450,21 +6456,37 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                         continue;
                     }
                     let rgb = |color: crate::terminal::TermColor| t.term_color(session, color);
+                    // drawBoldTextInBrightColors (v1
+                    // resolveRun): bold ANSI 0-7 fg uses 8-15.
+                    let bright = |color: crate::terminal::TermColor| match color {
+                        crate::terminal::TermColor::Indexed(i) if pen.bold && i < 8 => {
+                            rgb(crate::terminal::TermColor::Indexed(i + 8))
+                        }
+                        other => rgb(other),
+                    };
+                    let default_fg = if t.dark {
+                        Color::srgb(0x00ED_F1F7)
+                    } else {
+                        Color::srgb(0x001C_2129)
+                    };
                     let mut span = Span::new(start, end);
                     let fg = if pen.hidden {
                         Some(Color::TRANSPARENT)
                     } else if pen.inverse {
                         Some(pen.bg.map_or(t.content, rgb))
                     } else {
-                        pen.fg.map(rgb)
+                        pen.fg.map(bright)
                     };
                     if let Some(color) = fg {
-                        span = span.color(if pen.dim { color.alpha(0.55) } else { color });
+                        // Dim blends halfway to the bg (v1
+                        // blend 0.5); alpha over the row bg
+                        // is the same composite.
+                        span = span.color(if pen.dim { color.alpha(0.5) } else { color });
                     } else if pen.dim {
-                        span = span.color(t.dim(0.42));
+                        span = span.color(default_fg.alpha(0.5));
                     }
                     let bg = if pen.inverse {
-                        Some(pen.fg.map_or(t.text, rgb))
+                        Some(pen.fg.map_or(t.text, bright))
                     } else {
                         pen.bg.map(rgb)
                     };
@@ -6472,13 +6494,24 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                         span = span.bg(color, 0.0);
                     }
                     if pen.bold {
-                        span = span.weight(700.0);
+                        span = span.weight(500.0);
                     }
                     if pen.italic {
                         span = span.italic();
                     }
-                    if pen.underline || pen.link.is_some() {
-                        span = span.underline(fg.unwrap_or(t.dim(0.70)));
+                    if (pen.underline || pen.link.is_some()) && !pen.hidden {
+                        if pen.underline_color.is_some() || pen.underline_style.is_some() {
+                            underlines.push((
+                                run_column,
+                                run.columns,
+                                pen.underline_style,
+                                pen.underline_color
+                                    .map(rgb)
+                                    .unwrap_or_else(|| fg.unwrap_or(default_fg)),
+                            ));
+                        } else {
+                            span = span.underline(fg.unwrap_or(default_fg));
+                        }
                     }
                     if pen.strike {
                         strikes.push((start, end));
@@ -6488,9 +6521,9 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 let mut line_el = rich(text, spans)
                     .font(mono)
                     .color(if t.dark {
-                        Color::srgb(0x00ED_F1F7).alpha(0.70)
+                        Color::srgb(0x00ED_F1F7)
                     } else {
-                        Color::srgb(0x001C_2129).alpha(0.67)
+                        Color::srgb(0x001C_2129)
                     })
                     .grow(1.0)
                     .shrink()
@@ -6527,16 +6560,70 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 if let Some((from, to)) = session.selection_columns(i)
                     && to > from
                 {
-                    // Selection overlay (v1 palette.selection;
-                    // accent tint, dark 16% / light 24%).
+                    // Selection overlay (v1 palette.selection:
+                    // light rgba(37,63,99,0.2), dark
+                    // rgba(180,203,255,0.25)).
                     #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
-                    let (x, w) = (from as f32 * 7.2, (to - from) as f32 * 7.2);
+                    let (x, w) = (from as f32 * 7.0, (to - from) as f32 * 7.0);
                     row_el = row_el.child(
                         el().key(format!("terminal-selection-{i}"))
                             .absolute(x, 0.0)
                             .size(w, 21.0)
-                            .fill(t.accent().alpha(if t.dark { 0.16 } else { 0.24 })),
+                            .fill(if t.dark {
+                                Color::srgb(0x00B4_CBFF).alpha(0.25)
+                            } else {
+                                Color::srgb(0x0025_3F63).alpha(0.20)
+                            }),
                     );
+                }
+                for (at, (col, columns, style, color)) in underlines.iter().enumerate() {
+                    // v1 underlineRects at CELL 7 / row 21:
+                    // baseline 4 above the row foot.
+                    #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
+                    let (x0, width) = (*col as f32 * 7.0, *columns as f32 * 7.0);
+                    let y = 17.0;
+                    let rects: Vec<(f32, f32, f32)> = match style {
+                        Some(2) => vec![(x0, y - 2.0, width), (x0, y, width)],
+                        Some(3) => (0..(*columns * 4))
+                            .map(|step| {
+                                #[expect(
+                                    clippy::cast_precision_loss,
+                                    reason = "curly underline step within grid columns"
+                                )]
+                                let dx = step as f32 * 1.75;
+                                (x0 + dx, y - 1.0 + [1.0, 0.0, 0.0, 1.0][step % 4], 1.75)
+                            })
+                            .collect(),
+                        Some(4) => (0..(*columns * 2))
+                            .map(|step| {
+                                #[expect(
+                                    clippy::cast_precision_loss,
+                                    reason = "dotted underline step within grid columns"
+                                )]
+                                let dx = step as f32 * 3.5;
+                                (x0 + dx, y, 1.5)
+                            })
+                            .collect(),
+                        Some(5) => (0..*columns)
+                            .map(|step| {
+                                #[expect(
+                                    clippy::cast_precision_loss,
+                                    reason = "dashed underline step within grid columns"
+                                )]
+                                let dx = step as f32 * 7.0;
+                                (x0 + dx, y, 3.5)
+                            })
+                            .collect(),
+                        _ => vec![(x0, y, width)],
+                    };
+                    for (n, (x, ry, w)) in rects.into_iter().enumerate() {
+                        row_el = row_el.child(
+                            el().key(format!("terminal-underline-{i}-{at}-{n}"))
+                                .absolute(x, ry)
+                                .size(w, 1.0)
+                                .fill(*color),
+                        );
+                    }
                 }
                 if let Some(code) = paint_row.exit_code {
                     row_el = row_el.child(
@@ -6545,7 +6632,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                             .label(format!("Exit code {code}"))
                             .size(14.0, 21.0)
                             .center()
-                            .absolute(-19.0, 0.0)
+                            .absolute(-18.0, 0.0)
                             .child(label(
                                 if code == 0 { "\u{2713}" } else { "\u{2715}" },
                                 11.0,
@@ -6558,20 +6645,26 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     && cursor_row == i
                     && session.info.alive
                 {
-                    // Mono cell ~7.2px at 12px (pane math).
+                    // v1 cursor: 7px cell, bar 1 wide,
+                    // underline 1 tall at the row foot,
+                    // block the whole cell; palette cursor
+                    // colour (light rgb(38,56,78), dark
+                    // rgb(180,203,255)).
                     #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
-                    let x = cursor_col as f32 * 7.2;
+                    let x = cursor_col as f32 * 7.0;
                     let (w, h, y) = match shape {
-                        crate::terminal::CursorShape::Block => (7.2, 17.0, 2.0),
-                        crate::terminal::CursorShape::Underline => (7.2, 2.0, 17.0),
-                        _ => (2.0, 17.0, 2.0),
+                        crate::terminal::CursorShape::Block => (7.0, 21.0, 0.0),
+                        crate::terminal::CursorShape::Underline => (7.0, 1.0, 20.0),
+                        _ => (1.0, 21.0, 0.0),
                     };
-                    row_el = row_el.child(
-                        el().key("terminal-cursor")
-                            .size(w, h)
-                            .absolute(x, y)
-                            .fill(t.dim(0.55)),
-                    );
+                    row_el =
+                        row_el.child(el().key("terminal-cursor").size(w, h).absolute(x, y).fill(
+                            if t.dark {
+                                Color::srgb(0x00B4_CBFF)
+                            } else {
+                                Color::srgb(0x0026_384E)
+                            },
+                        ));
                 }
                 screen = screen.child(row_el);
             }
