@@ -2151,6 +2151,11 @@ pub struct Settings {
     /// Color themes (v1 theme studio): per-variant active
     /// ids, persisted in `theme-studio.json` live only.
     pub theme_studio: crate::theme::ThemeState,
+    /// Window backdrops per variant (theme-studio.json
+    /// `backgrounds`), loaded live only.
+    pub backgrounds: crate::background::BackgroundState,
+    /// Background image import path field (transient).
+    pub background_image_path: String,
     /// Appearance sub-page (v1 APPEARANCE_PAGES): 0 All,
     /// 1 Theme (opens here), 2 Background, 3 Interface,
     /// 4 Workspace.
@@ -2362,6 +2367,8 @@ impl Default for Settings {
             wrap_lines: true,
             theme: 0,
             theme_studio: crate::theme::ThemeState::default(),
+            backgrounds: crate::background::BackgroundState::default(),
+            background_image_path: String::new(),
             appearance_page: 1,
             theme_category: 0,
             theme_target: None,
@@ -5210,6 +5217,477 @@ fn theme_picker(s: &State, t: Tokens) -> El {
         .child(body)
 }
 
+/// Background page (v1 `BackgroundSettings.tsx`): per-variant
+/// backdrop kind/scope, gradient presets, live presets,
+/// image import/saved list, opacity/scrim/blur steppers.
+/// File picking has no Rune dialog at the pin, so image
+/// import takes a path field and copies into app storage
+/// under the v1 limits.
+fn background_page(s: &State, t: Tokens) -> Vec<El> {
+    use crate::background::{Kind, Scope};
+    use crate::theme::Variant;
+    let st = &s.settings;
+    let target = st.theme_target.unwrap_or(if t.dark {
+        Variant::Dark
+    } else {
+        Variant::Light
+    });
+    let bg = st.backgrounds.get(target).clone();
+    let kind_idx = match bg.kind {
+        Kind::None => 0,
+        Kind::Gradient => 1,
+        Kind::Image => 2,
+        Kind::Live => 3,
+    };
+    let scope_idx = match bg.scope {
+        Scope::Sidebar => 0,
+        Scope::Window => 1,
+        Scope::Draft => 2,
+    };
+    let stepper = |key: &'static str,
+                   title: &'static str,
+                   desc: &'static str,
+                   value: u32,
+                   step: i64,
+                   apply: fn(&mut crate::background::Config, i64)| {
+        let btn = |label_text: &'static str, delta: i64| {
+            row()
+                .key(format!("{key}-{}", if delta < 0 { "down" } else { "up" }))
+                .role("button")
+                .label(format!("{title} {label_text}"))
+                .size(28.0, 28.0)
+                .center()
+                .radius(7.0)
+                .fill(t.wash(0.05))
+                .hover(t.wash(0.09))
+                .on_press(move |s: &mut State| {
+                    let target = s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                        Variant::Dark
+                    } else {
+                        Variant::Light
+                    });
+                    apply(s.settings.backgrounds.get_mut(target), delta);
+                    s.settings.backgrounds.save();
+                })
+                .child(label(label_text, 14.0, 500.0, t.text))
+        };
+        setting_row(
+            title,
+            desc,
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(btn("-", -step))
+                .child(
+                    label(&format!("{value}"), 13.0, 600.0, t.text)
+                        .w(36.0)
+                        .center(),
+                )
+                .child(btn("+", step)),
+            t,
+        )
+    };
+    let mut rows = vec![
+        setting_row(
+            "Backdrop",
+            "Paint a gradient, image, or live backdrop behind the window.",
+            segmented(
+                "settings-background-kind",
+                &["None", "Gradient", "Image", "Live"],
+                kind_idx,
+                t,
+                |s, i| {
+                    let target = s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                        Variant::Dark
+                    } else {
+                        Variant::Light
+                    });
+                    s.settings.backgrounds.get_mut(target).kind = match i {
+                        1 => Kind::Gradient,
+                        2 => Kind::Image,
+                        3 => Kind::Live,
+                        _ => Kind::None,
+                    };
+                    s.settings.backgrounds.save();
+                },
+            ),
+            t,
+        ),
+        setting_row(
+            "Show in",
+            "Where the backdrop paints.",
+            segmented(
+                "settings-background-scope",
+                &["Sidebar", "Whole window", "New chat"],
+                scope_idx,
+                t,
+                |s, i| {
+                    let target = s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                        Variant::Dark
+                    } else {
+                        Variant::Light
+                    });
+                    s.settings.backgrounds.get_mut(target).scope = match i {
+                        0 => Scope::Sidebar,
+                        2 => Scope::Draft,
+                        _ => Scope::Window,
+                    };
+                    s.settings.backgrounds.save();
+                },
+            ),
+            t,
+        ),
+    ];
+    if bg.kind == Kind::Gradient {
+        let mut presets = row().gap(8.0);
+        for (id, name, angle, stops) in crate::background::gradient_presets(target) {
+            let on = bg.gradient_id == id;
+            let mut swatch = row().h(36.0).radius(8.0).clip_rounded(8.0);
+            for stop in stops {
+                swatch = swatch.child(el().grow(1.0).h(36.0).fill(hue(stop)));
+            }
+            presets = presets.child(
+                col()
+                    .key(format!("background-gradient-{id}"))
+                    .role("button")
+                    .label(name.to_owned())
+                    .a11y_selected(on)
+                    .grow(1.0)
+                    .gap(6.0)
+                    .padding(8.0)
+                    .radius(10.0)
+                    .fill(t.wash(if on { 0.06 } else { 0.03 }))
+                    .border(
+                        1.0,
+                        if on {
+                            accent(t).alpha(0.55)
+                        } else {
+                            t.wash(0.09)
+                        },
+                    )
+                    .hover(t.wash(0.06))
+                    .on_press(move |s: &mut State| {
+                        let target = s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                            Variant::Dark
+                        } else {
+                            Variant::Light
+                        });
+                        let config = s.settings.backgrounds.get_mut(target);
+                        config.gradient_id = id.to_owned();
+                        config.gradient_label = name.to_owned();
+                        config.angle = angle;
+                        config.stops = stops.to_vec();
+                        s.settings.backgrounds.save();
+                    })
+                    .child(swatch)
+                    .child(label(name, 12.0, 500.0, t.text)),
+            );
+        }
+        rows.push(setting_row(
+            "Gradient",
+            "Curated gradient presets.",
+            presets.grow(1.0),
+            t,
+        ));
+        rows.push(stepper(
+            "settings-background-angle",
+            "Angle",
+            "Gradient angle in degrees.",
+            bg.angle,
+            15,
+            |c, d| c.angle = (i64::from(c.angle) + d).rem_euclid(361) as u32,
+        ));
+    }
+    if bg.kind == Kind::Live {
+        let mut presets = col().gap(6.0).grow(1.0);
+        for (id, name, desc) in crate::background::LIVE_PRESETS {
+            let on = bg.live_preset == *id;
+            presets = presets.child(
+                row()
+                    .key(format!("background-live-{id}"))
+                    .role("button")
+                    .label((*name).to_owned())
+                    .a11y_selected(on)
+                    .items_center()
+                    .gap(10.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .radius(9.0)
+                    .fill(t.wash(if on { 0.06 } else { 0.03 }))
+                    .border(
+                        1.0,
+                        if on {
+                            accent(t).alpha(0.55)
+                        } else {
+                            t.wash(0.09)
+                        },
+                    )
+                    .hover(t.wash(0.06))
+                    .on_press(move |s: &mut State| {
+                        let target = s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                            Variant::Dark
+                        } else {
+                            Variant::Light
+                        });
+                        s.settings.backgrounds.get_mut(target).live_preset = (*id).to_owned();
+                        s.settings.backgrounds.save();
+                    })
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(2.0)
+                            .child(label(name, 13.0, 500.0, t.text))
+                            .child(label(desc, 12.0, 400.0, t.dim(0.6))),
+                    ),
+            );
+        }
+        rows.push(setting_row(
+            "Live preset",
+            "Procedural animated backdrop.",
+            presets,
+            t,
+        ));
+        rows.push(stepper(
+            "settings-background-speed",
+            "Motion speed",
+            "Percent speed multiplier (25 to 200).",
+            bg.live_speed,
+            25,
+            |c, d| c.live_speed = (i64::from(c.live_speed) + d).clamp(25, 200) as u32,
+        ));
+        rows.push(stepper(
+            "settings-background-intensity",
+            "Intensity",
+            "Percent color intensity (10 to 100).",
+            bg.live_intensity,
+            5,
+            |c, d| c.live_intensity = (i64::from(c.live_intensity) + d).clamp(10, 100) as u32,
+        ));
+        rows.push(setting_row(
+            "React to agents",
+            "Subtle ambient motion while agents run.",
+            switch(
+                "settings-background-reactive",
+                bg.live_reactive.into(),
+                t,
+                move |s: &mut State| {
+                    let target = s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                        Variant::Dark
+                    } else {
+                        Variant::Light
+                    });
+                    let config = s.settings.backgrounds.get_mut(target);
+                    config.live_reactive = !config.live_reactive;
+                    s.settings.backgrounds.save();
+                },
+            ),
+            t,
+        ));
+        rows.push(setting_row(
+            "Pause in background",
+            "Pause animation while the window is unfocused.",
+            switch(
+                "settings-background-pause",
+                bg.live_pause_unfocused.into(),
+                t,
+                move |s: &mut State| {
+                    let target = s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                        Variant::Dark
+                    } else {
+                        Variant::Light
+                    });
+                    let config = s.settings.backgrounds.get_mut(target);
+                    config.live_pause_unfocused = !config.live_pause_unfocused;
+                    s.settings.backgrounds.save();
+                },
+            ),
+            t,
+        ));
+    }
+    if bg.kind == Kind::Image {
+        let saved = crate::background::saved_images();
+        let mut list = col().gap(6.0).grow(1.0);
+        if saved.is_empty() {
+            list = list.child(label(
+                "No saved images yet. Import one below (PNG, JPG, WebP, BMP, or SVG, up to 25 MB).",
+                12.5,
+                400.0,
+                t.dim(0.62),
+            ).wrap());
+        }
+        for (path, name) in saved {
+            let on = bg.image_path.as_deref() == Some(path.as_str());
+            let pick_path = path.clone();
+            let pick_name = name.clone();
+            let delete_path = path.clone();
+            list = list.child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .key(format!("background-image-{name}"))
+                            .role("button")
+                            .label(name.clone())
+                            .a11y_selected(on)
+                            .grow(1.0)
+                            .items_center()
+                            .px(12.0)
+                            .py(8.0)
+                            .radius(9.0)
+                            .fill(t.wash(if on { 0.06 } else { 0.03 }))
+                            .border(
+                                1.0,
+                                if on {
+                                    accent(t).alpha(0.55)
+                                } else {
+                                    t.wash(0.09)
+                                },
+                            )
+                            .on_press(move |s: &mut State| {
+                                let target =
+                                    s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                                        Variant::Dark
+                                    } else {
+                                        Variant::Light
+                                    });
+                                let config = s.settings.backgrounds.get_mut(target);
+                                config.image_path = Some(pick_path.clone());
+                                config.image_label = pick_name.clone();
+                                s.settings.backgrounds.save();
+                            })
+                            .child(label(&name, 13.0, 500.0, t.text)),
+                    )
+                    .child(button(
+                        &format!("background-image-delete-{name}"),
+                        "Delete",
+                        t,
+                        move |s: &mut State| {
+                            let _ = std::fs::remove_file(&delete_path);
+                            let target =
+                                s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                                    Variant::Dark
+                                } else {
+                                    Variant::Light
+                                });
+                            let config = s.settings.backgrounds.get_mut(target);
+                            if config.image_path.as_deref() == Some(delete_path.as_str()) {
+                                config.kind = Kind::None;
+                                config.image_path = None;
+                            }
+                            s.settings.backgrounds.save();
+                        },
+                    )),
+            );
+        }
+        rows.push(setting_row(
+            "Saved images",
+            "Copied into this app's storage.",
+            list,
+            t,
+        ));
+        rows.push(setting_row(
+            "Import image",
+            "Paste a path; the file is copied under the 25 MB / 100 MB limits.",
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text_input(&st.background_image_path, font(13.0, 400.0))
+                        .key("settings-background-image-path")
+                        .label("Background image path")
+                        .color(t.text)
+                        .placeholder("/path/to/image.png".to_owned(), t.dim(0.5))
+                        .on_edit(|s: &mut State| &mut s.settings.background_image_path)
+                        .w(260.0),
+                )
+                .child(button(
+                    "settings-background-image-import",
+                    "Import",
+                    t,
+                    |s: &mut State| {
+                        let source =
+                            std::path::PathBuf::from(s.settings.background_image_path.trim());
+                        match crate::background::import_image(&source) {
+                            Ok((path, name)) => {
+                                let target =
+                                    s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                                        Variant::Dark
+                                    } else {
+                                        Variant::Light
+                                    });
+                                let config = s.settings.backgrounds.get_mut(target);
+                                config.kind = Kind::Image;
+                                config.image_path = Some(path);
+                                config.image_label = name;
+                                s.settings.backgrounds.save();
+                                s.settings.background_image_path.clear();
+                            }
+                            Err(error) => s.settings.backgrounds.error = Some(error),
+                        }
+                    },
+                )),
+            t,
+        ));
+        let fit_idx = match bg.image_fit.as_str() {
+            "contain" => 1,
+            "fill" => 2,
+            _ => 0,
+        };
+        rows.push(setting_row(
+            "Fit",
+            "How the image fills the backdrop.",
+            segmented(
+                "settings-background-fit",
+                &["Cover", "Contain", "Stretch"],
+                fit_idx,
+                t,
+                |s, i| {
+                    let target = s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                        Variant::Dark
+                    } else {
+                        Variant::Light
+                    });
+                    s.settings.backgrounds.get_mut(target).image_fit =
+                        ["cover", "contain", "fill"][i].to_owned();
+                    s.settings.backgrounds.save();
+                },
+            ),
+            t,
+        ));
+    }
+    if bg.kind != Kind::None {
+        rows.push(stepper(
+            "settings-background-opacity",
+            "Opacity",
+            "Visual strength of the backdrop layer (0 to 100).",
+            bg.opacity,
+            5,
+            |c, d| c.opacity = (i64::from(c.opacity) + d).clamp(0, 100) as u32,
+        ));
+        rows.push(stepper(
+            "settings-background-scrim",
+            "Readability tint",
+            "Tint painted over the backdrop (0 to 95). Low values can hurt contrast.",
+            bg.scrim,
+            2,
+            |c, d| c.scrim = (i64::from(c.scrim) + d).clamp(0, 95) as u32,
+        ));
+        rows.push(stepper(
+            "settings-background-blur",
+            "Blur",
+            "Backdrop blur radius in pixels (0 to 40).",
+            bg.blur,
+            2,
+            |c, d| c.blur = (i64::from(c.blur) + d).clamp(0, 40) as u32,
+        ));
+    }
+    if let Some(error) = &st.backgrounds.error {
+        rows.push(setting_row("", error, el().size(0.0, 0.0), t));
+    }
+    vec![section("Background", rows, t)]
+}
+
 fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
     use crate::theme::Variant;
     let st = &s.settings;
@@ -5487,18 +5965,7 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
         section_trailing("Window material", Some(window_trailing), window_rows, t),
         theme_picker(s, t),
     ];
-    // Background page: backdrops are an owed slice (docs/
-    // theme-studio-port.md); say so plainly, no fake controls.
-    let background_page = vec![section(
-        "Background",
-        vec![setting_row(
-            "Window backdrop",
-            "Gradient, image, and live backdrops are not ported yet. The backdrop stays None, as in a fresh v1 profile.",
-            el().size(0.0, 0.0),
-            t,
-        )],
-        t,
-    )];
+    let background_page = background_page(s, t);
     let interface_page = vec![
         section("Icons", vec![pack_row], t),
         section(

@@ -38,6 +38,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod agent_toasts;
+mod background;
 mod bundle;
 mod copy_file;
 mod daemon;
@@ -58,6 +59,7 @@ mod search_rpc;
 mod secret;
 mod sessions;
 mod settings;
+mod syntax_palette;
 mod terminal;
 mod theme;
 mod transcript;
@@ -113,6 +115,10 @@ pub(crate) struct Tokens {
     /// Settings section card fill: measured #EBEAE4 /
     /// #202020 on the default theme, seed-derived otherwise.
     pub(crate) settings_card: Color,
+    /// Theme syntax slots + ANSI palette (v1 theme/syntax.ts);
+    /// `None` on the default Koko theme.
+    pub(crate) syntax: Option<syntax_palette::Syntax>,
+    pub(crate) term: Option<syntax_palette::TermPalette>,
 }
 
 impl Tokens {
@@ -141,6 +147,8 @@ impl Tokens {
                 border_light_c: Color::srgb(0x00E4_E3DD),
                 page_edge_c: Color::srgb(0x00C7_C6C1),
                 settings_card: Color::srgb(0x00EB_EAE4),
+                syntax: None,
+                term: None,
             },
             Mode::Dark => Self {
                 dark: true,
@@ -165,6 +173,8 @@ impl Tokens {
                 border_light_c: Color::srgb(0x001F_1F1F),
                 page_edge_c: Color::srgb(0x003B_3B3B),
                 settings_card: Color::srgb(0x0020_2020),
+                syntax: None,
+                term: None,
             },
         }
     }
@@ -210,6 +220,8 @@ impl Tokens {
             border_light_c: hue(mix(surface, def.ink, if dark { 0.04 } else { 0.07 })),
             page_edge_c: hue(mix(surface, def.ink, 0.16)),
             settings_card: hue(mix(surface, step, if dark { 0.048 } else { 0.025 })),
+            syntax: syntax_palette::syntax_slots(def),
+            term: syntax_palette::terminal_palette(def),
         }
     }
 
@@ -285,6 +297,100 @@ impl Tokens {
             _ => self.dim(0.72),
         }
     }
+
+    /// Terminal pen colour: a non-default theme's derived
+    /// ANSI palette overrides indices 0-15 (v1
+    /// `deriveTerminalPalette`); OSC 4 overrides inside the
+    /// session still win via `resolve_color` for the rest.
+    pub(crate) fn term_color(
+        self,
+        session: &terminal::Session,
+        color: terminal::TermColor,
+    ) -> Color {
+        if let (Some(pal), terminal::TermColor::Indexed(i)) = (self.term, color)
+            && i < 16
+        {
+            return hue(pal.ansi[usize::from(i)]);
+        }
+        let (r, g, b) = session.resolve_color(color);
+        Color::srgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
+    }
+
+    /// Backdrop scrim: sidebar/content paint at the
+    /// readability-tint alpha over the backdrop layer (v1
+    /// `effectiveWindowState` opacities). Window scope
+    /// tints both, sidebar scope only the sidebar.
+    fn with_backdrop(mut self, config: &background::Config) -> Self {
+        if !config.active() {
+            return self;
+        }
+        let scrim = config.scrim as f32 / 100.0;
+        match config.scope {
+            background::Scope::Window => {
+                self.sidebar = self.sidebar.alpha((scrim - 0.10).clamp(0.0, 0.96));
+                self.content = self.content.alpha(scrim);
+                self.frame = Color::TRANSPARENT;
+            }
+            background::Scope::Sidebar => {
+                self.sidebar = self.sidebar.alpha((scrim - 0.10).clamp(0.0, 0.96));
+                self.frame = Color::TRANSPARENT;
+            }
+            background::Scope::Draft => {}
+        }
+        self
+    }
+}
+
+/// Backdrop layer (v1 `WindowBackground`): the 64x36
+/// gradient/live frame painted as a cell grid at the
+/// config opacity, behind the whole window. Draft scope
+/// paints only over the new-chat surface, handled by the
+/// same layer when no thread is open.
+fn backdrop_layer(s: &State, t: Tokens) -> Option<El> {
+    let variant = if s.mode == Mode::Dark {
+        theme::Variant::Dark
+    } else {
+        theme::Variant::Light
+    };
+    let config = s.settings.backgrounds.get(variant);
+    if !config.active() {
+        return None;
+    }
+    if config.scope == background::Scope::Draft && !s.open_thread.is_empty() {
+        return None;
+    }
+    let def = s.settings.theme_studio.active(variant);
+    let energy = if config.live_reactive && s.live_epoch_ms > 0 {
+        1.0
+    } else {
+        0.0
+    };
+    let cells = background::frame(
+        config,
+        variant,
+        def.surface,
+        def.accent,
+        def.skill,
+        s.toast_clock as f32,
+        energy,
+        32,
+        18,
+    );
+    let alpha = config.opacity as f32 / 100.0;
+    let mut layer = col()
+        .key("window-backdrop")
+        .w_full()
+        .h_full()
+        .absolute(0.0, 0.0);
+    for row_cells in cells.chunks(32) {
+        let mut row_el = row().grow(1.0).w_full();
+        for cell in row_cells {
+            row_el = row_el.child(el().grow(1.0).fill(hue(*cell).alpha(alpha)));
+        }
+        layer = layer.child(row_el);
+    }
+    let _ = t;
+    Some(layer)
 }
 
 // Claude provider mark #D97757, in linear sRGB.
@@ -6653,10 +6759,7 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
             if *pen == terminal::Pen::default() {
                 continue;
             }
-            let rgb = |color: terminal::TermColor| {
-                let (r, g, b) = session.resolve_color(color);
-                Color::srgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
-            };
+            let rgb = |color: terminal::TermColor| t.term_color(session, color);
             let mut span = Span::new(span_start, span_end);
             let fg = if pen.hidden {
                 Some(Color::TRANSPARENT)
@@ -9948,7 +10051,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     } else {
         theme::Variant::Light
     };
-    let t = Tokens::of_theme(s.mode, s.settings.theme_studio.active(variant));
+    let t = Tokens::of_theme(s.mode, s.settings.theme_studio.active(variant))
+        .with_backdrop(s.settings.backgrounds.get(variant));
     let mut card = row()
         .key("card")
         .grow(1.0)
@@ -9995,6 +10099,15 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         })
         .child(titlebar(s, t))
         .child(row().grow(1.0).w_full().child(rail(s, t)).child(card));
+    if let Some(layer) = backdrop_layer(s, t) {
+        // Behind everything: rebuild root with the layer
+        // first (absolute, full-window).
+        root = col()
+            .w_full()
+            .h_full()
+            .child(layer)
+            .child(root.absolute(0.0, 0.0));
+    }
     if s.dock.open && s.dock.seeded {
         // Dock reference captures carry the title-tab hover
         // tooltip (62b5248 refs, all 14 dock frames); the
@@ -10066,6 +10179,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Active color themes (theme-studio.json) load live
     // only; seeded scenes keep the default Koko theme.
     s.settings.theme_studio = theme::ThemeState::load();
+    s.settings.backgrounds = background::BackgroundState::load();
     // Usage fill/tab prefs load live only; seeded scenes
     // keep remaining + Usage tab.
     s.features.load_usage_prefs();
@@ -10178,6 +10292,48 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         &project_path,
         connected,
     );
+    // Theme terminal palette: OSC 4/10/12 report the
+    // derived ANSI palette of a non-default theme.
+    {
+        let variant = if s.mode == Mode::Dark {
+            theme::Variant::Dark
+        } else {
+            theme::Variant::Light
+        };
+        let def = s.settings.theme_studio.active(variant);
+        let pal = syntax_palette::terminal_palette(def);
+        let rgb = |c: u32| {
+            (
+                u8::try_from(c >> 16 & 0xFF).unwrap_or(0),
+                u8::try_from(c >> 8 & 0xFF).unwrap_or(0),
+                u8::try_from(c & 0xFF).unwrap_or(0),
+            )
+        };
+        for session in &mut s.rest.term.sessions {
+            session.set_theme_palette(
+                pal.map(|p| p.ansi.map(rgb)),
+                pal.map(|p| rgb(p.foreground)),
+                pal.map(|p| rgb(p.cursor)),
+            );
+        }
+    }
+    // Live backdrop animation tick (paused unfocused when
+    // the config asks, v1 pauseWhenUnfocused).
+    {
+        let variant = if s.mode == Mode::Dark {
+            theme::Variant::Dark
+        } else {
+            theme::Variant::Light
+        };
+        let config = s.settings.backgrounds.get(variant);
+        if config.kind == background::Kind::Live
+            && config.active()
+            && (s.window_focused || !config.live_pause_unfocused)
+        {
+            tx.request_poll();
+            changed = true;
+        }
+    }
     changed |= s.dock.tick(now);
     if s.dock.needs_tick() {
         tx.request_poll();

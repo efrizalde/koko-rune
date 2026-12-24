@@ -6361,10 +6361,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     if *pen == crate::terminal::Pen::default() {
                         continue;
                     }
-                    let rgb = |color: crate::terminal::TermColor| {
-                        let (r, g, b) = session.resolve_color(color);
-                        Color::srgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
-                    };
+                    let rgb = |color: crate::terminal::TermColor| t.term_color(session, color);
                     let mut span = Span::new(start, end);
                     let fg = if pen.hidden {
                         Some(Color::TRANSPARENT)
