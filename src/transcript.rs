@@ -2186,13 +2186,26 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
         }
     }
     column = column.child(el().h(24.0));
+    // items_start: without it the row stretches the column
+    // to the viewport height (cross-axis stretch), Rune
+    // reads scroll overflow from the direct child's bottom
+    // edge, so the range is 0 and the wheel goes nowhere
+    // (Grope device report 2026-12-25: chat unscrollable).
+    // Live threads stick to the bottom like v1; seeded
+    // slices keep their framed offset for parity snaps.
+    let spec = if s.slice == Slice::Live {
+        ScrollSpec::stick_bottom()
+    } else {
+        ScrollSpec::default()
+    };
     let scroll = row()
         .key("transcript-scroll")
         .grow(1.0)
         .min_h(0.0)
         .justify_center()
+        .items_start()
         .child(column)
-        .scroll(ScrollSpec::default())
+        .scroll(spec)
         .scroll_margin(FIND_BAR_CLEARANCE);
     col()
         .key("transcript")
