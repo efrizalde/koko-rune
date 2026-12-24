@@ -145,6 +145,14 @@ static SUN: Icon = glyph(
     "sun",
     r#"<circle cx="12" cy="12" r="4" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2 19 19M19 5l-1.8 1.8M6.8 17.2 5 19" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
 );
+/// Theme swatch (v1 palette `themeSwatch`): bordered
+/// square with a center dot; the row colour is the theme
+/// accent (v1 paints the surface behind the dot, which the
+/// single-colour glyph slot cannot).
+static SWATCH: Icon = glyph(
+    "theme-swatch",
+    r#"<rect x="4" y="4" width="16" height="16" rx="4.5" fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.8"/><circle cx="12" cy="12" r="3.2" fill="currentColor"/>"#,
+);
 static NOTE: Icon = glyph(
     "note",
     r#"<path d="M6 2.5h8L19 7.5V21a.5.5 0 0 1-.5.5h-12A.5.5 0 0 1 6 21Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M9 12h6M9 15.5h6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
@@ -2056,6 +2064,12 @@ enum PaletteAction {
     CaptureNote,
     OpenNotes,
     ToggleTheme,
+    /// Apply a color theme by catalog id for the current
+    /// variant (v1 palette `theme-preset:{variant}:{id}`).
+    SelectTheme(&'static str),
+    /// Clear the current variant's backdrop (v1 palette
+    /// `background-clear`, only listed while one is set).
+    ClearBackground,
 }
 
 /// Accent-fold one char into `out`, lowercased (v1
@@ -2698,10 +2712,19 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 items.push(item);
             }
         }
-        // Themes (v1 themeItems): one toggle row, meta
-        // naming the destination variant, sun in dark /
-        // moon in light.
+        // Themes (v1 themeItems at 8b581ff): toggle row
+        // first (meta naming the destination variant, sun
+        // in dark / moon in light), then one `Theme: {name}`
+        // row per catalog theme for the current variant,
+        // then Clear background while a backdrop is set.
+        // v1's Live background row waits for the live
+        // backdrop slice — omitted, never a dead item.
         let dark = s.mode == crate::Mode::Dark;
+        let variant = if dark {
+            crate::theme::Variant::Dark
+        } else {
+            crate::theme::Variant::Light
+        };
         let item = PaletteItem {
             group: "Themes",
             label: "Toggle theme".to_owned(),
@@ -2720,6 +2743,51 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         };
         if let Some((_, item)) = palette_ranked(&query, item) {
             items.push(item);
+        }
+        let active_id = s.settings.theme_studio.active(variant).id;
+        for def in crate::theme::list(variant) {
+            let label = format!("Theme: {}", def.name);
+            let item = PaletteItem {
+                group: "Themes",
+                keywords: format!(
+                    "theme color palette {} {} {}",
+                    def.name,
+                    def.id,
+                    def.category.id()
+                ),
+                highlights: query.label_ranges(&label),
+                label,
+                meta: if def.id == active_id {
+                    "Active".to_owned()
+                } else {
+                    String::new()
+                },
+                updated_at: String::new(),
+                keys: &[],
+                glyph: &SWATCH,
+                color: def.accent,
+                action: PaletteAction::SelectTheme(def.id),
+            };
+            if let Some((_, item)) = palette_ranked(&query, item) {
+                items.push(item);
+            }
+        }
+        if s.settings.theme_studio.background_kind(variant).is_some() {
+            let item = PaletteItem {
+                group: "Themes",
+                label: "Clear background".to_owned(),
+                keywords: "background clear remove solid none wallpaper live".to_owned(),
+                highlights: query.label_ranges("Clear background"),
+                meta: String::new(),
+                updated_at: String::new(),
+                keys: &[],
+                glyph: &SWATCH,
+                color: 0x009A_9AA0,
+                action: PaletteAction::ClearBackground,
+            };
+            if let Some((_, item)) = palette_ranked(&query, item) {
+                items.push(item);
+            }
         }
     }
     items
@@ -3309,6 +3377,24 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
                 crate::Mode::Light
             };
             s.settings.theme = usize::from(dark);
+        }
+        PaletteAction::SelectTheme(id) => {
+            // v1 `selectTheme(def.variant, def.id)`: applies
+            // immediately and persists, like the picker.
+            let variant = if s.mode == crate::Mode::Dark {
+                crate::theme::Variant::Dark
+            } else {
+                crate::theme::Variant::Light
+            };
+            s.settings.theme_studio.select(variant, id);
+        }
+        PaletteAction::ClearBackground => {
+            let variant = if s.mode == crate::Mode::Dark {
+                crate::theme::Variant::Dark
+            } else {
+                crate::theme::Variant::Light
+            };
+            s.settings.theme_studio.clear_background(variant);
         }
     }
     None
@@ -9609,6 +9695,95 @@ mod tests {
         run_palette(&mut state, PaletteAction::OpenNotes);
         assert!(state.dock.open);
         assert!(!state.rest.palette_open);
+    }
+
+    #[test]
+    fn palette_theme_preset_and_clear_background_rows() {
+        // v1 themeItems (8b581ff): Toggle theme, then
+        // `Theme: {name}` per catalog theme of the current
+        // variant (Active meta on the active one), then
+        // Clear background only while a backdrop is set.
+        // No Live background row: live backdrops are not
+        // ported, so the item would be dead.
+        let mut state = State::default();
+        state.rest.open_palette();
+        state.settings.theme_studio.persist = false;
+        let themes: Vec<(String, String)> = palette_items(&state)
+            .into_iter()
+            .filter(|i| i.group == "Themes")
+            .map(|i| (i.label, i.meta))
+            .collect();
+        // Light variant by default: toggle + 18 catalog rows.
+        assert_eq!(
+            themes.len(),
+            1 + crate::theme::list(crate::theme::Variant::Light).len()
+        );
+        assert_eq!(themes[0].0, "Toggle theme");
+        assert_eq!(
+            themes[1],
+            ("Theme: Koko Bone".to_owned(), "Active".to_owned())
+        );
+        assert!(
+            themes
+                .iter()
+                .any(|(label, _)| label == "Theme: Catppuccin Latte")
+        );
+        assert!(
+            !themes
+                .iter()
+                .any(|(label, _)| label.contains("Live background"))
+        );
+        assert!(!themes.iter().any(|(label, _)| label == "Clear background"));
+        // Keyword search reaches a preset by id/category.
+        state.rest.palette_query.text = "catppuccin editor".to_owned();
+        assert!(
+            palette_items(&state)
+                .iter()
+                .any(|i| i.label == "Theme: Catppuccin Latte"),
+            "id + category keywords must hit"
+        );
+        state.rest.palette_query.text = "catppuccin".to_owned();
+        let hits: Vec<String> = palette_items(&state)
+            .into_iter()
+            .filter(|i| i.group == "Themes")
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(hits, ["Theme: Catppuccin Latte"]);
+        // Selecting applies + records like the picker.
+        state.rest.palette_query.text.clear();
+        run_palette(&mut state, PaletteAction::SelectTheme("catppuccin"));
+        assert_eq!(state.settings.theme_studio.light_id, "catppuccin");
+        assert_eq!(state.settings.theme_studio.dark_id, "koko");
+        let active: Vec<String> = palette_items(&state)
+            .into_iter()
+            .filter(|i| i.group == "Themes" && i.meta == "Active")
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(active, ["Theme: Catppuccin Latte"]);
+        // A stored backdrop adds Clear background; running
+        // it clears the kind and the row goes away.
+        state.settings.theme_studio = crate::theme::ThemeState::parse(
+            &serde_json::json!({ "backgrounds": { "light": { "kind": "gradient" } } }),
+        );
+        state.settings.theme_studio.persist = false;
+        assert!(
+            palette_items(&state)
+                .iter()
+                .any(|i| i.label == "Clear background")
+        );
+        run_palette(&mut state, PaletteAction::ClearBackground);
+        assert_eq!(
+            state
+                .settings
+                .theme_studio
+                .background_kind(crate::theme::Variant::Light),
+            None
+        );
+        assert!(
+            !palette_items(&state)
+                .iter()
+                .any(|i| i.label == "Clear background")
+        );
     }
 
     #[test]
