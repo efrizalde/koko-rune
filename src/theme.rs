@@ -33,6 +33,25 @@ pub enum Category {
     Custom,
 }
 
+impl Category {
+    /// v1 `ThemeCategory` wire id (palette keywords).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Signature => "signature",
+            Self::Editor => "editor",
+            Self::Minimal => "minimal",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// Default sidebar opacity for translucent window material
+/// (v1 `defaultVariantMaterial` at `8b581ff`: 80, down from
+/// 90; the sharp-Linux 97 case waits for the material model,
+/// which is not ported yet — the window stays solid, so no
+/// seeded frame paints this yet).
+pub const DEFAULT_SIDEBAR_OPACITY: u8 = 80;
+
 /// One theme definition: identity plus the seed colors the
 /// chrome derives from (v1 `KokoThemeDefinition.seed` subset:
 /// surface/ink/accent + semantic diff/skill colors; fonts and
@@ -574,6 +593,10 @@ pub struct ThemeState {
     pub light_id: String,
     /// Last save failure, named in the picker.
     pub error: Option<String>,
+    /// Persist selections to disk. Live state does; seeded
+    /// scenes and tests turn it off so a pick never writes
+    /// the real `theme-studio.json`.
+    pub persist: bool,
     /// Untouched remainder of the loaded file (backgrounds).
     rest: Value,
 }
@@ -584,6 +607,7 @@ impl Default for ThemeState {
             dark_id: DEFAULT_ID.to_owned(),
             light_id: DEFAULT_ID.to_owned(),
             error: None,
+            persist: true,
             rest: json!({}),
         }
     }
@@ -624,6 +648,7 @@ impl ThemeState {
             dark_id: pick("dark"),
             light_id: pick("light"),
             error: None,
+            persist: true,
             rest,
         }
     }
@@ -671,9 +696,56 @@ impl ThemeState {
         } else {
             self.light_id = target.id.to_owned();
         }
-        self.error = self.save().err();
+        self.error = if self.persist {
+            self.save().err()
+        } else {
+            None
+        };
     }
 
+    /// Active backdrop kind for a variant from the preserved
+    /// `backgrounds` half (v1 `studio.backgrounds[v].kind`);
+    /// `None` when unset or `"none"`. Backdrops themselves
+    /// are an owed slice, so this only reports a kind some
+    /// other writer stored.
+    pub fn background_kind(&self, variant: Variant) -> Option<String> {
+        let key = if variant.is_dark() { "dark" } else { "light" };
+        self.rest
+            .get("backgrounds")
+            .and_then(|b| b.get(key))
+            .and_then(|b| b.get("kind"))
+            .and_then(Value::as_str)
+            .filter(|kind| !kind.is_empty() && *kind != "none")
+            .map(str::to_owned)
+    }
+
+    /// Clear the backdrop for a variant (v1 palette
+    /// `setBackground(variant, { kind: 'none' })`), keeping
+    /// the rest of its stored background settings.
+    pub fn clear_background(&mut self, variant: Variant) {
+        let key = if variant.is_dark() { "dark" } else { "light" };
+        if !self.rest.is_object() {
+            self.rest = json!({});
+        }
+        if let Some(obj) = self.rest.as_object_mut() {
+            let backgrounds = obj.entry("backgrounds").or_insert_with(|| json!({}));
+            if !backgrounds.is_object() {
+                *backgrounds = json!({});
+            }
+            if let Some(backgrounds) = backgrounds.as_object_mut() {
+                let entry = backgrounds.entry(key).or_insert_with(|| json!({}));
+                if !entry.is_object() {
+                    *entry = json!({});
+                }
+                entry["kind"] = json!("none");
+            }
+        }
+        self.error = if self.persist {
+            self.save().err()
+        } else {
+            None
+        };
+    }
     fn save(&self) -> Result<(), String> {
         let path = Self::path().ok_or_else(|| "no app data directory".to_owned())?;
         let root = path
@@ -741,5 +813,42 @@ mod tests {
         // Garbage is defaults, never a panic.
         let state = ThemeState::parse(&json!("junk"));
         assert_eq!(state.active(Variant::Dark).id, "koko");
+    }
+
+    #[test]
+    fn background_kind_and_clear() {
+        let mut state = ThemeState::parse(&json!({
+            "version": 1,
+            "backgrounds": {
+                "dark": { "kind": "gradient", "angle": 45 },
+                "light": { "kind": "none" },
+            },
+        }));
+        state.persist = false;
+        assert_eq!(
+            state.background_kind(Variant::Dark).as_deref(),
+            Some("gradient")
+        );
+        assert_eq!(state.background_kind(Variant::Light), None);
+        state.clear_background(Variant::Dark);
+        assert_eq!(state.background_kind(Variant::Dark), None);
+        // Sibling background settings survive the clear.
+        assert_eq!(state.to_json()["backgrounds"]["dark"]["angle"], 45);
+        assert_eq!(state.to_json()["backgrounds"]["dark"]["kind"], "none");
+        // No stored backgrounds: no kind, clear still records none.
+        let mut fresh = ThemeState {
+            persist: false,
+            ..ThemeState::default()
+        };
+        assert_eq!(fresh.background_kind(Variant::Dark), None);
+        fresh.clear_background(Variant::Light);
+        assert_eq!(fresh.to_json()["backgrounds"]["light"]["kind"], "none");
+    }
+
+    #[test]
+    fn sidebar_opacity_default_is_80() {
+        // v1 8b581ff defaultVariantMaterial (was 90).
+        assert_eq!(DEFAULT_SIDEBAR_OPACITY, 80);
+        assert_eq!(Category::Signature.id(), "signature");
     }
 }

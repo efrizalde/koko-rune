@@ -318,6 +318,203 @@ const TABS: &[Tab] = &[
 pub const AGENTS_TAB: usize = 4;
 pub const ACCOUNTS_TAB: usize = 5;
 
+/// Index of the Appearance tab in `TABS` (v1 order); the
+/// theme search entries below land here.
+pub const APPEARANCE_TAB: usize = 1;
+
+/// One settings search entry (v1 `sections.ts`
+/// `SETTINGS_SECTIONS` / `SETTINGS_CONTROLS`): stable id,
+/// the section it lands on, shown title, search keywords.
+/// This lane indexes the theme-studio entries (slice 1);
+/// the full v1 index for the other tabs is still owed, so
+/// other tabs keep matching on label/keywords/description.
+struct SearchEntry {
+    id: &'static str,
+    section: &'static str,
+    title: &'static str,
+    keywords: &'static str,
+}
+
+const fn search_entry(
+    id: &'static str,
+    section: &'static str,
+    title: &'static str,
+    keywords: &'static str,
+) -> SearchEntry {
+    SearchEntry {
+        id,
+        section,
+        title,
+        keywords,
+    }
+}
+
+/// Theme-studio search entries, v1 titles/keywords verbatim
+/// (`sections.ts` at `8b581ff`), sections first then the
+/// background/translucent-composer controls in v1 order.
+const SEARCH_ENTRIES: &[SearchEntry] = &[
+    search_entry(
+        "theme",
+        "theme",
+        "Theme",
+        "light dark system appearance color scheme",
+    ),
+    search_entry(
+        "window-material",
+        "window-material",
+        "Window material",
+        "dark theme light theme contrast window translucent glass solid opacity blur sidebar content surface backdrop clear mica acrylic advanced reset",
+    ),
+    search_entry(
+        "color-theme",
+        "color-theme",
+        "Color theme",
+        "palette preset custom theme koko lime catppuccin tokyo night dracula gruvbox nord rose pine import export share code",
+    ),
+    search_entry(
+        "background-canvas",
+        "background-canvas",
+        "Background",
+        "wallpaper custom background gradient image live animated aurora mesh liquid nebula horizon reactive blur tint scrim",
+    ),
+    search_entry(
+        "translucent-composer",
+        "composer-style",
+        "Translucent composer",
+        "blur messages scroll behind input controls glass",
+    ),
+    search_entry(
+        "background-type",
+        "background-canvas",
+        "Backdrop",
+        "none gradient image live animated wallpaper background",
+    ),
+    search_entry(
+        "background-scope",
+        "background-canvas",
+        "Show in",
+        "sidebar whole window new chat draft background scope",
+    ),
+    search_entry(
+        "background-presets",
+        "background-canvas",
+        "Gradient presets",
+        "koko lime glow obsidian forest dusk mist gradient",
+    ),
+    search_entry(
+        "background-angle",
+        "background-canvas",
+        "Angle",
+        "gradient direction rotation degrees",
+    ),
+    search_entry(
+        "background-colors",
+        "background-canvas",
+        "Colors",
+        "gradient stops start end custom hex",
+    ),
+    search_entry(
+        "background-image",
+        "background-canvas",
+        "Image",
+        "wallpaper photo custom picture png jpeg webp svg",
+    ),
+    search_entry(
+        "background-image-fit",
+        "background-canvas",
+        "Image fit",
+        "cover contain stretch scale wallpaper",
+    ),
+    search_entry(
+        "background-live-preset",
+        "background-canvas",
+        "Live effect",
+        "aurora mesh liquid ink nebula warm horizon living workbench animated",
+    ),
+    search_entry(
+        "background-live-speed",
+        "background-canvas",
+        "Motion speed",
+        "live animation speed rate",
+    ),
+    search_entry(
+        "background-live-intensity",
+        "background-canvas",
+        "Intensity",
+        "live color glow strength",
+    ),
+    search_entry(
+        "background-live-reactive",
+        "background-canvas",
+        "React to agents",
+        "living workbench agent running approval amber pulse",
+    ),
+    search_entry(
+        "background-live-pause",
+        "background-canvas",
+        "Pause in background",
+        "unfocused battery power save pause animation",
+    ),
+    search_entry(
+        "background-blur",
+        "background-canvas",
+        "Backdrop blur",
+        "soften blur wallpaper live background",
+    ),
+    search_entry(
+        "background-scrim",
+        "background-canvas",
+        "Readability tint",
+        "scrim overlay dim contrast readability background",
+    ),
+];
+
+/// Appearance sub-page for a section id (v1
+/// `appearancePageFor`): search and deep links open the
+/// sub-page containing their target. Indices match
+/// `appearance_page` (0 All, 1 Theme, 2 Background,
+/// 3 Interface, 4 Workspace); unknown/`None` is Theme,
+/// as in v1.
+pub fn appearance_page_for(section: Option<&str>) -> usize {
+    match section {
+        Some("background-canvas") => 2,
+        Some("icons" | "size" | "motion" | "privacy") => 3,
+        Some("composer-style" | "transcript" | "reading" | "panels" | "editor" | "diffs") => 4,
+        _ => 1,
+    }
+}
+
+/// Search entries matching `query` (already trimmed and
+/// lowercased), best first: exact title, title prefix,
+/// title/id substring, then keyword substring (v1
+/// `searchSettings` tiers, simplified to this index).
+fn search_entries(query: &str) -> Vec<&'static SearchEntry> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<(u8, usize, &'static SearchEntry)> = SEARCH_ENTRIES
+        .iter()
+        .enumerate()
+        .filter_map(|(order, entry)| {
+            let title = entry.title.to_lowercase();
+            let tier = if title == query {
+                0
+            } else if title.starts_with(query) {
+                1
+            } else if title.contains(query) || entry.id.contains(query) {
+                2
+            } else if entry.keywords.contains(query) {
+                3
+            } else {
+                return None;
+            };
+            Some((tier, order, entry))
+        })
+        .collect();
+    hits.sort_by_key(|(tier, order, _)| (*tier, *order));
+    hits.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
 /// Index of the Machines tab in `TABS` (v1 order); the
 /// machines surface is this settings pane, not a page.
 pub const MACHINES_TAB: usize = 12;
@@ -2171,11 +2368,19 @@ pub struct Settings {
     /// Window-material variant being edited; `None` follows
     /// the current mode.
     pub window_variant: Option<crate::theme::Variant>,
+    /// Sidebar opacity for translucent material (v1
+    /// `sidebarOpacity`, default 80 at `8b581ff`); shown in
+    /// the Window material Advanced summary until the
+    /// material sliders land.
+    pub sidebar_opacity: u8,
     pub icon_pack: usize,
     pub mask_sensitive: bool,
     pub typeset_math: bool,
     pub autosave: bool,
     pub composer_style: usize,
+    /// Translucent composer (v1 `composer.translucent`
+    /// pref, default on; row lives in Composer style).
+    pub composer_translucent: bool,
     // Notifications
     pub notifications: bool,
     /// `notifications_needs_you_only` (#1480): skip
@@ -2375,11 +2580,13 @@ impl Default for Settings {
             theme_category: 0,
             theme_target: None,
             window_variant: None,
+            sidebar_opacity: crate::theme::DEFAULT_SIDEBAR_OPACITY,
             icon_pack: 0,
             mask_sensitive: false,
             typeset_math: true,
             autosave: false,
             composer_style: 0,
+            composer_translucent: true,
             notifications: false,
             notifications_needs_you_only: false,
             badge_count: true,
@@ -3986,20 +4193,42 @@ impl Settings {
         })
     }
 
-    /// Tab indices matching the search query (label + keywords;
-    /// v1 also ranks sections/controls — owed).
+    /// Tab indices matching the search query (label +
+    /// keywords + description, plus the theme search
+    /// entries landing on Appearance; the full v1 ranked
+    /// section/control result list is still owed).
     pub fn visible_tabs(&self) -> Vec<usize> {
         let q = self.query.text.trim().to_lowercase();
+        let entry_hit = !search_entries(&q).is_empty();
         TABS.iter()
             .enumerate()
-            .filter(|(_, tab)| {
+            .filter(|(i, tab)| {
                 q.is_empty()
                     || tab.label.to_lowercase().contains(&q)
                     || tab.keywords.contains(&q)
                     || tab.desc.to_lowercase().contains(&q)
+                    || (*i == APPEARANCE_TAB && entry_hit)
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Deep-link to a search entry/section id (v1
+    /// `openSettings({ tab, section })`): opens Settings on
+    /// Appearance at the sub-page holding the target.
+    /// Returns false for an id this index does not know.
+    pub fn open_section(&mut self, id: &str) -> bool {
+        let Some(entry) = SEARCH_ENTRIES
+            .iter()
+            .find(|entry| entry.id == id || entry.section == id)
+        else {
+            return false;
+        };
+        self.open = true;
+        self.tab = APPEARANCE_TAB;
+        self.appearance_page = appearance_page_for(Some(entry.section));
+        self.query = TextEdit::default();
+        true
     }
 }
 
@@ -4497,6 +4726,7 @@ fn value_of(st: &Settings, key: &str) -> bool {
         "mask_sensitive" => st.mask_sensitive,
         "typeset_math" => st.typeset_math,
         "autosave" => st.autosave,
+        "composer_translucent" => st.composer_translucent,
         "notifications" => st.notifications,
         "notifications_needs_you_only" => st.notifications_needs_you_only,
         "badge_count" => st.badge_count,
@@ -4543,6 +4773,7 @@ fn apply_toggle(st: &mut Settings, key: &str) {
         "mask_sensitive" => flip(&mut st.mask_sensitive),
         "typeset_math" => flip(&mut st.typeset_math),
         "autosave" => flip(&mut st.autosave),
+        "composer_translucent" => flip(&mut st.composer_translucent),
         "notifications" => flip(&mut st.notifications),
         "notifications_needs_you_only" => flip(&mut st.notifications_needs_you_only),
         "badge_count" => flip(&mut st.badge_count),
@@ -4670,6 +4901,15 @@ fn nav(s: &State, t: Tokens) -> El {
             );
         }
         let selected = i == st.tab;
+        // Picking Appearance from a search lands on the
+        // sub-page holding the best-matching entry (v1
+        // search result -> appearancePageFor).
+        let deep_id = if i == APPEARANCE_TAB {
+            let q = st.query.text.trim().to_lowercase();
+            search_entries(&q).first().map(|entry| entry.id)
+        } else {
+            None
+        };
         list = list.child(
             row()
                 .key(format!("settings-tab-{}", tab.id))
@@ -4693,6 +4933,9 @@ fn nav(s: &State, t: Tokens) -> El {
                 .hover(t.wash(0.037))
                 .on_press(move |s: &mut State| {
                     s.settings.tab = i;
+                    if let Some(id) = deep_id {
+                        s.settings.open_section(id);
+                    }
                     s.settings.query = TextEdit::default();
                     if i == MACHINES_TAB {
                         // v1 machines-tab fetch on entry.
@@ -5922,7 +6165,12 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
             .mb(1.0)
             .child(icon(&CHEV_R, 12.0).color(t.dim(0.62)))
             .child(label("Advanced", 14.0, 500.0, t.text).grow(1.0))
-            .child(label("Contrast 0%", 13.0, 400.0, t.dim(0.62))),
+            .child(label(
+                &format!("Contrast 0% \u{b7} Sidebar {}%", st.sidebar_opacity),
+                13.0,
+                400.0,
+                t.dim(0.62),
+            )),
     ];
     let use_name = if window_variant.is_dark() {
         "dark"
@@ -6018,21 +6266,33 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
     let workspace_page = vec![
         section(
             "Composer style",
-            vec![setting_row(
-                "Composer shape",
-                "Attached sits on the thread; flat is the legacy bar.",
-                segmented(
-                    "settings-composer-style",
-                    &["Attached", "Flat"],
-                    st.composer_style,
+            vec![
+                setting_row(
+                    "Composer shape",
+                    "Attached sits on the thread; flat is the legacy bar.",
+                    segmented(
+                        "settings-composer-style",
+                        &["Attached", "Flat"],
+                        st.composer_style,
+                        t,
+                        |s, i| {
+                            s.settings.composer_style = i;
+                            s.settings.patch("composer_style", ["attached", "flat"][i]);
+                        },
+                    ),
                     t,
-                    |s, i| {
-                        s.settings.composer_style = i;
-                        s.settings.patch("composer_style", ["attached", "flat"][i]);
-                    },
                 ),
-                t,
-            )],
+                // Translucent composer (v1 ComposerStyle row,
+                // moved out of Transcript in the theme-studio
+                // delta; same copy, default on).
+                switch_row(
+                    "Translucent composer",
+                    "Blur messages as they scroll behind the input and controls. Follows your system accessibility settings.",
+                    "composer_translucent",
+                    st,
+                    t,
+                ),
+            ],
             t,
         ),
         section(
@@ -13930,6 +14190,54 @@ mod tests {
         assert!(visible.iter().any(|&i| TABS[i].id == "appearance"));
         st.query = TextEdit::new("zzzz");
         assert!(st.visible_tabs().is_empty());
+    }
+
+    #[test]
+    fn theme_search_entries_and_deep_link_pages() {
+        // v1 sections.ts ids/keywords: theme queries that
+        // no tab label/keyword/description contains still
+        // surface Appearance, best entry first.
+        let mut st = Settings::default();
+        for query in [
+            "catppuccin",
+            "mica",
+            "wallpaper",
+            "aurora",
+            "window material",
+        ] {
+            st.query = TextEdit::new(query);
+            assert!(
+                st.visible_tabs().contains(&APPEARANCE_TAB),
+                "{query} must surface Appearance"
+            );
+        }
+        assert_eq!(search_entries("color theme")[0].id, "color-theme");
+        assert_eq!(
+            search_entries("translucent composer")[0].id,
+            "translucent-composer"
+        );
+        assert_eq!(search_entries("readability tint")[0].id, "background-scrim");
+        // appearancePageFor (v1 appearancePages.ts).
+        assert_eq!(appearance_page_for(Some("background-canvas")), 2);
+        assert_eq!(appearance_page_for(Some("privacy")), 3);
+        assert_eq!(appearance_page_for(Some("composer-style")), 4);
+        assert_eq!(appearance_page_for(Some("color-theme")), 1);
+        assert_eq!(appearance_page_for(Some("window-material")), 1);
+        assert_eq!(appearance_page_for(None), 1);
+        // Deep links open Appearance on the holding page.
+        assert!(st.open_section("background-blur"));
+        assert!(st.open && st.tab == APPEARANCE_TAB && st.appearance_page == 2);
+        assert!(st.open_section("translucent-composer"));
+        assert_eq!(st.appearance_page, 4);
+        assert!(st.open_section("color-theme"));
+        assert_eq!(st.appearance_page, 1);
+        assert!(!st.open_section("no-such-section"));
+        // Translucent composer defaults on (v1 pref) and
+        // toggles through the switch dispatch.
+        assert!(st.composer_translucent);
+        apply_toggle(&mut st, "composer_translucent");
+        assert!(!st.composer_translucent);
+        assert!(st.patches.iter().any(|p| p == "composer_translucent=false"));
     }
     #[test]
     fn registry_order_popular_first_and_search_covers_all() {
