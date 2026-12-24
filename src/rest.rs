@@ -899,6 +899,8 @@ pub struct Rest {
     pub space_busy: bool,
     /// Palette daemon calls queued for the client.
     pub palette_outbox: Vec<PaletteCall>,
+    /// Quick-capture scope menu open (v1 Menu).
+    pub quick_scope_open: bool,
     /// Toast-equivalent notice pill (copy/settle/space
     /// outcomes); press dismisses. No toast surface yet.
     pub notice: Option<String>,
@@ -1021,6 +1023,7 @@ impl Default for Rest {
             active_space: None,
             space_busy: false,
             palette_outbox: Vec::new(),
+            quick_scope_open: false,
             notice: None,
         }
     }
@@ -2371,6 +2374,11 @@ enum PaletteAction {
     NewNote,
     CaptureNote,
     OpenNotes,
+    /// One palette note row (v1 `note:{id}` -> openNote).
+    Note {
+        id: String,
+        title: String,
+    },
     ToggleTheme,
     /// Apply a color theme by catalog id for the current
     /// variant (v1 palette `theme-preset:{variant}:{id}`).
@@ -2911,10 +2919,8 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
     }
     if !archived_tab {
         // Notes (v1 noteItems): the three commands, then
-        // note rows newest-first (50). Rows need the
-        // dock's private notes list / a notes page, which
-        // this lane cannot reach (docs/search-r5.md owed);
-        // the commands open the dock notes destination.
+        // note rows newest-first (50) from the dock's
+        // loaded list (ensure_notes on palette open).
         let notes: [(
             &str,
             &str,
@@ -2957,6 +2963,45 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 color: 0x00FF_C740,
                 action,
             };
+            if let Some((_, item)) = palette_ranked(&query, item) {
+                items.push(item);
+            }
+        }
+        // Note rows (v1 noteItems): not deleted, in-space,
+        // newest first, 50 bounded; keywords title+preview.
+        let mut note_rows: Vec<PaletteItem> = s
+            .dock
+            .notes_rows()
+            .iter()
+            .filter(|note| {
+                !note.deleted && s.project_id_in_space(note.project_id.as_deref().unwrap_or(""))
+            })
+            .map(|note| {
+                let label = if note.title.is_empty() {
+                    "Untitled".to_owned()
+                } else {
+                    note.title.clone()
+                };
+                PaletteItem {
+                    group: "Notes",
+                    highlights: query.label_ranges(&label),
+                    keywords: format!("{} {}", note.title, note.preview),
+                    label,
+                    meta: String::new(),
+                    updated_at: note.updated_at.clone(),
+                    keys: &[],
+                    glyph: &NOTE,
+                    color: 0x00FF_C740,
+                    action: PaletteAction::Note {
+                        id: note.id.clone(),
+                        title: note.title.clone(),
+                    },
+                }
+            })
+            .collect();
+        note_rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        note_rows.truncate(50);
+        for item in note_rows {
             if let Some((_, item)) = palette_ranked(&query, item) {
                 items.push(item);
             }
@@ -3438,15 +3483,14 @@ pub(crate) fn wake_selected(s: &mut State) {
 }
 
 /// Open the notes destination (v1 `goPage('notes')`):
-/// notes live in the dock Notes pane here, so open the
-/// dock and refresh its list. Selecting the Notes tab
-/// itself needs a dock seam (docs/search-r5.md owed).
+/// no Notes page yet, so select the dock Notes tab (the
+/// notes surface here) and refresh its list.
 fn open_notes(s: &mut State) {
     s.record_nav();
     s.rest.page = Page::Home;
     s.settings.open = false;
     s.settings.schedules_open = false;
-    s.dock.open = true;
+    s.dock.open_notes_tab();
     s.dock.refresh_notes();
 }
 
@@ -3685,20 +3729,24 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         }
         PaletteAction::OpenNotes => open_notes(s),
         PaletteAction::NewNote => {
-            open_notes(s);
-            // v1 opens the note editor overlay; no editor
-            // seam reaches rest.rs yet (dock-owned), so the
-            // intent is recorded and named, never faked.
-            s.rest.intent("notes.create".to_owned());
-            s.rest.notice = Some(
-                "Notes are in the right sidebar; the new-note editor is not wired yet.".to_owned(),
-            );
+            // v1 newNote: create empty, open its editor.
+            s.record_nav();
+            s.rest.page = Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.dock.new_note();
         }
         PaletteAction::CaptureNote => {
-            open_notes(s);
-            s.rest.intent("notes.capture".to_owned());
-            s.rest.notice =
-                Some("Notes are in the right sidebar; quick capture is not wired yet.".to_owned());
+            // v1 openQuickNote: overlay over the current
+            // surface, no navigation.
+            s.dock.open_quick();
+        }
+        PaletteAction::Note { id, title } => {
+            s.record_nav();
+            s.rest.page = Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.dock.open_note(&id, &title);
         }
         PaletteAction::ToggleTheme => {
             // v1 `setAppearance({theme})`: explicit variant,
@@ -3808,11 +3856,30 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         tx.resolve_field_menu(None);
         return true;
     }
+    if ev.is_command('n') && ev.mods.shift && !ev.mods.alt {
+        // v1 Cmd/Ctrl+Shift+N: quick capture anywhere.
+        s.rest.close_palette();
+        s.dock.open_quick();
+        return true;
+    }
+    if s.dock.quick_note().is_some() {
+        if ev.key == Key::Escape {
+            // v1: Esc saves and closes.
+            s.rest.quick_scope_open = false;
+            s.dock.quick_save();
+            return true;
+        }
+        if ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
+            s.dock.quick_save();
+            return true;
+        }
+    }
     if ev.is_command('k') && !ev.mods.shift && !ev.mods.alt {
         if s.rest.palette_open {
             s.rest.close_palette();
         } else {
             s.rest.open_palette();
+            s.dock.ensure_notes();
         }
         return true;
     }
@@ -8811,6 +8878,171 @@ fn term_menu(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Quick capture (v1 `QuickNote`, notes/Overlays.tsx):
+/// 576 card radius 18 at top 169 over dim 0.6, pad
+/// 16/20/14, scope row, 18.3 title, body, Esc/Discard/
+/// Save foot. Plain markdown fields (rich editor owed).
+fn quick_note_view(s: &State, t: Tokens) -> El {
+    let Some(quick) = s.dock.quick_note() else {
+        return el().size(0.0, 0.0);
+    };
+    let Some((scope, busy, error)) = s.dock.quick_scope() else {
+        return el().size(0.0, 0.0);
+    };
+    let mut card = col()
+        .key("quick-note")
+        .w(576.0)
+        .radius(18.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
+        .clip_rounded(18.0)
+        .px(20.0)
+        .pt(16.0)
+        .pb(14.0)
+        .child(
+            row()
+                .h(19.5)
+                .items_center()
+                .gap(6.0)
+                .mb(10.0)
+                .child(label("New note in", 13.0, 400.0, t.dim(0.55)))
+                .child(
+                    row()
+                        .key("quick-note-scope")
+                        .role("button")
+                        .label(scope.to_owned())
+                        .h(24.0)
+                        .items_center()
+                        .gap(4.0)
+                        .px(8.0)
+                        .radius(7.0)
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| {
+                            s.rest.quick_scope_open = !s.rest.quick_scope_open;
+                        })
+                        .child(label(scope, 13.0, 500.0, t.text))
+                        .child(label("\u{2304}", 11.0, 400.0, t.dim(0.55))),
+                ),
+        );
+    if s.rest.quick_scope_open {
+        let mut menu = col().key("quick-note-scope-menu").pb(8.0).gap(2.0);
+        let current = s.dock.quick_project().map(str::to_owned);
+        let mut scopes: Vec<(Option<String>, String)> = vec![(None, "Global".to_owned())];
+        for project in &s.projects {
+            if !project.id.is_empty()
+                && project.id != crate::daemon::FREE_CHAT_PROJECT_ID
+                && s.project_in_space(project)
+            {
+                scopes.push((Some(project.id.clone()), project.name.clone()));
+            }
+        }
+        for (id, name) in scopes {
+            let checked = current == id;
+            let pick_name = name.clone();
+            menu = menu.child(
+                row()
+                    .key(format!(
+                        "quick-note-scope-{}",
+                        id.as_deref().unwrap_or("global")
+                    ))
+                    .role("menuitem")
+                    .label(name.clone())
+                    .h(28.0)
+                    .items_center()
+                    .gap(8.0)
+                    .px(8.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.06))
+                    .on_press(move |s: &mut State| {
+                        s.dock.quick_set_scope(id.clone(), pick_name.clone());
+                        s.rest.quick_scope_open = false;
+                    })
+                    .child(
+                        label(if checked { "\u{2713}" } else { "" }, 12.0, 500.0, t.text).w(14.0),
+                    )
+                    .child(label(&name, 13.0, 400.0, t.text)),
+            );
+        }
+        card = card.child(menu);
+    }
+    card = card
+        .child(
+            text_input(&quick.title, font(18.31, 650.0).lh(23.8))
+                .single_line()
+                .key("quick-note-title")
+                .label("Title")
+                .color(t.text)
+                .placeholder("Untitled", t.dim(0.35))
+                .on_edit(|s: &mut State| s.dock.quick_title())
+                .h(23.8),
+        )
+        .child(
+            col().mt(6.0).min_h(96.0).child(
+                text_input(&quick.body, font(16.15, 400.0).lh(25.85))
+                    .key("quick-note-body")
+                    .label("Note")
+                    .color(t.text)
+                    .placeholder("Write something. Type / for formatting", t.dim(0.35))
+                    .on_edit(|s: &mut State| s.dock.quick_body())
+                    .min_h(96.0),
+            ),
+        );
+    if let Some(error) = error {
+        card = card.child(
+            label(
+                &format!("Couldn\u{2019}t create the note. {error}"),
+                12.0,
+                400.0,
+                t.red,
+            )
+            .key("quick-note-error")
+            .pt(8.0)
+            .wrap(),
+        );
+    }
+    card = card.child(
+        row()
+            .h(28.0)
+            .items_center()
+            .gap(8.0)
+            .mt(12.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(4.0)
+                    .grow(1.0)
+                    .child(label("Esc", 13.0, 500.0, t.dim(0.68)))
+                    .child(label("saves and closes", 13.0, 400.0, t.dim(0.55))),
+            )
+            .child(dialog_button(
+                "quick-note-discard",
+                "Discard",
+                DialogButton::Secondary,
+                t,
+                |s: &mut State| {
+                    s.rest.quick_scope_open = false;
+                    s.dock.quick_discard();
+                },
+            ))
+            .child(dialog_button(
+                "quick-note-save",
+                if busy { "Saving\u{2026}" } else { "Save note" },
+                DialogButton::Primary,
+                t,
+                |s: &mut State| s.dock.quick_save(),
+            )),
+    );
+    col()
+        .key("quick-note-scrim")
+        .w_full()
+        .h_full()
+        .items_center()
+        .fill(Color::BLACK.alpha(0.6))
+        .child(card.mt(169.0))
+        .absolute(0.0, 0.0)
+}
+
 /// Root overlay: onboarding > dialog > palette > find >
 /// machine menu. Pages (tasks/machines/terminal) are laid out
 /// by `view` in main.rs, not here.
@@ -8832,6 +9064,9 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     }
     if s.rest.dialog.is_some() {
         return Some(dialog_view(s, t));
+    }
+    if s.dock.quick_note().is_some() {
+        return Some(quick_note_view(s, t));
     }
     if s.sessions.open {
         return Some(crate::sessions::view(s, t));
@@ -10185,9 +10420,59 @@ mod tests {
             .find(|i| i.group == "Themes")
             .expect("themes row");
         assert_eq!(theme.meta, "Switch to light");
-        // Open Notes opens the dock destination.
+        // Note rows: newest first, deleted out, untitled
+        // labelled, preview in keywords (v1 noteItems).
+        let row = |id: &str, title: &str, preview: &str, updated: &str, deleted: bool| {
+            crate::dock_rpc::NoteRow {
+                id: id.to_owned(),
+                scope: "global".to_owned(),
+                project_id: None,
+                thread_id: None,
+                title: title.to_owned(),
+                preview: preview.to_owned(),
+                checklist: (0, 0),
+                pinned: false,
+                revision: 1,
+                updated_at: updated.to_owned(),
+                deleted,
+            }
+        };
+        state.dock.set_notes_for_test(vec![
+            row("n-old", "Old note", "alpha", "2026-12-01T09:00:00Z", false),
+            row("n-new", "", "beta preview", "2026-12-03T09:00:00Z", false),
+            row("n-del", "Gone", "gamma", "2026-12-04T09:00:00Z", true),
+        ]);
+        let items = palette_items(&state);
+        let notes: Vec<&str> = items
+            .iter()
+            .filter(|i| i.group == "Notes")
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "New note",
+                "Capture note\u{2026}",
+                "Open Notes",
+                "Untitled",
+                "Old note"
+            ]
+        );
+        state.rest.palette_query.text = "beta".to_owned();
+        assert!(
+            palette_items(&state).iter().any(|i| i.label == "Untitled"),
+            "preview keyword reaches the row"
+        );
+        state.rest.palette_query.text.clear();
+        // Capture opens the quick overlay, no notice fake.
+        run_palette(&mut state, PaletteAction::CaptureNote);
+        assert!(state.dock.quick_note().is_some());
+        assert!(state.rest.notice.is_none());
+        state.dock.quick_discard();
+        // Open Notes selects the dock Notes tab.
         run_palette(&mut state, PaletteAction::OpenNotes);
         assert!(state.dock.open);
+        assert_eq!(state.dock.active, Some(crate::dock::Tab::Notes));
         assert!(!state.rest.palette_open);
     }
 

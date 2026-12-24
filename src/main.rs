@@ -2356,6 +2356,9 @@ impl State {
             }
             daemon::Event::Dock { fetch, result } => {
                 self.dock.apply(&fetch, result);
+                if let Some(notice) = self.dock.take_note_notice() {
+                    self.rest.notice = Some(notice);
+                }
                 // A pull request opened from a thread is
                 // followed on its own (v1 autoFollowPull),
                 // unless auto-follow is off.
@@ -3913,6 +3916,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     s.rest.close_palette();
                 } else {
                     s.rest.open_palette();
+                    s.dock.ensure_notes();
                 }
                 s.projects_ui.menu = projects::Menu::None;
             },
@@ -10610,6 +10614,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= s.dock.tick(now);
+    if let Some(notice) = s.dock.take_note_notice() {
+        s.rest.notice = Some(notice);
+        changed = true;
+    }
     if s.dock.needs_tick() {
         tx.request_poll();
     }

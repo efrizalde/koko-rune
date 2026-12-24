@@ -27,11 +27,11 @@ use rune::{
 use crate::dock_rpc::{
     ArtifactRow, ChangeRow, ChangesData, CommitRow, DiffSource, DockData, DockFetch, EntryRow,
     FIND_FILE_CAP, FileData, FileVerb, FindMatch, GitAction, GitFileStatus, GitRow, LinksData,
-    LinksKind, NoteRow, ReasonTone, SelectionClick, Truncated, TurnRow, batch_verb_label,
-    commit_date, discard_batch_warning, discard_warning, find_count_text, find_in_visible_patches,
-    git_write_blocker, next_file_selection, prune_file_selection, relative_time, repo_label,
-    save_conflicted, save_convert_encoding, selected_batch_paths, selection_blocker_line,
-    staging_blocker,
+    LinksKind, NoteDetail, NoteRow, ReasonTone, SelectionClick, Truncated, TurnRow,
+    batch_verb_label, commit_date, discard_batch_warning, discard_warning, find_count_text,
+    find_in_visible_patches, git_write_blocker, next_file_selection, prune_file_selection,
+    relative_time, repo_label, save_conflicted, save_convert_encoding, selected_batch_paths,
+    selection_blocker_line, staging_blocker, title_from_text,
 };
 use crate::front_matter::{self, EntryKind as FmKind};
 use crate::markdown_preview::{self, Expected, MoveKey, Segment};
@@ -427,10 +427,90 @@ fn is_markdown(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".mdx") || lower.ends_with(".markdown")
 }
 
+/// Open note editor (v1 `NoteEditor`/`NoteSession` subset):
+/// title + markdown body fields, 500ms debounced autosave
+/// (`notes.update` with the loaded revision as base).
+/// `compact` is the dock thread-note editor (v1 swaps the
+/// saved thread note's preview for this, in place); a full
+/// editor replaces the notes list until Back.
+#[derive(Debug)]
+pub struct NoteEditor {
+    id: String,
+    scope: String,
+    pub title: TextEdit,
+    pub body: TextEdit,
+    saved_title: String,
+    saved_body: String,
+    revision: u64,
+    loading: bool,
+    saving: bool,
+    error: Option<String>,
+    compact: bool,
+    seen: (String, String),
+    edit_at: f64,
+}
+
+impl NoteEditor {
+    fn loading(id: &str, title: &str, compact: On) -> Self {
+        Self {
+            id: id.to_owned(),
+            scope: String::new(),
+            title: TextEdit::new(title),
+            body: TextEdit::default(),
+            saved_title: title.to_owned(),
+            saved_body: String::new(),
+            revision: 0,
+            loading: true,
+            saving: false,
+            error: None,
+            compact: compact == On::Yes,
+            seen: (title.to_owned(), String::new()),
+            edit_at: 0.0,
+        }
+    }
+
+    fn loaded(detail: &NoteDetail, compact: On) -> Self {
+        Self {
+            id: detail.id.clone(),
+            scope: detail.scope.clone(),
+            title: TextEdit::new(&detail.title),
+            body: TextEdit::new(&detail.body),
+            saved_title: detail.title.clone(),
+            saved_body: detail.body.clone(),
+            revision: detail.revision,
+            loading: false,
+            saving: false,
+            error: None,
+            compact: compact == On::Yes,
+            seen: (detail.title.clone(), detail.body.clone()),
+            edit_at: 0.0,
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        !self.loading && (self.title.text != self.saved_title || self.body.text != self.saved_body)
+    }
+}
+
+/// Quick-capture draft (v1 `QuickNote` overlay): title +
+/// body + home scope, saved with `notes.create` on
+/// Save/Esc/Cmd+Enter; Discard drops it. The draft lives
+/// only while the overlay is open (v1 also persists it
+/// across restarts — owed, docs/notes-r29.md).
+#[derive(Debug)]
+pub struct QuickNote {
+    pub title: TextEdit,
+    pub body: TextEdit,
+    project_id: Option<String>,
+    project_name: String,
+    busy: bool,
+    error: Option<String>,
+}
+
 pub struct Dock {
     pub open: bool,
     tabs: Vec<Tab>,
-    active: Option<Tab>,
+    pub active: Option<Tab>,
     add_open: bool,
     source: Source,
     /// Seeded history selection index (parity scenes).
@@ -514,6 +594,9 @@ pub struct Dock {
     artifacts_error: Option<String>,
     publish_busy: bool,
     notes: Load<Vec<NoteRow>>,
+    note_editor: Option<NoteEditor>,
+    quick_note: Option<QuickNote>,
+    note_notice: Option<String>,
     note_saved: Option<String>,
     note_saving: bool,
     note_error: Option<String>,
@@ -636,6 +719,9 @@ impl Default for Dock {
             artifacts_error: None,
             publish_busy: false,
             notes: Load::Idle,
+            note_editor: None,
+            quick_note: None,
+            note_notice: None,
             note_saved: None,
             note_saving: false,
             note_error: None,
@@ -700,6 +786,233 @@ impl Dock {
     /// shell's pulls surface is the dock Links tab).
     pub fn open_links(&mut self) {
         self.choose(Tab::Links);
+    }
+
+    /// Open/select the Notes tab (v1 `goPage('notes')`
+    /// destination; this shell's notes surface is the dock
+    /// pane until a Notes page lands).
+    pub fn open_notes_tab(&mut self) {
+        self.choose(Tab::Notes);
+    }
+
+    /// Loaded notes rows for the palette group (v1 palette
+    /// reads the same store the dock paints).
+    pub fn notes_rows(&self) -> &[NoteRow] {
+        self.notes.data().map_or(&[], Vec::as_slice)
+    }
+
+    /// Load the notes list once for palette rows even when
+    /// the Notes tab was never opened (v1 notes feed is
+    /// app-level).
+    pub fn ensure_notes(&mut self) {
+        if !self.seeded {
+            self.queue_notes(Refresh::Cached);
+        }
+    }
+
+    /// Open one note in the editor (v1 `openNote`): select
+    /// the Notes tab and read the full note.
+    pub fn open_note(&mut self, id: &str, title: &str) {
+        if self.seeded || id.is_empty() {
+            return;
+        }
+        self.flush_editor();
+        self.note_editor = Some(NoteEditor::loading(id, title, On::No));
+        self.choose(Tab::Notes);
+        self.queue(DockFetch::NoteGet { id: id.to_owned() });
+    }
+
+    /// Palette/dock New note (v1 `newNote`): create an
+    /// empty note in the context project (or global) and
+    /// open its editor on settle.
+    pub fn new_note(&mut self) {
+        if self.seeded {
+            return;
+        }
+        self.note_error = None;
+        self.choose(Tab::Notes);
+        self.queue(DockFetch::NoteCreate {
+            project_id: (!self.project_id.is_empty()).then(|| self.project_id.clone()),
+            title: String::new(),
+            body: String::new(),
+            open: true,
+        });
+    }
+
+    /// Open quick capture (v1 `openQuickNote`): home is the
+    /// context project, else global; a draft already open
+    /// is kept (v1 draft persists while typing).
+    pub fn open_quick(&mut self) {
+        if self.seeded || self.quick_note.is_some() {
+            return;
+        }
+        let project = (!self.project_id.is_empty()).then(|| self.project_id.clone());
+        self.quick_note = Some(QuickNote {
+            title: TextEdit::default(),
+            body: TextEdit::default(),
+            project_name: if project.is_some() {
+                self.project_name.clone()
+            } else {
+                "Global".to_owned()
+            },
+            project_id: project,
+            busy: false,
+            error: None,
+        });
+    }
+
+    /// Quick-capture state for the overlay paint.
+    pub fn quick_note(&self) -> Option<&QuickNote> {
+        self.quick_note.as_ref()
+    }
+
+    /// Mutable quick draft fields for the overlay inputs
+    /// (painted only while open; insert keeps the field
+    /// accessor total without a panic path).
+    pub fn quick_title(&mut self) -> &mut TextEdit {
+        &mut self
+            .quick_note
+            .get_or_insert_with(|| QuickNote {
+                title: TextEdit::default(),
+                body: TextEdit::default(),
+                project_id: None,
+                project_name: "Global".to_owned(),
+                busy: false,
+                error: None,
+            })
+            .title
+    }
+
+    /// Mutable quick body field for the overlay input.
+    pub fn quick_body(&mut self) -> &mut TextEdit {
+        &mut self
+            .quick_note
+            .get_or_insert_with(|| QuickNote {
+                title: TextEdit::default(),
+                body: TextEdit::default(),
+                project_id: None,
+                project_name: "Global".to_owned(),
+                busy: false,
+                error: None,
+            })
+            .body
+    }
+
+    /// Mutable editor title field for the pane input.
+    pub fn editor_title(&mut self) -> &mut TextEdit {
+        &mut self
+            .note_editor
+            .get_or_insert_with(|| NoteEditor::loading("", "", On::No))
+            .title
+    }
+
+    /// Mutable editor body field for the pane input.
+    pub fn editor_body(&mut self) -> &mut TextEdit {
+        &mut self
+            .note_editor
+            .get_or_insert_with(|| NoteEditor::loading("", "", On::No))
+            .body
+    }
+
+    /// Quick home scope label + busy/error for paint.
+    pub fn quick_scope(&self) -> Option<(&str, bool, Option<&str>)> {
+        self.quick_note
+            .as_ref()
+            .map(|q| (q.project_name.as_str(), q.busy, q.error.as_deref()))
+    }
+
+    /// Set the quick home scope (v1 scope menu pick).
+    pub fn quick_set_scope(&mut self, project_id: Option<String>, name: String) {
+        if let Some(quick) = &mut self.quick_note {
+            quick.project_id = project_id;
+            quick.project_name = name;
+        }
+    }
+
+    /// Current quick home project id (scope menu check).
+    pub fn quick_project(&self) -> Option<&str> {
+        self.quick_note
+            .as_ref()
+            .and_then(|q| q.project_id.as_deref())
+    }
+
+    /// Save quick capture (v1 `finish`): empty draft just
+    /// closes; otherwise `notes.create` with the typed
+    /// title or one derived from the body. Settle closes
+    /// the overlay with a "Note saved" notice; a refusal
+    /// keeps the draft and names itself.
+    pub fn quick_save(&mut self) {
+        let Some(quick) = &mut self.quick_note else {
+            return;
+        };
+        if quick.busy {
+            return;
+        }
+        if quick.title.text.trim().is_empty() && quick.body.text.trim().is_empty() {
+            self.quick_note = None;
+            return;
+        }
+        quick.busy = true;
+        quick.error = None;
+        let title = if quick.title.text.trim().is_empty() {
+            title_from_text(&quick.body.text)
+        } else {
+            quick.title.text.trim().to_owned()
+        };
+        let fetch = DockFetch::NoteCreate {
+            project_id: quick.project_id.clone(),
+            title,
+            body: quick.body.text.clone(),
+            open: false,
+        };
+        self.queue(fetch);
+    }
+
+    /// Discard quick capture (v1 Discard button).
+    pub fn quick_discard(&mut self) {
+        if self.quick_note.as_ref().is_some_and(|q| !q.busy) {
+            self.quick_note = None;
+        }
+    }
+
+    /// Test seam: seed the loaded notes list (palette rows).
+    #[cfg(test)]
+    pub(crate) fn set_notes_for_test(&mut self, rows: Vec<NoteRow>) {
+        self.notes = Load::Ready(rows);
+    }
+
+    /// Drain a notes toast-equivalent notice (quick saved).
+    pub fn take_note_notice(&mut self) -> Option<String> {
+        self.note_notice.take()
+    }
+
+    /// Queue an immediate autosave when the editor is dirty
+    /// (v1 session flush on close/switch).
+    fn flush_editor(&mut self) {
+        let Some(editor) = &mut self.note_editor else {
+            return;
+        };
+        if !editor.dirty() || editor.saving {
+            return;
+        }
+        editor.saving = true;
+        editor.error = None;
+        let title = (editor.scope != "thread").then(|| editor.title.text.clone());
+        let fetch = DockFetch::NoteUpdate {
+            id: editor.id.clone(),
+            expected_revision: editor.revision,
+            title,
+            body: editor.body.text.clone(),
+        };
+        self.queue(fetch);
+    }
+
+    /// Back from the full editor to the notes list,
+    /// flushing unsaved edits first.
+    pub fn close_editor(&mut self) {
+        self.flush_editor();
+        self.note_editor = None;
+        self.queue_notes(Refresh::Force);
     }
 
     fn choose(&mut self, tab: Tab) {
@@ -899,6 +1212,12 @@ impl Dock {
         self.artifacts_error = None;
         self.publish_busy = false;
         self.notes = Load::Idle;
+        // A compact editor is the old thread's note; a full
+        // editor / quick draft survives the thread switch
+        // (v1 notes store is app-level, not per-thread).
+        if self.note_editor.as_ref().is_some_and(|e| e.compact) {
+            self.note_editor = None;
+        }
         self.note = TextEdit::default();
         self.note_saved = None;
         self.note_saving = false;
@@ -1400,7 +1719,7 @@ impl Dock {
 
     /// `notes.changed`: re-read when the pane has loaded once.
     pub fn refresh_notes(&mut self) {
-        if !self.seeded && self.tabs.contains(&Tab::Notes) {
+        if !self.seeded && (self.tabs.contains(&Tab::Notes) || self.notes.data().is_some()) {
             self.queue_notes(Refresh::Force);
         }
     }
@@ -1452,6 +1771,24 @@ impl Dock {
                 body: self.note.text.clone(),
             });
         }
+        // Note editor autosave (v1 session: 500ms debounce,
+        // serialized — a save in flight holds the next).
+        let editor_due = match &mut self.note_editor {
+            Some(editor) if editor.dirty() && !editor.saving => {
+                let current = (editor.title.text.clone(), editor.body.text.clone());
+                if current != editor.seen {
+                    editor.seen = current;
+                    editor.edit_at = now;
+                    false
+                } else {
+                    now - editor.edit_at >= 0.5
+                }
+            }
+            _ => false,
+        };
+        if editor_due {
+            self.flush_editor();
+        }
         self.queue_find();
         self.pending.len() != before
     }
@@ -1472,7 +1809,11 @@ impl Dock {
                 || (!self.note.text.trim().is_empty()
                     && self.note_saved.is_none()
                     && !self.note_saving
-                    && !self.thread_id.is_empty()))
+                    && !self.thread_id.is_empty())
+                || self
+                    .note_editor
+                    .as_ref()
+                    .is_some_and(|e| e.dirty() && !e.saving))
     }
 
     /// Folds one settled dock fetch into pane state. Stale
@@ -1786,15 +2127,27 @@ impl Dock {
                     .find(|note| note.thread_id.as_deref() == Some(self.thread_id.as_str()))
                 {
                     self.note_saved = Some(own.id.clone());
+                    // Saved thread note swaps its preview for
+                    // the compact editor (v1 ThreadNote): load
+                    // the body once, unless an editor (full or
+                    // this thread's) is already open.
+                    if !own.deleted && self.note_editor.is_none() && self.tabs.contains(&Tab::Notes)
+                    {
+                        self.note_editor = Some(NoteEditor::loading(&own.id, &own.title, On::Yes));
+                        self.queue(DockFetch::NoteGet { id: own.id.clone() });
+                    }
                 }
                 self.notes = Load::Ready(rows);
             }
             (DockFetch::Notes, Err(reason)) => self.notes.fail(reason),
-            (DockFetch::NoteSave { thread_id, .. }, Ok(DockData::NoteSaved { id, .. }))
+            (DockFetch::NoteSave { thread_id, .. }, Ok(DockData::Note(detail)))
                 if *thread_id == self.thread_id =>
             {
                 self.note_saving = false;
-                self.note_saved = Some(id);
+                self.note_saved = Some(detail.id.clone());
+                // The just-saved thread note becomes the
+                // compact editor (v1), body already in hand.
+                self.note_editor = Some(NoteEditor::loaded(&detail, On::Yes));
                 self.queue_notes(Refresh::Force);
             }
             (DockFetch::NoteSave { thread_id, .. }, Err(reason))
@@ -1803,11 +2156,67 @@ impl Dock {
                 self.note_saving = false;
                 self.note_error = Some(reason);
             }
-            (DockFetch::NoteCreate { .. }, Ok(DockData::NoteSaved { .. })) => {
+            (DockFetch::NoteCreate { open, .. }, Ok(DockData::Note(detail))) => {
+                if *open {
+                    // v1 newNote: open the fresh note's editor.
+                    self.note_editor = Some(NoteEditor::loaded(&detail, On::No));
+                } else {
+                    self.quick_note = None;
+                    self.note_notice = Some("Note saved".to_owned());
+                }
                 self.queue_notes(Refresh::Force);
             }
-            (DockFetch::NoteCreate { .. }, Err(reason)) => {
-                self.note_error = Some(reason);
+            (DockFetch::NoteCreate { open, .. }, Err(reason)) => {
+                if *open {
+                    self.note_error = Some(reason);
+                } else if let Some(quick) = &mut self.quick_note {
+                    quick.busy = false;
+                    quick.error = Some(reason);
+                }
+            }
+            (DockFetch::NoteGet { id }, Ok(DockData::Note(detail))) => {
+                if let Some(editor) = &mut self.note_editor
+                    && editor.id == *id
+                    && editor.loading
+                {
+                    let compact = On::from(editor.compact);
+                    *editor = NoteEditor::loaded(&detail, compact);
+                }
+            }
+            (DockFetch::NoteGet { id }, Err(reason)) => {
+                if let Some(editor) = &mut self.note_editor
+                    && editor.id == *id
+                {
+                    editor.loading = false;
+                    editor.error = Some(reason);
+                }
+            }
+            (DockFetch::NoteUpdate { id, .. }, Ok(DockData::Note(detail))) => {
+                if let Some(editor) = &mut self.note_editor
+                    && editor.id == *id
+                {
+                    editor.saving = false;
+                    editor.revision = detail.revision;
+                    editor.scope = detail.scope.clone();
+                    // Only the saved snapshot moves; text typed
+                    // during the save stays dirty for the next
+                    // debounce (v1 session).
+                    editor.saved_title = detail.title.clone();
+                    editor.saved_body = detail.body;
+                    editor.error = None;
+                }
+                self.queue_notes(Refresh::Force);
+            }
+            (DockFetch::NoteUpdate { id, .. }, Err(reason)) => {
+                if let Some(editor) = &mut self.note_editor
+                    && editor.id == *id
+                {
+                    editor.saving = false;
+                    editor.error = Some(reason);
+                    // Retry on the next debounce tick, not a
+                    // hot loop: re-arm the seen snapshot.
+                    editor.seen = (editor.saved_title.clone(), editor.saved_body.clone());
+                }
             }
             (DockFetch::Git { thread_id, .. }, Ok(DockData::Notice(text)))
                 if *thread_id == self.thread_id =>
@@ -2321,13 +2730,10 @@ impl Dock {
     }
 
     fn note_new(&mut self) {
-        if self.seeded {
-            return;
-        }
-        self.note_error = None;
-        self.queue(DockFetch::NoteCreate {
-            project_id: (!self.project_id.is_empty()).then(|| self.project_id.clone()),
-        });
+        // v1 dock + opens quick capture homed on this
+        // project (dock/Notes.tsx `quick`), not an
+        // immediately-created empty note.
+        self.open_quick();
     }
 
     fn retry(&mut self, retry: Retry) {
@@ -7852,10 +8258,13 @@ fn note_row(id: &str, title: &str, preview: &str, when: &str, checklist: On, t: 
     // 04b022b refs: dim 0.34 both modes (0.55 painted
     // 148 dark / 115 light).
     title_row = title_row.child(label(when, 13.0, 400.0, t.dim(0.34)));
+    let open_id = id.to_owned();
+    let open_title = title.to_owned();
     col()
         .key(format!("dock-note-{id}"))
         .role("button")
         .label(title.to_owned())
+        .on_press(move |s: &mut State| s.dock.open_note(&open_id, &open_title))
         .h(55.0)
         .pt(8.0)
         .gap(2.0)
@@ -7883,7 +8292,82 @@ fn now_secs() -> i64 {
         .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0))
 }
 
+/// Note editor fields (v1 `NoteEditor` subset: plain
+/// markdown text fields — rich formatting, slash menu and
+/// images are owed, docs/notes-r29.md). Full editor fills
+/// the pane; compact is the thread-note card.
+fn note_editor_view(editor: &NoteEditor, t: Tokens) -> El {
+    if editor.loading {
+        return label("Loading note\u{2026}", 13.0, 400.0, t.dim(0.6))
+            .key("dock-note-loading")
+            .pl(14.0)
+            .pt(8.0);
+    }
+    let mut col_ = col().key("dock-note-editor").gap(6.0);
+    if !editor.compact {
+        col_ = col_.child(
+            text_input(&editor.title, font(18.0, 600.0).lh(24.0))
+                .single_line()
+                .key("note-editor-title")
+                .label("Title")
+                .color(t.text)
+                .placeholder("Untitled", t.dim(0.35))
+                .on_edit(|s: &mut State| s.dock.editor_title())
+                .h(28.0),
+        );
+    }
+    col_ = col_.child(
+        text_input(&editor.body, font(14.0, 400.0).lh(20.0))
+            .key("note-editor-body")
+            .label("Note")
+            .color(t.text)
+            .placeholder("Write something. Type / for formatting", t.dim(0.31))
+            .on_edit(|s: &mut State| s.dock.editor_body())
+            .grow(1.0)
+            .min_h(if editor.compact { 80.0 } else { 0.0 }),
+    );
+    if editor.saving {
+        col_ = col_.child(
+            label("Saving\u{2026}", 11.0, 400.0, t.dim(0.34)).key("dock-note-editor-saving"),
+        );
+    }
+    if let Some(reason) = &editor.error {
+        col_ = col_.child(
+            label(
+                &format!("Couldn\u{2019}t save the note. {reason}"),
+                12.0,
+                400.0,
+                t.red,
+            )
+            .key("dock-note-editor-error")
+            .wrap(),
+        );
+    }
+    col_
+}
+
 fn notes_pane(dock: &Dock, t: Tokens) -> El {
+    if let Some(editor) = &dock.note_editor
+        && !editor.compact
+    {
+        return col()
+            .key("dock-notes")
+            .grow(1.0)
+            .w_full()
+            .min_h(0.0)
+            .px(14.0)
+            .pt(8.0)
+            .pb(12.0)
+            .gap(8.0)
+            .child(row().h(28.0).items_center().gap(6.0).child(button(
+                "dock-note-back",
+                "\u{2190} Notes",
+                t,
+                ButtonKind::Ghost,
+                |s| s.dock.close_editor(),
+            )))
+            .child(note_editor_view(editor, t).grow(1.0).min_h(0.0));
+    }
     let project = &dock.project_name;
     let mut list = col().key("dock-notes-list").w_full();
     if dock.seeded {
@@ -7993,7 +8477,15 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                 "Show all in Notes",
                 t,
                 ButtonKind::Ghost,
-                |_| {},
+                |s| {
+                    // No Notes page yet (docs/notes-r29.md):
+                    // refresh the full list here and say so,
+                    // never a dead press.
+                    s.dock.queue_notes(Refresh::Force);
+                    s.dock.note_notice = Some(
+                        "The Notes page is not ported yet; all notes are listed here.".to_owned(),
+                    );
+                },
             )
             .mt(4.0),
         ),
@@ -8037,6 +8529,29 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
         })
     };
     pane = match own {
+        // Saved thread note: compact editor in place (v1
+        // ThreadNote), loaded by apply() on list settle.
+        Some(note)
+            if dock
+                .note_editor
+                .as_ref()
+                .is_some_and(|e| e.compact && e.id == note.id) =>
+        {
+            let Some(editor) = dock.note_editor.as_ref() else {
+                return pane.child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+            };
+            pane.child(
+                col().pl(8.0).pr(9.0).pb(16.0).child(
+                    col()
+                        .min_h(96.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(10.0)
+                        .fill(t.wash(0.05))
+                        .child(note_editor_view(editor, t)),
+                ),
+            )
+        }
         // pl8/pr9: ref thread-note card x742-1262; px8
         // painted x742-1263 (04b022b notes, r23).
         Some(note) => pane.child(col().pl(8.0).pr(9.0).pb(16.0).child(note_row(
@@ -8561,6 +9076,201 @@ mod tests {
                 path: "src/lib.rs".into(),
             }],
             "opening a file reads it"
+        );
+    }
+
+    fn note_row(id: &str, scope: &str, thread_id: Option<&str>) -> NoteRow {
+        NoteRow {
+            id: id.into(),
+            scope: scope.into(),
+            project_id: Some("p1".into()),
+            thread_id: thread_id.map(str::to_owned),
+            title: "Rollout".into(),
+            preview: "First".into(),
+            checklist: (0, 0),
+            pinned: false,
+            revision: 3,
+            updated_at: "2026-12-09T09:20:00Z".into(),
+            deleted: false,
+        }
+    }
+
+    fn note_detail(id: &str, scope: &str, body: &str, revision: u64) -> NoteDetail {
+        NoteDetail {
+            id: id.into(),
+            scope: scope.into(),
+            project_id: Some("p1".into()),
+            thread_id: None,
+            title: "Rollout".into(),
+            body: body.into(),
+            revision,
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn note_editor_open_autosave_and_quick_capture() {
+        let mut dock = live_dock();
+        // Open Notes destination selects the tab + fetches.
+        dock.open_notes_tab();
+        assert_eq!(dock.active, Some(Tab::Notes));
+        assert!(dock.open);
+        assert_eq!(dock.take_pending(), vec![DockFetch::Notes]);
+        // Row open reads the full note into the editor.
+        dock.open_note("n1", "Rollout");
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::NoteGet { id: "n1".into() }]
+        );
+        dock.apply(
+            &DockFetch::NoteGet { id: "n1".into() },
+            Ok(DockData::Note(note_detail("n1", "project", "First\n", 3))),
+        );
+        let editor = dock.note_editor.as_ref().expect("editor");
+        assert!(!editor.loading && !editor.dirty());
+        // Edit debounces 500ms into notes.update at base rev.
+        dock.note_editor.as_mut().unwrap().body = TextEdit::new("First\nSecond\n");
+        assert!(!dock.tick(20.0));
+        assert!(!dock.tick(20.4));
+        assert!(dock.tick(20.6));
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::NoteUpdate {
+                id: "n1".into(),
+                expected_revision: 3,
+                title: Some("Rollout".into()),
+                body: "First\nSecond\n".into(),
+            }]
+        );
+        // Typed during save stays dirty; settle moves base.
+        dock.note_editor.as_mut().unwrap().body = TextEdit::new("First\nSecond\nThird\n");
+        dock.apply(
+            &DockFetch::NoteUpdate {
+                id: "n1".into(),
+                expected_revision: 3,
+                title: Some("Rollout".into()),
+                body: "First\nSecond\n".into(),
+            },
+            Ok(DockData::Note(note_detail(
+                "n1",
+                "project",
+                "First\nSecond\n",
+                4,
+            ))),
+        );
+        assert_eq!(dock.take_pending(), vec![DockFetch::Notes]);
+        let editor = dock.note_editor.as_ref().unwrap();
+        assert_eq!(editor.revision, 4);
+        assert!(editor.dirty(), "typed-during-save not lost");
+        // Back flushes immediately.
+        dock.close_editor();
+        assert!(dock.note_editor.is_none());
+        assert!(matches!(
+            dock.take_pending()[0],
+            DockFetch::NoteUpdate {
+                expected_revision: 4,
+                ..
+            }
+        ));
+        // New note creates empty and opens on settle.
+        dock.new_note();
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::NoteCreate {
+                project_id: Some("p1".into()),
+                title: String::new(),
+                body: String::new(),
+                open: true,
+            }]
+        );
+        dock.apply(
+            &DockFetch::NoteCreate {
+                project_id: Some("p1".into()),
+                title: String::new(),
+                body: String::new(),
+                open: true,
+            },
+            Ok(DockData::Note(note_detail("n9", "project", "", 1))),
+        );
+        assert_eq!(dock.note_editor.as_ref().unwrap().id, "n9");
+        dock.take_pending();
+        // Quick capture: empty closes, typed saves with a
+        // derived title, refusal keeps the draft.
+        dock.open_quick();
+        dock.quick_save();
+        assert!(dock.quick_note().is_none(), "empty draft just closes");
+        dock.open_quick();
+        dock.quick_body().text = "# Ship it\n\ndetails".into();
+        dock.quick_save();
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::NoteCreate {
+                project_id: Some("p1".into()),
+                title: "Ship it".into(),
+                body: "# Ship it\n\ndetails".into(),
+                open: false,
+            }]
+        );
+        dock.apply(
+            &DockFetch::NoteCreate {
+                project_id: Some("p1".into()),
+                title: "Ship it".into(),
+                body: "# Ship it\n\ndetails".into(),
+                open: false,
+            },
+            Err("offline".into()),
+        );
+        assert!(dock.quick_note().is_some(), "draft kept on refusal");
+        assert_eq!(dock.quick_scope().unwrap().2, Some("offline"));
+        dock.quick_save();
+        dock.take_pending();
+        dock.apply(
+            &DockFetch::NoteCreate {
+                project_id: Some("p1".into()),
+                title: "Ship it".into(),
+                body: "# Ship it\n\ndetails".into(),
+                open: false,
+            },
+            Ok(DockData::Note(note_detail("n10", "project", "x", 1))),
+        );
+        assert!(dock.quick_note().is_none());
+        assert_eq!(dock.take_note_notice().as_deref(), Some("Note saved"));
+    }
+
+    #[test]
+    fn saved_thread_note_loads_compact_editor() {
+        let mut dock = live_dock();
+        dock.choose(Tab::Notes);
+        dock.take_pending();
+        dock.apply(
+            &DockFetch::Notes,
+            Ok(DockData::Notes(vec![note_row("n1", "thread", Some("t1"))])),
+        );
+        // Compact editor loads instead of painting preview.
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::NoteGet { id: "n1".into() }]
+        );
+        let mut detail = note_detail("n1", "thread", "remember\n", 2);
+        detail.thread_id = Some("t1".into());
+        dock.apply(
+            &DockFetch::NoteGet { id: "n1".into() },
+            Ok(DockData::Note(detail)),
+        );
+        let editor = dock.note_editor.as_ref().unwrap();
+        assert!(editor.compact && !editor.loading);
+        // Thread-note autosave omits title (v1 session).
+        dock.note_editor.as_mut().unwrap().body = TextEdit::new("remember more\n");
+        dock.tick(30.0);
+        assert!(dock.tick(30.6));
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::NoteUpdate {
+                id: "n1".into(),
+                expected_revision: 2,
+                title: None,
+                body: "remember more\n".into(),
+            }]
         );
     }
 

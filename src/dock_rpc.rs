@@ -21,7 +21,11 @@
 //! limit:100, offset:0}`; Artifacts
 //! `threads.artifacts.list{thread_id, before_seq?}`; Notes
 //! `notes.list{}` + thread-note save
-//! `notes.update{thread_id, expected_revision:0, body}`;
+//! `notes.update{thread_id, expected_revision:0, body}` +
+//! editor `notes.get{id}` /
+//! `notes.update{id, expected_revision, title?, body}` +
+//! `notes.create{scope, project_id, title, body}` (v1
+//! `notes/store.ts` + `notes/session.ts` at `04b022b`);
 //! environment writes `git.commit`/`git.push`/
 //! `github.pr.create{thread_id}`; artifact publish prompt via
 //! `threads.send`/`queue.add`.
@@ -250,10 +254,37 @@ pub enum DockFetch {
         /// Note body as typed.
         body: String,
     },
-    /// New project/global note (`notes.create`).
+    /// New project/global note (`notes.create`, v1
+    /// `createNote`): palette New note creates empty then
+    /// opens the editor; quick capture carries its draft.
     NoteCreate {
         /// Owning project; `None` = global scope.
         project_id: Option<String>,
+        /// Title as typed (quick) or empty (new note).
+        title: String,
+        /// Body as typed (quick) or empty (new note).
+        body: String,
+        /// Open the editor on settle (v1 `newNote`);
+        /// quick capture closes with a saved notice instead.
+        open: bool,
+    },
+    /// One note for the editor (`notes.get`, v1 session load).
+    NoteGet {
+        /// Note id.
+        id: String,
+    },
+    /// Editor autosave (`notes.update`, v1 session flush:
+    /// title omitted for thread notes).
+    NoteUpdate {
+        /// Note id.
+        id: String,
+        /// Revision the edit is based on.
+        expected_revision: u64,
+        /// New title; `None` = thread note (title is the
+        /// thread's, v1 omits it).
+        title: Option<String>,
+        /// Note body as typed.
+        body: String,
     },
     /// Per-file write: stage/unstage/discard `paths` in one
     /// call (v1 `actOnFiles`, #1623 batch included).
@@ -570,6 +601,28 @@ pub struct NoteRow {
     pub deleted: bool,
 }
 
+/// One full note (`notes.get` `note`, or the bare note
+/// `notes.create`/`notes.update` answer with).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NoteDetail {
+    /// Note id.
+    pub id: String,
+    /// `global` | `project` | `thread` scope word.
+    pub scope: String,
+    /// Owning project, when scoped to one.
+    pub project_id: Option<String>,
+    /// Owning thread for a thread note.
+    pub thread_id: Option<String>,
+    /// Title (thread notes carry the thread title).
+    pub title: String,
+    /// Markdown body.
+    pub body: String,
+    /// Content revision (autosave base).
+    pub revision: u64,
+    /// In Recently deleted.
+    pub deleted: bool,
+}
+
 /// A settled dock fetch payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DockData {
@@ -613,13 +666,8 @@ pub enum DockData {
     },
     /// All notes (pane filters by scope).
     Notes(Vec<NoteRow>),
-    /// Saved/created note id + revision.
-    NoteSaved {
-        /// Note id.
-        id: String,
-        /// Revision after the save.
-        revision: u64,
-    },
+    /// One full note (`notes.get`/`create`/`update` answer).
+    Note(NoteDetail),
     /// Environment write / publish notice line (v1 toast copy).
     Notice(String),
     /// `github.pr.create` answer: the opened pull request
@@ -1530,6 +1578,107 @@ pub fn parse_notes(result: &Value) -> Vec<NoteRow> {
         .unwrap_or_default()
 }
 
+/// Parses a full note: `notes.get` wraps it in `note`
+/// (null when gone); create/update answer with the note
+/// itself. `None` = no such note.
+pub fn parse_note(result: &Value) -> Option<NoteDetail> {
+    let note = result.get("note").unwrap_or(result);
+    let id = str_field(note, "id");
+    if id.is_empty() {
+        return None;
+    }
+    Some(NoteDetail {
+        id: id.to_owned(),
+        scope: str_field(note, "scope").to_owned(),
+        project_id: opt_str(note, "project_id"),
+        thread_id: opt_str(note, "thread_id"),
+        title: str_field(note, "title").to_owned(),
+        body: str_field(note, "body").to_owned(),
+        revision: u64_field(note, "revision"),
+        deleted: note.get("deleted_at").is_some_and(|v| !v.is_null()),
+    })
+}
+
+/// Quick-capture title when none was typed (v1
+/// `titleFromText`, notesModel.ts): first non-empty line,
+/// markdown lead-in/link/emphasis stripped, 60 chars max
+/// with an ellipsis.
+pub fn title_from_text(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(|raw| {
+            let mut rest = raw.trim_start();
+            // Blockquote / heading / list / checklist lead-ins.
+            loop {
+                let stripped = rest
+                    .strip_prefix('>')
+                    .map(str::trim_start)
+                    .or_else(|| {
+                        let hashes = rest.len() - rest.trim_start_matches('#').len();
+                        ((1..=6).contains(&hashes)
+                            && rest[hashes..].starts_with(char::is_whitespace))
+                        .then(|| rest[hashes..].trim_start())
+                    })
+                    .or_else(|| {
+                        let mut chars = rest.chars();
+                        match (chars.next(), chars.next()) {
+                            (Some('-' | '*' | '+'), Some(c)) if c.is_whitespace() => {
+                                Some(chars.as_str().trim_start())
+                            }
+                            _ => None,
+                        }
+                    })
+                    .or_else(|| {
+                        let digits = rest.len()
+                            - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                        (digits > 0
+                            && (rest[digits..].starts_with(". ")
+                                || rest[digits..].starts_with(") ")))
+                        .then(|| rest[digits + 2..].trim_start())
+                    });
+                match stripped {
+                    Some(next) if next.len() < rest.len() => rest = next,
+                    _ => break,
+                }
+            }
+            for check in ["[ ] ", "[x] ", "[X] "] {
+                if let Some(next) = rest.strip_prefix(check) {
+                    rest = next;
+                    break;
+                }
+            }
+            // [label](url) keeps the label; emphasis marks drop.
+            let mut out = String::new();
+            let mut chars = rest.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '[' => {
+                        let label: String = chars.by_ref().take_while(|&c| c != ']').collect();
+                        if chars.peek() == Some(&'(') {
+                            chars.by_ref().take_while(|&c| c != ')').count();
+                            out.push_str(&label);
+                        } else {
+                            out.push('[');
+                            out.push_str(&label);
+                            out.push(']');
+                        }
+                    }
+                    '*' | '_' | '`' | '~' => {}
+                    _ => out.push(c),
+                }
+            }
+            out.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if line.chars().count() > 60 {
+        let cut: String = line.chars().take(59).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        line
+    }
+}
+
 /// Environment-write notice copy (v1 Diff `run` toasts).
 pub fn git_notice(action: GitAction, result: &Value) -> String {
     match action {
@@ -1699,6 +1848,31 @@ pub fn relative_time(iso: &str, now_secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn note_parse_and_title_from_text() {
+        use serde_json::json;
+        // notes.get wraps; create/update answer bare; null = gone.
+        let wrapped = json!({"note": {"id": "n1", "scope": "global",
+            "title": "T", "body": "B", "revision": 2}});
+        assert_eq!(parse_note(&wrapped).unwrap().body, "B");
+        let bare = json!({"id": "n2", "scope": "thread", "thread_id": "t1",
+            "title": "", "body": "x", "revision": 1, "deleted_at": "2026-12-09T00:00:00Z"});
+        let detail = parse_note(&bare).unwrap();
+        assert!(detail.deleted && detail.thread_id.as_deref() == Some("t1"));
+        assert!(parse_note(&json!({"note": null})).is_none());
+        // v1 titleFromText.
+        assert_eq!(title_from_text("# Ship **it**\n\nbody"), "Ship it");
+        assert_eq!(
+            title_from_text("\n\n- [ ] call [Ana](https://x)"),
+            "call Ana"
+        );
+        assert_eq!(title_from_text("> quoted `code`"), "quoted code");
+        assert_eq!(title_from_text("   "), "");
+        let long = "word ".repeat(30);
+        let title = title_from_text(&long);
+        assert!(title.chars().count() <= 60 && title.ends_with('…'));
+    }
+
     use super::*;
 
     #[test]
