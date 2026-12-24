@@ -9386,10 +9386,13 @@ fn theme_slider(
                         .child(el().w(220.0 * frac).h(4.0).radius(2.0).fill(accent(t))),
                 )
                 .child(
+                    // Knob rides the fill end: pulled back
+                    // over the 220px track by negative margin
+                    // (no absolute positioning in this tree).
                     el().size(14.0, 14.0)
                         .radius(7.0)
-                        .ml(-7.0)
-                        .mr(-7.0)
+                        .ml(220.0 * frac - 227.0)
+                        .mr(213.0 - 220.0 * frac)
                         .fill(t.text)
                         .border(1.0, t.wash(0.2)),
                 ),

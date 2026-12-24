@@ -64,13 +64,13 @@ root, never v1's config dir.
   file and resets an active variant to default Koko.
   `koko-theme-v1:` share codes export and import (paste or
   native file picker, name override, detected preview);
-  plain `themes/*.json` bodies import too. Deviations,
-  named: import copy says "Supports Koko codes and Koko
-  theme JSON" until slice 5's other importers land;
-  flipping base mode on edit drops the stale old-variant
-  row immediately (v1 leaves it until reload); no Match
-  background button until palette extraction lands
-  (slice 5 remainder; backdrops themselves are on main).
+  plain `themes/*.json` bodies import too. Slice 5 also
+  landed on this branch: Codex / VS Code / Zed / Ghostty
+  / base16 importers through the same sheet, palette
+  extraction, and "Match theme to background" on the
+  Background page. Deviations, named: flipping base mode
+  on edit drops the stale old-variant row immediately
+  (v1 leaves it until reload).
   Scene `settings-theme-studio-dark` seeds the sheet.
 
 - **Search ids + deep links (slice 1 remainder, part).**
@@ -103,12 +103,10 @@ root, never v1's config dir.
    sections (pre-existing gap in this pane), window
    material model (opacity/blur sliders painting the 80
    default).
-2. Slice 5 remainder: Codex / VS Code / Zed / Ghostty /
-   base16 importers, problem-sentence error wording,
-   palette extraction (image PNG decode, gradient, live
-   preset) + Match background in the sheet (backdrops
-   themselves landed on main; extraction has not). Share
-   strings carrying a background wait for that too.
+2. Slice 5 remainder: share strings carrying a
+   background, problem-sentence error wording audit,
+   sheet-side Match background parity vs v1 (extraction
+   + Background-page match landed on this branch).
 3. Slice 6 remainder: theme fonts (Linear/Raycast/Vercel/
    Matrix UI/code fonts) — custom seeds preserve
    fonts/syntax verbatim but nothing renders fonts yet;
