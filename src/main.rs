@@ -2685,17 +2685,33 @@ fn titlebar(s: &State, t: Tokens) -> El {
             )));
     }
     if s.rest.terminal_open && !s.dock.open {
-        // Terminal pane open (r5 ref): plain thread title,
-        // Hand off gives way to the window icon cluster.
+        // Terminal pane open (49fe014 ref): plain thread
+        // title, Hand off gives way to the dock-open
+        // cluster (swap, overflow, panel, active pill).
         let cluster = row()
             .key("titlebar-right")
             .items_center()
             .gap(8.0)
-            .pr(21.0)
-            .child(chrome_button("tb-swap", &SWAP, t, t.dim(0.72)))
-            .child(chrome_button("tb-term", &WINDOW, t, t.dim(0.72)))
+            .pr(20.0)
+            .child(chrome_button("tb-swap", &SWAP, t, t.pack(0x0065_B1F0)))
+            .child(chrome_button("tb-term", &DOTS, t, t.pack(0x00F8_CC60)))
             .child(chrome_button("tb-split", &PANEL_R, t, t.dim(0.72)))
-            .child(chrome_button("tb-window", &WINDOW, t, t.dim(0.72)));
+            .child(
+                el().key("tb-dock")
+                    .role("button")
+                    .label("Toggle right sidebar")
+                    .size(30.0, 30.0)
+                    .radius(9.0)
+                    .center()
+                    .fill(hue(if t.dark { 0x0049_4E3E } else { 0x00C6_D1D5 }))
+                    .hover(t.wash(0.08))
+                    .on_press(|s: &mut State| s.dock.toggle())
+                    .child(icon(&PANEL_R, 18.0).color(hue(if t.dark {
+                        0x00B3_CB7E
+                    } else {
+                        0x0041_84C4
+                    }))),
+            );
         return row()
             .key("titlebar")
             .h(46.0)
@@ -3537,13 +3553,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)))
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(hue(0x00FA_CE63))
-                .absolute(15.0, 2.0),
-        );
+        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)));
     // Audit 2.1 header row: machine filter (flex-grow) + search + bell,
     // padding 8/4/6/8. App-menu lives in the titlebar (see titlebar()).
     // Trigger label (v1 MachineFilter): the chosen machine,
@@ -5462,10 +5472,10 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     el().size(30.0, 30.0)
                         .radius(15.0)
                         .center()
-                        .fill(hue(0x0012_9E6E))
+                        .fill(hue(0x0000_876F))
                         .border(1.0, t.wash(0.12))
                         .shadow(1.0, 4.0, Color::BLACK.alpha(0.15))
-                        .child(icon(&GLOBE, 26.0).color(Color::WHITE.alpha(0.85)))
+                        .child(icon(&GLOBE, 24.0).color(hue(0x00BF_FFEA).alpha(0.55)))
                 } else {
                     el().size(4.0, 4.0).radius(2.0).fill(t.dim(0.35))
                 }),
