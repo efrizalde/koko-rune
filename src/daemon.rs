@@ -1049,6 +1049,34 @@ fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
+/// One `terminal.activity` notification (v1
+/// `TerminalActivityNotification`): kind + outcome
+/// fields only; a blank id or unknown kind drops.
+fn parse_activity(params: &Value) -> Option<crate::terminal::In> {
+    use crate::terminal::ActivityKind;
+    let terminal_id = str_field(params, "terminal_id").trim().to_owned();
+    if terminal_id.is_empty() {
+        return None;
+    }
+    let exit_code = params
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok());
+    let count = |key: &str| params.get(key).and_then(Value::as_u64).unwrap_or_default();
+    let kind = match str_field(params, "kind") {
+        "output" => ActivityKind::Output {
+            bytes: count("output_bytes"),
+        },
+        "command_finished" => ActivityKind::CommandFinished {
+            exit_code,
+            duration_ms: count("duration_ms"),
+        },
+        "exited" => ActivityKind::Exited { exit_code },
+        _ => return None,
+    };
+    Some(crate::terminal::In::Activity { terminal_id, kind })
+}
+
 /// A `projects.scan_repos` answer for the checklist sheet
 /// (v1 `ProjectsScanReposResult`): candidates keep daemon
 /// order (`.` first, then by path); rows without a path
@@ -1970,20 +1998,12 @@ impl Client<'_> {
                 }
             }
             "terminal.activity" => {
-                // Lifecycle only: an exited activity settles
-                // the tab even if `terminal.exited` is missed;
-                // output/command_finished carry no text (v1).
-                if str_field(params, "kind") == "exited" {
-                    let terminal_id = str_field(params, "terminal_id").trim().to_owned();
-                    if !terminal_id.is_empty() {
-                        self.post(Event::Terminal(crate::terminal::In::Exited {
-                            terminal_id,
-                            exit_code: params
-                                .get("exit_code")
-                                .and_then(Value::as_i64)
-                                .and_then(|n| i32::try_from(n).ok()),
-                        }))?;
-                    }
+                // Name/outcome only, never output text (v1
+                // attention): output heartbeats, long
+                // commands, exits feed the tab markers and
+                // notices in `crate::terminal`.
+                if let Some(incoming) = parse_activity(params) {
+                    self.post(Event::Terminal(incoming))?;
                 }
             }
             _ => {}
@@ -2078,19 +2098,10 @@ impl Client<'_> {
                         .and_then(|n| i32::try_from(n).ok()),
                 }))
             }
-            "terminal.activity" if str_field(params, "kind") == "exited" => {
-                let terminal_id = str_field(params, "terminal_id").trim().to_owned();
-                if terminal_id.is_empty() {
-                    return Ok(());
-                }
-                self.post(Event::Terminal(crate::terminal::In::Exited {
-                    terminal_id,
-                    exit_code: params
-                        .get("exit_code")
-                        .and_then(Value::as_i64)
-                        .and_then(|n| i32::try_from(n).ok()),
-                }))
-            }
+            "terminal.activity" => match parse_activity(params) {
+                Some(incoming) => self.post(Event::Terminal(incoming)),
+                None => Ok(()),
+            },
             _ => Ok(()),
         }
     }
@@ -2986,6 +2997,14 @@ impl Client<'_> {
             },
             (Out::Close { terminal_id }, result) => In::Closed {
                 terminal_id: terminal_id.clone(),
+                result: result.map(|_| ()),
+            },
+            (Out::Visibility { visible }, result) => In::VisibilitySettled {
+                visible: *visible,
+                result: result.map(|_| ()),
+            },
+            (Out::ActivitySet { enabled }, result) => In::ActivitySettled {
+                enabled: *enabled,
                 result: result.map(|_| ()),
             },
             (Out::History { .. }, result) => {
@@ -5039,6 +5058,8 @@ mod tests {
             &handle,
             Out::Create {
                 thread_id: Some("t1".into()),
+                cols: crate::terminal::COLS,
+                rows: crate::terminal::ROWS,
             },
         );
         let In::Created(Ok(created)) = next_term(&handle) else {

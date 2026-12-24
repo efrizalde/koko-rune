@@ -1268,6 +1268,77 @@ fn viewing_thread(s: &State, thread_id: &str) -> bool {
             .is_some_and(|(i, _, _)| i == s.selected || s.rest.panes.contains(&i))
 }
 
+/// Sync the terminal votes with the daemon (v1
+/// `voteVisibility` on open/change + activity link
+/// gate): feature-gated, deduped per connection in
+/// `crate::terminal`, re-sent after reconnect.
+fn sync_terminal_votes(s: &mut State) {
+    if s.conn != daemon::Conn::Connected {
+        return;
+    }
+    let features = &s.features.local_features;
+    let visibility = features.iter().any(|f| f == "terminal.visibility.v1");
+    let activity = features.iter().any(|f| f == "terminals.activity.v1");
+    s.rest.term.vote_visibility(s.window_visible, visibility);
+    s.rest.term.set_activity(true, activity);
+}
+
+/// Deliver queued terminal notices (v1 `deliver`):
+/// the marker already settled in `crate::terminal`;
+/// only the announcement is gated by the terminal
+/// notifications setting. OS post while unfocused,
+/// in-app toast with an Open terminal action either
+/// way (v1 posts both when unfocused).
+fn deliver_terminal_notices(s: &mut State) {
+    if s.rest.term.notices.is_empty() {
+        return;
+    }
+    let notices = std::mem::take(&mut s.rest.term.notices);
+    if !s.settings.terminal_notifications {
+        return;
+    }
+    for notice in notices {
+        s.term_notice_seq += 1;
+        let seq = s.term_notice_seq;
+        if !s.window_focused {
+            notify::post(&notify::Announce {
+                notice: String::new(),
+                id: format!("terminal:{}:{seq}", notice.terminal_id),
+                title: notice.title.clone(),
+                body: notice.body.clone(),
+                group: format!("terminal:{}", notice.terminal_id),
+            });
+        }
+        s.toasts.show_terminal(&notice, seq);
+    }
+}
+
+/// Open a terminal tab by id (toast action / OS
+/// click, v1 `focus`): its thread, pane open, tab
+/// selected (which clears its marker).
+fn open_terminal_by_id(s: &mut State, terminal_id: &str) {
+    let thread_id = s
+        .rest
+        .term
+        .sessions
+        .iter()
+        .find(|session| session.info.id == terminal_id)
+        .and_then(|session| session.info.thread_id.clone());
+    if let Some(thread_id) = thread_id {
+        open_thread_by_id(s, &thread_id);
+    }
+    s.rest.terminal_open = true;
+    if let Some(at) = s
+        .rest
+        .term
+        .sessions
+        .iter()
+        .position(|session| session.info.id == terminal_id)
+    {
+        s.rest.term.select(at);
+    }
+}
+
 /// Deliver one agent announcement (v1 `deliver`): OS post
 /// only while unfocused, in-app toast unless the thread is
 /// already on screen, nothing while viewing it focused.
@@ -1845,6 +1916,12 @@ struct State {
     /// announce). Starts focused; the first focus event
     /// corrects a background launch.
     window_focused: bool,
+    /// Window on screen (Rune `Tx::window_visible`):
+    /// the `terminals.visibility` vote's state.
+    /// Starts visible; poll/focus events correct it.
+    window_visible: bool,
+    /// Terminal notice sequence (toast/OS ids).
+    term_notice_seq: u64,
     /// Agent event toasts (src/agent_toasts.rs).
     toasts: agent_toasts::Toasts,
     /// Last poll frame clock (toast timers).
@@ -1932,6 +2009,8 @@ impl Default for State {
             sessions: sessions::Picker::default(),
             edit_menu: None,
             window_focused: true,
+            window_visible: true,
+            term_notice_seq: 0,
             toasts: agent_toasts::Toasts::default(),
             toast_clock: 0.0,
         }
@@ -2125,10 +2204,13 @@ impl State {
                     daemon::Conn::Connected if self.rest.terminal_open => {
                         self.rest.term.relist();
                     }
-                    daemon::Conn::Connected => {}
+                    daemon::Conn::Connected => {
+                        self.rest.term.connection_reset();
+                    }
                     _ => self.rest.term.disconnected(),
                 }
                 self.conn = conn;
+                sync_terminal_votes(self);
             }
             daemon::Event::Info {
                 hostname,
@@ -2143,6 +2225,7 @@ impl State {
                     features.iter().any(|f| f == "queue.pause.v1");
                 self.settings.environment_id = environment_id;
                 self.settings.access_writes = scopes.iter().any(|scope| scope == "access_write");
+                sync_terminal_votes(self);
             }
             daemon::Event::Lists(lists) => self.apply_lists(&lists),
             daemon::Event::Transcript {
@@ -6337,6 +6420,16 @@ fn toast_stack(s: &State, t: Tokens) -> Option<El> {
     {
         let id = toast.id.clone();
         let thread_id = toast.thread_id.clone();
+        let terminal_id = toast.id.strip_prefix("terminal:").map(|rest| {
+            rest.rsplit_once(':')
+                .map_or(rest, |(term, _)| term)
+                .to_owned()
+        });
+        let open_label = if terminal_id.is_some() {
+            "Open terminal"
+        } else {
+            "Open thread"
+        };
         let text = col()
             .grow(1.0)
             .gap(2.0)
@@ -6359,7 +6452,7 @@ fn toast_stack(s: &State, t: Tokens) -> Option<El> {
                 row()
                     .key(format!("toast-open-{}", toast.id))
                     .role("button")
-                    .label("Open thread")
+                    .label(open_label)
                     .h(24.0)
                     .items_center()
                     .px(10.0)
@@ -6367,9 +6460,12 @@ fn toast_stack(s: &State, t: Tokens) -> Option<El> {
                     .fill(t.text)
                     .on_press(move |s: &mut State| {
                         s.toasts.dismiss(&id);
-                        open_thread_by_id(s, &thread_id);
+                        match &terminal_id {
+                            Some(terminal_id) => open_terminal_by_id(s, terminal_id),
+                            None => open_thread_by_id(s, &thread_id),
+                        }
                     })
-                    .child(label("Open thread", 12.0, 500.0, t.composer)),
+                    .child(label(open_label, 12.0, 500.0, t.composer)),
             );
         stack = stack.child(card);
     }
@@ -10352,8 +10448,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.frame)
         .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| rest::key(s, ev, tx))
-        .on_window_focus(|s: &mut State, focused: bool, _tx: &mut Tx| {
+        .on_window_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
             s.window_focused = focused;
+            s.window_visible = tx.window_visible();
+            sync_terminal_votes(s);
         })
         .child(titlebar(s, t))
         .child(row().grow(1.0).w_full().child(rail(s, t)).child(card));
@@ -10506,7 +10604,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // pull opens the dock PRs pane (v1 openFollowed).
     let mut clicks_changed = false;
     for id in notify::take_clicks() {
-        if let Some(rest) = id.strip_prefix("agent:") {
+        if let Some(rest) = id.strip_prefix("terminal:") {
+            let terminal_id = rest.rsplit_once(':').map_or(rest, |(term, _)| term);
+            open_terminal_by_id(s, terminal_id);
+            clicks_changed = true;
+        } else if let Some(rest) = id.strip_prefix("agent:") {
             // agent:<thread>:<seq>; a click on an older post
             // reports its group, which is the thread id.
             let thread_id = rest.rsplit_once(':').map_or(rest, |(thread, _)| thread);
@@ -10522,6 +10624,32 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             s.rest.page = rest::Page::Home;
             s.dock.open_links();
             clicks_changed = true;
+        }
+    }
+    // Terminal votes + attention (v1 live/notify):
+    // occlusion vote on change, viewing settles the
+    // active marker, 1s quiet check, notice delivery.
+    {
+        let visible = tx.window_visible();
+        if visible != s.window_visible {
+            s.window_visible = visible;
+            sync_terminal_votes(s);
+        }
+        let viewing = s.rest.terminal_open && s.window_visible && s.window_focused;
+        s.rest.term.set_viewing(viewing);
+        if s.rest.term.needs_attention_tick() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or_default();
+            s.rest.term.tick_attention(now_ms);
+            tx.request_poll();
+        }
+        let before = s.toasts.visible.len();
+        deliver_terminal_notices(s);
+        if s.toasts.visible.len() != before {
+            clicks_changed = true;
+            tx.request_poll();
         }
     }
     // Agent toast timers (6s cards, 3s done-quote wait).
