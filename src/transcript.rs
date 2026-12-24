@@ -1033,15 +1033,15 @@ fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
         .pt(2.0)
         .items_center()
         .gap(19.0)
-        .child(icon(&BRANCH_Y, 13.0).color(t.dim(0.58)));
+        .child(icon(&BRANCH_Y, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })));
     if kind == FooterKind::Last {
-        row = row.child(icon(&REGEN, 13.0).color(t.dim(0.58)));
+        row = row.child(icon(&REGEN, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })));
     }
-    row.child(icon(&COPY, 13.0).color(t.dim(0.58)))
-        .child(icon(&FORK, 13.0).color(t.dim(0.58)))
-        .child(icon(&EDIT_SQ, 13.0).color(t.dim(0.58)))
-        .child(icon(&PIN_DIAG, 13.0).color(t.dim(0.58)))
-        .child(label(at, 12.5, 400.0, t.dim(0.58)))
+    row.child(icon(&COPY, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
+        .child(icon(&FORK, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
+        .child(icon(&EDIT_SQ, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
+        .child(icon(&PIN_DIAG, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
+        .child(label(at, 12.5, 400.0, t.dim(0.54)))
 }
 
 /// User hover footer: time + copy/fork, absolute overlay so
@@ -1052,9 +1052,9 @@ fn user_footer(at: &str, t: Tokens) -> El {
         .h(20.0)
         .items_center()
         .gap(10.0)
-        .child(label(at, 12.5, 400.0, t.dim(0.58)))
-        .child(icon(&COPY, 13.0).color(t.dim(0.58)))
-        .child(icon(&FORK, 13.0).color(t.dim(0.58)))
+        .child(label(at, 12.5, 400.0, t.dim(0.54)))
+        .child(icon(&COPY, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
+        .child(icon(&FORK, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
 }
 
 fn attachment_tile(t: Tokens) -> El {
@@ -1452,7 +1452,7 @@ fn work_fold(turn: &Turn, idx: usize, t: Tokens, find: &mut Option<FindPaint>) -
                 .h(24.0)
                 .items_center()
                 .gap(8.0)
-                .child(icon(&crate::CHEV_R, 11.0).color(t.dim(0.45)))
+                .child(icon(&crate::CHEV_R, 11.0).color(t.dim(if t.dark { 0.38 } else { 0.32 })))
                 .child(label(&turn.work_summary, 13.5, 400.0, t.dim(0.68))),
         );
         members = members.child(member_rows(&turn.tools, t, find, Tense::Settled));
@@ -1533,15 +1533,15 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                     col()
                         .grow(1.0)
                         .gap(1.0)
-                        .child(label("Edited 4 files", 13.5, 500.0, t.text))
+                        .child(label("Edited 4 files", 13.5, 400.0, t.text))
                         .child(
                             row()
                                 .gap(6.0)
-                                .child(label("+205", 12.5, 500.0, t.green))
-                                .child(label("−36", 12.5, 500.0, t.red)),
+                                .child(label("+205", 12.5, 600.0, t.green))
+                                .child(label("−36", 12.5, 600.0, t.red)),
                         ),
                 )
-                .child(label("Undo", 13.0, 400.0, t.dim(0.68)))
+                .child(label("Undo", 13.0, 400.0, t.dim(0.60)))
                 .child(icon(&UNDO_ARROW, 13.0).color(t.dim(0.55)))
                 .child(
                     row()
@@ -1553,7 +1553,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                         .px(9.0)
                         .radius(8.0)
                         .fill(t.wash(if t.dark { 0.078 } else { 0.05 }))
-                        .child(label("Review", 13.0, 500.0, t.text)),
+                        .child(label("Review", 13.0, 400.0, t.text)),
                 )
                 .child(icon(&crate::CHEV_D, 12.0).color(t.dim(0.55))),
         );
@@ -1587,7 +1587,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             .gap(10.0)
             .pl(14.0)
             .pr(12.0)
-            .child(icon(&crate::CHEV_R, 11.0).color(t.dim(0.45)))
+            .child(icon(&crate::CHEV_R, 11.0).color(t.dim(if t.dark { 0.38 } else { 0.32 })))
             .child({
                 // Registry mark + colour at 16px
                 // (00aa03d EditedFiles row).
@@ -1604,7 +1604,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             row_ = row_.child(
                 row()
                     .shrink()
-                    .child(label(dir, 13.5, 400.0, t.dim(0.55)).truncate())
+                    .child(label(dir, 13.5, 400.0, t.dim(0.38)).truncate())
                     .child(label(base, 13.5, 400.0, t.text).truncate()),
             );
             if *generated {
@@ -1625,7 +1625,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
         } else {
             row_ = row_.child(
                 row()
-                    .child(label(narrow_dir, 13.5, 400.0, t.dim(0.55)).truncate())
+                    .child(label(narrow_dir, 13.5, 400.0, t.dim(0.38)).truncate())
                     .child(
                         label(
                             narrow_base,
@@ -1639,10 +1639,10 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
         }
         row_ = row_
             .child(el().grow(1.0))
-            .child(label(adds, 12.5, 500.0, t.green))
-            .child(label(dels, 12.5, 500.0, t.red))
-            .child(icon(&EXTERNAL, 13.0).color(t.dim(0.55)))
-            .child(icon(&DOTS_H, 13.0).color(t.dim(0.55)));
+            .child(label(adds, 12.5, 600.0, t.green))
+            .child(label(dels, 12.5, 600.0, t.red))
+            .child(icon(&EXTERNAL, 13.0).color(t.dim(if t.dark { 0.50 } else { 0.42 })))
+            .child(icon(&DOTS_H, 13.0).color(t.dim(if t.dark { 0.50 } else { 0.42 })));
         card = card.child(row_);
     }
     card
