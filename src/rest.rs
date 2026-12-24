@@ -870,6 +870,11 @@ pub struct Rest {
     pub dialog_error: Option<String>,
     /// Flat thread index being renamed inline (v1 F2 row).
     pub rename_thread: Option<usize>,
+    /// Daemon id of the rename target, captured at entry so
+    /// a list refresh under the edit cannot retarget the
+    /// commit onto another row. `None` = seeded row (the
+    /// index is the identity, as archive's empty id).
+    pub rename_id: Option<String>,
     pub rename_input: TextEdit,
     /// Daemon-shaped intents recorded, in order. No daemon
     /// write is claimed for any of these.
@@ -1005,6 +1010,7 @@ impl Default for Rest {
             dialog_address: TextEdit::default(),
             dialog_error: None,
             rename_thread: None,
+            rename_id: None,
             rename_input: TextEdit::default(),
             intents: Vec::new(),
             nav_back: Vec::new(),
@@ -3121,6 +3127,10 @@ impl Rest {
                 self.notice = Some(format!("Wake failed: {reason}"));
             }
             (PaletteCall::Archive { .. }, Ok(_)) => {
+                // The Archived tab must refetch: its cached
+                // rows predate this archive.
+                self.archived = Load::Idle;
+                self.archived_key = None;
                 self.notice = Some("Thread archived.".to_owned());
             }
             (PaletteCall::Archive { .. }, Err(reason)) => {
@@ -3602,6 +3612,10 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         PaletteAction::RenameThread => {
             let title = crate::selected_title(s).to_owned();
             s.rest.rename_thread = Some(s.selected);
+            s.rest.rename_id = s
+                .thread_at(s.selected)
+                .map(|th| th.id.clone())
+                .filter(|id| !id.is_empty());
             s.rest.rename_input = TextEdit::new(&title);
         }
         PaletteAction::ArchiveThread => {
@@ -8839,13 +8853,23 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
 
 /// Archive confirm: live queues `threads.archive` (the row
 /// drops on its settle in main's Palette fold; a refusal
-/// keeps it and names itself), seeded/no-id rows drop
-/// locally, as seeded tasks do.
+/// keeps it and names itself), seeded rows drop locally, as
+/// seeded tasks do. A no-id row in a live session is not
+/// the daemon's to archive: refuse by name instead of
+/// dropping it locally and claiming success. A second
+/// confirm while one is queued queues nothing twice.
 pub(crate) fn confirm_archive(s: &mut State, idx: usize, thread_id: &str) {
-    if s.client.is_some() && !thread_id.is_empty() {
-        s.rest.palette_outbox.push(PaletteCall::Archive {
-            thread_id: thread_id.to_owned(),
-        });
+    if s.client.is_some() {
+        if thread_id.is_empty() {
+            s.rest.notice =
+                Some("Archive failed: this thread is not on the daemon.".to_owned());
+        } else if !s.rest.palette_outbox.iter().any(|call| {
+            matches!(call, PaletteCall::Archive { thread_id: queued } if queued == thread_id)
+        }) {
+            s.rest.palette_outbox.push(PaletteCall::Archive {
+                thread_id: thread_id.to_owned(),
+            });
+        }
     } else if remove_thread_row(s, idx, thread_id) {
         s.rest.notice = Some("Thread archived.".to_owned());
     }
@@ -8901,15 +8925,33 @@ pub(crate) fn flat_thread_index(s: &State, thread_id: &str) -> Option<usize> {
 /// optimistic local title, live `threads.update {title}`
 /// queued (refusal rolls the title back, named); seeded
 /// rows rename locally only. An unchanged or empty title
-/// sends nothing.
+/// sends nothing. The target resolves by the daemon id
+/// captured at entry, so a list refresh under the edit
+/// cannot rename the row that slid into its index; a
+/// no-id row in a live session refuses by name instead of
+/// painting a title the daemon never heard. A rename
+/// queued but not yet drained coalesces: the newest title
+/// rides the first call, whose `previous` stays the
+/// rollback target.
 pub fn commit_rename(s: &mut State) {
     let Some(idx) = s.rest.rename_thread.take() else {
         return;
     };
+    let rename_id = s.rest.rename_id.take();
     let name = s.rest.rename_input.text.trim().to_owned();
     if name.is_empty() {
         return;
     }
+    let idx = match &rename_id {
+        Some(id) => match flat_thread_index(s, id) {
+            Some(at) => at,
+            None => {
+                s.rest.notice = Some("Rename failed: this thread is no longer listed.".to_owned());
+                return;
+            }
+        },
+        None => idx,
+    };
     let Some(th) = s.thread_at(idx) else {
         return;
     };
@@ -8917,15 +8959,34 @@ pub fn commit_rename(s: &mut State) {
     if name == previous {
         return;
     }
+    if s.client.is_some() && thread_id.is_empty() {
+        s.rest.notice = Some("Rename failed: this thread is not on the daemon.".to_owned());
+        return;
+    }
     if let Some(th) = s.thread_at_mut(idx) {
         th.title = name.clone();
     }
-    if s.client.is_some() && !thread_id.is_empty() {
-        s.rest.palette_outbox.push(PaletteCall::Rename {
-            thread_id,
-            title: name,
-            previous,
-        });
+    if s.client.is_some() {
+        let queued = s
+            .rest
+            .palette_outbox
+            .iter_mut()
+            .find_map(|call| match call {
+                PaletteCall::Rename {
+                    thread_id: queued,
+                    title,
+                    ..
+                } if *queued == thread_id => Some(title),
+                _ => None,
+            });
+        match queued {
+            Some(title) => *title = name,
+            None => s.rest.palette_outbox.push(PaletteCall::Rename {
+                thread_id,
+                title: name,
+                previous,
+            }),
+        }
     }
 }
 
@@ -10488,6 +10549,93 @@ mod tests {
         assert_eq!(seeded.thread_count(), seeded_count - 1);
         assert_eq!(seeded.rest.notice.as_deref(), Some("Thread archived."));
         assert!(!remove_thread_row(&mut seeded, 999, ""));
+    }
+
+    #[test]
+    fn archive_and_rename_refuse_no_id_rows_live() {
+        let mut s = State::default();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+        s.client = Some(crate::daemon::Handle {
+            events: ev_rx,
+            commands: cmd_tx,
+        });
+        // Live session, seeded (no-id) row: neither write
+        // fakes a local success.
+        let count = s.thread_count();
+        let title = s.thread_at(2).unwrap().title.clone();
+        confirm_archive(&mut s, 2, "");
+        assert_eq!(s.thread_count(), count, "row kept");
+        assert!(s.rest.palette_outbox.is_empty());
+        assert!(
+            s.rest
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Archive failed"))
+        );
+        s.rest.rename_thread = Some(2);
+        s.rest.rename_input = TextEdit::new("Demo name");
+        commit_rename(&mut s);
+        assert_eq!(s.thread_at(2).unwrap().title, title, "title unpainted");
+        assert!(s.rest.palette_outbox.is_empty());
+        assert!(
+            s.rest
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Rename failed"))
+        );
+        // A queued archive confirms once, however often the
+        // dialog is confirmed before the drain.
+        confirm_archive(&mut s, 2, "t-live");
+        confirm_archive(&mut s, 2, "t-live");
+        assert_eq!(s.rest.palette_outbox.len(), 1);
+        s.rest.palette_outbox.clear();
+        // Rename resolves by captured id after the list
+        // shifts under the edit, and a second commit before
+        // the drain coalesces onto the first call.
+        s.projects[0].threads[2].id = "t-live".to_owned(); // flat 2
+        let before = s.thread_at(2).unwrap().title.clone();
+        s.rest.rename_thread = Some(0);
+        s.rest.rename_id = Some("t-live".to_owned());
+        s.rest.rename_input = TextEdit::new("First name");
+        commit_rename(&mut s);
+        assert_eq!(s.thread_at(2).unwrap().title, "First name");
+        s.rest.rename_thread = Some(2);
+        s.rest.rename_id = Some("t-live".to_owned());
+        s.rest.rename_input = TextEdit::new("Second name");
+        commit_rename(&mut s);
+        assert_eq!(
+            s.rest.palette_outbox,
+            vec![PaletteCall::Rename {
+                thread_id: "t-live".to_owned(),
+                title: "Second name".to_owned(),
+                previous: before,
+            }],
+            "coalesced, rollback target is the original title"
+        );
+        // A captured id that left the list refuses by name.
+        s.rest.palette_outbox.clear();
+        s.rest.rename_thread = Some(2);
+        s.rest.rename_id = Some("t-gone".to_owned());
+        s.rest.rename_input = TextEdit::new("Nowhere");
+        commit_rename(&mut s);
+        assert!(
+            s.rest
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("no longer listed"))
+        );
+        // Archive settle invalidates the Archived-tab cache.
+        s.rest.archived_key = Some(String::new());
+        s.rest.archived = Load::Ready(Vec::new());
+        s.rest.apply_palette(
+            &PaletteCall::Archive {
+                thread_id: "t-live".to_owned(),
+            },
+            Ok(Vec::new()),
+        );
+        assert!(s.rest.archived_key.is_none());
+        assert!(matches!(s.rest.archived, Load::Idle));
     }
 
     #[test]
