@@ -4028,7 +4028,15 @@ fn commit_row(
     } else {
         t.dim(if t.dark { 0.265 } else { 0.285 })
     };
-    let lane_color = node_color;
+    // The lane segment past the HEAD node is translucent
+    // in the refs (core #71864e light / #bfd492 dark =
+    // head_c at ~0.81/0.84 over the pane); the node fill
+    // and interior line stay solid head_c (04b022b).
+    let lane_color = if head {
+        head_c.alpha(if t.dark { 0.84 } else { 0.81 })
+    } else {
+        node_color
+    };
     let lane = col()
         .w(14.0)
         .h(44.0)
@@ -7291,8 +7299,8 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                     row()
                         .items_center()
                         .gap(8.0)
-                        // mt-3: ref track y105-128; mt-2 sat
-                        // y106-129 (04b022b pulls).
+                        // mt-4: ref track y105-128; mt-3 sat
+                        // y106-129 (04b022b pulls, r23).
                         .child(
                             segmented(
                                 "dock-links-kind",
@@ -7303,7 +7311,7 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                                 t,
                                 |s: &mut State, i: usize| s.dock.links_pick(Some(i), None),
                             )
-                            .mt(-3.0),
+                            .mt(-4.0),
                         )
                         .child(
                             label(project, 12.0, 400.0, t.dim(0.62))
@@ -7466,7 +7474,14 @@ fn artifact_card(
         .pl(13.0)
         .pr(11.0)
         .radius(14.0)
-        .fill(t.wash(0.035))
+        // Card fill is the code-surface tone in the refs
+        // (#e9e8e2 light / #1b1b1a dark); wash 0.035
+        // painted #e8e8e2 / #1d1d1d (04b022b previews).
+        .fill(if t.dark {
+            hue(0x001B_1B1A)
+        } else {
+            hue(0x00E9_E8E2)
+        })
         .border(1.0, t.dim(0.08))
         .child(label(title, 14.0, 500.0, t.text).h(20.0).pt(3.0).truncate())
         .child(
@@ -7873,7 +7888,9 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
         })
     };
     pane = match own {
-        Some(note) => pane.child(col().px(8.0).pb(16.0).child(note_row(
+        // pl8/pr9: ref thread-note card x742-1262; px8
+        // painted x742-1263 (04b022b notes, r23).
+        Some(note) => pane.child(col().pl(8.0).pr(9.0).pb(16.0).child(note_row(
             &note.id,
             if note.title.trim().is_empty() {
                 "Thread note"
@@ -7886,7 +7903,7 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
             t,
         ))),
         None => pane.child(
-            col().px(8.0).pb(16.0).child(
+            col().pl(8.0).pr(9.0).pb(16.0).child(
                 col()
                     .h(96.0)
                     .px(10.0)
