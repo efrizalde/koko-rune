@@ -1347,6 +1347,9 @@ pub enum Out {
     SettingsDoc,
     /// `approvals.respond` for one answered request.
     Respond { id: String, decision: String },
+    /// `threads.interrupt` for the front request's thread
+    /// (v1 requests/actions.ts `cancelTurn`).
+    Interrupt { thread_id: String },
     /// `schedules.set_enabled` for one toggled schedule.
     ScheduleEnabled { id: String, enabled: bool },
     /// One settings-pane call (registry/devices/check).
@@ -2665,6 +2668,16 @@ pub struct Settings {
     /// Home daemon time zone from `schedules.list`, for new
     /// schedules (v1 store `timeZone`).
     pub schedules_time_zone: String,
+    /// Suggested automations hidden by "Not now" for this
+    /// run only (v1 store.ts `suggestionsHidden`).
+    pub suggestions_hidden: bool,
+    /// Suggested template ids dismissed for good (v1
+    /// `dismissedSuggestions`, persisted beside the
+    /// device prefs in `schedules-suggestions.json`).
+    pub dismissed_suggestions: Vec<String>,
+    /// Dismissals file, set live only; `None` in seeded
+    /// scenes/tests, where dismissals stay in memory.
+    pub suggestions_path: Option<std::path::PathBuf>,
     pub account_sel: usize,
     /// Daemon `update_track` is `dev` (v1 About.tsx;
     /// absent/`stable` paints Stable).
@@ -2797,6 +2810,9 @@ impl Default for Settings {
             schedule_editor: None,
             schedule_edits: vec![TextEdit::default(); 4],
             schedules_time_zone: String::new(),
+            suggestions_hidden: false,
+            dismissed_suggestions: Vec::new(),
+            suggestions_path: None,
             account_sel: 0,
             update_track_dev: false,
             device_prefs_path: None,
@@ -2832,8 +2848,14 @@ impl Settings {
     fn patch(&mut self, key: &str, value: &str) {
         self.patches.push(format!("{key}={value}"));
         if let Some(doc) = &mut self.doc {
+            // Local/device rows have no daemon field:
+            // queue a doc write only when the patch
+            // actually changed the document.
+            let before = doc.clone();
             apply_patch_to_doc(doc, key, value);
-            self.outbox.push(Out::SettingsDoc);
+            if *doc != before {
+                self.outbox.push(Out::SettingsDoc);
+            }
         }
         // Device-local switches (v1 app.json / shell
         // persist, never daemon settings) write through
@@ -3074,6 +3096,113 @@ impl Settings {
     /// Queues one settings-pane call for `poll` to drain.
     pub fn queue_call(&mut self, call: Call) {
         self.outbox.push(Out::Call(call));
+    }
+
+    /// "Cancel turn" on the front request card: interrupt
+    /// its thread (v1 `cancelTurn` -> `threads.interrupt
+    /// {thread_id}`). The card itself clears when the
+    /// daemon settles the turn. False with no front
+    /// request or no thread on it (seeded rows), so
+    /// nothing is faked.
+    pub fn cancel_turn(&mut self) -> bool {
+        let Some(thread_id) = self
+            .requests
+            .first()
+            .map(|front| front.thread_id.clone())
+            .filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        self.patches.push("request_cancel=turn".to_owned());
+        self.outbox.push(Out::Interrupt { thread_id });
+        true
+    }
+
+    /// Loads dismissed suggested templates from
+    /// `schedules-suggestions.json` beside
+    /// `device-prefs.json` (live only; v1 store.ts
+    /// `loadDismissed`, same `{dismissed: [ids]}` shape).
+    pub fn load_suggestions(&mut self) {
+        let path = crate::bundle::data_dir()
+            .parent()
+            .map(|root| root.join("schedules-suggestions.json"));
+        if let Some(path) = path {
+            self.load_suggestions_from(path);
+        }
+    }
+
+    fn load_suggestions_from(&mut self, path: std::path::PathBuf) {
+        let dismissed = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|doc| doc.get("dismissed").and_then(|v| v.as_array().cloned()))
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| id.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.dismissed_suggestions = dismissed;
+        self.suggestions_path = Some(path);
+    }
+
+    /// "Not now": hide Suggested until the app restarts
+    /// (v1 `hideSuggestions`; deliberately not persisted).
+    pub fn hide_suggestions(&mut self) {
+        self.suggestions_hidden = true;
+        self.patches.push("schedules_suggestions=hidden".to_owned());
+    }
+
+    /// Dismiss one suggested template for good (v1
+    /// `dismissSuggestion`): deduped, persisted
+    /// temp+rename when live, in memory when seeded.
+    pub fn dismiss_suggestion(&mut self, id: &str) {
+        if !self.dismissed_suggestions.iter().any(|held| held == id) {
+            self.dismissed_suggestions.push(id.to_owned());
+        }
+        self.patches
+            .push(format!("schedules_suggestion_dismissed={id}"));
+        if let Some(path) = self.suggestions_path.clone() {
+            let doc = serde_json::json!({ "dismissed": self.dismissed_suggestions });
+            let saved = path
+                .parent()
+                .ok_or_else(|| "no app data directory".to_owned())
+                .and_then(|root| std::fs::create_dir_all(root).map_err(|e| e.to_string()))
+                .and_then(|()| {
+                    let tmp = path.with_extension("json.tmp");
+                    std::fs::write(&tmp, doc.to_string())
+                        .and_then(|()| std::fs::rename(&tmp, &path))
+                        .map_err(|e| e.to_string())
+                });
+            if let Err(reason) = saved {
+                eprintln!("dismissed suggestions not saved: {reason}");
+            }
+        }
+    }
+
+    /// Suggested templates still on offer (v1
+    /// `suggestedTemplates`): none while hidden, dismissed
+    /// ids out, and a template with a like-named schedule
+    /// (trimmed, case-insensitive) is no longer suggested.
+    /// v1 also waits for the list to load; rune paints the
+    /// seeded list, so there is no loading gate here.
+    pub fn suggested_templates(&self) -> Vec<&'static Template> {
+        if self.suggestions_hidden {
+            return Vec::new();
+        }
+        TEMPLATES
+            .iter()
+            .filter(|template| {
+                !self
+                    .dismissed_suggestions
+                    .iter()
+                    .any(|id| id == template.id)
+                    && !self
+                        .schedules
+                        .iter()
+                        .any(|sched| sched.name.trim().eq_ignore_ascii_case(template.name))
+            })
+            .collect()
     }
 
     /// Seeds the editor text fields from its draft.
@@ -13458,7 +13587,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                     .radius(7.0)
                     .hover(t.wash(0.06))
                     .on_press(|s: &mut State| {
-                        s.settings.patch("request_cancel", "turn");
+                        s.settings.cancel_turn();
                     })
                     .child(label("Cancel turn", 12.0, 500.0, t.dim(0.50)))
                     .child(kbd("esc")),
@@ -13499,31 +13628,45 @@ fn option_label(name: &str, fg: Color, weight: f32, t: Tokens) -> El {
     row_el
 }
 
-/// Starter templates (v1 SCHEDULE_TEMPLATES): name, blurb,
-/// timing line, prompt, timing JSON. Pressing one opens
-/// the editor prefilled, unsaved.
-const TEMPLATES: [(&str, &str, &str, &str, &str); 3] = [
-    (
-        "Nightly test self-healing",
-        "Run the tests overnight, fix what broke",
-        "Every day at 2:00 AM",
-        "Run the project\u{2019}s test suite. If everything passes, say so in one line. If tests fail, work out whether the code or the test is wrong, make the smallest fix on a new branch, run the failing tests again, and open a pull request describing the failure and the fix. Do not merge anything.",
-        "{\"kind\":\"daily\",\"time\":\"02:00\"}",
-    ),
-    (
-        "PR gatekeeper",
-        "Watch open pull requests for blockers",
-        "Weekdays at 9:00 AM",
-        "Check the open pull requests. For each one, report whether its checks pass, whether it has merge conflicts, and whether it is waiting on review. Flag anything that has been blocked for more than a day and say what would unblock it. Do not merge, approve or close anything.",
-        "{\"kind\":\"weekly\",\"days\":[1,2,3,4,5],\"time\":\"09:00\"}",
-    ),
-    (
-        "Dependency watch",
-        "Outdated and vulnerable dependencies, weekly",
-        "Mondays at 7:30 AM",
-        "Check for outdated dependencies and known vulnerabilities. Update patch and minor versions, run the test suite, and open a pull request if it passes. List major-version updates and anything you could not update, with the reason. Do not merge anything.",
-        "{\"kind\":\"weekly\",\"days\":[1],\"time\":\"07:30\"}",
-    ),
+/// One starter template (v1 `ScheduleTemplate`).
+pub struct Template {
+    /// v1 template id; the dismissal key.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub blurb: &'static str,
+    /// Timing line on the empty-page cards.
+    pub timing: &'static str,
+    pub prompt: &'static str,
+    pub timing_json: &'static str,
+}
+
+/// Starter templates (v1 SCHEDULE_TEMPLATES). Pressing
+/// one opens the editor prefilled, unsaved.
+static TEMPLATES: [Template; 3] = [
+    Template {
+        id: "nightly-test-self-healing",
+        name: "Nightly test self-healing",
+        blurb: "Run the tests overnight, fix what broke",
+        timing: "Every day at 2:00 AM",
+        prompt: "Run the project\u{2019}s test suite. If everything passes, say so in one line. If tests fail, work out whether the code or the test is wrong, make the smallest fix on a new branch, run the failing tests again, and open a pull request describing the failure and the fix. Do not merge anything.",
+        timing_json: "{\"kind\":\"daily\",\"time\":\"02:00\"}",
+    },
+    Template {
+        id: "pr-gatekeeper",
+        name: "PR gatekeeper",
+        blurb: "Watch open pull requests for blockers",
+        timing: "Weekdays at 9:00 AM",
+        prompt: "Check the open pull requests. For each one, report whether its checks pass, whether it has merge conflicts, and whether it is waiting on review. Flag anything that has been blocked for more than a day and say what would unblock it. Do not merge, approve or close anything.",
+        timing_json: "{\"kind\":\"weekly\",\"days\":[1,2,3,4,5],\"time\":\"09:00\"}",
+    },
+    Template {
+        id: "dependency-watch",
+        name: "Dependency watch",
+        blurb: "Outdated and vulnerable dependencies, weekly",
+        timing: "Mondays at 7:30 AM",
+        prompt: "Check for outdated dependencies and known vulnerabilities. Update patch and minor versions, run the test suite, and open a pull request if it passes. List major-version updates and anything you could not update, with the reason. Do not merge anything.",
+        timing_json: "{\"kind\":\"weekly\",\"days\":[1],\"time\":\"07:30\"}",
+    },
 ];
 
 /// Schedules rail page: list in the sidebar's place +
@@ -14969,76 +15112,103 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
         );
     }
     list = list.child(rows.scroll(ScrollSpec::default()).shrink().min_h(0.0));
-    // Suggested automations under the list.
+    // Suggested automations under the list; nothing
+    // paints once hidden, all dismissed, or all already
+    // scheduled (v1 Suggested returns null).
+    let offered = st.suggested_templates();
     let mut suggested = col().key("schedules-suggested").px(8.0).pb(10.0);
-    suggested = suggested.child(
-        row()
-            .items_center()
-            .gap(8.0)
-            .pl(8.0)
-            .pr(2.0)
-            .pt(10.0)
-            .pb(4.0)
-            .child(label("Suggested", 12.0, 600.0, t.dim(0.62)).grow(1.0))
-            .child(
-                row()
-                    .key("schedules-suggested-not-now")
-                    .role("button")
-                    .label("Not now")
-                    .h(24.0)
-                    .items_center()
-                    .px(8.0)
-                    .radius(6.0)
-                    .hover(t.wash(0.045))
-                    .on_press(|s: &mut State| {
-                        s.settings.patch("schedules_suggestions", "hidden");
-                    })
-                    .child(label("Not now", 12.0, 500.0, t.dim(0.62))),
-            ),
-    );
-    for (name, blurb, _timing, prompt, timing_json) in TEMPLATES {
-        let project = default_project.clone();
+    if !offered.is_empty() {
         suggested = suggested.child(
             row()
-                .key(format!("schedules-suggested-{name}"))
-                .role("button")
-                .label(format!("New schedule from template: {name}"))
-                .min_h(44.0)
-                .on_press(move |s: &mut State| {
-                    let timing: serde_json::Value =
-                        serde_json::from_str(timing_json).unwrap_or_default();
-                    s.settings.new_schedule_editor(
-                        &project,
-                        default_agent,
-                        Some((name, prompt, timing)),
-                    );
-                })
                 .items_center()
-                .gap(9.0)
-                .pl(9.0)
+                .gap(8.0)
+                .pl(8.0)
                 .pr(2.0)
-                .radius(7.0)
-                .hover(t.wash(0.04))
+                .pt(10.0)
+                .pb(4.0)
+                .child(label("Suggested", 12.0, 600.0, t.dim(0.62)).grow(1.0))
                 .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(1.0)
-                        .child(label(name, 13.0, 400.0, t.text).truncate())
-                        .child(label(blurb, 12.0, 400.0, t.dim(0.45)).truncate()),
-                )
-                .child(
-                    el().size(28.0, 28.0)
-                        .center()
-                        .child(icon(&X_CLOSE, 12.0).color(t.dim(0.62))),
+                    row()
+                        .key("schedules-suggested-not-now")
+                        .role("button")
+                        .label("Not now")
+                        .h(24.0)
+                        .items_center()
+                        .px(8.0)
+                        .radius(6.0)
+                        .hover(t.wash(0.045))
+                        .on_press(|s: &mut State| {
+                            s.settings.hide_suggestions();
+                        })
+                        .child(label("Not now", 12.0, 500.0, t.dim(0.62))),
                 ),
         );
+        for template in offered {
+            let (id, name, blurb, prompt, timing_json) = (
+                template.id,
+                template.name,
+                template.blurb,
+                template.prompt,
+                template.timing_json,
+            );
+            let project = default_project.clone();
+            suggested = suggested.child(
+                row()
+                    .key(format!("schedules-suggested-{name}"))
+                    .role("button")
+                    .label(format!("New schedule from template: {name}"))
+                    .min_h(44.0)
+                    .on_press(move |s: &mut State| {
+                        let timing: serde_json::Value =
+                            serde_json::from_str(timing_json).unwrap_or_default();
+                        s.settings.new_schedule_editor(
+                            &project,
+                            default_agent,
+                            Some((name, prompt, timing)),
+                        );
+                    })
+                    .items_center()
+                    .gap(9.0)
+                    .pl(9.0)
+                    .pr(2.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.04))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(1.0)
+                            .child(label(name, 13.0, 400.0, t.text).truncate())
+                            .child(label(blurb, 12.0, 400.0, t.dim(0.45)).truncate()),
+                    )
+                    .child(
+                        el().key(format!("schedules-suggested-dismiss-{id}"))
+                            .role("button")
+                            .label(format!("Dismiss {name}"))
+                            .size(28.0, 28.0)
+                            .radius(7.0)
+                            .center()
+                            .hover(t.wash(0.045))
+                            .on_press(move |s: &mut State| {
+                                s.settings.dismiss_suggestion(id);
+                            })
+                            .child(icon(&X_CLOSE, 12.0).color(t.dim(0.62))),
+                    ),
+            );
+        }
+        list = list.child(suggested);
     }
-    list = list.child(suggested);
     // Empty page: media card, title, description, primary
     // button, starter template cards.
     let mut cards = row().gap(8.0).w(560.0);
-    for (i, (name, blurb, timing, prompt, timing_json)) in TEMPLATES.into_iter().enumerate() {
+    for (i, template) in TEMPLATES.iter().enumerate() {
+        let (name, blurb, timing, prompt, timing_json) = (
+            template.name,
+            template.blurb,
+            template.timing,
+            template.prompt,
+            template.timing_json,
+        );
         let project = default_project.clone();
         cards = cards.child(
             col()
@@ -15465,6 +15635,95 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["badge.enabled"], serde_json::json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extra_rows_without_v1_field_never_reach_the_doc() {
+        // r26 audit vs 04b022b: only extra_9
+        // (auto_update_daemon) has a v1 daemon field. The
+        // other named rows flip locally and must not invent
+        // a settings field or queue a doc write.
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({ "auto_update_daemon": false }));
+        for idx in [0, 2, 3, 4, 5, 6] {
+            st.patch(&format!("extra_{idx}"), "false");
+        }
+        assert!(st.outbox.is_empty(), "no doc write queued");
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(doc.as_object().unwrap().len(), 1);
+        assert_eq!(doc["auto_update_daemon"], serde_json::json!(false));
+        // The one real row still writes its exact field.
+        st.patch("extra_9", "true");
+        assert_eq!(st.outbox, vec![Out::SettingsDoc]);
+        assert_eq!(
+            st.doc.as_ref().unwrap()["auto_update_daemon"],
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
+    fn cancel_turn_interrupts_front_request_thread() {
+        let mut st = Settings::default();
+        assert!(!st.cancel_turn(), "no front request");
+        st.requests = seed_requests();
+        assert!(!st.cancel_turn(), "seeded row has no thread");
+        assert!(st.outbox.is_empty());
+        st.requests[0].thread_id = "thread-7".to_owned();
+        assert!(st.cancel_turn());
+        assert_eq!(
+            st.outbox,
+            vec![Out::Interrupt {
+                thread_id: "thread-7".to_owned()
+            }]
+        );
+        assert_eq!(st.patches, vec!["request_cancel=turn".to_owned()]);
+        // The card stays until the daemon settles the turn.
+        assert_eq!(st.requests.len(), 3);
+    }
+
+    #[test]
+    fn suggested_templates_hide_dismiss_and_existing() {
+        let dir =
+            std::env::temp_dir().join(format!("koko-rune-suggestions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("schedules-suggestions.json");
+        let mut st = Settings::default();
+        // Seeded schedules match no template: all offered,
+        // the seeded scene paints unchanged.
+        assert_eq!(st.suggested_templates().len(), 3);
+        st.load_suggestions_from(path.clone());
+        st.dismiss_suggestion("pr-gatekeeper");
+        st.dismiss_suggestion("pr-gatekeeper");
+        assert_eq!(st.dismissed_suggestions, vec!["pr-gatekeeper"]);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({ "dismissed": ["pr-gatekeeper"] }));
+        // A like-named schedule retires its template (v1
+        // suggestedTemplates, trimmed + case-insensitive).
+        st.schedules[0].name = " dependency watch ".to_owned();
+        let offered: Vec<&str> = st
+            .suggested_templates()
+            .iter()
+            .map(|template| template.id)
+            .collect();
+        assert_eq!(offered, vec!["nightly-test-self-healing"]);
+        // Reload: dismissal persists; "Not now" hides for
+        // the run only and writes nothing.
+        let mut reloaded = Settings::default();
+        reloaded.load_suggestions_from(path.clone());
+        assert_eq!(reloaded.dismissed_suggestions, vec!["pr-gatekeeper"]);
+        reloaded.hide_suggestions();
+        assert!(reloaded.suggested_templates().is_empty());
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({ "dismissed": ["pr-gatekeeper"] }));
+        // Unreadable file: nothing dismissed (v1 catch).
+        std::fs::write(&path, "not json").unwrap();
+        let mut bare = Settings::default();
+        bare.load_suggestions_from(path);
+        assert!(bare.dismissed_suggestions.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

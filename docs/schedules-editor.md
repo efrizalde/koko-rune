@@ -101,6 +101,6 @@ names itself in the editor.
 - Delete keeps sessions always (no archive/delete
   session choice), title-bar actions seam above, no
   toast surface (Run now outcomes land via PastRuns /
-  list), suggested-template dismissal persistence not
-  wired.
+  list). Suggested dismissal landed r28 (docs/
+  settings-persist.md).
 - Not release-ready: Grope device test zero, unsigned.
