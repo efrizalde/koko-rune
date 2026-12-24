@@ -2856,7 +2856,11 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
         .child(el().size(14.0, 14.0).center().child(
             // Kit Tabs icon ink: active text, else
             // textSecondary (v1 kit/Tabs.tsx).
-            icon(tab.icon(), 14.0).color(if active { t.text } else { t.dim(0.62) }),
+            icon(tab.icon(), 14.0).color(if active {
+                t.text
+            } else {
+                t.dim(if t.dark { 0.32 } else { 0.38 })
+            }),
         ))
         .child({
             // v1 preview file tab label is italic until the
@@ -2876,7 +2880,7 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             rich(name, spans).font(font(size, 500.0)).color(if active {
                 t.text
             } else {
-                t.dim(0.62)
+                t.dim(if t.dark { 0.32 } else { 0.38 })
             })
         });
     if tab == Tab::Changes {
@@ -3937,6 +3941,7 @@ fn commit_row(
     // Graph lane: line through, node centred on the row
     // (HEAD filled, no line above the first commit).
     let node_color = if head { head_c } else { t.dim(0.30) };
+    let lane_color = node_color;
     let lane = col()
         .w(14.0)
         .h(44.0)
@@ -3944,7 +3949,7 @@ fn commit_row(
         .child(el().w(1.4).h(18.0).fill(if first {
             Color::TRANSPARENT
         } else {
-            node_color
+            lane_color
         }))
         .child(
             el().size(8.0, 8.0)
@@ -3959,7 +3964,7 @@ fn commit_row(
                 // interior blank.
                 .child(el().w(1.4).h(8.0).fill(node_color).absolute(3.3, 0.0)),
         )
-        .child(el().w(1.4).h(18.0).fill(node_color));
+        .child(el().w(1.4).h(18.0).fill(lane_color));
     row()
         .key(format!("history-commit-{}", &hash[..hash.len().min(7)]))
         .role("button")

@@ -6181,7 +6181,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
     // for prompt and output alike (ref core ~97 light /
     // ~180 dark at 49fe014, not near-black); tracking
     // -0.22 lands the line extents on the ref stems.
-    let mono = font(12.0, 400.0).mono().lh(21.0).tracking(-0.22);
+    let mono = font(12.0, 500.0).mono().lh(21.0).tracking(-0.22);
     // v1 screen is the keyboard host (`tabIndex={0}`,
     // role textbox): click focuses it, keys preview here
     // before the line field edits, raw bytes go to the

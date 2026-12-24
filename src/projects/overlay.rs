@@ -229,7 +229,7 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
                 .gap(2.0)
                 .child(label(name, 14.0, 400.0, t.text).truncate())
                 .child(
-                    label(desc, 12.0, 400.0, t.dim(if t.dark { 0.42 } else { 0.38 }))
+                    label(desc, 12.0, 400.0, t.dim(if t.dark { 0.42 } else { 0.44 }))
                         .font(font(12.0, 400.0).lh(16.0))
                         .wrap(),
                 ),
