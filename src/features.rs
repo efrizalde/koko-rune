@@ -722,6 +722,59 @@ pub struct LimitAccount {
     pub email: Option<String>,
     /// The default account of its kind.
     pub is_default: bool,
+    /// signed_in / signed_out / unknown (v1 `status`).
+    pub status: String,
+    /// Koko-made account (v1 `managed`; borrow leftover).
+    pub managed: bool,
+    /// Borrowed sign-in's lender account, when borrowing.
+    pub broker_account: Option<String>,
+    /// Broker state (`lending` / borrowing), when set.
+    pub broker_state: Option<String>,
+    /// Projects using it (borrow leftover check).
+    pub projects: usize,
+}
+
+/// Parses one `AccountSummary` row; `None` without a kind.
+pub fn parse_limit_account(row: &Value) -> Option<LimitAccount> {
+    Some(LimitAccount {
+        key: opt_str(row, "key"),
+        kind: row
+            .pointer("/provider/kind")
+            .and_then(Value::as_str)
+            .map(str::to_owned)?,
+        instance: row
+            .pointer("/provider/instance")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        name: opt_str(row, "name").unwrap_or_default(),
+        plan: row
+            .pointer("/identity/plan")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        color: opt_str(row, "color"),
+        email: row
+            .pointer("/identity/email")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        is_default: row
+            .get("is_default")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        status: opt_str(row, "status").unwrap_or_default(),
+        managed: row.get("managed").and_then(Value::as_bool).unwrap_or(false),
+        broker_account: row
+            .pointer("/broker/broker_account")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        broker_state: row
+            .pointer("/broker/state")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        projects: row
+            .get("projects")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+    })
 }
 
 /// One machine's part in a pooled answer.
@@ -1160,37 +1213,7 @@ pub fn parse_limits(value: &Value) -> Option<UsageLimits> {
         summaries: value
             .get("account_summaries")
             .and_then(Value::as_array)
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|row| {
-                        Some(LimitAccount {
-                            key: opt_str(row, "key"),
-                            kind: row
-                                .pointer("/provider/kind")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)?,
-                            instance: row
-                                .pointer("/provider/instance")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            name: opt_str(row, "name").unwrap_or_default(),
-                            plan: row
-                                .pointer("/identity/plan")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            color: opt_str(row, "color"),
-                            email: row
-                                .pointer("/identity/email")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            is_default: row
-                                .get("is_default")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        })
-                    })
-                    .collect()
-            })
+            .map(|rows| rows.iter().filter_map(parse_limit_account).collect())
             .unwrap_or_default(),
         machines: value
             .get("machines")
@@ -2453,6 +2476,27 @@ pub fn supports_device_code(kind: &str) -> bool {
     kind == "codex"
 }
 
+/// Daemon problem words from an error string, when it
+/// carries JSON (`{title, body, action_label}`); else
+/// the string itself under v1's generic title.
+fn parse_problem(reason: &str) -> (String, String, Option<String>) {
+    if let Ok(value) = serde_json::from_str::<Value>(reason) {
+        let title = value.get("title").and_then(Value::as_str);
+        let body = value.get("body").and_then(Value::as_str);
+        if title.is_some() || body.is_some() {
+            return (
+                title.unwrap_or("Unable to sign in").to_owned(),
+                body.unwrap_or_default().to_owned(),
+                value
+                    .get("action_label")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+    }
+    ("Unable to sign in".to_owned(), reason.to_owned(), None)
+}
+
 /// How a local sign-in starts (v1 `initialLoginMode`,
 /// local leg): Antigravity and no-sign-in kinds run in a
 /// terminal, the rest open the browser.
@@ -2578,6 +2622,11 @@ pub struct AccountLogin {
     pub previous_email: Option<String>,
     /// Daemon failure words, when failed.
     pub error: Option<String>,
+    /// The harness waits for a loopback redirect another
+    /// machine's daemon can catch (v1 `handoff`).
+    pub handoff: bool,
+    /// Full terminal info for a terminal-mode sign-in.
+    pub terminal: Option<crate::terminal::Info>,
 }
 
 impl AccountLogin {
@@ -2611,6 +2660,8 @@ pub fn parse_login(value: &Value) -> Option<AccountLogin> {
         duplicate_of: opt_str(value, "duplicate_of"),
         previous_email: opt_str(value, "previous_email"),
         error: opt_str(value, "error"),
+        handoff: value.get("handoff").is_some_and(|h| !h.is_null()),
+        terminal: value.get("terminal").and_then(crate::terminal::parse_info),
     })
 }
 
@@ -2676,7 +2727,258 @@ pub struct LoginParams {
     pub named: bool,
 }
 
-/// Open Add account / sign-in sheet (single machine).
+/// Feature: daemon stores shared account preferences.
+pub const ACCOUNTS_SHARED_FEATURE: &str = "accounts.shared.v1";
+/// Feature: account sign-ins from another machine.
+pub const ACCOUNTS_WRITE_FEATURE: &str = "accounts.write.v1";
+/// Feature: authorize-only redirect handoff.
+pub const LOGIN_HANDOFF_FEATURE: &str = "accounts.login.handoff.v1";
+/// Feature: named Antigravity accounts.
+pub const ANTIGRAVITY_ACCOUNTS_FEATURE: &str = "antigravity.accounts.v1";
+
+/// One machine the sheet can sign in on (v1
+/// `MachineAccounts` subset): identity + online from
+/// `network.status`, the rest read from that machine
+/// when the sheet opens (remote reads ride the relay).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetMachine {
+    /// Machine id (`local` sentinel when unknown).
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// This computer (the dialled daemon).
+    pub local: bool,
+    /// Reachable now.
+    pub online: bool,
+    /// Paused members run no agents.
+    pub paused: bool,
+    /// reading / ready / legacy / unreachable.
+    pub state: &'static str,
+    /// `daemon.info.features` of that machine.
+    pub features: Vec<String>,
+    /// `daemon.info.scopes` of that machine.
+    pub scopes: Vec<String>,
+    /// Agent availability there; `None` until read.
+    pub providers: Option<Vec<(String, bool)>>,
+    /// Its accounts as last read.
+    pub accounts: Vec<LimitAccount>,
+}
+
+impl SheetMachine {
+    /// The one local machine, before any status lands.
+    pub fn local_only(name: &str) -> Self {
+        Self {
+            id: "local".to_owned(),
+            name: if name.is_empty() {
+                "This computer".to_owned()
+            } else {
+                name.to_owned()
+            },
+            local: true,
+            online: true,
+            paused: false,
+            state: "ready",
+            features: Vec::new(),
+            scopes: Vec::new(),
+            providers: None,
+            accounts: Vec::new(),
+        }
+    }
+}
+
+/// One sign-in in the queue (v1 `SignInItem`): one
+/// machine, its own login, or a borrowed shared one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInItem {
+    /// Queue identity.
+    pub id: String,
+    /// Target machine id.
+    pub machine_id: String,
+    /// Target machine name.
+    pub machine: String,
+    /// Provider kind.
+    pub kind: String,
+    /// `sign_in` or `borrow`.
+    pub method: &'static str,
+    /// Existing account signing in again.
+    pub instance: Option<String>,
+    /// The computer's own `agy` login.
+    pub own_login: bool,
+    /// New named Antigravity account.
+    pub named: bool,
+    /// Account name; empty = email.
+    pub name: Option<String>,
+    /// Email this sign-in should end on.
+    pub email: Option<String>,
+    /// Colour settled by an earlier machine.
+    pub color: Option<String>,
+    /// Borrow: (lender machine name, lender account).
+    pub lender: Option<(String, String)>,
+    /// Existing folder (single-machine adds only).
+    pub directory: Option<String>,
+}
+
+/// How a sign-in on a machine starts (v1
+/// `loginModeFor`): remote without handoff pastes /
+/// device-codes, Antigravity pastes its Google code,
+/// own login runs in a terminal.
+pub fn login_mode_for(item: &SignInItem, remote: bool, handoff: bool) -> &'static str {
+    if item.own_login {
+        return "terminal";
+    }
+    if item.kind == "antigravity" {
+        return "paste";
+    }
+    if remote && handoff {
+        return "browser";
+    }
+    if remote && supports_paste_code(&item.kind) {
+        return "paste";
+    }
+    if remote && supports_device_code(&item.kind) {
+        return "device_code";
+    }
+    initial_login_mode(&item.kind)
+}
+
+/// Code fallback when a handoff can't be done (v1
+/// `fallbackModeFor`).
+pub fn fallback_mode_for(kind: &str) -> &'static str {
+    if supports_device_code(kind) {
+        "device_code"
+    } else {
+        "paste"
+    }
+}
+
+/// Whether authorize-only can run (v1 `canHandoff`):
+/// Claude/Codex, both daemons carry the feature.
+pub fn can_handoff(kind: &str, computer: &[String], target: &[String]) -> bool {
+    matches!(kind, "claude-code" | "codex")
+        && computer.iter().any(|f| f == LOGIN_HANDOFF_FEATURE)
+        && target.iter().any(|f| f == LOGIN_HANDOFF_FEATURE)
+}
+
+/// Whether a daemon refuses sign-ins from another
+/// machine (v1 `needsAccountsUpdate`).
+pub fn needs_accounts_update(features: &[String], scopes: &[String]) -> bool {
+    !features.iter().any(|f| f == ACCOUNTS_WRITE_FEATURE)
+        && !scopes
+            .iter()
+            .any(|scope| scope == "accounts_write" || scope == "access_write")
+}
+
+/// Why a machine can't take a new sign-in (v1
+/// `machineBlocker`); `None` when it can.
+pub fn machine_blocker(machine: &SheetMachine, kind: Option<&str>) -> Option<&'static str> {
+    if !machine.online || machine.paused {
+        return Some("Offline");
+    }
+    if !machine.local
+        && (machine.state == "legacy"
+            || (machine.state == "ready"
+                && needs_accounts_update(&machine.features, &machine.scopes)))
+    {
+        return Some("Update needed");
+    }
+    let kind = kind?;
+    if let Some(providers) = &machine.providers
+        && let Some((_, available)) = providers.iter().find(|(k, _)| k == kind)
+        && !available
+    {
+        return Some("Not installed");
+    }
+    if kind == "antigravity"
+        && machine.state == "ready"
+        && !machine.features.is_empty()
+        && !machine
+            .features
+            .iter()
+            .any(|f| f == ANTIGRAVITY_ACCOUNTS_FEATURE)
+    {
+        return Some("Update needed");
+    }
+    None
+}
+
+/// "Add account" plan (v1 `planAdd`): one sign-in per
+/// ticked machine; Antigravity always named; a folder
+/// only rides a single-machine add.
+pub fn plan_add(
+    kind: &str,
+    name: &str,
+    machines: &[SheetMachine],
+    directory: Option<String>,
+) -> Vec<SignInItem> {
+    let label = name.trim();
+    machines
+        .iter()
+        .map(|machine| SignInItem {
+            id: format!("{}:{kind}:new", machine.id),
+            machine_id: machine.id.clone(),
+            machine: machine.name.clone(),
+            kind: kind.to_owned(),
+            method: "sign_in",
+            instance: None,
+            own_login: false,
+            named: kind == "antigravity",
+            name: (!label.is_empty() && kind != "antigravity").then(|| label.to_owned()),
+            email: None,
+            color: None,
+            lender: None,
+            directory: if machines.len() == 1 {
+                directory.clone()
+            } else {
+                None
+            },
+        })
+        .collect()
+}
+
+/// Agents whose sign-in another machine can lend (v1
+/// `LENDABLE_KINDS` / `SHAREABLE_KINDS`): never Claude.
+pub const LENDABLE_KINDS: [&str; 2] = ["codex", "omp"];
+
+/// The lender for one account on a target machine (v1
+/// `lenderFor`): a usable sharing machine, not the
+/// target, holding that email's lendable account.
+/// `lendable` is (kind, instance, email) rows.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "borrow planning for the owed unified-accounts surface; tested"
+    )
+)]
+pub fn lender_for(
+    kind: &str,
+    email: Option<&str>,
+    sharing: Option<(&str, &str, bool, &[(String, String, Option<String>)])>,
+    target: &str,
+) -> Option<(String, String)> {
+    let (machine_id, machine, usable, lendable) = sharing?;
+    if !usable || machine_id == target || !LENDABLE_KINDS.contains(&kind) {
+        return None;
+    }
+    let wanted = email?.to_lowercase();
+    lendable
+        .iter()
+        .find(|(k, _, e)| k == kind && e.as_deref().is_some_and(|e| e.to_lowercase() == wanted))
+        .map(|(_, account, _)| (machine.to_owned(), account.clone()))
+}
+
+/// What an update ask came to (v1 `updateLine`).
+pub fn update_line(status: &str, machine: &str) -> String {
+    match status {
+        "waiting" => format!("{machine} updates when its running work finishes."),
+        "current" => format!("{machine} has no newer version yet."),
+        "unsupported" => format!("Update Koko on {machine} itself."),
+        "failed" => format!("Couldn\u{2019}t update {machine}. Try again, or update Koko on it."),
+        _ => format!("Updating Koko on {machine}\u{2026}"),
+    }
+}
+
+/// Open Add account / sign-in sheet (queue over machines).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountSheet {
     /// Picked agent kind (pick step).
@@ -2738,6 +3040,65 @@ pub struct AccountSheet {
     pub silent_since: Option<f64>,
     /// Lost-retry get in flight: pick up or restart.
     pub retry_pickup: bool,
+    /// Machines known when the sheet opened (local first).
+    pub machines: Vec<SheetMachine>,
+    /// This computer's daemon features (handoff leg).
+    pub local_features: Vec<String>,
+    /// Pick-step machines unticked by hand.
+    pub unticked: Vec<String>,
+    /// Queue items; empty on the pick step.
+    pub queue: Vec<SignInItem>,
+    /// Current queue index.
+    pub index: usize,
+    /// Per-item result words, queue order.
+    pub results: Vec<Option<&'static str>>,
+    /// Email/name/colour the first sign-in settled on.
+    pub settled_email: Option<String>,
+    /// Settled name (see above).
+    pub settled_name: Option<String>,
+    /// Settled colour (see above).
+    pub settled_color: Option<String>,
+    /// Queue finished: summary paints.
+    pub summary: bool,
+    /// Current machine must update first (update step).
+    pub update_step: bool,
+    /// Start deferred until the machine's info lands
+    /// (update/handoff decision needs its features).
+    pub waiting_machine_info: bool,
+    /// Update ask in flight.
+    pub update_busy: bool,
+    /// Update outcome line, once asked.
+    pub update_line: Option<String>,
+    /// Borrow in flight / its failure words.
+    pub borrow_busy: bool,
+    /// Borrow failure (title, body, sign-in-here label).
+    pub borrow_error: Option<(String, String, String)>,
+    /// Account instance the borrow is binding.
+    pub borrow_instance: Option<String>,
+    /// The borrow created that instance (discard on fail).
+    pub borrow_created: bool,
+    /// Stop-borrowing refusal before a sign-in.
+    pub unbind_error: Option<String>,
+    /// A start is owed once stop-borrowing settles.
+    pub pending_start: bool,
+    /// Authorize-only handoff for this item.
+    pub handoff: bool,
+    /// Authorize page opened here, once pressed.
+    pub authorizing: Option<String>,
+    /// Handoff ask in flight.
+    pub handoff_asking: bool,
+    /// Login whose redirect this computer catches.
+    pub handed_off_id: Option<String>,
+    /// When the handoff stall clock started (poll clock).
+    pub handoff_wait_since: Option<f64>,
+    /// Legacy daemon terminal sign-in id.
+    pub legacy_terminal_id: Option<String>,
+    /// Older daemon: terminal sign-in, no login record.
+    pub legacy: bool,
+    /// Shared defaults by kind, when read.
+    pub shared_defaults: Vec<(String, String)>,
+    /// Shared preferences were read (else no default set).
+    pub shared_known: bool,
 }
 
 impl AccountSheet {
@@ -2775,6 +3136,35 @@ impl AccountSheet {
             poll_sent_at: None,
             silent_since: None,
             retry_pickup: false,
+            machines: Vec::new(),
+            local_features: Vec::new(),
+            unticked: Vec::new(),
+            queue: Vec::new(),
+            index: 0,
+            results: Vec::new(),
+            settled_email: None,
+            settled_name: None,
+            settled_color: None,
+            summary: false,
+            update_step: false,
+            waiting_machine_info: false,
+            update_busy: false,
+            update_line: None,
+            borrow_busy: false,
+            borrow_error: None,
+            borrow_instance: None,
+            borrow_created: false,
+            unbind_error: None,
+            pending_start: false,
+            handoff: false,
+            authorizing: None,
+            handoff_asking: false,
+            handed_off_id: None,
+            handoff_wait_since: None,
+            legacy_terminal_id: None,
+            legacy: false,
+            shared_defaults: Vec::new(),
+            shared_known: false,
         }
     }
 
@@ -2795,6 +3185,61 @@ impl AccountSheet {
         self.instance
             .as_deref()
             .is_some_and(|instance| instance != "default")
+    }
+
+    /// Current queue item, filled with what earlier
+    /// machines settled (v1 `resolvedItem`).
+    pub fn item(&self) -> Option<SignInItem> {
+        let mut item = self.queue.get(self.index)?.clone();
+        if item.email.is_none() {
+            item.email.clone_from(&self.settled_email);
+        }
+        if item.name.is_none() {
+            item.name.clone_from(&self.settled_name);
+        }
+        if item.color.is_none() {
+            item.color.clone_from(&self.settled_color);
+        }
+        Some(item)
+    }
+
+    /// Target machine row for the current item.
+    pub fn machine(&self) -> Option<&SheetMachine> {
+        let item = self.queue.get(self.index)?;
+        self.machines.iter().find(|m| m.id == item.machine_id)
+    }
+
+    /// Current item targets another machine.
+    pub fn remote(&self) -> bool {
+        self.machine().is_some_and(|m| !m.local)
+            || self
+                .queue
+                .get(self.index)
+                .is_some_and(|item| item.machine_id != "local")
+                && self.machine().is_none()
+    }
+
+    /// Machine id calls route to; `None` = this computer.
+    pub fn target_machine(&self) -> Option<String> {
+        let item = self.queue.get(self.index)?;
+        if self.machine().is_some_and(|m| m.local) || item.machine_id == "local" {
+            None
+        } else {
+            Some(item.machine_id.clone())
+        }
+    }
+
+    /// " on {machine}" suffix, empty here (v1).
+    pub fn on_machine(&self) -> String {
+        match self.queue.get(self.index) {
+            Some(item) if self.remote() => format!(" on {}", item.machine),
+            _ => String::new(),
+        }
+    }
+
+    /// Several machines can be ticked (pick step).
+    pub fn several(&self) -> bool {
+        self.machines.len() > 1
     }
 }
 
@@ -3409,22 +3854,32 @@ pub enum Call {
         archive: bool,
     },
     /// `providers.accounts.list {}` for the account
-    /// sheet's finish values (colours/default/duplicates).
-    AccountList,
+    /// sheet's finish values (colours/default/duplicates),
+    /// on `machine` (`None` = this computer).
+    AccountList {
+        /// Target machine; `None` = local daemon.
+        machine: Option<String>,
+    },
     /// `providers.accounts.login.start` (account sheet).
     LoginStart {
+        /// Target machine; `None` = local daemon.
+        machine: Option<String>,
         /// Start parameters.
         params: LoginParams,
     },
     /// `providers.accounts.login.get {id}` (1s poll /
     /// lost retry pickup).
     LoginGet {
+        /// Target machine; `None` = local daemon.
+        machine: Option<String>,
         /// Login id.
         id: String,
     },
     /// `providers.accounts.login.input {id, code}`.
     /// Debug-redacted: the code never prints.
     LoginInput {
+        /// Target machine; `None` = local daemon.
+        machine: Option<String>,
         /// Login id.
         id: String,
         /// Pasted code (single use).
@@ -3432,12 +3887,16 @@ pub enum Call {
     },
     /// `providers.accounts.login.cancel {id}`.
     LoginCancel {
+        /// Target machine; `None` = local daemon.
+        machine: Option<String>,
         /// Login id.
         id: String,
     },
     /// `providers.accounts.login.finish {id, name,
     /// color, make_default}` saving a new account.
     LoginFinish {
+        /// Target machine; `None` = local daemon.
+        machine: Option<String>,
         /// Login id.
         id: String,
         /// Account name to save.
@@ -3447,6 +3906,85 @@ pub enum Call {
         /// Become the kind's default account.
         make_default: bool,
     },
+    /// `daemon.info {}` on another machine (features /
+    /// scopes for blockers + handoff).
+    MachineInfo {
+        /// Target machine.
+        machine: String,
+    },
+    /// `providers.list {}` on another machine
+    /// (installed agents there, pick-step blockers).
+    MachineProviders {
+        /// Target machine.
+        machine: String,
+    },
+    /// `daemon_update.run {}` on a machine that must
+    /// update before it takes sign-ins.
+    MachineUpdate {
+        /// Target machine.
+        machine: String,
+    },
+    /// `providers.accounts.create {kind, name}`: the
+    /// local account a borrow binds into.
+    AccountCreate {
+        /// Target machine; `None` = local daemon.
+        machine: Option<String>,
+        /// Provider kind.
+        kind: String,
+        /// Account name.
+        name: String,
+    },
+    /// `providers.accounts.remove {kind, instance}`:
+    /// discard an unfinished borrow's account.
+    AccountRemove {
+        /// Target machine; `None` = local daemon.
+        machine: Option<String>,
+        /// Provider kind.
+        kind: String,
+        /// Account instance.
+        instance: String,
+    },
+    /// `login.broker.bind {provider, instance,
+    /// broker_account}`; `None` broker stops borrowing.
+    BrokerBind {
+        /// Target machine; `None` = local daemon.
+        machine: Option<String>,
+        /// Provider kind.
+        kind: String,
+        /// Account instance binding.
+        instance: String,
+        /// Lender account, or `None` to stop.
+        broker_account: Option<String>,
+    },
+    /// `providers.accounts.login.handoff {machine_id,
+    /// login_id}` on this computer's daemon: catch the
+    /// redirect for another machine's sign-in.
+    Handoff {
+        /// Machine being signed in.
+        machine_id: String,
+        /// Its login id.
+        login_id: String,
+    },
+    /// `providers.accounts.login.handoff.cancel
+    /// {login_id}` on this computer's daemon.
+    HandoffCancel {
+        /// Login id to stop catching.
+        login_id: String,
+    },
+    /// Legacy daemon sign-in
+    /// `providers.accounts.sign_in {kind, instance}`:
+    /// answers a TerminalInfo, ends on its exit.
+    LegacySignIn {
+        /// Target machine; `None` = local daemon.
+        machine: Option<String>,
+        /// Provider kind.
+        kind: String,
+        /// Account instance.
+        instance: String,
+    },
+    /// `settings.get {}` locally for shared defaults
+    /// (finish make-default leg).
+    SharedDefaults,
     /// `github.pr.detail {project_id, number, repo?}` —
     /// one pull-follow poller read (v1 `prCall`).
     PullDetail {
@@ -3456,6 +3994,28 @@ pub enum Call {
 }
 
 impl Call {
+    /// Machine this call routes to; `None` = the dialled
+    /// (local) daemon. Handoff runs locally by design:
+    /// this computer's daemon catches the redirect.
+    pub fn machine(&self) -> Option<&str> {
+        match self {
+            Self::AccountList { machine }
+            | Self::LoginStart { machine, .. }
+            | Self::LoginGet { machine, .. }
+            | Self::LoginInput { machine, .. }
+            | Self::LoginCancel { machine, .. }
+            | Self::LoginFinish { machine, .. }
+            | Self::AccountCreate { machine, .. }
+            | Self::AccountRemove { machine, .. }
+            | Self::BrokerBind { machine, .. }
+            | Self::LegacySignIn { machine, .. } => machine.as_deref(),
+            Self::MachineInfo { machine }
+            | Self::MachineProviders { machine }
+            | Self::MachineUpdate { machine } => Some(machine),
+            _ => None,
+        }
+    }
+
     /// Wire method + params for the single-call variants;
     /// migrate is two calls sequenced by the client loop.
     pub fn rpc(&self) -> (&'static str, Value) {
@@ -3607,8 +4167,48 @@ impl Call {
                 ("queue.remove", json!({ "thread_id": thread_id, "id": id }))
             }
             Self::Migrate { .. } => ("threads.create", self.migrate_create_params()),
-            Self::AccountList => ("providers.accounts.list", json!({})),
-            Self::LoginStart { params } => {
+            Self::AccountList { .. } => ("providers.accounts.list", json!({})),
+            Self::MachineInfo { .. } => ("daemon.info", json!({})),
+            Self::MachineProviders { .. } => ("providers.list", json!({})),
+            Self::MachineUpdate { .. } => ("daemon_update.run", json!({})),
+            Self::AccountCreate { kind, name, .. } => (
+                "providers.accounts.create",
+                json!({ "kind": kind, "name": name }),
+            ),
+            Self::AccountRemove { kind, instance, .. } => (
+                "providers.accounts.remove",
+                json!({ "kind": kind, "instance": instance }),
+            ),
+            Self::BrokerBind {
+                kind,
+                instance,
+                broker_account,
+                ..
+            } => (
+                "login.broker.bind",
+                json!({
+                    "provider": kind,
+                    "instance": instance,
+                    "broker_account": broker_account,
+                }),
+            ),
+            Self::Handoff {
+                machine_id,
+                login_id,
+            } => (
+                "providers.accounts.login.handoff",
+                json!({ "machine_id": machine_id, "login_id": login_id }),
+            ),
+            Self::HandoffCancel { login_id } => (
+                "providers.accounts.login.handoff.cancel",
+                json!({ "login_id": login_id }),
+            ),
+            Self::LegacySignIn { kind, instance, .. } => (
+                "providers.accounts.sign_in",
+                json!({ "kind": kind, "instance": instance }),
+            ),
+            Self::SharedDefaults => ("settings.get", json!({})),
+            Self::LoginStart { params, .. } => {
                 let mut body = json!({ "kind": params.kind, "mode": params.mode });
                 if let Some(obj) = body.as_object_mut() {
                     if let Some(instance) = &params.instance {
@@ -3623,17 +4223,20 @@ impl Call {
                 }
                 ("providers.accounts.login.start", body)
             }
-            Self::LoginGet { id } => ("providers.accounts.login.get", json!({ "id": id })),
-            Self::LoginInput { id, code } => (
+            Self::LoginGet { id, .. } => ("providers.accounts.login.get", json!({ "id": id })),
+            Self::LoginInput { id, code, .. } => (
                 "providers.accounts.login.input",
                 json!({ "id": id, "code": code.0.text.trim() }),
             ),
-            Self::LoginCancel { id } => ("providers.accounts.login.cancel", json!({ "id": id })),
+            Self::LoginCancel { id, .. } => {
+                ("providers.accounts.login.cancel", json!({ "id": id }))
+            }
             Self::LoginFinish {
                 id,
                 name,
                 color,
                 make_default,
+                ..
             } => (
                 "providers.accounts.login.finish",
                 json!({
@@ -3915,6 +4518,29 @@ pub struct Features {
     /// Browser page poll must open (v1 `openExternal` on
     /// adopt; the settle path has no `Tx`).
     pub open_url_pending: Option<String>,
+    /// Machines the account sheet can target, synced
+    /// from `network.status` by poll (local first).
+    pub account_machines: Vec<SheetMachine>,
+    /// This computer's daemon features, synced by poll.
+    pub local_features: Vec<String>,
+    /// Embedded login terminal session (sheet-owned).
+    pub login_term: Option<crate::terminal::Session>,
+    /// Machine the login terminal runs on.
+    pub login_term_machine: Option<String>,
+    /// Login-terminal requests for poll to drain:
+    /// (machine, request); `None` machine = local.
+    pub login_term_outbox: Vec<(Option<String>, crate::terminal::Out)>,
+    /// Login-terminal focus anchor field.
+    pub account_term_input: TextEdit,
+    /// Embedded login terminal holds keyboard focus:
+    /// root chords yield to the PTY.
+    pub login_term_focused: bool,
+    /// Terminal id focus was already sent to.
+    pub login_term_focus_id: Option<String>,
+    /// Unfinished borrow accounts by slot
+    /// (`machine:kind:lender_account` -> instance), v1
+    /// `unfinished`: the next try reuses or discards.
+    pub unfinished_borrows: Vec<(String, String)>,
     /// Queued calls for poll to drain.
     pub outbox: Vec<Call>,
 }
@@ -3975,6 +4601,15 @@ impl Default for Features {
             account_folder: TextEdit::default(),
             account_code: TextEdit::default(),
             open_url_pending: None,
+            account_machines: Vec::new(),
+            local_features: Vec::new(),
+            login_term: None,
+            login_term_machine: None,
+            login_term_outbox: Vec::new(),
+            account_term_input: TextEdit::default(),
+            login_term_focused: false,
+            login_term_focus_id: None,
+            unfinished_borrows: Vec::new(),
             outbox: Vec::new(),
         }
     }
@@ -4313,10 +4948,52 @@ impl Features {
 
     // ------------------------------------------------ account sheet
 
+    /// Machines for a fresh sheet: synced rows, or the
+    /// one local machine before any status lands.
+    fn sheet_machines(&self) -> Vec<SheetMachine> {
+        if self.account_machines.is_empty() {
+            vec![SheetMachine::local_only("")]
+        } else {
+            let mut machines = self.account_machines.clone();
+            machines.sort_by_key(|m| !m.local);
+            machines
+        }
+    }
+
+    /// Reads the other machines (info + providers +
+    /// accounts) so pick-step blockers are real, plus
+    /// shared defaults for the finish leg.
+    fn read_sheet_machines(&mut self) {
+        let remotes: Vec<String> = self
+            .account_sheet
+            .as_ref()
+            .map(|sheet| {
+                sheet
+                    .machines
+                    .iter()
+                    .filter(|m| !m.local && m.online && !m.paused)
+                    .map(|m| m.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for machine in remotes {
+            self.outbox.push(Call::MachineInfo {
+                machine: machine.clone(),
+            });
+            self.outbox.push(Call::MachineProviders {
+                machine: machine.clone(),
+            });
+            self.outbox.push(Call::AccountList {
+                machine: Some(machine),
+            });
+        }
+        self.outbox.push(Call::SharedDefaults);
+    }
+
     /// Opens the sheet. With an instance (or the agent's
     /// own login) it signs in at once, v1 direct items;
-    /// without one it picks agent + name first. Accounts
-    /// are read either way for the finish values.
+    /// without one it picks agent + name + machines
+    /// first. Accounts are read either way.
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "v1-shaped flag parameter; an enum would only rename it"
@@ -4331,18 +5008,123 @@ impl Features {
         self.account_name = TextEdit::default();
         self.account_folder = TextEdit::default();
         self.account_code = TextEdit::default();
-        let mut sheet = AccountSheet::new(kind, instance, own_login);
+        self.account_term_input = TextEdit::default();
+        self.login_term = None;
+        self.login_term_focus_id = None;
+        self.login_term_focused = false;
+        self.login_term_machine = None;
+        let mut sheet = AccountSheet::new(kind.clone(), instance.clone(), own_login);
         sheet.target_name = target_name;
-        let direct = sheet.direct();
-        self.account_sheet = Some(sheet);
-        self.outbox.push(Call::AccountList);
+        sheet.machines = self.sheet_machines();
+        sheet.local_features.clone_from(&self.local_features);
+        let direct = sheet.direct() || kind.as_deref() == Some("grok-build");
         if direct {
-            self.start_sheet_login(None);
+            let here = sheet.machines[0].clone();
+            let kind = kind.unwrap_or_default();
+            let named = kind == "antigravity"
+                && !own_login
+                && instance.as_deref().is_none_or(|i| i == "default");
+            sheet.queue = vec![SignInItem {
+                id: format!(
+                    "{}:{kind}:{}",
+                    here.id,
+                    instance.as_deref().unwrap_or("new")
+                ),
+                machine_id: here.id.clone(),
+                machine: here.name.clone(),
+                kind,
+                method: "sign_in",
+                instance: if named { None } else { instance },
+                own_login,
+                named,
+                name: None,
+                email: None,
+                color: None,
+                lender: None,
+                directory: None,
+            }];
+            sheet.results = vec![None];
+        }
+        self.account_sheet = Some(sheet);
+        self.read_sheet_machines();
+        if direct {
+            self.start_item();
+        } else {
+            self.outbox.push(Call::AccountList { machine: None });
         }
     }
 
-    /// Pick-step Continue: name + folder ride the start
-    /// (Antigravity always makes a named account, v1).
+    /// Opens the queue directly (v1 `signIn(items)`:
+    /// set-up / sign-in-on-a-machine, borrow items
+    /// included). Antigravity's own login is kept safe:
+    /// an unnamed item becomes a named account.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "borrow/setup opener is the owed unified-accounts surface; queue engine is tested"
+        )
+    )]
+    pub fn open_account_queue(&mut self, items: Vec<SignInItem>) {
+        if items.is_empty() {
+            return;
+        }
+        self.account_name = TextEdit::default();
+        self.account_folder = TextEdit::default();
+        self.account_code = TextEdit::default();
+        self.account_term_input = TextEdit::default();
+        self.login_term = None;
+        self.login_term_focus_id = None;
+        self.login_term_focused = false;
+        self.login_term_machine = None;
+        let first = items[0].clone();
+        let mut sheet = AccountSheet::new(
+            Some(first.kind.clone()),
+            first.instance.clone(),
+            first.own_login,
+        );
+        sheet.machines = self.sheet_machines();
+        sheet.local_features.clone_from(&self.local_features);
+        sheet.queue = items
+            .into_iter()
+            .map(|mut item| {
+                if item.kind == "antigravity"
+                    && !item.own_login
+                    && item.instance.as_deref().is_none_or(|i| i == "default")
+                {
+                    item.instance = None;
+                    item.named = true;
+                }
+                item
+            })
+            .collect();
+        sheet.results = vec![None; sheet.queue.len()];
+        self.account_sheet = Some(sheet);
+        self.read_sheet_machines();
+        self.start_item();
+    }
+
+    /// Pick-step machine row toggled (v1 `MachineChecks`).
+    pub fn account_sheet_toggle_machine(&mut self, machine_id: &str) {
+        if let Some(sheet) = &mut self.account_sheet {
+            if sheet.unticked.iter().any(|id| id == machine_id) {
+                sheet.unticked.retain(|id| id != machine_id);
+            } else {
+                sheet.unticked.push(machine_id.to_owned());
+            }
+        }
+    }
+
+    /// "Update" on a pick-step machine row (v1
+    /// `startUpdate`): ask it, toast the line.
+    pub fn account_sheet_update_machine(&mut self, machine_id: &str) {
+        self.outbox.push(Call::MachineUpdate {
+            machine: machine_id.to_owned(),
+        });
+    }
+
+    /// Pick-step Continue: plan one sign-in per ticked
+    /// machine (v1 `planAdd`), then run the queue.
     pub fn account_sheet_go(&mut self) {
         let Some(sheet) = &mut self.account_sheet else {
             return;
@@ -4353,38 +5135,300 @@ impl Features {
         if kind != "antigravity" {
             sheet.name_value = self.account_name.text.trim().to_owned();
         }
-        self.start_sheet_login(None);
+        let name = sheet.name_value.clone();
+        let targets: Vec<SheetMachine> = if sheet.several() {
+            sheet
+                .machines
+                .iter()
+                .filter(|m| {
+                    machine_blocker(m, Some(&kind)).is_none()
+                        && !sheet.unticked.iter().any(|id| id == &m.id)
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![sheet.machines[0].clone()]
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let folder = self.account_folder.text.trim().to_owned();
+        let directory = (!folder.is_empty()).then_some(folder);
+        sheet.queue = plan_add(&kind, &name, &targets, directory);
+        sheet.results = vec![None; sheet.queue.len()];
+        sheet.index = 0;
+        self.start_item();
     }
 
-    /// Starts (or restarts in `mode`) the sheet's sign-in.
-    /// One attempt at a time (v1 `startingRef`).
-    fn start_sheet_login(&mut self, mode: Option<&str>) {
+    /// Starts the current queue item: update step when
+    /// the machine must update first, borrow when the
+    /// item borrows, else its own sign-in. Per-item
+    /// state resets; its machine's accounts re-read.
+    fn start_item(&mut self) {
         let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        let Some(item) = sheet.item() else {
+            return;
+        };
+        sheet.kind = Some(item.kind.clone());
+        sheet.instance.clone_from(&item.instance);
+        sheet.own_login = item.own_login;
+        sheet.login = None;
+        sheet.params = None;
+        sheet.failure = None;
+        sheet.finish_error = None;
+        sheet.other_email = None;
+        sheet.lost = None;
+        sheet.done_title = None;
+        sheet.handled_id = None;
+        sheet.kept = false;
+        sheet.borrow_error = None;
+        sheet.borrow_busy = false;
+        sheet.borrow_instance = None;
+        sheet.borrow_created = false;
+        sheet.unbind_error = None;
+        sheet.pending_start = false;
+        sheet.authorizing = None;
+        sheet.handoff_asking = false;
+        sheet.handoff_wait_since = None;
+        sheet.legacy_terminal_id = None;
+        sheet.update_line = None;
+        sheet.update_busy = false;
+        sheet.code_state = "idle";
+        sheet.submitted = None;
+        self.account_code = TextEdit::default();
+        self.login_term = None;
+        self.login_term_focus_id = None;
+        self.login_term_focused = false;
+        self.login_term_machine = None;
+        let machine = sheet.machine().cloned();
+        let remote = sheet.remote();
+        sheet.handoff = remote
+            && !item.own_login
+            && machine
+                .as_ref()
+                .is_some_and(|m| can_handoff(&item.kind, &sheet.local_features, &m.features));
+        sheet.update_step = remote
+            && machine.as_ref().is_some_and(|m| {
+                m.online
+                    && (m.state == "legacy"
+                        || (m.state == "ready" && needs_accounts_update(&m.features, &m.scopes)))
+            });
+        if let Some(machine) = &machine {
+            if !machine.accounts.is_empty() {
+                sheet.accounts.clone_from(&machine.accounts);
+            } else if remote {
+                // Unknown until that machine's read lands;
+                // never finish with this computer's rows.
+                sheet.accounts.clear();
+            }
+        }
+        let target = sheet.target_machine();
+        self.outbox.push(Call::AccountList { machine: target });
+        if sheet.update_step {
+            return;
+        }
+        if remote && machine.as_ref().is_some_and(|m| m.state == "reading") {
+            sheet.waiting_machine_info = true;
+            return;
+        }
+        sheet.waiting_machine_info = false;
+        if item.method == "borrow" {
+            self.start_borrow();
+        } else {
+            self.start_sheet_login(None);
+        }
+    }
+
+    /// Current item done; move to the next, or the
+    /// summary (v1 `advance`). All skipped closes.
+    fn advance_item(
+        &mut self,
+        result: &'static str,
+        settled: (Option<String>, Option<String>, Option<String>),
+    ) {
+        self.release_handoff();
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        if sheet.index >= sheet.queue.len() {
+            return;
+        }
+        sheet.results[sheet.index] = Some(result);
+        let one_account = sheet.queue.iter().all(|item| {
+            item.kind == sheet.queue[0].kind
+                && item.instance.is_none()
+                && item.email.is_none()
+                && item.name == sheet.queue[0].name
+        });
+        if one_account || sheet.queue.len() == 1 {
+            if sheet.settled_email.is_none() {
+                sheet.settled_email = settled.0;
+            }
+            if sheet.settled_name.is_none() {
+                sheet.settled_name = settled.1;
+            }
+            if sheet.settled_color.is_none() {
+                sheet.settled_color = settled.2;
+            }
+        }
+        sheet.index += 1;
+        if sheet.index >= sheet.queue.len() {
+            if sheet.results.iter().all(|r| *r == Some("skipped")) {
+                self.account_sheet = None;
+                self.login_term = None;
+                self.login_term_focus_id = None;
+                self.login_term_focused = false;
+                return;
+            }
+            sheet.summary = true;
+            sheet.login = None;
+            self.login_term = None;
+            self.login_term_focus_id = None;
+            self.login_term_focused = false;
+            // Summary re-reads limits (v1 refreshAll).
+            self.limits_loading = true;
+            self.limits_requested = true;
+            let call = self.limits_call(true);
+            self.outbox.push(call);
+            return;
+        }
+        self.start_item();
+    }
+
+    /// Skip the current machine (v1 `skip`): abandon
+    /// its sign-in, advance as skipped.
+    pub fn account_sheet_skip(&mut self) {
+        self.abandon_item();
+        self.advance_item("skipped", (None, None, None));
+    }
+
+    /// Abandon the current item without closing (v1
+    /// `abandon`): borrow discard, running sign-in
+    /// cancel, finished unsaved saves.
+    fn abandon_item(&mut self) {
+        self.release_handoff();
+        let Some(sheet) = self.account_sheet.clone() else {
+            return;
+        };
+        if sheet.kept || sheet.done_title.is_some() || sheet.summary {
+            return;
+        }
+        let Some(item) = sheet.item() else {
+            return;
+        };
+        if item.method == "borrow" {
+            self.discard_borrow(&item);
+        }
+        if let Some(legacy_id) = &sheet.legacy_terminal_id {
+            self.login_term_outbox.push((
+                sheet.target_machine(),
+                crate::terminal::Out::Close {
+                    terminal_id: legacy_id.clone(),
+                },
+            ));
+            return;
+        }
+        let Some(login) = sheet.login.clone() else {
+            return;
+        };
+        let already_saved = sheet.own() || login.instance.is_some();
+        if login.phase == "signed_in"
+            && !already_saved
+            && login.duplicate_of.is_none()
+            && sheet.other_email.is_none()
+            && sheet.handled_id.as_deref() != Some(login.id.as_str())
+        {
+            let (name, color, make_default) = self.finish_values(&sheet, &login);
+            self.outbox.push(Call::LoginFinish {
+                machine: sheet.target_machine(),
+                id: login.id,
+                name,
+                color,
+                make_default,
+            });
+            return;
+        }
+        let settled = login.phase == "signed_in"
+            && login.instance.is_some()
+            && login.previous_email.is_none()
+            && login.duplicate_of.is_none()
+            && sheet.other_email.is_none();
+        if login.phase != "canceled" && !settled {
+            self.outbox.push(Call::LoginCancel {
+                machine: sheet.target_machine(),
+                id: login.id,
+            });
+        }
+    }
+
+    /// Starts (or restarts in `mode`) the current
+    /// item's sign-in. One attempt at a time. A
+    /// borrowing account stops borrowing first (v1
+    /// `stopBorrowing`); its refusal names itself.
+    fn start_sheet_login(&mut self, mode: Option<&str>) {
+        let Some(sheet) = &self.account_sheet else {
             return;
         };
         if sheet.starting {
             return;
         }
-        let Some(kind) = sheet.kind.clone() else {
+        let Some(item) = sheet.item() else {
             return;
         };
+        if mode.is_none() {
+            // Stop borrowing before signing in itself.
+            let borrowing = sheet.accounts.iter().find(|account| {
+                account.kind == item.kind
+                    && account.instance == item.instance
+                    && account.broker_account.is_some()
+                    && account.broker_state.as_deref() != Some("lending")
+            });
+            if let Some(account) = borrowing {
+                let instance = account.instance.clone().unwrap_or_default();
+                let target = sheet.target_machine();
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.pending_start = true;
+                    sheet.starting = true;
+                }
+                self.outbox.push(Call::BrokerBind {
+                    machine: target,
+                    kind: item.kind.clone(),
+                    instance,
+                    broker_account: None,
+                });
+                return;
+            }
+        }
+        self.start_login_now(mode);
+    }
+
+    fn start_login_now(&mut self, mode: Option<&str>) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        let Some(item) = sheet.item() else {
+            return;
+        };
+        let remote = sheet.remote();
+        let handoff = sheet.handoff;
         let params = LoginParams {
             mode: mode
                 .map(str::to_owned)
-                .unwrap_or_else(|| initial_login_mode(&kind).to_owned()),
-            instance: if sheet.own_login {
+                .unwrap_or_else(|| login_mode_for(&item, remote, handoff).to_owned()),
+            instance: if item.own_login {
                 Some("default".to_owned())
             } else {
-                sheet.instance.clone()
+                item.instance.clone()
             },
-            directory: if sheet.reauth() || sheet.own() {
+            directory: if item.instance.is_some() || item.own_login {
                 None
             } else {
-                let folder = self.account_folder.text.trim().to_owned();
-                (!folder.is_empty()).then_some(folder)
+                item.directory.clone()
             },
-            named: kind == "antigravity" && !sheet.reauth() && !sheet.own(),
-            kind,
+            named: item.named,
+            kind: item.kind.clone(),
         };
         sheet.params = Some(params.clone());
         sheet.starting = true;
@@ -4395,56 +5439,75 @@ impl Features {
         sheet.done_title = None;
         sheet.handled_id = None;
         sheet.kept = false;
+        sheet.unbind_error = None;
         if sheet.code_state != "wrong" {
             sheet.code_state = "idle";
         }
-        self.outbox.push(Call::LoginStart { params });
+        let machine = sheet.target_machine();
+        self.outbox.push(Call::LoginStart { machine, params });
     }
 
     /// Restart in another mode (paste/device/terminal):
     /// cancel the current attempt, start the new one; the
     /// replaced cancel stays silent (v1 `restart`).
     pub fn account_sheet_restart(&mut self, mode: &str) {
+        self.release_handoff();
         let Some(sheet) = &mut self.account_sheet else {
             return;
         };
+        sheet.handoff = false;
+        sheet.authorizing = None;
         sheet.replaced_id = sheet.login.as_ref().map(|login| login.id.clone());
+        let machine = sheet.target_machine();
         if let Some(login) = &sheet.login {
             let id = login.id.clone();
-            self.outbox.push(Call::LoginCancel { id });
+            self.outbox.push(Call::LoginCancel { machine, id });
         }
         if let Some(sheet) = &mut self.account_sheet {
             sheet.submitted = None;
             sheet.code_state = "idle";
             sheet.login = None;
+            sheet.legacy_terminal_id = None;
         }
         self.account_code = TextEdit::default();
-        self.start_sheet_login(Some(mode));
+        self.login_term = None;
+        self.login_term_focus_id = None;
+        self.login_term_focused = false;
+        self.start_login_now(Some(mode));
     }
 
-    /// Try again (v1 `retry`): a lost sign-in is picked
-    /// up first if the machine still has it, else the
+    /// Try again (v1 `retry`): borrow again, legacy
+    /// again, a lost sign-in picked up first, else the
     /// same parameters start over.
     pub fn account_sheet_retry(&mut self) {
         let Some(sheet) = &mut self.account_sheet else {
             return;
         };
         sheet.failure = None;
+        sheet.unbind_error = None;
         if sheet.finish_error.take().is_some() {
-            // Saving failed after sign-in: retry the save,
-            // not the whole sign-in (handled was cleared).
             self.settle_signed_in();
+            return;
+        }
+        let item = sheet.item();
+        if item.as_ref().is_some_and(|item| item.method == "borrow") && sheet.login.is_none() {
+            self.start_borrow();
             return;
         }
         if sheet.lost.is_some()
             && let Some(login) = &sheet.login
         {
             let id = login.id.clone();
+            let machine = sheet.target_machine();
             sheet.retry_pickup = true;
-            self.outbox.push(Call::LoginGet { id });
+            self.outbox.push(Call::LoginGet {
+                machine: machine.clone(),
+                id: id.clone(),
+            });
             return;
         }
         if sheet.login.is_none() {
+            sheet.starting = false;
             self.start_sheet_login(None);
             return;
         }
@@ -4469,9 +5532,11 @@ impl Features {
             return;
         }
         let id = login.id.clone();
+        let machine = sheet.target_machine();
         sheet.submitted = Some("sent");
         sheet.code_state = "sending";
         self.outbox.push(Call::LoginInput {
+            machine,
             id,
             code: Box::new(BearerEdit(TextEdit::new(&code))),
         });
@@ -4487,6 +5552,7 @@ impl Features {
             return;
         };
         sheet.other_email = None;
+        let item = sheet.item();
         let target = sheet
             .accounts
             .iter()
@@ -4498,10 +5564,14 @@ impl Features {
             .filter(|name| !name.is_empty())
             .or_else(|| sheet.target_name.clone())
             .unwrap_or_else(|| account_display_name(sheet.instance.as_deref(), None));
-        let color = target.and_then(|account| account.color);
+        let color = target
+            .and_then(|account| account.color)
+            .or_else(|| item.as_ref().and_then(|item| item.color.clone()));
         sheet.kept = true;
         sheet.finish_busy = true;
+        let machine = sheet.target_machine();
         self.outbox.push(Call::LoginFinish {
+            machine,
             id: login.id,
             name,
             color,
@@ -4509,56 +5579,24 @@ impl Features {
         });
     }
 
-    /// Closes the sheet (v1 `abandon`): a running sign-in
-    /// cancels, a finished unsaved one saves (signing in
-    /// counted as consent), a settled own/reauth login
-    /// needs no cancel unless it ended on someone else
-    /// or a duplicate (the daemon holds the old identity
-    /// until told).
+    /// Closes the sheet (v1 `abandon` + close).
     pub fn close_account_sheet(&mut self) {
-        let Some(sheet) = self.account_sheet.take() else {
-            return;
-        };
-        let own = sheet.own();
-        let Some(login) = sheet.login.clone() else {
-            return;
-        };
-        if sheet.kept || sheet.done_title.is_some() {
+        if self.account_sheet.is_none() {
             return;
         }
-        let already_saved = own || login.instance.is_some();
-        if login.phase == "signed_in"
-            && !already_saved
-            && login.duplicate_of.is_none()
-            && sheet.other_email.is_none()
-            && sheet.handled_id.as_deref() != Some(login.id.as_str())
-        {
-            // Save on close; the settle refreshes limits
-            // even with the sheet gone.
-            let (name, color, make_default) = self.finish_values(&sheet, &login);
-            self.outbox.push(Call::LoginFinish {
-                id: login.id,
-                name,
-                color,
-                make_default,
-            });
-            return;
-        }
-        let settled = login.phase == "signed_in"
-            && login.instance.is_some()
-            && login.previous_email.is_none()
-            && login.duplicate_of.is_none()
-            && sheet.other_email.is_none();
-        if login.phase != "canceled" && !settled {
-            self.outbox.push(Call::LoginCancel { id: login.id });
-        }
+        self.abandon_item();
+        self.account_sheet = None;
+        self.login_term = None;
+        self.login_term_focus_id = None;
+        self.login_term_focused = false;
+        self.login_term_machine = None;
     }
 
     /// Finish values for a new account (v1
-    /// `finishValues` + `successDefaults`): typed name,
-    /// else email, else suggested; suggested colour when
-    /// free, else next free; first usable account of the
-    /// kind becomes default.
+    /// `finishValues`): settled/typed name, else email,
+    /// else suggested; item colour, else suggested when
+    /// free, else next free; first usable account of
+    /// the kind becomes default unless one is shared.
     fn finish_values(
         &self,
         sheet: &AccountSheet,
@@ -4570,15 +5608,24 @@ impl Features {
             .filter(|account| account.kind == login.kind)
             .map(|account| account.color.clone())
             .collect();
+        let item = sheet.item();
         let suggested = login.suggested_color.as_deref();
-        let color = if is_account_color(suggested)
+        let color = if let Some(color) = item.as_ref().and_then(|item| item.color.clone()) {
+            color
+        } else if is_account_color(suggested)
             && !used.iter().any(|entry| entry.as_deref() == suggested)
         {
             suggested.unwrap_or_default().to_owned()
         } else {
             next_free_color(&used).to_owned()
         };
-        let name = if !sheet.name_value.trim().is_empty() {
+        let name = if let Some(name) = item
+            .as_ref()
+            .and_then(|item| item.name.clone())
+            .filter(|name| !name.trim().is_empty())
+        {
+            name.trim().to_owned()
+        } else if !sheet.name_value.trim().is_empty() {
             sheet.name_value.trim().to_owned()
         } else if let Some(email) = &login.email {
             email.clone()
@@ -4591,10 +5638,20 @@ impl Features {
                 .unwrap_or("New account")
                 .to_owned()
         };
-        let make_default = !sheet
-            .accounts
+        let shared_default = sheet
+            .local_features
             .iter()
-            .any(|account| account.kind == login.kind && account.is_default);
+            .any(|f| f == ACCOUNTS_SHARED_FEATURE)
+            && sheet
+                .shared_defaults
+                .iter()
+                .any(|(kind, _)| kind == &login.kind);
+        let make_default = sheet.shared_known
+            && !shared_default
+            && !sheet
+                .accounts
+                .iter()
+                .any(|account| account.kind == login.kind && account.status == "signed_in");
         (name, Some(color), make_default)
     }
 
@@ -4607,8 +5664,6 @@ impl Features {
         if !accept_login_update(sheet.login.as_ref(), &next) {
             return;
         }
-        // Canceled by nobody here: it failed, whatever
-        // the machine calls it (v1 words only).
         if next.phase == "canceled" && sheet.replaced_id.as_deref() != Some(next.id.as_str()) {
             sheet.failure = Some("The sign-in stopped before it finished. Try again.".to_owned());
         }
@@ -4618,8 +5673,10 @@ impl Features {
         }
         sheet.lost = None;
         sheet.silent_since = None;
-        // The browser opens on this machine (poll drains).
-        if next.mode == "browser"
+        // The browser opens on this machine, unless a
+        // handoff opens its own page (v1 `openPage`).
+        if !sheet.handoff
+            && next.mode == "browser"
             && next.phase != "failed"
             && let Some(url) = &next.url
             && sheet.opened_id.as_deref() != Some(next.id.as_str())
@@ -4631,11 +5688,6 @@ impl Features {
         {
             sheet.code_state = "idle";
         }
-        // Wrong-code reading (v1): a failed paste attempt
-        // that reached the daemon, or an error report
-        // outside verifying/failed, means the code was
-        // refused; each refusal clears the field and a
-        // failed attempt restarts in the same mode.
         let mut restart = false;
         if next.mode == "paste" && sheet.submitted.is_some() {
             if next.phase == "signed_in" {
@@ -4651,24 +5703,176 @@ impl Features {
             }
         }
         let signed_in = next.phase == "signed_in";
+        let terminal = next.terminal.clone();
         sheet.login = Some(next);
+        if let Some(info) = terminal {
+            self.adopt_login_terminal(info);
+        }
         if restart {
             let mode = self
                 .account_sheet
                 .as_ref()
                 .and_then(|sheet| sheet.params.as_ref().map(|params| params.mode.clone()))
                 .unwrap_or_else(|| "paste".to_owned());
-            // The refused attempt is replaced silently.
             if let Some(sheet) = &mut self.account_sheet {
                 sheet.replaced_id = sheet.login.as_ref().map(|login| login.id.clone());
                 sheet.login = None;
             }
-            self.start_sheet_login(Some(&mode));
+            self.login_term = None;
+            self.login_term_focus_id = None;
+            self.login_term_focused = false;
+            self.start_login_now(Some(&mode));
             return;
         }
         if signed_in {
             self.settle_signed_in();
         }
+    }
+
+    /// Embedded login terminal for `info` (v1
+    /// `TerminalScreen` 382x256): subscribe with replay,
+    /// resize to the box, paint + keys in-sheet.
+    fn adopt_login_terminal(&mut self, info: crate::terminal::Info) {
+        if self
+            .login_term
+            .as_ref()
+            .is_some_and(|session| session.info.id == info.id)
+        {
+            return;
+        }
+        let machine = self
+            .account_sheet
+            .as_ref()
+            .and_then(|sheet| sheet.target_machine());
+        let mut session = crate::terminal::Session::embedded(info.clone());
+        // 382px at a 7.2px mono cell, 256px at 21px rows.
+        session.resize(53, 12);
+        self.login_term = Some(session);
+        self.login_term_machine.clone_from(&machine);
+        self.login_term_outbox.push((
+            machine.clone(),
+            crate::terminal::Out::Subscribe {
+                terminal_id: info.id.clone(),
+            },
+        ));
+        self.login_term_outbox.push((
+            machine,
+            crate::terminal::Out::Resize {
+                terminal_id: info.id,
+                cols: 53,
+                rows: 12,
+            },
+        ));
+    }
+
+    /// Folds one login-terminal settle/notification.
+    /// True when it belonged to the embedded terminal.
+    pub fn apply_login_terminal(&mut self, incoming: &crate::terminal::In) -> bool {
+        use crate::terminal::In;
+        let Some(session) = &mut self.login_term else {
+            return false;
+        };
+        let id = session.info.id.clone();
+        match incoming {
+            In::Output { terminal_id, bytes } if *terminal_id == id => {
+                let reply = session.feed(bytes);
+                if !reply.is_empty() {
+                    let machine = self.login_term_machine.clone();
+                    self.login_term_outbox.push((
+                        machine,
+                        crate::terminal::Out::Input {
+                            terminal_id: id,
+                            bytes: reply,
+                            restore: None,
+                        },
+                    ));
+                }
+                true
+            }
+            In::Exited {
+                terminal_id,
+                exit_code,
+            } if *terminal_id == id => {
+                session.exited(*exit_code);
+                let legacy = self
+                    .account_sheet
+                    .as_ref()
+                    .is_some_and(|sheet| sheet.legacy_terminal_id.as_deref() == Some(&id));
+                if legacy {
+                    // Older daemon: exit ends the sign-in.
+                    if let Some(sheet) = &mut self.account_sheet {
+                        sheet.legacy_terminal_id = None;
+                    }
+                    self.advance_item("signed_in", (None, None, None));
+                }
+                true
+            }
+            In::Subscribed { terminal_id, .. }
+            | In::InputSettled { terminal_id, .. }
+            | In::Resized { terminal_id, .. }
+            | In::Closed { terminal_id, .. }
+                if *terminal_id == id =>
+            {
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// One key into the embedded login terminal.
+    /// True when bytes queued (caller consumes).
+    pub fn login_term_key(&mut self, event: &rune::KeyEvent) -> bool {
+        if event.mods.logo {
+            return false;
+        }
+        let Some(session) = &self.login_term else {
+            return false;
+        };
+        if !session.info.alive {
+            return false;
+        }
+        let Some(bytes) = session.key_bytes(event) else {
+            return false;
+        };
+        let terminal_id = session.info.id.clone();
+        let machine = self.login_term_machine.clone();
+        self.login_term_outbox.push((
+            machine,
+            crate::terminal::Out::Input {
+                terminal_id,
+                bytes,
+                restore: None,
+            },
+        ));
+        true
+    }
+
+    /// Paste into the embedded login terminal
+    /// (bracketed when the program asked).
+    pub fn login_term_paste(&mut self, text: &str) -> bool {
+        let Some(session) = &self.login_term else {
+            return false;
+        };
+        if !session.info.alive || text.is_empty() {
+            return false;
+        }
+        let mode = if session.bracketed_paste {
+            crate::terminal::Paste::Bracketed
+        } else {
+            crate::terminal::Paste::Plain
+        };
+        let bytes = crate::terminal::paste_bytes(text, mode);
+        let terminal_id = session.info.id.clone();
+        let machine = self.login_term_machine.clone();
+        self.login_term_outbox.push((
+            machine,
+            crate::terminal::Out::Input {
+                terminal_id,
+                bytes,
+                restore: None,
+            },
+        ));
+        true
     }
 
     /// A signed-in login settles once (v1 effect): ask
@@ -4684,9 +5888,18 @@ impl Features {
         if sheet.handled_id.as_deref() == Some(login.id.as_str()) {
             return;
         }
-        // Someone else: ask before saving it as this
-        // account (duplicate-of-new still reports itself).
-        let other = match (&login.previous_email, &login.email) {
+        let item = sheet.item();
+        let expected = item
+            .as_ref()
+            .and_then(|item| item.email.clone())
+            .or_else(|| {
+                if sheet.reauth() {
+                    login.previous_email.clone()
+                } else {
+                    None
+                }
+            });
+        let other = match (&expected, &login.email) {
             (Some(previous), Some(email)) if !previous.eq_ignore_ascii_case(email) => {
                 Some(email.clone())
             }
@@ -4704,7 +5917,10 @@ impl Features {
             return;
         }
         if login.duplicate_of.is_some() && !sheet.reauth() {
-            return; // duplicate step paints; Done closes
+            if sheet.queue.len() > 1 {
+                self.advance_item("already", (login.email.clone(), None, None));
+            }
+            return;
         }
         let already_saved = sheet.own() || login.instance.is_some();
         if already_saved {
@@ -4717,6 +5933,7 @@ impl Features {
             sheet.finish_busy = true;
         }
         self.outbox.push(Call::LoginFinish {
+            machine: sheet.target_machine(),
             id: login.id.clone(),
             name,
             color,
@@ -4724,8 +5941,32 @@ impl Features {
         });
     }
 
-    /// Success summary + limits re-read (v1 `reread`).
+    /// Success: single item paints its summary title;
+    /// a queue advances (v1 `onResult('signed_in')`).
     fn finish_sheet_done(&mut self, login: &AccountLogin) {
+        let sheet = self.account_sheet.clone();
+        let Some(sheet) = sheet else {
+            return;
+        };
+        if sheet.queue.len() > 1 {
+            let item = sheet.item();
+            let name = item
+                .as_ref()
+                .and_then(|item| item.name.clone())
+                .or_else(|| {
+                    if sheet.own() || login.instance.is_some() {
+                        None
+                    } else {
+                        Some(self.finish_values(&sheet, login).0)
+                    }
+                });
+            let color = item
+                .as_ref()
+                .and_then(|item| item.color.clone())
+                .or_else(|| self.finish_values(&sheet, login).1);
+            self.advance_item("signed_in", (login.email.clone(), name, color));
+            return;
+        }
         let title = match &login.email {
             Some(email) => format!("Signed in as {email}"),
             None => format!("{} is signed in", provider_name(&login.kind)),
@@ -4734,6 +5975,7 @@ impl Features {
             sheet.done_title = Some(title);
             sheet.finish_busy = false;
             sheet.kept = true;
+            sheet.results = vec![Some("signed_in")];
         }
         self.limits_loading = true;
         self.limits_requested = true;
@@ -4756,18 +5998,322 @@ impl Features {
         }
     }
 
+    // ------------------------------------------------ borrow
+
+    fn borrow_slot(item: &SignInItem) -> String {
+        format!(
+            "{}:{}:{}",
+            item.machine_id,
+            item.kind,
+            item.lender.as_ref().map_or("", |(_, account)| account)
+        )
+    }
+
+    /// Borrow the lender's sign-in (v1 `borrow`): reuse
+    /// the machine's account of that email / an
+    /// unfinished / already-borrowing / leftover one,
+    /// create only when none, then bind. Failure keeps
+    /// its words and offers signing in here instead.
+    fn start_borrow(&mut self) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        let Some(item) = sheet.item() else {
+            return;
+        };
+        if item.lender.is_none() {
+            sheet.borrow_error = Some((
+                "Unable to sign in".to_owned(),
+                "There is no sign-in to borrow.".to_owned(),
+                format!("Sign in on {} instead", item.machine),
+            ));
+            return;
+        }
+        sheet.borrow_busy = true;
+        sheet.borrow_error = None;
+        sheet.borrow_created = false;
+        sheet.borrow_instance = None;
+        // A named existing account binds directly;
+        // otherwise read the machine fresh first.
+        if let Some(instance) = item
+            .instance
+            .clone()
+            .filter(|instance| instance != "default")
+        {
+            sheet.borrow_instance = Some(instance.clone());
+            let lender_account = item
+                .lender
+                .as_ref()
+                .map(|(_, account)| account.clone())
+                .unwrap_or_default();
+            self.outbox.push(Call::BrokerBind {
+                machine: sheet.target_machine(),
+                kind: item.kind.clone(),
+                instance,
+                broker_account: Some(lender_account),
+            });
+            return;
+        }
+        let target = sheet.target_machine();
+        self.outbox.push(Call::AccountList { machine: target });
+    }
+
+    /// Fresh account list landed during a borrow:
+    /// pick or create the account to bind.
+    fn borrow_pick(&mut self, accounts: &[LimitAccount]) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        let Some(item) = sheet.item() else {
+            return;
+        };
+        if item.method != "borrow" || !sheet.borrow_busy || sheet.borrow_instance.is_some() {
+            return;
+        }
+        let lender_account = item
+            .lender
+            .as_ref()
+            .map(|(_, account)| account.clone())
+            .unwrap_or_default();
+        let name = item
+            .name
+            .clone()
+            .or_else(|| item.email.clone())
+            .unwrap_or_else(|| lender_account.clone());
+        let slot = Self::borrow_slot(&item);
+        let unfinished = self
+            .unfinished_borrows
+            .iter()
+            .find(|(s, _)| s == &slot)
+            .map(|(_, instance)| instance.clone());
+        let mine: Vec<&LimitAccount> = accounts
+            .iter()
+            .filter(|a| a.kind == item.kind && a.instance.as_deref() != Some("default"))
+            .collect();
+        let same_email = |a: &LimitAccount| {
+            a.email.is_none()
+                || item.email.is_none()
+                || a.email.as_deref().is_some_and(|e| {
+                    item.email
+                        .as_deref()
+                        .is_some_and(|w| e.eq_ignore_ascii_case(w))
+                })
+        };
+        let leftover = |a: &LimitAccount| {
+            a.name == name
+                && a.managed
+                && a.broker_account.is_none()
+                && a.status != "signed_in"
+                && a.email.is_none()
+                && !a.is_default
+                && a.projects == 0
+        };
+        let picked = mine
+            .iter()
+            .find(|a| a.instance == unfinished)
+            .or_else(|| {
+                mine.iter().find(|a| {
+                    item.email.as_deref().is_some_and(|email| {
+                        a.key.as_deref().is_some_and(|key| {
+                            key.eq_ignore_ascii_case(&format!("{}:{email}", item.kind))
+                        })
+                    })
+                })
+            })
+            .or_else(|| {
+                mine.iter().find(|a| {
+                    a.broker_account.as_deref() == Some(lender_account.as_str()) && same_email(a)
+                })
+            })
+            .or_else(|| mine.iter().find(|a| leftover(a)))
+            .and_then(|a| a.instance.clone());
+        match picked {
+            Some(instance) => {
+                sheet.borrow_instance = Some(instance.clone());
+                sheet.borrow_created = unfinished.as_deref() == Some(instance.as_str());
+                self.outbox.push(Call::BrokerBind {
+                    machine: sheet.target_machine(),
+                    kind: item.kind.clone(),
+                    instance,
+                    broker_account: Some(lender_account),
+                });
+            }
+            None => {
+                self.outbox.push(Call::AccountCreate {
+                    machine: sheet.target_machine(),
+                    kind: item.kind.clone(),
+                    name,
+                });
+            }
+        }
+    }
+
+    /// Take away the account a borrow made and didn't
+    /// finish (v1 `discardBorrow`); remembered while
+    /// the machine can't be reached.
+    fn discard_borrow(&mut self, item: &SignInItem) {
+        let slot = Self::borrow_slot(item);
+        let created = self
+            .account_sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.borrow_created);
+        let instance = self
+            .account_sheet
+            .as_ref()
+            .and_then(|sheet| sheet.borrow_instance.clone())
+            .filter(|_| created)
+            .or_else(|| {
+                self.unfinished_borrows
+                    .iter()
+                    .find(|(s, _)| s == &slot)
+                    .map(|(_, instance)| instance.clone())
+            });
+        let Some(instance) = instance else {
+            return;
+        };
+        if !self
+            .unfinished_borrows
+            .iter()
+            .any(|(s, i)| s == &slot && i == &instance)
+        {
+            self.unfinished_borrows.push((slot, instance.clone()));
+        }
+        let machine = self
+            .account_sheet
+            .as_ref()
+            .and_then(|sheet| sheet.target_machine());
+        self.outbox.push(Call::AccountRemove {
+            machine,
+            kind: item.kind.clone(),
+            instance,
+        });
+    }
+
+    /// Borrow failed: sign this machine in itself
+    /// (v1 `signInInstead` from the borrow card).
+    pub fn account_sheet_sign_in_instead(&mut self) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        let Some(item) = sheet.item() else {
+            return;
+        };
+        self.discard_borrow(&item);
+        if let Some(sheet) = &mut self.account_sheet {
+            if let Some(current) = sheet.queue.get_mut(sheet.index) {
+                current.method = "sign_in";
+                current.lender = None;
+            }
+            sheet.borrow_error = None;
+            sheet.borrow_busy = false;
+            sheet.starting = false;
+        }
+        self.start_sheet_login(None);
+    }
+
+    // ------------------------------------------------ handoff
+
+    /// "Authorize" pressed (v1 `authorize`): this
+    /// computer's daemon catches the redirect; the
+    /// page it returns opens here. Failure falls back
+    /// to a code.
+    pub fn account_sheet_authorize(&mut self) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        let Some(login) = &sheet.login else {
+            return;
+        };
+        if sheet.handoff_asking {
+            return;
+        }
+        let login_id = login.id.clone();
+        let machine_id = sheet
+            .queue
+            .get(sheet.index)
+            .map(|item| item.machine_id.clone())
+            .unwrap_or_default();
+        sheet.handoff_asking = true;
+        self.outbox.push(Call::Handoff {
+            machine_id,
+            login_id,
+        });
+    }
+
+    /// Handoff off, same sign-in again with a code
+    /// (v1 `useCode`).
+    pub fn account_sheet_use_code(&mut self) {
+        let kind = self
+            .account_sheet
+            .as_ref()
+            .and_then(|sheet| sheet.item().map(|item| item.kind))
+            .unwrap_or_default();
+        self.account_sheet_restart(fallback_mode_for(&kind));
+    }
+
+    /// Let go of a caught redirect (v1
+    /// `releaseHandoff`).
+    fn release_handoff(&mut self) {
+        let id = self
+            .account_sheet
+            .as_mut()
+            .and_then(|sheet| sheet.handed_off_id.take());
+        if let Some(login_id) = id {
+            self.outbox.push(Call::HandoffCancel { login_id });
+        }
+    }
+
+    /// Update step's Update button (v1 `UpdateStep`).
+    pub fn account_sheet_update(&mut self) {
+        let Some(sheet) = &mut self.account_sheet else {
+            return;
+        };
+        if sheet.update_busy {
+            return;
+        }
+        let Some(item) = sheet.queue.get(sheet.index).cloned() else {
+            return;
+        };
+        sheet.update_busy = true;
+        self.outbox.push(Call::MachineUpdate {
+            machine: item.machine_id,
+        });
+    }
+
     /// 1s poll while a sign-in is live (v1 interval):
-    /// one question at a time; 10s of silence is lost.
-    /// Returns true while the sheet needs the poll clock.
+    /// one question at a time; 10s of silence is lost;
+    /// a handoff that never waits for a redirect falls
+    /// back to a code after 4s. True while ticking.
     pub fn tick_account_sheet(&mut self, now: f64) -> bool {
+        // Handoff stall (v1 HANDOFF_WAIT_MS).
+        let stalled = self.account_sheet.as_ref().is_some_and(|sheet| {
+            sheet.handoff
+                && sheet.authorizing.is_none()
+                && sheet.login.as_ref().is_some_and(|login| {
+                    login.phase == "waiting" && login.url.is_some() && !login.handoff
+                })
+        });
+        if stalled {
+            let since = self
+                .account_sheet
+                .as_mut()
+                .map(|sheet| *sheet.handoff_wait_since.get_or_insert(now));
+            if since.is_some_and(|since| now - since >= 4.0) {
+                self.account_sheet_use_code();
+                return true;
+            }
+        } else if let Some(sheet) = &mut self.account_sheet {
+            sheet.handoff_wait_since = None;
+        }
         let Some(sheet) = &mut self.account_sheet else {
             return false;
         };
         let live = sheet.login.as_ref().is_some_and(|login| login.is_live())
             && sheet.lost.is_none()
-            && sheet.done_title.is_none();
+            && sheet.done_title.is_none()
+            && !sheet.summary;
         if !live {
-            return sheet.starting || sheet.finish_busy;
+            return sheet.starting || sheet.finish_busy || sheet.borrow_busy;
         }
         if let Some(sent_at) = sheet.poll_sent_at {
             if now - sent_at >= 10.0 {
@@ -4784,7 +6330,11 @@ impl Features {
                 .as_ref()
                 .map(|login| login.id.clone())
                 .unwrap_or_default();
-            self.outbox.push(Call::LoginGet { id });
+            let machine = sheet.target_machine();
+            self.outbox.push(Call::LoginGet {
+                machine: machine.clone(),
+                id: id.clone(),
+            });
         }
         true
     }
@@ -5108,7 +6658,7 @@ impl Features {
                 self.migrate_error = Some(format!("Couldn't migrate the thread. {reason}"));
                 None
             }
-            (Call::AccountList, Ok(value)) => {
+            (Call::AccountList { machine }, Ok(value)) => {
                 // Finish values read the machine's accounts;
                 // a failure leaves them unknown, never faked.
                 let rows = value
@@ -5116,43 +6666,446 @@ impl Features {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                let accounts: Vec<LimitAccount> = rows
-                    .iter()
-                    .filter_map(|row| {
-                        Some(LimitAccount {
-                            key: opt_str(row, "key"),
-                            kind: row
-                                .pointer("/provider/kind")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)?,
-                            instance: row
-                                .pointer("/provider/instance")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            name: opt_str(row, "name").unwrap_or_default(),
-                            plan: row
-                                .pointer("/identity/plan")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            color: opt_str(row, "color"),
-                            email: row
-                                .pointer("/identity/email")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            is_default: row
-                                .get("is_default")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        })
-                    })
-                    .collect();
+                let accounts: Vec<LimitAccount> =
+                    rows.iter().filter_map(parse_limit_account).collect();
+                let mut borrow = None;
                 if let Some(sheet) = &mut self.account_sheet {
-                    sheet.accounts = accounts;
+                    for row in &mut sheet.machines {
+                        let row_target = if row.local {
+                            None
+                        } else {
+                            Some(row.id.clone())
+                        };
+                        if row_target == *machine {
+                            row.accounts.clone_from(&accounts);
+                        }
+                    }
+                    if sheet.target_machine() == *machine {
+                        sheet.accounts.clone_from(&accounts);
+                        if sheet.borrow_busy {
+                            borrow = Some(accounts.clone());
+                        }
+                    }
+                }
+                if let Some(accounts) = borrow {
+                    self.borrow_pick(&accounts);
                 }
                 None
             }
-            (Call::AccountList, Err(_)) => None,
-            (Call::LoginStart { .. }, Ok(value)) => {
+            (Call::AccountList { machine }, Err(reason)) => {
+                // A borrow that cannot read its machine
+                // fails named; finish values stay unknown.
+                let failed = self
+                    .account_sheet
+                    .as_ref()
+                    .is_some_and(|sheet| sheet.borrow_busy && sheet.target_machine() == *machine);
+                if failed {
+                    let label = self
+                        .account_sheet
+                        .as_ref()
+                        .and_then(|sheet| sheet.item().map(|item| item.machine))
+                        .unwrap_or_default();
+                    if let Some(sheet) = &mut self.account_sheet {
+                        sheet.borrow_busy = false;
+                        sheet.borrow_error = Some((
+                            "Unable to sign in".to_owned(),
+                            reason,
+                            format!("Sign in on {label} instead"),
+                        ));
+                    }
+                }
+                None
+            }
+            (Call::MachineInfo { machine }, Ok(value)) => {
+                let features: Vec<String> = value
+                    .get("features")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|row| row.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let scopes: Vec<String> = value
+                    .get("scopes")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|row| row.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut restart = false;
+                if let Some(sheet) = &mut self.account_sheet {
+                    for row in &mut sheet.machines {
+                        if row.id == *machine {
+                            row.features = features;
+                            row.scopes = scopes;
+                            row.state = "ready";
+                            break;
+                        }
+                    }
+                    if sheet.waiting_machine_info
+                        && sheet
+                            .queue
+                            .get(sheet.index)
+                            .is_some_and(|item| item.machine_id == *machine)
+                    {
+                        sheet.waiting_machine_info = false;
+                        restart = true;
+                    }
+                    // Current item may now know it must
+                    // update / can hand off; re-decide
+                    // only before its sign-in started.
+                    let item = sheet.item();
+                    let before_start = sheet.login.is_none()
+                        && !sheet.starting
+                        && !sheet.update_step
+                        && !sheet.summary
+                        && sheet.done_title.is_none();
+                    if before_start
+                        && item
+                            .as_ref()
+                            .is_some_and(|item| item.machine_id == *machine)
+                    {
+                        let needs = sheet.machine().is_some_and(|m| {
+                            m.state == "legacy"
+                                || (m.state == "ready"
+                                    && needs_accounts_update(&m.features, &m.scopes))
+                        });
+                        if needs && sheet.remote() {
+                            sheet.update_step = true;
+                        }
+                        if let Some(item) = item
+                            && sheet.remote()
+                            && !item.own_login
+                            && sheet.machine().is_some_and(|m| {
+                                can_handoff(&item.kind, &sheet.local_features, &m.features)
+                            })
+                        {
+                            sheet.handoff = true;
+                        }
+                    }
+                }
+                if restart {
+                    self.start_item();
+                }
+                None
+            }
+            (Call::MachineInfo { machine }, Err(_)) => {
+                let mut restart = false;
+                if let Some(sheet) = &mut self.account_sheet {
+                    for row in &mut sheet.machines {
+                        if row.id == *machine && row.state == "reading" {
+                            row.state = "unreachable";
+                        }
+                    }
+                    restart = sheet.waiting_machine_info
+                        && sheet
+                            .queue
+                            .get(sheet.index)
+                            .is_some_and(|item| item.machine_id == *machine);
+                    if restart {
+                        sheet.waiting_machine_info = false;
+                    }
+                }
+                if restart {
+                    self.start_item();
+                }
+                None
+            }
+            (Call::MachineProviders { machine }, Ok(value)) => {
+                let kinds: Vec<(String, bool)> = value
+                    .get("providers")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|row| {
+                                let kind = row.get("kind").and_then(Value::as_str)?;
+                                let available = row
+                                    .get("available")
+                                    .and_then(Value::as_bool)
+                                    .or_else(|| row.get("installed").and_then(Value::as_bool))
+                                    .unwrap_or(true);
+                                Some((kind.to_owned(), available))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(sheet) = &mut self.account_sheet {
+                    for row in &mut sheet.machines {
+                        if row.id == *machine {
+                            row.providers = Some(kinds);
+                            break;
+                        }
+                    }
+                }
+                None
+            }
+            (Call::MachineProviders { .. }, Err(_)) => None,
+            (Call::MachineUpdate { machine }, result) => {
+                let machine_name = self
+                    .account_sheet
+                    .as_ref()
+                    .and_then(|sheet| {
+                        sheet
+                            .machines
+                            .iter()
+                            .find(|row| row.id == *machine)
+                            .map(|row| row.name.clone())
+                    })
+                    .unwrap_or_else(|| machine.clone());
+                let line = match &result {
+                    Ok(value) => update_line(
+                        value.get("status").and_then(Value::as_str).unwrap_or(""),
+                        &machine_name,
+                    ),
+                    Err(_) => update_line("failed", &machine_name),
+                };
+                let mut note = None;
+                if let Some(sheet) = &mut self.account_sheet {
+                    let current = sheet
+                        .queue
+                        .get(sheet.index)
+                        .is_some_and(|item| item.machine_id == *machine);
+                    if sheet.update_step && current {
+                        sheet.update_busy = false;
+                        sheet.update_line = Some(line.clone());
+                    } else if let Some(row) = sheet.machines.iter().find(|row| row.id == *machine) {
+                        note = Some(crate::notify::Announce::plain(format!(
+                            "{}: {line}",
+                            row.name
+                        )));
+                    }
+                }
+                note
+            }
+            (Call::AccountCreate { .. }, Ok(value)) => {
+                let instance = value
+                    .get("instance")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        value
+                            .get("account")
+                            .and_then(|a| a.get("instance"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
+                let mut bind = None;
+                if let Some(sheet) = &mut self.account_sheet
+                    && let Some(item) = sheet.item()
+                    && let Some(instance) = instance
+                {
+                    sheet.borrow_instance = Some(instance.clone());
+                    sheet.borrow_created = true;
+                    let slot = Self::borrow_slot(&item);
+                    if !self
+                        .unfinished_borrows
+                        .iter()
+                        .any(|(s, i)| s == &slot && i == &instance)
+                    {
+                        self.unfinished_borrows.push((slot, instance.clone()));
+                    }
+                    bind = Some((item, instance));
+                }
+                if let Some((item, instance)) = bind {
+                    let lender_account = item
+                        .lender
+                        .as_ref()
+                        .map(|(_, account)| account.clone())
+                        .unwrap_or_default();
+                    let machine = self
+                        .account_sheet
+                        .as_ref()
+                        .and_then(|sheet| sheet.target_machine());
+                    self.outbox.push(Call::BrokerBind {
+                        machine,
+                        kind: item.kind.clone(),
+                        instance,
+                        broker_account: Some(lender_account),
+                    });
+                }
+                None
+            }
+            (Call::AccountCreate { .. }, Err(reason)) => {
+                let label = self
+                    .account_sheet
+                    .as_ref()
+                    .and_then(|sheet| sheet.item().map(|item| item.machine))
+                    .unwrap_or_default();
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.borrow_busy = false;
+                    sheet.borrow_error = Some((
+                        "Unable to sign in".to_owned(),
+                        reason,
+                        format!("Sign in on {label} instead"),
+                    ));
+                }
+                None
+            }
+            (Call::AccountRemove { instance, .. }, Ok(_)) => {
+                self.unfinished_borrows.retain(|(_, held)| held != instance);
+                None
+            }
+            (Call::AccountRemove { .. }, Err(_)) => None,
+            (Call::BrokerBind { broker_account, .. }, Ok(value)) => {
+                let bound = value
+                    .get("broker_account")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let pending = self
+                    .account_sheet
+                    .as_ref()
+                    .is_some_and(|sheet| sheet.pending_start);
+                if pending && broker_account.is_none() {
+                    if let Some(sheet) = &mut self.account_sheet {
+                        sheet.pending_start = false;
+                        sheet.starting = false;
+                    }
+                    self.start_login_now(None);
+                    return None;
+                }
+                let borrowing = self
+                    .account_sheet
+                    .as_ref()
+                    .and_then(|sheet| sheet.item())
+                    .is_some_and(|item| item.method == "borrow");
+                if borrowing {
+                    if bound == *broker_account {
+                        let item = self.account_sheet.as_ref().and_then(|sheet| sheet.item());
+                        if let Some(item) = item {
+                            let slot = Self::borrow_slot(&item);
+                            self.unfinished_borrows.retain(|(s, _)| s != &slot);
+                        }
+                        if let Some(sheet) = &mut self.account_sheet {
+                            sheet.borrow_busy = false;
+                            sheet.borrow_created = false;
+                        }
+                        self.advance_item("borrowed", (None, None, None));
+                    } else {
+                        let label = self
+                            .account_sheet
+                            .as_ref()
+                            .and_then(|sheet| sheet.item().map(|item| item.machine))
+                            .unwrap_or_default();
+                        if let Some(sheet) = &mut self.account_sheet {
+                            sheet.borrow_busy = false;
+                            sheet.borrow_error = Some((
+                                "Unable to sign in".to_owned(),
+                                "The sign-in could not be borrowed.".to_owned(),
+                                format!("Sign in on {label} instead"),
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+            (Call::BrokerBind { broker_account, .. }, Err(reason)) => {
+                let pending = self
+                    .account_sheet
+                    .as_ref()
+                    .is_some_and(|sheet| sheet.pending_start);
+                if pending && broker_account.is_none() {
+                    // Refused: it is still borrowing; the
+                    // sheet names it and offers Try again.
+                    if let Some(sheet) = &mut self.account_sheet {
+                        sheet.pending_start = false;
+                        sheet.starting = false;
+                        sheet.unbind_error = Some(reason);
+                    }
+                    return None;
+                }
+                let item = self.account_sheet.as_ref().and_then(|sheet| sheet.item());
+                if let Some(item) = item.filter(|item| item.method == "borrow") {
+                    self.discard_borrow(&item);
+                    let problem = parse_problem(&reason);
+                    if let Some(sheet) = &mut self.account_sheet {
+                        sheet.borrow_busy = false;
+                        sheet.borrow_error = Some((
+                            problem.0,
+                            problem.1,
+                            problem
+                                .2
+                                .unwrap_or_else(|| format!("Sign in on {} instead", item.machine)),
+                        ));
+                    }
+                }
+                None
+            }
+            (Call::Handoff { login_id, .. }, Ok(value)) => {
+                let url = value.get("url").and_then(Value::as_str).map(str::to_owned);
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.handoff_asking = false;
+                    sheet.authorizing = Some(login_id.clone());
+                    sheet.handed_off_id = Some(login_id.clone());
+                }
+                if let Some(url) = url {
+                    self.open_url_pending = Some(url);
+                }
+                None
+            }
+            (Call::Handoff { .. }, Err(_)) => {
+                // The catch failed; a code still works.
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.handoff_asking = false;
+                }
+                self.account_sheet_use_code();
+                None
+            }
+            (Call::HandoffCancel { .. }, _) => None,
+            (Call::LegacySignIn { .. }, Ok(value)) => {
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.starting = false;
+                    sheet.failure = None;
+                }
+                match crate::terminal::parse_info(&value) {
+                    Some(info) => {
+                        if let Some(sheet) = &mut self.account_sheet {
+                            sheet.legacy_terminal_id = Some(info.id.clone());
+                        }
+                        self.adopt_login_terminal(info);
+                    }
+                    None => {
+                        if let Some(sheet) = &mut self.account_sheet {
+                            sheet.failure = Some(
+                                "The daemon answered the sign-in in a shape this build cannot read."
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+                None
+            }
+            (Call::LegacySignIn { .. }, Err(reason)) => {
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.starting = false;
+                    sheet.failure = Some(reason);
+                }
+                None
+            }
+            (Call::SharedDefaults, Ok(value)) => {
+                let defaults: Vec<(String, String)> = value
+                    .get("settings")
+                    .and_then(|s| s.get("accounts_shared"))
+                    .and_then(|s| s.get("defaults"))
+                    .and_then(Value::as_object)
+                    .map(|map| {
+                        map.iter()
+                            .filter_map(|(kind, email)| {
+                                email.as_str().map(|email| (kind.clone(), email.to_owned()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(sheet) = &mut self.account_sheet {
+                    sheet.shared_defaults = defaults;
+                    sheet.shared_known = true;
+                }
+                None
+            }
+            (Call::SharedDefaults, Err(_)) => None,
+            (Call::LoginStart { params, .. }, Ok(value)) => {
                 if let Some(sheet) = &mut self.account_sheet {
                     sheet.starting = false;
                     sheet.lost = None;
@@ -5168,16 +7121,39 @@ impl Features {
                         }
                     }
                 }
+                let _ = params;
                 None
             }
-            (Call::LoginStart { .. }, Err(reason)) => {
+            (Call::LoginStart { params, .. }, Err(reason)) => {
+                // Older daemon with no login records: a
+                // re-sign-in falls back to its terminal.
+                let legacy = reason.contains("unknown method")
+                    || reason.contains("not implemented")
+                    || reason.contains("method not found");
+                let item = self.account_sheet.as_ref().and_then(|sheet| sheet.item());
+                if legacy && let Some(item) = item.filter(|item| item.instance.is_some()) {
+                    if let Some(sheet) = &mut self.account_sheet {
+                        sheet.legacy = true;
+                    }
+                    let machine = self
+                        .account_sheet
+                        .as_ref()
+                        .and_then(|sheet| sheet.target_machine());
+                    self.outbox.push(Call::LegacySignIn {
+                        machine,
+                        kind: item.kind.clone(),
+                        instance: item.instance.clone().unwrap_or_default(),
+                    });
+                    let _ = params;
+                    return None;
+                }
                 if let Some(sheet) = &mut self.account_sheet {
                     sheet.starting = false;
                     sheet.failure = Some(reason);
                 }
                 None
             }
-            (Call::LoginGet { id }, Ok(value)) => {
+            (Call::LoginGet { id, .. }, Ok(value)) => {
                 let pickup = self
                     .account_sheet
                     .as_ref()
@@ -5189,7 +7165,6 @@ impl Features {
                 match parse_login(&value) {
                     Some(login) if &login.id == id => {
                         if pickup && !login.is_live() && login.phase != "signed_in" {
-                            // It ended while lost: start over.
                             let mode = self
                                 .account_sheet
                                 .as_ref()
@@ -5208,13 +7183,11 @@ impl Features {
                 }
                 None
             }
-            (Call::LoginGet { .. }, Err(reason)) => {
-                // Answered error = the machine no longer
-                // knows it (ended); transport loss counts
-                // as silence toward the 10s offline line.
+            (Call::LoginGet { machine, .. }, Err(reason)) => {
                 let answered = !reason.starts_with("connection lost")
                     && !reason.starts_with("Not connected")
-                    && !reason.contains("daemon client stopped");
+                    && !reason.contains("daemon client stopped")
+                    && !reason.contains("could not reach");
                 let mut restart = false;
                 if let Some(sheet) = &mut self.account_sheet {
                     let pickup = sheet.retry_pickup;
@@ -5229,6 +7202,7 @@ impl Features {
                         sheet.silent_since = Some(sheet.poll_due);
                     }
                 }
+                let _ = machine;
                 if restart {
                     let mode = self
                         .account_sheet
@@ -5250,12 +7224,11 @@ impl Features {
                 }
                 None
             }
-            (Call::LoginInput { id, .. }, Err(reason)) => {
-                // Only the sign-in itself says a code is
-                // wrong; a failed call keeps the code.
+            (Call::LoginInput { id, machine, .. }, Err(reason)) => {
                 let answered = !reason.starts_with("connection lost")
                     && !reason.starts_with("Not connected")
-                    && !reason.contains("daemon client stopped");
+                    && !reason.contains("daemon client stopped")
+                    && !reason.contains("could not reach");
                 if let Some(sheet) = &mut self.account_sheet {
                     if answered {
                         sheet.submitted = None;
@@ -5265,15 +7238,15 @@ impl Features {
                     sheet.code_state = "unsent";
                 }
                 if answered {
-                    // See whether the sign-in is still there.
-                    self.outbox.push(Call::LoginGet { id: id.clone() });
+                    self.outbox.push(Call::LoginGet {
+                        machine: machine.clone(),
+                        id: id.clone(),
+                    });
                 }
                 None
             }
             (Call::LoginCancel { .. }, _) => None,
             (Call::LoginFinish { .. }, Ok(value)) => {
-                // Saved: summary from the login we held,
-                // limits re-read (also when sheet closed).
                 let login = self
                     .account_sheet
                     .as_ref()
@@ -6018,7 +7991,11 @@ mod tests {
     fn account_sheet_pick_start_browser_finish() {
         let mut f = Features::default();
         f.open_account_sheet(None, None, false, None);
-        assert!(matches!(f.outbox.last(), Some(Call::AccountList)));
+        assert!(
+            f.outbox
+                .iter()
+                .any(|c| matches!(c, Call::AccountList { .. }))
+        );
         if let Some(sheet) = &mut f.account_sheet {
             sheet.kind = Some("claude-code".into());
             sheet.accounts = vec![LimitAccount {
@@ -6030,6 +8007,11 @@ mod tests {
                 color: Some("blue".into()),
                 email: None,
                 is_default: true,
+                status: "signed_in".into(),
+                managed: true,
+                broker_account: None,
+                broker_state: None,
+                projects: 0,
             }];
         }
         f.account_name = TextEdit::new("Home");
@@ -6062,7 +8044,7 @@ mod tests {
         // typed name + next free colour, not default.
         f.open_url_pending = None;
         assert!(f.tick_account_sheet(10.0));
-        assert!(matches!(f.outbox.last(), Some(Call::LoginGet { id }) if id == "l1"));
+        assert!(matches!(f.outbox.last(), Some(Call::LoginGet { id, .. }) if id == "l1"));
         f.account_login_changed(&json!({
             "id": "l1", "kind": "claude-code", "mode": "browser",
             "phase": "signed_in", "identity": { "email": "a@example.com" },
@@ -6113,7 +8095,7 @@ mod tests {
         assert!(
             f.outbox
                 .iter()
-                .any(|c| matches!(c, Call::LoginCancel { id } if id == "l2"))
+                .any(|c| matches!(c, Call::LoginCancel { id, .. } if id == "l2"))
         );
         let start = f.outbox.pop().expect("paste start");
         assert_eq!(start.rpc().1["mode"], "paste");
@@ -6207,7 +8189,7 @@ mod tests {
             &NotifyPrefs::default(),
         );
         f.close_account_sheet();
-        assert!(matches!(f.outbox.last(), Some(Call::LoginCancel { id }) if id == "l5"));
+        assert!(matches!(f.outbox.last(), Some(Call::LoginCancel { id, .. }) if id == "l5"));
         // Canceled by nobody = failure words, not idle.
         let mut f = Features::default();
         f.open_account_sheet(Some("cursor".into()), None, false, None);
@@ -6236,5 +8218,503 @@ mod tests {
         assert!(!accept_login_update(Some(&signed), &waiting));
         assert_eq!(login_step(Some(&signed)), Some("success"));
         assert_eq!(login_step(None), Some("pick"));
+    }
+
+    fn sheet_machine(id: &str, name: &str, local: bool) -> SheetMachine {
+        SheetMachine {
+            id: id.into(),
+            name: name.into(),
+            local,
+            online: true,
+            paused: false,
+            state: "ready",
+            features: vec![
+                ACCOUNTS_WRITE_FEATURE.into(),
+                LOGIN_HANDOFF_FEATURE.into(),
+                ANTIGRAVITY_ACCOUNTS_FEATURE.into(),
+            ],
+            scopes: Vec::new(),
+            providers: Some(vec![
+                ("claude-code".into(), true),
+                ("codex".into(), true),
+                ("cursor".into(), true),
+                ("antigravity".into(), true),
+            ]),
+            accounts: Vec::new(),
+        }
+    }
+
+    fn sign_in_item(machine: &SheetMachine, kind: &str) -> SignInItem {
+        SignInItem {
+            id: format!("{}:{kind}:new", machine.id),
+            machine_id: machine.id.clone(),
+            machine: machine.name.clone(),
+            kind: kind.into(),
+            method: "sign_in",
+            instance: None,
+            own_login: false,
+            named: false,
+            name: None,
+            email: None,
+            color: None,
+            lender: None,
+            directory: None,
+        }
+    }
+
+    #[test]
+    fn multi_machine_plan_blockers_modes() {
+        let here = sheet_machine("m-here", "Here", true);
+        let mut there = sheet_machine("m-there", "There", false);
+        let plan = plan_add(
+            "antigravity",
+            "Work",
+            &[here.clone(), there.clone()],
+            Some("~/.agy-work".into()),
+        );
+        assert_eq!(plan.len(), 2);
+        assert!(plan.iter().all(|item| item.named && item.name.is_none()));
+        assert!(
+            plan.iter().all(|item| item.directory.is_none()),
+            "folder only rides a single-machine add"
+        );
+        let single = plan_add("codex", " Work ", &[here.clone()], Some("~/x".into()));
+        assert_eq!(single[0].name.as_deref(), Some("Work"));
+        assert_eq!(single[0].directory.as_deref(), Some("~/x"));
+
+        assert_eq!(machine_blocker(&here, Some("codex")), None);
+        there.online = false;
+        assert_eq!(machine_blocker(&there, Some("codex")), Some("Offline"));
+        there.online = true;
+        there.features.clear();
+        assert_eq!(
+            machine_blocker(&there, Some("codex")),
+            Some("Update needed")
+        );
+        there.features = vec![ACCOUNTS_WRITE_FEATURE.into()];
+        there.providers = Some(vec![("codex".into(), false)]);
+        assert_eq!(
+            machine_blocker(&there, Some("codex")),
+            Some("Not installed")
+        );
+        assert!(needs_accounts_update(&[], &[]));
+        assert!(!needs_accounts_update(&[], &["access_write".into()]));
+        assert!(update_line("waiting", "There").contains("updates when"));
+        assert!(update_line("current", "There").contains("no newer version"));
+        assert!(update_line("unsupported", "There").contains("on There itself"));
+        assert!(update_line("failed", "There").contains("update Koko on it"));
+        assert!(update_line("", "There").starts_with("Updating Koko on There"));
+
+        let mut item = sign_in_item(&there, "claude-code");
+        assert_eq!(login_mode_for(&item, false, false), "browser");
+        assert_eq!(login_mode_for(&item, true, false), "paste");
+        assert_eq!(login_mode_for(&item, true, true), "browser");
+        item.kind = "codex".into();
+        assert_eq!(login_mode_for(&item, true, false), "device_code");
+        assert_eq!(fallback_mode_for("codex"), "device_code");
+        assert_eq!(fallback_mode_for("claude-code"), "paste");
+        item.kind = "antigravity".into();
+        assert_eq!(login_mode_for(&item, false, false), "paste");
+        item.own_login = true;
+        assert_eq!(login_mode_for(&item, true, true), "terminal");
+        assert!(can_handoff(
+            "codex",
+            &[LOGIN_HANDOFF_FEATURE.into()],
+            &[LOGIN_HANDOFF_FEATURE.into()]
+        ));
+        assert!(!can_handoff(
+            "cursor",
+            &[LOGIN_HANDOFF_FEATURE.into()],
+            &[LOGIN_HANDOFF_FEATURE.into()]
+        ));
+
+        let lendable = vec![(
+            "codex".to_owned(),
+            "broker-1".to_owned(),
+            Some("A@Example.com".to_owned()),
+        )];
+        assert_eq!(
+            lender_for(
+                "codex",
+                Some("a@example.com"),
+                Some(("m-lender", "Laptop", true, &lendable)),
+                "m-there",
+            ),
+            Some(("Laptop".into(), "broker-1".into()))
+        );
+        assert_eq!(
+            lender_for(
+                "claude-code",
+                Some("a@example.com"),
+                Some(("m-lender", "Laptop", true, &lendable)),
+                "m-there",
+            ),
+            None,
+            "Claude never lends"
+        );
+    }
+
+    #[test]
+    fn multi_machine_queue_handoff_summary() {
+        let mut f = Features::default();
+        f.local_features = vec![LOGIN_HANDOFF_FEATURE.into()];
+        f.account_machines = vec![
+            sheet_machine("m-here", "Here", true),
+            sheet_machine("m-there", "There", false),
+        ];
+        f.open_account_sheet(None, None, false, None);
+        // Remote reads ride the relay at open.
+        assert!(f.outbox.iter().any(|c| matches!(
+            c,
+            Call::MachineInfo { machine } if machine == "m-there"
+        )));
+        assert!(f.outbox.iter().any(|c| matches!(
+            c,
+            Call::AccountList { machine: Some(machine) } if machine == "m-there"
+        )));
+        if let Some(sheet) = &mut f.account_sheet {
+            sheet.kind = Some("codex".into());
+        }
+        f.outbox.clear();
+        f.account_sheet_go();
+        assert_eq!(
+            f.account_sheet.as_ref().expect("sheet").queue.len(),
+            2,
+            "one sign-in per ticked machine"
+        );
+        let start = f.outbox.pop().expect("local start");
+        assert_eq!(start.machine(), None);
+        assert_eq!(start.rpc().1["mode"], "browser");
+        f.apply(
+            &start,
+            Ok(json!({ "id": "l1", "kind": "codex", "mode": "browser",
+                       "phase": "waiting", "url": "https://auth.example.com",
+                       "expires_at": "2026-12-24T00:00:00Z" })),
+            &NotifyPrefs::default(),
+        );
+        f.open_url_pending = None;
+        f.account_login_changed(&json!({
+            "id": "l1", "kind": "codex", "mode": "browser",
+            "phase": "signed_in", "identity": { "email": "a@example.com" },
+            "suggested_color": "blue",
+            "expires_at": "2026-12-24T00:00:00Z" }));
+        let finish = f.outbox.pop().expect("local finish");
+        assert_eq!(finish.machine(), None);
+        f.apply(
+            &finish,
+            Ok(json!({ "kind": "codex", "instance": "a" })),
+            &NotifyPrefs::default(),
+        );
+        // Advanced to There: handoff browser start there,
+        // settled email/name/colour carried.
+        let start = f.outbox.pop().expect("remote start");
+        assert_eq!(start.machine(), Some("m-there"));
+        assert_eq!(start.rpc().1["mode"], "browser");
+        let sheet = f.account_sheet.as_ref().expect("sheet");
+        assert_eq!(sheet.index, 1);
+        assert_eq!(sheet.settled_email.as_deref(), Some("a@example.com"));
+        assert_eq!(
+            sheet.item().expect("item").email.as_deref(),
+            Some("a@example.com")
+        );
+        f.apply(
+            &start,
+            Ok(json!({ "id": "l2", "kind": "codex", "mode": "browser",
+                       "phase": "waiting", "url": "https://auth.example.com",
+                       "handoff": { "port": 43123, "path": "/callback" },
+                       "expires_at": "2026-12-24T00:00:00Z" })),
+            &NotifyPrefs::default(),
+        );
+        assert!(
+            f.open_url_pending.is_none(),
+            "handoff page opens only on Authorize"
+        );
+        f.account_sheet_authorize();
+        let handoff = f.outbox.pop().expect("handoff ask");
+        assert_eq!(handoff.machine(), None, "catch runs on this computer");
+        let (method, params) = handoff.rpc();
+        assert_eq!(method, "providers.accounts.login.handoff");
+        assert_eq!(params["machine_id"], "m-there");
+        assert_eq!(params["login_id"], "l2");
+        f.apply(
+            &handoff,
+            Ok(json!({ "url": "https://auth.example.com/handoff",
+                       "expires_at": "2026-12-24T00:00:00Z" })),
+            &NotifyPrefs::default(),
+        );
+        assert_eq!(
+            f.open_url_pending.as_deref(),
+            Some("https://auth.example.com/handoff")
+        );
+        f.account_login_changed(&json!({
+            "id": "l2", "kind": "codex", "mode": "browser",
+            "phase": "signed_in", "identity": { "email": "a@example.com" },
+            "expires_at": "2026-12-24T00:00:00Z" }));
+        let finish = f.outbox.pop().expect("remote finish");
+        assert_eq!(finish.machine(), Some("m-there"));
+        f.apply(
+            &finish,
+            Ok(json!({ "kind": "codex", "instance": "a" })),
+            &NotifyPrefs::default(),
+        );
+        let sheet = f.account_sheet.as_ref().expect("summary sheet");
+        assert!(sheet.summary);
+        assert_eq!(sheet.results, [Some("signed_in"), Some("signed_in")]);
+        // Handoff released on advance.
+        assert!(f.outbox.iter().any(|c| matches!(
+            c,
+            Call::HandoffCancel { login_id } if login_id == "l2"
+        )));
+    }
+
+    #[test]
+    fn handoff_stall_falls_back_to_code() {
+        let mut f = Features::default();
+        f.local_features = vec![LOGIN_HANDOFF_FEATURE.into()];
+        let here = sheet_machine("m-here", "Here", true);
+        let there = sheet_machine("m-there", "There", false);
+        f.account_machines = vec![here, there.clone()];
+        f.open_account_queue(vec![sign_in_item(&there, "claude-code")]);
+        let start = f.outbox.pop().expect("remote start");
+        assert_eq!(start.rpc().1["mode"], "browser");
+        f.apply(
+            &start,
+            Ok(
+                json!({ "id": "l1", "kind": "claude-code", "mode": "browser",
+                       "phase": "waiting", "url": "https://claude.com/auth",
+                       "expires_at": "2026-12-24T00:00:00Z" }),
+            ),
+            &NotifyPrefs::default(),
+        );
+        assert!(f.tick_account_sheet(100.0));
+        assert!(f.tick_account_sheet(103.0));
+        assert!(
+            !f.outbox
+                .iter()
+                .any(|c| matches!(c, Call::LoginStart { .. })),
+            "no fallback before 4s"
+        );
+        assert!(f.tick_account_sheet(104.5));
+        let restart = f.outbox.pop().expect("code restart");
+        assert_eq!(restart.rpc().1["mode"], "paste");
+        assert_eq!(restart.machine(), Some("m-there"));
+    }
+
+    #[test]
+    fn update_step_and_skip_all_closes() {
+        let mut f = Features::default();
+        let here = sheet_machine("m-here", "Here", true);
+        let mut old = sheet_machine("m-old", "Old", false);
+        old.features.clear();
+        f.account_machines = vec![here.clone(), old.clone()];
+        f.open_account_queue(vec![
+            sign_in_item(&old, "codex"),
+            sign_in_item(&here, "codex"),
+        ]);
+        let sheet = f.account_sheet.as_ref().expect("sheet");
+        assert!(sheet.update_step, "old daemon updates first");
+        assert!(sheet.login.is_none());
+        f.outbox.clear();
+        f.account_sheet_update();
+        let update = f.outbox.pop().expect("update ask");
+        assert_eq!(update.machine(), Some("m-old"));
+        assert_eq!(update.rpc().0, "daemon_update.run");
+        f.apply(
+            &update,
+            Ok(json!({ "status": "waiting" })),
+            &NotifyPrefs::default(),
+        );
+        assert!(
+            f.account_sheet
+                .as_ref()
+                .expect("sheet")
+                .update_line
+                .as_deref()
+                .is_some_and(|line| line.contains("updates when"))
+        );
+        f.account_sheet_skip();
+        assert_eq!(f.account_sheet.as_ref().expect("sheet").index, 1);
+        f.account_sheet_skip();
+        assert!(f.account_sheet.is_none(), "all skipped closes, no summary");
+    }
+
+    #[test]
+    fn borrow_create_bind_failure_and_sign_in_instead() {
+        let mut f = Features::default();
+        let here = sheet_machine("m-here", "Here", true);
+        let there = sheet_machine("m-there", "There", false);
+        f.account_machines = vec![here, there.clone()];
+        let mut item = sign_in_item(&there, "codex");
+        item.method = "borrow";
+        item.name = Some("Work".into());
+        item.email = Some("a@example.com".into());
+        item.lender = Some(("Laptop".into(), "broker-1".into()));
+        f.open_account_queue(vec![item]);
+        // Fresh account list on There first.
+        let list = f
+            .outbox
+            .iter()
+            .find(|c| matches!(c, Call::AccountList { machine: Some(m) } if m == "m-there"))
+            .cloned()
+            .expect("remote account list");
+        f.outbox.clear();
+        f.apply(
+            &list,
+            Ok(json!({ "accounts": [] })),
+            &NotifyPrefs::default(),
+        );
+        let create = f.outbox.pop().expect("create queued");
+        assert_eq!(create.machine(), Some("m-there"));
+        assert_eq!(create.rpc().0, "providers.accounts.create");
+        assert_eq!(create.rpc().1["name"], "Work");
+        f.apply(
+            &create,
+            Ok(json!({ "instance": "work-1" })),
+            &NotifyPrefs::default(),
+        );
+        let bind = f.outbox.pop().expect("bind queued");
+        let (method, params) = bind.rpc();
+        assert_eq!(method, "login.broker.bind");
+        assert_eq!(params["instance"], "work-1");
+        assert_eq!(params["broker_account"], "broker-1");
+        f.apply(
+            &bind,
+            Err(
+                json!({ "title": "Can't borrow", "body": "Laptop is offline.",
+                        "action_label": "Sign in on There instead" })
+                .to_string(),
+            ),
+            &NotifyPrefs::default(),
+        );
+        let sheet = f.account_sheet.as_ref().expect("sheet");
+        assert_eq!(
+            sheet
+                .borrow_error
+                .as_ref()
+                .map(|(title, _, _)| title.as_str()),
+            Some("Can't borrow")
+        );
+        // Created account discarded, remembered unfinished.
+        assert!(f.outbox.iter().any(|c| matches!(
+            c,
+            Call::AccountRemove { instance, .. } if instance == "work-1"
+        )));
+        assert_eq!(f.unfinished_borrows.len(), 1);
+        f.account_sheet_sign_in_instead();
+        let start = f.outbox.pop().expect("sign-in start");
+        assert_eq!(start.machine(), Some("m-there"));
+        assert_eq!(start.rpc().1["mode"], "device_code", "remote Codex code");
+    }
+
+    #[test]
+    fn borrow_named_instance_binds_and_advances() {
+        let mut f = Features::default();
+        let here = sheet_machine("m-here", "Here", true);
+        let there = sheet_machine("m-there", "There", false);
+        f.account_machines = vec![here, there.clone()];
+        let mut item = sign_in_item(&there, "codex");
+        item.method = "borrow";
+        item.instance = Some("work".into());
+        item.email = Some("a@example.com".into());
+        item.lender = Some(("Laptop".into(), "broker-1".into()));
+        f.open_account_queue(vec![item]);
+        let bind = f.outbox.pop().expect("direct bind");
+        assert_eq!(bind.rpc().1["instance"], "work");
+        f.apply(
+            &bind,
+            Ok(json!({ "broker_account": "broker-1" })),
+            &NotifyPrefs::default(),
+        );
+        let sheet = f.account_sheet.as_ref().expect("summary");
+        assert!(sheet.summary);
+        assert_eq!(sheet.results, [Some("borrowed")]);
+    }
+
+    #[test]
+    fn embedded_login_terminal_and_legacy_exit() {
+        // Terminal-mode login embeds its PTY in the sheet.
+        let mut f = Features::default();
+        f.open_account_sheet(Some("antigravity".into()), None, true, None);
+        let start = f.outbox.pop().expect("own start");
+        assert_eq!(start.rpc().1["mode"], "terminal");
+        f.apply(
+            &start,
+            Ok(
+                json!({ "id": "l1", "kind": "antigravity", "mode": "terminal",
+                       "phase": "waiting",
+                       "terminal": { "id": "t1", "cols": 80, "rows": 24,
+                                     "alive": true },
+                       "expires_at": "2026-12-24T00:00:00Z" }),
+            ),
+            &NotifyPrefs::default(),
+        );
+        assert!(f.login_term.is_some(), "PTY embedded");
+        assert!(f.login_term_outbox.iter().any(|(_, out)| matches!(
+            out,
+            crate::terminal::Out::Subscribe { terminal_id } if terminal_id == "t1"
+        )));
+        assert!(f.login_term_outbox.iter().any(|(_, out)| matches!(
+            out,
+            crate::terminal::Out::Resize {
+                cols: 53,
+                rows: 12,
+                ..
+            }
+        )));
+        f.login_term_outbox.clear();
+        assert!(f.apply_login_terminal(&crate::terminal::In::Output {
+            terminal_id: "t1".into(),
+            bytes: b"hello\r\n".to_vec(),
+        }));
+        assert!(
+            !f.apply_login_terminal(&crate::terminal::In::Output {
+                terminal_id: "other".into(),
+                bytes: b"x".to_vec(),
+            }),
+            "dock terminal output is not the sheet's"
+        );
+        let key = rune::KeyEvent {
+            key: rune::Key::Text("a".into()),
+            mods: rune::Mods::default(),
+        };
+        assert!(f.login_term_key(&key));
+        assert!(f.login_term_paste("code-123"));
+        assert_eq!(f.login_term_outbox.len(), 2);
+
+        // Legacy daemon: login.start unknown, re-sign-in
+        // falls back to providers.accounts.sign_in and
+        // its terminal exit settles the item.
+        let mut f = Features::default();
+        f.open_account_sheet(Some("codex".into()), Some("work".into()), false, None);
+        let start = f.outbox.pop().expect("start");
+        f.outbox.clear();
+        f.apply(
+            &start,
+            Err("unknown method providers.accounts.login.start".into()),
+            &NotifyPrefs::default(),
+        );
+        let legacy = f.outbox.pop().expect("legacy sign-in");
+        assert_eq!(legacy.rpc().0, "providers.accounts.sign_in");
+        assert_eq!(legacy.rpc().1["instance"], "work");
+        f.apply(
+            &legacy,
+            Ok(json!({ "id": "t9", "cols": 80, "rows": 24, "alive": true })),
+            &NotifyPrefs::default(),
+        );
+        assert_eq!(
+            f.account_sheet
+                .as_ref()
+                .expect("sheet")
+                .legacy_terminal_id
+                .as_deref(),
+            Some("t9")
+        );
+        assert!(f.apply_login_terminal(&crate::terminal::In::Exited {
+            terminal_id: "t9".into(),
+            exit_code: Some(0),
+        }));
+        let sheet = f.account_sheet.as_ref().expect("summary");
+        assert!(sheet.summary);
+        assert_eq!(sheet.results, [Some("signed_in")]);
     }
 }

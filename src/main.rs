@@ -63,7 +63,7 @@ mod transcript;
 
 use rune::{
     App, AppSpec, ClipboardContent, Color, Cx, El, FontSmoothing, Icon, Key, KeyEvent, ScrollSpec,
-    TextEdit, TextStyle, Tx, auto_grow, col, el, icon, row, text, text_input,
+    Span, TextEdit, TextStyle, Tx, auto_grow, col, el, icon, rich, row, text, text_input,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1904,6 +1904,7 @@ impl State {
                 scopes,
             } => {
                 self.hostname = hostname;
+                self.features.local_features.clone_from(&features);
                 self.settings.acp_supported = Some(features.iter().any(|f| f == "acp.agents.v1"));
                 self.features.queue_pause_supported =
                     features.iter().any(|f| f == "queue.pause.v1");
@@ -2139,7 +2140,9 @@ impl State {
                 rest::stage_term_ask(self, page.ok());
             }
             daemon::Event::Terminal(incoming) => {
-                if let Some(line) = self.rest.term.apply(incoming)
+                if self.features.apply_login_terminal(&incoming) {
+                    // Embedded login terminal consumed it.
+                } else if let Some(line) = self.rest.term.apply(incoming)
                     && self.rest.term_input.text.is_empty()
                 {
                     self.rest.term_input = TextEdit::new(&line);
@@ -6524,12 +6527,148 @@ fn quota_edit(at: usize) -> fn(&mut State) -> &mut TextEdit {
     }
 }
 
-/// Account sheet (v1 `dialogs/Account.tsx` at 49fe014,
-/// single machine): 448 dialog, pick agent + name, then
-/// browser / paste / device / terminal sign-in steps,
-/// duplicate + someone-else + error + success. Footer
-/// Cancel left of the primary; close X cancels a running
-/// sign-in (features::close_account_sheet).
+/// Embedded login terminal (v1 `TerminalScreen`
+/// 382x256 in the sheet): styled PTY rows + cursor,
+/// click/autofocus keys and paste go to the program.
+/// Root chords yield while it holds focus.
+fn account_terminal_el(s: &State, t: Tokens) -> El {
+    let mono = font(12.0, 400.0).mono().lh(21.0).tracking(-0.22);
+    let mut screen = col()
+        .key("account-terminal")
+        .role("textbox")
+        .label("Sign-in terminal")
+        .focusable(true)
+        .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            // Paste chord (v1 terminal paste): macOS
+            // logo+V, Ctrl+Shift+V elsewhere; plain
+            // Ctrl+V stays the program's.
+            let paste = if cfg!(target_os = "macos") {
+                ev.mods.logo && ev.is_command('v')
+            } else {
+                ev.mods.ctrl && ev.mods.shift && ev.is_command('v')
+            };
+            if paste {
+                tx.read_clipboard(|s: &mut State, content, _| {
+                    s.features.login_term_paste(content.text());
+                });
+                return true;
+            }
+            s.features.login_term_key(ev)
+        })
+        .on_focus_within_change(|s: &mut State, within, _tx: &mut Tx| {
+            s.features.login_term_focused = within;
+        })
+        .h(256.0)
+        .radius(8.0)
+        .border(1.0, t.wash(0.10))
+        .fill(t.wash(0.03))
+        .pl(12.0)
+        .pr(8.0)
+        .pt(2.0)
+        .clip_rounded(8.0);
+    let Some(session) = &s.features.login_term else {
+        return screen
+            .child(label("Starting terminal\u{2026}", 12.0, 400.0, t.dim(0.55)).font(mono));
+    };
+    let rows = session.paint_rows();
+    let start = rows.len().saturating_sub(12);
+    let cursor = session.cursor_paint();
+    for (offset, paint_row) in rows[start..].iter().enumerate() {
+        let i = start + offset;
+        let mut text = String::new();
+        let mut spans: Vec<Span> = Vec::new();
+        let mut strikes: Vec<(usize, usize)> = Vec::new();
+        for run in &paint_row.runs {
+            let span_start = text.len();
+            text.push_str(&run.text);
+            let span_end = text.len();
+            let pen = &run.pen;
+            if *pen == terminal::Pen::default() {
+                continue;
+            }
+            let rgb = |color: terminal::TermColor| {
+                let (r, g, b) = session.resolve_color(color);
+                Color::srgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
+            };
+            let mut span = Span::new(span_start, span_end);
+            let fg = if pen.hidden {
+                Some(Color::TRANSPARENT)
+            } else if pen.inverse {
+                Some(pen.bg.map_or(t.content, rgb))
+            } else {
+                pen.fg.map(rgb)
+            };
+            if let Some(color) = fg {
+                span = span.color(if pen.dim { color.alpha(0.55) } else { color });
+            } else if pen.dim {
+                span = span.color(t.dim(0.42));
+            }
+            let bg = if pen.inverse {
+                Some(pen.fg.map_or(t.text, rgb))
+            } else {
+                pen.bg.map(rgb)
+            };
+            if let Some(color) = bg {
+                span = span.bg(color, 0.0);
+            }
+            if pen.bold {
+                span = span.weight(700.0);
+            }
+            if pen.italic {
+                span = span.italic();
+            }
+            if pen.underline || pen.link.is_some() {
+                span = span.underline(fg.unwrap_or(t.dim(0.70)));
+            }
+            if pen.strike {
+                strikes.push((span_start, span_end));
+            }
+            spans.push(span);
+        }
+        let mut line_el = rich(text, spans)
+            .font(mono)
+            .color(t.dim(if t.dark { 0.70 } else { 0.67 }))
+            .grow(1.0)
+            .shrink()
+            .truncate();
+        for (span_start, span_end) in strikes {
+            line_el = line_el.strike(span_start, span_end, None);
+        }
+        let mut row_el = row()
+            .key(format!("account-terminal-line-{offset}"))
+            .h(21.0)
+            .child(line_el);
+        if let Some((cursor_row, cursor_col, shape)) = cursor
+            && cursor_row == i
+            && session.info.alive
+        {
+            #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
+            let x = cursor_col as f32 * 7.2;
+            let (w, h, y) = match shape {
+                terminal::CursorShape::Block => (7.2, 17.0, 2.0),
+                terminal::CursorShape::Underline => (7.2, 2.0, 17.0),
+                _ => (2.0, 17.0, 2.0),
+            };
+            row_el = row_el.child(
+                el().key("account-terminal-cursor")
+                    .size(w, h)
+                    .absolute(x, y)
+                    .fill(t.dim(0.55)),
+            );
+        }
+        screen = screen.child(row_el);
+    }
+    screen
+}
+
+/// Account sheet (v1 `dialogs/Account.tsx` at 49fe014):
+/// 448 dialog, pick agent + name + machines, then one
+/// sign-in per machine in queue order — update step,
+/// borrow, authorize-only handoff, browser / paste /
+/// device / embedded-terminal steps, duplicate +
+/// someone-else + error + summary. Footer Cancel (and
+/// Skip on a queue) left of the primary; close X
+/// cancels a running sign-in (features).
 fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
     let sheet = s.features.account_sheet.as_ref()?;
     let kind = sheet.kind.clone().unwrap_or_default();
@@ -6537,7 +6676,63 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
     let login = sheet.login.as_ref();
     let step = features::login_step(login);
     let verifying = login.is_some_and(|login| login.phase == "verifying");
+    let item = sheet.item();
+    let remote = sheet.remote();
+    let machine_name = item
+        .as_ref()
+        .map(|item| item.machine.clone())
+        .unwrap_or_default();
+    let on_machine = sheet.on_machine();
+    let multi = sheet.queue.len() > 1;
     let mut body = col().gap(12.0).px(16.0).pt(16.0).pb(16.0);
+    if multi && !sheet.summary {
+        // Queue progress chips (v1): machine names, or
+        // the account when every item shares a machine.
+        let same_machine = sheet
+            .queue
+            .iter()
+            .all(|entry| entry.machine_id == sheet.queue[0].machine_id);
+        let mut chips = row().key("account-queue").gap(6.0).items_center();
+        for (at, entry) in sheet.queue.iter().enumerate() {
+            let label_text = if same_machine {
+                entry
+                    .name
+                    .clone()
+                    .or_else(|| entry.email.clone())
+                    .unwrap_or_else(|| features::provider_name(&entry.kind).to_owned())
+            } else {
+                entry.machine.clone()
+            };
+            let result = sheet.results.get(at).copied().flatten();
+            let mark = match result {
+                Some("signed_in" | "already" | "borrowed") => "\u{2713} ",
+                Some("skipped") => "\u{2013} ",
+                Some(_) => "! ",
+                None => "",
+            };
+            let current = at == sheet.index;
+            chips = chips.child(
+                row()
+                    .key(format!("account-queue-{at}"))
+                    .h(24.0)
+                    .items_center()
+                    .px(9.0)
+                    .radius(12.0)
+                    .fill(if current { t.wash(0.08) } else { t.wash(0.04) })
+                    .child(label(
+                        &format!("{mark}{label_text}"),
+                        12.0,
+                        if current { 600.0 } else { 400.0 },
+                        if current || result.is_some() {
+                            t.text
+                        } else {
+                            t.dim(0.62)
+                        },
+                    )),
+            );
+        }
+        body = body.child(chips);
+    }
     let mut footer = row()
         .items_center()
         .gap(8.0)
@@ -6552,6 +6747,16 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
             t,
             |s: &mut State| s.features.close_account_sheet(),
         ));
+    if multi && !sheet.summary {
+        footer = footer.child(dialog_button(
+            "account-skip",
+            "Skip",
+            DialogButton::Secondary,
+            settings::On::Yes,
+            t,
+            |s: &mut State| s.features.account_sheet_skip(),
+        ));
+    }
     let title = |text: &str, center: bool| {
         let mut el = label(text, 18.0, 600.0, t.text)
             .font(font(18.0, 600.0).lh(22.5))
@@ -6583,7 +6788,176 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
             .on_press(on_press)
             .child(label(text, 12.5, 500.0, t.dim(0.75)))
     };
-    if let Some(done) = &sheet.done_title {
+    if sheet.summary {
+        // Queue summary (v1): counts + one row per machine.
+        let ok = sheet
+            .results
+            .iter()
+            .filter(|r| matches!(r, Some("signed_in" | "already" | "borrowed")))
+            .count();
+        let total = sheet.queue.len();
+        let head = if ok == total {
+            format!("Signed in on {total} machines")
+        } else if ok > 0 {
+            format!("Signed in on {ok} of {total}")
+        } else {
+            format!("{agent} isn\u{2019}t signed in")
+        };
+        body = body
+            .items_center()
+            .gap(8.0)
+            .child(
+                el().size(40.0, 40.0)
+                    .radius(20.0)
+                    .center()
+                    .fill(if ok > 0 {
+                        hue(0x0022_C55E).alpha(0.12)
+                    } else {
+                        t.red.alpha(0.10)
+                    })
+                    .child(label(
+                        if ok > 0 { "\u{2713}" } else { "!" },
+                        20.0,
+                        600.0,
+                        if ok > 0 { hue(0x0022_C55E) } else { t.red },
+                    )),
+            )
+            .child(title(&head, true));
+        if let Some(email) = &sheet.settled_email {
+            body = body.child(desc(email, true));
+        }
+        let mut rows = col().key("account-summary").gap(6.0).w_full();
+        for (at, entry) in sheet.queue.iter().enumerate() {
+            let word = match sheet.results.get(at).copied().flatten() {
+                Some("signed_in" | "borrowed") => "Signed in",
+                Some("already") => "Already signed in",
+                Some("skipped") => "Skipped",
+                _ => "Not signed in",
+            };
+            let detail = match (&entry.lender, sheet.results.get(at).copied().flatten()) {
+                (Some((lender, _)), Some("borrowed")) => {
+                    format!("Using {lender}\u{2019}s sign-in")
+                }
+                _ => features::provider_name(&entry.kind).to_owned(),
+            };
+            rows = rows.child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .child(label(&entry.machine, 13.5, 500.0, t.text))
+                            .child(label(&detail, 12.0, 400.0, t.dim(0.62))),
+                    )
+                    .child(label(word, 12.5, 500.0, t.dim(0.8))),
+            );
+        }
+        body = body.child(rows);
+        footer = row()
+            .items_center()
+            .gap(8.0)
+            .px(16.0)
+            .py(12.0)
+            .child(el().grow(1.0))
+            .child(dialog_button(
+                "account-done",
+                "Done",
+                DialogButton::Primary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| s.features.close_account_sheet(),
+            ));
+    } else if sheet.update_step {
+        body = body
+            .child(title(&format!("Update Koko on {machine_name}"), false))
+            .child(desc(
+                "It runs an older Koko that can\u{2019}t take sign-ins from here.",
+                false,
+            ));
+        if let Some(line) = &sheet.update_line {
+            body = body.child(desc(line, false).key("account-update-line"));
+        }
+        footer = footer.child(dialog_button(
+            "account-update",
+            if sheet.update_busy {
+                "Updating\u{2026}"
+            } else {
+                "Update"
+            },
+            DialogButton::Primary,
+            (!sheet.update_busy).into(),
+            t,
+            |s: &mut State| s.features.account_sheet_update(),
+        ));
+    } else if let Some((head, message, instead)) = &sheet.borrow_error {
+        body = body
+            .items_center()
+            .gap(8.0)
+            .child(
+                el().size(40.0, 40.0)
+                    .radius(20.0)
+                    .center()
+                    .fill(t.red.alpha(0.10))
+                    .child(label("!", 20.0, 600.0, t.red)),
+            )
+            .child(title(head, true))
+            .child(desc(message, true).key("account-error"));
+        let instead = instead.clone();
+        footer = footer
+            .child(dialog_button(
+                "account-sign-in-instead",
+                &instead,
+                DialogButton::Secondary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| s.features.account_sheet_sign_in_instead(),
+            ))
+            .child(dialog_button(
+                "account-retry",
+                "Try again",
+                DialogButton::Primary,
+                settings::On::Yes,
+                t,
+                |s: &mut State| s.features.account_sheet_retry(),
+            ));
+    } else if sheet.borrow_busy
+        || item.as_ref().is_some_and(|entry| entry.method == "borrow")
+            && login.is_none()
+            && sheet.failure.is_none()
+    {
+        let lender = item
+            .as_ref()
+            .and_then(|entry| entry.lender.as_ref().map(|(name, _)| name.clone()))
+            .unwrap_or_default();
+        body = body
+            .child(title(
+                &format!("Using {lender}\u{2019}s sign-in on {machine_name}\u{2026}"),
+                false,
+            ))
+            .child(el().h(64.0).radius(6.0).fill(t.wash(0.06)));
+    } else if let Some(unbind) = &sheet.unbind_error {
+        body = body
+            .items_center()
+            .gap(8.0)
+            .child(
+                el().size(40.0, 40.0)
+                    .radius(20.0)
+                    .center()
+                    .fill(t.red.alpha(0.10))
+                    .child(label("!", 20.0, 600.0, t.red)),
+            )
+            .child(title("Unable to sign in", true))
+            .child(desc(unbind, true).key("account-error"));
+        footer = footer.child(dialog_button(
+            "account-retry",
+            "Try again",
+            DialogButton::Primary,
+            settings::On::Yes,
+            t,
+            |s: &mut State| s.features.account_sheet_retry(),
+        ));
+    } else if let Some(done) = &sheet.done_title {
         body = body
             .items_center()
             .gap(8.0)
@@ -6610,21 +6984,33 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
                 |s: &mut State| s.features.close_account_sheet(),
             ));
     } else if sheet.failure.is_some() || sheet.lost.is_some() || step == Some("error") {
+        let where_ = if remote {
+            machine_name.clone()
+        } else {
+            "this computer".to_owned()
+        };
         let (head, message) = if let Some(failure) = &sheet.failure {
-            ("Unable to sign in".to_owned(), failure.clone())
+            (format!("Unable to sign in{on_machine}"), failure.clone())
         } else if sheet.lost == Some("offline") {
             (
-                "Lost the connection to this computer".to_owned(),
+                format!("Lost the connection to {where_}"),
                 "Try again when it\u{2019}s back.".to_owned(),
             )
         } else if sheet.lost == Some("ended") {
             (
                 "The sign-in ended".to_owned(),
-                "This computer restarted or stopped waiting for it. Try again.".to_owned(),
+                format!(
+                    "{} restarted or stopped waiting for it. Try again.",
+                    if remote {
+                        machine_name.clone()
+                    } else {
+                        "This computer".to_owned()
+                    }
+                ),
             )
         } else {
             (
-                "Unable to sign in".to_owned(),
+                format!("Unable to sign in{on_machine}"),
                 login
                     .and_then(|login| login.error.clone())
                     .unwrap_or_else(|| "Try again, or show the terminal.".to_owned()),
@@ -6642,7 +7028,10 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
             )
             .child(title(&head, true))
             .child(desc(&message, true).key("account-error"));
-        if sheet.lost.is_none() && login.is_some_and(|login| login.mode != "terminal") {
+        if sheet.lost.is_none()
+            && !sheet.legacy
+            && login.is_some_and(|login| login.mode != "terminal")
+        {
             footer = footer.child(dialog_button(
                 "account-show-terminal",
                 "Show terminal",
@@ -6693,7 +7082,14 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
                 32.0,
                 t,
             ))
-            .child(title(&format!("This computer signed in as {other}"), true))
+            .child(title(
+                &if remote {
+                    format!("{machine_name} signed in as {other}")
+                } else {
+                    format!("This computer signed in as {other}")
+                },
+                true,
+            ))
             .child(desc(&note, true));
         if added_as.is_none() {
             footer = footer.child(dialog_button(
@@ -6775,7 +7171,11 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
             ))
             .child(title(
                 &if is_cli {
-                    "Already signed in on this computer".to_owned()
+                    if remote {
+                        format!("Already signed in on {machine_name}")
+                    } else {
+                        "Already signed in on this computer".to_owned()
+                    }
                 } else {
                     format!("Already added as {existing_name}")
                 },
@@ -6806,7 +7206,7 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
                 t,
                 |s: &mut State| s.features.close_account_sheet(),
             ));
-    } else if !sheet.direct() && login.is_none() && !sheet.starting {
+    } else if sheet.queue.is_empty() && login.is_none() && !sheet.starting {
         // Pick step (v1 PickDialog + PickStep).
         body = body.child(title("Add an account", false));
         let mut tiles = col().key("account-provider").gap(8.0);
@@ -6888,7 +7288,99 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
                 body = body.child(label("Use up to 120 characters.", 13.0, 400.0, t.red));
             }
         }
-        if sheet.kind.is_some() && kind != "antigravity" {
+        if sheet.several() && sheet.kind.is_some() {
+            // Machine checks (v1 MachineChecks): ticked
+            // unless blocked or unticked by hand.
+            let mut checks = col().key("account-machines").gap(4.0);
+            for machine in &sheet.machines {
+                let blocker = features::machine_blocker(machine, Some(&kind));
+                let ticked =
+                    blocker.is_none() && !sheet.unticked.iter().any(|id| id == &machine.id);
+                let machine_id = machine.id.clone();
+                let update_id = machine.id.clone();
+                let mut line = row()
+                    .key(format!("account-machine-{}", machine.id))
+                    .role("checkbox")
+                    .label(machine.name.clone())
+                    .a11y_selected(ticked)
+                    .items_center()
+                    .gap(10.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(10.0)
+                    .border(1.0, t.wash(0.10))
+                    .hover(t.wash(0.04))
+                    .on_press(move |s: &mut State| {
+                        s.features.account_sheet_toggle_machine(&machine_id);
+                    })
+                    .child(
+                        el().size(18.0, 18.0)
+                            .radius(5.0)
+                            .center()
+                            .fill(if ticked { t.text } else { Color::TRANSPARENT })
+                            .border(1.0, if ticked { t.text } else { t.wash(0.25) })
+                            .child(label(
+                                if ticked { "\u{2713}" } else { "" },
+                                12.0,
+                                600.0,
+                                t.content,
+                            )),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .child(label(&machine.name, 13.5, 500.0, t.text))
+                            .child(label(
+                                if machine.local {
+                                    "This computer"
+                                } else if machine.online {
+                                    "Online"
+                                } else {
+                                    "Offline"
+                                },
+                                12.0,
+                                400.0,
+                                t.dim(0.62),
+                            )),
+                    );
+                if let Some(blocker) = blocker {
+                    line = line.child(label(blocker, 12.5, 500.0, t.dim(0.75)));
+                    if blocker == "Update needed" {
+                        line = line.child(
+                            row()
+                                .key(format!("account-machine-update-{}", machine.id))
+                                .role("button")
+                                .label(format!("Update Koko on {}", machine.name))
+                                .h(28.0)
+                                .items_center()
+                                .px(10.0)
+                                .radius(8.0)
+                                .fill(t.wash(0.06))
+                                .hover(t.wash(0.10))
+                                .on_press(move |s: &mut State| {
+                                    s.features.account_sheet_update_machine(&update_id);
+                                })
+                                .child(label("Update", 12.5, 500.0, t.text)),
+                        );
+                    }
+                }
+                checks = checks.child(line);
+            }
+            body = body.child(checks);
+        }
+        if sheet.kind.is_some()
+            && kind != "antigravity"
+            && (!sheet.several()
+                || sheet
+                    .machines
+                    .iter()
+                    .filter(|m| {
+                        features::machine_blocker(m, Some(&kind)).is_none()
+                            && !sheet.unticked.iter().any(|id| id == &m.id)
+                    })
+                    .count()
+                    <= 1)
+        {
             body = body.child(quiet(
                 "account-advanced",
                 if sheet.advanced_open {
@@ -6910,7 +7402,11 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
                 };
                 body = body
                     .child(label(
-                        "Use an existing folder on this machine",
+                        if sheet.several() {
+                            "Use an existing folder on that machine"
+                        } else {
+                            "Use an existing folder on this machine"
+                        },
                         13.0,
                         500.0,
                         t.dim(0.8),
@@ -6938,13 +7434,26 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
                 .find(|row| &row.kind == kind)
                 .is_none_or(|row| row.available)
         });
-        let ready = sheet.kind.is_some() && available && name_ok;
+        let targets = if sheet.several() {
+            sheet
+                .machines
+                .iter()
+                .filter(|m| {
+                    features::machine_blocker(m, Some(&kind)).is_none()
+                        && !sheet.unticked.iter().any(|id| id == &m.id)
+                })
+                .count()
+        } else {
+            usize::from(available)
+        };
+        let ready = sheet.kind.is_some() && targets > 0 && name_ok;
         footer = footer.child(dialog_button(
             "account-start",
-            if sheet
-                .kind
-                .as_deref()
-                .is_some_and(features::supports_browser_login)
+            if !sheet.several()
+                && sheet
+                    .kind
+                    .as_deref()
+                    .is_some_and(features::supports_browser_login)
             {
                 "Continue in browser"
             } else {
@@ -6955,13 +7464,71 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
             t,
             |s: &mut State| s.features.account_sheet_go(),
         ));
+    } else if sheet.handoff
+        && step == Some("waiting")
+        && let Some(login) = login
+    {
+        // Authorize-only (v1): this computer catches the
+        // redirect; Authorize opens the page here.
+        body = body
+            .items_center()
+            .gap(8.0)
+            .pt(20.0)
+            .child(account_avatar(
+                &kind,
+                None,
+                sheet.instance.as_deref(),
+                32.0,
+                t,
+            ))
+            .child(title(
+                &format!("Sign in to {agent} on {machine_name}"),
+                true,
+            ));
+        if let Some(email) = item.as_ref().and_then(|entry| entry.email.clone()) {
+            body = body.child(desc(&email, true));
+        }
+        if verifying {
+            body = body.child(desc("Checking the sign-in\u{2026}", true));
+        }
+        if sheet.authorizing.is_some() {
+            body = body.child(quiet(
+                "account-reopen",
+                "Open browser again",
+                |s: &mut State| s.features.account_sheet_authorize(),
+            ));
+        }
+        body = body.child(quiet(
+            "account-code-instead",
+            if features::supports_device_code(&kind) {
+                "Use a code instead"
+            } else {
+                "Paste code instead"
+            },
+            |s: &mut State| s.features.account_sheet_use_code(),
+        ));
+        let can_authorize = login.handoff && !sheet.handoff_asking;
+        footer = footer.child(dialog_button(
+            "account-authorize",
+            if sheet.authorizing.is_some() || sheet.handoff_asking {
+                "Authorizing\u{2026}"
+            } else {
+                "Authorize"
+            },
+            DialogButton::Primary,
+            can_authorize.into(),
+            t,
+            |s: &mut State| s.features.account_sheet_authorize(),
+        ));
     } else if step == Some("waiting")
         && let Some(login) = login
     {
         let host = features::login_host(login.url.as_deref());
         let head = if sheet.reauth() {
             let target = sheet.target_name.clone().unwrap_or_else(|| agent.clone());
-            format!("Sign in again to {target}")
+            format!("Sign in again to {target}{on_machine}")
+        } else if remote {
+            format!("Finish signing in to {agent} on {machine_name}")
         } else {
             "Finish signing in in your browser".to_owned()
         };
@@ -7028,7 +7595,22 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
     } else if step == Some("paste")
         && let Some(login) = login
     {
-        body = body.child(title("Paste the sign-in code", false));
+        body = body.child(title(
+            &if remote || multi {
+                format!("Paste {machine_name}\u{2019}s sign-in code")
+            } else {
+                "Paste the sign-in code".to_owned()
+            },
+            false,
+        ));
+        if remote {
+            body = body.child(desc(
+                &format!(
+                    "The browser can\u{2019}t return the code to {machine_name} directly, so paste it here."
+                ),
+                false,
+            ));
+        }
         if let Some(url) = login.url.clone() {
             let copy_url = url.clone();
             body = body.child(
@@ -7100,7 +7682,14 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
         }
         if sheet.code_state == "unsent" {
             body = body.child(label(
-                "Couldn\u{2019}t send the code to this computer. Try again.",
+                &format!(
+                    "Couldn\u{2019}t send the code to {}. Try again.",
+                    if remote {
+                        &machine_name
+                    } else {
+                        "this computer"
+                    }
+                ),
                 13.0,
                 400.0,
                 t.red,
@@ -7128,7 +7717,14 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
         && let Some(login) = login
     {
         let host = features::login_host(login.url.as_deref());
-        body = body.child(title("Enter this code to sign in", false));
+        body = body.child(title(
+            &if remote {
+                format!("Enter this code to sign in on {machine_name}")
+            } else {
+                "Enter this code to sign in".to_owned()
+            },
+            false,
+        ));
         let mut card = col()
             .items_center()
             .gap(12.0)
@@ -7199,33 +7795,30 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
             "Having trouble? Show terminal",
             |s: &mut State| s.features.account_sheet_restart("terminal"),
         ));
-    } else if step == Some("terminal") {
-        let copy = if kind == "antigravity" && !sheet.own() {
+    } else if step == Some("terminal") || sheet.legacy_terminal_id.is_some() {
+        let copy = if sheet.legacy {
+            format!(
+                "Update Koko on {} to sign in from the browser.",
+                if remote {
+                    &machine_name
+                } else {
+                    "this computer"
+                }
+            )
+        } else if kind == "antigravity" && !sheet.own() {
             "Open the Google link below, then paste the code from Google\u{2019}s page into the terminal."
+                .to_owned()
         } else if kind == "antigravity" {
             "Antigravity opens your browser to finish signing in with Google. Koko checks the sign-in when it finishes."
+                .to_owned()
         } else {
-            // Named deviation: the login terminal itself
-            // is not embedded yet (owed); the daemon still
-            // runs it and this sheet follows the result.
             "Follow the agent\u{2019}s prompts in its terminal. Koko checks the sign-in when it finishes."
+                .to_owned()
         };
         body = body
-            .child(title("Finish in the terminal", false))
-            .child(desc(copy, false))
-            .child(
-                col()
-                    .key("account-terminal")
-                    .h(256.0)
-                    .radius(8.0)
-                    .border(1.0, t.wash(0.10))
-                    .fill(t.wash(0.04))
-                    .center()
-                    .child(desc(
-                        "The sign-in terminal runs on this computer; this sheet updates when it finishes.",
-                        true,
-                    )),
-            );
+            .child(title(&format!("Finish in the terminal{on_machine}"), false))
+            .child(desc(&copy, false))
+            .child(account_terminal_el(s, t));
         if verifying {
             body = body.child(desc("Checking the sign-in\u{2026}", true));
         }
@@ -7236,7 +7829,7 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
                 &if sheet.finish_busy {
                     "Saving the account\u{2026}".to_owned()
                 } else {
-                    format!("Sign in to {agent}")
+                    format!("Sign in to {agent}{on_machine}")
                 },
                 false,
             ))
@@ -9515,6 +10108,58 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.rest.needs_tick(live) {
         tx.request_poll();
     }
+    // Account sheet machines: live network rows (paused
+    // members excluded, v1 unified others), else the one
+    // local machine. Seeded scenes keep single-local.
+    {
+        let rows: Vec<features::SheetMachine> = if s.rest.machines_live {
+            s.rest
+                .machines
+                .iter()
+                .filter(|m| m.local || !m.paused)
+                .map(|m| features::SheetMachine {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    local: m.local,
+                    online: m.online,
+                    paused: m.paused,
+                    state: if m.local {
+                        "ready"
+                    } else if m.online {
+                        "reading"
+                    } else {
+                        "unreachable"
+                    },
+                    features: if m.local {
+                        s.features.local_features.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    scopes: Vec::new(),
+                    providers: None,
+                    accounts: Vec::new(),
+                })
+                .collect()
+        } else {
+            vec![features::SheetMachine::local_only(&s.hostname)]
+        };
+        let same = s.features.account_machines.len() == rows.len()
+            && s.features.account_machines.iter().zip(&rows).all(|(a, b)| {
+                a.id == b.id && a.name == b.name && a.local == b.local && a.online == b.online
+            });
+        if !same && !rows.is_empty() {
+            s.features.account_machines = rows;
+        }
+    }
+    // Embedded login terminal: focus it once it appears
+    // so keys land in the PTY (v1 TerminalScreen).
+    if let Some(session) = &s.features.login_term {
+        let id = session.info.id.clone();
+        if s.features.login_term_focus_id.as_deref() != Some(id.as_str()) {
+            s.features.login_term_focus_id = Some(id);
+            tx.focus("account-terminal", false);
+        }
+    }
     // Account sheet: 1s login poll while live, and the
     // browser page adopt queued (v1 openExternal).
     if s.features.tick_account_sheet(now) {
@@ -9875,6 +10520,38 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 {
                     announce_notice(s, announce);
                 }
+                changed = true;
+            }
+        }
+    }
+    // Embedded login-terminal requests (subscribe/input/
+    // resize/close), routed to their machine. Offline
+    // settles named through the sheet, never faked.
+    if !s.features.login_term_outbox.is_empty() {
+        let outbox = std::mem::take(&mut s.features.login_term_outbox);
+        for (machine, out) in outbox {
+            if s.conn != daemon::Conn::Connected {
+                s.features.apply_login_terminal(&out.lost());
+                changed = true;
+                continue;
+            }
+            let command = match &machine {
+                Some(machine_id) => daemon::Command::RemoteTerminal {
+                    machine_id: machine_id.clone(),
+                    out: Box::new(out.clone()),
+                },
+                None => daemon::Command::Terminal(Box::new(out.clone())),
+            };
+            let sent = s
+                .client
+                .as_ref()
+                .is_some_and(|client| client.commands.send(command).is_ok());
+            if !sent {
+                s.client = None;
+                s.conn = daemon::Conn::Unavailable {
+                    reason: "daemon client stopped".to_owned(),
+                };
+                s.features.apply_login_terminal(&out.lost());
                 changed = true;
             }
         }
@@ -11296,7 +11973,7 @@ mod tests {
         rt.frame(2.0 / 60.0);
         assert!(matches!(
             rt.state.features.outbox.last(),
-            Some(features::Call::LoginStart { params })
+            Some(features::Call::LoginStart { params, .. })
                 if params.kind == "claude-code" && params.mode == "browser"
         ));
         // Sign-in card press opens the sheet directly.
@@ -11322,7 +11999,7 @@ mod tests {
         assert!(rt.find("add-account").is_some(), "sheet opens from card");
         assert!(matches!(
             rt.state.features.outbox.last(),
-            Some(features::Call::LoginStart { params })
+            Some(features::Call::LoginStart { params, .. })
                 if params.kind == "codex"
                     && params.instance.as_deref() == Some("work")
         ));
