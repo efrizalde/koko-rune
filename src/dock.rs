@@ -2705,8 +2705,9 @@ fn segmented(
         } else if t.dark {
             // Dark lime tint over the track: ref thumb
             // #444a38 on #232323 (49fe014 history Current
-            // pill), alpha 0.20 lands on it.
-            accent(t).alpha(0.20)
+            // pill); alpha 0.20 composites to #474d3a in
+            // this renderer, 0.185 lands on the ref fill.
+            accent(t).alpha(0.185)
         } else {
             accent(t).alpha(0.12)
         };
@@ -2770,7 +2771,7 @@ fn search(
                 .key(format!("{key}-input"))
                 .label(placeholder.to_owned())
                 .color(t.text)
-                .placeholder(placeholder.to_owned(), t.dim(0.45))
+                .placeholder(placeholder.to_owned(), t.dim(0.41))
                 .on_edit(on_edit)
                 .grow(1.0)
                 .shrink(),
@@ -2928,17 +2929,20 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
                 // textTertiary.
                 el().size(11.0, 11.0)
                     .center()
-                    .child(icon(&X, 11.0).color(t.dim(0.45)))
+                    // 12.5px glyph: ref close ink
+                    // x955-961 y66-72 (33px), 11px
+                    // painted y67-73 (15px).
+                    .child(icon(&X, 12.5).color(t.dim(0.45)).mt(-1.0))
             } else {
                 el().size(11.0, 11.0)
             }),
     );
-    // Underline under the active tab, tab width − 18
-    // (editor ref line x858-963), only
-    // when the strip holds more than one tab (single-tab
-    // refs paint none). In layout, not absolute: the strip
-    // is 47 tall, content 28 at pt 10 (tab ink y64-75 in
-    // the refs), line at 43..45.
+    // Underline under the active tab (editor ref line
+    // x859-962; mx9 painted x858-960), only when the
+    // strip holds more than one tab (single-tab refs
+    // paint none). In layout, not absolute: the strip
+    // is 47 tall, content 28 at pt 10, line at 43..45
+    // via gap 5 (pt9.5 measured worse dock-wide).
     let lined = active && dock.tabs.len() > 1;
     col()
         .key(format!("dock-tab-wrap-{}", tab.key()))
@@ -2949,7 +2953,8 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
         .child(
             el().key(format!("dock-tab-line-{}", tab.key()))
                 .h(2.0)
-                .mx(9.0)
+                .ml(10.0)
+                .mr(7.0)
                 .fill(if lined { accent(t) } else { Color::TRANSPARENT }),
         )
 }
@@ -3871,11 +3876,15 @@ fn commit_row(
                 // pl7/pr6: ref chip rects/text sit 1px
                 // right of px6 (HEAD ink x1088, rect
                 // x1082-1119 in the 49fe014 refs).
+                // mt-1 + label mt1: ref rect y543-558
+                // with text y548-554; centred ours sat
+                // rect y544-559, text y547-553.
+                .mt(-1.0)
                 .pl(7.0)
                 .pr(6.0)
                 .radius(8.0)
                 .fill(head_fill)
-                .child(label("HEAD", 10.0, 600.0, head_c)),
+                .child(label("HEAD", 10.0, 600.0, head_c).mt(1.0)),
         );
     }
     for reference in refs.iter().take(2) {
@@ -3883,14 +3892,13 @@ fn commit_row(
             row()
                 .h(16.0)
                 .items_center()
-                // pl7/pr6: ref chip rects/text sit 1px
-                // right of px6 (HEAD ink x1088, rect
-                // x1082-1119 in the 49fe014 refs).
+                // pl7/pr6 + mt-1/label mt1 as HEAD chip.
+                .mt(-1.0)
                 .pl(7.0)
                 .pr(6.0)
                 .radius(8.0)
                 .fill(chip_fill)
-                .child(label(reference, 10.0, 400.0, t.dim(0.50))),
+                .child(label(reference, 10.0, 400.0, t.dim(0.50)).mt(1.0)),
         );
     }
     if refs.len() > 2 {
@@ -3917,7 +3925,14 @@ fn commit_row(
             el().size(8.0, 8.0)
                 .radius(4.0)
                 .fill(if head { node_color } else { Color::TRANSPARENT })
-                .border(1.6, node_color),
+                // Ring 1.9: ref node columns carry 6 ink
+                // rows at the flanks, 1.6 carried 4.
+                .border(1.9, node_color)
+                // The lane line runs through the hollow
+                // node in the refs (full-height ink at
+                // x752-753); segments alone left the
+                // interior blank.
+                .child(el().w(1.4).h(8.0).fill(node_color).absolute(3.3, 0.0)),
         )
         .child(el().w(1.4).h(18.0).fill(node_color));
     row()
@@ -3953,7 +3968,7 @@ fn commit_row(
                 .gap(6.0)
                 .child(title)
                 .child(
-                    label(meta, 11.0, 400.0, t.dim(if t.dark { 0.29 } else { 0.34 })).truncate(),
+                    label(meta, 11.0, 400.0, t.dim(if t.dark { 0.30 } else { 0.35 })).truncate(),
                 ),
         )
 }
@@ -4038,7 +4053,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
                 &detail,
                 11.0,
                 400.0,
-                t.dim(if t.dark { 0.30 } else { 0.34 }),
+                t.dim(if t.dark { 0.31 } else { 0.35 }),
             )
             .key("history-detail")
             .mt(4.0)
@@ -4455,7 +4470,10 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 "Commit",
             ],
             selected,
-            7.0,
+            // 7.3: segment text drifts -3px by Commit at
+            // pad 7 (ref Commit ink x1042-1085, ours
+            // x1040-1082 in the 49fe014 refs).
+            7.3,
             Tone::Accent,
             t,
             move |s: &mut State, i: usize| s.dock.pick_source(sources[i]),
@@ -5389,7 +5407,9 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                     t.dim(0.68),
                     |s: &mut State| s.dock.file_menu = !s.dock.file_menu,
                 )
-                .mt(-1.0),
+                // Ref more ink y109-110; mt-1 sat ours
+                // y110-111 in the 49fe014 refs.
+                .mt(-2.0),
             ),
         );
     if dock.file_menu {
@@ -6680,8 +6700,9 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
             rich(line.to_owned(), highlight(line, t))
                 .mt(-1.0)
                 .font(font(12.0, 400.0).mono().lh(20.0))
-                // Plain code ink is the text token in v1.
-                .color(t.text)
+                // Plain code ink is the text token in v1;
+                // dark ref cores sit a step under it.
+                .color(if t.dark { t.dim(0.95) } else { t.text })
                 .truncate(),
         )
 }
