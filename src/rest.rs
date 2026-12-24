@@ -4020,10 +4020,12 @@ fn find_bar(s: &State, t: Tokens) -> El {
         .radius(12.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.07))
+        // v1 shadow y2 blur8 spread-2 alpha .12/.4; Rune
+        // has no spread, so light blur/alpha spread it.
         .shadow(
             2.0,
-            8.0,
-            Color::BLACK.alpha(if t.dark { 0.4 } else { 0.12 }),
+            if t.dark { 8.0 } else { 14.0 },
+            Color::BLACK.alpha(if t.dark { 0.4 } else { 0.07 }),
         )
         .child(
             row()
@@ -4132,14 +4134,24 @@ fn find_bar(s: &State, t: Tokens) -> El {
                 .items_center()
                 .gap(6.0)
                 .pl(2.0)
-                .child(label("From", 11.0, 400.0, t.dim(0.34)))
+                .child(label(
+                    "From",
+                    11.0,
+                    400.0,
+                    t.dim(if t.dark { 0.29 } else { 0.34 }),
+                ))
                 .child(date_field(
                     "thread-find-from",
                     "Find from date",
                     &s.rest.find_from,
                     |s: &mut State| &mut s.rest.find_from,
                 ))
-                .child(label("To", 11.0, 400.0, t.dim(0.34)))
+                .child(label(
+                    "To",
+                    11.0,
+                    400.0,
+                    t.dim(if t.dark { 0.29 } else { 0.34 }),
+                ))
                 .child(date_field(
                     "thread-find-to",
                     "Find to date",
@@ -4158,7 +4170,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         &format!("Showing {shown} of {of}"),
                         11.0,
                         400.0,
-                        t.dim(0.34),
+                        t.dim(if t.dark { 0.29 } else { 0.34 }),
                     )
                     .truncate()
                 }),
@@ -4194,8 +4206,13 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                     .font(font(11.0, 500.0).lh(18.0)),
                             )
                             .child(
-                                label(&hit.when, 11.0, 400.0, t.dim(0.34))
-                                    .font(font(11.0, 400.0).lh(18.0)),
+                                label(
+                                    &hit.when,
+                                    11.0,
+                                    400.0,
+                                    t.dim(if t.dark { 0.29 } else { 0.34 }),
+                                )
+                                .font(font(11.0, 400.0).lh(18.0)),
                             ),
                     )
                     .child(
@@ -6101,7 +6118,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .gap(7.0)
         .pl(14.0)
         .pr(10.0)
-        .child(icon(&TERM, 15.0).color(t.dim(0.78)))
+        .child(icon(&TERM, 15.0).color(t.dim(if t.dark { 0.87 } else { 0.78 })))
         .child(
             label(
                 "Terminal",
@@ -6127,7 +6144,9 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                         s.rest.terminal_open = false;
                     }
                 })
-                .child(icon(&X, 11.0).color(t.dim(0.62))),
+                // Ref close-x core is tertiary-faint both
+                // themes (49fe014), not secondary.
+                .child(icon(&X, 11.0).color(t.dim(0.38))),
         )
         .child(el().grow(1.0))
         .child(icon_btn(
@@ -6135,7 +6154,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             &PLUS,
             "New terminal",
             t,
-            t.dim(0.75),
+            t.dim(0.52),
             None,
             |s: &mut State, _: &mut rune::Tx| s.rest.term.create(),
         ))
@@ -6144,7 +6163,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             &PANEL_R,
             "Close terminal",
             t,
-            t.dim(0.75),
+            t.dim(0.52),
             None,
             |s: &mut State, _: &mut rune::Tx| {
                 if !s.rest.term.close_active() {
@@ -6378,7 +6397,11 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 }
                 let mut line_el = rich(text, spans)
                     .font(mono)
-                    .color(t.dim(if t.dark { 0.70 } else { 0.67 }))
+                    .color(if t.dark {
+                        Color::srgb(0x00ED_F1F7).alpha(0.70)
+                    } else {
+                        Color::srgb(0x001C_2129).alpha(0.67)
+                    })
                     .grow(1.0)
                     .shrink()
                     .truncate();
