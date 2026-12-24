@@ -6230,6 +6230,80 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
             |c, d| c.blur = u32::try_from((i64::from(c.blur) + d).clamp(0, 40)).unwrap_or(0),
         ));
     }
+    if bg.kind != Kind::None {
+        rows.push(setting_row(
+            "Match theme to background",
+            "Extract a custom theme from the backdrop colors and apply it.",
+            button(
+                "settings-background-match-theme",
+                "Match theme",
+                t,
+                |s: &mut State| {
+                    let target = s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
+                        Variant::Dark
+                    } else {
+                        Variant::Light
+                    });
+                    let config = s.settings.backgrounds.get(target).clone();
+                    let active_name = s.settings.theme_studio.active(target).name.clone();
+                    let stops: Vec<u32> = match config.kind {
+                        Kind::Gradient => config.stops.clone(),
+                        Kind::Live => {
+                            let def = s.settings.theme_studio.active(target);
+                            crate::background::frame(
+                                &config,
+                                target,
+                                def.surface,
+                                def.accent,
+                                def.skill,
+                                1.5,
+                                0.0,
+                                16,
+                                9,
+                            )
+                        }
+                        Kind::Image => config
+                            .image_path
+                            .as_deref()
+                            .filter(|path| path.to_lowercase().ends_with(".svg"))
+                            .and_then(|path| std::fs::read_to_string(path).ok())
+                            .map(|svg| {
+                                svg.split('#')
+                                    .skip(1)
+                                    .filter_map(|part| {
+                                        let hex: String = part
+                                            .chars()
+                                            .take_while(|c| c.is_ascii_hexdigit())
+                                            .collect();
+                                        crate::theme::parse_hex6(&format!("#{hex}"))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        Kind::None => Vec::new(),
+                    };
+                    if stops.is_empty() {
+                        s.settings.backgrounds.error = Some(
+                            "Could not extract colors from this image format. Try a PNG or SVG image."
+                                .to_owned(),
+                        );
+                        return;
+                    }
+                    let name = format!("{active_name} Match");
+                    let mut def = crate::theme::extract_from_stops(&stops, target, &name);
+                    def.id = crate::theme::slug(&format!(
+                        "{name}-{}",
+                        if target.is_dark() { "dark" } else { "light" }
+                    ));
+                    match s.settings.theme_studio.save_custom(&def) {
+                        Ok(_) => s.settings.backgrounds.error = None,
+                        Err(error) => s.settings.backgrounds.error = Some(error),
+                    }
+                },
+            ),
+            t,
+        ));
+    }
     if let Some(error) = &st.backgrounds.error {
         rows.push(setting_row("", error, el().size(0.0, 0.0), t));
     }

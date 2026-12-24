@@ -1318,6 +1318,125 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Palette extraction (v1 `theme/extractPalette.ts`):
+/// balanced seeds from sampled pixels. PNG file decode
+/// needs an inflate the app does not carry; SVG hex colors
+/// and gradient/live stops extract here, PNG/JPG image
+/// match is named owed in docs/theme-studio-port.md.
+pub fn extract_seeds(pixels: &[(u8, u8, u8)], variant: Variant) -> [u32; 6] {
+    let dark = variant.is_dark();
+    let finalize = |hue: u16, accent_hsl: (u16, u8, u8)| -> [u32; 6] {
+        let surface = if dark {
+            hsl_to_hex(
+                hue,
+                (f32::from(accent_hsl.1) * 0.22).round().clamp(8.0, 20.0) as u8,
+                9,
+            )
+        } else {
+            hsl_to_hex(
+                hue,
+                (f32::from(accent_hsl.1) * 0.25).round().clamp(8.0, 22.0) as u8,
+                95,
+            )
+        };
+        let ink = ensure_contrast(
+            if dark {
+                hsl_to_hex(hue, 12, 94)
+            } else {
+                hsl_to_hex(hue, 18, 10)
+            },
+            surface,
+            10.0,
+        );
+        let accent = ensure_contrast(
+            hsl_to_hex(
+                accent_hsl.0,
+                accent_hsl.1.clamp(45, 82),
+                if dark {
+                    accent_hsl.2.clamp(60, 78)
+                } else {
+                    accent_hsl.2.clamp(30, 44)
+                },
+            ),
+            surface,
+            4.5,
+        );
+        [
+            surface,
+            ink,
+            accent,
+            if dark { 0x40_C977 } else { 0x00_8A38 },
+            if dark { 0xFA_423E } else { 0xBA_2623 },
+            ensure_contrast(
+                hsl_to_hex((accent_hsl.0 + 150) % 360, 62, if dark { 72 } else { 42 }),
+                surface,
+                4.0,
+            ),
+        ]
+    };
+    if pixels.is_empty() {
+        return finalize(80, (80, 70, if dark { 74 } else { 38 }));
+    }
+    let step = (pixels.len() / 2048).max(1);
+    let mut buckets: std::collections::HashMap<u16, (u32, f32, [f32; 3])> =
+        std::collections::HashMap::new();
+    let mut all = [0_f32; 3];
+    let mut count = 0_u32;
+    for &(r, g, b) in pixels.iter().step_by(step) {
+        all[0] += f32::from(r);
+        all[1] += f32::from(g);
+        all[2] += f32::from(b);
+        count += 1;
+        let hsl = hex_to_hsl(pack([f32::from(r), f32::from(g), f32::from(b)]));
+        let entry = buckets.entry(hsl.0 / 20).or_insert((0, 0.0, [0.0; 3]));
+        entry.0 += 1;
+        entry.1 += f32::from(hsl.1);
+        entry.2[0] += f32::from(r);
+        entry.2[1] += f32::from(g);
+        entry.2[2] += f32::from(b);
+    }
+    let avg = hex_to_hsl(pack([
+        all[0] / count as f32,
+        all[1] / count as f32,
+        all[2] / count as f32,
+    ]));
+    let mut best = (avg.0, 58_u8, if dark { 70 } else { 38 });
+    let mut best_score = -1.0_f32;
+    for (n, sat_sum, sums) in buckets.values() {
+        let score = (sat_sum / *n as f32) * (*n as f32).sqrt();
+        if score > best_score {
+            best_score = score;
+            best = hex_to_hsl(pack([
+                sums[0] / *n as f32,
+                sums[1] / *n as f32,
+                sums[2] / *n as f32,
+            ]));
+        }
+    }
+    finalize(avg.0, best)
+}
+
+/// Extracted custom theme from color stops (gradient/live
+/// swatches, SVG hex colors).
+pub fn extract_from_stops(stops: &[u32], variant: Variant, name: &str) -> ThemeDef {
+    let pixels: Vec<(u8, u8, u8)> = stops
+        .iter()
+        .map(|rgb| {
+            (
+                u8::try_from(rgb >> 16 & 0xFF).unwrap_or(0),
+                u8::try_from(rgb >> 8 & 0xFF).unwrap_or(0),
+                u8::try_from(rgb & 0xFF).unwrap_or(0),
+            )
+        })
+        .collect();
+    imported(
+        name.to_owned(),
+        variant,
+        extract_seeds(&pixels, variant),
+        Vec::new(),
+    )
+}
+
 /// v1 `hexToHsl`: hue 0..=360, saturation/lightness percent.
 pub fn hex_to_hsl(rgb: u32) -> (u16, u8, u8) {
     let [r, g, b] = channels(rgb).map(|c| c / 255.0);
@@ -2175,5 +2294,13 @@ mod tests {
         assert_eq!(codex.name, "Tokyo Night");
         assert!(import_text("nonsense").is_err());
         assert!(import_text("").is_err());
+    }
+    #[test]
+    fn extraction_seeds_are_balanced() {
+        let def = extract_from_stops(&[0x10_140D, 0x1F_2B15, 0x36_4A1C], Variant::Dark, "Match");
+        assert!(contrast(def.ink, def.surface) >= 9.0);
+        assert!(contrast(def.accent, def.surface) >= 4.4);
+        let empty = extract_seeds(&[], Variant::Light);
+        assert!(contrast(empty[1], empty[0]) >= 9.0);
     }
 }
