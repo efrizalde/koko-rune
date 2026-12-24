@@ -2692,7 +2692,10 @@ fn segmented(
         .h(24.0)
         .items_center()
         .padding(2.0)
-        .radius(11.0)
+        // Radius 9: ref track corners fuller than 11
+        // painted (y430 x746 vs ours x748, 04b022b
+        // history); pill area short by ~46px likewise.
+        .radius(9.0)
         // v1 kit track: light wash, dark #232323.
         .fill(if t.dark {
             hue(0x0023_2323)
@@ -2725,7 +2728,7 @@ fn segmented(
                 .h(20.0)
                 .items_center()
                 .px(pad_x)
-                .radius(9.0)
+                .radius(7.0)
                 .fill(if active { thumb } else { Color::TRANSPARENT })
                 .hover(t.wash(0.05))
                 .on_press(move |s: &mut State| on_pick(s, i))
@@ -2765,7 +2768,12 @@ fn search(
         .gap(6.0)
         .pl(8.0)
         .pr(8.0)
-        .radius(9.0)
+        // Radius 7 sm: ref field corners fuller than 9
+        // painted (04b022b changes bottom row
+        // x744-1254 vs ours x745-1253). Md keeps 9:
+        // 8 measured -0.0006 files-dark on clean CI
+        // snaps, 7 worse.
+        .radius(if small { 7.0 } else { 9.0 })
         // v1 field: light wash, dark #232323 (kit track tone).
         .fill(if t.dark {
             hue(0x0023_2323)
@@ -2954,8 +2962,8 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
                 el().size(11.0, 11.0)
             }),
     );
-    // Underline under the active tab (editor ref line
-    // x859-962; mx9 painted x858-960), only when the
+    // Underline under the active tab (04b022b editor
+    // ref line x858-963), only when the
     // strip holds more than one tab (single-tab refs
     // paint none). In layout, not absolute: the strip
     // is 47 tall, content 28 at pt 10, line at 43..45
@@ -2971,8 +2979,10 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
         .child(
             el().key(format!("dock-tab-line-{}", tab.key()))
                 .h(2.0)
-                .ml(10.0)
-                .mr(7.0)
+                // ml9/mr6: ref line x858-963, ml10/mr7
+                // painted x859-962 (04b022b editor).
+                .ml(9.0)
+                .mr(6.0)
                 .fill(if lined { accent(t) } else { Color::TRANSPARENT }),
         )
 }
@@ -4761,7 +4771,24 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 .shrink()
                 .min_h(0.0)
                 .mb(-7.0)
-                .child(files_header(&title, adds, dels, None, t).mt(1.0))
+                // mt2/mb-1 under Commit history: footer ink
+                // sat y793-804 vs ref y794-805 (04b022b
+                // history); net-zero margin so the card
+                // bottom does not stretch (mt2 alone did).
+                // mt1 keeps the changes header on y521.
+                .child(
+                    files_header(&title, adds, dels, None, t)
+                        .mt(if dock.source == Source::Commit {
+                            2.0
+                        } else {
+                            1.0
+                        })
+                        .mb(if dock.source == Source::Commit {
+                            -1.0
+                        } else {
+                            0.0
+                        }),
+                )
                 .child(
                     list.scroll(ScrollSpec::default())
                         .grow(1.0)
@@ -4828,15 +4855,30 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 .shrink()
                 .min_h(0.0)
                 .mb(-7.0)
-                .child(files_header(
-                    &title,
-                    adds,
-                    dels,
-                    // Open all opens the tree's first file, not
-                    // the filter's (full-tree actions, f6b138f).
-                    all.first().map(|f| f.path.clone()),
-                    t,
-                ));
+                .child(
+                    files_header(
+                        &title,
+                        adds,
+                        dels,
+                        // Open all opens the tree's first file, not
+                        // the filter's (full-tree actions, f6b138f).
+                        all.first().map(|f| f.path.clone()),
+                        t,
+                    )
+                    // Net-zero drop under Commit history,
+                    // as the seeded path (04b022b refs:
+                    // footer ink 1px low there).
+                    .mt(if dock.source == Source::Commit {
+                        1.0
+                    } else {
+                        0.0
+                    })
+                    .mb(if dock.source == Source::Commit {
+                        -1.0
+                    } else {
+                        0.0
+                    }),
+                );
             if multi_selected {
                 let statuses: Vec<Option<&GitFileStatus>> = selected_files
                     .iter()
