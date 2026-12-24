@@ -2765,7 +2765,7 @@ fn search(
         } else {
             t.wash(0.04)
         })
-        .child(icon(&SEARCH, 14.0).color(t.dim(0.45)))
+        .child(icon(&SEARCH, 14.0).color(t.dim(if t.dark { 0.30 } else { 0.34 })))
         .child(
             text_input(edit, font(if small { 12.0 } else { 13.0 }, 400.0))
                 .key(format!("{key}-input"))
@@ -3116,24 +3116,31 @@ fn env_row(
         .h(29.0)
         .items_center()
         .gap(8.0)
-        .px(8.0)
+        .pl(8.0)
+        .pr(10.0)
         .radius(8.0)
         .hover(t.wash(0.08))
         .child(
             el().size(16.0, 16.0)
+                .mt(-0.5)
                 .center()
                 .child(icon(glyph, 16.0).color(t.text)),
         )
         .child(
             label(text, 14.0, 400.0, t.text)
                 .h(21.0)
-                .pt(1.0)
+                .pt(1.5)
                 .grow(1.0)
                 .shrink()
                 .truncate(),
         );
     if let Some(trailing) = trailing.filter(|text| !text.is_empty()) {
-        row_ = row_.child(label(trailing, 14.0, 400.0, t.dim(0.62)));
+        row_ = row_.child(label(
+            trailing,
+            14.0,
+            400.0,
+            t.dim(if t.dark { 0.59 } else { 0.575 }),
+        ));
     }
     if let Some(action) = action {
         row_ = row_
@@ -3282,7 +3289,7 @@ fn env_section(dock: &Dock, env: Option<EnvView>, t: Tokens) -> El {
             ));
         if let Some(sub) = &env.commit_sub {
             section = section.child(
-                label(sub, 12.0, 400.0, t.dim(0.55))
+                label(sub, 12.0, 400.0, t.dim(if t.dark { 0.31 } else { 0.38 }))
                     .h(21.0)
                     .pt(3.0)
                     .pl(32.0)
@@ -3986,7 +3993,7 @@ fn commit_row(
                 .gap(6.0)
                 .child(title)
                 .child(
-                    label(meta, 11.0, 400.0, t.dim(if t.dark { 0.30 } else { 0.35 })).truncate(),
+                    label(meta, 11.0, 400.0, t.dim(if t.dark { 0.30 } else { 0.38 })).truncate(),
                 ),
         )
 }
@@ -4071,7 +4078,7 @@ fn history_pane(dock: &Dock, t: Tokens) -> El {
                 &detail,
                 11.0,
                 400.0,
-                t.dim(if t.dark { 0.31 } else { 0.35 }),
+                t.dim(if t.dark { 0.31 } else { 0.38 }),
             )
             .key("history-detail")
             .mt(4.0)
@@ -4497,18 +4504,29 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             move |s: &mut State, i: usize| s.dock.pick_source(sources[i]),
         ))
         .child(el().grow(1.0))
-        .child(icon_btn("diff-display", &SLIDERS, t, t.dim(0.68), |_| {}));
+        .child(icon_btn(
+            "diff-display",
+            &SLIDERS,
+            t,
+            t.dim(if t.dark { 0.55 } else { 0.575 }),
+            |_| {},
+        ));
     let _ = &mut source_row;
     let mut caption = row().items_center().gap(6.0).child(
-        label(&dock.source.label(dock), 11.0, 400.0, t.dim(0.34))
-            // h14: caption zone is 30px in the refs
-            // (source strip bottom y452, filter top y483);
-            // pt2 puts the ink on the ref row (y466).
-            .h(14.0)
-            .pt(2.0)
-            .grow(1.0)
-            .shrink()
-            .truncate(),
+        label(
+            &dock.source.label(dock),
+            11.0,
+            400.0,
+            t.dim(if t.dark { 0.31 } else { 0.38 }),
+        )
+        // h14: caption zone is 30px in the refs
+        // (source strip bottom y452, filter top y483);
+        // pt2 puts the ink on the ref row (y466).
+        .h(14.0)
+        .pt(2.0)
+        .grow(1.0)
+        .shrink()
+        .truncate(),
     );
     if !dock.seeded && dock.source == Source::Turn && !dock.turns.is_empty() {
         caption = caption.child(button(
