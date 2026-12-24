@@ -2361,6 +2361,11 @@ pub struct Settings {
     /// Window-material variant being edited; `None` follows
     /// the current mode.
     pub window_variant: Option<crate::theme::Variant>,
+    /// Sidebar opacity for translucent material (v1
+    /// `sidebarOpacity`, default 80 at `8b581ff`); shown in
+    /// the Window material Advanced summary until the
+    /// material sliders land.
+    pub sidebar_opacity: u8,
     pub icon_pack: usize,
     pub mask_sensitive: bool,
     pub typeset_math: bool,
@@ -2566,6 +2571,7 @@ impl Default for Settings {
             theme_category: 0,
             theme_target: None,
             window_variant: None,
+            sidebar_opacity: crate::theme::DEFAULT_SIDEBAR_OPACITY,
             icon_pack: 0,
             mask_sensitive: false,
             typeset_math: true,
@@ -4889,11 +4895,9 @@ fn nav(s: &State, t: Tokens) -> El {
         // Picking Appearance from a search lands on the
         // sub-page holding the best-matching entry (v1
         // search result -> appearancePageFor).
-        let deep_page = if i == APPEARANCE_TAB {
+        let deep_id = if i == APPEARANCE_TAB {
             let q = st.query.text.trim().to_lowercase();
-            search_entries(&q)
-                .first()
-                .map(|entry| appearance_page_for(Some(entry.section)))
+            search_entries(&q).first().map(|entry| entry.id)
         } else {
             None
         };
@@ -4920,8 +4924,8 @@ fn nav(s: &State, t: Tokens) -> El {
                 .hover(t.wash(0.037))
                 .on_press(move |s: &mut State| {
                     s.settings.tab = i;
-                    if let Some(page) = deep_page {
-                        s.settings.appearance_page = page;
+                    if let Some(id) = deep_id {
+                        s.settings.open_section(id);
                     }
                     s.settings.query = TextEdit::default();
                     if i == MACHINES_TAB {
@@ -5675,7 +5679,12 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
             .mb(1.0)
             .child(icon(&CHEV_R, 12.0).color(t.dim(0.62)))
             .child(label("Advanced", 14.0, 500.0, t.text).grow(1.0))
-            .child(label("Contrast 0%", 13.0, 400.0, t.dim(0.62))),
+            .child(label(
+                &format!("Contrast 0% \u{b7} Sidebar {}%", st.sidebar_opacity),
+                13.0,
+                400.0,
+                t.dim(0.62),
+            )),
     ];
     let use_name = if window_variant.is_dark() {
         "dark"

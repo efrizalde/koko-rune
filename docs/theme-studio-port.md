@@ -52,9 +52,9 @@ root, never v1's config dir.
   `appearance_page_for` is v1 `appearancePageFor`.
   Translucent composer is a switch row in Composer style
   (v1 copy, default on). Sidebar-opacity default is 80
-  (`theme::DEFAULT_SIDEBAR_OPACITY`, was 90); the material
-  model itself is still owed, so the window stays solid and
-  no seeded frame paints the value yet.
+  (`theme::DEFAULT_SIDEBAR_OPACITY`, was 90), shown in the
+  Window material Advanced summary; the material model
+  itself is still owed, so the window stays solid.
 - **Palette Themes group (slice 9, part).** Toggle theme,
   then `Theme: {name}` for every catalog theme of the
   current variant (Active meta, accent swatch, v1

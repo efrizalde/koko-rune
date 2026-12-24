@@ -836,8 +836,10 @@ mod tests {
         assert_eq!(state.to_json()["backgrounds"]["dark"]["angle"], 45);
         assert_eq!(state.to_json()["backgrounds"]["dark"]["kind"], "none");
         // No stored backgrounds: no kind, clear still records none.
-        let mut fresh = ThemeState::default();
-        fresh.persist = false;
+        let mut fresh = ThemeState {
+            persist: false,
+            ..ThemeState::default()
+        };
         assert_eq!(fresh.background_kind(Variant::Dark), None);
         fresh.clear_background(Variant::Light);
         assert_eq!(fresh.to_json()["backgrounds"]["light"]["kind"], "none");
