@@ -5,6 +5,7 @@ use rune::{El, col, el, icon, row};
 
 use crate::onboarding::{
     HOME_G, Selected, brand, card_bg, finish, go, scene_header, step_bar, step_footer,
+    write_setting,
 };
 use crate::rest::{ghost, segmented};
 use crate::settings::{On, switch};
@@ -624,10 +625,11 @@ pub(crate) fn connect_scene(s: &State, t: Tokens) -> El {
                 t,
                 |s: &mut State| {
                     s.settings.notifications = !s.settings.notifications;
-                    s.rest.intent(format!(
-                        "settings.update {{ notifications: {} }}",
-                        s.settings.notifications
-                    ));
+                    write_setting(
+                        s,
+                        "notifications",
+                        serde_json::Value::Bool(s.settings.notifications),
+                    );
                 },
             )),
     )
@@ -657,10 +659,11 @@ pub(crate) fn connect_scene(s: &State, t: Tokens) -> El {
                     if s.settings.notifications {
                         s.settings.notifications_needs_you_only =
                             !s.settings.notifications_needs_you_only;
-                        s.rest.intent(format!(
-                            "settings.update {{ notifications_needs_you_only: {} }}",
-                            s.settings.notifications_needs_you_only
-                        ));
+                        write_setting(
+                            s,
+                            "notifications_needs_you_only",
+                            serde_json::Value::Bool(s.settings.notifications_needs_you_only),
+                        );
                     }
                 },
             )),

@@ -4,9 +4,10 @@ use rune::{Color, El, Icon, col, el, icon, row};
 
 use crate::gargantua;
 use crate::onboarding::{
-    INFO_SQ, PACKAGE, SERVER, STEP_BAR_H, STEP_FOOTER_H, Selected, WIN_H, WIN_W, brand, go,
-    step_bar, step_footer,
+    INFO_SQ, PACKAGE, SERVER, STEP_BAR_H, STEP_FOOTER_H, Selected, WIN_H, WIN_W, brand,
+    continue_agents, step_bar, step_footer, write_setting,
 };
+use crate::settings::Call;
 use crate::{AGENT_KINDS, AGENTS, CHECK, PLUS, State, Tokens, agent_mark_sized, font, hue, label};
 
 // ── Agents: Orbital Capture ──────────────────────────
@@ -248,14 +249,7 @@ pub(crate) fn agents_scene(s: &State, t: Tokens) -> El {
             format!("{ready_count} in orbit · Default: {}", AGENTS[default]),
             primary,
             "agents-continue",
-            |s: &mut State| {
-                s.agent = s.rest.onboard_agent;
-                s.rest.intent(format!(
-                    "settings.update {{ default_provider: {} }}",
-                    AGENT_KINDS[s.rest.onboard_agent.min(7)]
-                ));
-                go(s, 2);
-            },
+            continue_agents,
             t,
         ))
 }
@@ -583,7 +577,11 @@ fn tools_strip(s: &State, t: Tokens, hud_bg: Color) -> El {
                 .radius(6.0)
                 .hover(t.wash(0.05))
                 .on_press(|s: &mut State| {
-                    s.rest.intent("mcp_gateway.found {}".to_owned());
+                    // v1 AgentsScene asks the gateway what
+                    // it found; the settings seam already
+                    // drains `mcp_gateway.found {}` and
+                    // settles it into the Tools pane.
+                    s.settings.queue_call(Call::ToolsFound);
                 })
                 .child(icon(&SERVER, 13.0).color(t.dim(0.62)))
                 .child(label("0", 11.5, 500.0, t.dim(0.62))),
@@ -596,10 +594,7 @@ fn tools_strip(s: &State, t: Tokens, hud_bg: Color) -> El {
             auto,
             |s: &mut State| {
                 s.settings.auto_update_harnesses = !s.settings.auto_update_harnesses;
-                s.rest.intent(format!(
-                    "settings.update {{ auto_update_harnesses: {} }}",
-                    s.settings.auto_update_harnesses
-                ));
+                write_setting(s, "auto_update_harnesses", serde_json::Value::Bool(s.settings.auto_update_harnesses));
             },
         ))
         .child(tool(
@@ -609,10 +604,7 @@ fn tools_strip(s: &State, t: Tokens, hud_bg: Color) -> El {
             tell,
             |s: &mut State| {
                 s.settings.tell_agents_about_koko = !s.settings.tell_agents_about_koko;
-                s.rest.intent(format!(
-                    "settings.update {{ tell_agents_about_koko: {} }}",
-                    s.settings.tell_agents_about_koko
-                ));
+                write_setting(s, "tell_agents_about_koko", serde_json::Value::Bool(s.settings.tell_agents_about_koko));
             },
         ))
         .child(tool(
@@ -621,8 +613,11 @@ fn tools_strip(s: &State, t: Tokens, hud_bg: Color) -> El {
             "Dock ACP agent",
             false,
             |s: &mut State| {
-                s.rest
-                    .intent("toast More agents via ACP (Settings › Agent providers)".to_owned());
+                // v1 toast, same copy, on the notice pill.
+                s.rest.notice = Some(
+                    "More agents via ACP — add Goose, Gemini CLI, and custom ACP agents anytime in Settings › Agent providers."
+                        .to_owned(),
+                );
             },
         ))
 }
