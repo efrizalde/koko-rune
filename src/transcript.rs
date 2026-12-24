@@ -102,6 +102,10 @@ pub struct ToolCall {
     pub id: String,
     /// Launching call id (v1 `call.parent_id`); empty = root.
     pub parent_id: String,
+    /// Raw tool output as JSON text (v1 `block.output`);
+    /// empty when the projection carried none. Edit line
+    /// counts read the diff a result reports (93f0ef2).
+    pub output: String,
 }
 
 /// One conversation turn: user bubble + assistant body.
@@ -160,6 +164,10 @@ pub struct Turn {
     /// Turn summary `stop_reason: interrupted` (v1 paints
     /// "Stopped." under the answer).
     pub stopped: bool,
+    /// Work after a settled segment of the same turn (v1
+    /// `continuation`, segment > 0): a late report with its
+    /// own fold. Idle, it never paints as running (93f0ef2).
+    pub continuation: bool,
 }
 
 /// One running-turn checklist step (#1590).
@@ -1150,6 +1158,26 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
                 .shrink()
                 .truncate(),
             );
+        if !tool.is_error
+            && let Some((additions, deletions)) = tool_line_counts(tool)
+            && (additions > 0 || deletions > 0)
+        {
+            // Edit line counts (v1 WorkRun, 93f0ef2): added /
+            // deleted ink at 12px, zero side omitted.
+            let mut counts = row().gap(4.0);
+            if additions > 0 {
+                counts = counts.child(label(&format!("+{additions}"), 12.0, 400.0, ctx.t.green));
+            }
+            if deletions > 0 {
+                counts = counts.child(label(
+                    &format!("\u{2212}{deletions}"),
+                    12.0,
+                    400.0,
+                    ctx.t.red,
+                ));
+            }
+            line = line.child(counts);
+        }
         if tool.result_unknown {
             // Non-shrinking trailing mark (v1 2156f0e): a long
             // command truncates, the mark never ellipsizes away.
@@ -2197,12 +2225,16 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
 // queued read/search yield. Settled summary phrases stay the
 // existing work fold's.
 
-/// Whether turn `idx` paints working indicators (cf90a56):
+/// Whether turn `idx` paints working indicators (cf90a56,
+/// 93f0ef2):
 /// only the latest turn, even when an older segment's end
 /// marker is missing after a newer turn took over. A long
 /// live turn can start before the loaded page, so its user
 /// message (and with it `running`) may be missing; the
-/// thread's status still says it is live.
+/// thread's status still says it is live. A continuation
+/// segment with no second end is a late report: readable,
+/// but the idle agent is not working, so only thread
+/// status makes it live.
 /// Thread-level run state feeding `turn_is_live`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadRun {
@@ -2219,7 +2251,8 @@ pub fn turn_is_live(turns: &[Turn], idx: usize, thread: ThreadRun) -> bool {
     };
     !turn.failed
         && idx + 1 == turns.len()
-        && (turn.running || (thread == ThreadRun::Running && !turn.end))
+        && !turn.end
+        && (thread == ThreadRun::Running || (turn.running && !turn.continuation))
 }
 
 /// Tense an activity line reads in (v1 `complete`):
@@ -3418,6 +3451,7 @@ fn tool_activity(call: &ToolCall, tense: Tense) -> Activity {
         "multiedit",
         "applypatch",
         "strreplaceeditor",
+        "searchreplace",
         "patch",
         "filechange",
     ]) || leaf.starts_with("edit")
@@ -3585,6 +3619,563 @@ fn tool_activity(call: &ToolCall, tense: Tense) -> Activity {
         detail
     };
     Activity::new(ActivityKind::Other, detail, tense)
+}
+
+/// Lines an edit or write adds/removes (v1 `toolLineCounts`,
+/// `toolDiff.ts` at 93f0ef2): from the diff its result
+/// reports, else from its input. `None` when neither says.
+/// Only the outermost input record that says counts, since
+/// providers can nest a copy of the same edit.
+fn tool_line_counts(call: &ToolCall) -> Option<(usize, usize)> {
+    let kind = tool_activity(call, Tense::Settled).kind;
+    if kind != ActivityKind::Edit && kind != ActivityKind::Write {
+        return None;
+    }
+    let output = parse_input(&call.output);
+    let result = as_record(&output);
+    if result
+        .and_then(|r| r.get("truncated"))
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        if let Some(counts) = result.and_then(|r| change_counts(r.get("changes"))) {
+            return Some(counts);
+        }
+        if let Some(diff) = tool_output_diff(&output).or_else(|| result_diff(&output)) {
+            return Some(diff_counts(&diff));
+        }
+    }
+    for fields in input_records(&parse_input(&call.input)) {
+        if let Some(counts) = input_counts(&fields, kind) {
+            return Some(counts);
+        }
+    }
+    None
+}
+
+type Fields = serde_json::Map<String, serde_json::Value>;
+
+fn as_record(value: &serde_json::Value) -> Option<&Fields> {
+    value.as_object()
+}
+
+/// v1 `asRecord`: an object, or a JSON-object string.
+fn as_record_value(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(_) => Some(value.clone()),
+        serde_json::Value::String(text) if text.trim_start().starts_with('{') => {
+            serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .filter(serde_json::Value::is_object)
+        }
+        _ => None,
+    }
+}
+
+/// An input and the records providers nest it in (`raw`,
+/// `input`, `arguments`, ...), outermost first (v1
+/// `inputRecords`, depth capped at 4).
+fn input_records(input: &serde_json::Value) -> Vec<Fields> {
+    const NESTED: [&str; 10] = [
+        "raw",
+        "raw_input",
+        "rawInput",
+        "input",
+        "arguments",
+        "args",
+        "params",
+        "item",
+        "data",
+        "call",
+    ];
+    let Some(root) = as_record_value(input) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    let mut queue = vec![(root, 0usize)];
+    while !queue.is_empty() {
+        let (current, depth) = queue.remove(0);
+        let Some(fields) = current.as_object() else {
+            continue;
+        };
+        records.push(fields.clone());
+        if depth >= 4 {
+            continue;
+        }
+        for key in NESTED {
+            if let Some(nested) = fields.get(key).and_then(as_record_value) {
+                queue.push((nested, depth + 1));
+            }
+        }
+    }
+    records
+}
+
+fn field_str<'a>(fields: &'a Fields, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| fields.get(*key).and_then(serde_json::Value::as_str))
+}
+
+fn diff_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect()
+}
+
+/// Lines both sides keep are neither added nor removed:
+/// unchanged edges, then a longest common subsequence.
+fn replaced_counts(before: &[&str], after: &[&str]) -> (usize, usize) {
+    let mut start = 0;
+    while start < before.len() && start < after.len() && before[start] == after[start] {
+        start += 1;
+    }
+    let mut end = 0;
+    while end < before.len() - start
+        && end < after.len() - start
+        && before[before.len() - 1 - end] == after[after.len() - 1 - end]
+    {
+        end += 1;
+    }
+    let kept = start
+        + end
+        + shared_lines(
+            &before[start..before.len() - end],
+            &after[start..after.len() - end],
+        );
+    (after.len() - kept, before.len() - kept)
+}
+
+/// Lines two texts keep in common (LCS); 0 past 250,000
+/// comparisons, so a huge edit counts whole.
+fn shared_lines(before: &[&str], after: &[&str]) -> usize {
+    if before.is_empty() || after.is_empty() || before.len() * after.len() > 250_000 {
+        return 0;
+    }
+    let mut previous = vec![0usize; after.len() + 1];
+    for line in before {
+        let mut row = vec![0usize; after.len() + 1];
+        for (j, other) in after.iter().enumerate() {
+            row[j + 1] = if line == other {
+                previous[j] + 1
+            } else {
+                previous[j + 1].max(row[j])
+            };
+        }
+        previous = row;
+    }
+    previous[after.len()]
+}
+
+// Some providers report a replaced span whole (every old
+// line, then every new line), so each run of removed and
+// added lines is compared, not just tallied.
+fn diff_counts(diff: &str) -> (usize, usize) {
+    let rows = diff_lines(diff);
+    let (mut additions, mut deletions) = (0usize, 0usize);
+    let (mut removed, mut added): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    let mut flush = |removed: &mut Vec<&str>, added: &mut Vec<&str>| {
+        if !removed.is_empty() || !added.is_empty() {
+            let (a, d) = replaced_counts(removed, added);
+            additions += a;
+            deletions += d;
+            removed.clear();
+            added.clear();
+        }
+    };
+    let mut i = 0;
+    while i < rows.len() {
+        let row = rows[i];
+        // A file header, not a removed "-- " line and an
+        // added "++ " one.
+        if row.starts_with("--- ")
+            && rows.get(i + 1).is_some_and(|r| r.starts_with("+++ "))
+            && rows.get(i + 2).is_some_and(|r| r.starts_with("@@"))
+        {
+            flush(&mut removed, &mut added);
+            i += 2;
+        } else if let Some(line) = row.strip_prefix('-') {
+            if !added.is_empty() {
+                flush(&mut removed, &mut added);
+            }
+            removed.push(line);
+        } else if let Some(line) = row.strip_prefix('+') {
+            added.push(line);
+        } else {
+            flush(&mut removed, &mut added);
+        }
+        i += 1;
+    }
+    flush(&mut removed, &mut added);
+    (additions, deletions)
+}
+
+/// Codex `changes`: a diff per updated file, but the bare
+/// content of a new or deleted one.
+fn change_counts(changes: Option<&serde_json::Value>) -> Option<(usize, usize)> {
+    let mut total: Option<(usize, usize)> = None;
+    for item in changes
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+    {
+        let Some(change) = as_record(item) else {
+            continue;
+        };
+        let diff = ["diff", "unified_diff", "patch"]
+            .iter()
+            .find_map(|key| change.get(*key));
+        let kind = change
+            .get("kind")
+            .and_then(as_record)
+            .and_then(|k| k.get("type"))
+            .and_then(serde_json::Value::as_str);
+        let whole = matches!(kind, Some("add" | "delete"));
+        let counts = match diff.and_then(serde_json::Value::as_str) {
+            Some(text)
+                if !whole
+                    || text.starts_with("diff --git ")
+                    || text.starts_with("@@ ")
+                    || (text.starts_with("--- ")
+                        && text.lines().nth(1).is_some_and(|l| l.starts_with("+++ "))) =>
+            {
+                diff_counts(text)
+            }
+            _ => {
+                let content = diff
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| change.get("content").and_then(serde_json::Value::as_str));
+                let Some(content) = content else {
+                    continue;
+                };
+                let size = diff_lines(content).len();
+                if kind == Some("delete") {
+                    (0, size)
+                } else {
+                    (size, 0)
+                }
+            }
+        };
+        let entry = total.get_or_insert((0, 0));
+        entry.0 += counts.0;
+        entry.1 += counts.1;
+    }
+    total
+}
+
+// OMP names the lines it replaces (`PUT 3.=5:`), inserts
+// at (`PUT >3:`) or cuts (`CUT 3.=5`), then lists only
+// the new ones. None when an operation doesn't say how
+// many lines it covers: a whole block, a paste, a removal.
+fn hashline_counts(text: &str) -> Option<(usize, usize)> {
+    let (mut additions, mut deletions) = (0usize, 0usize);
+    for row in diff_lines(text) {
+        if row.starts_with('+') {
+            additions += 1;
+        } else if ["PUT", "CUT", "REM"].iter().any(|op| {
+            row.strip_prefix(op)
+                .is_some_and(|rest| rest.starts_with([' ', '\t']))
+        }) {
+            if let Some(span) = hashline_range(row) {
+                deletions += span;
+            } else if !is_hashline_insert(row) {
+                return None;
+            }
+        }
+    }
+    (additions > 0 || deletions > 0).then_some((additions, deletions))
+}
+
+fn hashline_range(row: &str) -> Option<usize> {
+    // `PUT a.=b:` or `CUT a.=b` with optional ` @anchor`.
+    let rest = row
+        .strip_prefix("PUT ")
+        .map(|r| r.strip_suffix(':').unwrap_or(r))
+        .or_else(|| {
+            row.strip_prefix("CUT ")
+                .map(|r| r.split_once(" @").map_or(r.trim_end(), |(head, _)| head))
+        })?;
+    let (from, to) = rest.trim_end().split_once(".=")?;
+    let from: usize = from.parse().ok()?;
+    let to: usize = to.parse().ok()?;
+    Some(to + 1 - from)
+}
+
+fn is_hashline_insert(row: &str) -> bool {
+    // `PUT >3:` / `PUT <3:` / `PUT >$:` / `PUT <$:`.
+    let Some(rest) = row.strip_prefix("PUT ") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(['<', '>']) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(':') else {
+        return false;
+    };
+    rest == "$" || (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn replaced_text(fields: &Fields) -> Option<(&str, &str)> {
+    let before = field_str(
+        fields,
+        &[
+            "old_string",
+            "oldString",
+            "oldText",
+            "TargetContent",
+            "target_content",
+            "Target",
+        ],
+    )?;
+    let after = field_str(
+        fields,
+        &[
+            "new_string",
+            "newString",
+            "newText",
+            "ReplacementContent",
+            "replacement_content",
+            "Replacement",
+        ],
+    )?;
+    Some((before, after))
+}
+
+fn edit_list(fields: &Fields) -> Vec<Fields> {
+    ["edits", "Edits", "ReplacementChunks", "replacement_chunks"]
+        .iter()
+        .find_map(|key| fields.get(*key))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| as_record(item).cloned().unwrap_or_default())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn replace_all(fields: &Fields) -> bool {
+    ["replace_all", "replaceAll"]
+        .iter()
+        .any(|key| fields.get(*key).and_then(serde_json::Value::as_bool) == Some(true))
+}
+
+fn input_counts(fields: &Fields, kind: ActivityKind) -> Option<(usize, usize)> {
+    if let Some(counts) = change_counts(fields.get("changes")) {
+        return Some(counts);
+    }
+    // OMP's `input` can also hold `@@` anchors followed by
+    // unsigned lines: only its result can count those.
+    let input = field_str(fields, &["input"]).unwrap_or_default();
+    let hashline = match input.strip_prefix("*** Begin Patch") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        Some(_) => "",
+        None => input,
+    };
+    if hashline.starts_with('[') {
+        return hashline_counts(input);
+    }
+    if input.starts_with("*** Begin Patch") || input.starts_with("diff --git ") {
+        return Some(diff_counts(input));
+    }
+    for key in ["patchText", "patch_text", "patch", "diff"] {
+        if let Some(text) = field_str(fields, &[key])
+            && text.lines().any(|line| {
+                line.starts_with("*** Begin Patch")
+                    || line.starts_with("diff --git ")
+                    || line.starts_with("@@")
+                    || line.starts_with(['-', '+'])
+            })
+        {
+            return Some(diff_counts(text));
+        }
+    }
+    let edits = edit_list(fields);
+    // How many matches a replace-all changed is only known
+    // from its result.
+    if replace_all(fields) || edits.iter().any(replace_all) {
+        return None;
+    }
+    if !edits.is_empty() {
+        let mut total = (0usize, 0usize);
+        for edit in &edits {
+            let (before, after) = replaced_text(edit)?;
+            let (a, d) = replaced_counts(&diff_lines(before), &diff_lines(after));
+            total.0 += a;
+            total.1 += d;
+        }
+        return Some(total);
+    }
+    if kind == ActivityKind::Write
+        && let Some(content) = field_str(fields, &["content", "CodeContent", "Content", "fileText"])
+    {
+        return Some((diff_lines(content).len(), 0));
+    }
+    let (before, after) = replaced_text(fields)?;
+    Some(replaced_counts(&diff_lines(before), &diff_lines(after)))
+}
+
+/// The replaced span as a diff, unchanged edges dropped.
+fn replacement(before: &str, after: &str) -> Option<String> {
+    let (mut a, mut b) = (diff_lines(before), diff_lines(after));
+    let mut start = 0;
+    while start < a.len() && start < b.len() && a[start] == b[start] {
+        start += 1;
+    }
+    while a.len() > start && b.len() > start && a.last() == b.last() {
+        a.pop();
+        b.pop();
+    }
+    let rows: Vec<String> = a[start..]
+        .iter()
+        .map(|line| format!("-{line}"))
+        .chain(b[start..].iter().map(|line| format!("+{line}")))
+        .collect();
+    (!rows.is_empty()).then(|| rows.join("\n"))
+}
+
+fn snippet(fields: &Fields) -> Option<String> {
+    let (before, after) = replaced_text(fields)?;
+    replacement(before, after)
+}
+
+fn structured_patch(value: Option<&serde_json::Value>) -> Option<String> {
+    let mut hunks = Vec::new();
+    for item in value
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+    {
+        let hunk = as_record(item)?;
+        let lines = hunk.get("lines").and_then(serde_json::Value::as_array)?;
+        if lines.is_empty() || !lines.iter().all(serde_json::Value::is_string) {
+            return None;
+        }
+        let header = match (
+            hunk.get("oldStart").and_then(serde_json::Value::as_i64),
+            hunk.get("oldLines").and_then(serde_json::Value::as_i64),
+            hunk.get("newStart").and_then(serde_json::Value::as_i64),
+            hunk.get("newLines").and_then(serde_json::Value::as_i64),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d)) => format!("@@ -{a},{b} +{c},{d} @@"),
+            _ => "@@".to_owned(),
+        };
+        let body: Vec<&str> = lines.iter().filter_map(serde_json::Value::as_str).collect();
+        hunks.push(format!("{header}\n{}", body.join("\n")));
+    }
+    (!hunks.is_empty()).then(|| hunks.join("\n"))
+}
+
+fn file_patch(file: &Fields) -> Option<String> {
+    if let Some(diff) = field_str(file, &["diff", "patch", "diffString"])
+        && !diff.trim().is_empty()
+    {
+        return Some(diff.to_owned());
+    }
+    match field_str(file, &["op"]) {
+        Some("delete") => {
+            if let Some(old) = field_str(file, &["oldText"]) {
+                return replacement(old, "");
+            }
+        }
+        Some("create") => {
+            if let Some(new) = field_str(file, &["newText"]) {
+                return replacement("", new);
+            }
+        }
+        _ => {}
+    }
+    if let Some(new) = field_str(file, &["new"]) {
+        return replacement(field_str(file, &["old"]).unwrap_or_default(), new);
+    }
+    snippet(file)
+}
+
+fn file_patches(files: Option<&serde_json::Value>) -> Option<String> {
+    let mut patches = Vec::new();
+    for value in files
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+    {
+        let file = as_record(value).cloned().unwrap_or_default();
+        let patch = file_patch(&file)?;
+        let path = field_str(&file, &["path", "filePath"]).unwrap_or_default();
+        let title = match field_str(&file, &["sourcePath"]) {
+            Some(source) if !source.is_empty() => format!("{source} \u{2192} {path}"),
+            _ => path.to_owned(),
+        };
+        patches.push(if !title.is_empty() && !patch.starts_with("diff --git ") {
+            format!("diff {title}\n{patch}")
+        } else {
+            patch
+        });
+    }
+    (!patches.is_empty()).then(|| patches.join("\n"))
+}
+
+/// The diff a result reports, in any provider's shape
+/// (v1 `resultDiff`).
+fn result_diff(output: &serde_json::Value) -> Option<String> {
+    let result = as_record(output)?;
+    let details = result.get("details").and_then(as_record);
+    let metadata = result.get("metadata").and_then(as_record);
+    let structured = result.get("structured").and_then(as_record);
+    structured_patch(structured.and_then(|s| s.get("structuredPatch")))
+        .or_else(|| file_patches(details.and_then(|d| d.get("perFileResults"))))
+        .or_else(|| details.and_then(file_patch))
+        .or_else(|| file_patches(metadata.and_then(|m| m.get("files"))))
+        .or_else(|| metadata.and_then(file_patch))
+        .or_else(|| file_patches(result.get("diffs")))
+        .or_else(|| result.get("value").and_then(as_record).and_then(file_patch))
+        .or_else(|| structured.and_then(snippet))
+}
+
+/// A result's own diff field / completed Codex changes
+/// (v1 `toolOutputDiff`).
+fn tool_output_diff(output: &serde_json::Value) -> Option<String> {
+    let result = as_record(output)?;
+    if let Some(diff) = field_str(result, &["diff"])
+        && !diff.trim().is_empty()
+    {
+        return Some(diff.to_owned());
+    }
+    if field_str(result, &["status"]) != Some("completed") {
+        return None;
+    }
+    let changes = result
+        .get("changes")
+        .and_then(serde_json::Value::as_array)?;
+    let mut patches = Vec::new();
+    for change in changes {
+        // Keep the original result visible if a file would
+        // be lost from the preview.
+        let entry = as_record(change)?;
+        let path = field_str(entry, &["path"]).filter(|p| !p.trim().is_empty())?;
+        let diff = field_str(entry, &["diff"])?;
+        let kind = entry.get("kind").and_then(as_record);
+        let path = match kind.and_then(|k| field_str(k, &["move_path", "movePath"])) {
+            Some(moved) if !moved.is_empty() => format!("{path} \u{2192} {moved}"),
+            _ => path.to_owned(),
+        };
+        let patch = diff
+            .replace("\r\n", "\n")
+            .strip_suffix('\n')
+            .unwrap_or(diff)
+            .to_owned();
+        let label = match kind.and_then(|k| field_str(k, &["type"])) {
+            Some("add") => " (new)",
+            Some("delete") => " (deleted)",
+            _ => "",
+        };
+        patches.push(if patch.starts_with("diff --git ") {
+            patch
+        } else {
+            format!("diff {path}{label}\n{patch}")
+        });
+    }
+    (!patches.is_empty()).then(|| patches.join("\n"))
 }
 
 /// The live tail naming the running work (eb888ba): the
@@ -4278,8 +4869,18 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 });
             }
             Some("assistant") => {
-                if turns.last().is_none_or(|t| !t.assistant.is_empty()) {
-                    turns.push(Turn::default());
+                if turns
+                    .last()
+                    .is_none_or(|t| !t.assistant.is_empty() || t.end)
+                {
+                    // Response after a settled segment is a
+                    // continuation (late report), not a rewrite
+                    // of the settled answer (93f0ef2).
+                    let continuation = turns.last().is_some_and(|t| t.end);
+                    turns.push(Turn {
+                        continuation,
+                        ..Turn::default()
+                    });
                 }
                 let Some(turn) = turns.last_mut() else {
                     continue;
@@ -4362,6 +4963,10 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                                         .and_then(serde_json::Value::as_str)
                                         .unwrap_or_default()
                                         .to_owned(),
+                                    output: part
+                                        .get("output")
+                                        .map(serde_json::Value::to_string)
+                                        .unwrap_or_default(),
                                 });
                             }
                             _ => {}
@@ -4379,8 +4984,12 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
             Some("tool_call") => {
                 // Real v1 projection: {role:"tool_call",
                 // call:{id,name,input}} as its own entry.
-                if turns.is_empty() {
-                    turns.push(Turn::default());
+                if turns.is_empty() || turns.last().is_some_and(|t| t.end) {
+                    let continuation = turns.last().is_some_and(|t| t.end);
+                    turns.push(Turn {
+                        continuation,
+                        ..Turn::default()
+                    });
                 }
                 let Some(turn) = turns.last_mut() else {
                     continue;
@@ -4433,6 +5042,10 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default()
                         .to_owned(),
+                    output: entry
+                        .get("output")
+                        .map(serde_json::Value::to_string)
+                        .unwrap_or_default(),
                 });
             }
             Some("turn_summary") => {
@@ -5074,6 +5687,274 @@ mod tests {
         assert!(
             !turn_is_live(&live, 1, ThreadRun::Running),
             "failed never works"
+        );
+    }
+
+    #[test]
+    fn edit_line_counts_match_v1_93f0ef2() {
+        // v1 tool-activity.test.mjs at 93f0ef2, ported whole:
+        // every provider's edits count, from the result's
+        // diff or else the input.
+        let counts = |name: &str, input: serde_json::Value, output: serde_json::Value| {
+            let call = ToolCall {
+                name: name.to_owned(),
+                input: input.to_string(),
+                output: if output.is_null() {
+                    String::new()
+                } else {
+                    output.to_string()
+                },
+                complete: true,
+                ..ToolCall::default()
+            };
+            tool_line_counts(&call)
+        };
+        let text = json!([{"type": "text", "text": "updated"}]);
+        let claude =
+            json!({"file_path": "a", "old_string": "x", "new_string": "y", "replace_all": true});
+        let patch_text = "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** Add File: b\n+p\n+q\n*** End Patch";
+        let cases = vec![
+            (
+                "shared lines skipped",
+                Some((2, 1)),
+                "Edit",
+                json!({"file_path": "a", "old_string": "a\nb\nc", "new_string": "a\nB\nc\nd"}),
+                json!(null),
+            ),
+            (
+                "nested arguments",
+                Some((2, 1)),
+                "Edit",
+                json!({"input": {"arguments": {"file_path": "a", "old_string": "old", "new_string": "new\nline"}}}),
+                json!(null),
+            ),
+            (
+                "multiedit",
+                Some((3, 1)),
+                "MultiEdit",
+                json!({"file_path": "a", "edits": [{"old_string": "x", "new_string": "y"}, {"old_string": "", "new_string": "z\nw"}]}),
+                json!(null),
+            ),
+            (
+                "write content",
+                Some((2, 0)),
+                "Write",
+                json!({"file_path": "a", "content": "one\ntwo\n"}),
+                json!(null),
+            ),
+            (
+                "apply_patch changes diff",
+                Some((2, 1)),
+                "apply_patch",
+                json!({"changes": [{"path": "a", "diff": "--- a\n+++ a\n@@\n-old\n+new\n+more\n ctx"}]}),
+                json!(null),
+            ),
+            (
+                "read has no counts",
+                None,
+                "Read",
+                json!({"file_path": "a"}),
+                json!(null),
+            ),
+            (
+                "Claude replace-all from result",
+                Some((2, 2)),
+                "Edit",
+                claude.clone(),
+                json!({"structured": {"structuredPatch": [{"lines": ["-x", "+y"]}, {"lines": [" k", "-x", "+y"]}]}}),
+            ),
+            (
+                "Claude replace-all unknown",
+                None,
+                "Edit",
+                claude,
+                json!("updated"),
+            ),
+            (
+                "Claude overwriting",
+                Some((1, 1)),
+                "Write",
+                json!({"file_path": "a", "content": "a\nb\nc"}),
+                json!({"structured": {"structuredPatch": [{"lines": [" a", "-x", "+b", " c"]}]}}),
+            ),
+            (
+                "Codex update+add+delete",
+                Some((3, 3)),
+                "apply_patch",
+                json!({"changes": [
+                    {"path": "a", "kind": {"type": "update"}, "diff": "@@ -1 +1 @@\n-x\n+y"},
+                    {"path": "b", "kind": {"type": "add"}, "diff": "- item\nplain\n"},
+                    {"path": "c", "kind": {"type": "delete"}, "diff": "gone\n+ too\n"},
+                ]}),
+                json!(null),
+            ),
+            (
+                "OpenCode result metadata",
+                Some((1, 2)),
+                "edit",
+                json!({"filePath": "a", "oldString": "x", "newString": "y"}),
+                json!({"metadata": {"diff": "@@\n-x\n-x\n+y"}}),
+            ),
+            (
+                "OpenCode patch text",
+                Some((3, 1)),
+                "apply_patch",
+                json!({"patchText": patch_text}),
+                json!(null),
+            ),
+            (
+                "Pi",
+                Some((2, 1)),
+                "edit",
+                json!({"path": "a", "edits": [{"oldText": "x", "newText": "y"}, {"oldText": "k", "newText": "k\nz"}]}),
+                json!({"content": text}),
+            ),
+            (
+                "OMP result diff",
+                Some((1, 1)),
+                "edit",
+                json!({"input": "[a#1A2B]\nPUT 3.=9:\n+y"}),
+                json!({"content": text, "details": {"diff": " 2|k\n-3|x\n+3|y"}}),
+            ),
+            (
+                "OMP line ranges",
+                Some((4, 5)),
+                "edit",
+                json!({"input": "*** Begin Patch\n[a#1A2B]\nPUT 3.=5:\n+y\n+- z\nPUT >8:\n+n\nPUT <2:\n+\nCUT 11.=12\n*** End Patch"}),
+                text.clone(),
+            ),
+            (
+                "OMP whole block unknown",
+                None,
+                "edit",
+                json!({"input": "[a#1A2B]\nPUT 3*:\n+y"}),
+                text,
+            ),
+            (
+                "OMP anchored unknown",
+                None,
+                "edit",
+                json!({"input": "@@:a\nk\ny"}),
+                json!(null),
+            ),
+            (
+                "Antigravity",
+                Some((2, 1)),
+                "Edit",
+                json!({"file_path": "a", "raw": {"Path": "a", "Target": "x\n", "Replacement": "y\nz\n"}}),
+                json!("updated"),
+            ),
+            (
+                "Antigravity several edits",
+                Some((2, 2)),
+                "Edit",
+                json!({"file_path": "a", "raw": {"Edits": [{"Target": "x", "Replacement": "y"}, {"Target": "p", "Replacement": "q"}]}}),
+                json!("updated"),
+            ),
+            (
+                "Antigravity span whole",
+                Some((1, 0)),
+                "Edit",
+                json!({"file_path": "a", "raw": {}}),
+                json!({"diff": "-a\n-b\n+a\n+n\n+b"}),
+            ),
+            (
+                "Antigravity new file",
+                Some((2, 0)),
+                "Write",
+                json!({"file_path": "a", "raw": {"Path": "a", "Content": "x\ny\n"}}),
+                json!("created"),
+            ),
+            (
+                "Cursor ACP snapshots",
+                Some((2, 1)),
+                "edit",
+                json!({"title": "Edit", "raw": null}),
+                json!({"diffs": [{"path": "a", "old": "k\nx\nm\nz", "new": "k\ny\nm\nn\nz"}]}),
+            ),
+            (
+                "Cursor SDK result diff",
+                Some((1, 1)),
+                "edit",
+                json!({"path": "a"}),
+                json!({"status": "success", "value": {"diffString": "--- a\n+++ a\n@@ -1 +1 @@\n-x\n+y"}}),
+            ),
+            (
+                "Cursor SDK new file",
+                Some((2, 0)),
+                "write",
+                json!({"path": "a", "fileText": "x\ny"}),
+                json!({"status": "success", "value": {"linesCreated": 2}}),
+            ),
+            (
+                "Grok search_replace",
+                Some((2, 1)),
+                "search_replace",
+                json!({"title": "Edit a", "raw": {"file_path": "a", "old_string": "x", "new_string": "y\nz"}}),
+                json!(null),
+            ),
+            (
+                "nested copy counts once",
+                Some((2, 1)),
+                "edit",
+                json!({"old_string": "x", "new_string": "y\nz", "raw": {"old_string": "x", "new_string": "y\nz"}}),
+                json!(null),
+            ),
+            (
+                "truncated falls back",
+                Some((1, 1)),
+                "Edit",
+                json!({"file_path": "a", "old_string": "x", "new_string": "y"}),
+                json!({"truncated": true, "diff": "-x"}),
+            ),
+            (
+                "header-lookalike lines",
+                Some((1, 1)),
+                "edit",
+                json!({}),
+                json!({"diff": "@@ -1 +1 @@\n--- note\n+++ note 2"}),
+            ),
+        ];
+        for (label, expected, name, input, output) in cases {
+            assert_eq!(counts(name, input, output), expected, "{label}");
+        }
+        // Grok's search_replace is an edit, not a search.
+        let grok = ToolCall {
+            name: "search_replace".to_owned(),
+            input: json!({"title": "Edit a", "raw": {"file_path": "src/a.ts", "old_string": "x", "new_string": "y"}})
+                .to_string(),
+            complete: true,
+            ..ToolCall::default()
+        };
+        let activity = tool_activity(&grok, Tense::Settled);
+        assert_eq!(activity.kind, ActivityKind::Edit);
+        assert_eq!(activity.verb, "Edited");
+    }
+
+    #[test]
+    fn late_report_continuation_is_not_live_while_idle() {
+        // 93f0ef2: work after a settled segment, no second
+        // turn end — readable, not running while idle.
+        let turns = fold_entries(&[
+            json!({"role":"user","message":{"parts":[{"type":"text","text":"one"}]}}),
+            json!({"role":"assistant","text":"done","complete":true}),
+            json!({"role":"turn_summary","stop_reason":"completed","duration_ms":1000}),
+            json!({"role":"tool_call","complete":true,
+                   "call":{"name":"Bash","input":{"command":"bun test"}}}),
+            json!({"role":"assistant","text":"late report","complete":false}),
+        ]);
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].end && !turns[0].continuation);
+        assert!(turns[1].continuation && !turns[1].end);
+        assert_eq!(turns[1].assistant, "late report");
+        assert_eq!(turns[1].tools.len(), 1);
+        assert!(
+            !turn_is_live(&turns, 1, ThreadRun::Settled),
+            "idle late report does not paint working"
+        );
+        assert!(
+            turn_is_live(&turns, 1, ThreadRun::Running),
+            "thread running still names it live"
         );
     }
 
