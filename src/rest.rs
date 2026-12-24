@@ -24,14 +24,10 @@
 //! 72 at 12 secondary, prev/next/close; From/To 11 tertiary
 //! labels + 104 mono date fields; result rows pad 5/8
 //! radius 8, role 11/500 + date 11, snippet 12/16 truncate.
-//! Onboarding (`onboarding/{Welcome,Hero,flow,Grid,Cta}.tsx`):
-//! window layer, flat canvas `#f3f3f4`/`#0b0b0c`, dot grid
-//! 24; hero mark 64, headline clamp(40, 6.4vw, 76),
-//! subline 17/25.5 width 500, CTA pill 44 pad 22/18 15/600,
-//! ghost "Connect to another machine", "Press Enter to
-//! start" at bottom 28; progress "Agents · 1 of 3" + three
-//! 28x4 segments top-right; scenes hero/agents/projects/
-//! prefs in that order.
+//! Onboarding redesign lives in `crate::onboarding` +
+//! `crate::orbital` + `crate::onboarding_style` +
+//! `crate::gargantua` (v1 `onboarding/` at `04b022b`);
+//! this file only carries its state and overlay mount.
 //! Machines is the Settings > Machines pane
 //! (`settings/Machines.tsx`, r5 ref): "Your network" card
 //! with the couldn't-find-Tailscale row + Get Tailscale pill
@@ -124,9 +120,8 @@ use crate::search_rpc::{
     PALETTE_DEBOUNCE, SearchData, SearchFetch, find_day, first_index_from, step_index, target_of,
 };
 use crate::{
-    ARCHIVE, ARROW_R, CALENDAR, CHECK, CHEV_D, CHEV_R, EDIT, FEATHER, FOLDER, GEAR, HISTORY,
-    LAPTOP, LOGO, MARK, PANEL_R, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue,
-    label, reconnect,
+    ARCHIVE, CALENDAR, CHECK, CHEV_D, CHEV_R, EDIT, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP, MARK,
+    PANEL_R, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue, label, reconnect,
 };
 
 static TERM: Icon = glyph(
@@ -612,11 +607,31 @@ pub struct Rest {
     seen_palette_tab: PaletteTab,
     seen_find: (String, String, String),
     find_at: f64,
-    /// Onboarding scene 0 hero, 1 agents, 2 projects, 3 prefs.
+    /// Onboarding scene 0 hero, 1 agents, 2 projects,
+    /// 3 style, 4 connect (v1 `flow.ts` SCENE_ORDER).
     pub onboard: Option<usize>,
     pub onboard_agent: usize,
     pub onboard_projects: Vec<bool>,
     pub onboard_permission: usize,
+    /// Scenes left at least once (stepper checkmarks).
+    pub onboard_visited: [bool; 5],
+    /// Orbital Capture detail card target; None shows the
+    /// default agent's card until Escape dismisses it.
+    pub onboard_card: Option<usize>,
+    pub onboard_card_dismissed: bool,
+    /// Reduced-motion still (seeded reference paint).
+    pub onboard_still: bool,
+    /// Gargantua B-roll clock seconds / phase / tick.
+    pub onboard_elapsed: f32,
+    pub onboard_phase: f32,
+    pub onboard_tick: usize,
+    /// Projects import mode + style-scene local picks.
+    pub onboard_import_mode: usize,
+    pub onboard_writing: usize,
+    pub onboard_backdrop: usize,
+    pub onboard_icon_anim: bool,
+    pub onboard_density: usize,
+    pub onboard_diff: usize,
     pub machines: Vec<Machine>,
     /// A `network.status` answer has landed (or the scene
     /// seeded its rows): the loading line hides.
@@ -778,6 +793,19 @@ impl Default for Rest {
             onboard_agent: 1,
             onboard_projects: vec![true, true, false],
             onboard_permission: 0,
+            onboard_visited: [false; 5],
+            onboard_card: None,
+            onboard_card_dismissed: false,
+            onboard_still: false,
+            onboard_elapsed: 0.0,
+            onboard_phase: 0.0,
+            onboard_tick: 0,
+            onboard_import_mode: 0,
+            onboard_writing: 0,
+            onboard_backdrop: 0,
+            onboard_icon_anim: true,
+            onboard_density: 0,
+            onboard_diff: 0,
             machines: Vec::new(),
             machines_loaded: false,
             machines_live: false,
@@ -854,7 +882,7 @@ pub enum Step {
 }
 
 impl Rest {
-    fn intent(&mut self, call: String) {
+    pub(crate) fn intent(&mut self, call: String) {
         self.intents.push(call);
     }
 
@@ -1829,7 +1857,12 @@ fn primary(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'st
 }
 
 /// Ghost button (v1 kit Button ghost).
-fn ghost(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
+pub(crate) fn ghost(
+    key: &str,
+    text: &str,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
     row()
         .key(key.to_owned())
         .role("button")
@@ -1957,7 +1990,7 @@ fn kbd(keys: &[&str], t: Tokens) -> El {
 }
 
 /// Segmented control (v1 kit Segmented sm, neutral).
-fn segmented(
+pub(crate) fn segmented(
     key: &str,
     options: &[String],
     active: usize,
@@ -3313,7 +3346,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             s.record_nav();
             open_machines(s);
         }
-        PaletteAction::ReplayWelcome => s.rest.onboard = Some(0),
+        PaletteAction::ReplayWelcome => crate::onboarding::reopen(s),
         PaletteAction::MigrateThread => {
             s.features.migrate_open = true;
             s.features.migrate_error = None;
@@ -3457,6 +3490,9 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     // yield to the PTY (v1 focused terminal).
     if s.features.login_term_focused {
         return false;
+    }
+    if crate::onboarding::key(s, ev) {
+        return true;
     }
     if ev.key == Key::Escape && s.settings.open && !s.settings.tools_query.text.is_empty() {
         // Tools search (v1 43caa04): Escape clears a typed
@@ -4351,440 +4387,6 @@ fn find_bar(s: &State, t: Tokens) -> El {
     // Transcript card starts at x=308 (rail 52 + sidebar 256);
     // v1 anchors right 16 inside it: 1280-8-16-440 = 816.
     panel.absolute(815.0, 55.0)
-}
-
-/// Onboarding layer (v1 `onboarding/Welcome.tsx`): flat
-/// canvas, dot grid, progress top-right, one scene at a time.
-fn onboarding(s: &State, t: Tokens) -> El {
-    let scene = s.rest.onboard.unwrap_or(0);
-    let canvas = if t.dark {
-        Color::srgb(0x000B_0B0C)
-    } else {
-        Color::srgb(0x00F3_F3F4)
-    };
-    // Dot grid every 48 (v1 24; halved so the element count
-    // stays sane — recorded deviation, docs/r4-rest.md).
-    // v1 base dots are near-invisible (they light around the
-    // pointer); the r5 ref shows them at ~3% over canvas.
-    let mut grid = col().key("onboarding-grid").absolute(24.0, 24.0);
-    for _ in 0..16 {
-        let mut line = row().h(48.0).gap(45.5);
-        for _ in 0..26 {
-            line = line.child(el().size(2.5, 2.5).radius(1.25).fill(t.dim(0.035)));
-        }
-        grid = grid.child(line);
-    }
-    let (step_label, step) = match scene {
-        1 => ("Agents · 1 of 3", 1),
-        2 => ("Projects · 2 of 3", 2),
-        3 => ("Preferences · 3 of 3", 3),
-        _ => ("", 0),
-    };
-    let mut segments = row().gap(4.0);
-    for n in 1..=3 {
-        segments = segments.child(el().size(28.0, 4.0).radius(2.0).fill(if step >= n {
-            t.text
-        } else {
-            t.dim(0.12)
-        }));
-    }
-    let chrome = row()
-        .key("onboarding-chrome")
-        .h(46.0)
-        .items_center()
-        .px(20.0)
-        .child(el().grow(1.0))
-        .child(if scene == 0 {
-            el().size(0.0, 0.0)
-        } else {
-            row()
-                .items_center()
-                .gap(10.0)
-                .child(label(step_label, 12.5, 500.0, t.dim(0.62)))
-                .child(segments)
-        });
-    // Keyed per scene so retained identity does not shift
-    // across the hero/agents/projects/prefs child counts.
-    let body = match scene {
-        1 => onboard_agents(s, t),
-        2 => onboard_projects(s, t),
-        3 => onboard_prefs(s, t),
-        _ => onboard_hero(t),
-    }
-    .key(format!("onboarding-scene-{scene}"));
-    col()
-        .key("onboarding")
-        .w_full()
-        .h_full()
-        .fill(canvas)
-        .child(grid)
-        .child(chrome)
-        .child(body)
-        .absolute(0.0, 0.0)
-}
-
-/// CTA pill (v1 `onboarding/Cta.tsx`): 44 tall, radius 22.
-fn cta(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
-    row()
-        .key(key.to_owned())
-        .role("button")
-        .label(text.to_owned())
-        .h(44.0)
-        .items_center()
-        .gap(8.0)
-        .pl(22.0)
-        .pr(18.0)
-        .radius(22.0)
-        .fill(t.text)
-        .hover(t.dim(0.85))
-        .press_fill(t.dim(0.75))
-        .shadow(6.0, 24.0, Color::BLACK.alpha(0.22))
-        .on_press(on_press)
-        .child(label(text, 15.0, 600.0, t.composer))
-        // 62b5248 ref: plain arrow glyph, no disc.
-        .child(icon(&ARROW_R, 16.0).color(t.composer))
-}
-
-fn onboard_hero(t: Tokens) -> El {
-    // v1 hero anchors (r5 ref): mark ink y184, headline caps
-    // 282/361 (76px, pitch 79, tight tracking, break after
-    // "task"), subline 457, CTA 532, Press row bottom 28.
-    let headline = |line: &str| {
-        label(line, 76.0, 600.0, t.text).font(font(76.0, 600.0).lh(79.0).tracking(-2.2))
-    };
-    col()
-        .grow(1.0)
-        .items_center()
-        .pb(28.0)
-        .px(32.0)
-        .child(el().h(126.0))
-        .child(icon(&LOGO, 64.0).color(t.text))
-        .child(el().h(36.0))
-        .child(headline("Start another task").key("onboarding-headline"))
-        .child(headline("while your agent works."))
-        .child(el().h(20.0))
-        .child(
-            col()
-                .w(500.0)
-                .items_center()
-                .child(
-                    label(
-                        "Run Claude Code, Codex, OpenCode, Cursor, and Antigravity",
-                        17.0,
-                        400.0,
-                        t.dim(0.58),
-                    )
-                    .font(font(17.0, 400.0).lh(25.5)),
-                )
-                .child(
-                    label(
-                        "in parallel. Review changes when you’re ready.",
-                        17.0,
-                        400.0,
-                        t.dim(0.58),
-                    )
-                    .font(font(17.0, 400.0).lh(25.5)),
-                ),
-        )
-        // CTA top y532 and ghost text y598 in the
-        // refs: 1px more above, 1px more between.
-        .child(el().h(31.0))
-        .child(
-            col()
-                .items_center()
-                .gap(11.0)
-                .child(cta(
-                    "onboarding-start",
-                    "Get started",
-                    t,
-                    |s: &mut State| {
-                        s.rest.onboard = Some(1);
-                    },
-                ))
-                .child(ghost(
-                    "onboarding-connect",
-                    "Connect to another machine",
-                    t,
-                    |s: &mut State| open_add_machine(s),
-                )),
-        )
-        .child(el().grow(1.0))
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(label("Press", 12.0, 400.0, t.dim(0.45)))
-                .child(kbd(&["Enter"], t))
-                .child(label("to start", 12.0, 400.0, t.dim(0.45))),
-        )
-}
-
-/// Scene shell for agents/projects/prefs: centred column,
-/// heading, card, Back + Continue row.
-fn onboard_scene(
-    title: &str,
-    desc: &str,
-    card: El,
-    next_label: &str,
-    t: Tokens,
-    next: fn(&mut State),
-) -> El {
-    col()
-        .grow(1.0)
-        .items_center()
-        .justify_center()
-        .pb(24.0)
-        .child(
-            col()
-                .w(560.0)
-                .gap(6.0)
-                .child(label(title, 34.0, 600.0, t.text))
-                .child(label(desc, 15.0, 400.0, t.dim(0.62)).wrap()),
-        )
-        .child(el().h(24.0))
-        .child(card)
-        .child(el().h(24.0))
-        .child(
-            row()
-                .w(560.0)
-                .items_center()
-                .child(ghost("onboarding-back", "Back", t, |s: &mut State| {
-                    if let Some(scene) = s.rest.onboard {
-                        s.rest.onboard = Some(scene.saturating_sub(1));
-                    }
-                }))
-                .child(el().grow(1.0))
-                .child(cta(
-                    "onboarding-continue",
-                    next_label,
-                    t,
-                    move |s: &mut State| {
-                        next(s);
-                    },
-                )),
-        )
-}
-
-fn onboard_card(t: Tokens) -> El {
-    col()
-        .w(560.0)
-        .padding(8.0)
-        .radius(16.0)
-        .fill(t.card)
-        .border(1.0, t.wash(0.10))
-        .shadow(4.0, 24.0, Color::BLACK.alpha(0.08))
-}
-
-fn onboard_agents(s: &State, t: Tokens) -> El {
-    let mut card = onboard_card(t);
-    for (i, name) in crate::AGENTS.iter().enumerate().take(5) {
-        let on = s.rest.onboard_agent == i;
-        card = card.child(
-            row()
-                .key(format!("onboarding-agent-{i}"))
-                .role("button")
-                .label((*name).to_owned())
-                .a11y_selected(on)
-                .h(48.0)
-                .items_center()
-                .gap(12.0)
-                .px(12.0)
-                .radius(10.0)
-                .fill(if on { t.wash(0.05) } else { Color::TRANSPARENT })
-                .hover(t.wash(0.04))
-                .on_press(move |s: &mut State| s.rest.onboard_agent = i)
-                .child(icon(&MARK, 16.0).color(crate::CLAUDE))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .child(label(name, 14.5, 500.0, t.text))
-                        .child(label(
-                            if i == 1 {
-                                "Default agent"
-                            } else {
-                                "Installed on this computer"
-                            },
-                            12.5,
-                            400.0,
-                            t.dim(0.55),
-                        )),
-                )
-                .child(if on {
-                    icon(&CHECK, 16.0).color(t.text)
-                } else {
-                    el().size(16.0, 16.0)
-                }),
-        );
-    }
-    onboard_scene(
-        "Bring your agents",
-        "Pick the agent new threads start with. Choose it in Settings › General anytime.",
-        card,
-        "Continue",
-        t,
-        |s: &mut State| {
-            s.agent = s.rest.onboard_agent;
-            s.rest.intent(format!(
-                "settings.update {{ default_provider: {} }}",
-                crate::AGENT_KINDS[s.rest.onboard_agent.min(7)]
-            ));
-            s.rest.onboard = Some(2);
-        },
-    )
-}
-
-fn onboard_projects(s: &State, t: Tokens) -> El {
-    let mut card = onboard_card(t);
-    for (i, p) in s.projects.iter().enumerate() {
-        let on = s.rest.onboard_projects.get(i).copied().unwrap_or(false);
-        card = card.child(
-            row()
-                .key(format!("onboarding-project-{i}"))
-                .role("button")
-                .label(p.name.clone())
-                .a11y_selected(on)
-                .h(48.0)
-                .items_center()
-                .gap(12.0)
-                .px(12.0)
-                .radius(10.0)
-                .hover(t.wash(0.04))
-                .on_press(move |s: &mut State| {
-                    if let Some(flag) = s.rest.onboard_projects.get_mut(i) {
-                        *flag = !*flag;
-                    }
-                })
-                .child(
-                    el().size(20.0, 20.0)
-                        .radius(6.0)
-                        .center()
-                        .fill(if on { t.text } else { Color::TRANSPARENT })
-                        .border(1.0, t.wash(0.18))
-                        .child(if on {
-                            icon(&CHECK, 13.0).color(t.composer)
-                        } else {
-                            el().size(13.0, 13.0)
-                        }),
-                )
-                .child(icon(&FOLDER, 17.0).color(t.pack(0x00FE_C844)))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .child(label(&p.name, 14.5, 500.0, t.text))
-                        .child(label(
-                            &format!("{} threads", p.threads.len()),
-                            12.5,
-                            400.0,
-                            t.dim(0.55),
-                        )),
-                ),
-        );
-    }
-    onboard_scene(
-        "Pick the projects to bring in.",
-        "Found in your agents’ chat history. Scan again, or choose a folder to work in.",
-        card,
-        "Continue",
-        t,
-        |s: &mut State| {
-            let picked = s.rest.onboard_projects.iter().filter(|f| **f).count();
-            s.rest
-                .intent(format!("projects.import {{ count: {picked} }}"));
-            s.rest.onboard = Some(3);
-        },
-    )
-}
-
-fn onboard_prefs(s: &State, t: Tokens) -> El {
-    let mut card = onboard_card(t).child(
-        row()
-            .h(48.0)
-            .items_center()
-            .gap(12.0)
-            .px(12.0)
-            .child(icon(&MOON, 16.0).color(t.pack(0x0070_B8F3)))
-            .child(
-                col()
-                    .grow(1.0)
-                    .child(label("Appearance", 14.5, 500.0, t.text))
-                    .child(label(
-                        "You can change these anytime in Settings.",
-                        12.5,
-                        400.0,
-                        t.dim(0.55),
-                    )),
-            )
-            .child(segmented(
-                "onboarding-theme",
-                &["Light".to_owned(), "Dark".to_owned()],
-                usize::from(t.dark),
-                t,
-                |s: &mut State, i: usize| {
-                    s.mode = if i == 1 {
-                        crate::Mode::Dark
-                    } else {
-                        crate::Mode::Light
-                    };
-                    s.settings.theme = i;
-                },
-            )),
-    );
-    card = card.child(el().h(1.0).mx(12.0).my(4.0).fill(t.wash(0.08)));
-    card = card.child(
-        label(
-            "When an agent wants to change something",
-            12.5,
-            500.0,
-            t.dim(0.55),
-        )
-        .px(12.0)
-        .pt(6.0)
-        .pb(2.0),
-    );
-    for (i, (_, name, desc)) in crate::PERMISSION_MODES.iter().enumerate() {
-        let on = s.rest.onboard_permission == i;
-        card = card.child(
-            row()
-                .key(format!("onboarding-permission-{i}"))
-                .role("button")
-                .label((*name).to_owned())
-                .a11y_selected(on)
-                .min_h(44.0)
-                .items_center()
-                .gap(12.0)
-                .px(12.0)
-                .py(6.0)
-                .radius(10.0)
-                .fill(if on { t.wash(0.05) } else { Color::TRANSPARENT })
-                .hover(t.wash(0.04))
-                .on_press(move |s: &mut State| s.rest.onboard_permission = i)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .child(label(name, 14.0, 500.0, t.text))
-                        .child(label(desc, 12.5, 400.0, t.dim(0.55)).wrap()),
-                )
-                .child(if on {
-                    icon(&CHECK, 16.0).color(t.text)
-                } else {
-                    el().size(16.0, 16.0)
-                }),
-        );
-    }
-    onboard_scene(
-        "Make it yours",
-        "Appearance and defaults. You can change these anytime in Settings.",
-        card,
-        "Start building",
-        t,
-        |s: &mut State| {
-            s.permission = s.rest.onboard_permission;
-            s.rest.intent("onboarding.completed = true".to_owned());
-            s.rest.onboard = None;
-            s.new_chat = true;
-        },
-    )
 }
 
 /// Opens Settings on the Machines tab and re-reads
@@ -8540,7 +8142,7 @@ fn term_menu(s: &State, t: Tokens) -> Option<El> {
 /// by `view` in main.rs, not here.
 pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     if s.rest.onboard.is_some() {
-        let layer = onboarding(s, t);
+        let layer = crate::onboarding::view(s, t);
         // Dialogs mount over the welcome in v1.
         if s.rest.dialog.is_some() {
             return Some(

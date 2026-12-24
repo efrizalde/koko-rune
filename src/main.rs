@@ -48,9 +48,14 @@ mod edit_menu;
 mod features;
 mod file_icons;
 mod front_matter;
+mod gargantua;
+mod gargantua_paint;
 mod machines_rpc;
 mod markdown_preview;
 mod notify;
+mod onboarding;
+mod onboarding_style;
+mod orbital;
 mod projects;
 mod pull_follow;
 mod quote;
@@ -10313,6 +10318,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             0.0
         };
         s.toast_clock = now;
+        // Gargantua B-roll clock (hero/agents, live only;
+        // seeded stills set onboard_still).
+        #[expect(clippy::cast_possible_truncation, reason = "frame dt clamped to 1s")]
+        if onboarding::tick(s, dt as f32) {
+            clicks_changed = true;
+            tx.request_poll();
+        }
         if s.toasts.needs_tick() {
             let before = s.toasts.visible.len();
             for delivery in s.toasts.tick(dt) {
@@ -11345,8 +11357,31 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
             s.rest.find_query = TextEdit::new("compare-and-swap");
             s.rest.seed_find();
         }
-        2 => s.rest.onboard = Some(0),
-        3 => s.rest.onboard = Some(1),
+        2 => {
+            // Reduced-motion still, as the 04b022b refs paint.
+            s.rest.onboard = Some(0);
+            s.rest.onboard_still = true;
+        }
+        3 => {
+            s.rest.onboard = Some(1);
+            s.rest.onboard_still = true;
+            s.rest.onboard_visited[0] = true;
+        }
+        10 => {
+            s.rest.onboard = Some(2);
+            s.rest.onboard_still = true;
+            s.rest.onboard_visited = [true, true, false, false, false];
+        }
+        11 => {
+            s.rest.onboard = Some(3);
+            s.rest.onboard_still = true;
+            s.rest.onboard_visited = [true, true, true, false, false];
+        }
+        12 => {
+            s.rest.onboard = Some(4);
+            s.rest.onboard_still = true;
+            s.rest.onboard_visited = [true, true, true, true, false];
+        }
         4 => {
             // Machines is the Settings pane in the v1
             // Tailscale-missing state (r5 ref).
@@ -11790,6 +11825,15 @@ fn main() {
             }),
             ("onboarding-agents", |s: &mut State| {
                 seed_rest(s, Mode::Light, 3);
+            }),
+            ("onboarding-projects", |s: &mut State| {
+                seed_rest(s, Mode::Light, 10);
+            }),
+            ("onboarding-style", |s: &mut State| {
+                seed_rest(s, Mode::Light, 11);
+            }),
+            ("onboarding-connect", |s: &mut State| {
+                seed_rest(s, Mode::Light, 12);
             }),
             ("machines", |s: &mut State| seed_rest(s, Mode::Light, 4)),
             ("machines-dark", |s: &mut State| seed_rest(s, Mode::Dark, 4)),
@@ -13083,18 +13127,21 @@ mod tests {
                 .iter()
                 .any(|i| i.starts_with("network.rename"))
         );
-        // Onboarding hero -> agents -> projects -> prefs -> done,
-        // entered via the palette's Replay welcome command.
+        // Onboarding hero -> agents -> projects -> style ->
+        // connect -> done, entered via Replay welcome.
         click(&mut rt, "rail-home");
         command!("Replay welcome");
         assert!(rt.find("onboarding").is_some());
         click(&mut rt, "onboarding-start");
         assert_eq!(rt.state.rest.onboard, Some(1));
-        click(&mut rt, "onboarding-continue");
+        assert!(rt.state.rest.onboard_visited[0]);
+        click(&mut rt, "agents-continue");
         assert_eq!(rt.state.rest.onboard, Some(2));
-        click(&mut rt, "onboarding-continue");
+        click(&mut rt, "projects-primary");
         assert_eq!(rt.state.rest.onboard, Some(3));
-        click(&mut rt, "onboarding-continue");
+        click(&mut rt, "onboarding-style-continue");
+        assert_eq!(rt.state.rest.onboard, Some(4));
+        click(&mut rt, "onboarding-done");
         assert_eq!(rt.state.rest.onboard, None);
         assert!(rt.state.new_chat);
         // Inline rename via palette command commits locally and
