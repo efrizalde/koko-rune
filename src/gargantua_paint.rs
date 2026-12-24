@@ -18,11 +18,17 @@ fn layers_el(
     height: f32,
 ) -> El {
     let colors = palette(t);
+    // GPUIX paints the line height rounded to whole px:
+    // the backdrop's 15.2 lands at a 15.0 pitch in the
+    // 04b022b refs (glyph rows drift +1px per ~80px
+    // against a 15.2 paint, dx exact). Grid math keeps
+    // the source 15.2; only the paint rounds.
+    let paint_lh = line_height.round();
     let mut root = el().key(key.to_owned()).size(width, height);
     for (tier, content) in layers.into_iter().enumerate() {
         root = root.child(
             text(content)
-                .font(font(font_size, 400.0).mono().lh(line_height))
+                .font(font(font_size, 400.0).mono().lh(paint_lh))
                 .color(colors[tier])
                 .absolute(0.0, 0.0),
         );
