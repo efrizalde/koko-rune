@@ -73,8 +73,17 @@
 //! Loading ("Loading tasks…"), first-load failure (v1
 //! `LoadFailure`: "Couldn’t load tasks" + Try again), loaded
 //! refresh failure (problem line, rows stay), and the empty
-//! state are v1's. Send-to-agent (`tasks.items.send`) is not
-//! wired yet and still records an intent. Search is
+//! state are v1's. Send to agent opens the run composer
+//! (v1 `TaskDock`/`RunComposer` subset, docs/r5-tasks.md):
+//! a prompt field under the detail; sending queues
+//! `tasks.items.send` (or `tasks.items.followup` when the
+//! latest run is live / needs review, v1's default kind)
+//! with the composer's current provider/model/effort/
+//! permission picks, and the settle upserts + notices
+//! "{key} started". Hide hints is v1 `prefs({showHints:
+//! false})`: a device-local preference (`task-prefs.json`
+//! in the app root, v1 `koko.tasks.prefs:local`), never a
+//! daemon call; Display re-enables it. Search is
 //! daemon-wired (R5, docs/search-r5.md): the palette's
 //! Archived/All rows read `threads.search` and find reads
 //! `threads.find` over the whole history, debounced with
@@ -358,6 +367,67 @@ pub struct Task {
     pub created_at: String,
     /// RFC 3339 last update (upsert freshness tiebreak).
     pub updated_at: String,
+    /// Notes attached as context (v1 `note_ids`); sent with
+    /// a run, plus `source_note_id`, as v1 `RunComposer`.
+    pub note_ids: Vec<String>,
+    /// The note whose checklist line created this task.
+    pub source_note_id: Option<String>,
+    /// Saved follow-up text for the next run (v1
+    /// `pending_followup`); the daemon delivers + clears it
+    /// on send, the composer only names it.
+    pub pending_followup: Option<String>,
+    /// Latest run (v1 `latestRun`: highest `number`), when
+    /// the task has been sent before.
+    pub run: Option<TaskRun>,
+}
+
+impl Task {
+    /// v1 `RunComposer` default kind: follow up when a run
+    /// exists and is live or the task needs review.
+    pub fn followup_default(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| run.live() || self.status == TaskStatus::NeedsReview)
+    }
+
+    /// Notes a run carries (v1 `RunComposer` notes memo):
+    /// attached + source, deduped, order kept.
+    pub fn run_note_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for id in self
+            .note_ids
+            .iter()
+            .chain(self.source_note_id.iter())
+            .filter(|id| !id.trim().is_empty())
+        {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+}
+
+/// One task run (v1 `TaskRun` subset the composer reads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRun {
+    /// 1-based within the task.
+    pub number: u64,
+    /// `running|waiting|completed|failed|interrupted`.
+    pub state: String,
+    /// The run's thread (follow-up target / Open).
+    pub thread_id: String,
+    /// Provider kind that ran it (follow-up tray label).
+    pub provider_kind: String,
+    /// Model that ran it, when reported.
+    pub model: Option<String>,
+}
+
+impl TaskRun {
+    /// v1 `isLiveRun`.
+    pub fn live(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "waiting")
+    }
 }
 
 /// One live tasks call queued for the daemon client
@@ -392,6 +462,39 @@ pub enum TaskCall {
     Delete { id: String },
     /// `tasks.items.restore { id }` (delete Undo).
     Restore { id: String },
+    /// `tasks.items.send` (v1 `RunComposer.send`, single
+    /// task): provider/model/effort/permission are the app
+    /// composer's current picks (v1 keeps per-project send
+    /// prefs + tray pickers; owed), `prompt` is the typed
+    /// instruction, notes ride as `note_ids`. The daemon
+    /// adds the task mention + saved follow-up itself.
+    /// `key` only names the settle notice ("{key} started").
+    Send {
+        id: String,
+        key: String,
+        provider_kind: String,
+        provider_instance: String,
+        model: Option<String>,
+        effort: Option<String>,
+        permission_mode: String,
+        project_id: Option<String>,
+        prompt: String,
+        note_ids: Vec<String>,
+    },
+    /// `tasks.items.followup { id, text }` (v1 follow-up
+    /// kind): queued/sent to the latest run, or saved for
+    /// the next run when no run can receive it.
+    Followup {
+        id: String,
+        /// Latest run number, for the settle notice copy.
+        run_number: u64,
+        /// The run was live at send (Queued vs Sent copy).
+        live: bool,
+        /// `pending_followup` before sending; the settle
+        /// compares to tell saved-for-next-run from sent.
+        pending_before: Option<String>,
+        text: String,
+    },
 }
 
 impl TaskCall {
@@ -406,6 +509,8 @@ impl TaskCall {
             }
             Self::Delete { .. } => "delete the task",
             Self::Restore { .. } => "restore the task",
+            Self::Send { .. } => "send the task to an agent",
+            Self::Followup { .. } => "send the follow-up",
         }
     }
 }
@@ -739,6 +844,24 @@ pub struct Rest {
     pub task_quick: TextEdit,
     pub task_display_open: bool,
     pub task_show_done: bool,
+    /// v1 `prefs.showHints` (default true): the hints bar
+    /// paints only while set. Device-local, persisted in
+    /// `task-prefs.json` once live (seeded scenes keep the
+    /// default and never read/write it).
+    pub task_show_hints: bool,
+    /// Stored hints pref folded (or set by hand) already;
+    /// arms persistence, dock `md_prefs_loaded` pattern.
+    task_hints_loaded: bool,
+    /// Run composer open on this task id (v1 `composer:
+    /// [id]` from the detail); `None` = closed. The draft
+    /// survives close/reopen for the same task (v1 draft
+    /// key), a different task starts fresh.
+    pub task_run_open: Option<String>,
+    /// Run composer prompt draft.
+    pub task_run_draft: TextEdit,
+    /// A send/followup is out (composer busy; draft kept
+    /// until the settle, v1 composer send discipline).
+    pub task_run_busy: bool,
     pub dialog: Option<Dialog>,
     pub dialog_input: TextEdit,
     /// Add-machine address field (v1 join needs code+address).
@@ -872,6 +995,11 @@ impl Default for Rest {
             task_quick: TextEdit::default(),
             task_display_open: false,
             task_show_done: true,
+            task_show_hints: true,
+            task_hints_loaded: false,
+            task_run_open: None,
+            task_run_draft: TextEdit::default(),
+            task_run_busy: false,
             dialog: None,
             dialog_input: TextEdit::default(),
             dialog_address: TextEdit::default(),
@@ -1423,6 +1551,10 @@ impl Rest {
             rank: 0.0,
             created_at: String::new(),
             updated_at: String::new(),
+            note_ids: Vec::new(),
+            source_note_id: None,
+            pending_followup: None,
+            run: None,
         };
         self.tasks_seeded = true;
         self.tasks = vec![
@@ -1574,6 +1706,62 @@ impl Rest {
         self.task_outbox.push(TaskCall::List);
     }
 
+    /// Folds the stored hints pref once, on first live
+    /// proof (a list answer or its failure): v1 reads
+    /// `koko.tasks.prefs:local` at startup, but this file
+    /// cannot hook startup (main-owned), and seeded scenes
+    /// must keep the default. Missing/unreadable = default
+    /// true, never an error surface (v1 persist load).
+    fn load_task_hints_once(&mut self) {
+        if self.task_hints_loaded || self.tasks_seeded {
+            return;
+        }
+        self.task_hints_loaded = true;
+        let path = crate::bundle::app_root().join("task-prefs.json");
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(show) = task_hints_pref(&value)
+        {
+            self.task_show_hints = show;
+        }
+    }
+
+    /// v1 `prefs({ showHints: false })` (Hide hints).
+    pub fn hide_task_hints(&mut self) {
+        self.task_show_hints = false;
+        self.persist_task_hints();
+    }
+
+    /// v1 DisplayMenu "Show keyboard hints" toggle.
+    pub fn toggle_task_hints(&mut self) {
+        self.task_show_hints = !self.task_show_hints;
+        self.persist_task_hints();
+    }
+
+    /// Paint already flipped; persist device-locally
+    /// (never a daemon call). A failed write keeps the
+    /// choice this run and names itself in the problem
+    /// line instead of pretending it stuck.
+    fn persist_task_hints(&mut self) {
+        if self.tasks_seeded {
+            return;
+        }
+        let show = self.task_show_hints;
+        // A hand-set choice wins over a stored one a later
+        // list answer would fold.
+        self.task_hints_loaded = true;
+        let root = crate::bundle::app_root();
+        let saved = std::fs::create_dir_all(&root).and_then(|()| {
+            std::fs::write(
+                root.join("task-prefs.json"),
+                serde_json::json!({ "showHints": show }).to_string(),
+            )
+        });
+        if let Err(err) = saved {
+            self.task_problem = Some(format!("Couldn’t save the hints preference: {err}"));
+        }
+    }
+
     /// The open task's id, so a replace/upsert keeps the
     /// detail on the same task across reordering.
     fn open_task_id(&self) -> Option<String> {
@@ -1593,6 +1781,7 @@ impl Rest {
     /// daemon order — the list view groups by status and
     /// rank order inside a group is the daemon's.
     pub fn apply_task_list(&mut self, tasks: Vec<Task>) {
+        self.load_task_hints_once();
         let open = self.open_task_id();
         self.tasks = tasks;
         self.task_loaded = true;
@@ -1689,6 +1878,53 @@ impl Rest {
                 self.task_deleted = Some(id.clone());
                 self.task_problem = None;
             }
+            TaskCall::Send { key, .. } => {
+                // v1: upsert, toast "{key} started" (its Open
+                // action is owed — no toast surface here),
+                // composer closes, draft clears.
+                if let Some(task) = task {
+                    self.apply_task(task);
+                }
+                self.task_run_busy = false;
+                self.task_run_open = None;
+                self.task_run_draft = TextEdit::default();
+                self.task_problem = None;
+                self.notice = Some(format!("{key} started"));
+            }
+            TaskCall::Followup {
+                run_number,
+                live,
+                pending_before,
+                ..
+            } => {
+                // v1 toast copy keys off `sent_to`, which the
+                // settle seam (Option<Task>) cannot carry
+                // without touching main.rs; a saved follow-up
+                // is exactly the answer whose
+                // `pending_followup` grew past what the call
+                // saw before sending.
+                let saved = task.as_ref().is_some_and(|task| {
+                    task.pending_followup.as_deref() != pending_before.as_deref()
+                        && task
+                            .pending_followup
+                            .as_deref()
+                            .is_some_and(|text| !text.trim().is_empty())
+                });
+                if let Some(task) = task {
+                    self.apply_task(task);
+                }
+                self.task_run_busy = false;
+                self.task_run_open = None;
+                self.task_run_draft = TextEdit::default();
+                self.task_problem = None;
+                self.notice = Some(if saved {
+                    "Saved for the next run".to_owned()
+                } else if *live {
+                    format!("Queued for Run {run_number}")
+                } else {
+                    format!("Sent to Run {run_number}")
+                });
+            }
         }
     }
 
@@ -1699,6 +1935,7 @@ impl Rest {
     pub fn apply_task_failed(&mut self, call: &TaskCall, reason: String) {
         match call {
             TaskCall::List => {
+                self.load_task_hints_once();
                 self.task_loading = false;
                 self.task_error = Some(reason);
             }
@@ -1706,11 +1943,23 @@ impl Rest {
                 self.task_creating = false;
                 self.task_problem = Some(format!("Couldn’t {}: {reason}", call.action()));
             }
+            TaskCall::Send { .. } | TaskCall::Followup { .. } => {
+                // Composer stays open with its draft (v1 send
+                // failure keeps the typed prompt).
+                self.task_run_busy = false;
+                self.task_problem = Some(format!("Couldn’t {}: {reason}", call.action()));
+            }
             _ => {
                 self.task_problem = Some(format!("Couldn’t {}: {reason}", call.action()));
             }
         }
     }
+}
+
+/// Stored `showHints` (v1 `readTaskPrefs` flag rule): only
+/// a real boolean counts, anything else keeps the default.
+fn task_hints_pref(value: &serde_json::Value) -> Option<bool> {
+    value.get("showHints").and_then(serde_json::Value::as_bool)
 }
 
 /// One checklist line of a task body (v1 acceptance
@@ -7077,6 +7326,10 @@ fn submit_quick(s: &mut State) {
             rank: 0.0,
             created_at: String::new(),
             updated_at: String::new(),
+            note_ids: Vec::new(),
+            source_note_id: None,
+            pending_followup: None,
+            run: None,
         });
         s.rest.task_quick = TextEdit::default();
         s.rest.task_quick_open = false;
@@ -7155,6 +7408,126 @@ fn toggle_criterion_at(s: &mut State, i: usize, ci: usize) {
         body,
         expected_revision: task.revision,
     };
+    s.rest.task_problem = None;
+    s.rest.task_outbox.push(call);
+}
+
+/// Opens the run composer on a task (v1 detail dock field
+/// / Send to agent: `composer: [id]`). The draft is kept
+/// per task across close/reopen (v1 draft key); opening a
+/// different task starts a fresh draft.
+fn open_task_run(s: &mut State, i: usize) {
+    let Some(task) = s.rest.tasks.get(i) else {
+        return;
+    };
+    let id = if task.id.is_empty() {
+        task.key.clone()
+    } else {
+        task.id.clone()
+    };
+    if s.rest.task_run_open.as_deref() != Some(id.as_str()) {
+        s.rest.task_run_draft = TextEdit::default();
+    }
+    s.rest.task_run_open = Some(id);
+    s.rest.task_problem = None;
+}
+
+/// Run composer submit (v1 `RunComposer.send`, single
+/// task): follow-up kind when the latest run is live /
+/// needs review, else a new run with the app composer's
+/// current provider/model/effort/permission picks (v1 tray
+/// pickers + per-project send prefs owed). Nothing paints
+/// as sent before the daemon settle; failure keeps the
+/// draft in the open composer.
+fn submit_task_run(s: &mut State, i: usize) {
+    let Some(task) = s.rest.tasks.get(i).cloned() else {
+        return;
+    };
+    let prompt = s.rest.task_run_draft.text.trim().to_owned();
+    if prompt.is_empty() || s.rest.task_run_busy {
+        return;
+    }
+    if s.rest.tasks_seeded || task.id.is_empty() {
+        s.rest.task_problem = Some("Seeded scene tasks can’t be sent to an agent.".to_owned());
+        return;
+    }
+    if task.followup_default()
+        && let Some(run) = task.run.as_ref()
+    {
+        let call = TaskCall::Followup {
+            id: task.id.clone(),
+            run_number: run.number,
+            live: run.live(),
+            pending_before: task.pending_followup.clone(),
+            text: prompt,
+        };
+        s.rest.task_run_busy = true;
+        s.rest.task_problem = None;
+        s.rest.task_outbox.push(call);
+        return;
+    }
+    // Provider: the composer's pick when usable, else the
+    // first available catalog row (v1 fallback), else v1's
+    // install-an-agent error. An empty catalog (not loaded
+    // yet) sends the seeded-rail pick, as the main composer
+    // send does.
+    let (provider_kind, provider_instance, picked) = if s.catalog.is_empty() {
+        (
+            crate::agent_kind(s, s.agent).to_owned(),
+            s.instance
+                .clone()
+                .unwrap_or_else(|| crate::agent_instance(s, s.agent)),
+            true,
+        )
+    } else if let Some(row) = s.catalog.get(s.agent).filter(|row| row.available) {
+        (
+            row.kind.clone(),
+            s.instance
+                .clone()
+                .or_else(|| row.instances.first().cloned())
+                .unwrap_or_else(|| "default".to_owned()),
+            true,
+        )
+    } else if let Some(row) = s.catalog.iter().find(|row| row.available) {
+        (
+            row.kind.clone(),
+            row.instances
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "default".to_owned()),
+            false,
+        )
+    } else {
+        s.rest.task_problem = Some("Install a coding agent, then try again.".to_owned());
+        return;
+    };
+    // Project: the task's own, else the first project (v1
+    // composer default; its project picker is owed). A
+    // global task with no project anywhere cannot run.
+    let project_id = if task.project_id.is_empty() {
+        match s.projects.iter().find(|project| !project.id.is_empty()) {
+            Some(project) => Some(project.id.clone()),
+            None => {
+                s.rest.task_problem = Some("Choose a project to run these tasks in.".to_owned());
+                return;
+            }
+        }
+    } else {
+        Some(task.project_id.clone())
+    };
+    let call = TaskCall::Send {
+        id: task.id.clone(),
+        key: task.key.clone(),
+        provider_kind,
+        provider_instance,
+        model: picked.then(|| s.model_id.clone()).flatten(),
+        effort: picked.then(|| s.effort.clone()).flatten(),
+        permission_mode: crate::PERMISSION_WIRE[s.permission.min(3)].to_owned(),
+        project_id,
+        prompt,
+        note_ids: task.run_note_ids(),
+    };
+    s.rest.task_run_busy = true;
     s.rest.task_problem = None;
     s.rest.task_outbox.push(call);
 }
@@ -7361,6 +7734,16 @@ fn tasks_content(s: &State, t: Tokens) -> El {
                     },
                     t,
                     |s: &mut State| s.rest.task_show_done = !s.rest.task_show_done,
+                ))
+                .child(button(
+                    "task-show-hints",
+                    if s.rest.task_show_hints {
+                        "Hide keyboard hints"
+                    } else {
+                        "Show keyboard hints"
+                    },
+                    t,
+                    |s: &mut State| s.rest.toggle_task_hints(),
                 )),
         );
     }
@@ -7549,6 +7932,11 @@ fn tasks_content(s: &State, t: Tokens) -> El {
             .child(kbd(keys, t))
             .child(label(text, 12.0, 400.0, t.dim(0.5)))
     };
+    if !s.rest.task_show_hints {
+        // v1 `footVisible`: hints off (or composer open)
+        // paints no bar at all.
+        return body;
+    }
     body.child(
         row()
             .h(36.0)
@@ -7568,9 +7956,7 @@ fn tasks_content(s: &State, t: Tokens) -> El {
                 "task-hide-hints",
                 "Hide hints",
                 t,
-                |s: &mut State| {
-                    s.rest.intent("tasks.prefs { showHints: false }".to_owned());
-                },
+                |s: &mut State| s.rest.hide_task_hints(),
             )),
     )
 }
@@ -7685,11 +8071,12 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
                 ))
                 .child(label(&task.project, 12.5, 400.0, t.dim(0.55)))
                 .child(el().grow(1.0))
-                .child(primary("task-run", "Send to agent", t, |s: &mut State| {
-                    // Owed: tasks.items.send + run composer
-                    // (docs/r5-tasks.md); intent only, no fake run.
-                    s.rest.intent("tasks.items.send { id }".to_owned());
-                })),
+                .child(primary(
+                    "task-run",
+                    "Send to agent",
+                    t,
+                    move |s: &mut State| open_task_run(s, i),
+                )),
         );
     // Live bodies carry criteria as checklist lines; the
     // prose paints without them (they paint below).
@@ -7742,6 +8129,15 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
             );
         }
     }
+    let run_open = s.rest.task_run_open.as_deref()
+        == Some(if task.id.is_empty() {
+            task.key.as_str()
+        } else {
+            task.id.as_str()
+        });
+    if run_open {
+        column = column.child(el().h(18.0)).child(task_run_composer(s, i, t));
+    }
     col()
         .key("task-detail")
         .grow(1.0)
@@ -7751,6 +8147,115 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
         .corners([0.0, 12.0, 12.0, 0.0])
         .border(0.6, t.card_edge)
         .child(column.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+}
+
+/// Run composer (v1 `RunComposer` subset): tray line naming
+/// the task (and the run, when following up), saved
+/// follow-up / linked-notes lines, prompt field, Send.
+/// Provider/model/permission tray pickers are owed; the
+/// send carries the app composer's current picks.
+fn task_run_composer(s: &State, i: usize, t: Tokens) -> El {
+    let task = &s.rest.tasks[i];
+    let followup = task.followup_default();
+    let mut panel = col()
+        .key("task-run-composer")
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .border(0.5, t.wash(0.10))
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(label(&task.key, 12.5, 600.0, t.text))
+                .child(
+                    label(
+                        &match (&task.run, followup) {
+                            (Some(run), true) => format!(
+                                "Run {} · {} · {}",
+                                run.number,
+                                run.provider_kind,
+                                if run.live() {
+                                    "running"
+                                } else {
+                                    "needs review"
+                                }
+                            ),
+                            _ => "New run".to_owned(),
+                        },
+                        12.5,
+                        400.0,
+                        t.dim(0.55),
+                    )
+                    .grow(1.0)
+                    .truncate(),
+                )
+                .child(ghost("task-run-close", "Hide", t, |s: &mut State| {
+                    s.rest.task_run_open = None;
+                })),
+        );
+    if !followup
+        && let Some(pending) = task
+            .pending_followup
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    {
+        panel = panel.child(
+            label(
+                &format!("Next run includes: {pending}"),
+                12.0,
+                400.0,
+                t.dim(0.55),
+            )
+            .wrap(),
+        );
+    }
+    let notes = task.run_note_ids().len();
+    if !followup && notes > 0 {
+        panel = panel.child(label(
+            &format!(
+                "{notes} linked {} included",
+                if notes == 1 { "note" } else { "notes" }
+            ),
+            12.0,
+            400.0,
+            t.dim(0.55),
+        ));
+    }
+    panel.child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text_input(&s.rest.task_run_draft, font(13.5, 400.0))
+                    .key("task-run-input")
+                    .label("Task prompt")
+                    .color(t.text)
+                    .placeholder(
+                        if followup {
+                            "Ask for follow-up changes…".to_owned()
+                        } else {
+                            format!("Tell an agent what to do with {}…", task.key)
+                        },
+                        t.dim(0.4),
+                    )
+                    .on_edit(|s: &mut State| &mut s.rest.task_run_draft)
+                    .grow(1.0)
+                    .shrink(),
+            )
+            .child(primary(
+                "task-run-send",
+                if s.rest.task_run_busy {
+                    "Sending…"
+                } else {
+                    "Send"
+                },
+                t,
+                move |s: &mut State| submit_task_run(s, i),
+            )),
+    )
 }
 
 /// Alert dialog shell (v1 `kit/AlertDialog.tsx`): 512 card,
@@ -8495,6 +9000,10 @@ mod tests {
             rank: 0.0,
             created_at: "2026-12-09T09:00:00Z".to_owned(),
             updated_at: updated_at.to_owned(),
+            note_ids: Vec::new(),
+            source_note_id: None,
+            pending_followup: None,
+            run: None,
         }
     }
 
@@ -8594,6 +9103,111 @@ mod tests {
         );
         assert_eq!(rest.tasks.len(), 1);
         assert!(rest.task_deleted.is_none());
+    }
+
+    #[test]
+    fn run_send_and_followup_settles() {
+        let mut rest = Rest::default();
+        let mut task = live_task("k1", 1, "2026-12-09T10:00:00Z");
+        task.key = "TSK-1".to_owned();
+        task.note_ids = vec!["n1".to_owned(), "n2".to_owned()];
+        task.source_note_id = Some("n1".to_owned());
+        assert_eq!(task.run_note_ids(), vec!["n1", "n2"], "deduped, order kept");
+        assert!(!task.followup_default(), "no run: new run");
+        rest.apply_task_list(vec![task]);
+        // Send settle: upsert, composer closes, draft clears,
+        // v1 toast copy as the notice.
+        rest.task_run_open = Some("k1".to_owned());
+        rest.task_run_draft = TextEdit::new("do it");
+        rest.task_run_busy = true;
+        let mut started = live_task("k1", 2, "2026-12-09T11:00:00Z");
+        started.status = TaskStatus::Running;
+        started.run = Some(TaskRun {
+            number: 1,
+            state: "running".to_owned(),
+            thread_id: "t1".to_owned(),
+            provider_kind: "codex".to_owned(),
+            model: None,
+        });
+        assert!(started.followup_default(), "live run: follow up");
+        rest.apply_task_settled(
+            &TaskCall::Send {
+                id: "k1".to_owned(),
+                key: "TSK-1".to_owned(),
+                provider_kind: "codex".to_owned(),
+                provider_instance: "default".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: "supervised".to_owned(),
+                project_id: Some("p1".to_owned()),
+                prompt: "do it".to_owned(),
+                note_ids: vec!["n1".to_owned()],
+            },
+            Some(started),
+        );
+        assert_eq!(rest.notice.as_deref(), Some("TSK-1 started"));
+        assert!(rest.task_run_open.is_none() && !rest.task_run_busy);
+        assert_eq!(rest.task_run_draft.text, "");
+        assert_eq!(rest.tasks[0].status, TaskStatus::Running);
+        // Follow-up into the live run: Queued copy.
+        rest.task_run_open = Some("k1".to_owned());
+        rest.task_run_busy = true;
+        let followup = |pending_before: Option<String>| TaskCall::Followup {
+            id: "k1".to_owned(),
+            run_number: 1,
+            live: true,
+            pending_before,
+            text: "also this".to_owned(),
+        };
+        rest.apply_task_settled(
+            &followup(None),
+            Some(live_task("k1", 3, "2026-12-09T12:00:00Z")),
+        );
+        assert_eq!(rest.notice.as_deref(), Some("Queued for Run 1"));
+        // Saved for the next run: pending grew past the call's.
+        let mut saved = live_task("k1", 4, "2026-12-09T13:00:00Z");
+        saved.pending_followup = Some("also this".to_owned());
+        rest.apply_task_settled(&followup(None), Some(saved));
+        assert_eq!(rest.notice.as_deref(), Some("Saved for the next run"));
+        // Send failure keeps composer + draft, names the action.
+        rest.task_run_open = Some("k1".to_owned());
+        rest.task_run_draft = TextEdit::new("retry me");
+        rest.task_run_busy = true;
+        rest.apply_task_failed(&followup(None), "boom".to_owned());
+        assert!(!rest.task_run_busy);
+        assert_eq!(rest.task_run_open.as_deref(), Some("k1"));
+        assert_eq!(rest.task_run_draft.text, "retry me");
+        assert!(
+            rest.task_problem
+                .as_deref()
+                .unwrap()
+                .contains("send the follow-up")
+        );
+    }
+
+    #[test]
+    fn hints_pref_parse_and_seeded_guard() {
+        assert_eq!(
+            task_hints_pref(&serde_json::json!({ "showHints": false })),
+            Some(false)
+        );
+        assert_eq!(task_hints_pref(&serde_json::json!({})), None);
+        assert_eq!(
+            task_hints_pref(&serde_json::json!({ "showHints": "no" })),
+            None,
+            "junk keeps the default (v1 flag rule)"
+        );
+        // Seeded scenes flip in memory only: no load, no write.
+        let mut rest = Rest {
+            tasks_seeded: true,
+            ..Rest::default()
+        };
+        assert!(rest.task_show_hints, "v1 default");
+        rest.hide_task_hints();
+        assert!(!rest.task_show_hints);
+        assert!(!rest.task_hints_loaded, "persistence never arms seeded");
+        rest.load_task_hints_once();
+        assert!(!rest.task_hints_loaded);
     }
 
     #[test]
