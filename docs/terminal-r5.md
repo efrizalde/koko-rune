@@ -231,10 +231,9 @@ marks only, no VT emulator:
 
 ## Owed / leftovers
 
-- Copy/find/latest/explain/fix/select-all surfaces:
-  chords claimed in the pane, nothing behind them yet —
-  selection/copy and scrollback find wait on the VT
-  emulator / selection model.
+- Copy/find/latest/select-all surfaces landed round10
+  (docs/owed-term-signin-r10.md); explain/fix staging
+  still claimed-only.
 - Real-kokod verification of create/list/input against the
   bundled daemon (device test still zero; fake-daemon
   frames only). `data` vs `text` is settled by v1 source.
@@ -246,12 +245,13 @@ marks only, no VT emulator:
   report encoding, synchronized mode tracked, OSC
   palette/colour queries, DA/DSR/DECRQM replies, OSC 133
   marks by row identity through scroll/reflow). Paint
-  reads styled runs + shape-aware cursor. Still owed:
-  mouse click wiring (no pointer coordinates in pane
-  handlers), synchronized-output frame hold,
-  blink/overline paint.
+  reads styled runs + shape-aware cursor. Mouse click/
+  wheel wiring + selection/copy/find landed round10
+  (docs/owed-term-signin-r10.md). Still owed:
+  synchronized-output frame hold, blink/overline paint,
+  right-click context menu, SGR-pixels coordinates.
 - `terminals.visibility` / `activity.set` votes, agent-CLI
   menu, per-tab close buttons, activity badges on
-  background tabs, scrollback find, selection/copy.
+  background tabs.
 - Pane resize on window resize (pane is fixed 538 today;
   resize fires for foreign-sized listed terminals).

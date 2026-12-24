@@ -7011,9 +7011,13 @@ fn usage_tabs(s: &State, t: Tokens) -> El {
                 .on_press(move |s: &mut State| {
                     if s.features.limits_tab != limits {
                         s.features.limits_tab = limits;
-                        // Each tab entry re-reads (v1 effects).
+                        // Each tab entry re-reads (v1 effects);
+                        // the choice persists (v1 `usage.tab`).
                         s.features.usage_requested = false;
                         s.features.limits_requested = false;
+                        if let Err(err) = s.features.save_usage_prefs() {
+                            s.rest.notice = Some(format!("Could not save usage tab: {err}"));
+                        }
                     }
                 })
                 .child(label(name, 13.0, 500.0, t.text)),
@@ -7225,6 +7229,42 @@ fn limit_card(
     } else if show_machine && let Some(machine) = &entry.machine_name {
         body = body.child(label(&format!("On {machine}"), 11.0, 400.0, t.dim(0.62)));
     }
+    if let Some((provider, instance)) = features::stale_fix(entry) {
+        // Sign-in action (v1 `staleFix` + `sign_in`): the
+        // account sheet (`useAccountLogin`) is not ported
+        // yet, so this takes v1's own fallback —
+        // Settings > Accounts, provider preselected where
+        // the pane knows it — never a dead button. The
+        // instance rides the key/label so the card names
+        // which account is signed out.
+        let _ = &instance;
+        body = body.child(
+            row()
+                .key(format!(
+                    "usage-sign-in-{}-{}",
+                    provider,
+                    instance.as_deref().unwrap_or("default")
+                ))
+                .role("button")
+                .label("Sign in")
+                .items_center()
+                .px(4.0)
+                .py(2.0)
+                .radius(6.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.settings.open = true;
+                    s.settings.tab = settings::ACCOUNTS_TAB;
+                    if let Some(at) = ["codex", "claude-code", "cursor", "antigravity"]
+                        .iter()
+                        .position(|kind| *kind == provider)
+                    {
+                        s.settings.account_sel = at;
+                    }
+                })
+                .child(label("Sign in", 12.0, 500.0, t.text)),
+        );
+    }
     body
 }
 
@@ -7261,7 +7301,17 @@ fn limits_view(s: &State, t: Tokens) -> El {
                     Color::TRANSPARENT
                 })
                 .hover(t.wash(0.05))
-                .on_press(move |s: &mut State| s.features.limits_fill = fill_mode)
+                .on_press(move |s: &mut State| {
+                    // v1 `setLimitFillMode`: switch every bar
+                    // at once, remember across restarts
+                    // (`usage.fill-mode`).
+                    if s.features.limits_fill != fill_mode {
+                        s.features.limits_fill = fill_mode;
+                        if let Err(err) = s.features.save_usage_prefs() {
+                            s.rest.notice = Some(format!("Could not save fill mode: {err}"));
+                        }
+                    }
+                })
                 .child(label(name, 13.0, 500.0, t.text)),
         );
     }
@@ -8178,6 +8228,9 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Local notification prefs (quiet hours etc.) load
     // live only; seeded scenes keep the defaults.
     s.settings.notify = features::NotifyPrefs::load();
+    // Usage fill/tab prefs load live only; seeded scenes
+    // keep remaining + Usage tab.
+    s.features.load_usage_prefs();
     // Agent toasts: nothing predating this window announces.
     s.toasts.started_unix = daemon::now_unix();
     s.settings.load_question_drafts();
