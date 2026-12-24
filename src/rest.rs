@@ -4341,11 +4341,13 @@ fn onboard_hero(t: Tokens) -> El {
                     .font(font(17.0, 400.0).lh(25.5)),
                 ),
         )
-        .child(el().h(30.0))
+        // CTA top y532 and ghost text y598 in the
+        // refs: 1px more above, 1px more between.
+        .child(el().h(31.0))
         .child(
             col()
                 .items_center()
-                .gap(10.0)
+                .gap(11.0)
                 .child(cta(
                     "onboarding-start",
                     "Get started",
@@ -6971,6 +6973,9 @@ fn tasks_content(s: &State, t: Tokens) -> El {
     body.child(
         row()
             .h(36.0)
+            // Caps paint y784-801 in the refs, 1px
+            // above the centred row.
+            .pb(2.0)
             .items_center()
             .gap(20.0)
             .px(20.0)

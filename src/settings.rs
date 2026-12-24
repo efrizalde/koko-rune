@@ -4726,7 +4726,10 @@ fn nav(s: &State, t: Tokens) -> El {
 fn general_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     vec![
-        section_general(
+        // First section sits 1px taller in the refs:
+        // Worktrees header/card and Threads header all
+        // paint 1px below the unadjusted flow.
+        col().pb(1.0).child(section_general(
             "New threads",
             vec![
                 setting_row(
@@ -4773,17 +4776,21 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                 ),
             ],
             t,
-        ),
+        )),
         section_general(
             "Worktrees",
             vec![
+                // Card top paints 1px lower in the refs
+                // (section shift above); first row gives
+                // the pixel back so divider/bottom stay.
                 switch_row(
                     "Fetch the base branch for new worktrees",
                     "A new worktree starts from the newest remote commit when the local base branch is only behind it. A slow or unreachable remote never blocks a chat.",
                     "fetch_base_branch",
                     st,
                     t,
-                ),
+                )
+                .mb(-1.0),
                 switch_row(
                     "Remove eligible archived worktrees",
                     "Automatically remove clean, merged worktrees after archiving. Keeps branches and conversation history; continuing restores the folder.",
@@ -5001,50 +5008,57 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
     for (i, name) in ["Light", "Dark", "System"].iter().enumerate() {
         let on = i == st.theme;
         let card = preview(i).border(1.0, if on { accent(t) } else { t.wash(0.10) });
-        theme_cards = theme_cards.child(
-            col()
-                .key(format!("settings-theme-{i}"))
-                .role("button")
-                .label((*name).to_owned())
-                .a11y_selected(on)
-                .grow(1.0)
-                .on_press(move |s: &mut State| {
-                    s.settings.theme = i;
-                    s.mode = if i == 1 { Mode::Dark } else { Mode::Light };
-                    s.settings
-                        .patch("appearance", ["light", "dark", "system"][i]);
-                })
-                .child(card)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(7.0)
-                        .pt(15.0)
-                        .child(
-                            icon(
-                                match i {
-                                    1 => &MOON,
-                                    2 => &DEVICES,
-                                    _ => &SUN,
-                                },
-                                16.0,
-                            )
-                            // Ref marks are mono outline ink;
-                            // only the selected System is accent.
-                            .color(if i == 2 {
-                                accent(t)
-                            } else {
-                                t.text
-                            }),
+        let mut theme_col = col()
+            .key(format!("settings-theme-{i}"))
+            .role("button")
+            .label((*name).to_owned())
+            .a11y_selected(on)
+            .grow(1.0)
+            .on_press(move |s: &mut State| {
+                s.settings.theme = i;
+                s.mode = if i == 1 { Mode::Dark } else { Mode::Light };
+                s.settings
+                    .patch("appearance", ["light", "dark", "system"][i]);
+            })
+            .child(card)
+            .child(
+                row()
+                    .items_center()
+                    .gap(7.0)
+                    .pt(15.0)
+                    .child(
+                        icon(
+                            match i {
+                                1 => &MOON,
+                                2 => &DEVICES,
+                                _ => &SUN,
+                            },
+                            16.0,
                         )
-                        .child(label(
-                            name,
-                            13.0,
-                            if on { 600.0 } else { 400.0 },
-                            if on { accent(t) } else { t.text },
-                        )),
-                ),
-        );
+                        // Ref marks are mono outline ink;
+                        // only the selected System is accent.
+                        .color(if i == 2 { accent(t) } else { t.text }),
+                    )
+                    .child(label(
+                        name,
+                        13.0,
+                        if on { 600.0 } else { 400.0 },
+                        if on { accent(t) } else { t.text },
+                    )),
+            );
+        if on {
+            // Selected card carries a 2px accent ring at
+            // 30% outside the border in the refs; the
+            // card's own clip would eat an inner overlay.
+            theme_col = theme_col.child(
+                el().w(221.0)
+                    .h(116.0)
+                    .radius(12.0)
+                    .border(2.0, accent(t).alpha(0.30))
+                    .absolute(-2.0, -2.0),
+            );
+        }
+        theme_cards = theme_cards.child(theme_col);
     }
     let theme_section = col()
         .pb(33.0)
@@ -5076,16 +5090,18 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                     },
                 ),
                 t,
-            ),
+            )
+            // Divider paints 1px above the shared
+            // section divider shift in this pane;
+            // Advanced margin below compensates flow.
+            .mb(-1.0),
             row()
                 .items_center()
                 .gap(8.0)
                 .px(18.0)
                 .py(14.0)
-                // Ref Advanced text sits 1px above the
-                // row pitch; chevron is mono dim, not
-                // accent (49fe014 appearance refs).
-                .mt(-1.0)
+                // Chevron is mono dim, not accent
+                // (49fe014 appearance refs).
                 .mb(1.0)
                 .child(icon(&CHEV_R, 12.0).color(t.dim(0.62)))
                 .child(label("Advanced", 14.0, 500.0, t.text).grow(1.0))
@@ -5608,7 +5624,8 @@ fn installed_section(s: &State, t: Tokens) -> El {
         );
     }
     let mut rows = Vec::new();
-    for provider in &s.catalog {
+    let last = s.catalog.len().saturating_sub(1);
+    for (idx, provider) in s.catalog.iter().enumerate() {
         let kind = provider.kind.clone();
         let enabled = st
             .disabled_providers
@@ -5740,7 +5757,10 @@ fn installed_section(s: &State, t: Tokens) -> El {
             .pl(8.0)
             .pr(18.0)
             .pt(14.0)
-            .pb(13.5)
+            // Last row carries 2px more below the text:
+            // card bottom and the registry section paint
+            // 2px below the divider pitch in the refs.
+            .pb(if idx == last { 15.5 } else { 13.5 })
             .gap(8.0)
             .child(head);
         if expanded && let Some(path) = &provider.binary_path {
@@ -6864,6 +6884,9 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
             .child(
                 col()
                     .mt(-2.0)
+                    // Card bottom border paints 1px above
+                    // the ref line (447 vs 448).
+                    .pb(1.0)
                     .radius(12.0)
                     .border(1.0, t.wash(0.09))
                     .clip_rounded(12.0)
@@ -7456,6 +7479,10 @@ pub fn view(s: &State, t: Tokens) -> El {
         .key("settings-content")
         .grow(1.0)
         .h_full()
+        // Scroll viewport stops above the shell's
+        // bottom frame line (ref y811), which the
+        // pane card otherwise paints over.
+        .pb(1.0)
         .min_h(0.0)
         .items_center()
         .fill(t.content)
@@ -10547,7 +10574,9 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     let sliver = |width: f32, alpha: f32| {
         el().w(width)
             .h(5.0)
-            .mb(-2.0)
+            // Sliver tops pitch 4 in the refs
+            // (443/447, front card top 451).
+            .mb(-1.0)
             .corners([10.0, 10.0, 0.0, 0.0])
             .fill(t.popover.alpha(alpha))
             // Border fades with the sheet (refs: sliver
@@ -10567,7 +10596,10 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
         .fill(t.popover)
         .border(1.0, t.wash(0.076))
         .child(
-            row().mt(7.0).mb(-2.0).mx(6.0).child(el().grow(1.0)).child(
+            // Card top moved down 2 with the slivers;
+            // hide row gives it back so body pitch
+            // (well/options) stays on the ref rows.
+            row().mt(5.0).mb(-2.0).mx(6.0).child(el().grow(1.0)).child(
                 row()
                     .key("request-hide")
                     .role("button")
@@ -10723,9 +10755,10 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 .key(format!("request-option-{i}"))
                 .role("button")
                 .label(name.clone())
-                // Highlighted row 33: options below land on
-                // the ref rows (Allow y617, Decline y652).
-                .min_h(if highlighted { 33.0 } else { 32.0 })
+                // Highlighted fill ends y601 in the refs;
+                // mb keeps Allow/Decline on their rows.
+                .min_h(32.0)
+                .mb(if highlighted { 1.0 } else { 0.0 })
                 .items_center()
                 .gap(10.0)
                 .px(8.0)
