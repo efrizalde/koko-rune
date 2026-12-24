@@ -79,3 +79,35 @@ Unsigned (SmartScreen may warn), Grope's Windows
 device test still zero — not release-ready.
 Literal 100.00% is not reachable (text AA/LCD
 fringe + brand glyphs); do not promise it.
+
+## Round-17b: syntax/backdrop + palette/search + appearance
+
+Merged to main `dacbbc6`: `feat/theme-syntax-backdrop-r17`
+`f72d261` (curated/derived syntax slots into dock editor,
+derived ANSI terminal palette + OSC 4/10/12 reporting,
+window backdrops: per-variant config in
+`theme-studio.json`, Background page, gradient/live frame
+math under scrim; image kind paints surface tint until
+Rune exposes an image layer), `feat/appearance-parity-r17`
+`7e954fe`, `feat/theme-palette-search` `ad25505` (palette
+Themes group, Clear background, settings search ids/
+deep-link pages, translucent composer, sidebar opacity
+default 80). Theme studio sheet/import-export lane still
+in flight; dock-editor r17 lane produced no commit.
+
+Exact measure vs `8b581ff` refs, snaps from main CI
+51578734733 linux success (69 scenes), Δ8, 48 frames:
+
+- **18-surface mean 95.7109% — 4.2891 behind**
+- **per-image mean 95.4608% — 4.5392 behind**
+
+settings-appearance 79.835 -> 86.985 (light 87.38,
+dark 86.59) from the heading/window-material fixes;
+every other surface unchanged at 2dp from the round-17
+table (composer 97.780, sidebar 97.665, dock 94.7107,
+editor-dark 93.80 worst non-appearance frame).
+Eye-checked appearance light vs ref: v1-like; remaining
+delta is share/+ icons, Customize/Copy code (studio
+lane), and the Advanced row suffix. Windows job still
+in progress at measure time; zips refresh from the
+first green windows CI at/after `dacbbc6`.
