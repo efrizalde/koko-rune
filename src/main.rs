@@ -6741,7 +6741,9 @@ fn quota_edit(at: usize) -> fn(&mut State) -> &mut TextEdit {
 /// click/autofocus keys and paste go to the program.
 /// Root chords yield while it holds focus.
 fn account_terminal_el(s: &State, t: Tokens) -> El {
-    let mono = font(12.0, 400.0).mono().lh(21.0).tracking(-0.22);
+    // Same v1 terminal metrics as the pane: 11.667px
+    // weight 300, one glyph per 7px cell.
+    let mono = font(12.0 * 7.0 / 7.2, 300.0).mono().lh(21.0);
     let mut screen = col()
         .key("account-terminal")
         .role("textbox")
@@ -6796,21 +6798,32 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
                 continue;
             }
             let rgb = |color: terminal::TermColor| t.term_color(session, color);
+            let bright = |color: terminal::TermColor| match color {
+                terminal::TermColor::Indexed(i) if pen.bold && i < 8 => {
+                    rgb(terminal::TermColor::Indexed(i + 8))
+                }
+                other => rgb(other),
+            };
+            let default_fg = if t.dark {
+                Color::srgb(0x00ED_F1F7)
+            } else {
+                Color::srgb(0x001C_2129)
+            };
             let mut span = Span::new(span_start, span_end);
             let fg = if pen.hidden {
                 Some(Color::TRANSPARENT)
             } else if pen.inverse {
                 Some(pen.bg.map_or(t.content, rgb))
             } else {
-                pen.fg.map(rgb)
+                pen.fg.map(bright)
             };
             if let Some(color) = fg {
-                span = span.color(if pen.dim { color.alpha(0.55) } else { color });
+                span = span.color(if pen.dim { color.alpha(0.5) } else { color });
             } else if pen.dim {
-                span = span.color(t.dim(0.42));
+                span = span.color(default_fg.alpha(0.5));
             }
             let bg = if pen.inverse {
-                Some(pen.fg.map_or(t.text, rgb))
+                Some(pen.fg.map_or(t.text, bright))
             } else {
                 pen.bg.map(rgb)
             };
@@ -6818,13 +6831,17 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
                 span = span.bg(color, 0.0);
             }
             if pen.bold {
-                span = span.weight(700.0);
+                span = span.weight(500.0);
             }
             if pen.italic {
                 span = span.italic();
             }
-            if pen.underline || pen.link.is_some() {
-                span = span.underline(fg.unwrap_or(t.dim(0.70)));
+            if (pen.underline || pen.link.is_some()) && !pen.hidden {
+                span = span.underline(
+                    pen.underline_color
+                        .map(rgb)
+                        .unwrap_or_else(|| fg.unwrap_or(default_fg)),
+                );
             }
             if pen.strike {
                 strikes.push((span_start, span_end));
@@ -6833,7 +6850,11 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
         }
         let mut line_el = rich(text, spans)
             .font(mono)
-            .color(t.dim(if t.dark { 0.70 } else { 0.67 }))
+            .color(if t.dark {
+                Color::srgb(0x00ED_F1F7)
+            } else {
+                Color::srgb(0x001C_2129)
+            })
             .grow(1.0)
             .shrink()
             .truncate();
@@ -6849,17 +6870,21 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
             && session.info.alive
         {
             #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
-            let x = cursor_col as f32 * 7.2;
+            let x = cursor_col as f32 * 7.0;
             let (w, h, y) = match shape {
-                terminal::CursorShape::Block => (7.2, 17.0, 2.0),
-                terminal::CursorShape::Underline => (7.2, 2.0, 17.0),
-                _ => (2.0, 17.0, 2.0),
+                terminal::CursorShape::Block => (7.0, 21.0, 0.0),
+                terminal::CursorShape::Underline => (7.0, 1.0, 20.0),
+                _ => (1.0, 21.0, 0.0),
             };
             row_el = row_el.child(
                 el().key("account-terminal-cursor")
                     .size(w, h)
                     .absolute(x, y)
-                    .fill(t.dim(0.55)),
+                    .fill(if t.dark {
+                        Color::srgb(0x00B4_CBFF)
+                    } else {
+                        Color::srgb(0x0026_384E)
+                    }),
             );
         }
         screen = screen.child(row_el);
