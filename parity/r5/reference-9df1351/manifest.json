@@ -1,0 +1,83 @@
+{
+  "v1_repo": "efrizalde/koko",
+  "v1_rev": "9df1351fea01e33a70270113f2563670dce375ab",
+  "surface": "r5",
+  "size": [
+    1280,
+    820
+  ],
+  "seed": "fakedaemon r5 profile, Transcript parity fixture thread",
+  "material": "solid",
+  "files": {
+    "palette-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 219351
+    },
+    "palette-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 209505
+    },
+    "find-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 237286
+    },
+    "find-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 239308
+    },
+    "onboarding-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 110260
+    },
+    "onboarding-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 104208
+    },
+    "machines-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 151494
+    },
+    "machines-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 153699
+    },
+    "terminal-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 226948
+    },
+    "terminal-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 230303
+    },
+    "tasks-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 123993
+    },
+    "tasks-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 125409
+    },
+    "projects-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 228219
+    },
+    "projects-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 230902
+    }
+  }
+}
