@@ -963,7 +963,9 @@ fn import_koko(value: &Value) -> Result<ThemeDef, String> {
     let seed = value
         .get("seed")
         .filter(|seed| seed.is_object())
-        .ok_or_else(|| "Missing theme colors in Koko theme data.".to_owned())?;
+        .ok_or_else(|| {
+            "Unrecognized theme JSON format. Supported: Koko, VS Code, Zed, and Base16.".to_owned()
+        })?;
     for key in ["surface", "ink", "accent"] {
         if clean_hex(seed.get(key)).is_none() {
             return Err(
@@ -972,8 +974,9 @@ fn import_koko(value: &Value) -> Result<ThemeDef, String> {
             );
         }
     }
-    let mut def = parse_custom(value, "Custom theme")
-        .ok_or_else(|| "Missing theme colors in Koko theme data.".to_owned())?;
+    let mut def = parse_custom(value, "Custom theme").ok_or_else(|| {
+        "Unrecognized theme JSON format. Supported: Koko, VS Code, Zed, and Base16.".to_owned()
+    })?;
     if !matches!(
         value.get("variant").and_then(Value::as_str),
         Some("light" | "dark")
@@ -1323,6 +1326,12 @@ fn percent_decode(text: &str) -> String {
 /// needs an inflate the app does not carry; SVG hex colors
 /// and gradient/live stops extract here, PNG/JPG image
 /// match is named owed in docs/theme-studio-port.md.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "pixel counts and HSL percents are small and clamped"
+)]
 pub fn extract_seeds(pixels: &[(u8, u8, u8)], variant: Variant) -> [u32; 6] {
     let dark = variant.is_dark();
     let finalize = |hue: u16, accent_hsl: (u16, u8, u8)| -> [u32; 6] {
@@ -2171,11 +2180,11 @@ mod tests {
         // Errors name the problem, v1 wording.
         assert_eq!(
             import_text("hello").unwrap_err(),
-            "That doesn't look like a Koko theme code or theme JSON."
+            "Unrecognized theme format. Supported: Koko share code, Codex share code, VS Code JSON, Zed JSON, Ghostty, and Base16."
         );
         assert_eq!(
             import_text(r#"{"name":"x"}"#).unwrap_err(),
-            "Missing theme colors in Koko theme data."
+            "Unrecognized theme JSON format. Supported: Koko, VS Code, Zed, and Base16."
         );
         assert!(
             import_text(r##"{"seed":{"surface":"red","ink":"#111111","accent":"#0169cc"}}"##)

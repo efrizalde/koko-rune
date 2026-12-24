@@ -6245,9 +6245,9 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
                         Variant::Light
                     });
                     let config = s.settings.backgrounds.get(target).clone();
-                    let active_name = s.settings.theme_studio.active(target).name.clone();
+                    let active_name = s.settings.theme_studio.active(target).name;
                     let stops: Vec<u32> = match config.kind {
-                        Kind::Gradient => config.stops.clone(),
+                        Kind::Gradient => config.stops,
                         Kind::Live => {
                             let def = s.settings.theme_studio.active(target);
                             crate::background::frame(
