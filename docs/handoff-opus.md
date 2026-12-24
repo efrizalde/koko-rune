@@ -1,4 +1,4 @@
-# Handoff to Opus — koko-rune, 2026-12-24 (round-12 final)
+# Handoff to Opus — koko-rune, 2026-12-24 (round 13)
 
 You are taking over `efrizalde/koko-rune`: koko v1
 (`efrizalde/koko`) behaviour/UI ported 1:1 to Rune
@@ -20,46 +20,53 @@ House rules: `AGENTS.md`. Unit state: `docs/port-map.md`.
 
 ## Exact state at handoff
 
-- Pin: koko main is still exactly
-  `49fe0143281d34c0b9e910aac54c499b6442cd5e` (0.4.3,
-  2026-12-23T17:09:43Z), verified 2026-12-24 via
-  `git ls-remote` + GitHub API. Not past it. Refs
-  (`parity/*/reference-49fe014/`), bundled kokod ref
-  in `.github/workflows/ci.yml`, and the capture
-  harness (`tools/refs/`, the only JS/TS in the repo,
-  never shipped) all stay at 49fe014. The moment
-  koko main moves past it with code: bump all three
-  together, re-capture refs, port the delta, and
-  only then quote a mean — always with its pin.
-- Measured build: merged main `0a4badf`, CI
-  51505406695 linux + windows green. Exact Δ8
+- Pin: koko main MOVED past 49fe014 during round
+  13. Latest is now
+  `d80a6a22e8060f4bd1df13ad270eecd82406d10b`
+  (merge PR #1705, 2026-12-24T05:52:14Z), 72
+  commits / 229 files ahead of
+  `49fe0143281d34c0b9e910aac54c499b6442cd5e`
+  (0.4.3), verified 2026-12-24 via `git ls-remote`
+  + GitHub API at run end (it was still 49fe014 at
+  run start). Refs (`parity/*/reference-49fe014/`),
+  bundled kokod ref in `.github/workflows/ci.yml`,
+  and the capture harness (`tools/refs/`, the only
+  JS/TS in the repo, never shipped) are all still
+  at 49fe014 — bump all three together to d80a6a2,
+  audit + port the delta, re-capture refs, and only
+  then quote a mean as vs-latest. Until then every
+  number below is vs the 49fe014 refs, labelled as
+  such, never as latest main.
+- Measured build: merged main `9a5be28` (round-12
+  dock/terminal-find-projects/sweep merges), CI
+  51514117342 linux + windows green. Exact Δ8
   whole-frame 1280x820, 48 seeded frames vs
   reference-49fe014 (`cargo run -p xtask -- compare
   REF NEW`, per-frame 2dp): **18-surface mean
-  95.9492% (4.0508 behind)**, per-image 95.4646%
-  (4.5354 behind). Full per-surface table:
-  `docs/report-49fe014.md` (round-12 final, top).
-  Worst: dock 94.01 (editor tab 93.12/92.79,
-  history 93.66/93.36), terminal 94.64, find 94.70,
-  projects 94.78, transcript 95.10. Best: composer
-  97.44, sidebar 97.41. Residual is mostly text
+  95.9833% (4.0167 behind)**, per-image 95.5171%
+  (4.4829 behind). Full per-surface table:
+  `docs/report-49fe014.md` (round 13, top). Worst:
+  dock 94.12 (editor tab 93.21/92.86, history
+  93.80/93.49), terminal 94.69, find 94.76,
+  projects 94.84, transcript 95.15. Best: composer
+  97.46, sidebar 97.45. Residual is mostly text
   AA/LCD fringe + brand glyphs vs v1; literal
   100.00% pixels is not reachable — do not promise
   it, do not inflate, do not remove features to
   pass a check.
-- Screenshots: `parity/*.png` are the `0a4badf` CI
+- Screenshots: `parity/*.png` are the `9a5be28` CI
   snaps (69-PNG artifact, 62 tracked names
-  byte-identical, 56 changed). Eye-checked
+  byte-identical, 60 changed). Eye-checked
   sidebar-selected light, picker-open light,
   dock-editor dark: v1-like, no clipping/breakage.
-- Windows deliverables, from `0a4badf`'s
-  `koko-windows` artifact (CI 51505406695),
+- Windows deliverables, from `9a5be28`'s
+  `koko-windows` artifact (CI 51514117342),
   byte-identical to artifact, single-entry,
   `unzip -t` clean:
   - `~/workspace/koko-rune-windows-single.zip`
-    53,806,074 B, sha256
-    `9106c1096a8afbdae3047c19e575c492d6a7afb929b9b55eaad5c4edddd14d25`
-    — exactly `koko-rune.exe` (136,489,984 B).
+    53,806,695 B, sha256
+    `548d6a271b81ad7f5ed897060054e2ec3d1e703bfa24f46cd2bca46bdb62ea3a`
+    — exactly `koko-rune.exe` (136,487,936 B).
     Double-click: auto-starts bundled kokod
     (49fe014, embedded), own `%LOCALAPPDATA%\KokoRune`
     data/port/token, kills it on exit; v1 `~/.koko`
@@ -67,27 +74,22 @@ House rules: `AGENTS.md`. Unit state: `docs/port-map.md`.
     `KOKO_TOKEN` only for a remote daemon override.
     See `docs/bundled-kokod.md`.
   - `~/workspace/koko-rune-windows-installer.zip`
-    58,495,437 B, sha256
-    `573aae72c8daa598cff58f4222a193fd709c65758d6b0384cbab25953d787050`
-    — exactly `koko-rune-setup.exe` (59,030,038 B),
+    58,501,830 B, sha256
+    `812e822885557fbb1e21200bba669c868f166526d603c1f3a9714a54a827b150`
+    — exactly `koko-rune-setup.exe` (59,036,413 B),
     per-user Inno Setup, no admin, silent
     install/uninstall CI-tested.
   - Unsigned: SmartScreen may warn (More info → Run
     anyway). Signing is Grope's cert decision.
     Device test zero: not release-ready.
 
-## In flight (not in 0a4badf, not in the zips)
+## In flight (not in 9a5be28, not in the zips)
 
-Round-12 lanes, CI in progress at write time:
-`feat/dock-hist-editor-r12`,
-`feat/term-find-proj-r12`, `feat/parity-sweep12`.
-Merge them (worktree per lane, merge to main, push),
-then re-measure the new main from its green CI
-snaps, refresh both zips from its `koko-windows`
-artifact, and update `docs/report-49fe014.md` +
-`docs/port-map.md` + this file with the new exact
-mean and pin. Do not quote 95.9492 for any build
-other than `0a4badf`.
+The d80a6a2 pin chase (above): 72-commit delta
+audit, refs re-capture, bundled kokod + harness
+bump, delta port, re-measure. Do not quote 95.9833
+for any build other than `9a5be28`, and never as
+vs-latest — it is vs the 49fe014 refs.
 
 ## How to work it
 
@@ -113,8 +115,10 @@ other than `0a4badf`.
 
 ## Owed (from port-map / lane docs, worst first)
 
-1. Round-12 merges + re-measure + zip refresh (above).
-2. Pin chase past 49fe014 when koko main moves.
+1. Pin chase to d80a6a2 (above): delta audit,
+   refs/kokod/harness bump, port, re-measure,
+   zip refresh from that main's green CI.
+2. Keep chasing koko main past d80a6a2 as it moves.
 3. Parity: dock editor/history text AA, terminal,
    find, projects, transcript.
 4. Features: multi-machine account queue/borrow/
