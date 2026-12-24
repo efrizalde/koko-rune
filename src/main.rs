@@ -54,6 +54,7 @@ mod machines_rpc;
 mod markdown_preview;
 mod notify;
 mod onboarding;
+mod onboarding_hero;
 mod onboarding_style;
 mod orbital;
 mod projects;

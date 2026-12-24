@@ -12,7 +12,7 @@ use rune::{Color, El, Icon, Key, KeyEvent, col, el, icon, row};
 
 use crate::gargantua::{self, BannerKind};
 use crate::gargantua_paint::{self, BackdropMode};
-use crate::rest::{ghost, open_add_machine, segmented};
+use crate::rest::{ghost, segmented};
 use crate::settings::{On, switch};
 use crate::{
     AGENTS, ARROW_R, CHECK, FOLDER, LOGO, PERMISSION_MODES, State, Tokens, font, glyph, hue, label,
@@ -164,7 +164,7 @@ pub(crate) fn brand(t: Tokens) -> Color {
     }
 }
 
-fn canvas(t: Tokens, scene: usize) -> Color {
+pub(crate) fn canvas(t: Tokens, scene: usize) -> Color {
     match (scene, t.dark) {
         (0 | 1, true) => hue(0x000B_0B0C),
         (_, true) => hue(0x0015_1515),
@@ -199,124 +199,10 @@ pub(crate) fn view(s: &State, t: Tokens) -> El {
         2 => projects_scene(s, t),
         3 => crate::onboarding_style::style_scene(s, t),
         4 => crate::onboarding_style::connect_scene(s, t),
-        _ => hero(s, t),
+        _ => crate::onboarding_hero::hero(s, t),
     }
     .key(format!("onboarding-scene-{scene}"));
     root.child(body).absolute(0.0, 0.0)
-}
-
-fn hero(s: &State, t: Tokens) -> El {
-    let dark = t.dark;
-    let cta_bg = if dark {
-        hue(0x00D8_F795)
-    } else {
-        hue(0x0015_1515)
-    };
-    let cta_fg = if dark { hue(0x0014_1414) } else { Color::WHITE };
-    let kbd_bg = if dark {
-        hue(0x001E_2414)
-    } else {
-        hue(0x002C_2C2C)
-    };
-    let kbd_fg = if dark {
-        hue(0x00D8_F795)
-    } else {
-        hue(0x00E5_E5E5)
-    };
-    let caption = if s.rest.onboard_still {
-        "ASCII still · Reduce Motion active"
-    } else {
-        "12 fps B-roll ASCII · pauses on Reduce Motion"
-    };
-    col()
-        .grow(1.0)
-        .items_center()
-        .justify_end()
-        .pb(64.0)
-        .px(32.0)
-        // Radial scrim behind the lockup (v1 Hero): soft
-        // canvas ellipse so ASCII recedes behind copy.
-        .child(
-            el().size(920.0, 360.0)
-                .radius(180.0)
-                .fill(canvas(t, 0).alpha(0.82))
-                .absolute((WIN_W - 920.0) / 2.0 - 32.0, 428.0),
-        )
-        .child(icon(&LOGO, 32.0).color(brand(t)))
-        .child(el().h(14.0))
-        .child(
-            label("Run coding agents in parallel.", 46.0, 700.0, t.text)
-                .key("onboarding-headline")
-                .font(font(46.0, 700.0).lh(52.0)),
-        )
-        .child(el().h(12.0))
-        .child(
-            col()
-                .w(600.0)
-                .items_center()
-                .child(
-                    label(
-                        "Claude Code, Codex, OpenCode, Cursor, Antigravity, and ACP agents in one quiet",
-                        15.5,
-                        400.0,
-                        t.dim(0.62),
-                    )
-                    .font(font(15.5, 400.0).lh(23.0)),
-                )
-                .child(
-                    label("workbench.", 15.5, 400.0, t.dim(0.62))
-                        .font(font(15.5, 400.0).lh(23.0)),
-                ),
-        )
-        .child(el().h(28.0))
-        .child(
-            row()
-                .key("onboarding-start")
-                .role("button")
-                .label("Set up Koko, press Enter")
-                .h(44.0)
-                .items_center()
-                .gap(14.0)
-                .pl(22.0)
-                .pr(12.0)
-                .radius(22.0)
-                .fill(cta_bg)
-                .hover(cta_bg.alpha(0.88))
-                .on_press(|s: &mut State| go(s, 1))
-                .child(label("Set up Koko", 14.5, 600.0, cta_fg))
-                .child(
-                    el().h(22.0)
-                        .px(8.0)
-                        .center()
-                        .radius(6.0)
-                        .fill(kbd_bg)
-                        .child(label("Enter", 11.0, 500.0, kbd_fg)),
-                ),
-        )
-        .child(el().h(14.0))
-        .child(
-            row()
-                .items_center()
-                .gap(6.0)
-                .child(ghost(
-                    "onboarding-connect",
-                    "Connect to another machine",
-                    t,
-                    |s: &mut State| open_add_machine(s),
-                ))
-                .child(label("·", 12.0, 400.0, t.dim(0.45)))
-                .child(ghost(
-                    "onboarding-skip-hero",
-                    "Skip to workspace",
-                    t,
-                    |s: &mut State| finish(s),
-                )),
-        )
-        .child(
-            label(caption, 11.0, 400.0, t.dim(0.45))
-                .font(font(11.0, 400.0).lh(15.0))
-                .absolute(WIN_W - 24.0 - 190.0 - 32.0, WIN_H - 18.0 - 15.0),
-        )
 }
 
 /// Persistent top step bar (v1 `StepTopBar`).
