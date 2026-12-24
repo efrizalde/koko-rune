@@ -2766,7 +2766,11 @@ fn search(
         .h(height)
         .items_center()
         .gap(6.0)
-        .pl(8.0)
+        // Md pl10: ref files icon/placeholder ink
+        // x753/772, pl8 sat both 2px left (04b022b
+        // files); sm fields sit exact at pl8
+        // (history search is pixel-exact).
+        .pl(if small { 8.0 } else { 10.0 })
         .pr(8.0)
         // Radius 7 sm: ref field corners fuller than 9
         // painted (04b022b changes bottom row
@@ -3894,8 +3898,10 @@ fn files_header(
     additions: u64,
     deletions: u64,
     first: Option<String>,
+    commit: On,
     t: Tokens,
 ) -> El {
+    let commit = commit == On::Yes;
     row()
         .h(38.0)
         .items_center()
@@ -3915,21 +3921,41 @@ fn files_header(
             )
             .grow(1.0),
         )
-        .child(label(&format!("+{additions}"), 11.0, 400.0, stat_ink(t).0).mt(1.0))
-        .child(label(&format!("\u{2212}{deletions}"), 11.0, 400.0, stat_ink(t).1).mt(1.0))
-        .child(button(
-            "dock-diff-open-all",
-            "Open all",
-            t,
-            ButtonKind::Ghost,
-            move |s: &mut State| {
-                if s.dock.seeded {
-                    s.dock.choose(Tab::File);
-                } else if let Some(path) = &first {
-                    s.dock.open_file(path.clone());
-                }
-            },
-        ))
+        // Under Commit history the stats/Open all ink
+        // sits 1px high while the title is exact, and
+        // exact in changes (04b022b history/changes):
+        // centred-row margins move half their size, so
+        // stats mt3 / Open mt2 nets the 1px there.
+        .child(
+            label(&format!("+{additions}"), 11.0, 400.0, stat_ink(t).0).mt(if commit {
+                3.0
+            } else {
+                1.0
+            }),
+        )
+        .child(
+            label(&format!("\u{2212}{deletions}"), 11.0, 400.0, stat_ink(t).1).mt(if commit {
+                3.0
+            } else {
+                1.0
+            }),
+        )
+        .child(
+            button(
+                "dock-diff-open-all",
+                "Open all",
+                t,
+                ButtonKind::Ghost,
+                move |s: &mut State| {
+                    if s.dock.seeded {
+                        s.dock.choose(Tab::File);
+                    } else if let Some(path) = &first {
+                        s.dock.open_file(path.clone());
+                    }
+                },
+            )
+            .mt(if commit { 2.0 } else { 0.0 }),
+        )
 }
 
 /// One commit-history row (seeded + live share geometry).
@@ -4785,17 +4811,24 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                 // bottom does not stretch (mt2 alone did).
                 // mt1 keeps the changes header on y521.
                 .child(
-                    files_header(&title, adds, dels, None, t)
-                        .mt(if dock.source == Source::Commit {
-                            2.0
-                        } else {
-                            1.0
-                        })
-                        .mb(if dock.source == Source::Commit {
-                            -1.0
-                        } else {
-                            0.0
-                        }),
+                    files_header(
+                        &title,
+                        adds,
+                        dels,
+                        None,
+                        (dock.source == Source::Commit).into(),
+                        t,
+                    )
+                    .mt(if dock.source == Source::Commit {
+                        2.0
+                    } else {
+                        1.0
+                    })
+                    .mb(if dock.source == Source::Commit {
+                        -1.0
+                    } else {
+                        0.0
+                    }),
                 )
                 .child(
                     list.scroll(ScrollSpec::default())
@@ -4871,6 +4904,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                         // Open all opens the tree's first file, not
                         // the filter's (full-tree actions, f6b138f).
                         all.first().map(|f| f.path.clone()),
+                        (dock.source == Source::Commit).into(),
                         t,
                     )
                     // Net-zero drop under Commit history,
@@ -7361,7 +7395,12 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                                 "dock-links-kind",
                                 &["Pull requests", "Issues"],
                                 dock.links_kind,
-                                9.0,
+                                // 9.5: ref thumb/track end
+                                // x839/896, pad 9 painted
+                                // x838/895 with Issues and
+                                // the project label 1-2px
+                                // left (04b022b pulls).
+                                9.5,
                                 Tone::Neutral,
                                 t,
                                 |s: &mut State, i: usize| s.dock.links_pick(Some(i), None),
@@ -7430,8 +7469,11 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                                 |s: &mut State| &mut s.dock.links_search,
                             )
                             // Ref Sort-to-search gap is ~2px,
-                            // not the row's 8 (search x952).
-                            .ml(-6.0),
+                            // not the row's 8; ml-7 puts the
+                            // icon/placeholder ink on the ref
+                            // columns (ml-6 sat both 1px right,
+                            // 04b022b pulls).
+                            .ml(-7.0),
                         ),
                 ),
         )
@@ -7488,19 +7530,26 @@ fn artifact_card(
                     }
                 },
             ))
-            .child(button(
-                &format!("{key}-share"),
-                "Share and versions",
-                t,
-                ButtonKind::Ghost,
-                move |s: &mut State| {
-                    if !s.dock.seeded
-                        && let Some(url) = &share_url
-                    {
-                        s.dock.artifacts_notice = Some(url.clone());
-                    }
-                },
-            ));
+            .child(
+                button(
+                    &format!("{key}-share"),
+                    "Share and versions",
+                    t,
+                    ButtonKind::Ghost,
+                    move |s: &mut State| {
+                        if !s.dock.seeded
+                            && let Some(url) = &share_url
+                        {
+                            s.dock.artifacts_notice = Some(url.clone());
+                        }
+                    },
+                )
+                // ml1: ref Share/Ask ink starts
+                // x946/1077; the Open pill paints 1px
+                // narrow and both ghosts sat 1px left
+                // (04b022b previews).
+                .ml(1.0),
+            );
     }
     let publish_path = path;
     actions = actions.child(button(
@@ -7567,7 +7616,12 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
                 .pr(13.0)
                 .pt(12.0)
                 .mb(12.0)
-                .child(label("Artifacts", 14.0, 500.0, t.text).grow(1.0))
+                .child(
+                    // mt2: ref title ink y112-122, ours
+                    // sat 1px high beside the exact
+                    // Refresh ghost (04b022b previews).
+                    label("Artifacts", 14.0, 500.0, t.text).grow(1.0).mt(2.0),
+                )
                 .child(button(
                     "artifacts-refresh",
                     "Refresh",
@@ -7648,20 +7702,27 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
                             }
                         },
                     ))
-                    .child(button(
-                        "artifact-publish",
-                        "Check publishing options",
-                        t,
-                        if dock.artifact_path.text.trim().is_empty() {
-                            ButtonKind::Disabled
-                        } else {
-                            ButtonKind::Secondary
-                        },
-                        |s: &mut State| {
-                            let path = s.dock.artifact_path.text.clone();
-                            s.dock.artifact_publish(path, None);
-                        },
-                    )),
+                    .child(
+                        button(
+                            "artifact-publish",
+                            "Check publishing options",
+                            t,
+                            if dock.artifact_path.text.trim().is_empty() {
+                                ButtonKind::Disabled
+                            } else {
+                                ButtonKind::Secondary
+                            },
+                            |s: &mut State| {
+                                let path = s.dock.artifact_path.text.clone();
+                                s.dock.artifact_publish(path, None);
+                            },
+                        )
+                        // ml1: ref pill x837-993; the
+                        // Preview file pill paints 1px
+                        // narrow and this sat 1px left
+                        // (04b022b previews).
+                        .ml(1.0),
+                    ),
             ),
     );
     let mut list = col().key("artifacts-list").w_full();
@@ -7905,7 +7966,9 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
         }
     }
     list = list.child(
-        row().h(40.0).justify_center().child(
+        // pl4: ref centred ink x956-1052, ours sat
+        // 2px left of centre (04b022b notes).
+        row().h(40.0).pl(4.0).justify_center().child(
             button(
                 "dock-all-notes",
                 "Show all in Notes",
