@@ -5801,9 +5801,11 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
     // Ctrl+Shift+H (terminal_command), not a header icon.
     // The session tab strip only paints with >1 session.
     let alive = term.active_session().is_some_and(|s| s.info.alive);
-    // Header ink (62b5248 ref): glyph x749-760, label
-    // x768-819 at 13/500 (dock tab size), close x830-836;
-    // trailing +/panel glyphs already land on the ref.
+    // Header ink (04b022b ref): glyph x749-760 y63-74,
+    // label x768-819 y64-74 at 13/500 (dock tab size),
+    // close x830-836 y66-72; trailing +/panel cores are
+    // solid #a0a09c light / #777774 dark (dim 0.36/0.42),
+    // not secondary ink.
     let header = row()
         .key("terminal-header")
         .h(44.0)
@@ -5811,7 +5813,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .gap(7.0)
         .pl(14.0)
         .pr(10.0)
-        .child(icon(&TERM, 15.0).color(t.dim(if t.dark { 0.87 } else { 0.78 })))
+        .child(icon(&TERM, 15.0).color(t.dim(if t.dark { 0.87 } else { 0.88 })))
         .child(
             label(
                 "Terminal",
@@ -5820,11 +5822,12 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 if alive { t.text } else { t.dim(0.65) },
             )
             .ml(-2.0)
-            .mt(1.0),
+            .mt(5.0),
         )
         .child(
             el().key("terminal-close-session")
                 .ml(-3.0)
+                .mt(2.0)
                 .role("button")
                 .label("Close terminal session")
                 .size(20.0, 20.0)
@@ -5842,28 +5845,38 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 .child(icon(&X, 11.0).color(t.dim(0.38))),
         )
         .child(el().grow(1.0))
-        .child(icon_btn(
-            "terminal-new",
-            &PLUS,
-            "New terminal",
-            t,
-            t.dim(0.52),
-            None,
-            |s: &mut State, _: &mut rune::Tx| s.rest.term.create(),
-        ))
-        .child(icon_btn(
-            "terminal-close-pane",
-            &PANEL_R,
-            "Close terminal",
-            t,
-            t.dim(0.52),
-            None,
-            |s: &mut State, _: &mut rune::Tx| {
-                if !s.rest.term.close_active() {
-                    s.rest.terminal_open = false;
-                }
-            },
-        ));
+        // Trailing glyphs at ref ink size (04b022b):
+        // + ink 10x10 solid, panel ink 14x14; the shared
+        // 15px icon_btn paints + fringed 10x11 and panel
+        // 13x11, so these two size locally.
+        .child(
+            el().key("terminal-new")
+                .role("button")
+                .label("New terminal")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.wash(0.05))
+                .press_fill(t.wash(0.08))
+                .on_press(|s: &mut State, _: &mut rune::Tx| s.rest.term.create())
+                .child(icon(&PLUS, 13.0).color(t.dim(if t.dark { 0.42 } else { 0.36 }))),
+        )
+        .child(
+            el().key("terminal-close-pane")
+                .role("button")
+                .label("Close terminal")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.wash(0.05))
+                .press_fill(t.wash(0.08))
+                .on_press(|s: &mut State, _: &mut rune::Tx| {
+                    if !s.rest.term.close_active() {
+                        s.rest.terminal_open = false;
+                    }
+                })
+                .child(icon(&PANEL_R, 17.0).color(t.dim(if t.dark { 0.42 } else { 0.36 }))),
+        );
     // v1 screen (Terminal.tsx): JetBrains Mono sized
     // 12 * CELL / 7.2 = 11.667 so a glyph advances one
     // 7px cell, weight 300 (bold 500), text 24px from
@@ -6120,12 +6133,17 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     }
                     spans.push(span);
                 }
+                // Ink strength vs 04b022b screen: light
+                // 0.90 (ink distance median 273 vs our
+                // solid 310, LCD fringe cores sit
+                // lighter), dark 0.97 (simulated optimum
+                // on the captured frame).
                 let mut line_el = rich(text, spans)
                     .font(mono)
                     .color(if t.dark {
-                        Color::srgb(0x00ED_F1F7)
+                        Color::srgb(0x00ED_F1F7).alpha(0.97)
                     } else {
-                        Color::srgb(0x001C_2129)
+                        Color::srgb(0x001C_2129).alpha(0.90)
                     })
                     .grow(1.0)
                     .shrink()
