@@ -111,6 +111,9 @@ pub(crate) fn hero(s: &State, t: Tokens) -> El {
         .child(
             label("Run coding agents in parallel.", 46.0, 700.0, t.text)
                 .key("onboarding-headline")
+                // Ref ink bbox x311-968; centred paint lands
+                // 1px right (04b022b), ml(-2) recentres it.
+                .ml(-2.0)
                 .font(font(46.0, 700.0).lh(52.0)),
         )
         .child(el().h(12.0))
@@ -123,12 +126,12 @@ pub(crate) fn hero(s: &State, t: Tokens) -> El {
                         "Claude Code, Codex, OpenCode, Cursor, Antigravity, and ACP agents in one quiet",
                         15.5,
                         400.0,
-                        t.dim(0.62),
+                        t.dim(0.57),
                     )
                     .font(font(15.5, 400.0).lh(23.0)),
                 )
                 .child(
-                    label("workbench.", 15.5, 400.0, t.dim(0.62))
+                    label("workbench.", 15.5, 400.0, t.dim(0.57))
                         .font(font(15.5, 400.0).lh(23.0)),
                 ),
         )
@@ -186,7 +189,7 @@ pub(crate) fn hero(s: &State, t: Tokens) -> El {
                 .w(WIN_W - 48.0)
                 .justify_end()
                 .child(
-                    label(caption, 11.0, 400.0, t.dim(0.45))
+                    label(caption, 11.0, 400.0, t.dim(0.38))
                         .font(font(11.0, 400.0).lh(15.0)),
                 )
                 .absolute(24.0, WIN_H - 18.0 - 15.0),

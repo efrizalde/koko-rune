@@ -1571,7 +1571,12 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                                 .child(label("−36", 12.5, 600.0, t.red)),
                         ),
                 )
-                .child(label("Undo", 13.0, 400.0, t.dim(0.60)))
+                .child(label(
+                    "Undo",
+                    13.0,
+                    400.0,
+                    t.dim(if t.dark { 0.60 } else { 0.50 }),
+                ))
                 .child(icon(&UNDO_ARROW, 13.0).color(t.dim(0.55)))
                 .child(
                     row()
@@ -1641,7 +1646,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             );
             if *generated {
                 // Pill in the 49fe014 ref: x558-616 y164-179,
-                // code_bg fill, 10px dim(0.31) word.
+                // code_bg fill, 10px dim(0.38) word (04b022b core).
                 row_ = row_.child(
                     row()
                         .items_center()
@@ -1650,7 +1655,7 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
                         .ml(-2.0)
                         .radius(8.0)
                         .fill(t.code_bg)
-                        .child(label("generated", 10.0, 400.0, t.dim(0.31))),
+                        .child(label("generated", 10.0, 400.0, t.dim(0.38))),
                 );
             }
             row_ = row_.child(el().grow(1.0));
