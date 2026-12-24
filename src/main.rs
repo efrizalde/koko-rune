@@ -2386,6 +2386,26 @@ impl State {
                 projects::settle_add(self, &request, result);
             }
             daemon::Event::Palette { call, result } => {
+                // A settled archive drops the sidebar row
+                // (the open thread stays on screen, v1); a
+                // refused rename restores the prior title.
+                if result.is_ok()
+                    && let rest::PaletteCall::Archive { thread_id } = &*call
+                    && let Some(idx) = rest::flat_thread_index(self, thread_id)
+                {
+                    rest::remove_thread_row(self, idx, thread_id);
+                }
+                if result.is_err()
+                    && let rest::PaletteCall::Rename {
+                        thread_id,
+                        previous,
+                        ..
+                    } = &*call
+                    && let Some(idx) = rest::flat_thread_index(self, thread_id)
+                    && let Some(th) = self.thread_at_mut(idx)
+                {
+                    th.title = previous.clone();
+                }
                 // A refused settle rolls the optimistic
                 // settled flag back; the notice names it.
                 if result.is_err() {
@@ -10959,7 +10979,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         for call in outbox {
             if s.conn != daemon::Conn::Connected {
                 if !matches!(call, rest::PaletteCall::ListSpaces) {
-                    // Roll the optimistic settle back too.
+                    // Roll the optimistic settle/rename back too.
+                    if let rest::PaletteCall::Rename {
+                        thread_id,
+                        previous,
+                        ..
+                    } = &call
+                        && let Some(idx) = rest::flat_thread_index(s, thread_id)
+                        && let Some(th) = s.thread_at_mut(idx)
+                    {
+                        th.title = previous.clone();
+                    }
                     if let rest::PaletteCall::Settle { thread_id } = &call {
                         for th in s
                             .projects
@@ -11458,6 +11488,7 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
                 intent: "threads.archive { thread_id }".to_owned(),
                 drop_task: None,
                 drop_machine: None,
+                archive_thread: None,
             });
         }
         _ => {
@@ -13189,15 +13220,16 @@ mod tests {
         click(&mut rt, "onboarding-done");
         assert_eq!(rt.state.rest.onboard, None);
         assert!(rt.state.new_chat);
-        // Inline rename via palette command commits locally and
-        // records the daemon-shaped intent.
+        // Inline rename via palette command commits locally;
+        // seeded rows send nothing and record no intent.
         rt.state.new_chat = false;
         command!("Rename thread");
         rt.state.rest.rename_input = TextEdit::new("Renamed thread");
         click(&mut rt, "thread-rename-commit");
         assert_eq!(selected_title(&rt.state), "Renamed thread");
+        assert!(rt.state.rest.palette_outbox.is_empty());
         assert!(
-            rt.state
+            !rt.state
                 .rest
                 .intents
                 .iter()

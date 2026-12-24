@@ -484,6 +484,9 @@ pub enum Dialog {
         drop_task: Option<usize>,
         /// Machine index to drop locally on confirm, if any.
         drop_machine: Option<usize>,
+        /// Thread to archive on confirm: flat index + daemon
+        /// id (empty id = seeded row, removed locally).
+        archive_thread: Option<(usize, String)>,
     },
     /// Add a machine by code (`environments/Dialogs.tsx`).
     AddMachine,
@@ -525,6 +528,23 @@ pub enum PaletteCall {
     Wake {
         /// Thread to wake.
         thread_id: String,
+    },
+    /// `threads.archive {thread_id}` (v1 archiveThread;
+    /// `seen_last_seq` omitted: the row model carries no
+    /// per-thread seq, and the daemon treats it optional).
+    Archive {
+        /// Thread to archive.
+        thread_id: String,
+    },
+    /// `threads.update {thread_id, title}` (v1 updateThread
+    /// rename; there is no `threads.rename` RPC).
+    Rename {
+        /// Thread to rename.
+        thread_id: String,
+        /// New title, already painted optimistically.
+        title: String,
+        /// Title before the edit, restored on refusal.
+        previous: String,
     },
     /// `spaces.create {name}`.
     CreateSpace {
@@ -2851,6 +2871,19 @@ impl Rest {
             (PaletteCall::Wake { .. }, Err(reason)) => {
                 self.notice = Some(format!("Wake failed: {reason}"));
             }
+            (PaletteCall::Archive { .. }, Ok(_)) => {
+                self.notice = Some("Thread archived.".to_owned());
+            }
+            (PaletteCall::Archive { .. }, Err(reason)) => {
+                self.notice = Some(format!("Archive failed: {reason}"));
+            }
+            // v1 rename is silent on success; the optimistic
+            // title already paints, refusal rolls it back in
+            // main's Palette fold and names itself here.
+            (PaletteCall::Rename { .. }, Ok(_)) => {}
+            (PaletteCall::Rename { .. }, Err(reason)) => {
+                self.notice = Some(format!("Rename failed: {reason}"));
+            }
             (PaletteCall::CreateSpace { name }, Ok(spaces)) => {
                 self.space_busy = false;
                 let created = spaces.into_iter().next().unwrap_or(Space {
@@ -3324,6 +3357,10 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         }
         PaletteAction::ArchiveThread => {
             let title = crate::selected_title(s).to_owned();
+            let thread_id = s
+                .thread_at(s.selected)
+                .map(|th| th.id.clone())
+                .unwrap_or_default();
             s.rest.dialog = Some(Dialog::Confirm {
                 title: "Archive this thread?".to_owned(),
                 desc: format!(
@@ -3333,6 +3370,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
                 intent: "threads.archive { thread_id }".to_owned(),
                 drop_task: None,
                 drop_machine: None,
+                archive_thread: Some((s.selected, thread_id)),
             });
         }
         PaletteAction::SnoozeThread => s.rest.dialog = Some(Dialog::Snooze),
@@ -4768,6 +4806,7 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
                             intent: "network.remove".to_owned(),
                             drop_task: None,
                             drop_machine: Some(i),
+                            archive_thread: None,
                         });
                     },
                 ));
@@ -7604,6 +7643,7 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
                         intent: "tasks.items.delete { id }".to_owned(),
                         drop_task: Some(i),
                         drop_machine: None,
+                        archive_thread: None,
                     });
                 })),
         )
@@ -7779,10 +7819,12 @@ fn dialog_view(s: &State, t: Tokens) -> El {
             intent,
             drop_task,
             drop_machine,
+            archive_thread,
         }) => {
             let intent = intent.clone();
             let drop_task = *drop_task;
             let drop_machine = *drop_machine;
+            let archive_thread = archive_thread.clone();
             let destructive = action == "Delete" || action == "Remove";
             dialog_shell(
                 title,
@@ -7807,7 +7849,9 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         },
                         t,
                         move |s: &mut State| {
-                            if let Some(i) = drop_task {
+                            if let Some((idx, thread_id)) = &archive_thread {
+                                confirm_archive(s, *idx, thread_id);
+                            } else if let Some(i) = drop_task {
                                 // Live row: queue the soft
                                 // delete; the row drops on its
                                 // settle, with Undo (v1). Seeded
@@ -7824,15 +7868,12 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                                         s.rest.task_outbox.push(TaskCall::Delete { id });
                                     }
                                     _ => {
-                                        s.rest.intent(intent.clone());
                                         if i < s.rest.tasks.len() {
                                             s.rest.tasks.remove(i);
                                         }
                                         s.rest.task_open = None;
                                     }
                                 }
-                            } else {
-                                s.rest.intent(intent.clone());
                             }
                             if let Some(i) = drop_machine {
                                 // Live: network.remove answers with
@@ -7846,7 +7887,10 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                                     s.rest.machines.remove(i);
                                 }
                             }
-                            if drop_task.is_none() && drop_machine.is_none() {
+                            if archive_thread.is_none()
+                                && drop_task.is_none()
+                                && drop_machine.is_none()
+                            {
                                 s.rest.intent(intent.clone());
                             }
                             s.rest.dialog = None;
@@ -8270,8 +8314,71 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     None
 }
 
-/// Commit the inline thread rename (v1 row rename): local
-/// title updates, daemon-shaped intent recorded.
+/// Archive confirm: live queues `threads.archive` (the row
+/// drops on its settle in main's Palette fold; a refusal
+/// keeps it and names itself), seeded/no-id rows drop
+/// locally, as seeded tasks do.
+pub(crate) fn confirm_archive(s: &mut State, idx: usize, thread_id: &str) {
+    if s.client.is_some() && !thread_id.is_empty() {
+        s.rest.palette_outbox.push(PaletteCall::Archive {
+            thread_id: thread_id.to_owned(),
+        });
+    } else if remove_thread_row(s, idx, thread_id) {
+        s.rest.notice = Some("Thread archived.".to_owned());
+    }
+}
+
+/// Drop the sidebar row at flat `idx` (projects then
+/// recents), when it still names `thread_id` (an empty id
+/// is a seeded row: the index is the identity). Selection
+/// clamps onto the next row; the open thread stays on
+/// screen, as v1 leaves an archived open thread showing.
+/// Returns whether a row dropped.
+pub(crate) fn remove_thread_row(s: &mut State, idx: usize, thread_id: &str) -> bool {
+    if !thread_id.is_empty() && s.thread_at(idx).is_none_or(|th| th.id != thread_id) {
+        // The lists moved under the dialog; drop by id.
+        return match flat_thread_index(s, thread_id) {
+            Some(at) => remove_thread_row(s, at, thread_id),
+            None => false,
+        };
+    }
+    let mut at = 0;
+    let mut dropped = false;
+    for p in &mut s.projects {
+        if idx < at + p.threads.len() {
+            p.threads.remove(idx - at);
+            dropped = true;
+            break;
+        }
+        at += p.threads.len();
+    }
+    if !dropped && idx - at < s.recents.len() {
+        s.recents.remove(idx - at);
+        dropped = true;
+    }
+    if dropped {
+        if s.selected > idx {
+            s.selected -= 1;
+        }
+        s.selected = s.selected.min(s.thread_count().saturating_sub(1));
+    }
+    dropped
+}
+
+/// Flat sidebar index of a daemon thread id, if listed.
+pub(crate) fn flat_thread_index(s: &State, thread_id: &str) -> Option<usize> {
+    s.projects
+        .iter()
+        .flat_map(|p| p.threads.iter())
+        .chain(s.recents.iter())
+        .position(|th| th.id == thread_id)
+}
+
+/// Commit the inline thread rename (v1 row rename):
+/// optimistic local title, live `threads.update {title}`
+/// queued (refusal rolls the title back, named); seeded
+/// rows rename locally only. An unchanged or empty title
+/// sends nothing.
 pub fn commit_rename(s: &mut State) {
     let Some(idx) = s.rest.rename_thread.take() else {
         return;
@@ -8280,23 +8387,23 @@ pub fn commit_rename(s: &mut State) {
     if name.is_empty() {
         return;
     }
-    let mut at = 0;
-    for p in &mut s.projects {
-        for th in &mut p.threads {
-            if at == idx {
-                th.title = name.clone();
-            }
-            at += 1;
-        }
+    let Some(th) = s.thread_at(idx) else {
+        return;
+    };
+    let (thread_id, previous) = (th.id.clone(), th.title.clone());
+    if name == previous {
+        return;
     }
-    for th in &mut s.recents {
-        if at == idx {
-            th.title = name.clone();
-        }
-        at += 1;
+    if let Some(th) = s.thread_at_mut(idx) {
+        th.title = name.clone();
     }
-    s.rest
-        .intent(format!("threads.rename {{ thread_id, title: {name:?} }}"));
+    if s.client.is_some() && !thread_id.is_empty() {
+        s.rest.palette_outbox.push(PaletteCall::Rename {
+            thread_id,
+            title: name,
+            previous,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -9643,6 +9750,112 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("Settle failed"))
         );
+    }
+
+    #[test]
+    fn archive_and_rename_queue_live_and_roll_back() {
+        let mut s = State::default();
+        // Seeded rename: local title, nothing queued/recorded.
+        s.rest.rename_thread = Some(2);
+        s.rest.rename_input = TextEdit::new("Seeded name");
+        commit_rename(&mut s);
+        assert_eq!(s.thread_at(2).unwrap().title, "Seeded name");
+        assert!(s.rest.palette_outbox.is_empty() && s.rest.intents.is_empty());
+        // Unchanged title sends nothing even live.
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+        s.client = Some(crate::daemon::Handle {
+            events: ev_rx,
+            commands: cmd_tx,
+        });
+        s.projects[0].threads[2].id = "t-live".to_owned(); // flat 2
+        s.rest.rename_thread = Some(2);
+        s.rest.rename_input = TextEdit::new("Seeded name");
+        commit_rename(&mut s);
+        assert!(s.rest.palette_outbox.is_empty(), "unchanged is a no-op");
+        // Live rename: optimistic title + queued update; a
+        // refusal restores the previous title, named.
+        s.rest.rename_thread = Some(2);
+        s.rest.rename_input = TextEdit::new("Live name");
+        commit_rename(&mut s);
+        assert_eq!(s.thread_at(2).unwrap().title, "Live name");
+        assert_eq!(
+            s.rest.palette_outbox,
+            vec![PaletteCall::Rename {
+                thread_id: "t-live".to_owned(),
+                title: "Live name".to_owned(),
+                previous: "Seeded name".to_owned(),
+            }]
+        );
+        s.rest.palette_outbox.clear();
+        s.apply(crate::daemon::Event::Palette {
+            call: Box::new(PaletteCall::Rename {
+                thread_id: "t-live".to_owned(),
+                title: "Live name".to_owned(),
+                previous: "Seeded name".to_owned(),
+            }),
+            result: Err("refused".to_owned()),
+        });
+        assert_eq!(s.thread_at(2).unwrap().title, "Seeded name", "rolled back");
+        assert!(
+            s.rest
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Rename failed"))
+        );
+        // Live archive: dialog captures the id, confirm queues
+        // threads.archive and keeps the row until it settles;
+        // the settle drops the row, selection clamps.
+        s.select_thread(2);
+        run_palette(&mut s, PaletteAction::ArchiveThread);
+        assert!(matches!(
+            s.rest.dialog,
+            Some(Dialog::Confirm {
+                archive_thread: Some((2, ref id)),
+                ..
+            }) if id == "t-live"
+        ));
+        let count = s.thread_count();
+        s.rest.dialog = None;
+        confirm_archive(&mut s, 2, "t-live");
+        assert_eq!(
+            s.rest.palette_outbox,
+            vec![PaletteCall::Archive {
+                thread_id: "t-live".to_owned()
+            }]
+        );
+        s.rest.palette_outbox.clear();
+        assert_eq!(s.thread_count(), count, "row stays until settle");
+        s.apply(crate::daemon::Event::Palette {
+            call: Box::new(PaletteCall::Archive {
+                thread_id: "t-live".to_owned(),
+            }),
+            result: Ok(Vec::new()),
+        });
+        assert_eq!(s.thread_count(), count - 1, "row dropped on settle");
+        assert!(flat_thread_index(&s, "t-live").is_none());
+        assert_eq!(s.rest.notice.as_deref(), Some("Thread archived."));
+        // Refused archive keeps the row and names itself.
+        s.apply(crate::daemon::Event::Palette {
+            call: Box::new(PaletteCall::Archive {
+                thread_id: "t-other".to_owned(),
+            }),
+            result: Err("new activity".to_owned()),
+        });
+        assert_eq!(s.thread_count(), count - 1);
+        assert!(
+            s.rest
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Archive failed"))
+        );
+        // Seeded archive drops the row locally by index.
+        let mut seeded = State::default();
+        let seeded_count = seeded.thread_count();
+        confirm_archive(&mut seeded, 2, "");
+        assert_eq!(seeded.thread_count(), seeded_count - 1);
+        assert_eq!(seeded.rest.notice.as_deref(), Some("Thread archived."));
+        assert!(!remove_thread_row(&mut seeded, 999, ""));
     }
 
     #[test]

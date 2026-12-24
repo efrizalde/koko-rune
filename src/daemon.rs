@@ -1086,6 +1086,15 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
                 "snooze_indefinitely": false,
             }),
         ),
+        PaletteCall::Archive { thread_id } => {
+            ("threads.archive", json!({ "thread_id": thread_id }))
+        }
+        PaletteCall::Rename {
+            thread_id, title, ..
+        } => (
+            "threads.update",
+            json!({ "thread_id": thread_id, "title": title }),
+        ),
         PaletteCall::CreateSpace { name } => ("spaces.create", json!({ "name": name })),
         PaletteCall::ListSpaces => ("spaces.list", json!({})),
     }
@@ -1109,9 +1118,11 @@ fn parse_space(value: &Value) -> Option<Space> {
 /// `{spaces: [...]}` sorted by daemon position when given.
 fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<Vec<Space>, String> {
     match call {
-        PaletteCall::Settle { .. } | PaletteCall::Snooze { .. } | PaletteCall::Wake { .. } => {
-            Ok(Vec::new())
-        }
+        PaletteCall::Settle { .. }
+        | PaletteCall::Snooze { .. }
+        | PaletteCall::Wake { .. }
+        | PaletteCall::Archive { .. }
+        | PaletteCall::Rename { .. } => Ok(Vec::new()),
         PaletteCall::CreateSpace { .. } => {
             let space = parse_space(value)
                 .or_else(|| value.get("space").and_then(parse_space))
@@ -2667,8 +2678,9 @@ impl Client<'_> {
 
     /// Runs one palette-command call, settling into
     /// [`Event::Palette`]: settle is `threads.update
-    /// {thread_id, settle: true}` (v1 org effect), space
-    /// create/list are `spaces.create {name}` /
+    /// {thread_id, settle: true}` (v1 org effect), archive
+    /// is `threads.archive`, rename `threads.update
+    /// {title}`, space create/list are `spaces.create {name}` /
     /// `spaces.list {}`. RPC errors settle named; transport
     /// loss ends the session and `session` posts the
     /// connection-lost settle via `palette_in_flight`.
@@ -2681,7 +2693,11 @@ impl Client<'_> {
         if result.is_ok()
             && matches!(
                 call,
-                PaletteCall::Settle { .. } | PaletteCall::Snooze { .. } | PaletteCall::Wake { .. }
+                PaletteCall::Settle { .. }
+                    | PaletteCall::Snooze { .. }
+                    | PaletteCall::Wake { .. }
+                    | PaletteCall::Archive { .. }
+                    | PaletteCall::Rename { .. }
             )
         {
             // The settled thread's `older_at` lands with the
@@ -6126,8 +6142,9 @@ mod tests {
     }
 
     /// Palette commands over a real socket: settle is
-    /// `threads.update {settle:true}`, space create/list
-    /// round-trip, an RPC error settles named.
+    /// `threads.update {settle:true}`, rename is
+    /// `threads.update {title}`, archive is
+    /// `threads.archive`, space create/list round-trip.
     #[test]
     fn palette_session_against_fake_daemon() {
         use std::net::TcpListener;
@@ -6158,8 +6175,16 @@ mod tests {
                         {"machine_id": "m-self", "name": "fake", "is_self": true,
                          "status": "online"}]}),
                     "threads.update" => {
-                        assert_eq!(params, &json!({"thread_id": "t1", "settle": true}));
+                        assert!(
+                            params == &json!({"thread_id": "t1", "settle": true})
+                                || params == &json!({"thread_id": "t1", "title": "Renamed"}),
+                            "threads.update params: {params}"
+                        );
                         json!({"id": "t1", "older_at": "2026-12-23T00:00:00Z"})
+                    }
+                    "threads.archive" => {
+                        assert_eq!(params, &json!({"thread_id": "t1"}));
+                        json!({"archived_child_thread_ids": []})
                     }
                     "spaces.create" => {
                         assert_eq!(params, &json!({"name": "Work"}));
@@ -6219,6 +6244,28 @@ mod tests {
             run(
                 &handle,
                 PaletteCall::Settle {
+                    thread_id: "t1".into()
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            run(
+                &handle,
+                PaletteCall::Rename {
+                    thread_id: "t1".into(),
+                    title: "Renamed".into(),
+                    previous: "Before".into(),
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            run(
+                &handle,
+                PaletteCall::Archive {
                     thread_id: "t1".into()
                 }
             )
