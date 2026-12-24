@@ -105,12 +105,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Bundled kokod: v1 daemon built from the pinned rev
-      # (b135e4b, v0.4.4). Package `koko`, bin `kokod`
+      # (04b022b, v0.4.5). Package `koko`, bin `kokod`
       # (crates/koko/src/bin/kokod.rs -> koko_daemon::run).
       - uses: actions/checkout@v4
         with:
           repository: efrizalde/koko
-          ref: b135e4b84e31b5a1f0030b8368b61ef71d646384
+          ref: 04b022b1c907021d032c49e50e300ce0875c1948
           path: kokod-src
       # Previous shipped kokod (v0.3.2) for the upgrade-path
       # smoke: data written by it must open under the new pin.

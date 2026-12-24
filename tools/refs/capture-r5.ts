@@ -1,5 +1,5 @@
 /**
- * Capture the v1 (`b135e4b`) R5 reference scenes, light +
+ * Capture the v1 (`04b022b`) R5 reference scenes, light +
  * dark: projects (add-project menu), palette, find in
  * thread, terminal dock pane, tasks page, machines
  * (settings tab), onboarding hero.
@@ -127,7 +127,7 @@ async function shot(
   // corner instead: its dot grid lights around the pointer.
   await app.mouse.move(park)
   await sleep(1500)
-  const dir = path.join(out, 'r5', 'reference-b135e4b')
+  const dir = path.join(out, 'r5', 'reference-04b022b')
   mkdirSync(dir, { recursive: true })
   const file = path.join(dir, `${scene}-${theme}-1280x820.png`)
   await app.screenshot({ path: file })

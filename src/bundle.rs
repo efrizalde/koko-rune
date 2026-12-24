@@ -3,7 +3,7 @@
 //! `~/.koko` data dir, token, or default port 4173.
 //!
 //! Packaging (CI, `.github/workflows/ci.yml`): kokod is built
-//! from the pinned v1 rev (efrizalde/koko `b135e4b`, package
+//! from the pinned v1 rev (efrizalde/koko `04b022b`, package
 //! `koko`, bin `kokod`) and handed to `build.rs` via
 //! `KOKOD_BUNDLE_PATH`; the payload is embedded in this exe
 //! (`include_bytes!`), so the single-exe zip needs nothing
@@ -53,7 +53,7 @@ use crate::daemon::PROTOCOL_VERSION;
 /// Own app-root directory name, distinct from v1's `.koko`.
 pub const APP_DIR: &str = "KokoRune";
 /// Pinned v1 rev the bundled kokod is built from in CI.
-pub const KOKOD_PIN: &str = "b135e4b84e31b5a1f0030b8368b61ef71d646384";
+pub const KOKOD_PIN: &str = "04b022b1c907021d032c49e50e300ce0875c1948";
 
 /// Embedded kokod payload; empty in dev builds that did not
 /// set `KOKOD_BUNDLE_PATH` (see `build.rs`).

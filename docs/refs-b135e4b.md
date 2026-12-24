@@ -34,4 +34,9 @@ forces a fresh fork-addon build.
 
 ## Capture + re-measure
 
-Pending CI capture; record appended when filed.
+Superseded before capture: koko main moved to
+`04b022b` (0.4.5 release bump) while these workflows
+were queued; runs 51589984508/84516/84529/84530/84556
++ CI 51589984507 cancelled and the chase moved
+(`docs/refs-04b022b.md`). No mean is quoted vs
+b135e4b.

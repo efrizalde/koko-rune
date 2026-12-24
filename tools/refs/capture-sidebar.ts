@@ -1,5 +1,5 @@
 /**
- * Capture the v1 (`b135e4b`) sidebar reference scene, light + dark.
+ * Capture the v1 (`04b022b`) sidebar reference scene, light + dark.
  *
  * This file is copied into the v1 checkout at
  * `apps/gpuix/scripts/refs-capture-sidebar.ts` by
