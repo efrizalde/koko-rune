@@ -5417,8 +5417,13 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
 fn kbd(text: &str, t: Tokens) -> El {
     row()
         .h(18.0)
+        .min_w(18.0)
         .items_center()
-        .px(4.0)
+        .justify_center()
+        // px 5 + min_w 18: ref caps are Ctrl 28px / digit
+        // 18px wide (8b581ff model-picker, x1062-1089 /
+        // 1093-1110); a bare "1" cap shrank to 14px.
+        .px(5.0)
         .radius(4.0)
         .border(1.0, t.wash(0.14))
         .child(label(text, 11.0, 400.0, t.dim(0.65)))
@@ -5578,7 +5583,8 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     .a11y_selected(selected)
                     .h(43.0)
                     .items_center()
-                    .gap(8.0)
+                    // No uniform gap: ref cap rhythm is
+                    // Ctrl -4- digit -13- star (spacers below).
                     .pl(8.0)
                     .pr(10.0)
                     .radius(8.0)
@@ -5595,9 +5601,12 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     })
                     .child(
                         col()
-                            // Desc truncates at x1040 in
-                            // the refs, before Ctrl caps.
-                            .w(198.0)
+                            // Desc ink runs to x1038-1046 in
+                            // the refs, before Ctrl caps at
+                            // x1062; 208 wide from x842 lets
+                            // truncate reach that extent
+                            // (198 stopped ink ~x1025).
+                            .w(208.0)
                             .shrink()
                             .child(
                                 row()
@@ -5620,7 +5629,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     )
                     .child(el().grow(1.0))
                     .child(kbd("Ctrl", t))
+                    .child(el().w(4.0))
                     .child(kbd(&format!("{}", i + 1), t))
+                    .child(el().w(13.0))
                     .child(icon(&STAR_O, 13.0).color(t.dim(0.62))),
             );
         }
@@ -5682,14 +5693,22 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     pick_effort(s, &step);
                 })
                 .child(if thumb {
-                    // v1 effort thumb: green globe disc
-                    // filling the 32px track.
+                    // v1 effort thumb: glossy teal globe disc
+                    // filling the 32px track (ref centre
+                    // #2c9a8a, pale highlight top-left; a flat
+                    // #00876f disc read as a placeholder).
                     el().size(30.0, 30.0)
                         .radius(15.0)
                         .center()
-                        .fill(hue(0x0000_876F))
+                        .fill(hue(0x002C_9A8A))
                         .border(1.0, t.wash(0.12))
                         .shadow(1.0, 4.0, Color::BLACK.alpha(0.15))
+                        .child(
+                            el().size(13.0, 13.0)
+                                .radius(6.5)
+                                .fill(Color::WHITE.alpha(0.32))
+                                .absolute(5.0, 3.0),
+                        )
                         .child(icon(&GLOBE, 24.0).color(hue(0x00BF_FFEA).alpha(0.55)))
                 } else {
                     el().size(4.0, 4.0).radius(2.0).fill(t.dim(0.35))
