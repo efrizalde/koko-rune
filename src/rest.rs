@@ -5838,9 +5838,13 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
     let alive = term.active_session().is_some_and(|s| s.info.alive);
     // Header ink (04b022b ref): glyph x749-760 y63-74,
     // label x768-819 y64-74 at 13/500 (dock tab size),
-    // close x830-836 y66-72; trailing +/panel cores are
-    // solid #a0a09c light / #777774 dark (dim 0.36/0.42),
-    // not secondary ink.
+    // close x830-836 y66-72; trailing +/panel ref cores
+    // are solid #a0a09c light / #777774 dark, not
+    // secondary ink. The panel glyph rasterises paler
+    // than its core (mean 188/84 vs ref 160/119 at dim
+    // 0.36/0.42), so it paints dim 0.45/0.52; the +
+    // glyph is 9x9 ink vs ref 10x10 at size 13, so it
+    // sizes 14.5 (r25, docs/term-find-r25.md).
     let header = row()
         .key("terminal-header")
         .h(44.0)
@@ -5894,7 +5898,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 .hover(t.wash(0.05))
                 .press_fill(t.wash(0.08))
                 .on_press(|s: &mut State, _: &mut rune::Tx| s.rest.term.create())
-                .child(icon(&PLUS, 13.0).color(t.dim(if t.dark { 0.42 } else { 0.36 }))),
+                .child(icon(&PLUS, 14.5).color(t.dim(if t.dark { 0.42 } else { 0.36 }))),
         )
         .child(
             el().key("terminal-close-pane")
@@ -5910,7 +5914,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                         s.rest.terminal_open = false;
                     }
                 })
-                .child(icon(&PANEL_R, 17.0).color(t.dim(if t.dark { 0.42 } else { 0.36 }))),
+                .child(icon(&PANEL_R, 17.0).color(t.dim(if t.dark { 0.52 } else { 0.45 }))),
         );
     // v1 screen (Terminal.tsx): JetBrains Mono sized
     // 12 * CELL / 7.2 = 11.667 so a glyph advances one
