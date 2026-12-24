@@ -1,3 +1,23 @@
+# Handoff to Opus — koko-rune, 2026-12-24 (final)
+
+Final deadline measure: `docs/report-final-2026-12-24.md`.
+Current koko main `5c889523ed4f3dfa008d4b44fd1492c7cb88a2c1`
+(0.4.4). Refs/kokod/harness at `4f45f35`; the
+4f45f35->5c88952 delta is mobile-find + 0.4.4
+version/release-history only (audited in the final
+report), pin bump to 5c88952 owed first. Exact
+mean vs 4f45f35 refs (48 frames, build `272928f`):
+**18-surface 95.9803% (4.0197 behind), per-image
+95.5127% (4.4873 behind)**. Worst dock 94.11
+(editor 93.20/92.85), terminal 94.69, find 94.75.
+Windows zips: see final report (272928f artifact
+refresh; round-13 9a5be28 zips until it lands).
+Unsigned, device test zero, not release-ready.
+The round-13 state below is superseded where it
+conflicts with this section.
+
+---
+
 # Handoff to Opus — koko-rune, 2026-12-24 (round 13)
 
 You are taking over `efrizalde/koko-rune`: koko v1
