@@ -1,13 +1,13 @@
 name: refs-r4
 # Capture v1 R4 reference snaps (settings general/appearance/
 # agents/accounts, requests, schedules) at efrizalde/koko
-# 5c88952 (docs/refs-5c88952.md). Manual + on harness
-# changes on the refs-5c88952 branch only; PNGs land in the repo
+# 8b581ff (docs/refs-8b581ff.md). Manual + on harness
+# changes on the refs-8b581ff branch only; PNGs land in the repo
 # from a reviewed artifact download, not straight from CI.
 on:
   workflow_dispatch:
   push:
-    branches: [feat/refs-5c88952]
+    branches: [feat/refs-8b581ff]
     paths:
       - tools/refs/**
       - xtask/**
@@ -40,7 +40,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-5c88952-v1
+          key: refs-addon-8b581ff-v1
       - name: Capture seeded r4 refs (light + dark)
         run: bash tools/refs/capture-v1-r4.sh "$GITHUB_WORKSPACE/refs-out"
       # actions/cache's post-save is skipped on job failure;
@@ -50,9 +50,9 @@ jobs:
         if: always()
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-5c88952-v1
+          key: refs-addon-8b581ff-v1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: r4-refs-5c88952
+          name: r4-refs-8b581ff
           path: refs-out/

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Capture the v1 R4 settings/requests/schedules reference snaps at efrizalde/koko
-# 5c88952 (v0.4.4): settings general/appearance/agents/
+# 8b581ff (v0.4.4): settings general/appearance/agents/
 # accounts, requests, schedules, light + dark at 1280x820.
 # Same harness as the dock refs (capture-v1-dock.sh);
-# scene/seed definitions: docs/refs-5c88952.md.
+# scene/seed definitions: docs/refs-8b581ff.md.
 #
 #   tools/refs/capture-v1-r4.sh [out-root]
 #
 # Out root gets the repo parity layout (r4/
-# reference-5c88952/ with PNGs + manifest.json) plus the
+# reference-8b581ff/ with PNGs + manifest.json) plus the
 # fakedaemon log. Default out root is the repo parity/ dir.
 #
 # Env: REFS_WORK, V1_REPO, SKIP_ADDON_BUILD as in the sidebar
@@ -16,7 +16,7 @@
 # the exact apt line instead of hanging in the app.
 set -euo pipefail
 
-V1_REV=5c889523ed4f3dfa008d4b44fd1492c7cb88a2c1
+V1_REV=8b581ff47460bc4f7a1307dbdbca21e2eaa9c5f4
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$here/../../parity"}
 mkdir -p "$out"
