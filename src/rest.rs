@@ -3367,6 +3367,11 @@ fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
 /// true when consumed. ⌘ is Ctrl off macOS (Rune
 /// `Key::Command`, as v1 `platform/keys.ts`).
 pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    // Embedded login terminal focused: root chords
+    // yield to the PTY (v1 focused terminal).
+    if s.features.login_term_focused {
+        return false;
+    }
     if ev.key == Key::Escape && s.settings.open && !s.settings.tools_query.text.is_empty() {
         // Tools search (v1 43caa04): Escape clears a typed
         // query; the field x is the other clear control.

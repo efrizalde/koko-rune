@@ -1003,6 +1003,48 @@ fn line_range(rows: &[SelRow], index: usize, cols: usize) -> Option<Selection> {
 }
 
 impl Session {
+    /// A standalone session for an embedded terminal
+    /// (the account sheet's login terminal, v1
+    /// `TerminalScreen`): same grid/paint/keys as a pane
+    /// session, owned by the sheet instead of the dock.
+    pub fn embedded(info: Info) -> Self {
+        Self::new(info)
+    }
+
+    /// Folds PTY bytes; returns reply bytes to write back
+    /// (DA/DSR/focus answers ride the input stream).
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.focused = true;
+        self.push_bytes(bytes);
+        std::mem::take(&mut self.pending_reply)
+    }
+
+    /// The process exited (v1 `terminal.exited`).
+    pub fn exited(&mut self, exit_code: Option<i32>) {
+        if self.info.alive {
+            self.info.alive = false;
+            self.info.exit_code = exit_code;
+            self.exit_line(exit_code);
+        }
+    }
+
+    /// Resize the grid to the embedded box.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.resize_grid(cols, rows);
+        self.info.cols = cols;
+        self.info.rows = rows;
+    }
+
+    /// Key bytes for this session's cursor mode.
+    pub fn key_bytes(&self, event: &rune::KeyEvent) -> Option<Vec<u8>> {
+        let cursor = if self.application_cursor {
+            CursorKeys::Application
+        } else {
+            CursorKeys::Normal
+        };
+        key_bytes(event, cursor)
+    }
+
     fn new(info: Info) -> Self {
         let grid = Grid::new(info.cols, info.rows);
         Self {

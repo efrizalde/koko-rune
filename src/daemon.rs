@@ -19,7 +19,7 @@
 //! `poll` drains them into app state. Commands flow back over a
 //! second channel the loop checks between ticks.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::ops::ControlFlow;
@@ -581,6 +581,14 @@ pub enum Command {
     Dock(Box<DockFetch>),
     /// Run one terminal request (`crate::terminal`).
     Terminal(Box<crate::terminal::Out>),
+    /// Run one terminal request on another machine
+    /// (embedded login terminal; relay transport).
+    RemoteTerminal {
+        /// Target machine id.
+        machine_id: String,
+        /// Terminal request.
+        out: Box<crate::terminal::Out>,
+    },
     /// Whole-document `settings.update` with its base.
     UpdateSettings {
         /// Edited settings document.
@@ -1660,6 +1668,39 @@ struct Client<'a> {
     /// spaces.changed / spaces.placements_changed arrived:
     /// re-read `spaces.list` (v1 `followSpaces`).
     spaces_dirty: bool,
+    /// Per-machine relay connections for account-sheet
+    /// calls + embedded login terminals, keyed by
+    /// machine id. Grant tokens live only inside these
+    /// sockets' upgrades: never logged or persisted.
+    remotes: HashMap<String, Remote>,
+}
+
+/// One relay connection to another machine's daemon
+/// (v1 hub relay route, narrowed to the account lane:
+/// grant minted by the local daemon, dialled through
+/// it, identity checked against `daemon.info`).
+struct Remote {
+    ws: Socket,
+    next_id: i64,
+}
+
+/// Relay URL for a machine through the local daemon:
+/// `{local_base}/relay/{machine_id}/ws` (v1 hub).
+fn relay_url(local_ws_url: &str, machine_id: &str) -> String {
+    let base = local_ws_url
+        .strip_suffix("/ws")
+        .unwrap_or(local_ws_url)
+        .trim_end_matches('/');
+    let mut encoded = String::new();
+    for byte in machine_id.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(char::from(byte));
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    format!("{base}/relay/{encoded}/ws")
 }
 
 impl Client<'_> {
@@ -1915,6 +1956,315 @@ impl Client<'_> {
                 Frame::Response { .. } | Frame::Ignore => {}
             }
         }
+    }
+
+    /// Post one remote notification the account lane
+    /// follows; everything else on a relay socket is
+    /// that machine's own business and drops.
+    fn on_remote_notification(&mut self, method: &str, params: &Value) -> Result<(), End> {
+        match method {
+            "providers.accounts.login.changed" => {
+                self.post(Event::AccountLogin(Box::new(params.clone())))
+            }
+            "terminal.output" => {
+                let terminal_id = str_field(params, "terminal_id").trim().to_owned();
+                if terminal_id.is_empty() {
+                    return Ok(());
+                }
+                let bytes =
+                    crate::terminal::base64_decode(str_field(params, "data")).unwrap_or_default();
+                self.post(Event::Terminal(crate::terminal::In::Output {
+                    terminal_id,
+                    bytes,
+                }))
+            }
+            "terminal.exited" => {
+                let terminal_id = str_field(params, "terminal_id").trim().to_owned();
+                if terminal_id.is_empty() {
+                    return Ok(());
+                }
+                self.post(Event::Terminal(crate::terminal::In::Exited {
+                    terminal_id,
+                    exit_code: params
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .and_then(|n| i32::try_from(n).ok()),
+                }))
+            }
+            "terminal.activity" if str_field(params, "kind") == "exited" => {
+                let terminal_id = str_field(params, "terminal_id").trim().to_owned();
+                if terminal_id.is_empty() {
+                    return Ok(());
+                }
+                self.post(Event::Terminal(crate::terminal::In::Exited {
+                    terminal_id,
+                    exit_code: params
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .and_then(|n| i32::try_from(n).ok()),
+                }))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Connect (or reuse) the relay socket to a machine:
+    /// mint a grant through the local daemon
+    /// (`network.client_grant`, own device id so v1's
+    /// token is never revoked), dial the relay route
+    /// with both credentials, then verify the far
+    /// daemon names this machine. The token is used
+    /// once at upgrade and never stored or logged.
+    /// `Err(String)` is a named reachability failure;
+    /// the local session stands.
+    fn connect_remote(&mut self, machine: &str) -> Result<Result<(), String>, End> {
+        if self.remotes.contains_key(machine) {
+            return Ok(Ok(()));
+        }
+        let grant = match self.call_rpc(
+            "network.client_grant",
+            json!({ "machine_id": machine, "device_id": "koko-rune-desktop" }),
+        )? {
+            Ok(value) => value,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let Some(token) = grant
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+        else {
+            return Ok(Err(
+                "the local daemon minted no grant for that machine".to_owned()
+            ));
+        };
+        let url = relay_url(&self.endpoint.ws_url, machine);
+        let mut request = match url.as_str().into_client_request() {
+            Ok(request) => request,
+            Err(err) => return Ok(Err(format!("invalid relay address: {err}"))),
+        };
+        let auth = match format!("Bearer {token}").parse() {
+            Ok(auth) => auth,
+            Err(_) => return Ok(Err("the minted grant was not usable".to_owned())),
+        };
+        let relay_auth = match format!("Bearer {}", self.endpoint.token).parse() {
+            Ok(auth) => auth,
+            Err(_) => return Ok(Err("the local credential was not usable".to_owned())),
+        };
+        request
+            .headers_mut()
+            .insert(tungstenite::http::header::AUTHORIZATION, auth);
+        request
+            .headers_mut()
+            .insert("x-koko-relay-auth", relay_auth);
+        let mut config = WebSocketConfig::default();
+        config.max_message_size = Some(MAX_FRAME_BYTES);
+        config.max_frame_size = Some(MAX_FRAME_BYTES);
+        let (mut ws, _response) =
+            match tungstenite::client::connect_with_config(request, Some(config), 0) {
+                Ok(pair) => pair,
+                Err(tungstenite::Error::Http(response)) if response.status().as_u16() == 401 => {
+                    return Ok(Err("that machine refused the grant".to_owned()));
+                }
+                Err(err) => return Ok(Err(format!("relay dial failed: {err}"))),
+            };
+        let tcp = match ws.get_mut() {
+            MaybeTlsStream::Plain(stream) => stream,
+            MaybeTlsStream::Rustls(stream) => &mut stream.sock,
+            _ => return Ok(Err("unsupported relay transport".to_owned())),
+        };
+        drop(tcp.set_read_timeout(Some(Duration::from_millis(25))));
+        drop(tcp.set_nodelay(true));
+        self.remotes
+            .insert(machine.to_owned(), Remote { ws, next_id: 1 });
+        // Identity: the far daemon must name this machine
+        // before any account call rides the socket. (v1
+        // also proves a signed well-known identity on
+        // direct routes; the relay route is reached only
+        // through the trusted local daemon with a grant
+        // minted for this machine — named deviation,
+        // docs/owed-multi-machine-account.md.)
+        match self.remote_call_inner(machine, "daemon.info", json!({}))? {
+            Ok(info) => {
+                let named = ["machine_id", "environment_id"]
+                    .iter()
+                    .filter_map(|key| info.get(key).and_then(Value::as_str))
+                    .find(|id| !id.is_empty());
+                if let Some(named) = named
+                    && named != machine
+                {
+                    self.remotes.remove(machine);
+                    return Ok(Err(
+                        "the relay reached a different machine; sign-in not sent".to_owned(),
+                    ));
+                }
+                Ok(Ok(()))
+            }
+            Err(reason) => {
+                self.remotes.remove(machine);
+                Ok(Err(reason))
+            }
+        }
+    }
+
+    /// One RPC on a machine's relay socket. Transport
+    /// failure drops that socket and settles named
+    /// ("could not reach …"); only local-session loss
+    /// ends the session.
+    fn remote_call(
+        &mut self,
+        machine: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Result<Value, String>, End> {
+        match self.connect_remote(machine)? {
+            Ok(()) => {}
+            Err(reason) => {
+                return Ok(Err(format!("could not reach {machine}: {reason}")));
+            }
+        }
+        match self.remote_call_inner(machine, method, params)? {
+            Ok(value) => Ok(Ok(value)),
+            Err(reason) if reason.starts_with("could not reach") => Ok(Err(reason)),
+            Err(reason) => Ok(Err(reason)),
+        }
+    }
+
+    fn remote_call_inner(
+        &mut self,
+        machine: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Result<Value, String>, End> {
+        let Some(remote) = self.remotes.get_mut(machine) else {
+            return Ok(Err(format!("could not reach {machine}: not connected")));
+        };
+        let id = remote.next_id;
+        remote.next_id += 1;
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        if frame.len() > MAX_FRAME_BYTES {
+            return Ok(Err(format!("{method} frame too large")));
+        }
+        if let Err(err) = remote.ws.send(Message::Text(frame.into())) {
+            self.remotes.remove(machine);
+            return Ok(Err(format!(
+                "could not reach {machine}: socket write failed: {err} \u{2014} the change may not have applied"
+            )));
+        }
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        loop {
+            if Instant::now() >= deadline {
+                self.remotes.remove(machine);
+                return Ok(Err(format!(
+                    "could not reach {machine}: {method} timed out \u{2014} the change may not have applied"
+                )));
+            }
+            self.poll_command()?;
+            // Fold local notifications while waiting.
+            match self.read_text() {
+                Ok(Some(text)) => {
+                    if let Frame::Notification { method, params } = parse_frame(&text) {
+                        self.on_notification(&method, &params)?;
+                    }
+                }
+                Ok(None) => {}
+                Err(end) => return Err(end),
+            }
+            let Some(remote) = self.remotes.get_mut(machine) else {
+                return Ok(Err(format!("could not reach {machine}: not connected")));
+            };
+            match remote.ws.read() {
+                Ok(Message::Text(text)) => match parse_frame(&text) {
+                    Frame::Response { id: got, result } if got == id => {
+                        return Ok(result);
+                    }
+                    Frame::Notification { method, params } => {
+                        self.on_remote_notification(&method, &params)?;
+                    }
+                    Frame::Response { .. } | Frame::Ignore => {}
+                },
+                Ok(Message::Close(_)) => {
+                    self.remotes.remove(machine);
+                    return Ok(Err(format!(
+                        "could not reach {machine}: it closed the connection \u{2014} the change may not have applied"
+                    )));
+                }
+                Ok(_) => {
+                    if let Some(remote) = self.remotes.get_mut(machine) {
+                        drop(remote.ws.flush());
+                    }
+                }
+                Err(tungstenite::Error::Io(err))
+                    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(err) => {
+                    self.remotes.remove(machine);
+                    return Ok(Err(format!(
+                        "could not reach {machine}: connection lost: {err} \u{2014} the change may not have applied"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Drain relay notifications between local ticks
+    /// (login changed / terminal output). A dead relay
+    /// drops silently; its next call re-mints and
+    /// settles named if it still can't be reached.
+    fn drain_remotes(&mut self) -> Result<(), End> {
+        // Tighten the local tick while relays are live so
+        // terminal output doesn't wait out 250ms.
+        let tick = if self.remotes.is_empty() {
+            READ_TICK
+        } else {
+            Duration::from_millis(25)
+        };
+        let tcp = match self.ws.get_mut() {
+            MaybeTlsStream::Plain(stream) => Some(stream),
+            MaybeTlsStream::Rustls(stream) => Some(&mut stream.sock),
+            _ => None,
+        };
+        if let Some(tcp) = tcp {
+            drop(tcp.set_read_timeout(Some(tick)));
+        }
+        let machines: Vec<String> = self.remotes.keys().cloned().collect();
+        for machine in machines {
+            for _ in 0..64 {
+                let Some(remote) = self.remotes.get_mut(&machine) else {
+                    break;
+                };
+                match remote.ws.read() {
+                    Ok(Message::Text(text)) => {
+                        if let Frame::Notification { method, params } = parse_frame(&text) {
+                            self.on_remote_notification(&method, &params)?;
+                        }
+                    }
+                    Ok(Message::Close(_)) => {
+                        self.remotes.remove(&machine);
+                        break;
+                    }
+                    Ok(_) => {
+                        if let Some(remote) = self.remotes.get_mut(&machine) {
+                            drop(remote.ws.flush());
+                        }
+                    }
+                    Err(tungstenite::Error::Io(err))
+                        if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        break;
+                    }
+                    Err(_) => {
+                        self.remotes.remove(&machine);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `threads.get` for the open thread, folded to turns.
@@ -2204,7 +2554,10 @@ impl Client<'_> {
             }
             Command::Dock(fetch) => self.run_dock(*fetch),
             Command::Search(fetch) => self.run_search(*fetch),
-            Command::Terminal(out) => self.run_terminal(*out),
+            Command::Terminal(out) => self.run_terminal(None, *out),
+            Command::RemoteTerminal { machine_id, out } => {
+                self.run_terminal(Some(&machine_id), *out)
+            }
             Command::Machines(action) => self.run_machines(*action),
             Command::UpdateSettings { settings, base } => {
                 // Saved document replaces the held one; an RPC
@@ -2352,6 +2705,17 @@ impl Client<'_> {
     /// via `feature_in_flight`.
     fn run_feature(&mut self, call: crate::features::Call) -> Result<(), End> {
         use crate::features::Call;
+        if let Some(machine) = call.machine().map(str::to_owned) {
+            let (method, params) = call.rpc();
+            self.feature_in_flight = Some(call.clone());
+            let answered = self.remote_call(&machine, method, params);
+            self.feature_in_flight = None;
+            let result = answered?;
+            return self.post(Event::Feature {
+                call: Box::new(call),
+                result,
+            });
+        }
         self.feature_in_flight = Some(call.clone());
         let answered = match &call {
             Call::Limits { .. } => {
@@ -2455,11 +2819,18 @@ impl Client<'_> {
     /// [`Event::Terminal`]. RPC errors settle named (the
     /// session stands); transport loss ends the session and
     /// `session` posts the connection-lost settle.
-    fn run_terminal(&mut self, out: crate::terminal::Out) -> Result<(), End> {
+    fn run_terminal(
+        &mut self,
+        machine: Option<&str>,
+        out: crate::terminal::Out,
+    ) -> Result<(), End> {
         use crate::terminal::{In, Out};
         let (method, params) = out.call();
         self.term_in_flight = Some(out.clone());
-        let answered = self.call_rpc(method, params);
+        let answered = match machine {
+            Some(machine) => self.remote_call(machine, method, params),
+            None => self.call_rpc(method, params),
+        };
         self.term_in_flight = None;
         let answered = answered?;
         let incoming = match (&out, answered) {
@@ -3205,6 +3576,7 @@ fn session(
         open_thread: open_thread.clone(),
         transcript_dirty: open_thread.is_some(),
         r4_dirty: false,
+        remotes: HashMap::new(),
     };
     let end = serve_session(&mut client, ever_connected);
     // The busy-waited RPC never answered: it may or may not
@@ -3448,6 +3820,7 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
             heartbeat_at = Instant::now() + HEARTBEAT;
             continue;
         }
+        client.drain_remotes()?;
         let Some(text) = client.read_text()? else {
             continue;
         };
@@ -6300,6 +6673,275 @@ mod tests {
             run(&handle, broken_req).expect_err("add error settles named"),
             "api is not a git repository"
         );
+        drop(handle);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn relay_url_encodes_machine() {
+        assert_eq!(
+            relay_url("ws://127.0.0.1:9999/ws", "m-remote"),
+            "ws://127.0.0.1:9999/relay/m-remote/ws"
+        );
+        assert_eq!(
+            relay_url("wss://host:4173/ws", "a/b c"),
+            "wss://host:4173/relay/a%2Fb%20c/ws"
+        );
+    }
+
+    /// Account-lane relay against a fake local daemon +
+    /// fake remote: grant minted locally (own device
+    /// id), relay dial carries both credentials to
+    /// `/relay/{machine}/ws`, identity verified, remote
+    /// account call + terminal subscribe settle, remote
+    /// notifications forward, and a refused grant
+    /// settles named while the local session stands.
+    #[test]
+    fn remote_account_relay_against_fake_daemons() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_remote = seen.clone();
+        let server = std::thread::spawn(move || {
+            // Local daemon connection.
+            let (stream, _) = listener.accept().unwrap();
+            let local = std::thread::spawn(move || {
+                let mut ws = tungstenite::accept(stream).unwrap();
+                loop {
+                    let Ok(Message::Text(text)) = ws.read() else {
+                        return;
+                    };
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_i64().unwrap();
+                    let params = &req["params"];
+                    let frame = match req["method"].as_str().unwrap() {
+                        "daemon.info" => json!({"id": id, "result":
+                            {"protocol_version": 1, "hostname": "fake"}}),
+                        "projects.list" => json!({"id": id, "result": {"projects": []}}),
+                        "threads.list" => {
+                            json!({"id": id, "result": {"threads": [], "head_seq": 0}})
+                        }
+                        "events.subscribe" => {
+                            json!({"id": id, "result": {"subscription_id": "s1", "head_seq": 0}})
+                        }
+                        "providers.list" => json!({"id": id, "result": {"providers": []}}),
+                        "settings.get" => json!({"id": id, "result": {}}),
+                        "schedules.list" => json!({"id": id, "result": {"schedules": []}}),
+                        "tasks.items.list" => json!({"id": id, "result": {"tasks": []}}),
+                        "spaces.list" => json!({"id": id, "result": {"spaces": []}}),
+                        "network.status" => json!({"id": id, "result":
+                            {"enabled": true, "members": [
+                                {"machine_id": "m-self", "name": "fake",
+                                 "is_self": true, "status": "online"},
+                                {"machine_id": "m-remote", "name": "There",
+                                 "is_self": false, "status": "online"}]}}),
+                        "network.client_grant" => {
+                            assert_eq!(params["device_id"], "koko-rune-desktop");
+                            if params["machine_id"] == "m-remote" {
+                                json!({"id": id, "result": {"token": "grant-token"}})
+                            } else {
+                                json!({"id": id, "error":
+                                    {"message": "no such machine"}})
+                            }
+                        }
+                        "providers.accounts.list" => {
+                            json!({"id": id, "result": {"accounts": []}})
+                        }
+                        other => {
+                            assert_eq!(other, "<known method>", "unexpected local method");
+                            json!({"id": id, "result": null})
+                        }
+                    };
+                    ws.send(Message::Text(frame.to_string().into())).unwrap();
+                }
+            });
+            // Relay connection to the remote daemon.
+            let (stream, _) = listener.accept().unwrap();
+            let seen = seen_remote;
+            let mut ws = tungstenite::accept_hdr(
+                stream,
+                |request: &tungstenite::handshake::server::Request,
+                 response: tungstenite::handshake::server::Response| {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(request.uri().path().to_owned());
+                    for (name, value) in request.headers() {
+                        seen.push(format!(
+                            "{}: {}",
+                            name.as_str(),
+                            value.to_str().unwrap_or("<binary>")
+                        ));
+                    }
+                    Ok(response)
+                },
+            )
+            .unwrap();
+            loop {
+                let Ok(Message::Text(text)) = ws.read() else {
+                    break;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "daemon.info" => json!({"protocol_version": 1,
+                        "machine_id": "m-remote", "hostname": "there",
+                        "features": ["accounts.write.v1"]}),
+                    "providers.accounts.list" => json!({"accounts": [
+                        {"key": "codex:a@example.com",
+                         "provider": {"kind": "codex", "instance": "work"},
+                         "name": "Work"}]}),
+                    "terminals.subscribe" => {
+                        assert_eq!(req["params"]["terminal_id"], "t1");
+                        json!({"ok": true})
+                    }
+                    other => {
+                        assert_eq!(other, "<known method>", "unexpected remote method");
+                        json!(null)
+                    }
+                };
+                let frame = json!({"id": id, "result": result}).to_string();
+                ws.send(Message::Text(frame.into())).unwrap();
+                if req["method"] == "terminals.subscribe" {
+                    // Remote notifications forward to the UI.
+                    let note = json!({"method": "terminal.output",
+                        "params": {"terminal_id": "t1", "data": "aGk="}})
+                    .to_string();
+                    ws.send(Message::Text(note.into())).unwrap();
+                    let note = json!({"method": "providers.accounts.login.changed",
+                        "params": {"id": "l9", "kind": "codex",
+                                   "mode": "device_code", "phase": "waiting"}})
+                    .to_string();
+                    ws.send(Message::Text(note.into())).unwrap();
+                }
+            }
+            local.join().unwrap();
+        });
+        let waker: rune::Waker = Arc::new(|| {});
+        let handle = start_at(
+            waker,
+            Some(Endpoint {
+                ws_url: format!("ws://{addr}/ws"),
+                token: "local-token".to_owned(),
+            }),
+        );
+        let next = |handle: &Handle| {
+            handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+        };
+        loop {
+            if matches!(next(&handle), Event::Machines { .. }) {
+                break;
+            }
+        }
+        // Remote account list over the relay.
+        handle
+            .commands
+            .send(Command::Feature(Box::new(
+                crate::features::Call::AccountList {
+                    machine: Some("m-remote".into()),
+                },
+            )))
+            .unwrap();
+        loop {
+            match next(&handle) {
+                Event::Feature { result, .. } => {
+                    let value = result.expect("remote accounts");
+                    assert_eq!(value["accounts"][0]["name"], "Work");
+                    break;
+                }
+                Event::Lists(_) => {}
+                other => unreachable!("expected feature settle, got {other:?}"),
+            }
+        }
+        // Relay upgrade carried both credentials, named route.
+        {
+            let seen = seen.lock().unwrap();
+            assert!(
+                seen.iter().any(|line| line == "/relay/m-remote/ws"),
+                "{seen:?}"
+            );
+            assert!(
+                seen.iter()
+                    .any(|line| line == "authorization: Bearer grant-token"),
+                "{seen:?}"
+            );
+            assert!(
+                seen.iter()
+                    .any(|line| line == "x-koko-relay-auth: Bearer local-token"),
+                "{seen:?}"
+            );
+        }
+        // Remote terminal subscribe + forwarded output/login.
+        handle
+            .commands
+            .send(Command::RemoteTerminal {
+                machine_id: "m-remote".into(),
+                out: Box::new(crate::terminal::Out::Subscribe {
+                    terminal_id: "t1".into(),
+                }),
+            })
+            .unwrap();
+        let mut subscribed = false;
+        let mut output = false;
+        let mut login = false;
+        while !(subscribed && output && login) {
+            match next(&handle) {
+                Event::Terminal(crate::terminal::In::Subscribed { result, .. }) => {
+                    assert!(result.is_ok());
+                    subscribed = true;
+                }
+                Event::Terminal(crate::terminal::In::Output { bytes, .. }) => {
+                    assert_eq!(bytes, b"hi");
+                    output = true;
+                }
+                Event::AccountLogin(value) => {
+                    assert_eq!(value["id"], "l9");
+                    login = true;
+                }
+                Event::Lists(_) => {}
+                other => unreachable!("expected terminal/login event, got {other:?}"),
+            }
+        }
+        // Refused grant: named failure, local session stands.
+        handle
+            .commands
+            .send(Command::Feature(Box::new(
+                crate::features::Call::AccountList {
+                    machine: Some("m-gone".into()),
+                },
+            )))
+            .unwrap();
+        loop {
+            match next(&handle) {
+                Event::Feature { result, .. } => {
+                    let reason = result.expect_err("refused grant settles named");
+                    assert!(reason.contains("could not reach m-gone"), "{reason}");
+                    break;
+                }
+                Event::Lists(_) => {}
+                other => unreachable!("expected feature settle, got {other:?}"),
+            }
+        }
+        handle
+            .commands
+            .send(Command::Feature(Box::new(
+                crate::features::Call::AccountList { machine: None },
+            )))
+            .unwrap();
+        loop {
+            match next(&handle) {
+                Event::Feature { result, .. } => {
+                    assert!(result.is_ok(), "local session stands");
+                    break;
+                }
+                Event::Lists(_) => {}
+                other => unreachable!("expected feature settle, got {other:?}"),
+            }
+        }
         drop(handle);
         server.join().unwrap();
     }
