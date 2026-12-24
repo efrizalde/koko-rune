@@ -142,3 +142,19 @@ schedules 96.660, machines 96.630, onboarding 96.540,
 requests 96.385, palette 96.060, settings-general
 95.785, picker 95.580, transcript 95.390, projects
 95.245, find 95.185, terminal 94.940.
+
+Windows zips refreshed from green main CI 51573640162
+at `5511162` (linux + windows success, bundled kokod
+`8b581ff`): `~/workspace/koko-rune-windows-single.zip`
+53,949,911 B sha256
+`8da72d01729cfd2fd3beb112ec75ff5286fe42c67c98600f24009dd71f4a118d`
+(single `koko-rune.exe` 136,916,992 B) and
+`~/workspace/koko-rune-windows-installer.zip`
+58,565,164 B sha256
+`22536de2a6a20b98f7023064df2cb1fa6b2e1e361ddc368403f47f9030adfaee`
+(single `koko-rune-setup.exe` 59,099,744 B), both
+`unzip -t` clean, no JS/TS/Python. Newer main windows
+jobs (studio/syntax/backdrop lanes) were still building
+at refresh time; re-refresh from the first green
+windows CI at/after `6ab4f13`. Unsigned, device test
+still zero, not release-ready.
