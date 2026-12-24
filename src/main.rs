@@ -3675,12 +3675,14 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .pr(8.0)
                 .radius(8.0)
                 .hover(t.wash(0.037))
-                .child(
-                    el().size(16.0, 16.0)
-                        .center()
-                        .child(icon(&ARCHIVE, 12.0).color(t.pack(0x0083_BEEE))),
-                )
-                .child(label("Archived", 14.0, 400.0, t.dim(0.52))),
+                .child(el().size(16.0, 16.0).center().child(
+                    // Ref archived row is faint ink
+                    // (core ~155 light / ~105 dark),
+                    // not pack-strength glyph + dim
+                    // 0.52 label (cores 73 / 118).
+                    icon(&ARCHIVE, 12.0).color(t.dim(0.29)),
+                ))
+                .child(label("Archived", 14.0, 400.0, t.dim(0.34))),
         );
         block = block.child(el().h(3.0));
     }
@@ -4026,11 +4028,15 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     .mt(13.0)
                     .items_center()
                     .gap(4.0)
-                    .pl(10.0)
+                    // Ref Recents ink x69/y707, faint
+                    // like Archived (core ~155/105);
+                    // chevron core ~185 light is far
+                    // fainter than dim 0.52.
+                    .pl(9.0)
                     .radius(8.0)
                     .hover(t.wash(0.037))
-                    .child(label("Recents", 14.0, 400.0, t.dim(0.38)))
-                    .child(icon(&CHEV_D, 12.0).color(t.dim(0.52))),
+                    .child(label("Recents", 14.0, 400.0, t.dim(0.34)).mt(-2.0))
+                    .child(icon(&CHEV_D, 12.0).color(t.dim(if t.dark { 0.30 } else { 0.22 }))),
             );
             for th in &s.recents {
                 if projects::thread_visible(th.status, ui.filter) && s.thread_on_machine(th) {
