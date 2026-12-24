@@ -114,7 +114,7 @@ impl Tokens {
                 ink: Color::srgb(0x000D_0D0D),
                 card_edge: Color::BLACK.alpha(26.0 / 255.0),
                 red: Color::srgb(0x00BA_2623),
-                green: Color::srgb(0x0000_BC7D),
+                green: Color::srgb(0x0000_A240),
                 bubble: Color::srgb(0x00FB_FBFA),
                 code_bg: Color::srgb(0x00E9_E8E2),
                 popover: Color::srgb(0x00F2_F1EC),
@@ -132,7 +132,7 @@ impl Tokens {
                 ink: Color::srgb(0x00FC_FCFC),
                 card_edge: Color::WHITE.alpha(20.0 / 255.0),
                 red: Color::srgb(0x00FA_423E),
-                green: Color::srgb(0x0000_BC7D),
+                green: Color::srgb(0x0040_C977),
                 bubble: Color::srgb(0x002A_2A2A),
                 code_bg: Color::srgb(0x001B_1B1A),
                 popover: Color::srgb(0x002E_2E2E),
@@ -211,6 +211,14 @@ impl Tokens {
         } else {
             Color::srgb(0x00C7_C6C1)
         }
+    }
+
+    /// Titlebar chrome glyph ink: refs paint #949490
+    /// light / #82817F dark. Glyph strokes composite at
+    /// ~0.68 alpha, so dim strengths are pre-compensated
+    /// (opaque #949490 painted 178, pack dim(0.72) 120).
+    pub(crate) fn chrome(self) -> Color {
+        self.dim(if self.dark { 0.62 } else { 0.52 })
     }
 
     /// Glyph ink by its old icon-pack colour value: the
@@ -2510,14 +2518,29 @@ fn press_button(
         .on_press(on_press)
 }
 
-/// 28px titlebar chrome button, glyph 18 (v1 ChromeIcon).
+/// 28px titlebar chrome button, glyph 16 (ref ink 14).
 fn chrome_button(key: &str, glyph: &'static Icon, t: Tokens, color: Color) -> El {
     el().key(key.to_owned())
         .size(28.0, 28.0)
         .radius(7.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(glyph, 18.0).color(color))
+        .child(icon(glyph, 16.0).color(color))
+}
+
+/// Active right-sidebar toggle: 28px tinted pill, accent
+/// glyph (dock/terminal refs x1232-1259 y9-36).
+fn dock_toggle(t: Tokens) -> El {
+    el().key("tb-dock")
+        .role("button")
+        .label("Toggle right sidebar")
+        .size(28.0, 28.0)
+        .radius(9.0)
+        .center()
+        .fill(hue(if t.dark { 0x0046_4B3B } else { 0x00C6_D1D5 }))
+        .hover(t.wash(0.08))
+        .on_press(|s: &mut State| s.dock.toggle())
+        .child(icon(&PANEL_R, 16.0).color(hue(if t.dark { 0x00E7_FF9E } else { 0x0000_5FBC })))
 }
 
 fn titlebar(s: &State, t: Tokens) -> El {
@@ -2525,7 +2548,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
     // wordmark + chevron), back/forward arrows (disabled: dimmed).
     let left = row()
         .key("titlebar-left")
-        .w(307.0)
+        .w(308.0)
         .h_full()
         .items_center()
         // Toggle/wordmark/arrows paint 5px right of
@@ -2537,7 +2560,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .radius(7.0)
                 .center()
                 .hover(t.wash(0.037))
-                .child(icon(&PANEL, 19.0).color(t.pack(0x006C_B4EE))),
+                .child(icon(&PANEL, 16.0).color(t.chrome())),
         )
         .child(
             row()
@@ -2554,15 +2577,20 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .hover(t.wash(0.037))
                 .child(icon(&LOGO, 16.0).color(t.text))
                 .child(label("Koko", 17.0, 700.0, t.text))
-                .child(icon(&CHEV_D, 12.0).color(t.pack(0x006C_B4EE))),
+                .child(icon(&CHEV_D, 12.0).color(t.chrome())),
         )
         .child(
-            chrome_button("tb-back", &ARROW_L, t, t.pack(0x006C_B4EE))
+            chrome_button("tb-back", &ARROW_L, t, t.chrome())
                 .role("button")
                 .label("Go back")
                 .on_press(|s: &mut State| rest::go_back(s)),
         )
-        .child(chrome_button("tb-forward", &ARROW_R, t, t.dim(0.45)));
+        .child(chrome_button(
+            "tb-forward",
+            &ARROW_R,
+            t,
+            t.dim(if t.dark { 0.13 } else { 0.16 }),
+        ));
     let divider = el()
         .key("titlebar-divider")
         .size(1.0, 20.0)
@@ -2570,30 +2598,31 @@ fn titlebar(s: &State, t: Tokens) -> El {
     let title = row()
         .key("titlebar-title")
         .items_center()
-        .gap(8.0)
-        .pl(20.0)
-        .child(icon(&MARK, 14.0).color(CLAUDE))
+        .gap(6.0)
+        .pl(25.0)
+        .child(icon(&MARK, 16.0).color(CLAUDE))
         .child(label(selected_title(s), 14.0, 400.0, t.text));
     let right = row()
         .key("titlebar-right")
         .items_center()
         .gap(8.0)
-        .pr(22.0)
+        .pr(20.0)
         .child(
             row()
                 .items_center()
-                .gap(9.0)
-                .child(icon(&SWAP, 15.0).color(t.pack(0x0065_B1F0)))
-                .child(label("Hand off", 14.0, 400.0, t.dim(0.68))),
+                .gap(7.0)
+                .mr(12.0)
+                .child(icon(&SWAP, 16.0).color(t.chrome()))
+                .child(label("Hand off", 13.0, 400.0, t.dim(0.68))),
         )
-        .child(chrome_button("tb-more", &DOTS, t, t.pack(0x00F8_CC60)))
+        .child(chrome_button("tb-more", &DOTS, t, t.chrome()))
         .child(
-            chrome_button("tb-dock", &PANEL_R, t, t.dim(0.72))
+            chrome_button("tb-dock", &PANEL_R, t, t.chrome())
                 .role("button")
                 .label("Toggle right sidebar")
                 .on_press(|s: &mut State| s.dock.toggle()),
         )
-        .child(chrome_button("tb-window", &WINDOW, t, t.pack(0x006C_B4EE)));
+        .child(chrome_button("tb-window", &WINDOW, t, t.chrome()));
     if s.settings.open || s.settings.schedules_open || s.rest.page != rest::Page::Home {
         let crumb = if s.settings.open {
             format!("Settings  /  {}", s.settings.tab_label())
@@ -2614,7 +2643,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
             (
                 row()
                     .key("titlebar-left")
-                    .w(307.0)
+                    .w(308.0)
                     .h_full()
                     .items_center()
                     // Settings wordmark at x20 in the
@@ -2635,7 +2664,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                             .hover(t.wash(0.037))
                             .child(icon(&LOGO, 16.0).color(t.text))
                             .child(label("Koko", 17.0, 700.0, t.text))
-                            .child(icon(&CHEV_D, 12.0).color(t.pack(0x006C_B4EE))),
+                            .child(icon(&CHEV_D, 12.0).color(t.chrome())),
                     ),
                 label(&crumb, 12.0, 400.0, t.dim(0.62))
                     .key("settings-breadcrumb")
@@ -2677,12 +2706,11 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .fill(t.frame)
             .child(left)
             .child(el().grow(1.0))
-            .child(row().pr(22.0).child(chrome_button(
-                "tb-window",
-                &WINDOW,
-                t,
-                t.pack(0x006C_B4EE),
-            )));
+            .child(
+                row()
+                    .pr(20.0)
+                    .child(chrome_button("tb-window", &WINDOW, t, t.chrome())),
+            );
     }
     if s.rest.terminal_open && !s.dock.open {
         // Terminal pane open (49fe014 ref): plain thread
@@ -2693,25 +2721,10 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .items_center()
             .gap(8.0)
             .pr(20.0)
-            .child(chrome_button("tb-swap", &SWAP, t, t.pack(0x0065_B1F0)))
-            .child(chrome_button("tb-term", &DOTS, t, t.pack(0x00F8_CC60)))
-            .child(chrome_button("tb-split", &PANEL_R, t, t.dim(0.72)))
-            .child(
-                el().key("tb-dock")
-                    .role("button")
-                    .label("Toggle right sidebar")
-                    .size(30.0, 30.0)
-                    .radius(9.0)
-                    .center()
-                    .fill(hue(if t.dark { 0x0049_4E3E } else { 0x00C6_D1D5 }))
-                    .hover(t.wash(0.08))
-                    .on_press(|s: &mut State| s.dock.toggle())
-                    .child(icon(&PANEL_R, 18.0).color(hue(if t.dark {
-                        0x00B3_CB7E
-                    } else {
-                        0x0041_84C4
-                    }))),
-            );
+            .child(chrome_button("tb-swap", &SWAP, t, t.chrome()))
+            .child(chrome_button("tb-term", &DOTS, t, t.chrome()))
+            .child(chrome_button("tb-split", &PANEL_R, t, t.chrome()))
+            .child(dock_toggle(t));
         return row()
             .key("titlebar")
             .h(46.0)
@@ -2732,10 +2745,10 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .h(30.0)
             .items_center()
             .gap(6.0)
-            .px(10.0)
-            .ml(20.0)
+            .px(8.0)
+            .ml(19.0)
             .radius(9.0)
-            .fill(t.wash(0.06))
+            .fill(t.wash(0.05))
             .child(icon(&MARK, 14.0).color(CLAUDE))
             .child(label(selected_title(s), 13.0, 500.0, t.text));
         let cluster = row()
@@ -2743,25 +2756,10 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .items_center()
             .gap(8.0)
             .pr(20.0)
-            .child(chrome_button("tb-swap", &SWAP, t, t.pack(0x0065_B1F0)))
-            .child(chrome_button("tb-term", &DOTS, t, t.pack(0x00F8_CC60)))
-            .child(chrome_button("tb-split", &PANEL_R, t, t.dim(0.72)))
-            .child(
-                el().key("tb-dock")
-                    .role("button")
-                    .label("Toggle right sidebar")
-                    .size(30.0, 30.0)
-                    .radius(9.0)
-                    .center()
-                    .fill(hue(if t.dark { 0x0049_4E3E } else { 0x00C6_D1D5 }))
-                    .hover(t.wash(0.08))
-                    .on_press(|s: &mut State| s.dock.toggle())
-                    .child(icon(&PANEL_R, 18.0).color(hue(if t.dark {
-                        0x00B3_CB7E
-                    } else {
-                        0x0041_84C4
-                    }))),
-            );
+            .child(chrome_button("tb-swap", &SWAP, t, t.chrome()))
+            .child(chrome_button("tb-term", &DOTS, t, t.chrome()))
+            .child(chrome_button("tb-split", &PANEL_R, t, t.chrome()))
+            .child(dock_toggle(t));
         return row()
             .key("titlebar")
             .h(46.0)
@@ -2771,7 +2769,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .child(left)
             .child(divider)
             .child(pill)
-            .child(chrome_button("tb-new-tab", &PLUS, t, t.pack(0x0067_B0EC)).ml(6.0))
+            .child(chrome_button("tb-new-tab", &PLUS, t, t.chrome()).ml(6.0))
             .child(el().grow(1.0))
             .child(cluster);
     }
@@ -3599,7 +3597,10 @@ fn sidebar(s: &State, t: Tokens) -> El {
                         .size(6.0, 6.0)
                         .radius(3.0)
                         .fill(match s.conn {
-                            daemon::Conn::Connected => t.green,
+                            // Status dot stays #00BC7D both
+                            // themes (refs x79-82 y74-77);
+                            // t.green is the diff-stat ink.
+                            daemon::Conn::Connected => hue(0x0000_BC7D),
                             daemon::Conn::Connecting | daemon::Conn::Reconnecting { .. } => {
                                 t.dim(0.45)
                             }
@@ -3696,7 +3697,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     };
                 })
                 .child(label(view_name, 14.0, 500.0, t.dim(0.78)))
-                .child(icon(&CHEV_D, 12.0).color(t.pack(0x006C_B4EE))),
+                .child(icon(&CHEV_D, 12.0).color(t.chrome())),
         );
     if let Some(summary) = ui.summary() {
         section = section
