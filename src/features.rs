@@ -2475,6 +2475,10 @@ pub fn is_account_color(color: Option<&str>) -> bool {
 
 /// Account colour as sRGB (v1 `ACCOUNT_RGB`, light/dark);
 /// `None` for an unknown key (no dot is drawn).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameter; an enum would only rename it"
+)]
 pub fn account_color_rgb(color: Option<&str>, dark: bool) -> Option<u32> {
     let (light, dark_rgb) = match color? {
         "blue" => (0x0001_69CC, 0x0033_86D6),
@@ -2737,6 +2741,10 @@ pub struct AccountSheet {
 }
 
 impl AccountSheet {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     fn new(kind: Option<String>, instance: Option<String>, own_login: bool) -> Self {
         Self {
             kind,
@@ -3420,7 +3428,7 @@ pub enum Call {
         /// Login id.
         id: String,
         /// Pasted code (single use).
-        code: BearerEdit,
+        code: Box<BearerEdit>,
     },
     /// `providers.accounts.login.cancel {id}`.
     LoginCancel {
@@ -4309,6 +4317,10 @@ impl Features {
     /// own login) it signs in at once, v1 direct items;
     /// without one it picks agent + name first. Accounts
     /// are read either way for the finish values.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     pub fn open_account_sheet(
         &mut self,
         kind: Option<String>,
@@ -4461,7 +4473,7 @@ impl Features {
         sheet.code_state = "sending";
         self.outbox.push(Call::LoginInput {
             id,
-            code: BearerEdit(TextEdit::new(&code)),
+            code: Box::new(BearerEdit(TextEdit::new(&code))),
         });
     }
 
@@ -4489,9 +4501,8 @@ impl Features {
         let color = target.and_then(|account| account.color);
         sheet.kept = true;
         sheet.finish_busy = true;
-        let id = login.id.clone();
         self.outbox.push(Call::LoginFinish {
-            id,
+            id: login.id,
             name,
             color,
             make_default: false,
@@ -4526,7 +4537,7 @@ impl Features {
             // even with the sheet gone.
             let (name, color, make_default) = self.finish_values(&sheet, &login);
             self.outbox.push(Call::LoginFinish {
-                id: login.id.clone(),
+                id: login.id,
                 name,
                 color,
                 make_default,
