@@ -8,7 +8,7 @@ use super::{
     Candidate, Create, Filter, Menu, Sheet, View, derive_name, selection_helper, submit_create,
     submit_sheet, toggle_candidate,
 };
-use crate::{CHECK, SEARCH, State, Tokens, font, glyph, label};
+use crate::{CHECK, MARK, SEARCH, State, Tokens, font, glyph, label};
 
 static BRANCH: Icon = glyph(
     "branch",
@@ -1017,7 +1017,7 @@ fn search_palette(s: &State, t: Tokens) -> El {
                             s.projects_ui.search_open = false;
                             s.request_open();
                         })
-                        .child(crate::settings::provider_mark("claude-code", 13.0, t))
+                        .child(icon(&MARK, 13.0).color(crate::CLAUDE))
                         .child(
                             label(&th.title, 14.0, 400.0, t.text)
                                 .grow(1.0)

@@ -420,6 +420,14 @@ fn backdrop_layer(s: &State, t: Tokens) -> Option<El> {
     Some(layer)
 }
 
+// Claude provider mark #D97757, in linear sRGB.
+const CLAUDE: Color = Color {
+    r: 0.693,
+    g: 0.183,
+    b: 0.098,
+    a: 1.0,
+};
+
 /// Brand/status hues (provider marks, Pending, alerts).
 pub(crate) fn hue(rgb: u32) -> Color {
     Color::srgb(rgb)
@@ -2767,7 +2775,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .items_center()
         .gap(6.0)
         .pl(25.0)
-        .child(settings::provider_mark("claude-code", 16.0, t))
+        .child(icon(&MARK, 16.0).color(CLAUDE))
         .child(label(selected_title(s), 14.0, 400.0, t.text));
     let right = row()
         .key("titlebar-right")
@@ -2916,7 +2924,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .ml(19.0)
             .radius(9.0)
             .fill(t.wash(0.05))
-            .child(settings::provider_mark("claude-code", 14.0, t))
+            .child(icon(&MARK, 14.0).color(CLAUDE))
             .child(label(selected_title(s), 13.0, 500.0, t.text));
         let cluster = row()
             .key("titlebar-right")
@@ -4207,7 +4215,7 @@ fn connecting(s: &State, t: Tokens) -> El {
         .items_center()
         .center()
         .gap(16.0)
-        .child(settings::provider_mark("claude-code", 30.0, t))
+        .child(icon(&MARK, 30.0).color(CLAUDE))
         .child(status)
 }
 
@@ -4220,7 +4228,7 @@ fn unavailable(t: Tokens, reason: &str) -> El {
         .items_center()
         .center()
         .gap(10.0)
-        .child(settings::provider_mark("claude-code", 30.0, t))
+        .child(icon(&MARK, 30.0).color(CLAUDE))
         .child(el().h(6.0))
         .child(label(
             "This environment is unavailable.",
@@ -4286,20 +4294,15 @@ fn agent_mark_sized(agent: usize, t: Tokens, size: f32) -> El {
     // pi). Generic glyphs read as placeholders vs the
     // 04b022b picker refs.
     let kind = AGENT_KINDS.get(agent).copied().unwrap_or("grok-build");
-    el().size(size + 1.0, size + 1.0)
-        .center()
-        .child(settings::provider_mark(kind, size + 1.0, t))
-}
-
-/// Sidebar thread mark: the thread's provider brand mark
-/// (v1 ProviderMark), Claude for seeded/unattributed rows.
-fn thread_mark(th: &Thread, t: Tokens) -> El {
-    let kind = if th.provider_kind.is_empty() {
-        "claude-code"
+    // Claude's v1 mark at these sizes is the soft asterisk
+    // (sidebar/chip/picker refs), not the spiky settings
+    // brand path; the other providers take the real marks.
+    let mark = if kind == "claude-code" {
+        icon(&MARK, size).color(CLAUDE)
     } else {
-        th.provider_kind.as_str()
+        settings::provider_mark(kind, size + 1.0, t)
     };
-    settings::provider_mark(kind, 14.0, t)
+    el().size(size + 1.0, size + 1.0).center().child(mark)
 }
 
 /// Quote glyph (v1 transcript `T.quote`).
@@ -6040,7 +6043,7 @@ fn split_pane(s: &State, t: Tokens) -> El {
                 .gap(6.0)
                 .hover(t.wash(0.037))
                 .on_press(|s: &mut State| rest::focus_split(s))
-                .child(settings::provider_mark("claude-code", 12.0, t))
+                .child(icon(&MARK, 12.0).color(CLAUDE))
                 .child(
                     label(&title, 14.0, 500.0, t.text)
                         .grow(1.0)

@@ -8,7 +8,7 @@ use crate::onboarding::{
 };
 use crate::rest::{ghost, segmented};
 use crate::settings::{On, switch};
-use crate::{AGENTS, State, Tokens, hue, label};
+use crate::{AGENTS, MARK, State, Tokens, hue, label};
 
 // ── Style ────────────────────────────────────────────
 
@@ -426,7 +426,7 @@ fn live_preview(s: &State, t: Tokens) -> El {
                         .radius(12.0)
                         .border(1.0, t.wash(0.12))
                         .child(label("Ask anything…", 12.0, 400.0, t.dim(0.45)).grow(1.0))
-                        .child(crate::settings::provider_mark("claude-code", 14.0, t)),
+                        .child(icon(&MARK, 14.0).color(crate::CLAUDE)),
                 ),
         )
 }
