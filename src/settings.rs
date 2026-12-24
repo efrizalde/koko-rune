@@ -85,13 +85,23 @@ static USERS: Icon = glyph(
     "users",
     r##"<circle cx="9" cy="8.5" r="3.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M3 20c.6-3.2 3-5 6-5s5.4 1.8 6 5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M16 5.6a3.5 3.5 0 0 1 0 5.9M17.8 15.4c1.7.7 2.8 2.2 3.2 4.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
+/// Agent-providers nav mark: round bot head with antenna
+/// and ears (04b022b ref), not a briefcase rectangle.
 static ROBOT: Icon = glyph(
     "robot",
-    r##"<rect x="4.5" y="8" width="15" height="11" rx="2.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M12 8V4.5M9 4.5h6" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="9.5" cy="13" r="1.1" fill="currentColor"/><circle cx="14.5" cy="13" r="1.1" fill="currentColor"/><path d="M9.5 16.5h5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
+    r##"<path d="M12 7V4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="3" r="1.4" fill="currentColor"/><rect x="4" y="7" width="16" height="12" rx="4" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M2.5 11.5v3M21.5 11.5v3" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="9" cy="12.5" r="1.3" fill="currentColor"/><circle cx="15" cy="12.5" r="1.3" fill="currentColor"/><path d="M9.5 16h5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"##,
 );
+/// Integrations nav mark: cable with a plug at each end
+/// (04b022b ref), not a single mains plug.
 static PLUG: Icon = glyph(
-    "plug",
-    r#"<path d="M9 3v5M15 3v5M6.5 8h11v3a5.5 5.5 0 0 1-11 0Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 16.5V21" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+    "cable",
+    r#"<path d="M6.5 2.5v3.5M10.5 2.5v3.5M5 6h7v3a3.5 3.5 0 0 1-7 0Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M8.5 12.5v1.8a3.7 3.7 0 0 0 3.7 3.7h1.3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M17.5 21.5V18M13.5 21.5V18M19 18h-7v-2.2a3.5 3.5 0 0 1 7 0Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" transform="translate(-1.5 -1)"/>"#,
+);
+/// Plugins nav mark: plug body with prongs right
+/// (04b022b ref); the puzzle piece stays in-pane.
+static PLUG_NAV: Icon = glyph(
+    "plug-nav",
+    r#"<path d="M3.5 8.5A2.5 2.5 0 0 1 6 6h4a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 10 18H6a2.5 2.5 0 0 1-2.5-2.5Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12.5 9.5H17M12.5 14.5H17M17 7v10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M7.5 6V3.5M7.5 20.5V18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
 );
 static PUZZLE: Icon = glyph(
     "puzzle",
@@ -101,11 +111,11 @@ static BOOK: Icon = glyph(
     "book",
     r##"<path d="M12 6c-1.8-1.6-4.2-2.2-7.5-2.2v14c3.3 0 5.7.6 7.5 2.2 1.8-1.6 4.2-2.2 7.5-2.2v-14C16.2 3.8 13.8 4.4 12 6Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 6v13.8" stroke="currentColor" stroke-width="2.1"/>"##,
 );
-/// Computer-use nav mark: monitor outline (v1 ref), not a
-/// filled mouse body.
+/// Computer-use nav mark: monitor + phone (04b022b ref,
+/// same devices shape as the System theme mark).
 static MOUSE: Icon = glyph(
-    "monitor",
-    r#"<rect x="3" y="4" width="18" height="12.5" rx="2" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M9.5 20.5h5M12 16.5v4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#,
+    "monitor-phone",
+    r#"<rect x="2.5" y="4" width="14.5" height="11.5" rx="1.8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5.5 20h8M9.75 15.5V20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><rect x="16.5" y="9.5" width="5.5" height="11" rx="1.6" fill="none" stroke="currentColor" stroke-width="2"/>"#,
 );
 /// General nav mark: gear outline (v1 ref); the shared
 /// filled GEAR stays for in-pane rows.
@@ -118,11 +128,11 @@ static COMMAND: Icon = glyph(
     "command",
     r#"<path d="M9 9V5.5a2.5 2.5 0 1 0-2.5 2.5H9Zm0 0h6m-6 6H6.5A2.5 2.5 0 1 0 9 18.5V15Zm6-6h2.5A2.5 2.5 0 1 0 15 5.5V9Zm0 6v3.5a2.5 2.5 0 1 0 2.5-2.5H15Zm-6-6v6h6V9Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
 );
-/// Tools nav mark: wrench outline (v1 ref; Plugins keeps
-/// the puzzle piece).
+/// Tools nav mark: crossed wrench + screwdriver
+/// (04b022b ref), not a lone wrench.
 static WRENCH: Icon = glyph(
-    "wrench",
-    r#"<path d="M14.7 6.3a4.2 4.2 0 0 0-5.6 5L3 17.4a2.1 2.1 0 0 0 3 3l6.1-6.1a4.2 4.2 0 0 0 5-5.6l-2.8 2.8-2.4-.7-.7-2.4Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
+    "tools-crossed",
+    r#"<path d="M13.5 4.5a3.6 3.6 0 0 0-4.6 4.4L3.5 14.3a2 2 0 1 0 2.8 2.8l5.4-5.4a3.6 3.6 0 0 0 4.4-4.6l-2.5 2.5-2.1-.6-.6-2.1Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m15.5 13.5 4.8 4.8a1.9 1.9 0 1 1-2.7 2.7l-4.8-4.8M18 6l2.5-2.5M16.5 4.5l3 3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static SERVER: Icon = glyph(
     "server",
@@ -136,13 +146,17 @@ static WIFI: Icon = glyph(
     "wifi",
     r#"<path d="M2.5 9a15 15 0 0 1 19 0M5.5 12.5a10.5 10.5 0 0 1 13 0M8.6 16a6 6 0 0 1 6.8 0" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="19.2" r="1.3" fill="currentColor"/>"#,
 );
+/// Background-activity nav mark: archive tray with a
+/// plus (04b022b ref), not a download arrow.
 static TRAY: Icon = glyph(
-    "tray",
-    r#"<path d="M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4M12 3v10M7.5 8.5 12 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    "tray-plus",
+    r#"<rect x="3" y="4.5" width="18" height="4.5" rx="1" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 9v9.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 12v5M9.5 14.5h5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
 );
+/// Storage nav mark: hard-drive slab (04b022b ref),
+/// not a floppy disk.
 static DISK: Icon = glyph(
-    "disk",
-    r#"<path d="M5 3.5h11L20.5 8v12a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 20V5A1.5 1.5 0 0 1 5 3.5Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><rect x="7" y="3.5" width="9" height="6" fill="none" stroke="currentColor" stroke-width="2.1"/><rect x="7.5" y="14" width="9" height="7.5" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
+    "hard-drive",
+    r#"<rect x="2.5" y="7" width="19" height="11" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M2.5 14.5h19" stroke="currentColor" stroke-width="2"/><circle cx="18" cy="16.2" r="1.1" fill="currentColor"/><path d="M6 10.5h5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
 );
 static INFO: Icon = glyph(
     "info",
@@ -160,9 +174,11 @@ static EYE: Icon = glyph(
     "eye",
     r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
 );
+/// Back-to-workspace mark: straight left arrow
+/// (04b022b ref), not a curved return arrow.
 static ARROW_L: Icon = glyph(
     "arrow-left",
-    r#"<path d="M9 5 4.5 10 9 15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 10h9a5.5 5.5 0 0 1 0 11h-2.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#,
+    r#"<path d="M20 12H5M11 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 
 /// One settings tab (v1 `TABS` order, labels, descriptions).
@@ -255,7 +271,7 @@ const TABS: &[Tab] = &[
         label: "Plugins",
         desc: "Your agents’ plugins and marketplaces across machines. Review what they bring, then choose where to install them.",
         group: "Coding",
-        glyph: &PUZZLE,
+        glyph: &PLUG_NAV,
         keywords: "packages marketplaces extensions",
     },
     Tab {
@@ -4602,6 +4618,9 @@ pub(crate) fn switch(key: &str, on: On, t: Tokens, on_press: impl Fn(&mut State)
         .role("switch")
         .label(key.to_owned())
         .a11y_selected(on)
+        // Centred rows paint the pill 1px below the
+        // 04b022b ref line (general y568 vs 567).
+        .mt(-1.0)
         .size(32.0, 20.0)
         .radius(10.0)
         .fill(track)
@@ -4817,11 +4836,14 @@ fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
     // row text 1px below Rune's border-over-edge paint
     // (62b5248 refs, general + appearance), while the
     // row height — and so divider pitch — stays put.
+    // pr 19 (04b022b): controls land on the ref right
+    // edge x1110 (general triggers/switches); pr 17
+    // painted the whole control column 2px right.
     row()
         .items_center()
         .gap(20.0)
         .pl(19.0)
-        .pr(17.0)
+        .pr(19.0)
         .pt(17.0)
         .pb(15.0)
         .child(text_col)
@@ -7062,12 +7084,13 @@ static MARK_PI: Icon = Icon {
     view: 800.0,
     body: "<path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"M165.29 165.29H517.36V400H400V517.36H282.65V634.72H165.29V165.29ZM282.65 282.65V400H400V282.65H282.65Z\" clip-rule=\"evenodd\"></path><path fill=\"currentColor\" d=\"M517.36 400H634.72V634.72H517.36V400Z\"></path>",
 };
-/// Antigravity arc-A approximation of the v1 colour
-/// raster: blue left stroke, green right stroke.
+/// Antigravity approximation of the v1 colour raster
+/// (04b022b picker ref): blue rainbow arc, crest
+/// green/yellow/orange, no A-frame crossbar.
 static MARK_ANTIGRAVITY: Icon = Icon {
     name: "antigravity",
     view: 24.0,
-    body: "<path d=\"M4.5 19.5 12 4.5\" fill=\"none\" stroke=\"#4285f4\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><path d=\"M12 4.5 19.5 19.5\" fill=\"none\" stroke=\"#34a853\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><path d=\"M8.2 14.5h7.6\" fill=\"none\" stroke=\"#fbbc04\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>",
+    body: "<path d=\"M3.5 19.5A9.5 9.5 0 0 1 20.5 19.5\" fill=\"none\" stroke=\"#4285f4\" stroke-width=\"2.7\" stroke-linecap=\"round\"/><path d=\"M7.2 13.2A6.4 6.4 0 0 1 16.8 13.2\" fill=\"none\" stroke=\"#34a853\" stroke-width=\"2.4\" stroke-linecap=\"round\"/><path d=\"M9.3 11.2A3.9 3.9 0 0 1 14.7 11.2\" fill=\"none\" stroke=\"#f29900\" stroke-width=\"2.3\" stroke-linecap=\"round\"/>",
 };
 
 /// Bot fallback mark (v1 ProviderMark unknown kind).
@@ -7126,11 +7149,33 @@ fn mark_inner(kind: &str, glyph: f32, t: Tokens) -> Option<El> {
                     })),
             )
     } else if kind == "omp" {
-        // Ref π is magenta-pink, not violet.
-        label("\u{3c0}", glyph, 700.0, hue(0x00D6_336C))
+        // Ref π is a blocky magenta-to-violet gradient
+        // glyph (04b022b picker: ink 10x9 at glyph 14),
+        // not a serif letterform.
+        let u = glyph / 14.0;
+        el().size(glyph, glyph)
+            .child(
+                el().size(5.0 * u, 2.6 * u)
+                    .fill(hue(0x00E8_4FD0))
+                    .absolute(2.0 * u, 2.5 * u),
+            )
+            .child(
+                el().size(5.0 * u, 2.6 * u)
+                    .fill(hue(0x009B_62F2))
+                    .absolute(7.0 * u, 2.5 * u),
+            )
+            .child(
+                el().size(2.8 * u, 6.0 * u)
+                    .fill(hue(0x00C0_4DE0))
+                    .absolute(3.0 * u, 5.1 * u),
+            )
+            .child(
+                el().size(2.8 * u, 6.0 * u)
+                    .fill(hue(0x0066_6CF0))
+                    .absolute(8.2 * u, 5.1 * u),
+            )
     } else {
-        // Antigravity: thin arc-A strokes (blue left,
-        // green right), not a bold letter.
+        // Antigravity: blue rainbow arc (see glyph).
         icon(&MARK_ANTIGRAVITY, glyph).color(hue(0x0042_85F4))
     })
 }
@@ -14942,14 +14987,14 @@ mod tests {
 
     #[test]
     fn nav_glyphs_match_ref_marks() {
-        // 62b5248 ref nav: outline gear/command/wrench,
-        // puzzle only for Plugins.
+        // 04b022b ref nav: outline gear/command, crossed
+        // tools, plug for Plugins, monitor+phone.
         let name = |id: &str| TABS.iter().find(|t| t.id == id).map(|t| t.glyph.name);
         assert_eq!(name("general"), Some("gear-outline"));
         assert_eq!(name("keyboard"), Some("command"));
-        assert_eq!(name("tools"), Some("wrench"));
-        assert_eq!(name("plugins"), Some("puzzle"));
-        assert_eq!(name("computer"), Some("monitor"));
+        assert_eq!(name("tools"), Some("tools-crossed"));
+        assert_eq!(name("plugins"), Some("plug-nav"));
+        assert_eq!(name("computer"), Some("monitor-phone"));
     }
 
     #[test]

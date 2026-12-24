@@ -510,12 +510,14 @@ glyphs! {
     STAR_O = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     BOLT = r#"<path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     SPARKLE = r#"<path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M19 16.5l.8 2.2 2.2.8-2.2.8L19 22.5l-.8-2.2-2.2-.8 2.2-.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>"#;
-    GLOBE = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3 12h18M12 3c2.7 2.6 4 5.6 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.6-4-9s1.3-6.4 4-9Z" fill="none" stroke="currentColor" stroke-width="1.7"/>"#;
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X = r#"<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     HAND = r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.8-3.2L3 13.6a1.6 1.6 0 0 1 2.7-1.7L8 14.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHECK = r#"<path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     LOCK_OPEN = r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M8 10.5V7a4 4 0 0 1 7.8-1.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
+    // Closed padlock: composer Ask chip (04b022b ref
+    // paints a shut lock, not the open shackle).
+    LOCK = r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="15.5" r="1.4" fill="currentColor"/>"#;
     CLOCK_Q = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 7v5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHEV_U = r#"<path d="m5.5 14.5 6.5-6.5 6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     PENCIL_Q = r##"<path d="M16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
@@ -2796,6 +2798,8 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .gap(6.0)
         .pl(25.0)
         .child(icon(&MARK, 16.0).color(CLAUDE))
+        // Weight 500 measured worse (+79/+98 bad px in
+        // the title band vs 04b022b); 400 stays.
         .child(label(selected_title(s), 14.0, 400.0, t.text));
     let right = row()
         .key("titlebar-right")
@@ -5184,11 +5188,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         .child(el().w(4.0))
         .child(chip(
             "permission-chip",
-            if s.permission == 0 {
-                &LOCK_OPEN
-            } else {
-                &SHIELD
-            },
+            if s.permission == 0 { &LOCK } else { &SHIELD },
             t.pack(0x0082_DAA5),
             if narrow {
                 ""
@@ -5718,23 +5718,66 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     pick_effort(s, &step);
                 })
                 .child(if thumb {
-                    // v1 effort thumb: glossy teal globe disc
-                    // filling the 32px track (ref centre
-                    // #2c9a8a, pale highlight top-left; a flat
-                    // #00876f disc read as a placeholder).
-                    el().size(30.0, 30.0)
-                        .radius(15.0)
-                        .center()
-                        .fill(hue(0x002C_9A8A))
-                        .border(1.0, t.wash(0.12))
+                    // v1 effort thumb (04b022b ref): 32px
+                    // dark-teal ring around a glossy mint
+                    // sphere — pale top-left, dark base,
+                    // latitude bands, orbit ring. A flat
+                    // disc + wireframe glyph was the single
+                    // biggest picker cluster (~635 bad px).
+                    el().size(32.0, 32.0)
+                        .radius(16.0)
+                        .fill(hue(0x0000_876F))
                         .shadow(1.0, 4.0, Color::BLACK.alpha(0.15))
+                        .clip_rounded(16.0)
                         .child(
-                            el().size(13.0, 13.0)
-                                .radius(6.5)
-                                .fill(Color::WHITE.alpha(0.32))
-                                .absolute(5.0, 3.0),
+                            el().size(24.0, 24.0)
+                                .radius(12.0)
+                                .fill(hue(0x0057_C2AB))
+                                .clip_rounded(12.0)
+                                .absolute(3.0, 2.0)
+                                .child(
+                                    el().size(21.0, 13.0)
+                                        .radius(7.5)
+                                        .fill(hue(0x00BF_FFEA).alpha(0.78))
+                                        .absolute(-1.0, -4.0),
+                                )
+                                .child(
+                                    el().size(25.0, 13.0)
+                                        .radius(6.5)
+                                        .fill(hue(0x0000_6B57).alpha(0.52))
+                                        .absolute(0.0, 14.0),
+                                )
+                                .child(
+                                    el().size(18.0, 3.5)
+                                        .radius(1.75)
+                                        .fill(Color::WHITE.alpha(0.22))
+                                        .absolute(3.0, 8.5),
+                                )
+                                .child(
+                                    el().size(20.0, 3.5)
+                                        .radius(1.75)
+                                        .fill(Color::WHITE.alpha(0.18))
+                                        .absolute(2.0, 13.0),
+                                )
+                                .child(
+                                    el().size(15.0, 3.0)
+                                        .radius(1.5)
+                                        .fill(Color::WHITE.alpha(0.15))
+                                        .absolute(4.5, 17.5),
+                                ),
                         )
-                        .child(icon(&GLOBE, 24.0).color(hue(0x00BF_FFEA).alpha(0.55)))
+                        .child(
+                            el().size(28.0, 28.0)
+                                .radius(14.0)
+                                .border(1.2, Color::WHITE.alpha(0.35))
+                                .absolute(2.0, 2.0),
+                        )
+                        .child(
+                            el().size(3.0, 3.0)
+                                .radius(1.5)
+                                .fill(Color::WHITE.alpha(0.85))
+                                .absolute(22.5, 3.5),
+                        )
                 } else {
                     el().size(4.0, 4.0).radius(2.0).fill(t.dim(0.35))
                 }),
@@ -5828,11 +5871,17 @@ fn model_picker(s: &State, t: Tokens) -> El {
                             },
                         ))
                         .child(el().grow(1.0))
-                        .child(icon(&BOLT, 13.0).color(t.dim(0.62)))
-                        .child(el().w(16.0))
-                        .child(icon(&SPARKLE, 13.0).color(t.dim(0.62)))
-                        .child(el().w(20.0))
-                        .child(icon(&REFRESH, 13.0).color(t.dim(0.62))),
+                        // 04b022b ref: 12px icons, bolt
+                        // x1062, sparkle x1089, hairline
+                        // divider x1110, refresh x1122.
+                        .child(icon(&BOLT, 12.0).color(t.dim(0.62)))
+                        .child(el().w(15.0))
+                        .child(icon(&SPARKLE, 12.0).color(t.dim(0.62)))
+                        .child(el().w(11.0))
+                        .child(el().size(1.0, 14.0).fill(t.wash(0.10)))
+                        .child(el().w(11.0))
+                        .child(icon(&REFRESH, 12.0).color(t.dim(0.62)))
+                        .child(el().w(6.0)),
                 )
                 .child(slider),
         );

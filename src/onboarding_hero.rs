@@ -120,6 +120,10 @@ pub(crate) fn hero(s: &State, t: Tokens) -> El {
         .child(
             col()
                 .w(600.0)
+                // Subline ink sits 2px right of the ref
+                // (x357-922 vs 355-920); ml(-4) recentres
+                // the centred column by 2.
+                .ml(-4.0)
                 .items_center()
                 .child(
                     label(
@@ -144,8 +148,10 @@ pub(crate) fn hero(s: &State, t: Tokens) -> El {
                 .h(44.0)
                 .items_center()
                 .gap(14.0)
-                .pl(22.0)
-                .pr(12.0)
+                // Pill ink x553-726 vs ref 552-727:
+                // +1 pad each side, contents unmoved.
+                .pl(23.0)
+                .pr(13.0)
                 .radius(22.0)
                 .fill(cta_bg)
                 .hover(cta_bg.alpha(0.88))
@@ -164,6 +170,9 @@ pub(crate) fn hero(s: &State, t: Tokens) -> El {
         .child(
             row()
                 .items_center()
+                // Ghost ink 1px right of ref; ml(-2)
+                // recentres the centred row by 1.
+                .ml(-2.0)
                 .gap(6.0)
                 .child(hero_ghost(
                     "onboarding-connect",
