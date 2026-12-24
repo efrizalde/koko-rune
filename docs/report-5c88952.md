@@ -69,3 +69,32 @@ Gate in this lane: `cargo fmt --check` clean,
 --all-features -- -D warnings` clean, ohmyrust
 audit 0 errors. CI + windows zip refresh:
 recorded below once green.
+
+## CI + windows deliver (2026-12-24)
+
+CI run 51536045770 at `558cfa0` (this lane's
+parent; docs-only diff to `c27c925`) completed
+success, linux + windows both green. Windows
+zips refreshed from its `koko-windows` artifact,
+byte-identical, single-entry, `unzip -t` clean:
+
+- `~/workspace/koko-rune-windows-single.zip`
+  53,925,153 B, sha256
+  `be57b5807fc1081697edfe18cecd7125d987cfd5724831b13cd77164144bd5f4`
+  — exactly `koko-rune.exe` (136,839,680 B),
+  double-click, bundled kokod 5c88952 (0.4.4)
+  embedded, own KokoRune data/port/token, v1
+  `~/.koko` never read.
+- `~/workspace/koko-rune-windows-installer.zip`
+  58,577,837 B, sha256
+  `3e57b8906851d48d2a3447d7c98ae8832f960f2b9e79fbec09d435b482b35253`
+  — exactly `koko-rune-setup.exe`
+  (59,112,399 B), per-user, no admin.
+
+These supersede the round-15 `0238e8f` zips
+(bundled kokod 4f45f35). No JS/TS/Python in
+either zip. Koko main re-verified still
+`5c889523ed4f3dfa008d4b44fd1492c7cb88a2c1` at
+deliver time. Unsigned (SmartScreen may warn),
+Grope's Windows device test still zero — not
+release-ready.
