@@ -81,8 +81,11 @@ glyphs! {
     DIFF = r##"<path d="M6 3.5h8L19 8.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V5A1.5 1.5 0 0 1 6.5 3.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8.5 12h7M8.5 15.5h7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"##;
     FOLDER = r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
     PR = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 8.1v7.8M18 15.9V9.5M15 12l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##;
-    MONITOR = r#"<rect x="4.5" y="4.5" width="15" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M2.5 19.5h19l-2-4h-15Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
-    BOOK = r#"<path d="M5 3.5h13.5v17H5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M5 17.5h13.5M9 3.5v17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
+    // Lucide monitor-smartphone + book-marked (49fe014
+    // environment rows: monitor with phone at lower
+    // right; book with bookmark ribbon, not a laptop/doc).
+    MONITOR = r#"<path d="M18 8V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 19v-4M7 19h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><rect x="16" y="12" width="6" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/>"#;
+    BOOK = r#"<path d="M10 2v8l3-3 3 3V2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#;
     PANEL_R = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 4v16" stroke="currentColor" stroke-width="1.8"/>"#;
@@ -101,7 +104,9 @@ glyphs! {
     CHECK_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m8.5 12.5 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X_CIRCLE = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m9.5 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     WARN = r#"<path d="M12 4 21 20H3Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor"/>"#;
-    LIST_TREE = r#"<path d="M9 6h12M9 12h12M9 18h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="4.5" cy="6" r="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="4.5" cy="12" r="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="4.5" cy="18" r="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/>"#;
+    // Lucide list-tree (49fe014 tab icon: tree branches
+    // left of three bars, no list dots).
+    LIST_TREE = r#"<path d="M21 12h-8M21 6H8M21 18h-8M3 6v4c0 1.1.9 2 2 2h3M3 10v6c0 1.1.9 2 2 2h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X = r#"<path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
     MORE = r#"<path d="M5 12h.01M12 12h.01M19 12h.01" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>"#;
     CHEV_D = r#"<path d="m6 9.5 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -2698,8 +2703,10 @@ fn segmented(
                 Color::WHITE
             }
         } else if t.dark {
-            // Dark lime tint at 16% over the track (#1583).
-            accent(t).alpha(0.16)
+            // Dark lime tint over the track: ref thumb
+            // #444a38 on #232323 (49fe014 history Current
+            // pill), alpha 0.20 lands on it.
+            accent(t).alpha(0.20)
         } else {
             accent(t).alpha(0.12)
         };
@@ -2850,12 +2857,22 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             // textSecondary (v1 kit/Tabs.tsx).
             icon(tab.icon(), 14.0).color(if active { t.text } else { t.dim(0.62) }),
         ))
-        .child(label(
-            &tab.label(dock),
-            13.0,
-            500.0,
-            if active { t.text } else { t.dim(0.62) },
-        ));
+        .child({
+            // v1 preview file tab label is italic until the
+            // buffer is dirty (49fe014 editor ref tab ink
+            // slants; Explorer/Changes stay upright).
+            let name = tab.label(dock);
+            let spans = if tab == Tab::File && !dock.file_dirty() {
+                vec![Span::new(0, name.len()).italic()]
+            } else {
+                Vec::new()
+            };
+            rich(name, spans).font(font(13.0, 500.0)).color(if active {
+                t.text
+            } else {
+                t.dim(0.62)
+            })
+        });
     if tab == Tab::Changes {
         // Tab stats paint once a diff answered (v1 onStats);
         // seeded scenes carry the reference totals.
@@ -2876,9 +2893,16 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
                 })
         };
         if let Some((adds, dels)) = stats {
+            // Tab stat hues measured off the 49fe014 refs
+            // (muted green / rose, not the lime/red tokens).
+            let (adds_ink, dels_ink) = if t.dark {
+                (hue(0x002A_B465), hue(0x00EE_2E22))
+            } else {
+                (hue(0x0016_AA6A), hue(0x00BC_2643))
+            };
             content = content
-                .child(label(&format!("+{adds}"), 10.0, 400.0, t.green))
-                .child(label(&format!("\u{2212}{dels}"), 10.0, 400.0, t.red));
+                .child(label(&format!("+{adds}"), 10.0, 400.0, adds_ink))
+                .child(label(&format!("\u{2212}{dels}"), 10.0, 400.0, dels_ink));
         }
     }
     content = content.child(
@@ -5007,12 +5031,13 @@ fn explorer_pane(dock: &Dock, t: Tokens) -> El {
 /// constructor orange, field/`self` blue, function purple,
 /// plain types and `async`/`await` in text ink.
 fn highlight(line: &str, t: Tokens) -> Vec<Span> {
-    // v1's editor theme, measured off the 62b5248 refs:
-    // light is the older GitHub palette (keyword #d73a49,
-    // variable #e36209, constant #0366d6, entity #6f42c1,
-    // comment #6a737d); dark keeps the newer keyword/
-    // comment but deeper variable/constant/entity
-    // (#f0883e/#58a6ff/#bc8cff) than the pale defaults.
+    // v1's editor theme, measured off the 49fe014 refs:
+    // Primer light (keyword #cf222e, variable #953800,
+    // constant #0969da, entity #8250df, comment #6e7781)
+    // saturated-pixel medians in the refs sit on these,
+    // not the older GitHub palette. Dark keeps the newer
+    // GitHub hues (#ff7b72/#f0883e/#58a6ff/#bc8cff/
+    // #8b949e): dark-dimmed variants measured -0.15.
     let (keyword, orange, blue, func, comment, string) = if t.dark {
         (
             hue(0x00FF_7B72),
@@ -5024,12 +5049,12 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
         )
     } else {
         (
-            hue(0x00D7_3A49),
-            hue(0x00E3_6209),
-            hue(0x0003_66D6),
-            hue(0x006F_42C1),
-            hue(0x006A_737D),
-            hue(0x0003_2F62),
+            hue(0x00CF_222E),
+            hue(0x0095_3800),
+            hue(0x0009_69DA),
+            hue(0x0082_50DF),
+            hue(0x006E_7781),
+            hue(0x000A_3069),
         )
     };
     const KEYWORDS: &[&str] = &[
