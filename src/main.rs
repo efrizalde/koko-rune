@@ -324,7 +324,7 @@ impl Tokens {
         if !config.active() {
             return self;
         }
-        let scrim = config.scrim as f32 / 100.0;
+        let scrim = f32::from(u16::try_from(config.scrim).unwrap_or(0)) / 100.0;
         match config.scope {
             background::Scope::Window => {
                 self.sidebar = self.sidebar.alpha((scrim - 0.10).clamp(0.0, 0.96));
@@ -346,6 +346,10 @@ impl Tokens {
 /// config opacity, behind the whole window. Draft scope
 /// paints only over the new-chat surface, handled by the
 /// same layer when no thread is open.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "frame clock seconds for animation phase"
+)]
 fn backdrop_layer(s: &State, t: Tokens) -> Option<El> {
     let variant = if s.mode == Mode::Dark {
         theme::Variant::Dark
@@ -376,7 +380,7 @@ fn backdrop_layer(s: &State, t: Tokens) -> Option<El> {
         32,
         18,
     );
-    let alpha = config.opacity as f32 / 100.0;
+    let alpha = f32::from(u16::try_from(config.opacity).unwrap_or(0)) / 100.0;
     let mut layer = col()
         .key("window-backdrop")
         .w_full()

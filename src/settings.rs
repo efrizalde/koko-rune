@@ -5395,7 +5395,7 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
             "Gradient angle in degrees.",
             bg.angle,
             15,
-            |c, d| c.angle = (i64::from(c.angle) + d).rem_euclid(361) as u32,
+            |c, d| c.angle = u32::try_from((i64::from(c.angle) + d).rem_euclid(361)).unwrap_or(0),
         ));
     }
     if bg.kind == Kind::Live {
@@ -5453,7 +5453,10 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
             "Percent speed multiplier (25 to 200).",
             bg.live_speed,
             25,
-            |c, d| c.live_speed = (i64::from(c.live_speed) + d).clamp(25, 200) as u32,
+            |c, d| {
+                c.live_speed =
+                    u32::try_from((i64::from(c.live_speed) + d).clamp(25, 200)).unwrap_or(0)
+            },
         ));
         rows.push(stepper(
             "settings-background-intensity",
@@ -5461,7 +5464,10 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
             "Percent color intensity (10 to 100).",
             bg.live_intensity,
             5,
-            |c, d| c.live_intensity = (i64::from(c.live_intensity) + d).clamp(10, 100) as u32,
+            |c, d| {
+                c.live_intensity =
+                    u32::try_from((i64::from(c.live_intensity) + d).clamp(10, 100)).unwrap_or(0)
+            },
         ));
         rows.push(setting_row(
             "React to agents",
@@ -5519,7 +5525,7 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
             let on = bg.image_path.as_deref() == Some(path.as_str());
             let pick_path = path.clone();
             let pick_name = name.clone();
-            let delete_path = path.clone();
+            let delete_path = path;
             list = list.child(
                 row()
                     .items_center()
@@ -5663,7 +5669,7 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
             "Visual strength of the backdrop layer (0 to 100).",
             bg.opacity,
             5,
-            |c, d| c.opacity = (i64::from(c.opacity) + d).clamp(0, 100) as u32,
+            |c, d| c.opacity = u32::try_from((i64::from(c.opacity) + d).clamp(0, 100)).unwrap_or(0),
         ));
         rows.push(stepper(
             "settings-background-scrim",
@@ -5671,7 +5677,7 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
             "Tint painted over the backdrop (0 to 95). Low values can hurt contrast.",
             bg.scrim,
             2,
-            |c, d| c.scrim = (i64::from(c.scrim) + d).clamp(0, 95) as u32,
+            |c, d| c.scrim = u32::try_from((i64::from(c.scrim) + d).clamp(0, 95)).unwrap_or(0),
         ));
         rows.push(stepper(
             "settings-background-blur",
@@ -5679,7 +5685,7 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
             "Backdrop blur radius in pixels (0 to 40).",
             bg.blur,
             2,
-            |c, d| c.blur = (i64::from(c.blur) + d).clamp(0, 40) as u32,
+            |c, d| c.blur = u32::try_from((i64::from(c.blur) + d).clamp(0, 40)).unwrap_or(0),
         ));
     }
     if let Some(error) = &st.backgrounds.error {

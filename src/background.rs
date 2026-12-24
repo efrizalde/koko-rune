@@ -560,6 +560,11 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 /// gradient (v1 `renderGradientFrame`) or live preset (v1
 /// `renderLiveFrame`, same math, RGB instead of BGRA).
 /// Image kind returns the surface tint frame.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    reason = "frame geometry/config values are tiny (64x36 grid, percents)"
+)]
 pub fn frame(
     config: &Config,
     variant: Variant,
