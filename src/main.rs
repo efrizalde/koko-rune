@@ -48,9 +48,14 @@ mod edit_menu;
 mod features;
 mod file_icons;
 mod front_matter;
+mod gargantua;
+mod gargantua_paint;
 mod machines_rpc;
 mod markdown_preview;
 mod notify;
+mod onboarding;
+mod onboarding_style;
+mod orbital;
 mod projects;
 mod pull_follow;
 mod quote;
@@ -5412,8 +5417,13 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
 fn kbd(text: &str, t: Tokens) -> El {
     row()
         .h(18.0)
+        .min_w(18.0)
         .items_center()
-        .px(4.0)
+        .justify_center()
+        // px 5 + min_w 18: ref caps are Ctrl 28px / digit
+        // 18px wide (8b581ff model-picker, x1062-1089 /
+        // 1093-1110); a bare "1" cap shrank to 14px.
+        .px(5.0)
         .radius(4.0)
         .border(1.0, t.wash(0.14))
         .child(label(text, 11.0, 400.0, t.dim(0.65)))
@@ -5573,7 +5583,8 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     .a11y_selected(selected)
                     .h(43.0)
                     .items_center()
-                    .gap(8.0)
+                    // No uniform gap: ref cap rhythm is
+                    // Ctrl -4- digit -13- star (spacers below).
                     .pl(8.0)
                     .pr(10.0)
                     .radius(8.0)
@@ -5590,9 +5601,12 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     })
                     .child(
                         col()
-                            // Desc truncates at x1040 in
-                            // the refs, before Ctrl caps.
-                            .w(198.0)
+                            // Desc ink runs to x1038-1046 in
+                            // the refs, before Ctrl caps at
+                            // x1062; 208 wide from x842 lets
+                            // truncate reach that extent
+                            // (198 stopped ink ~x1025).
+                            .w(208.0)
                             .shrink()
                             .child(
                                 row()
@@ -5615,7 +5629,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     )
                     .child(el().grow(1.0))
                     .child(kbd("Ctrl", t))
+                    .child(el().w(4.0))
                     .child(kbd(&format!("{}", i + 1), t))
+                    .child(el().w(13.0))
                     .child(icon(&STAR_O, 13.0).color(t.dim(0.62))),
             );
         }
@@ -5677,14 +5693,22 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     pick_effort(s, &step);
                 })
                 .child(if thumb {
-                    // v1 effort thumb: green globe disc
-                    // filling the 32px track.
+                    // v1 effort thumb: glossy teal globe disc
+                    // filling the 32px track (ref centre
+                    // #2c9a8a, pale highlight top-left; a flat
+                    // #00876f disc read as a placeholder).
                     el().size(30.0, 30.0)
                         .radius(15.0)
                         .center()
-                        .fill(hue(0x0000_876F))
+                        .fill(hue(0x002C_9A8A))
                         .border(1.0, t.wash(0.12))
                         .shadow(1.0, 4.0, Color::BLACK.alpha(0.15))
+                        .child(
+                            el().size(13.0, 13.0)
+                                .radius(6.5)
+                                .fill(Color::WHITE.alpha(0.32))
+                                .absolute(5.0, 3.0),
+                        )
                         .child(icon(&GLOBE, 24.0).color(hue(0x00BF_FFEA).alpha(0.55)))
                 } else {
                     el().size(4.0, 4.0).radius(2.0).fill(t.dim(0.35))
@@ -10338,6 +10362,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             0.0
         };
         s.toast_clock = now;
+        // Gargantua B-roll clock (hero/agents, live only;
+        // seeded stills set onboard_still).
+        #[expect(clippy::cast_possible_truncation, reason = "frame dt clamped to 1s")]
+        if onboarding::tick(s, dt as f32) {
+            clicks_changed = true;
+            tx.request_poll();
+        }
         if s.toasts.needs_tick() {
             let before = s.toasts.visible.len();
             for delivery in s.toasts.tick(dt) {
@@ -11370,8 +11401,31 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
             s.rest.find_query = TextEdit::new("compare-and-swap");
             s.rest.seed_find();
         }
-        2 => s.rest.onboard = Some(0),
-        3 => s.rest.onboard = Some(1),
+        2 => {
+            // Reduced-motion still, as the 04b022b refs paint.
+            s.rest.onboard = Some(0);
+            s.rest.onboard_still = true;
+        }
+        3 => {
+            s.rest.onboard = Some(1);
+            s.rest.onboard_still = true;
+            s.rest.onboard_visited[0] = true;
+        }
+        10 => {
+            s.rest.onboard = Some(2);
+            s.rest.onboard_still = true;
+            s.rest.onboard_visited = [true, true, false, false, false];
+        }
+        11 => {
+            s.rest.onboard = Some(3);
+            s.rest.onboard_still = true;
+            s.rest.onboard_visited = [true, true, true, false, false];
+        }
+        12 => {
+            s.rest.onboard = Some(4);
+            s.rest.onboard_still = true;
+            s.rest.onboard_visited = [true, true, true, true, false];
+        }
         4 => {
             // Machines is the Settings pane in the v1
             // Tailscale-missing state (r5 ref).
@@ -11815,6 +11869,15 @@ fn main() {
             }),
             ("onboarding-agents", |s: &mut State| {
                 seed_rest(s, Mode::Light, 3);
+            }),
+            ("onboarding-projects", |s: &mut State| {
+                seed_rest(s, Mode::Light, 10);
+            }),
+            ("onboarding-style", |s: &mut State| {
+                seed_rest(s, Mode::Light, 11);
+            }),
+            ("onboarding-connect", |s: &mut State| {
+                seed_rest(s, Mode::Light, 12);
             }),
             ("machines", |s: &mut State| seed_rest(s, Mode::Light, 4)),
             ("machines-dark", |s: &mut State| seed_rest(s, Mode::Dark, 4)),
@@ -13108,18 +13171,21 @@ mod tests {
                 .iter()
                 .any(|i| i.starts_with("network.rename"))
         );
-        // Onboarding hero -> agents -> projects -> prefs -> done,
-        // entered via the palette's Replay welcome command.
+        // Onboarding hero -> agents -> projects -> style ->
+        // connect -> done, entered via Replay welcome.
         click(&mut rt, "rail-home");
         command!("Replay welcome");
         assert!(rt.find("onboarding").is_some());
         click(&mut rt, "onboarding-start");
         assert_eq!(rt.state.rest.onboard, Some(1));
-        click(&mut rt, "onboarding-continue");
+        assert!(rt.state.rest.onboard_visited[0]);
+        click(&mut rt, "agents-continue");
         assert_eq!(rt.state.rest.onboard, Some(2));
-        click(&mut rt, "onboarding-continue");
+        click(&mut rt, "projects-primary");
         assert_eq!(rt.state.rest.onboard, Some(3));
-        click(&mut rt, "onboarding-continue");
+        click(&mut rt, "onboarding-style-continue");
+        assert_eq!(rt.state.rest.onboard, Some(4));
+        click(&mut rt, "onboarding-done");
         assert_eq!(rt.state.rest.onboard, None);
         assert!(rt.state.new_chat);
         // Inline rename via palette command commits locally and

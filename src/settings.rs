@@ -4589,7 +4589,7 @@ impl From<bool> for On {
     }
 }
 
-fn switch(key: &str, on: On, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
+pub(crate) fn switch(key: &str, on: On, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
     let on = on == On::Yes;
     let track = if on {
         accent(t)
@@ -8683,6 +8683,17 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
                         "Dev gets new features first and may have rough edges. Stable gets them once they have settled.",
                         select("settings-update-track", "Stable", t, |s: &mut State| {
                             s.settings.patch("update_track", "dev")
+                        }),
+                        t,
+                    ),
+                    // v1 About.tsx setup-again (04b022b):
+                    // closes settings, restarts the flow at
+                    // hero, saved data intact.
+                    setting_row(
+                        "Setup Again",
+                        "Run Koko’s setup flow again. Your projects, chats, and settings stay intact.",
+                        button("about-setup-again", "Setup Again", t, |s: &mut State| {
+                            crate::onboarding::reopen(s);
                         }),
                         t,
                     ),
