@@ -65,6 +65,7 @@ mod search_rpc;
 mod secret;
 mod sessions;
 mod settings;
+mod storage_rpc;
 mod syntax_palette;
 mod terminal;
 mod theme;
@@ -2135,8 +2136,21 @@ impl State {
                 features,
                 environment_id,
                 scopes,
+                version,
+                protocol_version,
+                os,
+                arch,
+                data_dir,
             } => {
-                self.hostname = hostname;
+                self.hostname = hostname.clone();
+                self.settings.daemon_version = version;
+                self.settings.daemon_protocol = protocol_version;
+                self.settings.daemon_host = if hostname.is_empty() {
+                    String::new()
+                } else {
+                    format!("{hostname} · {os} {arch}")
+                };
+                self.settings.daemon_data_dir = data_dir;
                 self.features.local_features.clone_from(&features);
                 self.settings.acp_supported = Some(features.iter().any(|f| f == "acp.agents.v1"));
                 self.features.queue_pause_supported =
