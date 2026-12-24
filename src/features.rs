@@ -2822,6 +2822,10 @@ pub struct SignInItem {
 /// `loginModeFor`): remote without handoff pastes /
 /// device-codes, Antigravity pastes its Google code,
 /// own login runs in a terminal.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1-shaped flag parameters; an enum would only rename them"
+)]
 pub fn login_mode_for(item: &SignInItem, remote: bool, handoff: bool) -> &'static str {
     if item.own_login {
         return "terminal";
@@ -2943,6 +2947,14 @@ pub const LENDABLE_KINDS: [&str; 2] = ["codex", "omp"];
 /// `lenderFor`): a usable sharing machine, not the
 /// target, holding that email's lendable account.
 /// `lendable` is (kind, instance, email) rows.
+/// Sharing machine for `lender_for`: (id, name, usable, lendable rows).
+pub type SharingMachine<'a> = (
+    &'a str,
+    &'a str,
+    bool,
+    &'a [(String, String, Option<String>)],
+);
+
 #[cfg_attr(
     not(test),
     expect(
@@ -2953,7 +2965,7 @@ pub const LENDABLE_KINDS: [&str; 2] = ["codex", "omp"];
 pub fn lender_for(
     kind: &str,
     email: Option<&str>,
-    sharing: Option<(&str, &str, bool, &[(String, String, Option<String>)])>,
+    sharing: Option<SharingMachine<'_>>,
     target: &str,
 ) -> Option<(String, String)> {
     let (machine_id, machine, usable, lendable) = sharing?;
@@ -5030,8 +5042,8 @@ impl Features {
                     here.id,
                     instance.as_deref().unwrap_or("new")
                 ),
-                machine_id: here.id.clone(),
-                machine: here.name.clone(),
+                machine_id: here.id,
+                machine: here.name,
                 kind,
                 method: "sign_in",
                 instance: if named { None } else { instance },
@@ -5428,7 +5440,7 @@ impl Features {
                 item.directory.clone()
             },
             named: item.named,
-            kind: item.kind.clone(),
+            kind: item.kind,
         };
         sheet.params = Some(params.clone());
         sheet.starting = true;
@@ -5500,10 +5512,7 @@ impl Features {
             let id = login.id.clone();
             let machine = sheet.target_machine();
             sheet.retry_pickup = true;
-            self.outbox.push(Call::LoginGet {
-                machine: machine.clone(),
-                id: id.clone(),
-            });
+            self.outbox.push(Call::LoginGet { machine, id });
             return;
         }
         if sheet.login.is_none() {
@@ -6048,7 +6057,7 @@ impl Features {
                 .unwrap_or_default();
             self.outbox.push(Call::BrokerBind {
                 machine: sheet.target_machine(),
-                kind: item.kind.clone(),
+                kind: item.kind,
                 instance,
                 broker_account: Some(lender_account),
             });
@@ -6331,10 +6340,7 @@ impl Features {
                 .map(|login| login.id.clone())
                 .unwrap_or_default();
             let machine = sheet.target_machine();
-            self.outbox.push(Call::LoginGet {
-                machine: machine.clone(),
-                id: id.clone(),
-            });
+            self.outbox.push(Call::LoginGet { machine, id });
         }
         true
     }
@@ -6870,7 +6876,7 @@ impl Features {
                         .is_some_and(|item| item.machine_id == *machine);
                     if sheet.update_step && current {
                         sheet.update_busy = false;
-                        sheet.update_line = Some(line.clone());
+                        sheet.update_line = Some(line);
                     } else if let Some(row) = sheet.machines.iter().find(|row| row.id == *machine) {
                         note = Some(crate::notify::Announce::plain(format!(
                             "{}: {line}",
@@ -6921,7 +6927,7 @@ impl Features {
                         .and_then(|sheet| sheet.target_machine());
                     self.outbox.push(Call::BrokerBind {
                         machine,
-                        kind: item.kind.clone(),
+                        kind: item.kind,
                         instance,
                         broker_account: Some(lender_account),
                     });
@@ -7141,8 +7147,8 @@ impl Features {
                         .and_then(|sheet| sheet.target_machine());
                     self.outbox.push(Call::LegacySignIn {
                         machine,
-                        kind: item.kind.clone(),
-                        instance: item.instance.clone().unwrap_or_default(),
+                        kind: item.kind,
+                        instance: item.instance.unwrap_or_default(),
                     });
                     let _ = params;
                     return None;
@@ -8220,6 +8226,7 @@ mod tests {
         assert_eq!(login_step(None), Some("pick"));
     }
 
+    #[expect(clippy::fn_params_excessive_bools, reason = "test fixture flag")]
     fn sheet_machine(id: &str, name: &str, local: bool) -> SheetMachine {
         SheetMachine {
             id: id.into(),
@@ -8278,7 +8285,12 @@ mod tests {
             plan.iter().all(|item| item.directory.is_none()),
             "folder only rides a single-machine add"
         );
-        let single = plan_add("codex", " Work ", &[here.clone()], Some("~/x".into()));
+        let single = plan_add(
+            "codex",
+            " Work ",
+            std::slice::from_ref(&here),
+            Some("~/x".into()),
+        );
         assert_eq!(single[0].name.as_deref(), Some("Work"));
         assert_eq!(single[0].directory.as_deref(), Some("~/x"));
 
@@ -8356,12 +8368,14 @@ mod tests {
 
     #[test]
     fn multi_machine_queue_handoff_summary() {
-        let mut f = Features::default();
-        f.local_features = vec![LOGIN_HANDOFF_FEATURE.into()];
-        f.account_machines = vec![
-            sheet_machine("m-here", "Here", true),
-            sheet_machine("m-there", "There", false),
-        ];
+        let mut f = Features {
+            local_features: vec![LOGIN_HANDOFF_FEATURE.into()],
+            account_machines: vec![
+                sheet_machine("m-here", "Here", true),
+                sheet_machine("m-there", "There", false),
+            ],
+            ..Features::default()
+        };
         f.open_account_sheet(None, None, false, None);
         // Remote reads ride the relay at open.
         assert!(f.outbox.iter().any(|c| matches!(
@@ -8469,8 +8483,10 @@ mod tests {
 
     #[test]
     fn handoff_stall_falls_back_to_code() {
-        let mut f = Features::default();
-        f.local_features = vec![LOGIN_HANDOFF_FEATURE.into()];
+        let mut f = Features {
+            local_features: vec![LOGIN_HANDOFF_FEATURE.into()],
+            ..Features::default()
+        };
         let here = sheet_machine("m-here", "Here", true);
         let there = sheet_machine("m-there", "There", false);
         f.account_machines = vec![here, there.clone()];

@@ -7003,7 +7003,7 @@ fn account_sheet_overlay(s: &State, t: Tokens) -> Option<El> {
                 format!(
                     "{} restarted or stopped waiting for it. Try again.",
                     if remote {
-                        machine_name.clone()
+                        machine_name
                     } else {
                         "This computer".to_owned()
                     }
