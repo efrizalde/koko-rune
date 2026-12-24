@@ -5128,7 +5128,25 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
     // not the older GitHub palette. Dark keeps the newer
     // GitHub hues (#ff7b72/#f0883e/#58a6ff/#bc8cff/
     // #8b949e): dark-dimmed variants measured -0.15.
-    let (keyword, orange, blue, func, comment, string) = if t.dark {
+    let (keyword, orange, blue, func, comment, string) = if let Some(syn) = t.syntax {
+        // Non-default color theme: v1 curated/derived slots
+        // (theme/syntax.ts), contrast-floored on the surface.
+        let floor = |c: u32| {
+            hue(crate::theme::ensure_contrast(
+                c,
+                if t.dark { 0x15_1515 } else { 0xF1_F0EA },
+                3.0,
+            ))
+        };
+        (
+            floor(syn.keyword),
+            floor(syn.entity),
+            floor(syn.constant),
+            floor(syn.func),
+            floor(syn.comment),
+            floor(syn.string),
+        )
+    } else if t.dark {
         (
             hue(0x00FF_7B72),
             hue(0x00F0_883E),

@@ -609,6 +609,11 @@ struct Grid {
     normal_cursor: (usize, usize),
     title_stack: Vec<String>,
     palette_overrides: Vec<(u8, (u8, u8, u8))>,
+    /// Theme ANSI palette (v1 deriveTerminalPalette): OSC
+    /// 4/10/12 report it; OSC overrides still win.
+    theme_ansi: Option<[(u8, u8, u8); 16]>,
+    theme_fg: Option<(u8, u8, u8)>,
+    theme_cursor: Option<(u8, u8, u8)>,
     fg_override: Option<(u8, u8, u8)>,
     bg_override: Option<(u8, u8, u8)>,
     cursor_override: Option<(u8, u8, u8)>,
@@ -1243,6 +1248,19 @@ impl Session {
         self.grid.resolve(color)
     }
 
+    /// Sets/clears the theme palette OSC 4/10/12 report
+    /// (v1 `terminalColors` with the theme override).
+    pub fn set_theme_palette(
+        &mut self,
+        ansi: Option<[(u8, u8, u8); 16]>,
+        fg: Option<(u8, u8, u8)>,
+        cursor: Option<(u8, u8, u8)>,
+    ) {
+        self.grid.theme_ansi = ansi;
+        self.grid.theme_fg = fg;
+        self.grid.theme_cursor = cursor;
+    }
+
     /// Whether the alternate screen is up.
     pub fn alternate_screen(&self) -> bool {
         self.grid.alternate
@@ -1688,6 +1706,9 @@ impl Grid {
             normal_cursor: (0, 0),
             title_stack: Vec::new(),
             palette_overrides: Vec::new(),
+            theme_ansi: None,
+            theme_fg: None,
+            theme_cursor: None,
             fg_override: None,
             bg_override: None,
             cursor_override: None,
@@ -2722,7 +2743,13 @@ impl Grid {
                 .palette_overrides
                 .iter()
                 .find(|(at, _)| *at == index)
-                .map_or_else(|| palette_rgb(index), |(_, rgb)| *rgb),
+                .map(|(_, rgb)| *rgb)
+                .or_else(|| {
+                    self.theme_ansi
+                        .filter(|_| index < 16)
+                        .map(|ansi| ansi[usize::from(index)])
+                })
+                .unwrap_or_else(|| palette_rgb(index)),
         }
     }
 }
@@ -3188,7 +3215,12 @@ impl Session {
                     _ => &mut self.grid.cursor_override,
                 };
                 if arg == "?" {
-                    let (r, g, b) = slot.unwrap_or(match code {
+                    let themed = match code {
+                        "10" => self.grid.theme_fg,
+                        "12" => self.grid.theme_cursor,
+                        _ => None,
+                    };
+                    let (r, g, b) = slot.or(themed).unwrap_or(match code {
                         "11" => (0, 0, 0),
                         _ => (255, 255, 255),
                     });
