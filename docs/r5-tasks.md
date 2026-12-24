@@ -72,11 +72,54 @@ only inbox/todo/done/canceled are user-settable
   parse/params units, rest fold/state/criteria/relative
   units.
 
+## Landed (feat/tasks-r25, vs v1 `04b022b`)
+
+Recorded from v1 `04b022b` `tasks/{RunComposer,TaskDock,
+TasksPage,store,batch}.tsx`, `shared/state/tasksModel.ts`,
+`shell/persist.ts`, wire types (`TaskItemsSendParams` /
+`TaskItemsFollowupParams`), and daemon
+`orchestrator/tasks.rs` (send adds the task mention +
+saved follow-up for `message`; live run refuses a second
+send; global task needs `project_id`).
+
+- Send to agent (detail) opens the run composer panel
+  (v1 dock field/composer subset; no collapsed field, so
+  seeded detail paint is unchanged). Submit queues
+  `tasks.items.send {id, provider{kind,instance}, model?,
+  effort?, permission_mode, project_id, message{parts:
+  [text]}, note_ids}` with the app composer's current
+  picks (catalog fallback = first available, else v1
+  "Install a coding agent, then try again."), project =
+  task's own else first project (v1 default; picker
+  owed), notes = attached + source deduped. When the
+  latest run is live or the task needs review, submit is
+  `tasks.items.followup {id, text}` instead (v1 default
+  kind). Settles upsert + notice ("{key} started" /
+  "Queued|Sent to Run N" / "Saved for the next run",
+  v1 toast copy; Open action owed, no toast surface),
+  composer closes and draft clears; failure keeps both.
+  `Task` now folds `note_ids`/`source_note_id`/
+  `pending_followup`/latest run (`latestRun`).
+- Hide hints is v1 `prefs({showHints:false})`: local
+  only, never a daemon call. Persisted device-locally in
+  `<app root>/task-prefs.json` (`{"showHints":bool}`, v1
+  `koko.tasks.prefs:local` subset), folded on first live
+  list answer/failure (startup hook is main-owned; seeded
+  scenes keep the default and never read/write). The
+  hints bar paints nothing while off; Display gains
+  Show/Hide keyboard hints (v1 DisplayMenu row).
+
 ## Owed (honest)
 
-- Send to agent: `tasks.items.send`/`send_batch`/`followup`
-  + RunComposer (provider/model/effort/permission/worktree)
-  not wired; the detail button still records an intent.
+- RunComposer tray: provider/model/effort/permission/
+  worktree/branch/project pickers, per-project send prefs
+  (`koko.tasks.send:local`), batch send
+  (`tasks.items.send_batch` + selection bar), follow-up/
+  new-run toggle, pending-follow-up Clear, notes Remove,
+  attachments/completions in the prompt, optimistic
+  thread/message ids, toast Open action, collapsed dock
+  field + ⌘↵. `use_worktree`/`base_branch` omitted
+  (daemon default) until the worktree chip lands.
 - Federation: all-machines list (`{machine:"all"}`),
   foreign-owner routing, federation footer.
 - Quick-add scope chip menu (project picker), board/list

@@ -36,7 +36,9 @@ use crate::dock_rpc::{
     parse_search, parse_tree, parse_turns, publish_prompt,
 };
 use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
-use crate::rest::{PaletteCall, Space, Task, TaskCall, TaskStatus, relative_when, split_criteria};
+use crate::rest::{
+    PaletteCall, Space, Task, TaskCall, TaskRun, TaskStatus, relative_when, split_criteria,
+};
 use crate::search_rpc::{SearchData, SearchFetch, parse_archived, parse_find};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
@@ -2415,8 +2417,16 @@ impl Client<'_> {
             if matches!(call, TaskCall::Delete { .. }) {
                 return Ok(None);
             }
-            // create/update/restore answer the TaskItem.
-            parse_task(&value, now_secs())
+            // create/update/restore answer the TaskItem;
+            // send/followup wrap it ({task, thread_id} /
+            // {task, sent_to}, v1 types).
+            let row = match call {
+                TaskCall::Send { .. } | TaskCall::Followup { .. } => {
+                    value.get("task").unwrap_or(&Value::Null)
+                }
+                _ => &value,
+            };
+            parse_task(row, now_secs())
                 .map(Some)
                 .ok_or_else(|| format!("{method} answered without a task"))
         });
@@ -3368,6 +3378,48 @@ fn task_call_rpc(call: &TaskCall) -> (&'static str, Value) {
         ),
         TaskCall::Delete { id } => ("tasks.items.delete", json!({ "id": id })),
         TaskCall::Restore { id } => ("tasks.items.restore", json!({ "id": id })),
+        TaskCall::Send {
+            id,
+            provider_kind,
+            provider_instance,
+            model,
+            effort,
+            permission_mode,
+            project_id,
+            prompt,
+            note_ids,
+            ..
+        } => {
+            // v1 `RunComposer.send` common params; unset
+            // model/effort omitted, never null. `message`
+            // (not `prompt`) so the daemon adds the task
+            // mention + saved follow-up, as for v1 desktop.
+            // use_worktree/base_branch omitted: no tray
+            // picker yet, daemon default applies (owed).
+            let mut params = json!({
+                "id": id,
+                "provider": {
+                    "kind": provider_kind,
+                    "instance": provider_instance,
+                },
+                "permission_mode": permission_mode,
+                "project_id": project_id,
+                "message": { "parts": [{ "type": "text", "text": prompt }] },
+                "note_ids": note_ids,
+            });
+            if let Some(object) = params.as_object_mut() {
+                if let Some(model) = model {
+                    object.insert("model".into(), json!(model));
+                }
+                if let Some(effort) = effort {
+                    object.insert("effort".into(), json!(effort));
+                }
+            }
+            ("tasks.items.send", params)
+        }
+        TaskCall::Followup { id, text, .. } => {
+            ("tasks.items.followup", json!({ "id": id, "text": text }))
+        }
     }
 }
 
@@ -3405,7 +3457,49 @@ fn parse_task(value: &Value, now: i64) -> Option<Task> {
         rank: value.get("rank").and_then(Value::as_f64).unwrap_or(0.0),
         created_at,
         updated_at: str_field(value, "updated_at").to_owned(),
+        note_ids: value
+            .get("note_ids")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        source_note_id: opt_str(value, "source_note_id"),
+        pending_followup: opt_str(value, "pending_followup"),
+        run: parse_task_run(value),
     })
+}
+
+/// Latest run of a `TaskItem` (v1 `latestRun`: highest
+/// `number`); rows without a number/state name no run.
+fn parse_task_run(value: &Value) -> Option<TaskRun> {
+    value
+        .get("runs")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|run| {
+            let number = run.get("number").and_then(Value::as_u64)?;
+            let state = str_field(run, "state").trim().to_owned();
+            if state.is_empty() {
+                return None;
+            }
+            Some(TaskRun {
+                number,
+                state,
+                thread_id: str_field(run, "thread_id").trim().to_owned(),
+                provider_kind: run
+                    .get("provider")
+                    .map(|provider| str_field(provider, "kind").trim().to_owned())
+                    .unwrap_or_default(),
+                model: opt_str(run, "model"),
+            })
+        })
+        .max_by_key(|run| run.number)
 }
 
 /// `tasks.items.list` result rows, daemon order kept (the
@@ -5598,6 +5692,40 @@ mod tests {
                         assert_eq!(params, &json!({"id": "k1"}));
                         json!({"id": id, "result": task("done", 6)})
                     }
+                    "tasks.items.send" => {
+                        assert_eq!(
+                            params,
+                            &json!({
+                                "id": "k1",
+                                "provider": {"kind": "codex", "instance": "default"},
+                                "permission_mode": "supervised",
+                                "project_id": "p1",
+                                "message": {"parts": [
+                                    {"type": "text", "text": "do it"}]},
+                                "note_ids": ["n1"],
+                                "model": "gpt-x",
+                            }),
+                            "v1 RunComposer params; effort omitted, never null"
+                        );
+                        let mut started = task("running", 7);
+                        started["note_ids"] = json!(["n1"]);
+                        started["pending_followup"] = json!(null);
+                        started["runs"] = json!([
+                            {"thread_id": "t0", "number": 1,
+                             "provider": {"kind": "claude-code"},
+                             "state": "completed"},
+                            {"thread_id": "t1", "number": 2,
+                             "provider": {"kind": "codex"},
+                             "model": "gpt-x", "state": "running"},
+                        ]);
+                        json!({"id": id, "result":
+                            {"task": started, "thread_id": "t1"}})
+                    }
+                    "tasks.items.followup" => {
+                        assert_eq!(params, &json!({"id": "k1", "text": "also this"}));
+                        json!({"id": id, "result":
+                            {"task": task("running", 8), "sent_to": "t1"}})
+                    }
                     "spaces.list" => json!({"id": id, "result": {"spaces": []}}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
@@ -5717,6 +5845,43 @@ mod tests {
                 break;
             }
         }
+        // Send wraps the task ({task, thread_id}); the latest
+        // run/notes fold for the follow-up default.
+        let (_, sent) = settle(
+            &handle,
+            TaskCall::Send {
+                id: "k1".to_owned(),
+                key: "ALP-1".to_owned(),
+                provider_kind: "codex".to_owned(),
+                provider_instance: "default".to_owned(),
+                model: Some("gpt-x".to_owned()),
+                effort: None,
+                permission_mode: "supervised".to_owned(),
+                project_id: Some("p1".to_owned()),
+                prompt: "do it".to_owned(),
+                note_ids: vec!["n1".to_owned()],
+            },
+        );
+        let sent = sent.unwrap().unwrap();
+        assert_eq!(sent.status, TaskStatus::Running);
+        assert_eq!(sent.note_ids, vec!["n1"]);
+        let run = sent.run.as_ref().expect("latest run folded");
+        assert_eq!(run.number, 2, "highest number wins (v1 latestRun)");
+        assert!(run.live());
+        assert_eq!(run.thread_id, "t1");
+        assert!(sent.followup_default());
+        // Follow-up wraps too ({task, sent_to}).
+        let (_, followed) = settle(
+            &handle,
+            TaskCall::Followup {
+                id: "k1".to_owned(),
+                run_number: 2,
+                live: true,
+                pending_before: None,
+                text: "also this".to_owned(),
+            },
+        );
+        assert_eq!(followed.unwrap().unwrap().revision, 8);
         drop(handle);
         server.join().unwrap();
     }
