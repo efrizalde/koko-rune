@@ -5845,28 +5845,38 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 .child(icon(&X, 11.0).color(t.dim(0.38))),
         )
         .child(el().grow(1.0))
-        .child(icon_btn(
-            "terminal-new",
-            &PLUS,
-            "New terminal",
-            t,
-            t.dim(if t.dark { 0.42 } else { 0.36 }),
-            None,
-            |s: &mut State, _: &mut rune::Tx| s.rest.term.create(),
-        ))
-        .child(icon_btn(
-            "terminal-close-pane",
-            &PANEL_R,
-            "Close terminal",
-            t,
-            t.dim(if t.dark { 0.42 } else { 0.36 }),
-            None,
-            |s: &mut State, _: &mut rune::Tx| {
-                if !s.rest.term.close_active() {
-                    s.rest.terminal_open = false;
-                }
-            },
-        ));
+        // Trailing glyphs at ref ink size (04b022b):
+        // + ink 10x10 solid, panel ink 14x14; the shared
+        // 15px icon_btn paints + fringed 10x11 and panel
+        // 13x11, so these two size locally.
+        .child(
+            el().key("terminal-new")
+                .role("button")
+                .label("New terminal")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.wash(0.05))
+                .press_fill(t.wash(0.08))
+                .on_press(|s: &mut State, _: &mut rune::Tx| s.rest.term.create())
+                .child(icon(&PLUS, 13.0).color(t.dim(if t.dark { 0.42 } else { 0.36 }))),
+        )
+        .child(
+            el().key("terminal-close-pane")
+                .role("button")
+                .label("Close terminal")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.wash(0.05))
+                .press_fill(t.wash(0.08))
+                .on_press(|s: &mut State, _: &mut rune::Tx| {
+                    if !s.rest.term.close_active() {
+                        s.rest.terminal_open = false;
+                    }
+                })
+                .child(icon(&PANEL_R, 17.0).color(t.dim(if t.dark { 0.42 } else { 0.36 }))),
+        );
     // v1 screen (Terminal.tsx): JetBrains Mono sized
     // 12 * CELL / 7.2 = 11.667 so a glyph advances one
     // 7px cell, weight 300 (bold 500), text 24px from
@@ -6123,14 +6133,15 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     }
                     spans.push(span);
                 }
-                // Light ink at 0.90: 04b022b screen ink
-                // distance median 273 vs our solid 310
-                // (LCD fringe cores sit lighter); dark
-                // already matches at full strength.
+                // Ink strength vs 04b022b screen: light
+                // 0.90 (ink distance median 273 vs our
+                // solid 310, LCD fringe cores sit
+                // lighter), dark 0.97 (simulated optimum
+                // on the captured frame).
                 let mut line_el = rich(text, spans)
                     .font(mono)
                     .color(if t.dark {
-                        Color::srgb(0x00ED_F1F7)
+                        Color::srgb(0x00ED_F1F7).alpha(0.97)
                     } else {
                         Color::srgb(0x001C_2129).alpha(0.90)
                     })
