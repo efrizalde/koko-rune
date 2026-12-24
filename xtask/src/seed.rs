@@ -443,7 +443,7 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
     let params = if params.is_object() { params } else { &empty };
     match method {
         "daemon.info" => json!({
-            "version": "0.4.3", "protocol_version": 1,
+            "version": "0.4.4", "protocol_version": 1,
             "environment_id": "parity", "hostname": "parity",
             "os": "linux", "arch": "x86_64",
             "data_dir": "/tmp/parity-new/data", "scopes": [],
@@ -528,12 +528,12 @@ pub fn result(method: &str, params: &Value, profile: Profile) -> Value {
             "self_machine": {
                 "machine_id": "127.0.0.1", "name": "This computer",
                 "os": "linux", "status": "online", "is_self": true,
-                "version": "0.4.3",
+                "version": "0.4.4",
             },
             "members": [{
                 "machine_id": "127.0.0.1", "name": "This computer",
                 "os": "linux", "status": "online", "is_self": true,
-                "version": "0.4.3",
+                "version": "0.4.4",
             }],
             "found": [],
             "outbox": {"queued": 0, "failed": 0},
