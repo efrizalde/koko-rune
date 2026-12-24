@@ -204,3 +204,46 @@ slightly (settings/dock dense text); light frames gain.
 Net +0.016 per-image — small, but it is v1's actual raster,
 and the remaining gap is glyph phase/hinting (swash TT
 hinting vs Rune light autohint), not AA mode.
+
+## Unhinted outlines (2026-12-24, lane aa-r15): landed
+
+The filtered-LCD section above left "glyph phase/hinting
+(swash TT hinting vs Rune light autohint)" as the remaining
+gap. It was neither: GPUI/cosmic-text draws its glyphs
+**unhinted**. Sweeped on CI snaps (one build, env knobs in
+the fork, since removed), 16 text-dense frames (sidebar,
+transcript, picker, dock editor/history, terminal, find,
+settings-general, light+dark) vs `reference-4f45f35`,
+Δ8/255 whole-frame mean:
+
+| variant | mean | light | dark |
+| --- | ---: | ---: | ---: |
+| shipped (light autohint) | 94.9431 | 95.0512 | 94.8350 |
+| **unhinted** | **95.3975** | 95.5787 | 95.2162 |
+| TrueType / mono hinting | 94.4913 | 94.6037 | 94.3788 |
+| vertical-only TT (v40) | 94.8306 | 94.9387 | 94.7225 |
+| offset ±0.27 / ±1/3 | 94.9212 / 94.7813 | | |
+| exponent light/dark-end ±10% | ≤94.9419 | | |
+
+Every frame improves unhinted (dock editor 93.19→94.56
+light, 92.84→93.93 dark; sidebar +0.29/+0.20). Refining
+around unhinted: exponent dark-text end ×0.95 fading with
+luma is the one further gain (95.4713; ×0.925 95.4444,
+×0.975 95.4381, whole-curve ×0.95 95.4656, light-end and
+offset 0.285/0.315 refinements all worse).
+
+Landed in the fork (`efrizalde/rune` `koko-aa-r15`
+`447f8e0`, pin bumped): `HintedRgb` look hint
+`Auto`→`None`, GPUI exponent ×(1−0.05·(1−luma)), stale
+`// ABLATION B` comment removed. Full 48 frames, same
+base, CI snaps vs `reference-4f45f35`: per-image mean
+**95.5227 → 95.9000** (light 95.6271→96.1125, dark
+95.4183→95.6875), 18-surface **95.9891 → 96.2714**
+(dock 94.12→94.79). 44/48 frames better; regressions are
+schedules −0.04/−0.15, onboarding-dark −0.01, tasks-dark
+−0.02 (layer-heavy surfaces, grayscale `Hinted` fallback
+unchanged). Eye-checked dock-editor light: clean, v1-like,
+no breakage. Residual is now mostly layer-fallback
+grayscale text + brand glyphs; LCD-in-layers remains the
+known unmeasured lever (needs opaque-background blending
+guarantees on the GPU path, not just headless CPU).
