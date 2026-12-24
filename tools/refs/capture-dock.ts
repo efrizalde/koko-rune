@@ -1,5 +1,5 @@
 /**
- * Capture the v1 (`8b581ff`) R3 dock reference scenes, light +
+ * Capture the v1 (`04b022b`) R3 dock reference scenes, light +
  * dark: changes, history (Changes > Commit source), explorer,
  * editor (file tab), PRs & issues, artifacts, notes.
  *
@@ -111,7 +111,7 @@ async function shot(app: App, theme: string, scene: string) {
   // transcript turn: hover paint must not enter the reference.
   await app.mouse.move({ x: 500, y: 23 })
   await sleep(1500)
-  const dir = path.join(out, 'dock', 'reference-8b581ff')
+  const dir = path.join(out, 'dock', 'reference-04b022b')
   mkdirSync(dir, { recursive: true })
   const file = path.join(dir, `${scene}-${theme}-1280x820.png`)
   await app.screenshot({ path: file })

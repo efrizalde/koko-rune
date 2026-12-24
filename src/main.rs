@@ -4104,6 +4104,21 @@ fn reconnect_button(t: Tokens) -> El {
 /// (`shield_shown`, poll-driven); the click block is
 /// immediate. First-connection Welcome gets click-block
 /// only, no card.
+/// Shield layer (v1 `shieldPriority`, 93f0ef2): `Some(false)`
+/// is the card-less click block, which paints under every
+/// dialog — an unseen shield must not cover a dialog that
+/// looks ready and ignores clicks. `Some(true)` is the card,
+/// over dialogs that read the daemon. Rune has no local
+/// What's-new/crash/report dialog yet; its exemption lands
+/// with those surfaces.
+fn shield_card(s: &State) -> Option<bool> {
+    match &s.conn {
+        daemon::Conn::Reconnecting { .. } => Some(s.shield_shown),
+        daemon::Conn::Connecting if s.rest.onboard.is_some() => Some(false),
+        _ => None,
+    }
+}
+
 fn shield(s: &State, t: Tokens) -> Option<El> {
     let reason = match &s.conn {
         daemon::Conn::Reconnecting { reason, .. } => reason,
@@ -10152,6 +10167,11 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .absolute(248.0, 42.0),
         );
     }
+    if shield_card(s) == Some(false)
+        && let Some(shield) = shield(s, t)
+    {
+        root = root.child(shield);
+    }
     if s.picker_open {
         root = root.child(model_picker(s, t));
     }
@@ -10185,7 +10205,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(toasts) = toast_stack(s, t) {
         root = root.child(toasts);
     }
-    if let Some(shield) = shield(s, t) {
+    if shield_card(s) == Some(true)
+        && let Some(shield) = shield(s, t)
+    {
         root = root.child(shield);
     }
     if let Some(menu) = edit_menu::overlay(s, t) {
