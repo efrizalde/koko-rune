@@ -4561,7 +4561,7 @@ fn queued_row(
 ) -> El {
     let steerable = steerable == Steer::Yes;
     let f = &s.features;
-    let (text, image_count, _images_only) = features::queued_preview(&item.message);
+    let (text, detail, image_count, _images_only) = features::queued_preview(&item.message);
     let can_up = at > 0;
     let can_down = at + 1 < count;
     let pinned = !can_up && !can_down && image_count == 0;
@@ -4813,6 +4813,11 @@ fn queued_row(
                 .shrink()
                 .truncate(),
         );
+    // Mention labels hold their place so the words truncate
+    // first; pause/blocked state is its own meta (d80a6a2).
+    if let Some(detail) = &detail {
+        row_ = row_.child(label(detail, 13.0, 400.0, t.dim(0.55)).shrink().truncate());
+    }
     if item.paused {
         row_ = row_.child(label("Paused", 13.0, 400.0, Color::srgb(0x00B7_791F)));
     } else if let Some(reason) = &item.blocked_reason {
@@ -6516,7 +6521,8 @@ fn pricing_edit(at: usize) -> fn(&mut State) -> &mut TextEdit {
         3 => |s: &mut State| &mut s.features.pricing_edits[3],
         4 => |s: &mut State| &mut s.features.pricing_edits[4],
         5 => |s: &mut State| &mut s.features.pricing_edits[5],
-        _ => |s: &mut State| &mut s.features.pricing_edits[6],
+        6 => |s: &mut State| &mut s.features.pricing_edits[6],
+        _ => |s: &mut State| &mut s.features.pricing_edits[7],
     }
 }
 
@@ -8106,29 +8112,38 @@ fn usage_dialog_overlay(s: &State, t: Tokens) -> Option<El> {
                     if let Some(write) = price.cache_write_per_million {
                         line.push_str(&format!(" \u{b7} ${write} cache write"));
                     }
+                    if let Some(write_1h) = price.cache_write_1h_per_million {
+                        line.push_str(&format!(" \u{b7} ${write_1h} cache write 1h"));
+                    }
                     list = list.child(
-                        row()
-                            .items_center()
-                            .gap(12.0)
+                        col()
+                            .gap(2.0)
                             .child(
-                                label(&price.model, 13.0, 400.0, t.text)
-                                    .grow(1.0)
-                                    .shrink()
-                                    .truncate(),
+                                row()
+                                    .items_center()
+                                    .gap(12.0)
+                                    .child(
+                                        label(&price.model, 13.0, 400.0, t.text)
+                                            .grow(1.0)
+                                            .shrink()
+                                            .truncate(),
+                                    )
+                                    .child(usage_ghost_button(
+                                        format!("usage-price-remove-{}", price.model),
+                                        "Remove",
+                                        t,
+                                        move |s: &mut State| {
+                                            if let Some(features::UsageDialog::Pricing {
+                                                prices,
+                                                ..
+                                            }) = &mut s.features.usage_dialog
+                                            {
+                                                prices.retain(|entry| entry.model != model);
+                                            }
+                                        },
+                                    )),
                             )
-                            .child(label(&line, 12.0, 400.0, t.dim(0.62)))
-                            .child(usage_ghost_button(
-                                format!("usage-price-remove-{}", price.model),
-                                "Remove",
-                                t,
-                                move |s: &mut State| {
-                                    if let Some(features::UsageDialog::Pricing { prices, .. }) =
-                                        &mut s.features.usage_dialog
-                                    {
-                                        prices.retain(|entry| entry.model != model);
-                                    }
-                                },
-                            )),
+                            .child(label(&line, 12.0, 400.0, t.dim(0.62))),
                     );
                 }
                 body = body.child(list);
@@ -8204,7 +8219,11 @@ fn usage_dialog_overlay(s: &State, t: Tokens) -> Option<El> {
                             Some(110.0),
                             t,
                             pricing_edit(2),
-                        ))
+                        )),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
                         .child(usage_text_field(
                             "usage-price-cache-read",
                             "Cache read / 1M",
@@ -8222,6 +8241,15 @@ fn usage_dialog_overlay(s: &State, t: Tokens) -> Option<El> {
                             Some(130.0),
                             t,
                             pricing_edit(4),
+                        ))
+                        .child(usage_text_field(
+                            "usage-price-cache-write-1h",
+                            "Cache write 1h / 1M",
+                            &s.features.pricing_edits[7],
+                            "Cache write",
+                            Some(130.0),
+                            t,
+                            pricing_edit(7),
                         )),
                 )
                 .child(row().child(dialog_button(
@@ -9719,7 +9747,7 @@ fn usage_view(s: &State, t: Tokens) -> El {
                     ("Turns", total.turns.to_string()),
                     (
                         "Tokens",
-                        features::format_tokens(total.input + total.output + total.cached),
+                        features::format_tokens(total.input + total.output),
                     ),
                     ("Input", features::format_tokens(total.input)),
                     ("Output", features::format_tokens(total.output)),
@@ -9825,9 +9853,7 @@ fn usage_view(s: &State, t: Tokens) -> El {
                         features::format_tokens(usage_row.input),
                         features::format_tokens(usage_row.output),
                         features::format_tokens(usage_row.cached),
-                        features::format_tokens(
-                            usage_row.input + usage_row.output + usage_row.cached,
-                        ),
+                        features::format_tokens(usage_row.input + usage_row.output),
                         format!(
                             "{}{}",
                             features::format_usd(usage_row.cost_usd),

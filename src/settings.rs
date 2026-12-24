@@ -5473,6 +5473,31 @@ fn primary_btn(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) +
         .child(label(text, 13.0, 500.0, t.content))
 }
 
+/// Primary button with a leading glyph (v1 kit Button
+/// primary + icon).
+fn primary_btn_icon(
+    key: &str,
+    text: &str,
+    glyph: &'static Icon,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .gap(5.0)
+        .px(12.0)
+        .radius(8.0)
+        .fill(t.text)
+        .hover(t.dim(0.85))
+        .on_press(on_press)
+        .child(icon(glyph, 13.0).color(t.content))
+        .child(label(text, 13.0, 500.0, t.content))
+}
+
 /// Ghost button (v1 kit Button ghost sm; danger = red).
 fn ghost_btn(
     key: &str,
@@ -12263,16 +12288,21 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
                 t,
             ));
         } else {
-            save_row = save_row.child(primary_btn(
-                "schedule-save",
-                if creating {
-                    "Create schedule"
-                } else {
-                    "Save changes"
-                },
-                t,
-                |s: &mut State| s.settings.save_schedule_editor(),
-            ));
+            // Create carries the add glyph (v1 d80a6a2
+            // 62271a4, was the clock); Save stays bare.
+            save_row = save_row.child(if creating {
+                primary_btn_icon(
+                    "schedule-save",
+                    "Create schedule",
+                    &PLUS,
+                    t,
+                    |s: &mut State| s.settings.save_schedule_editor(),
+                )
+            } else {
+                primary_btn("schedule-save", "Save changes", t, |s: &mut State| {
+                    s.settings.save_schedule_editor()
+                })
+            });
         }
         page = page.child(save_row);
     }
