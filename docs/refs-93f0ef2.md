@@ -31,4 +31,11 @@ forces a fresh fork-addon build.
 
 ## Capture + re-measure
 
-Pending CI capture; record appended when filed.
+Captured green (dock 51587003328, r2 51587003375, r5
+51587003274, sidebar 51587003297, r4 51587003420;
+48 frames, 32/48 byte-identical to 8b581ff refs,
+eye-checked clean), then superseded before filing:
+koko main moved to `b135e4b` during the lane and the
+chase moved with it (`docs/refs-b135e4b.md`). These
+frames stay in the CI artifacts, unfiled; no mean is
+quoted vs 93f0ef2.
