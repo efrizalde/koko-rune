@@ -88,7 +88,7 @@ glyphs! {
     BOOK = r#"<path d="M10 2v8l3-3 3 3V2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#;
-    PANEL_R = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 4v16" stroke="currentColor" stroke-width="1.8"/>"#;
+    PANEL_R = r#"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 3v18" stroke="currentColor" stroke-width="1.8"/>"#;
     CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
     BRANCH = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1"/><path d="M6 8.1v7.8M18 15.9v-3.4a3.5 3.5 0 0 0-3.5-3.5H9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"##;
@@ -2862,12 +2862,17 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             // buffer is dirty (49fe014 editor ref tab ink
             // slants; Explorer/Changes stay upright).
             let name = tab.label(dock);
-            let spans = if tab == Tab::File && !dock.file_dirty() {
+            let preview = tab == Tab::File && !dock.file_dirty();
+            let spans = if preview {
                 vec![Span::new(0, name.len()).italic()]
             } else {
                 Vec::new()
             };
-            rich(name, spans).font(font(13.0, 500.0)).color(if active {
+            // The italic preview label measures narrower
+            // in the ref (webhook.rs x880-943) than the
+            // upright 13px advance paints it (to x947).
+            let size = if preview { 12.5 } else { 13.0 };
+            rich(name, spans).font(font(size, 500.0)).color(if active {
                 t.text
             } else {
                 t.dim(0.62)
@@ -2928,21 +2933,23 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
                 el().size(11.0, 11.0)
             }),
     );
-    // Underline under the active tab, tab width − 16, only
+    // Underline under the active tab, tab width − 18
+    // (editor ref line x858-963), only
     // when the strip holds more than one tab (single-tab
     // refs paint none). In layout, not absolute: the strip
-    // is 47 tall, content 28 at pt 9, line at 43..45.
+    // is 47 tall, content 28 at pt 10 (tab ink y64-75 in
+    // the refs), line at 43..45.
     let lined = active && dock.tabs.len() > 1;
     col()
         .key(format!("dock-tab-wrap-{}", tab.key()))
         .h(47.0)
-        .pt(9.0)
-        .gap(6.0)
+        .pt(10.0)
+        .gap(5.0)
         .child(content)
         .child(
             el().key(format!("dock-tab-line-{}", tab.key()))
                 .h(2.0)
-                .mx(8.0)
+                .mx(9.0)
                 .fill(if lined { accent(t) } else { Color::TRANSPARENT }),
         )
 }
@@ -2955,23 +2962,43 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
         .items_center()
         .gap(4.0)
         .pl(6.0)
-        .pr(6.0)
+        .pr(7.0)
         .fill(t.content)
         .corners([0.0, 12.0, 0.0, 0.0])
         .border_sides([0.0, 0.0, 1.0, 0.0], t.dim(0.035));
     for tab in &dock.tabs {
         strip = strip.child(tab_el(*tab, dock, t));
     }
-    // v1 strip: tabs left, add + collapse at the right edge.
+    // v1 strip: tabs left, add + collapse at the right
+    // edge (ink x1214-1257, y62-75 in the refs; core
+    // ~160 light / ~119 dark, hence the dim split).
     strip = strip
         .child(el().grow(1.0))
-        .child(icon_btn("dock-add", &PLUS, t, t.dim(0.68), |s| {
-            s.dock.add_open = !s.dock.add_open;
-        }))
-        .child(icon_btn("dock-collapse", &PANEL_R, t, t.dim(0.68), |s| {
-            s.dock.open = false;
-            s.dock.add_open = false;
-        }));
+        .child(
+            icon_btn(
+                "dock-add",
+                &PLUS,
+                t,
+                t.dim(if t.dark { 0.71 } else { 0.59 }),
+                |s| {
+                    s.dock.add_open = !s.dock.add_open;
+                },
+            )
+            .mt(-1.0),
+        )
+        .child(
+            icon_btn(
+                "dock-collapse",
+                &PANEL_R,
+                t,
+                t.dim(if t.dark { 0.71 } else { 0.59 }),
+                |s| {
+                    s.dock.open = false;
+                    s.dock.add_open = false;
+                },
+            )
+            .mt(-1.0),
+        );
     strip
 }
 
@@ -5141,6 +5168,19 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
             };
             spans.push(Span::new(pos, end).color(blue));
             i = j;
+        } else if ch == '?' || (ch == '=' && !line[..pos].ends_with(['<', '>', '!', '='])) {
+            // Assignment, match arm and try operators take
+            // the keyword ink in the refs (`=`, `=>`, `?`
+            // medians sit on the keyword hue); `->`, `::`
+            // and `&` stay plain.
+            let end = if line[pos..].starts_with("=>") {
+                i += 1;
+                pos + 2
+            } else {
+                pos + 1
+            };
+            spans.push(Span::new(pos, end).color(keyword));
+            i += 1;
         } else {
             i += 1;
         }
@@ -5277,7 +5317,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         .items_center()
         .gap(6.0)
         .pl(10.0)
-        .pr(4.0)
+        .pr(5.0)
         .border_sides([0.0, 0.0, 0.6, 0.0], t.border_light())
         .child(
             label(&breadcrumb, 11.0, 400.0, t.dim(0.57))
@@ -5340,13 +5380,18 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         .grow(1.0)
         .w_full()
         .min_h(0.0)
-        .child(header.child(icon_btn(
-            "dock-file-actions",
-            &MORE,
-            t,
-            t.dim(0.68),
-            |s: &mut State| s.dock.file_menu = !s.dock.file_menu,
-        )));
+        .child(
+            header.child(
+                icon_btn(
+                    "dock-file-actions",
+                    &MORE,
+                    t,
+                    t.dim(0.68),
+                    |s: &mut State| s.dock.file_menu = !s.dock.file_menu,
+                )
+                .mt(-1.0),
+            ),
+        );
     if dock.file_menu {
         pane = pane.child(file_actions_menu(dock, t));
     }
@@ -5507,11 +5552,11 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                         row().h(20.0).items_center().justify_end().child(
                             label(
                                 &format!("{}", i + 1),
-                                11.5,
+                                12.0,
                                 400.0,
                                 t.dim(if t.dark { 0.32 } else { 0.38 }),
                             )
-                            .font(font(11.5, 400.0).mono()),
+                            .font(font(12.0, 400.0).mono()),
                         ),
                     );
                 }
@@ -6615,18 +6660,20 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
         .h(20.0)
         .items_center()
         .child(
-            row().w(44.0).pr(10.0).justify_end().mt(-1.0).child(
-                // Mono digits: ref two-digit numbers span
-                // x754-766, proportional Geist only 757-766.
+            row().w(44.0).pr(10.0).justify_end().child(
+                // Mono digits at code size: ref two-digit
+                // numbers span x754-767, y138-146 on line 1
+                // (11.5px sat a column right and a row
+                // short); proportional Geist only 757-766.
                 // Dim split: ref gutter core ~154 light /
                 // ~93 dark in the 49fe014 refs.
                 label(
                     &format!("{}", index + 1),
-                    11.5,
+                    12.0,
                     400.0,
                     t.dim(if t.dark { 0.32 } else { 0.38 }),
                 )
-                .font(font(11.5, 400.0).mono()),
+                .font(font(12.0, 400.0).mono()),
             ),
         )
         .child(
@@ -7722,9 +7769,10 @@ mod tests {
         // async and the plain types are not.
         let sig = "pub async fn handle(&self, event: Event) -> Result<Ack, Error> {";
         assert_eq!(highlight(sig, t).len(), 6);
-        // let/self/get coloured; await plain.
+        // let/self/get plus the `=` and `?` operators
+        // coloured; await plain.
         let body = "let order = self.orders.get(event.order_id).await?;";
-        assert_eq!(highlight(body, t).len(), 3);
+        assert_eq!(highlight(body, t).len(), 5);
     }
 
     #[test]
