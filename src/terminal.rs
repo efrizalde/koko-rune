@@ -39,8 +39,8 @@
 //! frames cannot pass each other). The pane hookup landed
 //! (feat/r5-termhook): the focused screen in `crate::rest`
 //! previews keys, claims v1's terminal commands first
-//! (history/paste real, copy/find/latest/explain/fix/
-//! select-all claimed with no selection surface yet), and
+//! (history/paste/copy/find/select-all real round10,
+//! latest/explain/fix claimed), and
 //! sends raw bytes here; paste is [`paste_bytes`] (newlines
 //! to CR, bracketed when the program asked `CSI ?2004h`).
 //! History
@@ -59,10 +59,11 @@
 //! queries, DA/DSR/DECRQM replies, OSC 133 shell marks
 //! tracked by row identity through scroll/reflow.
 //! `lines`/`partial` stay as a synced legacy view;
-//! paint reads styled runs. Owed: selection/copy/find
-//! surfaces, mouse click wiring (pane handlers carry no
-//! pointer coordinates yet), synchronized-output frame
-//! hold, blink/overline paint (docs/terminal-r5.md).
+//! paint reads styled runs. Selection/copy/find and
+//! mouse click/wheel wiring landed round10
+//! (docs/owed-term-signin-r10.md). Owed:
+//! synchronized-output frame hold, blink/overline paint
+//! (docs/terminal-r5.md).
 
 use serde_json::{Value, json};
 
@@ -546,9 +547,7 @@ pub enum CursorShape {
 /// addressing, scroll regions, SGR pens, alternate
 /// screen, insert/delete, erase, tab stops, charsets,
 /// mouse/focus/bracketed/synchronized modes, OSC titles/
-/// links/palette, DA/DSR/DECRQM replies. Selection/copy/
-/// find surfaces and mouse click wiring (no pointer
-/// coordinates in the pane handler API) stay owed.
+/// links/palette, DA/DSR/DECRQM replies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Grid {
     cols: usize,
@@ -643,6 +642,65 @@ pub fn palette_rgb(index: u8) -> (u8, u8, u8) {
     }
 }
 
+/// One selection endpoint (v1 `CellPoint`): row identity,
+/// not index, so scroll/reflow cannot retarget it; an
+/// evicted row selects nothing (v1 `selectionByIndex`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellPoint {
+    /// Grid row id (seeded rows carry synthetic ids).
+    pub line: u64,
+    /// Column, 0..=cols (head may sit past the last cell).
+    pub column: usize,
+}
+
+/// Scrollback find direction (v1 `find(search,
+/// backwards)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindDir {
+    /// Next match below, wrapping to the top.
+    Forward,
+    /// Previous match above, wrapping to the end.
+    Backward,
+}
+
+/// One wheel turn over the screen, Rune delta sign
+/// (see `Terminals::send_wheel`).
+#[derive(Debug, Clone, Copy)]
+pub struct Wheel {
+    /// Cell column under the pointer.
+    pub col: usize,
+    /// Screen row under the pointer.
+    pub row: usize,
+    /// Rune content delta; positive moves content down.
+    pub dy: f32,
+    /// Trackpad-precise delta (pixels, not lines).
+    pub precise: bool,
+    /// Shift held: scrollback scrolls, nothing reports.
+    pub shift: bool,
+    /// xterm modifier bits (Alt 8, Ctrl 16).
+    pub mods: u8,
+}
+
+/// A text selection (v1 `TerminalSelection`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    /// Where the drag began.
+    pub anchor: CellPoint,
+    /// Where the drag currently ends.
+    pub head: CellPoint,
+}
+
+/// One row as selection/find read it: cell texts (empty =
+/// never written or a wide glyph's second half).
+struct SelRow {
+    id: u64,
+    cells: Vec<String>,
+    wrapped: bool,
+}
+
+/// xterm.js's default `wordSeparator` (v1 selection.ts).
+const WORD_SEPARATORS: &str = " ()[]{}'\",`";
+
 /// One live (or seeded) terminal session's paint state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -689,6 +747,17 @@ pub struct Session {
     /// Pane focus as last told by the view (the `?1004h`
     /// enable reply names it, v1 `model.focused`).
     focused: bool,
+    /// Current text selection (v1 `selection` state).
+    pub selection: Option<Selection>,
+    /// A selection drag is in flight (v1 `selecting`).
+    selecting: bool,
+    /// Scrollback find match: paint-row index (v1 `match`,
+    /// -1 = none; the bar paints `Line {match + 1}`).
+    pub find_match: Option<usize>,
+    /// Mouse button currently held over the screen, xterm
+    /// code 0/1/2 (drag-motion reports name it, v1
+    /// `pressedButton`).
+    pub pressed_button: Option<u8>,
 }
 
 /// Friendly shell name when `raw` is just a shell
@@ -759,6 +828,130 @@ fn short_title(raw: &str) -> String {
     title.to_owned()
 }
 
+fn sel_row(row: &GridRow) -> SelRow {
+    SelRow {
+        id: row.id,
+        cells: row.cells.iter().map(|cell| cell.text.clone()).collect(),
+        wrapped: row.wrapped,
+    }
+}
+
+/// v1 `selectionColumns` over indexed endpoints.
+fn selection_columns(
+    selection: Option<Selection>,
+    line: usize,
+    cols: usize,
+) -> Option<(usize, usize)> {
+    let selection = selection?;
+    let (anchor, head) = (selection.anchor, selection.head);
+    let forward =
+        anchor.line < head.line || (anchor.line == head.line && anchor.column <= head.column);
+    let (first, last) = if forward {
+        (anchor, head)
+    } else {
+        (head, anchor)
+    };
+    let line = line as u64;
+    if line < first.line || line > last.line {
+        return None;
+    }
+    Some((
+        if line == first.line { first.column } else { 0 },
+        if line == last.line { last.column } else { cols },
+    ))
+}
+
+/// Characters of one row in `[from, to)`, trailing
+/// never-written cells trimmed (v1 `rowText`).
+fn row_text(row: &SelRow, from: usize, to: usize) -> String {
+    let mut end = to.min(row.cells.len());
+    while end > from && row.cells[end - 1].is_empty() {
+        end -= 1;
+    }
+    row.cells[from.min(end)..end].concat()
+}
+
+/// A wide glyph belongs to both its cells (v1 `leadCell`):
+/// a selection starting on the trailing cell backs up.
+fn lead_cell(row: &SelRow, column: usize) -> usize {
+    if column > 0 && row.cells.get(column).is_some_and(String::is_empty) {
+        column - 1
+    } else {
+        column
+    }
+}
+
+/// Double click (v1 `wordRange`): the run of
+/// non-separator characters under the cell; a separator
+/// selects itself alone.
+fn word_range(rows: &[SelRow], index: usize, column: usize, cols: usize) -> Option<Selection> {
+    let line = rows.get(index)?;
+    let at = lead_cell(line, column.min(cols.saturating_sub(1)));
+    let char_at = |i: usize| line.cells.get(i).map_or("", String::as_str);
+    let is_separator = |i: usize| {
+        let text = char_at(i);
+        text.is_empty() || WORD_SEPARATORS.contains(text)
+    };
+    if is_separator(at) {
+        return Some(Selection {
+            anchor: CellPoint {
+                line: line.id,
+                column: at,
+            },
+            head: CellPoint {
+                line: line.id,
+                column: at + 1,
+            },
+        });
+    }
+    let mut start = at;
+    let mut end = at;
+    while start > 0 && !is_separator(start - 1) {
+        start -= 1;
+    }
+    while end + 1 < cols && !is_separator(end + 1) {
+        end += 1;
+    }
+    // A wide glyph's second cell is part of the word.
+    while end + 1 < cols && char_at(end + 1).is_empty() && end + 1 < line.cells.len() {
+        end += 1;
+    }
+    Some(Selection {
+        anchor: CellPoint {
+            line: line.id,
+            column: lead_cell(line, start),
+        },
+        head: CellPoint {
+            line: line.id,
+            column: end + 1,
+        },
+    })
+}
+
+/// Triple click (v1 `lineRange`): the whole logical line,
+/// across soft wraps.
+fn line_range(rows: &[SelRow], index: usize, cols: usize) -> Option<Selection> {
+    rows.get(index)?;
+    let mut first = index;
+    let mut last = index;
+    while first > 0 && rows[first].wrapped {
+        first -= 1;
+    }
+    while last + 1 < rows.len() && rows[last + 1].wrapped {
+        last += 1;
+    }
+    Some(Selection {
+        anchor: CellPoint {
+            line: rows[first].id,
+            column: 0,
+        },
+        head: CellPoint {
+            line: rows[last].id,
+            column: cols,
+        },
+    })
+}
+
 impl Session {
     fn new(info: Info) -> Self {
         let grid = Grid::new(info.cols, info.rows);
@@ -778,6 +971,10 @@ impl Session {
             pending_escape: String::new(),
             pending_reply: Vec::new(),
             focused: false,
+            selection: None,
+            selecting: false,
+            find_match: None,
+            pressed_button: None,
         }
     }
 
@@ -932,7 +1129,6 @@ impl Session {
     }
 
     /// Whether the alternate screen is up.
-    #[cfg(test)]
     pub fn alternate_screen(&self) -> bool {
         self.grid.alternate
     }
@@ -941,6 +1137,253 @@ impl Session {
     #[cfg(test)]
     pub fn synchronized_output(&self) -> bool {
         self.grid.synchronized
+    }
+
+    /// Rows selection/find/paint share, paint-row order:
+    /// history + screen (alternate: screen only), trailing
+    /// blank screen rows trimmed exactly as `paint_rows`;
+    /// seeded lines when no output ever landed.
+    fn sel_rows(&self) -> Vec<SelRow> {
+        let seeded = self.grid.history.is_empty()
+            && self.grid.buf().screen.iter().all(GridRow::is_blank)
+            && !self.lines.is_empty();
+        if seeded {
+            let mut rows: Vec<SelRow> = self
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| SelRow {
+                    id: (1_u64 << 62) | i as u64,
+                    cells: line.text.chars().map(|c| c.to_string()).collect(),
+                    wrapped: line.wrapped,
+                })
+                .collect();
+            if !self.partial.is_empty() {
+                let i = rows.len();
+                rows.push(SelRow {
+                    id: (1_u64 << 62) | i as u64,
+                    cells: self.partial.chars().map(|c| c.to_string()).collect(),
+                    wrapped: self.partial_wrapped,
+                });
+            }
+            return rows;
+        }
+        let mut rows: Vec<SelRow> = Vec::new();
+        if !self.grid.alternate {
+            rows.extend(self.grid.history.iter().map(sel_row));
+        }
+        let screen = &self.grid.buf().screen;
+        let mut last = screen.len();
+        while last > 0 {
+            let row = &screen[last - 1];
+            if !row.is_blank() || last - 1 == self.grid.y {
+                break;
+            }
+            last -= 1;
+        }
+        rows.extend(screen[..last].iter().map(sel_row));
+        rows
+    }
+
+    /// Grid columns (selection clamp).
+    pub fn cols(&self) -> usize {
+        self.grid.cols
+    }
+
+    /// Paint rows above the screen (history length;
+    /// alternate screen paints no history): a paint row
+    /// minus this is the screen row mouse reports name,
+    /// clamped at the top for history rows.
+    pub fn paint_screen_offset(&self) -> usize {
+        if self.grid.alternate {
+            0
+        } else {
+            self.grid.history.len()
+        }
+    }
+
+    /// Whether the program enabled mouse tracking, and
+    /// which protocol (9/1000/1002/1003; 0 = off).
+    pub fn mouse_tracking(&self) -> u16 {
+        self.grid.mouse_tracking
+    }
+
+    /// Selection resolved to paint-row indices; `None`
+    /// when either endpoint's row was evicted (v1
+    /// `selectionByIndex`).
+    fn indexed_selection(&self, rows: &[SelRow]) -> Option<Selection> {
+        let selection = self.selection?;
+        let at = |point: CellPoint| {
+            rows.iter()
+                .position(|row| row.id == point.line)
+                .map(|line| CellPoint {
+                    line: line as u64,
+                    column: point.column,
+                })
+        };
+        Some(Selection {
+            anchor: at(selection.anchor)?,
+            head: at(selection.head)?,
+        })
+    }
+
+    /// Selected column span `[from, to)` on one paint row
+    /// (v1 `selectionColumns`), for the highlight overlay.
+    pub fn selection_columns(&self, row: usize) -> Option<(usize, usize)> {
+        let rows = self.sel_rows();
+        selection_columns(self.indexed_selection(&rows), row, self.grid.cols)
+    }
+
+    /// The selected text (v1 `selectedText`): chosen cells
+    /// across rows in either drag direction, soft-wrapped
+    /// rows joined without a newline, trailing never-written
+    /// cells trimmed (typed spaces stay), a drag starting
+    /// inside a wide glyph keeping the whole character.
+    pub fn selected_text(&self) -> String {
+        let rows = self.sel_rows();
+        let Some(indexed) = self.indexed_selection(&rows) else {
+            return String::new();
+        };
+        let mut result = String::new();
+        let mut previous: Option<usize> = None;
+        for (index, row) in rows.iter().enumerate() {
+            let Some((from, to)) = selection_columns(Some(indexed), index, self.grid.cols) else {
+                continue;
+            };
+            if previous.is_some() && !row.wrapped {
+                result.push('\n');
+            }
+            result.push_str(&row_text(row, lead_cell(row, from), to));
+            previous = Some(index);
+        }
+        result
+    }
+
+    /// One pointer cell event (v1 `selectCell`): begin
+    /// starts a drag (double click = word, triple = whole
+    /// logical line across soft wraps, shift extends the
+    /// old selection's head), move extends while dragging,
+    /// end finishes. `row` is a paint-row index, already
+    /// clamped by the caller from drag travel.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn select_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        begin: bool,
+        end: bool,
+        clicks: u32,
+        shift: bool,
+    ) {
+        let rows = self.sel_rows();
+        let Some(line) = rows.get(row) else {
+            return;
+        };
+        let cols = self.grid.cols;
+        if begin {
+            if clicks >= 3 {
+                self.selecting = false;
+                self.selection = line_range(&rows, row, cols);
+                return;
+            }
+            if clicks == 2 {
+                self.selecting = false;
+                self.selection = word_range(&rows, row, column, cols);
+                return;
+            }
+            self.selecting = true;
+            let head = CellPoint {
+                line: line.id,
+                column,
+            };
+            self.selection = Some(match (shift, self.selection) {
+                (true, Some(previous)) => Selection {
+                    anchor: previous.anchor,
+                    head,
+                },
+                _ => Selection { anchor: head, head },
+            });
+        } else if self.selecting {
+            let head = CellPoint {
+                line: line.id,
+                column,
+            };
+            self.selection = self.selection.map(|previous| Selection {
+                anchor: previous.anchor,
+                head,
+            });
+        }
+        if end {
+            self.selecting = false;
+        }
+    }
+
+    /// Select every row (v1 `allRange`, ⌘A/Ctrl+Shift+A).
+    pub fn select_all(&mut self) {
+        let rows = self.sel_rows();
+        self.selection = match (rows.first(), rows.last()) {
+            (Some(first), Some(last)) => Some(Selection {
+                anchor: CellPoint {
+                    line: first.id,
+                    column: 0,
+                },
+                head: CellPoint {
+                    line: last.id,
+                    column: self.grid.cols,
+                },
+            }),
+            _ => None,
+        };
+    }
+
+    /// Drop the selection (typing into the shell, v1).
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selecting = false;
+    }
+
+    /// Scrollback find (v1 `find`): case-insensitive
+    /// substring over row text, wrapping; `from` is the
+    /// current match (`None` = fresh query, first hit from
+    /// the top going forward / from the end backwards).
+    /// Stores and returns the paint-row index matched.
+    pub fn find_in_scrollback(
+        &mut self,
+        query: &str,
+        dir: FindDir,
+        from: Option<usize>,
+    ) -> Option<usize> {
+        let backwards = dir == FindDir::Backward;
+        let rows = self.sel_rows();
+        let needle = query.to_lowercase();
+        if needle.is_empty() || rows.is_empty() {
+            self.find_match = None;
+            return None;
+        }
+        let len = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        let start: i64 = match from {
+            Some(at) => i64::try_from(at).unwrap_or(0),
+            None if backwards => 0,
+            None => -1,
+        };
+        for step in 1..=len {
+            let delta = if backwards { -step } else { step };
+            let index = usize::try_from((start + delta).rem_euclid(len)).unwrap_or(0);
+            let text: String = rows[index]
+                .cells
+                .iter()
+                .map(|cell| if cell.is_empty() { " " } else { cell.as_str() })
+                .collect();
+            if text.to_lowercase().contains(&needle) {
+                self.find_match = Some(index);
+                return Some(index);
+            }
+        }
+        self.find_match = None;
+        None
     }
 
     /// Mouse report bytes when tracking is on.
@@ -2040,19 +2483,35 @@ impl Grid {
         if !pressed && !motion && tracking == 9 {
             return None;
         }
-        let mut code = button;
-        if motion {
-            code += 32;
-        }
-        code += mods;
+        // v1 `terminalMouse`: X10 (9) reports presses only
+        // with no modifier bits; a legacy release is code 3
+        // whatever button lifted; motion adds 32.
+        let modifier = if tracking == 9 { 0 } else { mods };
+        let base = if !pressed && !motion && !self.mouse_sgr {
+            3
+        } else {
+            button
+        };
+        let code = base + if motion { 32 } else { 0 } + modifier;
         let x = col + 1;
         let y = row + 1;
         if self.mouse_sgr {
             let end = if pressed || motion { 'M' } else { 'm' };
             Some(format!("\u{1b}[<{code};{x};{y}{end}").into_bytes())
         } else {
-            let cap = |v: usize| u8::try_from((v + 32).min(255)).unwrap_or(255);
-            Some(vec![0x1b, b'[', b'M', code + 32, cap(x), cap(y)])
+            // The default encoding cannot address cells past
+            // 223; xterm.js sends nothing then (v1).
+            if code > 223 || x > 223 || y > 223 {
+                return None;
+            }
+            Some(vec![
+                0x1b,
+                b'[',
+                b'M',
+                code + 32,
+                u8::try_from(x + 32).unwrap_or(255),
+                u8::try_from(y + 32).unwrap_or(255),
+            ])
         }
     }
 
@@ -2709,6 +3168,12 @@ pub struct Terminals {
     /// Screen holds keyboard focus (view-told); focus
     /// reporting answers against it.
     focused: bool,
+    /// Wheel remainder toward the next reported notch
+    /// (v1 `wheelDelta`).
+    wheel_delta: f32,
+    /// Alternate-screen wheel remainder toward the next
+    /// arrow key (v1 `arrowDelta`).
+    arrow_delta: f32,
 }
 
 impl Terminals {
@@ -2741,6 +3206,10 @@ impl Terminals {
             pending_escape: String::new(),
             pending_reply: Vec::new(),
             focused: false,
+            selection: None,
+            selecting: false,
+            find_match: None,
+            pressed_button: None,
         }];
         self.active = Some(String::new());
     }
@@ -2886,13 +3355,11 @@ impl Terminals {
 
     /// One pointer event against the active session,
     /// encoded when the program enabled mouse tracking
-    /// (v1 `mouse.ts`). The pane has no pointer-coordinate
-    /// handler API yet, so click wiring is owed; encoding
-    /// and mode tracking are live here.
-    #[expect(
-        dead_code,
-        reason = "mouse click wiring owed: no pointer coordinates in pane handlers yet"
-    )]
+    /// (v1 `terminalMouse`); the pane's drag/hover/wheel
+    /// handlers feed it cell coordinates (round10). Shift
+    /// and ⌘ never reach here: shift selects text instead
+    /// (v1 override), ⌘ is the app's. `mods` carries the
+    /// xterm modifier bits (Alt 8, Ctrl 16).
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "v1-shaped flag parameter; an enum would only rename it"
@@ -2913,6 +3380,117 @@ impl Terminals {
             return false;
         };
         self.send_raw(&bytes)
+    }
+
+    /// Wheel over the screen (v1 `reportMouse` wheel leg):
+    /// alternate screen without tracking turns the wheel
+    /// into cursor keys (three lines a notch, trackpad
+    /// bursts softened, cap 20); tracking reports wheel
+    /// buttons 64/65, one report per accumulated notch
+    /// (precise deltas by row height, line deltas by the
+    /// bridge's 20px line, cap 20). True when consumed;
+    /// false lets the pane scroll its scrollback. `dy` is
+    /// Rune's content delta (positive = content moves
+    /// down = wheel up toward older output); v1's DOM
+    /// deltaY is the opposite sign, flipped here once.
+    pub fn send_wheel(&mut self, wheel: Wheel) -> bool {
+        let Wheel {
+            col,
+            row,
+            dy,
+            precise,
+            shift,
+            mods,
+        } = wheel;
+        let Some((alternate, tracking, application_cursor)) =
+            self.active_session().map(|session| {
+                (
+                    session.alternate_screen(),
+                    session.mouse_tracking(),
+                    session.application_cursor,
+                )
+            })
+        else {
+            return false;
+        };
+        let delta_y = -dy;
+        if delta_y == 0.0 || shift {
+            return false;
+        }
+        if alternate && tracking == 0 {
+            // v1: pixels = precise ? deltaY : deltaY * 20;
+            // amount = pixels / ROW (21.5), softened under
+            // 50px; whole arrows sent, remainder kept.
+            let pixels = if precise { delta_y } else { delta_y * 20.0 };
+            let mut amount = pixels / 21.5;
+            if pixels.abs() < 50.0 {
+                amount *= 0.3;
+            }
+            self.arrow_delta += amount;
+            #[expect(clippy::cast_possible_truncation, reason = "notch count, capped next")]
+            let count = (self.arrow_delta.abs().floor() as i32).min(20);
+            self.arrow_delta %= 1.0;
+            if count > 0 {
+                let prefix: &[u8] = if application_cursor {
+                    b"\x1bO"
+                } else {
+                    b"\x1b["
+                };
+                let arrow = if pixels > 0.0 { b'B' } else { b'A' };
+                let mut bytes = Vec::new();
+                for _ in 0..count {
+                    bytes.extend_from_slice(prefix);
+                    bytes.push(arrow);
+                }
+                self.send_raw(&bytes);
+            }
+            return true;
+        }
+        if tracking == 0 {
+            return false;
+        }
+        let button = if delta_y > 0.0 { 64 } else { 65 };
+        self.wheel_delta += delta_y / if precise { 21.5 } else { 20.0 };
+        #[expect(clippy::cast_possible_truncation, reason = "notch count, capped next")]
+        let count = (self.wheel_delta.abs().floor() as i32).min(20);
+        self.wheel_delta -=
+            self.wheel_delta.signum() * f32::from(i16::try_from(count).unwrap_or(0));
+        if count > 0
+            && let Some(bytes) = self
+                .active_session()
+                .and_then(|s| s.mouse_report(button, col, row, true, false, mods))
+        {
+            let repeated = bytes.repeat(usize::try_from(count).unwrap_or(0));
+            self.send_raw(&repeated);
+        }
+        true
+    }
+
+    /// Active session's selected text, for copy (v1
+    /// `copy`: empty selection copies nothing).
+    pub fn selected_text(&self) -> String {
+        self.active_session()
+            .map_or_else(String::new, Session::selected_text)
+    }
+
+    /// Select all rows of the active session.
+    pub fn select_all(&mut self) {
+        if let Some(session) = self.active_session_mut() {
+            session.select_all();
+        }
+    }
+
+    /// Drop the active session's selection.
+    pub fn clear_selection(&mut self) {
+        if let Some(session) = self.active_session_mut() {
+            session.clear_selection();
+        }
+    }
+
+    /// The active session, mutably.
+    pub fn active_session_mut(&mut self) -> Option<&mut Session> {
+        let active = self.active.clone()?;
+        self.sessions.iter_mut().find(|s| s.info.id == active)
     }
 
     /// Screen focus changed (v1 onFocus/onBlur): when the
@@ -4505,5 +5083,181 @@ mod tests {
         term.outbox.clear();
         out(&mut term, b"\x1b]4;1;rgb:ff/00/00\x07\x1b]4;1;?\x07");
         assert_eq!(sent(&term), b"\x1b]4;1;rgb:ff/00/00\x07");
+    }
+
+    #[test]
+    fn selection_copy_find_and_mouse_wiring() {
+        let mut term = Terminals::default();
+        term.apply(In::Listed(Ok(vec![info("term-1")])));
+        term.outbox.clear();
+        let out = |term: &mut Terminals, bytes: &[u8]| {
+            term.apply(In::Output {
+                terminal_id: "term-1".into(),
+                bytes: bytes.to_vec(),
+            });
+        };
+        let sent = |term: &Terminals| -> Vec<u8> {
+            term.outbox
+                .iter()
+                .filter_map(|queued| match queued {
+                    Out::Input { bytes, .. } => Some(bytes.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+        // v1 selection.test.ts: chosen cells across rows,
+        // either drag direction.
+        out(&mut term, b"first line\r\nsecond line");
+        let session = term.active_session_mut().unwrap();
+        session.select_cell(0, 6, true, false, 1, false);
+        session.select_cell(1, 6, false, true, 1, false);
+        assert_eq!(session.selected_text(), "line\nsecond");
+        session.select_cell(1, 6, true, false, 1, false);
+        session.select_cell(0, 6, false, true, 1, false);
+        assert_eq!(session.selected_text(), "line\nsecond");
+        assert_eq!(session.selection_columns(0), Some((6, 69)));
+        assert_eq!(session.selection_columns(1), Some((0, 6)));
+        // Double click = word, triple = logical line,
+        // select-all spans every row, typing clears.
+        session.select_cell(0, 2, true, false, 2, false);
+        assert_eq!(session.selected_text(), "first");
+        session.select_cell(1, 2, true, false, 3, false);
+        assert_eq!(session.selected_text(), "second line");
+        session.select_all();
+        assert_eq!(session.selected_text(), "first line\nsecond line");
+        session.clear_selection();
+        assert_eq!(session.selected_text(), "");
+        // Wide glyph: selection from its trailing cell
+        // keeps the whole character (v1 test).
+        out(&mut term, b"\r\nab\xe7\x95\x8ccd");
+        let session = term.active_session_mut().unwrap();
+        session.select_cell(2, 3, true, false, 1, false);
+        session.select_cell(2, 5, false, true, 1, false);
+        assert_eq!(session.selected_text(), "\u{754c}c");
+        // Find: fresh from top, step wraps, backwards
+        // wraps the other way, empty/no-hit clear.
+        let session = term.active_session_mut().unwrap();
+        assert_eq!(
+            session.find_in_scrollback("LINE", FindDir::Forward, None),
+            Some(0)
+        );
+        assert_eq!(
+            session.find_in_scrollback("line", FindDir::Forward, Some(0)),
+            Some(1)
+        );
+        assert_eq!(
+            session.find_in_scrollback("line", FindDir::Forward, Some(1)),
+            Some(0)
+        );
+        assert_eq!(
+            session.find_in_scrollback("line", FindDir::Backward, None),
+            Some(1)
+        );
+        assert_eq!(
+            session.find_in_scrollback("nope", FindDir::Forward, None),
+            None
+        );
+        assert_eq!(session.find_match, None);
+        assert_eq!(session.find_in_scrollback("", FindDir::Forward, None), None);
+        // Mouse: legacy release is code 3, cells past 223
+        // report nothing, X10 presses only, no modifiers.
+        out(&mut term, b"\x1b[?1000h");
+        let session = term.active_session().unwrap();
+        assert_eq!(session.mouse_tracking(), 1000);
+        assert_eq!(
+            session.mouse_report(2, 4, 2, false, false, 0),
+            Some(vec![0x1b, b'[', b'M', 35, 37, 35])
+        );
+        assert_eq!(session.mouse_report(0, 300, 2, true, false, 0), None);
+        out(&mut term, b"\x1b[?1000l\x1b[?9h");
+        let session = term.active_session().unwrap();
+        assert_eq!(
+            session.mouse_report(0, 0, 0, true, false, 24),
+            Some(vec![0x1b, b'[', b'M', 32, 33, 33]),
+            "X10 drops modifier bits"
+        );
+        assert_eq!(session.mouse_report(0, 0, 0, false, false, 0), None);
+        // send_mouse queues through the ordered stream.
+        out(&mut term, b"\x1b[?9l\x1b[?1002h\x1b[?1006h");
+        term.outbox.clear();
+        assert!(term.send_mouse(0, 4, 2, true, false, 0));
+        assert!(term.send_mouse(0, 5, 2, true, true, 8));
+        assert!(term.send_mouse(0, 5, 2, false, false, 0));
+        assert_eq!(sent(&term), b"\x1b[<0;5;3M\x1b[<40;6;3M\x1b[<0;6;3m");
+        // Wheel under tracking: one report per notch,
+        // remainder kept; shift declines (scrollback).
+        term.outbox.clear();
+        assert!(term.send_wheel(Wheel {
+            col: 4,
+            row: 2,
+            dy: -20.0,
+            precise: false,
+            shift: false,
+            mods: 0
+        }));
+        assert_eq!(sent(&term), b"\x1b[<64;5;3M");
+        term.outbox.clear();
+        assert!(term.send_wheel(Wheel {
+            col: 4,
+            row: 2,
+            dy: 10.0,
+            precise: false,
+            shift: false,
+            mods: 0
+        }));
+        assert!(sent(&term).is_empty(), "half notch held");
+        assert!(term.send_wheel(Wheel {
+            col: 4,
+            row: 2,
+            dy: 10.0,
+            precise: false,
+            shift: false,
+            mods: 0
+        }));
+        assert_eq!(sent(&term), b"\x1b[<65;5;3M");
+        assert!(!term.send_wheel(Wheel {
+            col: 4,
+            row: 2,
+            dy: -20.0,
+            precise: false,
+            shift: true,
+            mods: 0
+        }));
+        // Alternate screen without tracking: wheel becomes
+        // cursor keys; shift scrolls instead.
+        out(&mut term, b"\x1b[?1002l\x1b[?1049h");
+        term.outbox.clear();
+        assert!(term.send_wheel(Wheel {
+            col: 0,
+            row: 0,
+            dy: -60.0,
+            precise: true,
+            shift: false,
+            mods: 0
+        }));
+        assert_eq!(sent(&term), b"\x1b[B\x1b[B");
+        term.outbox.clear();
+        assert!(!term.send_wheel(Wheel {
+            col: 0,
+            row: 0,
+            dy: -60.0,
+            precise: true,
+            shift: true,
+            mods: 0
+        }));
+        assert!(sent(&term).is_empty());
+        out(&mut term, b"\x1b[?1049l");
+        assert!(
+            !term.send_wheel(Wheel {
+                col: 0,
+                row: 0,
+                dy: -60.0,
+                precise: true,
+                shift: false,
+                mods: 0
+            }),
+            "normal screen, no tracking: scrollback scrolls"
+        );
     }
 }

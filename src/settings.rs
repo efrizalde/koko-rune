@@ -310,6 +310,11 @@ const TABS: &[Tab] = &[
     },
 ];
 
+/// Index of the Accounts tab in `TABS` (v1 order); the
+/// usage sign-in action lands here (v1 `openSettingsTab
+/// ('accounts')` fallback when no account sheet runs).
+pub const ACCOUNTS_TAB: usize = 5;
+
 /// Index of the Machines tab in `TABS` (v1 order); the
 /// machines surface is this settings pane, not a page.
 pub const MACHINES_TAB: usize = 12;

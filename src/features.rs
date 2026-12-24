@@ -652,8 +652,9 @@ pub fn since_rfc3339(now_unix: i64, days: i64) -> String {
 // providerUsage.ts`. Pooled + redeem dialogs landed
 // round8 (docs/usage-dialogs-r8.md); pricing/quota
 // dialogs, tracked providers and the cross-account
-// forecast landed round9 (docs/usage-r9.md). Owed:
-// fill/tab persistence, sign-in action, provider marks.
+// forecast landed round9 (docs/usage-r9.md); fill/tab
+// persistence + sign-in action landed round10
+// (docs/owed-term-signin-r10.md). Owed: provider marks.
 
 /// One plan window (v1 `ProviderUsage.limits[]`).
 #[derive(Debug, Clone, PartialEq)]
@@ -2115,6 +2116,90 @@ pub fn limit_fill_percent(used: f64, fill: LimitFill) -> f64 {
     }
 }
 
+impl LimitFill {
+    /// Stored spelling (v1 `usage.fill-mode` value).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Remaining => "remaining",
+            Self::Used => "used",
+        }
+    }
+
+    /// Tolerant read (v1 `normalizeLimitFillMode`): only
+    /// "used" switches; anything else is the desktop
+    /// default, remaining.
+    pub fn parse(value: Option<&str>) -> Self {
+        if value == Some("used") {
+            Self::Used
+        } else {
+            Self::Remaining
+        }
+    }
+}
+
+/// Device-local usage preferences (v1 shell persist keys
+/// `usage.fill-mode` + `usage.tab`): limit-bar fill
+/// direction and the Usage/Limits tab, remembered across
+/// restarts. Stored beside `notify-prefs.json` as
+/// `usage-prefs.json`; seeded scenes never load it, so
+/// snaps keep the defaults (remaining, Usage tab).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UsagePrefs {
+    /// Limit bars fill by remaining/used.
+    pub fill: LimitFill,
+    /// Limits tab was the last one open.
+    pub limits_tab: bool,
+}
+
+impl UsagePrefs {
+    /// Tolerant parse: unrecognised values take defaults
+    /// (v1 readers).
+    pub fn parse(value: &Value) -> Self {
+        Self {
+            fill: LimitFill::parse(value.get("fill-mode").and_then(Value::as_str)),
+            limits_tab: value.get("tab").and_then(Value::as_str) == Some("limits"),
+        }
+    }
+
+    /// The stored JSON document, v1 key spellings.
+    pub fn to_json(self) -> Value {
+        json!({
+            "fill-mode": self.fill.as_str(),
+            "tab": if self.limits_tab { "limits" } else { "usage" },
+        })
+    }
+
+    fn path() -> Option<std::path::PathBuf> {
+        crate::bundle::data_dir()
+            .parent()
+            .map(|root| root.join("usage-prefs.json"))
+    }
+
+    /// Loads the stored prefs; missing/unreadable is the
+    /// defaults, never an error surface (v1 persist load).
+    pub fn load() -> Self {
+        let Some(path) = Self::path() else {
+            return Self::default();
+        };
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .map_or_else(Self::default, |value| Self::parse(&value))
+    }
+
+    /// Persists; failure is returned so the caller can
+    /// name it instead of pretending the choice stuck
+    /// (v1 `savePreference` swallows; ours names it in
+    /// the notice pill, the choice still holds this run).
+    pub fn save(self) -> Result<(), String> {
+        let path = Self::path().ok_or_else(|| "no app data directory".to_owned())?;
+        if let Some(root) = path.parent() {
+            std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, self.to_json().to_string()).map_err(|e| e.to_string())
+    }
+}
+
 /// Tone near a limit (v1 limitTone): warning at 75% used,
 /// critical at 90%.
 pub fn limit_tone(used: f64) -> &'static str {
@@ -2305,6 +2390,17 @@ pub fn stale_caption(entry: &ProviderLimits, now_unix: i64) -> Option<String> {
         Some(ago) => format!("Last updated {ago}. {reason}"),
         None => reason,
     })
+}
+
+/// The fix a signed-out card offers (v1 `staleFix`):
+/// `sign_in` with the provider (and instance, when the
+/// card is a named account). `None` for every other
+/// stale reason — only signed-out has a sign-in to redo.
+pub fn stale_fix(entry: &ProviderLimits) -> Option<(String, Option<String>)> {
+    if entry.stale.as_deref() != Some("signed_out") {
+        return None;
+    }
+    Some((entry.provider.clone(), entry.instance.clone()))
 }
 
 // ---------------------------------------------------------------- queued follow-ups
@@ -3272,8 +3368,13 @@ pub struct Features {
     pub limits_error: Option<String>,
     /// Limits fetch requested for this tab entry.
     pub limits_requested: bool,
-    /// Bar fill direction (default remaining, v1).
+    /// Bar fill direction (default remaining, v1;
+    /// persisted device-locally once loaded live).
     pub limits_fill: LimitFill,
+    /// Usage prefs were loaded from disk (live only):
+    /// only then do fill/tab changes persist back, so
+    /// seeded scenes never write the file.
+    pub usage_prefs_loaded: bool,
     /// Open usage dialog, when one is up.
     pub usage_dialog: Option<UsageDialog>,
     /// Pricing dialog fields: model, input, output,
@@ -3361,6 +3462,7 @@ impl Default for Features {
             limits_error: None,
             limits_requested: false,
             limits_fill: LimitFill::Remaining,
+            usage_prefs_loaded: false,
             usage_dialog: None,
             pricing_edits: vec![TextEdit::default(); 7],
             quota_edits: vec![TextEdit::default(); 3],
@@ -3427,6 +3529,30 @@ impl Features {
             thread_id: thread_id.to_owned(),
             question,
         });
+    }
+
+    /// Adopts stored usage prefs at live startup (v1
+    /// module-level `load` in fillMode.ts/UsagePage.tsx):
+    /// fill direction + last tab, and persistence arms.
+    pub fn load_usage_prefs(&mut self) {
+        let prefs = UsagePrefs::load();
+        self.limits_fill = prefs.fill;
+        self.limits_tab = prefs.limits_tab;
+        self.usage_prefs_loaded = true;
+    }
+
+    /// Persists fill + tab after either changes (v1
+    /// `setLimitFillMode` / `changeTab` save). No-op
+    /// before the live load; failure returned to name.
+    pub fn save_usage_prefs(&self) -> Result<(), String> {
+        if !self.usage_prefs_loaded {
+            return Ok(());
+        }
+        UsagePrefs {
+            fill: self.limits_fill,
+            limits_tab: self.limits_tab,
+        }
+        .save()
     }
 
     /// Limits call carrying the untracked fold.
@@ -4116,6 +4242,61 @@ mod tests {
         assert_eq!(prefs.quiet.start, 23);
         assert_eq!(prefs.quiet.end, 7, "out-of-range hour falls back");
         assert_eq!(NotifyPrefs::parse(&prefs.to_json()), prefs);
+    }
+
+    #[test]
+    fn usage_prefs_round_trip_and_stale_fix() {
+        // Defaults: remaining + Usage tab (v1 desktop).
+        assert_eq!(UsagePrefs::parse(&json!({})), UsagePrefs::default());
+        assert_eq!(
+            UsagePrefs::parse(&json!({"fill-mode": "used", "tab": "limits"})),
+            UsagePrefs {
+                fill: LimitFill::Used,
+                limits_tab: true
+            }
+        );
+        // Junk falls back, never errors (v1 readers).
+        assert_eq!(
+            UsagePrefs::parse(&json!({"fill-mode": "sideways", "tab": 3})),
+            UsagePrefs::default()
+        );
+        let prefs = UsagePrefs {
+            fill: LimitFill::Used,
+            limits_tab: true,
+        };
+        assert_eq!(UsagePrefs::parse(&prefs.to_json()), prefs);
+        assert_eq!(prefs.to_json()["fill-mode"], "used");
+        assert_eq!(prefs.to_json()["tab"], "limits");
+        // Persistence arms only after the live load.
+        let features = Features {
+            limits_fill: LimitFill::Used,
+            ..Features::default()
+        };
+        assert!(features.save_usage_prefs().is_ok());
+        assert!(!features.usage_prefs_loaded);
+        // staleFix: only signed_out, provider + instance.
+        let mut entry = ProviderLimits {
+            provider: "claude-code".into(),
+            limits: Vec::new(),
+            updated_at: None,
+            plan: None,
+            stale: Some("signed_out".into()),
+            source: None,
+            retry_at: None,
+            instance: Some("work".into()),
+            account_key: None,
+            machine_name: None,
+            pooled_from: Vec::new(),
+            reset_credits: None,
+        };
+        assert_eq!(
+            stale_fix(&entry),
+            Some(("claude-code".to_owned(), Some("work".to_owned())))
+        );
+        entry.stale = Some("throttled".into());
+        assert_eq!(stale_fix(&entry), None);
+        entry.stale = None;
+        assert_eq!(stale_fix(&entry), None);
     }
 
     #[test]

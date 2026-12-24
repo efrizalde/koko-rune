@@ -59,15 +59,12 @@ limitFill}.ts`. Nothing cloned; shapes in
 
 ## Owed, honestly
 
-- Tracked-providers menu (`usage.untracked_providers`
-  settings write + exclusion fold), cross-account
-  forecast section, pricing/quota-source dialogs
-  (Manage button omitted, never dead; pooled + redeem
-  dialogs landed round8, docs/usage-dialogs-r8.md),
-  sign-in action on signed-out cards (caption
-  paints), fill-mode + tab persistence across restarts
-  (session state; v1 local prefs), provider marks on
-  group/card headers, entry motion on bars.
+- Tracked-providers menu, forecast, pricing/quota
+  dialogs landed round9 (docs/usage-r9.md); sign-in
+  action + fill-mode/tab persistence round10
+  (docs/owed-term-signin-r10.md). Still owed: provider
+  marks on group/card headers, entry motion on bars,
+  the account login sheet behind Sign in.
 - No v1 reference PNG for the Limits tab, so no Δ8 is
   claimed; judged by eye against the recorded v1
   layout. Seeded scenes unchanged.

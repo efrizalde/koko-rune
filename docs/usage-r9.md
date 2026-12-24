@@ -77,12 +77,13 @@ that pin (`UsagePage.tsx`, `PooledDialogs.tsx`,
   plain runs, unchanged by construction.
 - `lines`/`partial` remain a synced legacy view for the
   existing tests/marks.
-- Owed honestly: selection/copy/find surfaces, mouse
-  click wiring (pane handlers carry no pointer
-  coordinates; encoding + `send_mouse` live, unwired),
-  synchronized-output frame hold (mode tracked only),
-  blink/overline paint, pane resize on window resize,
-  dialog body scroll for very long price/source lists.
+- Selection/copy/find + mouse click/wheel wiring
+  landed round10 (docs/owed-term-signin-r10.md; the
+  pane handlers do carry pointer coordinates in this
+  Rune pin). Owed honestly: synchronized-output frame
+  hold (mode tracked only), blink/overline paint, pane
+  resize on window resize, dialog body scroll for very
+  long price/source lists.
 
 ## Verification
 

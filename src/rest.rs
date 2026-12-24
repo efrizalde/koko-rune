@@ -94,8 +94,8 @@
 //! ↑↓/Enter/Ctrl+Tab, Escape closes (F2 rename still owed).
 //! The focused terminal screen previews its own keys after
 //! the root (v1 `onKeyDown`): terminal commands claimed
-//! first (history/paste real; copy/find/latest/explain/fix/
-//! select-all claimed, no selection surface yet), raw key
+//! first (history/paste/copy/find/latest/select-all real
+//! round10; explain/fix claimed), raw key
 //! bytes to the shell via `terminal::send_key`, root
 //! palette chords yielding while it holds focus. The
 //! history panel is v1's palette: search (120 ms debounce),
@@ -652,6 +652,11 @@ pub struct Rest {
     pub term_history_query: TextEdit,
     seen_term_history_query: String,
     term_history_query_at: f64,
+    /// Scrollback find bar open (v1 `search !== null`).
+    pub term_find_open: bool,
+    /// Find bar field (v1 `search` text).
+    pub term_find_query: TextEdit,
+    seen_term_find_query: String,
     pub tasks: Vec<Task>,
     /// Scene rows (`seed_scene`): mutate locally, never dial.
     pub tasks_seeded: bool,
@@ -777,6 +782,9 @@ impl Default for Rest {
             term_history_query: TextEdit::default(),
             seen_term_history_query: String::new(),
             term_history_query_at: 0.0,
+            term_find_open: false,
+            term_find_query: TextEdit::default(),
+            seen_term_find_query: String::new(),
             tasks: Vec::new(),
             tasks_seeded: false,
             task_loaded: false,
@@ -991,7 +999,21 @@ impl Rest {
                 history_asked = true;
             }
         }
-        self.pending.len() != before || history_asked
+        // Terminal scrollback find: v1 re-searches on every
+        // keystroke from the top (`find(v, false, -1)`).
+        // Tick has no Tx, so the match highlight + Line
+        // label move here; scrolling to it rides Enter /
+        // prev / next, which do (deviation, doc'd).
+        let mut find_changed = false;
+        if self.term_find_open && self.term_find_query.text != self.seen_term_find_query {
+            self.seen_term_find_query = self.term_find_query.text.clone();
+            let query = self.seen_term_find_query.clone();
+            if let Some(session) = self.term.active_session_mut() {
+                session.find_in_scrollback(&query, crate::terminal::FindDir::Forward, None);
+            }
+            find_changed = true;
+        }
+        self.pending.len() != before || history_asked || find_changed
     }
 
     /// Queue the current find criteria unless that exact
@@ -5497,16 +5519,199 @@ fn term_history_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     }
 }
 
+/// Open the scrollback find bar (v1 `setSearch('')`):
+/// query reset, field focused, no match yet.
+fn open_term_find(s: &mut State, tx: &mut rune::Tx) {
+    s.rest.term_find_open = true;
+    s.rest.term_find_query = TextEdit::default();
+    s.rest.seen_term_find_query.clear();
+    if let Some(session) = s.rest.term.active_session_mut() {
+        session.find_match = None;
+    }
+    tx.focus("terminal-search", false);
+}
+
+/// Close the find bar; focus returns to the screen (v1
+/// Escape/Close).
+fn close_term_find(s: &mut State, tx: &mut rune::Tx) {
+    s.rest.term_find_open = false;
+    tx.focus("terminal-screen", false);
+}
+
+/// Step the find match (v1 `find(search, backwards)`) and
+/// scroll it into view.
+fn step_term_find(s: &mut State, dir: crate::terminal::FindDir, tx: &mut rune::Tx) {
+    let query = s.rest.term_find_query.text.clone();
+    s.rest.seen_term_find_query = query.clone();
+    let found = s.rest.term.active_session_mut().and_then(|session| {
+        let from = session.find_match;
+        session.find_in_scrollback(&query, dir, from)
+    });
+    if let Some(index) = found {
+        tx.scroll_into_view_in("terminal-scroll", format!("terminal-line-{index}"));
+    }
+}
+
+/// Copy the selection (v1 `copy`): empty copies nothing;
+/// the write is Rune `Tx::copy_then`, failure named in
+/// the notice pill, success silent like v1.
+fn copy_term_selection(s: &mut State, tx: &mut rune::Tx) {
+    let text = s.rest.term.selected_text();
+    if text.is_empty() {
+        return;
+    }
+    tx.copy_then(text, |s: &mut State, result, _| {
+        if let Err(err) = result {
+            s.rest.notice = Some(format!("Copy failed: {err}"));
+        }
+    });
+}
+
+/// Scroll to the latest output (v1 `latest`: follow).
+fn term_latest(s: &mut State, tx: &mut rune::Tx) {
+    if let Some(session) = s.rest.term.active_session() {
+        let rows = session.paint_rows().len();
+        if rows > 0 {
+            tx.scroll_into_view_in("terminal-scroll", format!("terminal-line-{}", rows - 1));
+        }
+    }
+}
+
+/// xterm modifier bits for a mouse report (v1
+/// `terminalMouse`: Alt 8, Ctrl 16; shift/cmd suppress
+/// reporting entirely, handled by callers).
+fn mouse_mods(mods: rune::Mods) -> u8 {
+    (if mods.alt { 8 } else { 0 }) + (if mods.ctrl { 16 } else { 0 })
+}
+
+/// One drag event on a terminal row (v1 TerminalLine
+/// onMouseDown/Move/Up + `reportMouse`/`selectCell`):
+/// tracking programs hear down/move/up at the cell
+/// (shift overrides to selection, v1); otherwise the
+/// primary button drags a selection (double = word,
+/// triple = line, shift-click extends). Row travel comes
+/// from the drag's local y over the 21px row pitch, so a
+/// drag captured by one row reaches the others. Cell is
+/// 7.2px (pane mono math); selection columns round like
+/// v1 `column`, mouse columns floor like `mouseColumn`.
+fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune::Tx) {
+    tx.focus("terminal-screen", false);
+    let button = match tx.button() {
+        rune::PointerButton::Primary => 0_u8,
+        rune::PointerButton::Middle => 1,
+        rune::PointerButton::Secondary => 2,
+        _ => return,
+    };
+    let mods = tx.mods();
+    let (cols, rows_len, tracking, offset) = match s.rest.term.active_session() {
+        Some(session) => (
+            session.cols(),
+            session.paint_rows().len(),
+            session.mouse_tracking(),
+            session.paint_screen_offset(),
+        ),
+        None => return,
+    };
+    if rows_len == 0 || cols == 0 {
+        return;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "pointer cell clamped to grid columns"
+    )]
+    let mouse_col =
+        usize::try_from(((drag.x / 7.2).floor() as i32).clamp(0, cols as i32 - 1)).unwrap_or(0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "pointer cell clamped to grid columns"
+    )]
+    let sel_col =
+        usize::try_from(((drag.x / 7.2).round() as i32).clamp(0, cols as i32)).unwrap_or(0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "pointer row clamped to paint rows"
+    )]
+    let target_row = usize::try_from(
+        (row as i32 + (drag.y / 21.0).floor() as i32).clamp(0, rows_len as i32 - 1),
+    )
+    .unwrap_or(0);
+    // Screen row for reports: paint rows are history +
+    // screen; v1 reports the screen row. History rows
+    // above the screen clamp to its top (the pane paints
+    // scrollback the program cannot address).
+    let screen_row = target_row
+        .saturating_sub(offset)
+        .min(usize::from(crate::terminal::ROWS) - 1);
+    let report = tracking != 0 && !mods.shift && !mods.logo;
+    match drag.phase {
+        rune::Phase::Down => {
+            if let Some(session) = s.rest.term.active_session_mut() {
+                session.pressed_button = Some(button);
+            }
+            if report {
+                s.rest.term.send_mouse(
+                    button,
+                    mouse_col,
+                    screen_row,
+                    true,
+                    false,
+                    mouse_mods(mods),
+                );
+            } else if button == 0 {
+                let col = if drag.clicks > 1 { mouse_col } else { sel_col };
+                if let Some(session) = s.rest.term.active_session_mut() {
+                    session.select_cell(target_row, col, true, false, drag.clicks, mods.shift);
+                }
+            }
+        }
+        rune::Phase::Move => {
+            if report {
+                s.rest
+                    .term
+                    .send_mouse(button, mouse_col, screen_row, true, true, mouse_mods(mods));
+            } else if button == 0
+                && let Some(session) = s.rest.term.active_session_mut()
+            {
+                session.select_cell(target_row, sel_col, false, false, 1, false);
+            }
+        }
+        rune::Phase::Up => {
+            if let Some(session) = s.rest.term.active_session_mut() {
+                session.pressed_button = None;
+            }
+            if drag.cancelled() {
+                if let Some(session) = s.rest.term.active_session_mut() {
+                    session.select_cell(target_row, sel_col, false, true, 1, false);
+                }
+                return;
+            }
+            if report {
+                s.rest.term.send_mouse(
+                    button,
+                    mouse_col,
+                    screen_row,
+                    false,
+                    false,
+                    mouse_mods(mods),
+                );
+            } else if button == 0
+                && let Some(session) = s.rest.term.active_session_mut()
+            {
+                session.select_cell(target_row, sel_col, false, true, 1, false);
+            }
+        }
+    }
+}
+
 /// One key press on the focused terminal screen (v1
 /// `onKeyDown`): terminal commands claimed first, then
 /// the raw key bytes through `terminal::send_key` — Ctrl-C/
 /// D/Z, arrows, Tab, DECCKM and friends reach the daemon
 /// from the pane. ⌘/Super never reaches the shell.
 /// Shift+PageUp/Down stay unconsumed (v1 viewport scroll;
-/// Rune scrolls the screen). Copy/find/latest/explain/fix/
-/// select-all are claimed but have no surface yet
-/// (selection + scrollback find wait on the VT emulator,
-/// docs/terminal-r5.md); history and paste are real.
+/// Rune scrolls the screen). Copy/find/latest/select-all
+/// and history/paste are real (round10); explain/fix are
+/// claimed with no staging surface yet.
 fn terminal_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     if s.rest.palette_open || s.rest.dialog.is_some() || s.rest.find_open {
         return false;
@@ -5530,7 +5735,11 @@ fn terminal_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                     s.rest.term.send_raw(&bytes);
                 });
             }
-            _ => {}
+            TermCommand::Copy => copy_term_selection(s, tx),
+            TermCommand::Find => open_term_find(s, tx),
+            TermCommand::SelectAll => s.rest.term.select_all(),
+            TermCommand::Latest => term_latest(s, tx),
+            TermCommand::Explain | TermCommand::Fix => {}
         }
         return true;
     }
@@ -5550,6 +5759,9 @@ fn terminal_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         return true;
     }
     if s.rest.term.send_key(ev) {
+        // v1: a key that reaches the shell drops the
+        // selection and follows the output.
+        s.rest.term.clear_selection();
         return true;
     }
     // A dead session still owns its shell keys (v1 writes
@@ -5782,6 +5994,102 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 s.rest.term.focus_out();
             }
         })
+        // Wheel (v1 onScroll over the whole surface):
+        // tracking reports it, alternate screen turns it
+        // into cursor keys, otherwise the scrollback
+        // scrolls (declined). Padding clamps to the edge
+        // cell (v1 `terminalWheelCell`); text starts at
+        // pl 25 / pt 15, cell 7.2, row 21.
+        .on_wheel(|s: &mut State, e: rune::WheelEvent, _tx: &mut rune::Tx| {
+            if e.mods.logo {
+                return false;
+            }
+            let (cols, rows_len, offset) = match s.rest.term.active_session() {
+                Some(session) => (
+                    session.cols(),
+                    session.paint_rows().len(),
+                    session.paint_screen_offset(),
+                ),
+                None => return false,
+            };
+            if cols == 0 || rows_len == 0 {
+                return false;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "pointer cell clamped to grid columns"
+            )]
+            let col =
+                usize::try_from((((e.x - 25.0) / 7.2).floor() as i32).clamp(0, cols as i32 - 1))
+                    .unwrap_or(0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "pointer row clamped to paint rows"
+            )]
+            let paint_row = usize::try_from(
+                (((e.y - 15.0) / 21.0).floor() as i32).clamp(0, rows_len as i32 - 1),
+            )
+            .unwrap_or(0);
+            let screen_row = paint_row
+                .saturating_sub(offset)
+                .min(usize::from(crate::terminal::ROWS) - 1);
+            s.rest.term.send_wheel(crate::terminal::Wheel {
+                col,
+                row: screen_row,
+                dy: e.dy,
+                precise: e.precise,
+                shift: e.mods.shift,
+                mods: mouse_mods(e.mods),
+            })
+        })
+        // Any-motion tracking (`CSI ?1003h`): hover moves
+        // report with no button held (v1 move with
+        // `pressedButton` undefined -> code 3+32); drag
+        // motion rides the row drag instead.
+        .on_pointer_move_local(|s: &mut State, e: rune::PointerEvent, tx: &mut rune::Tx| {
+            if e.pressing {
+                return;
+            }
+            let mods = tx.mods();
+            if mods.shift || mods.logo {
+                return;
+            }
+            let Some(session) = s.rest.term.active_session() else {
+                return;
+            };
+            if session.mouse_tracking() != 1003 {
+                return;
+            }
+            let (cols, rows_len, offset) = (
+                session.cols(),
+                session.paint_rows().len(),
+                session.paint_screen_offset(),
+            );
+            if cols == 0 || rows_len == 0 {
+                return;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "pointer cell clamped to grid columns"
+            )]
+            let col =
+                usize::try_from((((e.x - 25.0) / 7.2).floor() as i32).clamp(0, cols as i32 - 1))
+                    .unwrap_or(0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "pointer row clamped to paint rows"
+            )]
+            let paint_row = usize::try_from(
+                (((e.y - 15.0) / 21.0).floor() as i32).clamp(0, rows_len as i32 - 1),
+            )
+            .unwrap_or(0);
+            let screen_row = paint_row
+                .saturating_sub(offset)
+                .min(usize::from(crate::terminal::ROWS) - 1);
+            s.rest
+                .term
+                .send_mouse(3, col, screen_row, true, true, mouse_mods(mods));
+        })
         .grow(1.0)
         .min_h(0.0)
         .pl(25.0)
@@ -5872,7 +6180,43 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 let mut row_el = row()
                     .key(format!("terminal-line-{i}"))
                     .h(21.0)
+                    // Selection drag + mouse reporting (v1
+                    // TerminalLine handlers): secondary and
+                    // middle buttons report too; a plain
+                    // right-click still opens no menu here
+                    // (context menu owed, doc'd).
+                    .pointer_buttons([rune::PointerButton::Secondary, rune::PointerButton::Middle])
+                    .on_drag(
+                        move |s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                            term_row_drag(s, i, drag, tx);
+                        },
+                    )
                     .child(line_el);
+                if session.find_match == Some(i) {
+                    // Find match row (v1 scrolls to it; the
+                    // wash is ours so the hit is visible in
+                    // a pane that paints all scrollback).
+                    row_el = row_el.child(
+                        el().key(format!("terminal-find-match-{i}"))
+                            .absolute(0.0, 0.0)
+                            .size(501.0, 21.0)
+                            .fill(t.accent().alpha(if t.dark { 0.10 } else { 0.14 })),
+                    );
+                }
+                if let Some((from, to)) = session.selection_columns(i)
+                    && to > from
+                {
+                    // Selection overlay (v1 palette.selection;
+                    // accent tint, dark 16% / light 24%).
+                    #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
+                    let (x, w) = (from as f32 * 7.2, (to - from) as f32 * 7.2);
+                    row_el = row_el.child(
+                        el().key(format!("terminal-selection-{i}"))
+                            .absolute(x, 0.0)
+                            .size(w, 21.0)
+                            .fill(t.accent().alpha(if t.dark { 0.16 } else { 0.24 })),
+                    );
+                }
                 if let Some(code) = paint_row.exit_code {
                     row_el = row_el.child(
                         el().key(format!("terminal-exit-mark-{i}"))
@@ -5952,6 +6296,85 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .child(el().h(1.0).mt(2.0).fill(t.wash(0.04)));
     if term.sessions.len() > 1 {
         pane = pane.child(strip);
+    }
+    if s.rest.term_find_open {
+        // v1 search bar: field, No match / Line N,
+        // previous/next, Close; Enter steps forward,
+        // Escape closes back to the screen.
+        let match_label = match term.active_session().and_then(|session| session.find_match) {
+            Some(index) => format!("Line {}", index + 1),
+            None => "No match".to_owned(),
+        };
+        let find_btn =
+            |key: &str, text: &str, name: &str, on_press: fn(&mut State, &mut rune::Tx)| {
+                row()
+                    .key(key.to_owned())
+                    .role("button")
+                    .label(name.to_owned())
+                    .h(28.0)
+                    .items_center()
+                    .px(10.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.05))
+                    .on_press(on_press)
+                    .child(label(text, 13.0, 400.0, t.dim(0.8)))
+            };
+        pane = pane
+            .child(
+                row()
+                    .key("terminal-find-bar")
+                    .h(32.0)
+                    .items_center()
+                    .gap(4.0)
+                    .pl(8.0)
+                    .pr(8.0)
+                    .child(
+                        text_input(&s.rest.term_find_query, font(13.0, 400.0))
+                            .single_line()
+                            .key("terminal-search")
+                            .label("Search terminal scrollback")
+                            .color(t.text)
+                            .placeholder("Search scrollback…", t.dim(0.4))
+                            .on_edit(|s: &mut State| &mut s.rest.term_find_query)
+                            .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+                                if ev.key == Key::Escape {
+                                    close_term_find(s, tx);
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+                                step_term_find(s, crate::terminal::FindDir::Forward, tx);
+                            })
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(label(&match_label, 10.0, 400.0, t.dim(0.62)))
+                    .child(find_btn(
+                        "terminal-find-prev",
+                        "↑",
+                        "Previous match",
+                        |s: &mut State, tx: &mut rune::Tx| {
+                            step_term_find(s, crate::terminal::FindDir::Backward, tx)
+                        },
+                    ))
+                    .child(find_btn(
+                        "terminal-find-next",
+                        "↓",
+                        "Next match",
+                        |s: &mut State, tx: &mut rune::Tx| {
+                            step_term_find(s, crate::terminal::FindDir::Forward, tx)
+                        },
+                    ))
+                    .child(find_btn(
+                        "terminal-find-close",
+                        "Close",
+                        "Close",
+                        close_term_find,
+                    )),
+            )
+            .child(el().h(1.0).fill(t.wash(0.08)));
     }
     if s.rest.term_history_open {
         // v1 history palette: search field + scope/failures
@@ -6139,7 +6562,13 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             .child(panel.child(label(&footer, 10.0, 400.0, t.dim(0.45))))
             .child(el().h(1.0).fill(t.wash(0.08)));
     }
-    pane.child(screen.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+    pane.child(
+        screen
+            .scroll(ScrollSpec::default())
+            .key("terminal-scroll")
+            .shrink()
+            .min_h(0.0),
+    )
 }
 
 /// Status glyph (v1 `tasks/Glyphs.tsx` shapes, mono tints).
@@ -8233,6 +8662,98 @@ mod tests {
         let at = rfc3339_secs("2026-12-23T01:00:00Z").unwrap();
         assert_eq!(history_meta(&masked, at), "koko · koko · 1h ago · masked");
         assert_eq!(history_when("2026-12-01T00:00:00Z", at), "Dec 1");
+    }
+
+    #[test]
+    fn terminal_copy_find_select_all_chords() {
+        use crate::terminal::{In, Info};
+        use rune::Mods;
+        let ev = |key: Key, mods: Mods| KeyEvent { key, mods };
+        let shifted = if cfg!(target_os = "macos") {
+            Mods {
+                logo: true,
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            }
+        } else {
+            Mods {
+                ctrl: true,
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            }
+        };
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        s.rest.terminal_open = true;
+        s.rest.term.open(Some("t1".to_owned()));
+        s.rest.term.apply(In::Listed(Ok(vec![Info {
+            id: "term-1".to_owned(),
+            thread_id: Some("t1".to_owned()),
+            cwd: "/home/grope/koko".to_owned(),
+            cols: 69,
+            rows: 24,
+            title: "zsh".to_owned(),
+            alive: true,
+            exit_code: None,
+        }])));
+        s.rest.term.apply(In::Output {
+            terminal_id: "term-1".into(),
+            bytes: b"alpha line\r\nbeta line".to_vec(),
+        });
+        // Select-all chord selects (exact ⌘A on macOS,
+        // Ctrl+Shift+A elsewhere), copy chord claims with
+        // a selection (clipboard write rides Tx), typing
+        // clears the selection (v1).
+        let select_all = if cfg!(target_os = "macos") {
+            Mods {
+                logo: true,
+                cmd: true,
+                ..Mods::default()
+            }
+        } else {
+            shifted
+        };
+        assert!(terminal_key(
+            &mut s,
+            &ev(Key::Command('a'), select_all),
+            &mut tx
+        ));
+        assert_eq!(s.rest.term.selected_text(), "alpha line\nbeta line");
+        assert!(terminal_key(
+            &mut s,
+            &ev(Key::Command('c'), shifted),
+            &mut tx
+        ));
+        assert!(s.rest.notice.is_none(), "copy success is silent");
+        assert!(terminal_key(
+            &mut s,
+            &ev(Key::Text("x".to_owned()), Mods::default()),
+            &mut tx
+        ));
+        assert_eq!(s.rest.term.selected_text(), "");
+        // Find chord opens the bar; tick live-searches from
+        // the top; Enter steps; Escape closes.
+        assert!(terminal_key(
+            &mut s,
+            &ev(Key::Command('f'), shifted),
+            &mut tx
+        ));
+        assert!(s.rest.term_find_open);
+        s.rest.term_find_query = TextEdit::new("LINE");
+        assert!(s.rest.tick(1.0, Link::Online, "t1"));
+        assert_eq!(s.rest.term.active_session().unwrap().find_match, Some(0));
+        step_term_find(&mut s, crate::terminal::FindDir::Forward, &mut tx);
+        assert_eq!(s.rest.term.active_session().unwrap().find_match, Some(1));
+        step_term_find(&mut s, crate::terminal::FindDir::Backward, &mut tx);
+        assert_eq!(s.rest.term.active_session().unwrap().find_match, Some(0));
+        close_term_find(&mut s, &mut tx);
+        assert!(!s.rest.term_find_open);
+        // Latest chord claims and queues no shell bytes.
+        s.rest.term.outbox.clear();
+        assert!(terminal_key(&mut s, &ev(Key::End, shifted), &mut tx));
+        assert!(s.rest.term.outbox.is_empty());
     }
     #[test]
     fn machines_live_fold_and_single_flight() {
