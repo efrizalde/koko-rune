@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use crate::dock_rpc::{
     ChangesData, DockData, DockFetch, EDITABLE_BYTES, GitAction, HISTORY_PAGE, LINKS_LIMIT,
     LinksKind, git_notice, parse_artifacts, parse_diff, parse_file, parse_file_saved,
-    parse_find_patch, parse_git, parse_history, parse_issues, parse_notes, parse_pulls,
+    parse_find_patch, parse_git, parse_history, parse_issues, parse_note, parse_notes, parse_pulls,
     parse_search, parse_tree, parse_turns, publish_prompt,
 };
 use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
@@ -3291,24 +3291,59 @@ impl Client<'_> {
                         "body": body,
                     }),
                 )?
-                .map(|result| DockData::NoteSaved {
-                    id: str_field(&result, "id").to_owned(),
-                    revision: result.get("revision").and_then(Value::as_u64).unwrap_or(0),
+                .and_then(|result| {
+                    parse_note(&result)
+                        .map(DockData::Note)
+                        .ok_or_else(|| "the daemon returned no note".to_owned())
                 }),
-            DockFetch::NoteCreate { project_id } => self
+            DockFetch::NoteCreate {
+                project_id,
+                title,
+                body,
+                ..
+            } => self
                 .call_rpc(
                     "notes.create",
                     json!({
                         "scope": if project_id.is_some() { "project" } else { "global" },
                         "project_id": project_id,
-                        "title": "",
-                        "body": "",
+                        "title": title,
+                        "body": body,
                     }),
                 )?
-                .map(|result| DockData::NoteSaved {
-                    id: str_field(&result, "id").to_owned(),
-                    revision: result.get("revision").and_then(Value::as_u64).unwrap_or(0),
+                .and_then(|result| {
+                    parse_note(&result)
+                        .map(DockData::Note)
+                        .ok_or_else(|| "the daemon returned no note".to_owned())
                 }),
+            DockFetch::NoteGet { id } => {
+                self.call_rpc("notes.get", json!({ "id": id }))?
+                    .and_then(|result| {
+                        parse_note(&result)
+                            .map(DockData::Note)
+                            .ok_or_else(|| "This note is unavailable.".to_owned())
+                    })
+            }
+            DockFetch::NoteUpdate {
+                id,
+                expected_revision,
+                title,
+                body,
+            } => {
+                let mut params = json!({
+                    "id": id,
+                    "expected_revision": expected_revision,
+                    "body": body,
+                });
+                if let Some(title) = title {
+                    params["title"] = json!(title);
+                }
+                self.call_rpc("notes.update", params)?.and_then(|result| {
+                    parse_note(&result)
+                        .map(DockData::Note)
+                        .ok_or_else(|| "the daemon returned no note".to_owned())
+                })
+            }
             DockFetch::GitFiles {
                 thread_id,
                 verb,
@@ -4652,6 +4687,22 @@ mod tests {
                         );
                         json!({"id": "n2", "revision": 1, "body": "remember this"})
                     }
+                    "notes.get" => {
+                        assert_eq!(params, &json!({"id": "n1"}));
+                        json!({"note": {"id": "n1", "scope": "project",
+                                "project_id": "p1", "thread_id": null,
+                                "title": "Rollout order", "body": "First\n",
+                                "revision": 1,
+                                "updated_at": "2026-12-09T09:20:00Z"}})
+                    }
+                    "notes.create" => {
+                        assert_eq!(params["scope"], "global");
+                        json!({"id": "n3", "scope": "global",
+                                "project_id": null, "thread_id": null,
+                                "title": params["title"], "body": params["body"],
+                                "revision": 1,
+                                "updated_at": "2026-12-09T09:20:00Z"})
+                    }
                     "settings.get" => json!({}),
                     "schedules.list" => json!({"schedules": []}),
                     "tasks.items.list" => json!({"tasks": []}),
@@ -4879,7 +4930,23 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(matches!(saved, DockData::NoteSaved { .. }));
+        assert!(matches!(saved, DockData::Note(_)));
+        let got = dock(&handle, DockFetch::NoteGet { id: "n1".into() }).unwrap();
+        let DockData::Note(detail) = got else {
+            unreachable!("expected note payload");
+        };
+        assert_eq!(detail.body, "First\n");
+        let created = dock(
+            &handle,
+            DockFetch::NoteCreate {
+                project_id: None,
+                title: "Quick".into(),
+                body: "jot".into(),
+                open: false,
+            },
+        )
+        .unwrap();
+        assert!(matches!(created, DockData::Note(_)));
         let notice = dock(
             &handle,
             DockFetch::Git {
