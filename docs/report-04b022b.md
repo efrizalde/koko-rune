@@ -122,3 +122,100 @@ fringe + brand glyphs); do not promise it.
   the 18-surface mean (44.0550 -> ~96.5 would put the
   mean near 96.25).
 - Grope's Windows device test; code signing decision.
+
+## Finisher update: `49113cd` -> `df14b40` — 2026-12-24
+
+Latest koko main re-verified unchanged:
+`04b022b1c907021d032c49e50e300ce0875c1948` (v0.4.5);
+no chase owed. Head moved during this lane:
+`49113cd` (onboarding+picker merge) -> `14d1753`
+(dock-r20) -> `df14b40` (onboarding-r21). Every
+number below is vs the `reference-04b022b` refs,
+Δ8 whole-frame 1280x820, 48 frames, unrounded
+per-frame (the 2dp-rounded-frame method in
+docs/report-r20.md / report-r21.md differs by
+<=0.0004).
+
+CI: `49113cd` run 51607278875 linux + windows
+success; `14d1753` run 51609868541 linux + windows
+success; `df14b40` run 51615793119 linux success,
+windows in progress at report time.
+
+Exact measure from CI linux `snaps` (69 scenes):
+
+- `49113cd`: **18-surface mean 95.7509% — 4.2491
+  behind; per-image 95.5203% — 4.4797 behind.**
+  Onboarding 87.3970 (87.57/87.23) worst, dock
+  94.8283, picker 95.6422 (95.75/95.54).
+- `14d1753`: **95.7555% — 4.2445 behind;
+  per-image 95.5441% — 4.4559 behind** (dock-r20:
+  dock 94.8283 -> 94.9099).
+- `df14b40` (head): **18-surface mean 96.2065% —
+  3.7935 behind; per-image 95.8824% — 4.1176
+  behind.** Onboarding-r21: onboarding 87.3970 ->
+  95.5162 (95.92/95.11). Worst surface now dock
+  94.9099, then terminal 95.1090, find 95.2422.
+  Best composer 97.7815, sidebar 97.6648.
+  Worst frame dock-editor-dark 94.07.
+
+| surface | mean | light | dark |
+|---|---:|---:|---:|
+| composer | 97.7815 | 97.86 | 97.70 |
+| sidebar | 97.6648 | 97.76 | 97.57 |
+| settings-agents | 97.2612 | 97.42 | 97.10 |
+| settings-accounts | 97.0316 | 97.12 | 96.94 |
+| tasks | 96.9629 | 97.07 | 96.86 |
+| schedules | 96.6590 | 96.83 | 96.49 |
+| machines | 96.6301 | 96.75 | 96.51 |
+| requests | 96.3878 | 96.50 | 96.27 |
+| settings-appearance | 96.1613 | 96.23 | 96.09 |
+| palette | 96.1544 | 96.30 | 96.01 |
+| settings-general | 95.7820 | 95.92 | 95.65 |
+| picker | 95.6422 | 95.75 | 95.54 |
+| onboarding | 95.5162 | 95.92 | 95.11 |
+| transcript | 95.4846 | 95.63 | 95.34 |
+| projects | 95.3369 | 95.49 | 95.18 |
+| find | 95.2422 | 95.41 | 95.08 |
+| terminal | 95.1090 | 95.27 | 94.95 |
+| dock | 94.9099 | — | — |
+
+Dock tabs: files 95.3845 (95.61/95.16), notes
+95.3473 (95.54/95.15), previews 94.9577
+(95.17/94.74), changes 94.8570 (95.06/94.65),
+pulls 94.7623 (94.94/94.59), history 94.5894
+(94.83/94.34), editor 94.4709 (94.87/94.07).
+
+Eye-checked `parity/onboarding.png` and
+`parity/picker-open.png` at head vs refs: v1-like
+(Gargantua ASCII hero, bone void, twin-K,
+"Run coding agents in parallel.", Set up Koko /
+Enter pill; picker provider rail + Codex model
+list + effort globe). `parity/*.png` refreshed
+from the `df14b40` CI snaps (onboarding
+light+dark changed in this commit; dock tabs
+already filed at `14d1753`).
+
+Windows zips refreshed from newest green main CI
+51609868541 at `14d1753` (linux + windows success,
+bundled kokod `04b022b`), single-entry, `unzip -t`
+clean, sha256-verified:
+
+- `~/workspace/koko-rune-windows-single.zip`
+  54,217,070 B sha256
+  `a027c1a3adb9770ed9be2817fe9ba299acb201b1e9bf3a8d74dd9b5a4623b389`
+  (single `koko-rune.exe` 137,797,120 B, kokod
+  embedded, own KokoRune data/port/token, v1
+  `~/.koko` never read)
+- `~/workspace/koko-rune-windows-installer.zip`
+  58,726,136 B sha256
+  `d9b35361d260b9ff067491cdb6324400360a30c678dae45150e094f47205cc35`
+  (single `koko-rune-setup.exe` 59,260,754 B)
+
+These zips are `14d1753`: they include
+onboarding/picker/dock-r20 but not yet the
+onboarding-r21 paint fix in `df14b40`; refresh
+from `df14b40` owed when CI 51615793119 windows
+goes green. Unsigned (SmartScreen may warn),
+Grope's Windows device test still zero — not
+release-ready. Literal 100.00% not reachable
+(text AA/LCD fringe); do not promise it.
