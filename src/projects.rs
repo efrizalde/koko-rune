@@ -527,7 +527,11 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
             &th.title,
             14.0,
             400.0,
-            if selected { t.text } else { t.dim(0.95) },
+            if selected || !t.dark {
+                t.text
+            } else {
+                t.dim(0.95)
+            },
         )
         .grow(1.0)
         .shrink()

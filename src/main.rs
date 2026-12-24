@@ -316,9 +316,7 @@ glyphs! {
     ANTENNA = r#"<path d="M7.5 21.5 L12 9.5 L16.5 21.5 M9 17.5 H15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.25 7.5 A1.25 1.25 0 1 1 10.75 7.5 A1.25 1.25 0 1 1 13.25 7.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.54 5.5 A4 4 0 0 0 8.54 9.5 M15.46 5.5 A4 4 0 0 1 15.46 9.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M5.5 3.75 A7.5 7.5 0 0 0 5.5 11.25 M18.5 3.75 A7.5 7.5 0 0 1 18.5 11.25" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
     CHAT_PLUS = r#"<path d="M3 21 V5.5 A2 2 0 0 1 5 3.5 H19 A2 2 0 0 1 21 5.5 V15.5 A2 2 0 0 1 19 17.5 H6.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 7 V14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M8.5 10.5 H15.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
     ALERT = r#"<path d="M7.76 3.51 A1.75 1.75 0 0 1 9 3 L15 3 A1.75 1.75 0 0 1 16.24 3.51 L20.49 7.76 A1.75 1.75 0 0 1 21 9 L21 15 A1.75 1.75 0 0 1 20.49 16.24 L16.24 20.49 A1.75 1.75 0 0 1 15 21 L9 21 A1.75 1.75 0 0 1 7.76 20.49 L3.51 16.24 A1.75 1.75 0 0 1 3 15 L3 9 A1.75 1.75 0 0 1 3.51 7.76 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 9 L15 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M15 9 L9 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
-    // v1 MatrixLoader rest frame: 4x4 dots, corners hidden
-    // (orbit), ink alpha 0.58*0.7 at rest opacity.
-    MATRIX = r#"<circle cx="9.5" cy="4.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="4.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="4.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="9.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="19.5" cy="9.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="4.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="9.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="19.5" cy="14.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="9.5" cy="19.5" r="1.7" fill="currentColor" fill-opacity="0.45"/><circle cx="14.5" cy="19.5" r="1.7" fill="currentColor" fill-opacity="0.45"/>"#;
+    PLUS_CIRCLE = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8v8M8 12h8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
     SWAP = r#"<path d="M5.5 12h13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M9 8 5.5 12 9 16M15 8l3.5 4L15 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -3225,7 +3223,8 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     // v1 glyph priority: pending > working > failed >
     // unread (envelope, link ink) > pinned; settled dims.
     // v1 StatusGlyph: hourglass 13 amber (#e17100 light,
-    // rgba(255,210,48,.9) dark), MatrixLoader working,
+    // rgba(255,210,48,.9) dark), blue plus-circle working
+    // (#276ED2 light / #6AA7F4 dark, 4f45f35 refs),
     // octagon-x 13 red, pin 12 muted(0.34) = ink ~0.20.
     let amber = if t.dark {
         hue(0x00FF_D230).alpha(0.9)
@@ -3240,7 +3239,9 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .ml(2.0)
             .child(label("Pending", 12.0, 500.0, amber))
             .child(icon(&HOURGLASS, 13.0).color(amber)),
-        Status::Running => icon(&MATRIX, 14.0).color(t.dim(0.406)),
+        Status::Running => {
+            icon(&PLUS_CIRCLE, 15.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 }))
+        }
         Status::Failed => icon(&ALERT, 13.0).color(t.red),
         Status::Pinned | Status::Idle if th.unread => {
             icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 }))
@@ -3288,8 +3289,10 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
                     t.dim(0.52)
                 } else if selected {
                     t.text
-                } else {
+                } else if t.dark {
                     t.dim(0.95)
+                } else {
+                    t.text
                 },
             )
             .grow(1.0)
@@ -3348,7 +3351,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                     },
                     16.0,
                 )
-                .color(t.dim(0.95)),
+                .color(if t.dark { t.dim(0.95) } else { t.text }),
             ),
         )
         .child(
@@ -3544,7 +3547,12 @@ fn action_row(key: &str, glyph: &'static Icon, name: &str, s: &State, t: Tokens,
             .center()
             .child(icon(glyph, 16.0).color(t.pack(color))),
     )
-    .child(label(name, 14.0, 400.0, t.dim(0.95)))
+    .child(label(
+        name,
+        14.0,
+        400.0,
+        if t.dark { t.dim(0.95) } else { t.text },
+    ))
 }
 
 fn sidebar(s: &State, t: Tokens) -> El {
@@ -3554,7 +3562,14 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)));
+        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)))
+        .child(
+            el().key("bell-dot")
+                .size(7.0, 7.0)
+                .radius(3.5)
+                .fill(hue(if t.dark { 0x00E9_CC20 } else { 0x00F0_B100 }))
+                .absolute(16.0, 1.0),
+        );
     // Audit 2.1 header row: machine filter (flex-grow) + search + bell,
     // padding 8/4/6/8. App-menu lives in the titlebar (see titlebar()).
     // Trigger label (v1 MachineFilter): the chosen machine,
@@ -10778,7 +10793,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
     let rows: [(&str, Status); 6] = if profile == SeedProfile::Composer {
         [
             ("Investigate p99 latency", Status::Pinned),
-            ("Streaming fixture", Status::Idle),
+            ("Streaming fixture", Status::Running),
             (
                 "Add retry backoff to the payment webhook handler and cover it with tests",
                 Status::Idle,
@@ -10796,7 +10811,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             ),
             ("Fix the flaky checkout test", Status::Idle),
             ("Approval fixture", Status::Pending),
-            ("Streaming fixture", Status::Idle),
+            ("Streaming fixture", Status::Running),
             ("Transcript parity fixture", Status::Idle),
         ]
     };
