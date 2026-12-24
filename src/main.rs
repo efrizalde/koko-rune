@@ -10348,6 +10348,9 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Local notification prefs (quiet hours etc.) load
     // live only; seeded scenes keep the defaults.
     s.settings.notify = features::NotifyPrefs::load();
+    // Device-local switches (device-prefs.json) load
+    // live only; seeded scenes keep the v1 defaults.
+    s.settings.load_device_prefs();
     // Active color themes (theme-studio.json) load live
     // only; seeded scenes keep the default Koko theme.
     s.settings.theme_studio = theme::ThemeState::load();
