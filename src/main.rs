@@ -890,6 +890,33 @@ fn can_send(s: &State) -> bool {
             || !current_quotes(s).is_empty())
 }
 
+/// The composer thread's turn is running (v1 `running`):
+/// a follow-up queues or steers instead of sending.
+fn composer_running(s: &State) -> bool {
+    let thread_id = current_thread_id(s);
+    !thread_id.is_empty()
+        && s.thread_at(s.selected)
+            .is_some_and(|th| th.status == Status::Running && th.id == thread_id)
+}
+
+/// Delivery for a composer send (v1 Composer submit):
+/// idle sends; running queues by default, steers only
+/// when picked and the agent takes steers. The pick
+/// resets to Queue on another thread (v1 draftKey).
+fn composer_delivery(s: &mut State, thread_id: &str) -> daemon::Delivery {
+    if s.delivery_thread != thread_id {
+        s.delivery_thread = thread_id.to_owned();
+        s.delivery_steer = false;
+    }
+    if thread_id.is_empty() || !composer_running(s) {
+        daemon::Delivery::Send
+    } else if s.delivery_steer && features::can_steer(agent_kind(s, s.agent)) {
+        daemon::Delivery::Steer
+    } else {
+        daemon::Delivery::Queue
+    }
+}
+
 /// Selected thread id, when the selection is a live row.
 fn selected_thread_id(s: &State) -> String {
     s.projects
@@ -1076,12 +1103,23 @@ fn send(s: &mut State) {
         return;
     }
     let thread_id = current_thread_id(s);
-    // A send into a running turn steers it (#1587); the
-    // daemon confirms with `message_steered`, which labels
-    // the bubble. Idle/new threads send normally.
-    let steer = !thread_id.is_empty()
-        && s.thread_at(s.selected)
-            .is_some_and(|th| th.status == Status::Running && th.id == thread_id);
+    // Running turn: Queue by default (`queue.add`), Steer
+    // only when picked (#249/#1587); idle/new sends.
+    let delivery = composer_delivery(s, &thread_id);
+    // A steer names the running turn from the transcript
+    // tail (v1 runningTurnId): if it ended in flight the
+    // daemon refuses and the send queues in line.
+    let expected_turn_id = (delivery == daemon::Delivery::Steer)
+        .then(|| {
+            s.transcript
+                .iter()
+                .rev()
+                .find(|turn| !turn.end && !turn.turn_id.is_empty())
+                .map(|turn| turn.turn_id.clone())
+        })
+        .flatten();
+    s.send_seq += 1;
+    let send_seq = s.send_seq;
     let req = daemon::SendRequest {
         thread_id: (!thread_id.is_empty()).then_some(thread_id),
         project_id: None,
@@ -1121,15 +1159,16 @@ fn send(s: &mut State) {
                 AttachState::Uploading | AttachState::Failed(_) => None,
             })
             .collect(),
-        steer,
+        delivery,
         message_id: format!(
             "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
             u32::try_from(daemon::now_unix()).unwrap_or(0),
-            u16::try_from(s.next_attach_key >> 16).unwrap_or(0),
-            u16::try_from(s.next_attach_key & 0xfff).unwrap_or(0),
+            u16::try_from(send_seq >> 16).unwrap_or(0),
+            u16::try_from(send_seq & 0xfff).unwrap_or(0),
             u16::try_from(s.events_seen & 0xfff).unwrap_or(0),
-            u64::try_from(daemon::now_unix()).unwrap_or(0) << 16 | (s.next_attach_key & 0xffff),
+            (u64::try_from(daemon::now_unix()).unwrap_or(0) << 16) | (send_seq & 0xffff),
         ),
+        expected_turn_id,
     };
     let Some(client) = &s.client else {
         s.send_error = Some("Not connected to kokod — message not sent.".to_owned());
@@ -1735,6 +1774,15 @@ struct State {
     pending_catalog_refresh: bool,
     /// A send is in flight until its settle event.
     send_busy: bool,
+    /// Running-turn delivery pick (v1 #249): false = Queue
+    /// (the default), true = Steer. Resets to Queue when
+    /// the composer moves to another thread.
+    delivery_steer: bool,
+    /// Thread the delivery pick belongs to.
+    delivery_thread: String,
+    /// Sends minted this session; salts the client
+    /// message id so same-second sends never collide.
+    send_seq: u64,
     /// Text/chips the in-flight send carries; typing or
     /// attaching while busy is the next draft, not this one.
     send_text: String,
@@ -1854,6 +1902,9 @@ impl Default for State {
             catalog: Vec::new(),
             pending_catalog_refresh: false,
             send_busy: false,
+            delivery_steer: false,
+            delivery_thread: String::new(),
+            send_seq: 0,
             send_text: String::new(),
             send_keys: Vec::new(),
             send_quote_ids: Vec::new(),
@@ -2214,6 +2265,12 @@ impl State {
                         }
                         self.send_error = None;
                         self.new_chat = false;
+                        if outcome.queued {
+                            // Landed in the queue: re-read it
+                            // so the tray shows the row (v1
+                            // loadQueue after queue.add).
+                            self.features.queue_requested = false;
+                        }
                         if outcome.thread_id != self.open_thread {
                             self.open_thread = outcome.thread_id.clone();
                             self.pending_open = Some(outcome.thread_id);
@@ -5100,6 +5157,41 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     .shrink()
     .mb(5.0);
     let ready = can_send(s);
+    // Running-turn delivery pill (v1 #249): Queue rests as
+    // the default, Steer when picked and the agent takes
+    // steers; press flips the pick for this thread.
+    let delivery_pill = if composer_running(s) {
+        let steering = s.delivery_steer && features::can_steer(agent_kind(s, s.agent));
+        let word = if s.send_busy {
+            "Sending\u{2026}"
+        } else if steering {
+            "Steer"
+        } else {
+            "Queue"
+        };
+        row()
+            .key("delivery-pill")
+            .role("button")
+            .label(format!("Choose delivery mode: {word}"))
+            .h(28.0)
+            .items_center()
+            .gap(5.0)
+            .px(9.0)
+            .radius(14.0)
+            .border(1.0, t.wash(0.1))
+            .hover(t.wash(0.05))
+            .press_fill(t.wash(0.08))
+            .on_press(|s: &mut State| {
+                if features::can_steer(agent_kind(s, s.agent)) {
+                    s.delivery_thread = current_thread_id(s);
+                    s.delivery_steer = !s.delivery_steer;
+                }
+            })
+            .child(icon(if steering { &STEER_Q } else { &CLOCK_Q }, 14.0).color(t.dim(0.62)))
+            .child(label(word, 13.0, 500.0, t.dim(0.85)))
+    } else {
+        row().size(0.0, 0.0)
+    };
     let mut pill = col()
         .key("composer-pill")
         .on_drop_files(|s: &mut State, files, _| attach_paths(s, files))
@@ -5146,6 +5238,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                     .child(icon(&PLUS, 16.0).color(t.pack(0x0073_BBF7))),
             )
             .child(editor)
+            .child(delivery_pill)
             .child(
                 el().key("send")
                     .role("button")
@@ -12158,6 +12251,69 @@ mod tests {
         assert_eq!(s.attachments[0].key, 10);
         assert_eq!(s.open_thread, "t-new");
         assert_eq!(s.pending_open.as_deref(), Some("t-new"));
+    }
+
+    #[test]
+    fn composer_running_delivery_queues_by_default() {
+        let mut s = State::default();
+        s.projects.clear();
+        s.recents.truncate(1);
+        s.recents[0].id = "t-run".to_owned();
+        s.recents[0].status = Status::Running;
+        s.selected = 0;
+        s.open_thread = "t-run".to_owned();
+        s.new_chat = false;
+        s.transcript = vec![transcript::Turn {
+            turn_id: "turn-9".to_owned(),
+            ..transcript::Turn::default()
+        }];
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        let sent_req = |s: &mut State| {
+            s.draft = TextEdit::new("follow up");
+            send(s);
+            s.send_busy = false;
+            let daemon::Command::Send(req) = commands_rx.try_recv().unwrap() else {
+                unreachable!("expected send command");
+            };
+            req
+        };
+        // Running + no pick: queues, never steers (v1 #249).
+        let req = sent_req(&mut s);
+        assert_eq!(req.delivery, daemon::Delivery::Queue);
+        assert_eq!(req.thread_id.as_deref(), Some("t-run"));
+        assert!(!req.message_id.is_empty());
+        // Steer picked + steerable agent: steers, naming
+        // the running turn.
+        s.delivery_steer = true;
+        let req = sent_req(&mut s);
+        assert_eq!(req.delivery, daemon::Delivery::Steer);
+        assert_eq!(req.expected_turn_id.as_deref(), Some("turn-9"));
+        // Non-steerable agent queues even when picked.
+        s.agent = 2; // opencode
+        let req = sent_req(&mut s);
+        assert_eq!(req.delivery, daemon::Delivery::Queue);
+        // Another thread resets the pick to Queue.
+        s.agent = 1; // claude-code
+        s.recents[0].id = "t-other".to_owned();
+        s.open_thread = "t-other".to_owned();
+        let req = sent_req(&mut s);
+        assert_eq!(req.delivery, daemon::Delivery::Queue);
+        assert!(!s.delivery_steer);
+        // Queued settle re-reads the tray and clears draft.
+        s.features.queue_requested = true;
+        s.draft = TextEdit::new("follow up");
+        s.send_text = "follow up".to_owned();
+        s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
+            thread_id: "t-other".to_owned(),
+            queued: true,
+        })));
+        assert!(!s.features.queue_requested, "tray re-reads");
+        assert!(s.draft.text.is_empty());
     }
 
     #[test]

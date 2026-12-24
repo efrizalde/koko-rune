@@ -256,11 +256,30 @@ pub struct SendRequest {
     pub text: String,
     /// Ready uploaded attachments, chip order.
     pub attachments: Vec<AttachmentPart>,
-    /// Steer into the running turn (`threads.steer`, #1587)
-    /// instead of `threads.send`; only with a thread id.
-    pub steer: bool,
-    /// Client message id (`threads.steer` requires one).
+    /// How the message reaches the thread (v1 composer
+    /// delivery): idle sends, a running turn queues by
+    /// default and steers only when picked.
+    pub delivery: Delivery,
+    /// Client message id: `threads.send`/`threads.create`
+    /// `message_id` idempotency, `queue.add`/`threads.steer`
+    /// `id` (v1 mints one uuid per send).
     pub message_id: String,
+    /// Running turn a steer means to join
+    /// (`expected_turn_id`); the daemon refuses a steer
+    /// whose turn ended, and it queues instead (v1
+    /// `requeueRefusedSteer`). Steer only.
+    pub expected_turn_id: Option<String>,
+}
+
+/// Composer delivery (v1 `sendToThread` delivery).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// `threads.send` (or `threads.create`): start a turn.
+    Send,
+    /// `queue.add`: wait behind the running turn.
+    Queue,
+    /// `threads.steer`: join the running turn (#1587).
+    Steer,
 }
 
 /// A settled send.
@@ -933,12 +952,22 @@ fn jitter_unit() -> f64 {
 
 // ------------------------------------------------------------------- frames
 
+/// One RPC error answer: the message every surface names,
+/// plus the daemon `data.problem` (kind, subject) when it
+/// sent one — v1 `problemOf`; a steer refused because its
+/// turn ended is conflict/`steer_turn_ended`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RpcError {
+    message: String,
+    problem: Option<(String, String)>,
+}
+
 /// One inbound JSON-RPC frame, classified.
 #[derive(Debug, PartialEq)]
 enum Frame {
     Response {
         id: i64,
-        result: Result<Value, String>,
+        result: Result<Value, RpcError>,
     },
     Notification {
         method: String,
@@ -981,9 +1010,20 @@ fn parse_frame(text: &str) -> Frame {
             .and_then(Value::as_str)
             .unwrap_or("daemon error")
             .to_owned();
+        let problem = error
+            .get("data")
+            .and_then(|data| data.get("problem"))
+            .and_then(|problem| {
+                let kind = problem.get("kind").and_then(Value::as_str)?;
+                let subject = problem
+                    .get("subject")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Some((kind.to_owned(), subject.to_owned()))
+            });
         return Frame::Response {
             id,
-            result: Err(message),
+            result: Err(RpcError { message, problem }),
         };
     }
     Frame::Response {
@@ -1410,20 +1450,41 @@ fn message_parts(req: &SendRequest) -> Value {
 fn send_call(req: &SendRequest) -> (&'static str, Value) {
     let message = message_parts(req);
     if let Some(thread_id) = &req.thread_id {
-        if req.steer {
-            return (
-                "threads.steer",
+        return match req.delivery {
+            // v1 queue.add: the client id names the queued
+            // follow-up; a repeat is the same row.
+            Delivery::Queue => (
+                "queue.add",
                 json!({
                     "id": req.message_id,
                     "thread_id": thread_id,
                     "message": message,
                 }),
-            );
-        }
-        return (
-            "threads.send",
-            json!({ "thread_id": thread_id, "message": message }),
-        );
+            ),
+            Delivery::Steer => {
+                let mut params = json!({
+                    "id": req.message_id,
+                    "thread_id": thread_id,
+                    "message": message,
+                });
+                if let Some(turn_id) = &req.expected_turn_id
+                    && let Some(object) = params.as_object_mut()
+                {
+                    object.insert("expected_turn_id".into(), json!(turn_id));
+                }
+                ("threads.steer", params)
+            }
+            // message_id idempotency: a repeat send is
+            // answered from the first delivery (v1).
+            Delivery::Send => (
+                "threads.send",
+                json!({
+                    "thread_id": thread_id,
+                    "message": message,
+                    "message_id": req.message_id,
+                }),
+            ),
+        };
     }
     let mut params = json!({
         "provider": {
@@ -1431,6 +1492,7 @@ fn send_call(req: &SendRequest) -> (&'static str, Value) {
             "instance": req.provider_instance,
         },
         "message": message,
+        "message_id": req.message_id,
     });
     if let Some(object) = params.as_object_mut() {
         if let Some(project_id) = &req.project_id {
@@ -1935,6 +1997,18 @@ impl Client<'_> {
     /// ends it. Bootstrap callers map the error onto `End`
     /// via [`Client::call_or_end`].
     fn call_rpc(&mut self, method: &str, params: Value) -> Result<Result<Value, String>, End> {
+        Ok(self
+            .call_rpc_full(method, params)?
+            .map_err(|error| error.message))
+    }
+
+    /// [`Client::call_rpc`] keeping the daemon problem, for
+    /// the send path's steer-refusal requeue.
+    fn call_rpc_full(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Result<Value, RpcError>, End> {
         let id = self.next_id;
         self.next_id += 1;
         let frame = json!({
@@ -2194,7 +2268,7 @@ impl Client<'_> {
             match remote.ws.read() {
                 Ok(Message::Text(text)) => match parse_frame(&text) {
                     Frame::Response { id: got, result } if got == id => {
-                        return Ok(result);
+                        return Ok(result.map_err(|error| error.message));
                     }
                     Frame::Notification { method, params } => {
                         self.on_remote_notification(&method, &params)?;
@@ -2493,7 +2567,27 @@ impl Client<'_> {
             Command::Send(req) => {
                 let (method, params) = send_call(&req);
                 self.in_flight = Some(InFlight::Send);
-                let answered = self.call_rpc(method, params)?;
+                let mut answered = self.call_rpc_full(method, params)?;
+                // A named steer whose turn ended was refused
+                // before anything was recorded: queue it
+                // behind the follow-ups under its own id
+                // (v1 requeueRefusedSteer). A queue failure
+                // settles named — never faked queued.
+                let mut requeued = false;
+                if req.delivery == Delivery::Steer
+                    && matches!(&answered, Err(error) if error.problem.as_ref().is_some_and(|(kind, subject)| kind == "conflict" && subject == "steer_turn_ended"))
+                    && let Some(thread_id) = &req.thread_id
+                {
+                    answered = self.call_rpc_full(
+                        "queue.add",
+                        json!({
+                            "id": req.message_id,
+                            "thread_id": thread_id,
+                            "message": message_parts(&req),
+                        }),
+                    )?;
+                    requeued = answered.is_ok();
+                }
                 self.in_flight = None;
                 let result = match answered {
                     Ok(value) => {
@@ -2506,14 +2600,16 @@ impl Client<'_> {
                         } else {
                             Ok(SendOutcome {
                                 thread_id,
-                                queued: value
-                                    .get("queued")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
+                                queued: requeued
+                                    || req.delivery == Delivery::Queue
+                                    || value
+                                        .get("queued")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
                             })
                         }
                     }
-                    Err(reason) => Err(reason),
+                    Err(error) => Err(error.message),
                 };
                 // A created/sent thread changes the lists and
                 // the open transcript.
@@ -4083,7 +4179,10 @@ mod tests {
             parse_frame(r#"{"id":3,"result":1,"error":{"message":"busy"}}"#),
             Frame::Response {
                 id: 3,
-                result: Err("busy".into()),
+                result: Err(RpcError {
+                    message: "busy".into(),
+                    problem: None,
+                }),
             }
         );
         // Server-initiated even with an id: never resolves a call.
@@ -4181,17 +4280,44 @@ mod tests {
                 media_type: "image/png".to_owned(),
                 size: 3,
             }],
-            steer: false,
-            message_id: String::new(),
+            delivery: Delivery::Send,
+            message_id: "m-1".to_owned(),
+            expected_turn_id: None,
         };
         let (method, params) = send_call(&req);
         assert_eq!(method, "threads.send");
+        assert_eq!(params["message_id"], "m-1", "idempotency id rides");
         assert_eq!(
             params["message"]["parts"],
             json!([{"type": "attachment", "asset_id": "a1", "name": "x.png",
                     "media_type": "image/png", "size": 3}]),
             "attachment-only send has no empty text part"
         );
+        // Busy-thread deliveries (v1 store.ts shapes).
+        let queued = SendRequest {
+            delivery: Delivery::Queue,
+            ..req.clone()
+        };
+        let (method, params) = send_call(&queued);
+        assert_eq!(method, "queue.add");
+        assert_eq!(params["id"], "m-1");
+        assert_eq!(params["thread_id"], "t1");
+        let steer = SendRequest {
+            delivery: Delivery::Steer,
+            expected_turn_id: Some("turn-9".to_owned()),
+            ..req.clone()
+        };
+        let (method, params) = send_call(&steer);
+        assert_eq!(method, "threads.steer");
+        assert_eq!(params["id"], "m-1");
+        assert_eq!(params["expected_turn_id"], "turn-9");
+        let create = SendRequest {
+            thread_id: None,
+            ..req
+        };
+        let (method, params) = send_call(&create);
+        assert_eq!(method, "threads.create");
+        assert_eq!(params["message_id"], "m-1");
     }
 
     #[test]
@@ -5086,8 +5212,38 @@ mod tests {
                         );
                         json!({"id": "t-new", "title": "hi there"})
                     }
+                    "queue.add" => {
+                        assert_eq!(req["params"]["thread_id"], "t1");
+                        assert_eq!(req["params"]["id"], "m-q");
+                        if req["params"]["message"]["parts"]
+                            == json!([{"type": "text", "text": "queue boom"}])
+                        {
+                            let frame = json!({"id": id, "error": {
+                                "code": -32000, "message": "queue is full"}})
+                            .to_string();
+                            ws.send(Message::Text(frame.into())).unwrap();
+                            continue;
+                        }
+                        json!({})
+                    }
+                    "threads.steer" => {
+                        assert_eq!(req["params"]["thread_id"], "t1");
+                        assert_eq!(req["params"]["id"], "m-q");
+                        assert_eq!(req["params"]["expected_turn_id"], "turn-9");
+                        // Named turn ended: conflict refusal,
+                        // nothing recorded (v1 steer_turn_ended).
+                        let frame = json!({"id": id, "error": {
+                            "code": -32000, "message": "that turn ended",
+                            "data": {"problem": {
+                                "kind": "conflict",
+                                "subject": "steer_turn_ended"}}}})
+                        .to_string();
+                        ws.send(Message::Text(frame.into())).unwrap();
+                        continue;
+                    }
                     "threads.send" => {
                         assert_eq!(req["params"]["thread_id"], "t1");
+                        assert_eq!(req["params"]["message_id"], "m-1");
                         if req["params"]["message"]["parts"]
                             == json!([{"type": "text", "text": "drop me"}])
                         {
@@ -5332,8 +5488,9 @@ mod tests {
                     media_type: "image/png".to_owned(),
                     size: 3,
                 }],
-                steer: false,
-                message_id: String::new(),
+                delivery: Delivery::Send,
+                message_id: "m-1".to_owned(),
+                expected_turn_id: None,
             })))
             .unwrap();
         let Event::SendSettled(created) = next(&handle) else {
@@ -5357,14 +5514,69 @@ mod tests {
                 permission_mode: None,
                 text: "again".to_owned(),
                 attachments: Vec::new(),
-                steer: false,
-                message_id: String::new(),
+                delivery: Delivery::Send,
+                message_id: "m-1".to_owned(),
+                expected_turn_id: None,
             })))
             .unwrap();
         let Event::SendSettled(busy) = next(&handle) else {
             unreachable!("expected busy settle");
         };
         assert_eq!(busy.unwrap_err(), "thread is busy");
+        // Busy-thread follow-ups queue (v1 queue.add): the
+        // settle is queued, a queue refusal settles named,
+        // and a steer whose named turn ended requeues under
+        // its own id instead of failing.
+        let follow_up = |delivery: Delivery, text: &str| {
+            Command::Send(Box::new(SendRequest {
+                thread_id: Some("t1".to_owned()),
+                project_id: None,
+                provider_kind: "codex".to_owned(),
+                provider_instance: "default".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                text: text.to_owned(),
+                attachments: Vec::new(),
+                delivery,
+                message_id: "m-q".to_owned(),
+                expected_turn_id: (delivery == Delivery::Steer).then(|| "turn-9".to_owned()),
+            }))
+        };
+        handle
+            .commands
+            .send(follow_up(Delivery::Queue, "later"))
+            .unwrap();
+        let Event::SendSettled(queued) = next(&handle) else {
+            unreachable!("expected queue settle");
+        };
+        let queued = queued.unwrap();
+        assert_eq!(queued.thread_id, "t1");
+        assert!(queued.queued, "queue.add settles queued");
+        assert!(
+            matches!(next(&handle), Event::Lists(_)),
+            "refresh after queue"
+        );
+        handle
+            .commands
+            .send(follow_up(Delivery::Queue, "queue boom"))
+            .unwrap();
+        let Event::SendSettled(refused) = next(&handle) else {
+            unreachable!("expected queue refusal settle");
+        };
+        assert_eq!(refused.unwrap_err(), "queue is full");
+        handle
+            .commands
+            .send(follow_up(Delivery::Steer, "join in"))
+            .unwrap();
+        let Event::SendSettled(requeued) = next(&handle) else {
+            unreachable!("expected requeue settle");
+        };
+        assert!(requeued.unwrap().queued, "refused steer queues in line");
+        assert!(
+            matches!(next(&handle), Event::Lists(_)),
+            "refresh after requeue"
+        );
         handle
             .commands
             .send(Command::OpenThread("t1".to_owned()))
@@ -5489,8 +5701,9 @@ mod tests {
                 permission_mode: None,
                 text: "drop me".to_owned(),
                 attachments: Vec::new(),
-                steer: false,
-                message_id: String::new(),
+                delivery: Delivery::Send,
+                message_id: "m-1".to_owned(),
+                expected_turn_id: None,
             })))
             .unwrap();
         let Event::SendSettled(lost) = next(&handle) else {
