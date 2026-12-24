@@ -141,6 +141,10 @@ pub struct Turn {
     pub assistant_seq: i64,
     /// Daemon message id of the user entry (steer matching).
     pub id: String,
+    /// Daemon turn id from the assistant entry; empty until
+    /// one lands. A steer names the running one
+    /// (`expected_turn_id`, v1 `runningTurnId`).
+    pub turn_id: String,
     /// Agent accepted this user message into the running
     /// turn (#1587): "Steered" label above the bubble.
     pub steered: bool,
@@ -4903,6 +4907,11 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                 let Some(turn) = turns.last_mut() else {
                     continue;
                 };
+                if turn.turn_id.is_empty()
+                    && let Some(turn_id) = entry.get("turn_id").and_then(serde_json::Value::as_str)
+                {
+                    turn.turn_id = turn_id.to_owned();
+                }
                 if turn.assistant_seq == 0 {
                     turn.assistant_seq = seq;
                 }
