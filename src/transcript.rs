@@ -39,7 +39,7 @@ static EDIT_SQ: Icon = glyph(
 );
 static FORK: Icon = glyph(
     "fork",
-    r#"<circle cx="6" cy="5" r="3" fill="currentColor"/><circle cx="18" cy="5" r="3" fill="currentColor"/><circle cx="12" cy="19" r="3" fill="currentColor"/><path d="M6 7.6v2.9a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7.6M12 12.5v3.9" fill="none" stroke="currentColor" stroke-width="2.1"/>"#,
+    r#"<circle cx="18" cy="5" r="3" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="6" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="18" cy="19" r="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="m8.6 10.6 6.8-4.2M8.6 13.4l6.8 4.2" stroke="currentColor" stroke-width="1.9"/>"#,
 );
 // Last-turn-only regenerate (rich-bottom footer 4 carries a
 // sixth icon; earlier footers carry five).
