@@ -209,7 +209,7 @@ static LIST_GLYPH: Icon = glyph(
 );
 static BOARD_GLYPH: Icon = glyph(
     "view-board",
-    r#"<rect x="3.5" y="4" width="7" height="16" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="13.5" y="4" width="7" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+    r#"<rect x="4" y="4" width="16" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9.3 4v16M14.7 4v16" stroke="currentColor" stroke-width="2"/>"#,
 );
 static SPLIT: Icon = glyph(
     "split-right",
@@ -1977,7 +1977,7 @@ fn segmented(
                 .px(9.0)
                 .radius(6.0)
                 .fill(if on { t.composer } else { Color::TRANSPARENT })
-                .shadow(if on { 1.0 } else { 0.0 }, 3.0, Color::BLACK.alpha(0.10))
+                .shadow(if on { 1.0 } else { 0.0 }, 3.0, Color::BLACK.alpha(0.04))
                 .hover(t.wash(0.04))
                 .on_press(move |s: &mut State| pick(s, i))
                 .child(label(
@@ -4799,11 +4799,7 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
                             s.rest.intent("tailscale.download".to_owned());
                         },
                     ))
-                    .child(icon(&WIFI, 16.0).color(if t.dark {
-                        hue(0x0041_88C3)
-                    } else {
-                        hue(0x006F_B6F1)
-                    })),
+                    .child(icon(&WIFI, 16.0).color(t.dim(0.55))),
             )
             .child(el().h(1.0).fill(t.wash(0.09)));
     }
@@ -7432,7 +7428,7 @@ pub fn tasks_header_controls(s: &State, t: Tokens) -> El {
                 .gap(2.0)
                 .padding(2.0)
                 .radius(8.0)
-                .fill(t.wash(0.07))
+                .fill(t.wash(if t.dark { 0.075 } else { 0.045 }))
                 .child(seg(
                     "task-view-0",
                     &LIST_GLYPH,
@@ -7458,7 +7454,7 @@ pub fn tasks_header_controls(s: &State, t: Tokens) -> El {
                 .gap(6.0)
                 .px(10.0)
                 .radius(8.0)
-                .fill(t.wash(0.07))
+                .fill(t.wash(if t.dark { 0.075 } else { 0.045 }))
                 .hover(t.wash(0.10))
                 .on_press(|s: &mut State| {
                     s.rest.task_display_open = !s.rest.task_display_open;

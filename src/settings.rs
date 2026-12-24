@@ -4189,7 +4189,7 @@ fn select_mark(
         trigger = trigger.child(icon(glyph, 14.0).color(color));
     }
     trigger
-        .child(label(value, 13.5, 400.0, t.text).truncate())
+        .child(label(value, 13.5, 400.0, t.text).truncate().grow(1.0))
         .child(icon(&CHEV_D, 12.0).color(t.dim(0.5)))
 }
 
@@ -4752,7 +4752,7 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                             s.settings.patch("default_provider", name);
                         },
                     )
-                    .min_w(160.0),
+                    .w(144.0),
                     t,
                 ),
                 setting_row(
@@ -4769,7 +4769,7 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
                             s.settings.patch("default_permission_mode", name);
                         },
                     )
-                    .min_w(160.0),
+                    .w(144.0),
                     t,
                 ),
                 switch_row(
@@ -4874,7 +4874,7 @@ fn segmented(
                 .a11y_selected(on)
                 .h(24.0)
                 .items_center()
-                .px(11.0)
+                .px(13.0)
                 .radius(12.0)
                 .fill(if on {
                     accent(t).alpha(if t.dark { 0.16 } else { 0.12 })
@@ -10817,7 +10817,6 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .items_center()
             .px(5.0)
             .radius(5.0)
-            .fill(t.wash(0.06))
             .border(1.0, t.wash(0.10))
             .child(label(keys, 11.0, 500.0, t.dim(0.50)))
     };
@@ -12506,14 +12505,14 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                         .child(
                             el().size(36.0, 36.0)
                                 .radius(8.0)
-                                .fill(t.card)
+                                .fill(hue(if t.dark { 0x0017_1717 } else { 0x00F3_F3EE }))
                                 .border(1.0, t.wash(0.10))
                                 .absolute(-4.0, 1.0),
                         )
                         .child(
                             el().size(36.0, 36.0)
                                 .radius(8.0)
-                                .fill(t.card)
+                                .fill(hue(if t.dark { 0x0017_1717 } else { 0x00F3_F3EE }))
                                 .border(1.0, t.wash(0.10))
                                 .absolute(4.0, 1.0),
                         )
@@ -12521,7 +12520,7 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
                             el().size(36.0, 36.0)
                                 .radius(8.0)
                                 .center()
-                                .fill(t.card)
+                                .fill(hue(if t.dark { 0x0017_1717 } else { 0x00F3_F3EE }))
                                 .border(1.0, t.wash(0.10))
                                 .shadow(1.0, 3.0, Color::BLACK.alpha(0.05))
                                 .child(icon(&CAL_LINES, 18.0).color(t.dim(0.75))),
