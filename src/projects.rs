@@ -21,7 +21,7 @@ mod overlay;
 pub(crate) use overlay::FOLDER_PLUS;
 pub use overlay::overlay;
 
-use rune::{Color, El, TextEdit, col, el, icon, row};
+use rune::{Color, El, TextEdit, col, el, row};
 
 use crate::{State, Status, Tokens, label};
 
