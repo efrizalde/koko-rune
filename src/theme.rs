@@ -1,9 +1,11 @@
 //! Color themes (v1 `theme/catalog.ts` + `theme/store.ts` at
 //! `8b581ff`, PR #1715 theme studio): the built-in catalog
 //! (6 signature + the editor/minimal seed catalog), the seed
-//! color math, and per-variant active ids persisted in
-//! `theme-studio.json` under this app's own root (never v1's
-//! config dir). Custom themes, import/export, syntax/terminal
+//! color math, per-variant active ids persisted in
+//! `theme-studio.json`, and custom themes as one JSON file
+//! per theme under `themes/` (studio sheet slice), all under
+//! this app's own root (never v1's config dir).
+//! Import/export beyond the Koko share code, syntax/terminal
 //! palettes, and window backdrops are owed slices; see
 //! docs/theme-studio-port.md. The default `koko` theme keeps
 //! the exact pre-delta tokens (`Tokens::of` fast path in
@@ -21,6 +23,10 @@ pub enum Variant {
 impl Variant {
     pub fn is_dark(self) -> bool {
         self == Self::Dark
+    }
+
+    pub fn name(self) -> &'static str {
+        if self.is_dark() { "dark" } else { "light" }
     }
 }
 
@@ -504,6 +510,423 @@ pub fn find(id: &str, variant: Variant) -> &'static Def {
         })
 }
 
+/// Owned theme definition (v1 `KokoThemeDefinition`): a
+/// built-in catalog entry or a custom theme from `themes/`.
+/// Seed colors plus the contrast strength; fonts/syntax and
+/// any other seed keys ride along verbatim in `seed_rest` /
+/// `syntax` so saving never clobbers what this slice does
+/// not render yet (fonts/syntax land with slice 6).
+#[derive(Debug, Clone)]
+pub struct ThemeDef {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub variant: Variant,
+    pub category: Category,
+    pub builtin: bool,
+    pub surface: u32,
+    pub ink: u32,
+    pub accent: u32,
+    pub diff_added: u32,
+    pub diff_removed: u32,
+    pub skill: u32,
+    /// Seed contrast strength 0..=100 (v1 `seed.contrast`).
+    pub contrast: u8,
+    /// File under `themes/` for custom themes.
+    pub custom_file: Option<std::path::PathBuf>,
+    /// Untouched seed keys (fonts, opaqueWindows, ...).
+    seed_rest: Value,
+    /// Untouched syntax slots, hex-validated on load.
+    syntax: Option<Value>,
+}
+
+impl From<&Def> for ThemeDef {
+    fn from(def: &Def) -> Self {
+        Self {
+            id: def.id.to_owned(),
+            name: def.name.to_owned(),
+            description: (!def.description.is_empty()).then(|| def.description.to_owned()),
+            variant: def.variant,
+            category: def.category,
+            builtin: true,
+            surface: def.surface,
+            ink: def.ink,
+            accent: def.accent,
+            diff_added: def.diff_added,
+            diff_removed: def.diff_removed,
+            skill: def.skill,
+            contrast: 0,
+            custom_file: None,
+            seed_rest: json!({ "fonts": { "ui": null, "code": null }, "opaqueWindows": false }),
+            syntax: None,
+        }
+    }
+}
+
+impl ThemeDef {
+    /// v1 `isDefaultKokoTheme`: only the built-in `koko`
+    /// pair takes the exact pre-delta token fast path; a
+    /// custom theme slugged `koko` still derives.
+    pub fn is_default_koko(&self) -> bool {
+        self.id == DEFAULT_ID && self.builtin
+    }
+
+    /// One preserved custom syntax slot (`syntax.keyword`
+    /// etc.), hex-validated on load; `None` for built-ins.
+    pub fn syntax_slot(&self, name: &str) -> Option<u32> {
+        self.syntax
+            .as_ref()?
+            .get(name)?
+            .as_str()
+            .and_then(parse_hex6)
+    }
+
+    /// The six studio color fields in v1 sheet order:
+    /// Background, Text, Accent, Added, Removed, Highlight.
+    pub fn colors(&self) -> [u32; 6] {
+        [
+            self.surface,
+            self.ink,
+            self.accent,
+            self.diff_added,
+            self.diff_removed,
+            self.skill,
+        ]
+    }
+
+    pub fn set_color(&mut self, index: usize, rgb: u32) {
+        match index {
+            0 => self.surface = rgb,
+            1 => self.ink = rgb,
+            2 => self.accent = rgb,
+            3 => self.diff_added = rgb,
+            4 => self.diff_removed = rgb,
+            _ => self.skill = rgb,
+        }
+    }
+
+    /// Serialized seed (v1 `ChromeTheme` shape): known keys
+    /// from the fields, the rest preserved verbatim.
+    fn seed_json(&self) -> Value {
+        let mut seed = if self.seed_rest.is_object() {
+            self.seed_rest.clone()
+        } else {
+            json!({})
+        };
+        seed["surface"] = json!(hex_string(self.surface));
+        seed["ink"] = json!(hex_string(self.ink));
+        seed["accent"] = json!(hex_string(self.accent));
+        seed["contrast"] = json!(self.contrast);
+        seed["semanticColors"] = json!({
+            "diffAdded": hex_string(self.diff_added),
+            "diffRemoved": hex_string(self.diff_removed),
+            "skill": hex_string(self.skill),
+        });
+        seed
+    }
+
+    /// `themes/*.json` file body (v1 `saveCustomTheme`).
+    fn file_json(&self) -> Value {
+        let mut out = json!({
+            "id": self.id,
+            "name": self.name,
+            "variant": self.variant.name(),
+            "seed": self.seed_json(),
+        });
+        if let Some(description) = &self.description {
+            out["description"] = json!(description);
+        }
+        if let Some(syntax) = &self.syntax {
+            out["syntax"] = syntax.clone();
+        }
+        out
+    }
+
+    /// Share code (v1 `exportThemeShareString` without a
+    /// background; backdrops are slice 7).
+    pub fn share_string(&self) -> String {
+        let mut payload = json!({
+            "v": 1,
+            "id": self.id,
+            "name": self.name,
+            "variant": self.variant.name(),
+            "seed": self.seed_json(),
+        });
+        if let Some(syntax) = &self.syntax {
+            payload["syntax"] = syntax.clone();
+        }
+        format!("koko-theme-v1:{payload}")
+    }
+}
+
+/// v1 `themeSlug`: lowercase, non-alphanumeric runs to `-`,
+/// trimmed, 40 chars, never empty.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out: String = out.trim_matches('-').chars().take(40).collect();
+    let out = out.trim_end_matches('-');
+    if out.is_empty() {
+        "custom-theme".to_owned()
+    } else {
+        out.to_owned()
+    }
+}
+
+/// `#rrggbb` lowercase (v1 seed spelling).
+pub fn hex_string(rgb: u32) -> String {
+    format!("#{rgb:06x}")
+}
+
+/// Strict v1 `isValidHex6` + parse: `#` then 6 hex digits.
+pub fn parse_hex6(text: &str) -> Option<u32> {
+    let hex = text.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// Import-side hex cleanup (v1 `cleanHex`): 6-digit, 3-digit
+/// doubled, or 8-digit with the alpha dropped.
+fn clean_hex(value: Option<&Value>) -> Option<u32> {
+    let text = value?.as_str()?.trim();
+    if let Some(rgb) = parse_hex6(text) {
+        return Some(rgb);
+    }
+    let hex = text.strip_prefix('#')?;
+    if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let doubled: String = hex.chars().flat_map(|c| [c, c]).collect();
+        return u32::from_str_radix(&doubled, 16).ok();
+    }
+    if hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return u32::from_str_radix(&hex[..6], 16).ok();
+    }
+    None
+}
+
+/// Default seed colors per variant (v1
+/// `DEFAULT_CHROME_THEME_BY_VARIANT`): the tolerant-parse
+/// fallback for missing/invalid custom seed colors.
+fn default_seed(variant: Variant) -> [u32; 6] {
+    match variant {
+        Variant::Dark => [0x151515, 0xF1F0EA, 0xD8F795, 0x40C977, 0xFA423E, 0xAD7BF9],
+        Variant::Light => [0xF1F0EA, 0x151515, 0x526D28, 0x00A240, 0xBA2623, 0x924FF7],
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// Tolerant custom-theme parse (v1 `parseCustomThemeFile` +
+/// `normalizeChromeTheme`): a seed object is required, bad
+/// colors fall back to the variant defaults, name/id are
+/// sanitized, syntax slots keep only valid hex entries.
+fn parse_custom(value: &Value, fallback_name: &str) -> Option<ThemeDef> {
+    let seed = value.get("seed")?.as_object()?;
+    let variant = if value.get("variant").and_then(Value::as_str) == Some("light") {
+        Variant::Light
+    } else {
+        Variant::Dark
+    };
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| fallback_name.to_owned(), |name| truncate_chars(name, 48));
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| slug(&name), slug);
+    let defaults = default_seed(variant);
+    let semantic = seed.get("semanticColors");
+    let color = |key: &str, fallback: u32| clean_hex(seed.get(key)).unwrap_or(fallback);
+    let semantic_color =
+        |key: &str, fallback: u32| clean_hex(semantic.and_then(|s| s.get(key))).unwrap_or(fallback);
+    let contrast = seed
+        .get("contrast")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite())
+        .map_or(0, |c| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "rounded and clamped to 0..=100 first"
+            )]
+            let clamped = c.round().clamp(0.0, 100.0) as u8;
+            clamped
+        });
+    let mut seed_rest = Value::Object(seed.clone());
+    if let Some(obj) = seed_rest.as_object_mut() {
+        for key in ["surface", "ink", "accent", "contrast", "semanticColors"] {
+            obj.remove(key);
+        }
+    }
+    let syntax = value
+        .get("syntax")
+        .and_then(Value::as_object)
+        .and_then(|slots| {
+            let kept: serde_json::Map<String, Value> = slots
+                .iter()
+                .filter_map(|(key, slot)| {
+                    let text = slot.as_str()?.trim();
+                    parse_hex6(text).map(|_| (key.clone(), json!(text.to_lowercase())))
+                })
+                .collect();
+            (!kept.is_empty()).then_some(Value::Object(kept))
+        });
+    Some(ThemeDef {
+        id,
+        name,
+        description: value
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| truncate_chars(text, 120)),
+        variant,
+        category: Category::Custom,
+        builtin: false,
+        surface: color("surface", defaults[0]),
+        ink: color("ink", defaults[1]),
+        accent: color("accent", defaults[2]),
+        diff_added: semantic_color("diffAdded", defaults[3]),
+        diff_removed: semantic_color("diffRemoved", defaults[4]),
+        skill: semantic_color("skill", defaults[5]),
+        contrast,
+        custom_file: None,
+        seed_rest,
+        syntax,
+    })
+}
+
+/// Import a Koko share code or a `themes/*.json` body (v1
+/// `parseKokoPayload` core; Codex/VS Code/Zed/Ghostty/base16
+/// importers are slice 5). Surface/ink/accent must be valid
+/// hex here, unlike the tolerant file load.
+pub fn import_text(raw: &str) -> Result<ThemeDef, String> {
+    let text = raw.trim();
+    let json_text = text.strip_prefix("koko-theme-v1:").unwrap_or(text);
+    let value: Value = serde_json::from_str(json_text)
+        .map_err(|_| "That doesn't look like a Koko theme code or theme JSON.".to_owned())?;
+    let seed = value
+        .get("seed")
+        .filter(|seed| seed.is_object())
+        .ok_or_else(|| "Missing theme colors in Koko theme data.".to_owned())?;
+    for key in ["surface", "ink", "accent"] {
+        if clean_hex(seed.get(key)).is_none() {
+            return Err(
+                "Koko themes require valid 6-digit hex colors for surface, ink, and accent."
+                    .to_owned(),
+            );
+        }
+    }
+    let mut def = parse_custom(&value, "Custom theme")
+        .ok_or_else(|| "Missing theme colors in Koko theme data.".to_owned())?;
+    // v1 infers the variant from the surface when undeclared.
+    if !matches!(
+        value.get("variant").and_then(Value::as_str),
+        Some("light" | "dark")
+    ) {
+        def.variant = if luminance(def.surface) > 0.45 {
+            Variant::Light
+        } else {
+            Variant::Dark
+        };
+    }
+    if def.name.trim().is_empty() {
+        def.name = "Custom theme".to_owned();
+    }
+    Ok(def)
+}
+
+/// v1 `hexToHsl`: hue 0..=360, saturation/lightness percent.
+pub fn hex_to_hsl(rgb: u32) -> (u16, u8, u8) {
+    let [r, g, b] = channels(rgb).map(|c| c / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "rounded percents/degrees are in range"
+    )]
+    let pct = |v: f32| (v * 100.0).round() as u8;
+    if d == 0.0 {
+        return (0, 0, pct(l));
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h = if (max - r).abs() < f32::EPSILON {
+        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
+    } else if (max - g).abs() < f32::EPSILON {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "hue rounds into 0..=360"
+    )]
+    let hue = (h * 360.0).round() as u16;
+    (hue, pct(s), pct(l))
+}
+
+/// v1 `hslToHex`.
+pub fn hsl_to_hex(h: u16, s: u8, l: u8) -> u32 {
+    let hn = f32::from(h % 360) / 360.0;
+    let sn = f32::from(s.min(100)) / 100.0;
+    let ln = f32::from(l.min(100)) / 100.0;
+    if sn == 0.0 {
+        let v = ln * 255.0;
+        return pack([v, v, v]);
+    }
+    let q = if ln < 0.5 {
+        ln * (1.0 + sn)
+    } else {
+        ln + sn - ln * sn
+    };
+    let p = 2.0 * ln - q;
+    let hue = |t: f32| {
+        let mut x = t;
+        if x < 0.0 {
+            x += 1.0;
+        }
+        if x > 1.0 {
+            x -= 1.0;
+        }
+        if x < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * x
+        } else if x < 0.5 {
+            q
+        } else if x < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - x) * 6.0
+        } else {
+            p
+        }
+    };
+    pack([
+        hue(hn + 1.0 / 3.0) * 255.0,
+        hue(hn) * 255.0,
+        hue(hn - 1.0 / 3.0) * 255.0,
+    ])
+}
+
 // Color math (v1 catalog.ts): mix, WCAG luminance/contrast,
 // ensure-contrast, on-accent pick. Colors are 0xRRGGBB.
 
@@ -583,14 +1006,24 @@ pub fn on_accent(accent: u32) -> u32 {
     }
 }
 
-/// Per-variant active theme ids (v1 `theme-studio.json`
-/// version 1 `activeThemeIds`; the `backgrounds` half of the
-/// file is preserved verbatim on save until the backdrop
-/// slice lands, so this lane never clobbers it).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backgrounds {
+    Preserve,
+    Write,
+}
+
+/// Per-variant active theme ids + custom themes (v1
+/// `theme/store.ts`): `theme-studio.json` version 1
+/// `activeThemeIds` (the `backgrounds` half belongs to
+/// `BackgroundState`; saves preserve the stored half, see
+/// `save`) and one JSON file per custom
+/// theme under `themes/`, all in this app's own root.
 #[derive(Debug, Clone)]
 pub struct ThemeState {
     pub dark_id: String,
     pub light_id: String,
+    /// Custom themes from `themes/*.json`, name-sorted.
+    pub custom: Vec<ThemeDef>,
     /// Last save failure, named in the picker.
     pub error: Option<String>,
     /// Persist selections to disk. Live state does; seeded
@@ -599,6 +1032,8 @@ pub struct ThemeState {
     pub persist: bool,
     /// Untouched remainder of the loaded file (backgrounds).
     rest: Value,
+    /// Test seam: app root override (never set live).
+    root_override: Option<std::path::PathBuf>,
 }
 
 impl Default for ThemeState {
@@ -606,23 +1041,63 @@ impl Default for ThemeState {
         Self {
             dark_id: DEFAULT_ID.to_owned(),
             light_id: DEFAULT_ID.to_owned(),
+            custom: Vec::new(),
             error: None,
             persist: true,
             rest: json!({}),
+            root_override: None,
         }
     }
 }
 
+/// Atomic write like v1: tmp beside the target, rename.
+fn atomic_write(path: &std::path::Path, text: &str) -> Result<(), String> {
+    let root = path
+        .parent()
+        .ok_or_else(|| "no app data directory".to_owned())?;
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .map_or_else(|| "theme".to_owned(), |n| n.to_string_lossy().into_owned());
+    let tmp = root.join(format!(".{name}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
 impl ThemeState {
-    pub fn active(&self, variant: Variant) -> &'static Def {
-        find(
-            if variant.is_dark() {
-                &self.dark_id
-            } else {
-                &self.light_id
-            },
-            variant,
-        )
+    /// Themes for a variant: built-ins then customs (v1
+    /// `listThemesForVariant`).
+    pub fn list(&self, variant: Variant) -> Vec<ThemeDef> {
+        list(variant)
+            .into_iter()
+            .map(ThemeDef::from)
+            .chain(
+                self.custom
+                    .iter()
+                    .filter(|def| def.variant == variant)
+                    .cloned(),
+            )
+            .collect()
+    }
+
+    /// Resolved theme for a variant (v1 `findTheme`): a
+    /// custom match first, then built-in, then default Koko.
+    /// The studio sheet's live preview overlays this in the
+    /// view (v1 `previewThemes`), never persisted.
+    pub fn active(&self, variant: Variant) -> ThemeDef {
+        let id = if variant.is_dark() {
+            &self.dark_id
+        } else {
+            &self.light_id
+        };
+        if let Some(custom) = self
+            .custom
+            .iter()
+            .find(|def| def.id == *id && def.variant == variant)
+        {
+            return custom.clone();
+        }
+        ThemeDef::from(find(id, variant))
     }
 
     /// Tolerant parse (v1 `loadFromDisk`): bad shapes fall
@@ -650,6 +1125,7 @@ impl ThemeState {
             error: None,
             persist: true,
             rest,
+            ..Self::default()
         }
     }
 
@@ -667,22 +1143,67 @@ impl ThemeState {
         out
     }
 
-    fn path() -> Option<std::path::PathBuf> {
+    fn default_root() -> Option<std::path::PathBuf> {
         crate::bundle::data_dir()
             .parent()
-            .map(|root| root.join("theme-studio.json"))
+            .map(std::path::Path::to_path_buf)
+    }
+
+    fn root(&self) -> Option<std::path::PathBuf> {
+        self.root_override.clone().or_else(Self::default_root)
+    }
+
+    fn path(&self) -> Option<std::path::PathBuf> {
+        self.root().map(|root| root.join("theme-studio.json"))
+    }
+
+    fn themes_dir(&self) -> Option<std::path::PathBuf> {
+        self.root().map(|root| root.join("themes"))
     }
 
     /// Loads live only (seeded scenes keep the default Koko
     /// theme); a missing/unreadable file is the defaults.
+    /// Custom themes load even when the state file is bad
+    /// (v1 `loadFromDisk`).
     pub fn load() -> Self {
-        let Some(path) = Self::path() else {
-            return Self::default();
-        };
-        std::fs::read_to_string(path)
-            .ok()
+        let mut state = Self::default()
+            .path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .map_or_else(Self::default, |value| Self::parse(&value))
+            .map_or_else(Self::default, |value| Self::parse(&value));
+        state.custom = state.load_custom();
+        state
+    }
+
+    /// `themes/*.json` (v1 `loadCustomThemes`): bad files
+    /// skipped, sorted by name.
+    fn load_custom(&self) -> Vec<ThemeDef> {
+        let Some(dir) = self.themes_dir() else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let fallback = path
+                .file_stem()
+                .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+            let parsed = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|value| parse_custom(&value, &fallback));
+            if let Some(mut def) = parsed {
+                def.custom_file = Some(path);
+                items.push(def);
+            }
+        }
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        items
     }
 
     /// Selects a theme for a variant and persists (v1
@@ -690,11 +1211,15 @@ impl ThemeState {
     /// instead of pretending the choice stuck. The in-memory
     /// choice still applies for the session.
     pub fn select(&mut self, variant: Variant, id: &str) {
-        let target = find(id, variant);
+        let target = self
+            .custom
+            .iter()
+            .find(|def| def.id == id && def.variant == variant)
+            .map_or_else(|| find(id, variant).id.to_owned(), |def| def.id.clone());
         if variant.is_dark() {
-            self.dark_id = target.id.to_owned();
+            self.dark_id = target;
         } else {
-            self.light_id = target.id.to_owned();
+            self.light_id = target;
         }
         self.error = if self.persist {
             self.save().err()
@@ -741,22 +1266,128 @@ impl ThemeState {
             }
         }
         self.error = if self.persist {
-            self.save().err()
+            self.save_writing_backgrounds().err()
         } else {
             None
         };
     }
-    fn save(&self) -> Result<(), String> {
-        let path = Self::path().ok_or_else(|| "no app data directory".to_owned())?;
-        let root = path
-            .parent()
+
+    /// Saves a custom theme to `themes/` and activates it
+    /// (v1 `saveCustomTheme(def, true)`, the only caller). The file write is real and atomic; a
+    /// failure returns the reason and the sheet stays open.
+    pub fn save_custom(&mut self, def: &ThemeDef) -> Result<ThemeDef, String> {
+        let dir = self
+            .themes_dir()
             .ok_or_else(|| "no app data directory".to_owned())?;
-        std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-        // Atomic write like v1: tmp beside the target, rename.
-        let tmp = root.join(format!(".theme-studio.json.tmp-{}", std::process::id()));
-        let text = serde_json::to_string_pretty(&self.to_json()).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        let mut saved = def.clone();
+        saved.id = slug(if def.id.is_empty() {
+            &def.name
+        } else {
+            &def.id
+        });
+        saved.name = {
+            let name = truncate_chars(def.name.trim(), 48);
+            if name.is_empty() {
+                "Custom theme".to_owned()
+            } else {
+                name
+            }
+        };
+        saved.category = Category::Custom;
+        saved.builtin = false;
+        saved.description = def
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| truncate_chars(text, 120));
+        let file = match &def.custom_file {
+            Some(file) if file.parent() == Some(dir.as_path()) => file.clone(),
+            _ => dir.join(format!("{}-{}.json", saved.variant.name(), saved.id)),
+        };
+        saved.custom_file = Some(file.clone());
+        let text = serde_json::to_string_pretty(&saved.file_json()).map_err(|e| e.to_string())?;
+        atomic_write(&file, &text)?;
+        // Also drop a same-file entry: flipping the base
+        // mode on edit rewrites that file, so the old-variant
+        // row must not linger (v1 leaves it until reload).
+        self.custom.retain(|item| {
+            !(item.id == saved.id && item.variant == saved.variant)
+                && item.custom_file != saved.custom_file
+        });
+        self.custom.push(saved.clone());
+        self.custom.sort_by(|a, b| a.name.cmp(&b.name));
+        if saved.variant.is_dark() {
+            self.dark_id = saved.id.clone();
+        } else {
+            self.light_id = saved.id.clone();
+        }
+        self.error = self.save().err();
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        Ok(saved)
+    }
+
+    /// Deletes a custom theme file (v1 `deleteCustomTheme`):
+    /// a vanished file still detaches from memory; deleting
+    /// the active theme resets that variant to default Koko.
+    pub fn delete_custom(&mut self, id: &str, variant: Variant) -> bool {
+        let Some(index) = self
+            .custom
+            .iter()
+            .position(|def| def.id == id && def.variant == variant)
+        else {
+            return false;
+        };
+        let target = self.custom.remove(index);
+        if let Some(file) = &target.custom_file {
+            let _ = std::fs::remove_file(file);
+        }
+        let active_id = if variant.is_dark() {
+            &mut self.dark_id
+        } else {
+            &mut self.light_id
+        };
+        if *active_id == target.id {
+            *active_id = DEFAULT_ID.to_owned();
+            self.error = if self.persist {
+                self.save().err()
+            } else {
+                None
+            };
+        }
+        true
+    }
+
+    /// Read-modify-write: the `backgrounds` half is owned
+    /// by `BackgroundState` (its own read-modify-write), so
+    /// a theme save must not clobber a backdrop written
+    /// since this state loaded. `clear_background` is the
+    /// one writer that means to change that half.
+    fn save(&self) -> Result<(), String> {
+        self.save_inner(Backgrounds::Preserve)
+    }
+
+    fn save_writing_backgrounds(&self) -> Result<(), String> {
+        self.save_inner(Backgrounds::Write)
+    }
+
+    fn save_inner(&self, backgrounds: Backgrounds) -> Result<(), String> {
+        let path = self
+            .path()
+            .ok_or_else(|| "no app data directory".to_owned())?;
+        let mut out = self.to_json();
+        if backgrounds == Backgrounds::Preserve
+            && let Some(stored) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|value| value.get("backgrounds").cloned())
+        {
+            out["backgrounds"] = stored;
+        }
+        let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+        atomic_write(&path, &text)
     }
 }
 
@@ -846,9 +1477,202 @@ mod tests {
     }
 
     #[test]
+    fn theme_save_preserves_stored_backgrounds() {
+        // BackgroundState writes the backgrounds half of the
+        // same file; a later theme select must not clobber
+        // it with the stale half captured at load.
+        let root =
+            std::env::temp_dir().join(format!("koko-rune-theme-test-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(
+            root.join("theme-studio.json"),
+            r#"{"version":1,"backgrounds":{"dark":{"kind":"gradient","angle":45}}}"#,
+        )
+        .expect("seed file");
+        let mut state = ThemeState {
+            root_override: Some(root.clone()),
+            ..ThemeState::default()
+        };
+        state.select(Variant::Dark, "dracula");
+        let out: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("theme-studio.json")).expect("state file"),
+        )
+        .expect("state json");
+        assert_eq!(out["activeThemeIds"]["dark"], "dracula");
+        assert_eq!(out["backgrounds"]["dark"]["kind"], "gradient");
+        assert_eq!(out["backgrounds"]["dark"]["angle"], 45);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn sidebar_opacity_default_is_80() {
         // v1 8b581ff defaultVariantMaterial (was 90).
         assert_eq!(DEFAULT_SIDEBAR_OPACITY, 80);
         assert_eq!(Category::Signature.id(), "signature");
+    }
+
+    #[test]
+    fn slug_matches_v1() {
+        assert_eq!(slug("Koko Carbon Custom"), "koko-carbon-custom");
+        assert_eq!(slug("  --My Theme!!  "), "my-theme");
+        assert_eq!(slug(""), "custom-theme");
+        assert_eq!(slug("!!!"), "custom-theme");
+        assert_eq!(slug(&"a".repeat(50)).len(), 40);
+    }
+
+    #[test]
+    fn custom_parse_is_tolerant() {
+        // Bad colors fall back to variant defaults, name/id
+        // sanitize, syntax keeps only valid hex, seed extras
+        // (fonts) survive a save roundtrip.
+        let raw = json!({
+            "id": "My Theme!",
+            "name": "  My Theme  ",
+            "variant": "light",
+            "description": "  soft  ",
+            "seed": {
+                "surface": "#fafafa",
+                "ink": "nope",
+                "accent": "#0169cc",
+                "contrast": 140,
+                "fonts": { "ui": "Inter", "code": null },
+                "semanticColors": { "diffAdded": "#00a240" },
+            },
+            "syntax": { "keyword": "#FF79C6", "string": "junk" },
+        });
+        let def = parse_custom(&raw, "fallback").expect("seed object parses");
+        assert_eq!(def.id, "my-theme");
+        assert_eq!(def.name, "My Theme");
+        assert_eq!(def.variant, Variant::Light);
+        assert_eq!(def.surface, 0xFAFAFA);
+        assert_eq!(def.ink, 0x151515);
+        assert_eq!(def.contrast, 100);
+        assert_eq!(def.diff_removed, 0xBA2623);
+        let out = def.file_json();
+        assert_eq!(out["seed"]["fonts"]["ui"], "Inter");
+        assert_eq!(out["seed"]["surface"], "#fafafa");
+        assert_eq!(out["syntax"]["keyword"], "#ff79c6");
+        assert!(out["syntax"].get("string").is_none());
+        // No seed object, no theme (v1 skips the file).
+        assert!(parse_custom(&json!({ "name": "x" }), "x").is_none());
+        assert!(parse_custom(&json!("junk"), "x").is_none());
+    }
+
+    #[test]
+    fn share_code_roundtrip() {
+        let mut def = ThemeDef::from(find("catppuccin", Variant::Dark));
+        def.name = "Mocha Custom".to_owned();
+        def.id = slug(&def.name);
+        def.contrast = 35;
+        let code = def.share_string();
+        assert!(code.starts_with("koko-theme-v1:"));
+        let back = import_text(&code).expect("own share code imports");
+        assert_eq!(back.id, "mocha-custom");
+        assert_eq!(back.name, "Mocha Custom");
+        assert_eq!(back.variant, Variant::Dark);
+        assert_eq!(back.colors(), def.colors());
+        assert_eq!(back.contrast, 35);
+        assert!(!back.builtin);
+        // Plain theme JSON imports too; variant infers from
+        // a pale surface when undeclared.
+        let plain = import_text(
+            r##"{"name":"Paper","seed":{"surface":"#ffffff","ink":"#111111","accent":"#0169cc"}}"##,
+        )
+        .expect("theme JSON imports");
+        assert_eq!(plain.variant, Variant::Light);
+        // Errors name the problem, v1 wording.
+        assert_eq!(
+            import_text("hello").unwrap_err(),
+            "That doesn't look like a Koko theme code or theme JSON."
+        );
+        assert_eq!(
+            import_text(r#"{"name":"x"}"#).unwrap_err(),
+            "Missing theme colors in Koko theme data."
+        );
+        assert!(
+            import_text(r##"{"seed":{"surface":"red","ink":"#111111","accent":"#0169cc"}}"##)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn custom_save_load_delete_roundtrip() {
+        let root =
+            std::env::temp_dir().join(format!("koko-rune-theme-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut state = ThemeState {
+            root_override: Some(root.clone()),
+            ..ThemeState::default()
+        };
+        let mut def = ThemeDef::from(find("dracula", Variant::Dark));
+        def.id = slug("My Dracula");
+        def.name = "My Dracula".to_owned();
+        def.contrast = 20;
+        let saved = state.save_custom(&def).expect("save writes");
+        assert_eq!(state.dark_id, "my-dracula");
+        let file = root.join("themes/dark-my-dracula.json");
+        assert_eq!(saved.custom_file.as_deref(), Some(file.as_path()));
+        assert!(file.is_file());
+        // Reload from disk: custom theme + active id survive,
+        // a bad sibling file is skipped.
+        std::fs::write(root.join("themes/broken.json"), "not json").expect("write broken");
+        let mut reloaded = ThemeState {
+            root_override: Some(root.clone()),
+            ..ThemeState::parse(
+                &serde_json::from_str(
+                    &std::fs::read_to_string(root.join("theme-studio.json"))
+                        .expect("state file written"),
+                )
+                .expect("state json parses"),
+            )
+        };
+        reloaded.custom = reloaded.load_custom();
+        assert_eq!(reloaded.custom.len(), 1);
+        assert_eq!(reloaded.active(Variant::Dark).name, "My Dracula");
+        assert_eq!(reloaded.active(Variant::Dark).contrast, 20);
+        // Delete removes the file and resets the active id.
+        assert!(reloaded.delete_custom("my-dracula", Variant::Dark));
+        assert!(!file.exists());
+        assert_eq!(reloaded.dark_id, "koko");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_active_and_delete_reset() {
+        let mut state = ThemeState {
+            root_override: Some(std::env::temp_dir().join("koko-rune-theme-test-unused")),
+            ..ThemeState::default()
+        };
+        let mut def = ThemeDef::from(find("dracula", Variant::Dark));
+        def.id = "mine".to_owned();
+        def.name = "Mine".to_owned();
+        def.builtin = false;
+        def.category = Category::Custom;
+        state.custom.push(def);
+        state.dark_id = "mine".to_owned();
+        assert_eq!(state.active(Variant::Dark).name, "Mine");
+        assert_eq!(state.list(Variant::Dark).len(), 30);
+        assert_eq!(state.active(Variant::Light).name, "Koko Bone");
+        // Delete resets the active variant.
+        assert!(state.delete_custom("mine", Variant::Dark));
+        assert_eq!(state.dark_id, "koko");
+        assert!(!state.delete_custom("mine", Variant::Dark));
+    }
+
+    #[test]
+    fn hsl_roundtrip() {
+        assert_eq!(hex_to_hsl(0xFF0000), (0, 100, 50));
+        assert_eq!(hsl_to_hex(0, 100, 50), 0xFF0000);
+        assert_eq!(hsl_to_hex(120, 100, 25), 0x008000);
+        // Integer HSL (v1) roundtrips only approximately.
+        let (h, s, l) = hex_to_hsl(0xD8F795);
+        let back = hsl_to_hex(h, s, l);
+        for shift in [16, 8, 0] {
+            let want: u32 = (0xD8F795 >> shift) & 0xFF;
+            let got: u32 = (back >> shift) & 0xFF;
+            assert!(want.abs_diff(got) <= 8, "{want} vs {got}");
+        }
+        assert_eq!(hex_to_hsl(0x808080).1, 0);
     }
 }

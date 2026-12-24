@@ -5,7 +5,7 @@
 //! theme returns `None` so existing palettes stay
 //! byte-identical (seeded frames unchanged).
 
-use crate::theme::{self, Def, Variant};
+use crate::theme::{self, ThemeDef, Variant};
 
 /// 9 syntax slots: fg, comment, keyword, string, constant,
 /// entity, fn, tag, invalid (v1 `SyntaxSlots`).
@@ -221,20 +221,40 @@ fn curated(id: &str, variant: Variant) -> Option<Syntax> {
 
 /// v1 `resolveSyntaxSlots`: curated, else GitHub base with
 /// seed fg/string/invalid/keyword/fn. `None` for default.
-pub fn syntax_slots(def: &Def) -> Option<Syntax> {
-    if def.id == theme::DEFAULT_ID {
+pub fn syntax_slots(def: &ThemeDef) -> Option<Syntax> {
+    if def.is_default_koko() {
         return None;
     }
-    if let Some(slots) = curated(def.id, def.variant) {
-        return Some(slots);
+    let mut slots = match curated(&def.id, def.variant) {
+        Some(slots) => slots,
+        None => {
+            let mut base = curated("github", def.variant)?;
+            base.fg = def.ink;
+            base.string = def.diff_added;
+            base.invalid = def.diff_removed;
+            base.keyword = def.skill;
+            base.func = def.accent;
+            base
+        }
+    };
+    // Custom themes may carry their own syntax slots
+    // (v1 `definition.syntax`); they win over derivation.
+    for (name, slot) in [
+        ("fg", &mut slots.fg),
+        ("comment", &mut slots.comment),
+        ("keyword", &mut slots.keyword),
+        ("string", &mut slots.string),
+        ("constant", &mut slots.constant),
+        ("entity", &mut slots.entity),
+        ("fn", &mut slots.func),
+        ("tag", &mut slots.tag),
+        ("invalid", &mut slots.invalid),
+    ] {
+        if let Some(rgb) = def.syntax_slot(name) {
+            *slot = rgb;
+        }
     }
-    let mut base = curated("github", def.variant)?;
-    base.fg = def.ink;
-    base.string = def.diff_added;
-    base.invalid = def.diff_removed;
-    base.keyword = def.skill;
-    base.func = def.accent;
-    Some(base)
+    Some(slots)
 }
 
 /// Derived ANSI terminal palette (v1
@@ -247,8 +267,8 @@ pub struct TermPalette {
     pub ansi: [u32; 16],
 }
 
-pub fn terminal_palette(def: &Def) -> Option<TermPalette> {
-    if def.id == theme::DEFAULT_ID {
+pub fn terminal_palette(def: &ThemeDef) -> Option<TermPalette> {
+    if def.is_default_koko() {
         return None;
     }
     let dark = def.variant.is_dark();
@@ -296,24 +316,35 @@ mod tests {
 
     #[test]
     fn curated_and_derived_slots() {
-        let mocha = theme::find("catppuccin", Variant::Dark);
+        let mocha = &ThemeDef::from(theme::find("catppuccin", Variant::Dark));
         let slots = syntax_slots(mocha).expect("curated");
         assert_eq!(slots.keyword, 0xCB_A6F7);
         assert_eq!(slots.string, 0xA6_E3A1);
         // Non-curated theme derives from the GitHub base.
-        let dracula_light = theme::find("koko-lime", Variant::Light);
+        let dracula_light = &ThemeDef::from(theme::find("koko-lime", Variant::Light));
         let derived = syntax_slots(dracula_light).expect("derived");
         assert_eq!(derived.fg, dracula_light.ink);
         assert_eq!(derived.func, dracula_light.accent);
         assert_eq!(derived.comment, 0x6E_7781);
         // Default Koko: no override, frames byte-identical.
-        assert!(syntax_slots(theme::find("koko", Variant::Dark)).is_none());
-        assert!(terminal_palette(theme::find("koko", Variant::Light)).is_none());
+        assert!(syntax_slots(&ThemeDef::from(theme::find("koko", Variant::Dark))).is_none());
+        assert!(terminal_palette(&ThemeDef::from(theme::find("koko", Variant::Light))).is_none());
+    }
+
+    #[test]
+    fn custom_syntax_slots_win_over_derivation() {
+        let def = theme::import_text(
+            r##"{"name":"Mine","variant":"dark","seed":{"surface":"#101010","ink":"#eeeeee","accent":"#0169cc"},"syntax":{"keyword":"#ff79c6"}}"##,
+        )
+        .expect("custom theme imports");
+        let slots = syntax_slots(&def).expect("derived + overlay");
+        assert_eq!(slots.keyword, 0xFF_79C6);
+        assert_eq!(slots.fg, 0xEE_EEEE);
     }
 
     #[test]
     fn terminal_palette_derivation() {
-        let mocha = theme::find("catppuccin", Variant::Dark);
+        let mocha = &ThemeDef::from(theme::find("catppuccin", Variant::Dark));
         let pal = terminal_palette(mocha).expect("palette");
         assert_eq!(pal.foreground, mocha.ink);
         assert_eq!(pal.cursor, mocha.accent);
@@ -321,7 +352,7 @@ mod tests {
         assert_eq!(pal.ansi[2], mocha.diff_added);
         assert_eq!(pal.ansi[6], 0x94_E2D5); // catppuccin tag
         assert_eq!(pal.ansi[15], mocha.ink);
-        let latte = theme::find("catppuccin", Variant::Light);
+        let latte = &ThemeDef::from(theme::find("catppuccin", Variant::Light));
         let pal = terminal_palette(latte).expect("palette");
         assert_eq!(pal.ansi[0], latte.ink);
         assert_eq!(pal.ansi[15], latte.surface);

@@ -185,20 +185,21 @@ impl Tokens {
     /// (`theme.logic.ts`: sidebar 4%, frame 9%, dark raised
     /// chrome 5.5/9/10.7% toward white, settings card
     /// 4.8/2.5%, editor bg, accent-background selection).
-    fn of_theme(mode: Mode, def: &theme::Def) -> Self {
-        if def.id == theme::DEFAULT_ID {
+    fn of_theme(mode: Mode, def: &theme::ThemeDef) -> Self {
+        if def.is_default_koko() {
             return Self::of(mode);
         }
         let dark = mode == Mode::Dark;
         let step = if dark { 0xFF_FFFF } else { 0x00_0000 };
         let mix = theme::mix;
         let surface = def.surface;
+        let c = f32::from(def.contrast) / 100.0;
         Self {
             dark,
             frame: hue(mix(surface, step, 0.09)),
             sidebar: hue(mix(surface, step, 0.04)),
             content: hue(surface),
-            composer: hue(mix(surface, 0xFF_FFFF, 0.09)),
+            composer: hue(mix(surface, 0xFF_FFFF, 0.09 + c * 0.04)),
             text: hue(def.ink),
             ink: hue(def.ink),
             card_edge: hue(def.ink).alpha(if dark { 20.0 / 255.0 } else { 26.0 / 255.0 }),
@@ -210,14 +211,30 @@ impl Tokens {
             } else {
                 mix(surface, 0xFF_FFFF, 0.12)
             }),
-            popover: hue(mix(surface, 0xFF_FFFF, if dark { 0.107 } else { 0.16 })),
+            popover: hue(mix(
+                surface,
+                0xFF_FFFF,
+                if dark {
+                    0.107 + c * 0.08
+                } else {
+                    0.16 + c * 0.12
+                },
+            )),
             popover_field: hue(mix(surface, 0xFF_FFFF, 0.09)),
-            rail_selected: hue(mix(surface, def.accent, 0.14)),
+            rail_selected: hue(mix(surface, def.accent, 0.14 + c * 0.04)),
             card: hue(mix(surface, step, if dark { 0.048 } else { 0.025 })),
             accent_c: hue(def.accent),
             accent_fg_c: hue(theme::ensure_contrast(def.accent, surface, 4.5)),
             on_accent_c: hue(theme::on_accent(def.accent)),
-            border_light_c: hue(mix(surface, def.ink, if dark { 0.04 } else { 0.07 })),
+            border_light_c: hue(mix(
+                surface,
+                def.ink,
+                if dark {
+                    0.04 + c * 0.02
+                } else {
+                    0.07 + c * 0.02
+                },
+            )),
             page_edge_c: hue(mix(surface, def.ink, 0.16)),
             settings_card: hue(mix(surface, step, if dark { 0.048 } else { 0.025 })),
             syntax: syntax_palette::syntax_slots(def),
@@ -10055,8 +10072,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     } else {
         theme::Variant::Light
     };
-    let t = Tokens::of_theme(s.mode, s.settings.theme_studio.active(variant))
-        .with_backdrop(s.settings.backgrounds.get(variant));
+    // Studio sheet live preview (v1 `previewThemes`): the
+    // draft recolors this window while the sheet is open
+    // and never persists; cancel just closes the sheet.
+    let active = match &s.settings.theme_sheet {
+        Some(sheet) if !sheet.import && sheet.draft.variant == variant => sheet.draft_def(),
+        _ => s.settings.theme_studio.active(variant),
+    };
+    let t = Tokens::of_theme(s.mode, &active).with_backdrop(s.settings.backgrounds.get(variant));
     let mut card = row()
         .key("card")
         .grow(1.0)
@@ -10305,7 +10328,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             theme::Variant::Light
         };
         let def = s.settings.theme_studio.active(variant);
-        let pal = syntax_palette::terminal_palette(def);
+        let pal = syntax_palette::terminal_palette(&def);
         let rgb = |c: u32| {
             (
                 u8::try_from(c >> 16 & 0xFF).unwrap_or(0),
@@ -11677,6 +11700,13 @@ fn main() {
             ("settings-theme-catppuccin-dark", |s: &mut State| {
                 seed_settings_tab(s, Mode::Dark, 1);
                 s.settings.theme_studio.dark_id = "catppuccin".to_owned();
+            }),
+            ("settings-theme-studio-dark", |s: &mut State| {
+                seed_settings_tab(s, Mode::Dark, 1);
+                s.settings.open_theme_sheet(
+                    theme::ThemeDef::from(theme::find("catppuccin", theme::Variant::Dark)),
+                    settings::ThemeSheetKind::Create,
+                );
             }),
             ("settings-agents", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, 4)
