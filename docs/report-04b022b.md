@@ -1,0 +1,124 @@
+# Report: r19 merge vs koko `04b022b` — 2026-12-24
+
+Merged to main `1c5845b` (from `d7c3d4e`, no conflicts),
+in order: `feat/refs-04b022b` `94e33f5` (pin/refs/bundled
+kokod chased to latest koko main `04b022b`, v0.4.5, 48
+reference frames filed), `feat/appearance-r19` `4ca3d26`
+(settings-appearance geometry), `feat/dock-r19` `ae8cd19`
+(editor/history/changes ink), `feat/terminal-r19`
+`cbe23ad` (v1 cell metrics, underline styles, full width
+table), plus `1c5845b` fixing two pre-existing ohmyrust
+silent-drop errors (`drop(remove_file(...))`).
+Latest koko main re-verified `04b022b1c907021d032c49e50e300ce0875c1948`
+at merge time; every number below is vs the `04b022b`
+refs, not a stale pin.
+
+Gate, local: `cargo fmt --check` clean, `cargo clippy
+--workspace --all-targets -- -D warnings` clean,
+`cargo test --workspace` green (287 + 11), ohmyrust
+audit 0 errors / 56 warnings, normalized score 96.
+CI 51598490141 at `1c5845b`: linux + windows success.
+
+## Exact measure vs 04b022b refs
+
+Seeded snaps from CI 51598490141 linux `snaps` artifact
+(69 scenes, `--scale 1`), Δ8 whole-frame 1280x820,
+48 frames, per-frame 2dp, vs
+`parity/*/reference-04b022b/` (cross-checked with
+`xtask compare`: appearance-light 96.23, onboarding-light
+0.94):
+
+- **18-surface mean 93.3397% — 6.6603 behind**
+- **per-image mean 93.7121% — 6.2879 behind**
+- excluding onboarding, other 17 surfaces mean 96.2388%
+
+Up from the refs-lane re-measure 92.8177 / 93.3167 vs
+the same `04b022b` refs (pre-r19): settings-appearance
+86.8760 -> 96.1600 (+9.2840, the expected ~+9.29 lift),
+dock 94.8135 -> 94.8293, terminal 95.0181 -> 95.1100;
+all other surfaces unchanged at 2dp. The remaining drag
+is onboarding 44.0550 alone: v1's redesign (Gargantua
+ASCII hero, "Run coding agents in parallel.", Set up
+Koko / Enter pill, light void `#F1F0EA`) is unported —
+parallel onboarding lane owed. Without it the mean
+would sit at the 96.2388 above; do not quote that as
+the headline.
+
+| surface | mean | light | dark |
+|---|---:|---:|---:|
+| composer | 97.7800 | 97.86 | 97.70 |
+| sidebar | 97.6650 | 97.76 | 97.57 |
+| settings-agents | 97.2600 | 97.42 | 97.10 |
+| settings-accounts | 97.0300 | 97.12 | 96.94 |
+| tasks | 96.9650 | 97.07 | 96.86 |
+| schedules | 96.6600 | 96.83 | 96.49 |
+| machines | 96.6300 | 96.75 | 96.51 |
+| requests | 96.3850 | 96.50 | 96.27 |
+| settings-appearance | 96.1600 | 96.23 | 96.09 |
+| palette | 96.1550 | 96.30 | 96.01 |
+| settings-general | 95.7850 | 95.92 | 95.65 |
+| picker | 95.5800 | 95.69 | 95.47 |
+| transcript | 95.4850 | 95.63 | 95.34 |
+| projects | 95.3350 | 95.49 | 95.18 |
+| find | 95.2450 | 95.41 | 95.08 |
+| terminal | 95.1100 | 95.27 | 94.95 |
+| dock | 94.8293 | — | — |
+| onboarding | 44.0550 | 0.94 | 87.17 |
+
+Dock tabs (mean, light/dark): files 95.3850
+(95.61/95.16), notes 95.3450 (95.54/95.15), changes
+94.7200 (94.92/94.52), pulls 94.6900 (94.87/94.51),
+previews 94.6350 (94.81/94.46), history 94.5600
+(94.81/94.31), editor 94.4700 (94.87/94.07, worst
+non-onboarding frame editor-dark 94.07).
+
+Eye-checked settings-appearance light vs ref: v1-like —
+All/Theme/Background/Interface/Workspace tabs, Light/
+Dark/System cards, Window Solid/Translucent, Color
+theme catalog with Koko Bone selected, Customize/Copy
+code present. Eye-checked onboarding ref light: new
+hero as described above; rune still paints the old
+hero, hence 0.94 light. `parity/*.png` refreshed from
+these snaps (25 tracked frames changed: dock x14,
+terminal, transcript x3, find, palette, projects,
+each light+dark where applicable).
+
+## CI + windows deliverables
+
+Merged-main CI 51598490141 at `1c5845b` linux +
+windows success (bundled kokod `04b022b`, v0.4.5).
+Windows zips refreshed from its `koko-windows`
+artifact, sha256-verified against the artifact copies,
+both `unzip -t` clean, single-entry, no JS/TS/Python:
+`~/workspace/koko-rune-windows-single.zip`
+54,144,372 B sha256
+`b2dd47e3e4e69d4708656ee34e2b728be82ff92d868c5974ae5be0b175dfe07c`
+(single `koko-rune.exe` 137,525,248 B, kokod embedded,
+own KokoRune data/port/token, v1 `~/.koko` never read)
+and `~/workspace/koko-rune-windows-installer.zip`
+58,688,894 B sha256
+`e969f8a005b598d63adefae534b89ade345271a826ac2a8fd6da1760c08de027`
+(single `koko-rune-setup.exe` 59,223,438 B).
+
+Note: while this CI ran, origin main advanced past
+`1c5845b` with the parallel onboarding port
+(`0c7d317`, Gargantua vs `04b022b`) and picker lane
+(`f382aa4`). The measure and zips above are exactly
+`1c5845b` (pre-onboarding); re-measure + zip refresh
+at/after `f382aa4` is owed by that merger and will
+move the onboarding drag.
+
+Unsigned (SmartScreen may warn), Grope's Windows
+device test still zero — not release-ready.
+Literal 100.00% is not reachable (text AA/LCD
+fringe + brand glyphs); do not promise it.
+
+## Owed
+
+- Onboarding redesign port landed on origin after
+  this measure (`0c7d317`); re-measure vs
+  `reference-04b022b` + zip refresh at/after `f382aa4`
+  owed. At `1c5845b` levels it was worth ~+2.90 on
+  the 18-surface mean (44.0550 -> ~96.5 would put the
+  mean near 96.25).
+- Grope's Windows device test; code signing decision.
