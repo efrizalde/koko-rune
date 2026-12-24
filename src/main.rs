@@ -2798,9 +2798,9 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .gap(6.0)
         .pl(25.0)
         .child(icon(&MARK, 16.0).color(CLAUDE))
-        // Title ink core is medium-weight in the refs
-        // (30 light / 234 dark vs 46/224 at 400).
-        .child(label(selected_title(s), 14.0, 500.0, t.text));
+        // Weight 500 measured worse (+79/+98 bad px in
+        // the title band vs 04b022b); 400 stays.
+        .child(label(selected_title(s), 14.0, 400.0, t.text));
     let right = row()
         .key("titlebar-right")
         .items_center()
@@ -5730,46 +5730,46 @@ fn model_picker(s: &State, t: Tokens) -> El {
                         .shadow(1.0, 4.0, Color::BLACK.alpha(0.15))
                         .clip_rounded(16.0)
                         .child(
-                            el().size(25.0, 25.0)
-                                .radius(12.5)
+                            el().size(24.0, 24.0)
+                                .radius(12.0)
                                 .fill(hue(0x0057_C2AB))
-                                .clip_rounded(12.5)
-                                .absolute(2.5, 1.5)
+                                .clip_rounded(12.0)
+                                .absolute(3.0, 2.0)
                                 .child(
-                                    el().size(23.0, 15.0)
+                                    el().size(21.0, 13.0)
                                         .radius(7.5)
-                                        .fill(hue(0x00BF_FFEA).alpha(0.92))
+                                        .fill(hue(0x00BF_FFEA).alpha(0.78))
                                         .absolute(-1.0, -4.0),
                                 )
                                 .child(
                                     el().size(25.0, 13.0)
                                         .radius(6.5)
-                                        .fill(hue(0x0000_6B57).alpha(0.62))
+                                        .fill(hue(0x0000_6B57).alpha(0.52))
                                         .absolute(0.0, 14.0),
                                 )
                                 .child(
-                                    el().size(19.0, 4.5)
-                                        .radius(2.25)
-                                        .fill(Color::WHITE.alpha(0.38))
+                                    el().size(18.0, 3.5)
+                                        .radius(1.75)
+                                        .fill(Color::WHITE.alpha(0.22))
                                         .absolute(3.0, 8.5),
                                 )
                                 .child(
-                                    el().size(21.0, 4.5)
-                                        .radius(2.25)
-                                        .fill(Color::WHITE.alpha(0.30))
+                                    el().size(20.0, 3.5)
+                                        .radius(1.75)
+                                        .fill(Color::WHITE.alpha(0.18))
                                         .absolute(2.0, 13.0),
                                 )
                                 .child(
-                                    el().size(16.0, 4.0)
-                                        .radius(2.0)
-                                        .fill(Color::WHITE.alpha(0.26))
+                                    el().size(15.0, 3.0)
+                                        .radius(1.5)
+                                        .fill(Color::WHITE.alpha(0.15))
                                         .absolute(4.5, 17.5),
                                 ),
                         )
                         .child(
                             el().size(28.0, 28.0)
                                 .radius(14.0)
-                                .border(1.2, Color::WHITE.alpha(0.45))
+                                .border(1.2, Color::WHITE.alpha(0.35))
                                 .absolute(2.0, 2.0),
                         )
                         .child(
