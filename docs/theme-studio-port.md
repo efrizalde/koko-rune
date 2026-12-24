@@ -42,16 +42,36 @@ root, never v1's config dir.
   Custom filter shows v1's empty text (no custom themes can
   exist until slice 4).
 
+- **Search ids + deep links (slice 1 remainder, part).**
+  The theme-studio entries of v1 `sections.ts` are indexed
+  verbatim (`window-material`, `color-theme`,
+  `background-canvas`, the 14 background controls,
+  `translucent-composer`): matching queries surface the
+  Appearance tab, picking it lands on the sub-page holding
+  the best entry, and `open_section` deep-links by id.
+  `appearance_page_for` is v1 `appearancePageFor`.
+  Translucent composer is a switch row in Composer style
+  (v1 copy, default on). Sidebar-opacity default is 80
+  (`theme::DEFAULT_SIDEBAR_OPACITY`, was 90); the material
+  model itself is still owed, so the window stays solid and
+  no seeded frame paints the value yet.
+- **Palette Themes group (slice 9, part).** Toggle theme,
+  then `Theme: {name}` for every catalog theme of the
+  current variant (Active meta, accent swatch, v1
+  keywords), applying+persisting like the picker; Clear
+  background appears only while a stored backdrop kind is
+  set and clears it. Live background waits for slice 8 —
+  omitted rather than dead.
+
 ## Owed
 
-1. Slice 1 remainder: settings search ids/keywords
-   (`window-material`, `color-theme`, `background-canvas`,
-   background controls, `translucent-composer`), translucent
-   composer move into Composer style, reading reorder,
-   autosave-delay dim, sidebar-opacity default 90 → 80,
-   Interface size / Panel motion sections (pre-existing gap
-   in this pane), deep-link page resolution
-   (`appearancePageFor`).
+1. Slice 1 remainder: full ranked settings search result
+   list (section/control rows for every tab, not just the
+   theme entries surfacing Appearance), reading reorder,
+   autosave-delay dim, Interface size / Panel motion
+   sections (pre-existing gap in this pane), window
+   material model (opacity/blur sliders painting the 80
+   default).
 2. Slice 4: theme studio sheet (name, base mode, six color
    fields, contrast slider + WCAG grade, live preview,
    save/delete/share-code) and `themes/*.json` custom-theme
@@ -75,9 +95,8 @@ root, never v1's config dir.
 6. Slice 8: live backgrounds (64×36 `liveEngine` port, six
    presets, speed/intensity/react-to-agents/pause), with
    idle-cost measurement.
-7. Slice 9: command-palette Themes group (`Theme: {name}`
-   items, Live background: Koko Lime Aurora, Clear
-   background).
+7. Slice 9 remainder: palette Live background item (Koko
+   Lime Aurora) once live backdrops (slice 8) exist.
 
 Refs: `settings-appearance{,-dark}` frames change by
 design (segmented header, 64px cards, Window material,
