@@ -17,8 +17,8 @@ name = "koko-rune"
 path = "src/main.rs"
 
 [dependencies]
-rune = { git = "https://github.com/efrizalde/rune", rev = "721e04e76304f79332af16d66c5805247c9bf02a", features = ["native-file-dialog"] }
-rune-notify = { git = "https://github.com/efrizalde/rune", rev = "721e04e76304f79332af16d66c5805247c9bf02a" }
+rune = { git = "https://github.com/efrizalde/rune", rev = "447f8e0a8416d3bc7b411694e6cb11c3688824eb", features = ["native-file-dialog"] }
+rune-notify = { git = "https://github.com/efrizalde/rune", rev = "447f8e0a8416d3bc7b411694e6cb11c3688824eb" }
 serde_json = "1"
 qrcodegen = "1.8"
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
