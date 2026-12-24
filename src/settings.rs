@@ -14987,14 +14987,14 @@ mod tests {
 
     #[test]
     fn nav_glyphs_match_ref_marks() {
-        // 62b5248 ref nav: outline gear/command/wrench,
-        // puzzle only for Plugins.
+        // 04b022b ref nav: outline gear/command, crossed
+        // tools, plug for Plugins, monitor+phone.
         let name = |id: &str| TABS.iter().find(|t| t.id == id).map(|t| t.glyph.name);
         assert_eq!(name("general"), Some("gear-outline"));
         assert_eq!(name("keyboard"), Some("command"));
-        assert_eq!(name("tools"), Some("wrench"));
-        assert_eq!(name("plugins"), Some("puzzle"));
-        assert_eq!(name("computer"), Some("monitor"));
+        assert_eq!(name("tools"), Some("tools-crossed"));
+        assert_eq!(name("plugins"), Some("plug-nav"));
+        assert_eq!(name("computer"), Some("monitor-phone"));
     }
 
     #[test]
