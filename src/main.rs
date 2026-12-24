@@ -3353,7 +3353,11 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .pr(10.0)
             .radius(8.0)
             .fill(t.wash(0.037))
-            .child(el().size(16.0, 16.0).center().child(thread_mark(th, t)))
+            .child(
+                el().size(16.0, 16.0)
+                    .center()
+                    .child(icon(&MARK, 14.0).color(CLAUDE)),
+            )
             .child(
                 text_input(&s.rest.rename_input, font(14.0, 400.0))
                     .single_line()
@@ -3445,7 +3449,11 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
         .on_press(move |s: &mut State| s.select_thread(idx))
-        .child(el().size(16.0, 16.0).center().child(thread_mark(th, t)))
+        .child(
+            el().size(16.0, 16.0)
+                .center()
+                .child(icon(&MARK, 14.0).color(CLAUDE)),
+        )
         .child(
             label(
                 &th.title,
