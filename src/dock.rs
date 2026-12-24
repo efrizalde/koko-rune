@@ -504,6 +504,18 @@ pub struct Dock {
     /// A conflicted save is re-reading the disk to raise
     /// the conflict bar (v1 `writeBuffer` catch).
     conflict_read: bool,
+    /// Editor autosave pref (v1 `editor.autosave`, default
+    /// off): mirrored from settings by the main poll.
+    pub autosave: bool,
+    /// The open file vanished from disk (2s poll read
+    /// failed not-found): gone bar over the kept buffer.
+    file_gone: bool,
+    /// Close pressed on a dirty buffer: the close-dirty
+    /// bar asks Save / Discard / Keep editing (v1).
+    confirm_close: bool,
+    /// Save from the close-dirty bar: close once the save
+    /// lands clean; a failed save stays open.
+    close_after_save: bool,
     links: Load<LinksData>,
     links_key: Option<(String, LinksKind, String)>,
     links_sort: usize,
@@ -574,6 +586,15 @@ pub struct Dock {
     file_query_at: f64,
     seen_note: String,
     note_at: f64,
+    /// Last 2s disk-poll read (frame-clock seconds).
+    file_poll_at: f64,
+    /// Autosave debounce: buffer text/path last seen, when
+    /// it last changed, and whether an edit armed the save
+    /// (opening/restoring a draft never arms it).
+    autosave_seen: String,
+    autosave_path: String,
+    autosave_at: f64,
+    autosave_armed: bool,
 }
 
 impl Default for Dock {
@@ -626,6 +647,10 @@ impl Default for Dock {
             buffer: None,
             stash: HashMap::new(),
             conflict_read: false,
+            autosave: false,
+            file_gone: false,
+            confirm_close: false,
+            close_after_save: false,
             links: Load::Idle,
             links_key: None,
             links_sort: 0,
@@ -671,6 +696,11 @@ impl Default for Dock {
             file_query_at: 0.0,
             seen_note: String::new(),
             note_at: 0.0,
+            file_poll_at: f64::NEG_INFINITY,
+            autosave_seen: String::new(),
+            autosave_path: String::new(),
+            autosave_at: 0.0,
+            autosave_armed: false,
         }
     }
 }
@@ -755,10 +785,55 @@ impl Dock {
     }
 
     fn close(&mut self, tab: Tab) {
+        // Closing a dirty editor asks first (v1 close-dirty
+        // dialog, painted as a bar here): edits are never
+        // silently stashed away by the tab's x. A save in
+        // flight closes as before; its settle finds the
+        // stash. Switching files still stashes silently
+        // (multi-buffer draft, v1).
+        if tab == Tab::File
+            && self
+                .buffer
+                .as_ref()
+                .is_some_and(|buffer| buffer.dirty() && !buffer.saving)
+        {
+            self.confirm_close = true;
+            self.active = Some(Tab::File);
+            self.open = true;
+            return;
+        }
+        self.close_tab(tab);
+    }
+
+    /// Close-dirty bar, Discard: drop the edits (open and
+    /// stashed) and close the tab for real.
+    fn discard_and_close(&mut self) {
+        self.buffer = None;
+        self.stash.remove(&self.file_path);
+        self.confirm_close = false;
+        self.close_after_save = false;
+        self.close_tab(Tab::File);
+    }
+
+    /// Close-dirty bar, Save: save, then close if the save
+    /// lands clean (typed-during-save or a failure stays).
+    fn save_and_close(&mut self) {
+        self.confirm_close = false;
+        self.close_after_save = true;
+        self.save_file(On::No);
+        if !self.buffer.as_ref().is_some_and(|buffer| buffer.saving) {
+            // Nothing to save (clean/conflict/convert bar):
+            // the bar that owns the choice stays in charge.
+            self.close_after_save = false;
+        }
+    }
+
+    fn close_tab(&mut self, tab: Tab) {
         let Some(index) = self.tabs.iter().position(|t| *t == tab) else {
             return;
         };
         if tab == Tab::File {
+            self.confirm_close = false;
             self.stash_buffer();
         }
         self.tabs.remove(index);
@@ -889,6 +964,11 @@ impl Dock {
         self.buffer = None;
         self.stash.clear();
         self.conflict_read = false;
+        self.file_gone = false;
+        self.confirm_close = false;
+        self.close_after_save = false;
+        self.autosave_armed = false;
+        self.autosave_path.clear();
         self.close(Tab::File);
         self.links = Load::Idle;
         self.links_key = None;
@@ -1452,8 +1532,63 @@ impl Dock {
                 body: self.note.text.clone(),
             });
         }
+        self.tick_editor(now);
         self.queue_find();
         self.pending.len() != before
+    }
+
+    /// Editor timers (v1): re-read the open file every 2s
+    /// so a clean buffer follows the disk and a dirty one
+    /// raises the conflict/gone bar (`adopt_read` folds
+    /// the answer), and autosave 1s after typing stops
+    /// when the device pref is on. Autosave never writes
+    /// over a conflict, a convert choice, or a deleted
+    /// file (settings copy: a file that changed on disk
+    /// is never overwritten); the bars own those choices.
+    fn tick_editor(&mut self, now: f64) {
+        if !self.open || self.active != Some(Tab::File) || self.buffer.is_none() {
+            return;
+        }
+        let saving = self.buffer.as_ref().is_some_and(|buffer| buffer.saving);
+        if now - self.file_poll_at >= 2.0 && !saving && !self.file.loading() {
+            self.file_poll_at = now;
+            self.queue_file(Refresh::Force);
+        }
+        if self.autosave_path != self.file_path {
+            // Opening/restoring a draft is not an edit.
+            self.autosave_path.clone_from(&self.file_path);
+            self.autosave_seen = self
+                .buffer
+                .as_ref()
+                .map_or_else(String::new, |buffer| buffer.edit.text.clone());
+            self.autosave_armed = false;
+            return;
+        }
+        // Compare in place; clone only on an actual edit
+        // (this ticks every poll while the editor is open).
+        let edited = self.buffer.as_ref().is_some_and(|buffer| {
+            buffer.edit.text.len() != self.autosave_seen.len()
+                || buffer.edit.text != self.autosave_seen
+        });
+        if edited {
+            self.autosave_seen = self
+                .buffer
+                .as_ref()
+                .map_or_else(String::new, |buffer| buffer.edit.text.clone());
+            self.autosave_at = now;
+            self.autosave_armed = true;
+        } else if self.autosave
+            && self.autosave_armed
+            && now - self.autosave_at >= 1.0
+            && !self.file_gone
+            && self
+                .buffer
+                .as_ref()
+                .is_some_and(|buffer| buffer.dirty() && !buffer.saving && buffer.conflict.is_none())
+        {
+            self.autosave_armed = false;
+            self.save_file(On::No);
+        }
     }
 
     /// A debounce (search/note autosave) is still pending:
@@ -1472,7 +1607,8 @@ impl Dock {
                 || (!self.note.text.trim().is_empty()
                     && self.note_saved.is_none()
                     && !self.note_saving
-                    && !self.thread_id.is_empty()))
+                    && !self.thread_id.is_empty())
+                || (self.active == Some(Tab::File) && self.buffer.is_some()))
     }
 
     /// Folds one settled dock fetch into pane state. Stale
@@ -1628,6 +1764,7 @@ impl Dock {
                 if *project_id == self.project_id && *path == self.file_path =>
             {
                 self.conflict_read = false;
+                self.file_gone = false;
                 if data.editable() {
                     self.adopt_read(&data);
                 }
@@ -1645,6 +1782,19 @@ impl Dock {
                         buffer.error = Some(
                             "The file changed on disk. Reload it to see the new version.".into(),
                         );
+                    }
+                    if let Some(data) = self.file.data().cloned() {
+                        self.file = Load::Ready(data);
+                    }
+                } else if self.buffer.is_some() {
+                    // A poll (or refresh) read failed under a
+                    // kept buffer: the edits stay painted.
+                    // Not-found raises the gone bar; anything
+                    // else is transient and the next poll
+                    // retries, so no error line replaces the
+                    // editor.
+                    if file_gone_reason(&reason) {
+                        self.file_gone = true;
                     }
                     if let Some(data) = self.file.data().cloned() {
                         self.file = Load::Ready(data);
@@ -1690,6 +1840,15 @@ impl Dock {
                         ..data
                     });
                 }
+                if current {
+                    self.file_gone = false;
+                    if self.close_after_save {
+                        self.close_after_save = false;
+                        if self.buffer.as_ref().is_some_and(|buffer| !buffer.dirty()) {
+                            self.close_tab(Tab::File);
+                        }
+                    }
+                }
             }
             (
                 DockFetch::FileSave {
@@ -1701,6 +1860,10 @@ impl Dock {
                 Err(reason),
             ) if *project_id == self.project_id => {
                 let current = *path == self.file_path;
+                if current {
+                    // A failed save-and-close stays open.
+                    self.close_after_save = false;
+                }
                 if current && self.buffer.is_some() && save_conflicted(&reason) {
                     // Never overwritten silently: re-read the
                     // disk and raise the conflict bar.
@@ -2140,6 +2303,9 @@ impl Dock {
             self.file_path = path;
             self.file = Load::Idle;
             self.conflict_read = false;
+            self.file_gone = false;
+            self.confirm_close = false;
+            self.close_after_save = false;
         }
         self.choose(Tab::File);
     }
@@ -2201,6 +2367,11 @@ impl Dock {
                 .is_some_and(|(_, text)| *text == buffer.edit.text)
         {
             return;
+        }
+        if self.file_gone {
+            // Saving a deleted file recreates it: no disk
+            // version to expect against.
+            buffer.version = None;
         }
         buffer.saving = true;
         buffer.error = None;
@@ -5472,6 +5643,28 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
     spans
 }
 
+/// The save chord (v1 \u{2318}S; Ctrl+S off macOS, as
+/// `is_command` reports both): no Shift/Alt variants.
+fn save_chord(ev: &KeyEvent) -> bool {
+    ev.is_command('s') && !ev.mods.shift && !ev.mods.alt
+}
+
+/// A poll read says the file is no longer there. The
+/// daemon's words are the only signal (no typed code
+/// reaches here, same seam as `save_conflicted`).
+fn file_gone_reason(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    [
+        "no such file",
+        "not found",
+        "does not exist",
+        "deleted",
+        "enoent",
+    ]
+    .iter()
+    .any(|needle| reason.contains(needle))
+}
+
 /// Amber notice bar under the editor header (v1 conflict /
 /// convert bars: minH 40, amber wash, 12px text, sm buttons).
 fn editor_bar(key: &str, text: &str, t: Tokens, actions: Vec<El>) -> El {
@@ -5648,9 +5841,9 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         && buffer.conflict.is_none()
         && dock.file.data().is_none_or(|data| data.editable())
     {
-        // v1 saves from the file-actions menu / \u{2318}S; the
-        // keyboard seam is rest.rs, so the button is the
-        // reachable save until that lands (docs/dock-rpc.md).
+        // v1 saves from the file-actions menu / \u{2318}S;
+        // the chord rides this pane's key preview below,
+        // the button is the visible save.
         header = header.child(button(
             "dock-file-save",
             "Save",
@@ -5664,6 +5857,19 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         .grow(1.0)
         .w_full()
         .min_h(0.0)
+        // \u{2318}S / Ctrl+S in the live field (or the
+        // markdown properties fields) saves the buffer;
+        // preview so the field never types the chord.
+        // Seeded scenes have no buffer: save is a no-op
+        // and nothing paints differently.
+        .on_key_preview(|s: &mut State, ev: &KeyEvent, _tx: &mut rune::Tx| {
+            if save_chord(ev) {
+                s.dock.save_file(On::No);
+                true
+            } else {
+                false
+            }
+        })
         .child(
             header.child(
                 icon_btn(
@@ -5688,10 +5894,80 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         }
         return pane.child(code.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     }
-    // One notice at a time (v1): the conflict bar is the
-    // failure notice while it shows; the convert bar next;
-    // then the save error line; then the open error.
-    if let Some(buffer) = buffer
+    // One notice at a time (v1): close-dirty first (it
+    // blocks the tab closing), then gone, then conflict;
+    // the convert bar next; then the save error line;
+    // then the open error.
+    if dock.confirm_close && buffer.is_some_and(FileBuffer::dirty) {
+        pane = pane.child(editor_bar(
+            "dock-file-close-dirty",
+            &format!("Unsaved changes to {name}."),
+            t,
+            vec![
+                button(
+                    "dock-file-close-keep",
+                    "Keep editing",
+                    t,
+                    ButtonKind::Ghost,
+                    |s: &mut State| s.dock.confirm_close = false,
+                ),
+                button(
+                    "dock-file-close-discard",
+                    "Discard",
+                    t,
+                    ButtonKind::Ghost,
+                    |s: &mut State| s.dock.discard_and_close(),
+                ),
+                button(
+                    "dock-file-close-save",
+                    "Save",
+                    t,
+                    ButtonKind::Primary,
+                    |s: &mut State| s.dock.save_and_close(),
+                ),
+            ],
+        ));
+    } else if dock.file_gone && buffer.is_some() {
+        let dirty = buffer.is_some_and(FileBuffer::dirty);
+        pane = pane.child(editor_bar(
+            "dock-file-gone",
+            &if dirty {
+                format!(
+                    "{name} was deleted on disk. Save to recreate it, \
+                     or discard your edits."
+                )
+            } else {
+                format!("{name} was deleted on disk.")
+            },
+            t,
+            if dirty {
+                vec![
+                    button(
+                        "dock-file-gone-discard",
+                        "Discard edits",
+                        t,
+                        ButtonKind::Ghost,
+                        |s: &mut State| s.dock.discard_and_close(),
+                    ),
+                    button(
+                        "dock-file-gone-save",
+                        "Save",
+                        t,
+                        ButtonKind::Primary,
+                        |s: &mut State| s.dock.save_file(On::No),
+                    ),
+                ]
+            } else {
+                vec![button(
+                    "dock-file-gone-close",
+                    "Close",
+                    t,
+                    ButtonKind::Primary,
+                    |s: &mut State| s.dock.close_tab(Tab::File),
+                )]
+            },
+        ));
+    } else if let Some(buffer) = buffer
         && buffer.conflict.is_some()
     {
         pane = if buffer.confirm_reload {
@@ -8811,6 +9087,195 @@ mod tests {
         let buffer = dock.buffer.as_ref().unwrap();
         assert_eq!(buffer.edit.text, "mine\n");
         assert!(!buffer.dirty());
+    }
+
+    #[test]
+    fn editor_save_chord_and_gone_reason() {
+        use rune::Mods;
+        let ev = |key: Key, mods: Mods| KeyEvent { key, mods };
+        let cmd = Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        };
+        assert!(save_chord(&ev(Key::Command('s'), cmd)));
+        assert!(!save_chord(&ev(
+            Key::Command('s'),
+            Mods { shift: true, ..cmd }
+        )));
+        assert!(!save_chord(&ev(Key::Text("s".into()), Mods::default())));
+        assert!(file_gone_reason("src/lib.rs: No such file or directory"));
+        assert!(file_gone_reason("file not found"));
+        assert!(!file_gone_reason("permission denied"));
+    }
+
+    #[test]
+    fn editor_disk_poll_gone_bar_and_recreate() {
+        let mut dock = live_dock();
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        // First tick polls at once; the next waits 2s.
+        assert!(dock.tick(10.0));
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::File {
+                project_id: "p1".into(),
+                path: "src/lib.rs".into(),
+            }]
+        );
+        assert!(!dock.tick(11.9), "no poll inside 2s");
+        assert!(dock.needs_tick(), "editor keeps the poll alive");
+        // Disk moves under a clean buffer: follows it.
+        let fetch = DockFetch::File {
+            project_id: "p1".into(),
+            path: "src/lib.rs".into(),
+        };
+        dock.apply(&fetch, Ok(DockData::File(file_data("newer\n", "v2"))));
+        assert_eq!(dock.buffer.as_ref().unwrap().edit.text, "newer\n");
+        // Deleted under edits: gone bar, edits kept, a
+        // transient error does not clear it or the editor.
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\n");
+        dock.apply(&fetch, Err("src/lib.rs: no such file".into()));
+        assert!(dock.file_gone);
+        assert_eq!(dock.buffer.as_ref().unwrap().edit.text, "mine\n");
+        assert!(dock.file.data().is_some(), "editor stays painted");
+        dock.apply(&fetch, Err("permission denied".into()));
+        assert!(dock.file_gone, "transient error keeps the gone bar");
+        // Save recreates: no expected_version against a
+        // file that is not there.
+        dock.save_file(On::No);
+        let pending = dock.take_pending();
+        assert!(matches!(
+            &pending[0],
+            DockFetch::FileSave {
+                expected_version: None,
+                content,
+                ..
+            } if content == "mine\n"
+        ));
+        dock.apply(
+            &pending[0],
+            Ok(DockData::FileSaved {
+                version: "v3".into(),
+                size: 5,
+            }),
+        );
+        assert!(!dock.file_gone && !dock.file_dirty());
+        // Reappearing on disk clears gone via the poll read.
+        dock.apply(&fetch, Err("file not found".into()));
+        assert!(dock.file_gone);
+        dock.apply(&fetch, Ok(DockData::File(file_data("mine\n", "v3"))));
+        assert!(!dock.file_gone);
+    }
+
+    #[test]
+    fn editor_autosave_debounces_and_never_overwrites() {
+        let mut dock = live_dock();
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        dock.tick(0.0);
+        dock.take_pending();
+        // Pref off: typing never saves.
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\n");
+        dock.tick(0.1);
+        dock.tick(5.0);
+        assert!(
+            !dock
+                .take_pending()
+                .iter()
+                .any(|fetch| matches!(fetch, DockFetch::FileSave { .. })),
+            "autosave off"
+        );
+        // Pref on: 1s after the last edit, once.
+        dock.autosave = true;
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine2\n");
+        dock.tick(6.0);
+        dock.take_pending();
+        dock.tick(6.9);
+        assert!(
+            !dock
+                .take_pending()
+                .iter()
+                .any(|fetch| matches!(fetch, DockFetch::FileSave { .. })),
+            "still typing pause"
+        );
+        dock.tick(7.0);
+        assert!(dock.take_pending().iter().any(|fetch| matches!(
+            fetch,
+            DockFetch::FileSave { content, .. } if content == "mine2\n"
+        )));
+        // Conflicted or gone buffers are never autosaved.
+        let mut dock = live_dock();
+        dock.autosave = true;
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        dock.tick(0.0);
+        dock.take_pending();
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\n");
+        dock.buffer.as_mut().unwrap().conflict = Some(file_data("theirs\n", "v2"));
+        dock.tick(0.1);
+        dock.tick(5.0);
+        assert!(
+            !dock
+                .take_pending()
+                .iter()
+                .any(|fetch| matches!(fetch, DockFetch::FileSave { .. })),
+            "conflict waits for the bar"
+        );
+        dock.buffer.as_mut().unwrap().conflict = None;
+        dock.file_gone = true;
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine2\n");
+        dock.tick(6.0);
+        dock.tick(9.0);
+        assert!(
+            !dock
+                .take_pending()
+                .iter()
+                .any(|fetch| matches!(fetch, DockFetch::FileSave { .. })),
+            "gone waits for the bar"
+        );
+    }
+
+    #[test]
+    fn editor_close_dirty_asks_save_discard_keep() {
+        let mut dock = live_dock();
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\n");
+        dock.close(Tab::File);
+        assert!(dock.confirm_close, "dirty close asks");
+        assert!(dock.tabs.contains(&Tab::File), "tab stays");
+        dock.confirm_close = false;
+        dock.close(Tab::File);
+        assert!(dock.confirm_close, "asking again on next close");
+        // Save: closes once the save lands clean.
+        dock.save_and_close();
+        assert!(!dock.confirm_close && dock.close_after_save);
+        let pending = dock.take_pending();
+        dock.apply(
+            &pending[0],
+            Ok(DockData::FileSaved {
+                version: "v2".into(),
+                size: 5,
+            }),
+        );
+        assert!(!dock.tabs.contains(&Tab::File), "saved, then closed");
+        assert!(!dock.file_dirty());
+        // Discard: edits dropped, nothing stashed.
+        dock.open_file("src/lib.rs".into());
+        dock.take_pending();
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine2\n");
+        dock.close(Tab::File);
+        dock.discard_and_close();
+        assert!(!dock.tabs.contains(&Tab::File));
+        assert!(!dock.file_dirty(), "discarded, not stashed");
+        // Failed save-and-close stays open with the error.
+        dock.open_file("src/lib.rs".into());
+        dock.take_pending();
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine3\n");
+        dock.close(Tab::File);
+        dock.save_and_close();
+        let pending = dock.take_pending();
+        dock.apply(&pending[0], Err("permission denied".into()));
+        assert!(dock.tabs.contains(&Tab::File), "failure stays open");
+        assert!(!dock.close_after_save);
+        assert!(dock.file_dirty(), "edits kept");
     }
 
     #[test]
