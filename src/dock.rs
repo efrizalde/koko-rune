@@ -7474,13 +7474,15 @@ fn artifact_card(
         .pl(13.0)
         .pr(11.0)
         .radius(14.0)
-        // Card fill is the code-surface tone in the refs
-        // (#e9e8e2 light / #1b1b1a dark); wash 0.035
-        // painted #e8e8e2 / #1d1d1d (04b022b previews).
+        // Dark card fill is the code-surface tone
+        // #1b1b1a in the refs; wash 0.035 painted
+        // #1d1d1d. Light explicit #e9e8e2 measured
+        // worse than wash (text fringe over the card),
+        // so light keeps wash 0.035 (04b022b previews).
         .fill(if t.dark {
             hue(0x001B_1B1A)
         } else {
-            hue(0x00E9_E8E2)
+            t.wash(0.035)
         })
         .border(1.0, t.dim(0.08))
         .child(label(title, 14.0, 500.0, t.text).h(20.0).pt(3.0).truncate())
