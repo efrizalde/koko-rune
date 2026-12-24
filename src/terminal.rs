@@ -4027,16 +4027,13 @@ impl Terminals {
         match kind {
             ActivityKind::Output { bytes } => {
                 match self.episodes.iter_mut().find(|(id, _)| id == terminal_id) {
-                    Some((_, episode)) if now_ms.saturating_sub(episode.last_ms) < QUIET_MS => {
+                    // Output extends the open episode; the
+                    // 1s quiet tick is what closes it (a
+                    // sustained span needs reports >10s
+                    // apart to accumulate at all).
+                    Some((_, episode)) => {
                         episode.last_ms = now_ms;
                         episode.bytes = episode.bytes.saturating_add(bytes);
-                    }
-                    Some((_, episode)) => {
-                        *episode = Episode {
-                            first_ms: now_ms,
-                            last_ms: now_ms,
-                            bytes,
-                        };
                     }
                     None => self.episodes.push((
                         terminal_id.to_owned(),
