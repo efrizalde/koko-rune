@@ -2730,6 +2730,17 @@ fn segmented(
                 .px(pad_x)
                 .radius(7.0)
                 .fill(if active { thumb } else { Color::TRANSPARENT })
+                // Neutral thumb casts a soft shadow into
+                // the track padding: ref ring #e1e1db /
+                // #dbdad5 light, #212121 / #1e1e1e dark
+                // above/below the white thumb (04b022b
+                // pulls); accent thumbs paint no ring
+                // (changes/history), ours painted none.
+                .shadow(
+                    if active && neutral { 1.0 } else { 0.0 },
+                    3.0,
+                    Color::BLACK.alpha(0.05),
+                )
                 .hover(t.wash(0.05))
                 .on_press(move |s: &mut State| on_pick(s, i))
                 .child(label(
@@ -7447,7 +7458,15 @@ fn links_pane(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El
                                 .pl(8.0)
                                 .pr(7.0)
                                 .radius(8.0)
-                                .fill(t.wash(0.05))
+                                // Dark fill #262626: wash
+                                // 0.05 painted #212121, a
+                                // step darker than the ref
+                                // Sort pill (04b022b pulls).
+                                .fill(if t.dark {
+                                    hue(0x0026_2626)
+                                } else {
+                                    t.wash(0.05)
+                                })
                                 .hover(t.wash(0.08))
                                 .on_press(|s: &mut State| {
                                     s.dock.links_sort = (s.dock.links_sort + 1) % 3;
