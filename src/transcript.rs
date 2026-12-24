@@ -1041,7 +1041,9 @@ fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
         .child(icon(&FORK, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
         .child(icon(&EDIT_SQ, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
         .child(icon(&PIN_DIAG, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
-        .child(label(at, 12.5, 400.0, t.dim(0.54)))
+        // Time ink x609 in the 8b581ff ref; the 19px
+        // icon gap alone landed it at x614.
+        .child(label(at, 12.5, 400.0, t.dim(0.54)).ml(-5.0))
 }
 
 /// User hover footer: time + copy/fork, absolute overlay so
@@ -1586,7 +1588,9 @@ fn edited_card(t: Tokens, rows: std::ops::Range<usize>, slice: Slice) -> El {
             .items_center()
             .gap(10.0)
             .pl(14.0)
-            .pr(12.0)
+            // pr19: stats/icon cluster ink x1041-1141
+            // in the 8b581ff ref; pr12 painted x1049+.
+            .pr(19.0)
             .child(icon(&crate::CHEV_R, 11.0).color(t.dim(if t.dark { 0.38 } else { 0.32 })))
             .child({
                 // Registry mark + colour at 16px
