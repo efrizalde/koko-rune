@@ -1,8 +1,8 @@
 name: refs-r5
 # Capture v1 R5 reference snaps (projects, palette, find,
 # terminal, tasks, machines, onboarding) at efrizalde/koko
-# 9df1351 (docs/refs-9df1351.md). Manual + on harness
-# changes on the refs-9df1351 branch only; PNGs land in the repo
+# 93f0ef2 (docs/refs-93f0ef2.md). Manual + on harness
+# changes on the refs-93f0ef2 branch only; PNGs land in the repo
 # from a reviewed artifact download, not straight from CI.
 on:
   workflow_dispatch:
@@ -40,7 +40,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-9df1351-v1
+          key: refs-addon-93f0ef2-v1
       - name: Capture seeded r5 refs (light + dark)
         run: bash tools/refs/capture-v1-r5.sh "$GITHUB_WORKSPACE/refs-out"
       # actions/cache's post-save is skipped on job failure;
@@ -50,9 +50,9 @@ jobs:
         if: always()
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-9df1351-v1
+          key: refs-addon-93f0ef2-v1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: r5-refs-9df1351
+          name: r5-refs-93f0ef2
           path: refs-out/
