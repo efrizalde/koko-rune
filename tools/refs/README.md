@@ -6,7 +6,7 @@ built into or shipped with the Windows exe/installer (CI
 gates both), and exists for one reason: recording the v1
 judge.
 
-koko v1 (`efrizalde/koko` 49fe014, v0.4.3) is a TypeScript/gpuix
+koko v1 (`efrizalde/koko` 4f45f35, v0.4.3) is a TypeScript/gpuix
 app. Its automation API (`@gpuix/react/automation`) is
 TypeScript and only resolves inside the v1 checkout, so the
 drivers that launch v1, seed it, click through a scene and
@@ -35,7 +35,7 @@ dev-only, also never shipped):
 - `cargo run -p xtask -- manifest-sidebar|manifest-r2|manifest-dock|manifest-r4|manifest-r5 ...` —
   PNG verification + `manifest.json` for a capture.
 
-Method, seeds and judging bars: `docs/refs-49fe014.md`
+Method, seeds and judging bars: `docs/refs-4f45f35.md`
 (capture record + visual notes; scene/seed definitions in
 the `docs/refs-*-b482d8f.md` set). CI enforces the boundary: no
 JS/TS outside this directory, no Python anywhere, and the

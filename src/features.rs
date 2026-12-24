@@ -513,7 +513,8 @@ pub struct UsageRow {
     pub input: u64,
     /// Output tokens.
     pub output: u64,
-    /// Cached tokens (cache read + write).
+    /// Cached tokens (cache reads; writes count as input,
+    /// v1 d80a6a2 `inputTokens`).
     pub cached: u64,
     /// Cost in USD.
     pub cost_usd: f64,
@@ -547,9 +548,9 @@ fn usage_row(value: &Value) -> UsageRow {
             .unwrap_or_default()
             .to_owned(),
         turns: count(value, "turns"),
-        input: count(&usage, "input_tokens"),
+        input: count(&usage, "input_tokens") + count(&usage, "cache_write_tokens"),
         output: count(&usage, "output_tokens"),
-        cached: count(&usage, "cache_read_tokens") + count(&usage, "cache_write_tokens"),
+        cached: count(&usage, "cache_read_tokens"),
         cost_usd: value.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
         cache_saved_usd: value.get("cache_saved_usd").and_then(Value::as_f64),
         estimated: value
@@ -3318,12 +3319,13 @@ pub fn queue_hold_label(reason: &str) -> &'static str {
     }
 }
 
-/// Row preview (v1 `queuedPreview`, prompt arm): words,
-/// else part labels, else Image/N images, else the
-/// generic line. Returns (text, image_count, images_only).
+/// Row preview (v1 `queuedPreview`, prompt arm): words
+/// with mention labels as the detail (d80a6a2), else part
+/// labels, else Image/N images, else the generic line.
+/// Returns (text, detail, image_count, images_only).
 /// Structured update/result messages paint their text
 /// parts here; the structured summary is owed.
-pub fn queued_preview(message_json: &str) -> (String, usize, bool) {
+pub fn queued_preview(message_json: &str) -> (String, Option<String>, usize, bool) {
     let value: Value = serde_json::from_str(message_json).unwrap_or(Value::Null);
     let parts = value
         .get("parts")
@@ -3384,10 +3386,11 @@ pub fn queued_preview(message_json: &str) -> (String, usize, bool) {
     let text = words.join(" ");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if !text.is_empty() {
-        return (text, images, false);
+        let detail = (!labels.is_empty()).then(|| labels.join(" "));
+        return (text, detail, images, false);
     }
     if !labels.is_empty() {
-        return (labels.join(" "), images, false);
+        return (labels.join(" "), None, images, false);
     }
     if images > 0 {
         return (
@@ -3396,11 +3399,12 @@ pub fn queued_preview(message_json: &str) -> (String, usize, bool) {
             } else {
                 format!("{images} images")
             },
+            None,
             images,
             true,
         );
     }
-    ("Queued follow-up".to_owned(), 0, false)
+    ("Queued follow-up".to_owned(), None, 0, false)
 }
 
 /// Plain text of a queued message when it is text-only
@@ -3504,6 +3508,9 @@ pub struct ModelPrice {
     pub cache_read_per_million: Option<f64>,
     /// Cache-write price; absent = input price.
     pub cache_write_per_million: Option<f64>,
+    /// One-hour cache-write price; absent = cache-write
+    /// price (v1 d80a6a2).
+    pub cache_write_1h_per_million: Option<f64>,
 }
 
 /// Count one model id toward another (v1 `ModelMapping`).
@@ -3624,6 +3631,9 @@ pub fn parse_pricing(doc: &Value) -> (Vec<ModelPrice>, Vec<ModelMapping>) {
                             .and_then(Value::as_f64),
                         cache_write_per_million: row
                             .get("cache_write_per_million")
+                            .and_then(Value::as_f64),
+                        cache_write_1h_per_million: row
+                            .get("cache_write_1h_per_million")
                             .and_then(Value::as_f64),
                     })
                 })
@@ -4583,7 +4593,7 @@ impl Default for Features {
             limits_fill: LimitFill::Remaining,
             usage_prefs_loaded: false,
             usage_dialog: None,
-            pricing_edits: vec![TextEdit::default(); 7],
+            pricing_edits: vec![TextEdit::default(); 8],
             quota_edits: vec![TextEdit::default(); 3],
             quota_bearer: BearerEdit::default(),
             untracked: Vec::new(),
@@ -4703,7 +4713,7 @@ impl Features {
     /// Opens the pricing dialog (v1 Prices / Set price):
     /// fresh `settings.get`, focus model seeded.
     pub fn open_pricing(&mut self, focus_model: Option<String>, models: Vec<String>) {
-        self.pricing_edits = vec![TextEdit::default(); 7];
+        self.pricing_edits = vec![TextEdit::default(); 8];
         if let Some(model) = focus_model {
             self.pricing_edits[0] = TextEdit::new(&model);
         }
@@ -4738,6 +4748,7 @@ impl Features {
             output_per_million: output_price,
             cache_read_per_million: parse_price(&text(3)),
             cache_write_per_million: parse_price(&text(4)),
+            cache_write_1h_per_million: parse_price(&text(7)),
         };
         if let Some(UsageDialog::Pricing { prices, error, .. }) = &mut self.usage_dialog {
             prices.retain(|entry| entry.model != price.model);
@@ -4805,6 +4816,9 @@ impl Features {
                     }
                     if let Some(write) = price.cache_write_per_million {
                         obj.insert("cache_write_per_million".into(), json!(write));
+                    }
+                    if let Some(write_1h) = price.cache_write_1h_per_million {
+                        obj.insert("cache_write_1h_per_million".into(), json!(write_1h));
                     }
                 }
                 row
@@ -7448,7 +7462,8 @@ mod tests {
             "unreadable_turns": 2,
         }))
         .expect("parses");
-        assert_eq!(summary.rows[0].cached, 2500);
+        assert_eq!(summary.rows[0].input, 2000);
+        assert_eq!(summary.rows[0].cached, 2000);
         assert_eq!(summary.unreadable_turns, 2);
         assert_eq!(parse_usage(&json!({})), None);
         assert_eq!(format_tokens(950), "950");
@@ -7511,11 +7526,30 @@ mod tests {
         assert_eq!(queue_hold_label("stopped"), "Paused \u{b7} turn stopped");
         assert_eq!(
             queued_preview(&rows[0].message),
-            ("first follow-up".to_owned(), 0, false)
+            ("first follow-up".to_owned(), None, 0, false)
         );
         assert_eq!(
             queued_preview(&rows[1].message),
-            ("Image".to_owned(), 1, true)
+            ("Image".to_owned(), None, 1, true)
+        );
+        // Words keep their mention labels as the detail, in
+        // prompt order (v1 d80a6a2 tray test).
+        let labelled = json!({ "parts": [
+            { "type": "mention", "name": "opus", "display_name": "Claude Opus" },
+            { "type": "text", "text": "review this" },
+            { "type": "skill", "name": "review" },
+            { "type": "file_mention", "path": "src/a.ts" },
+            { "type": "thread_reference", "title": "Sign-in fix" },
+            { "type": "pull_request_reference", "number": 42, "title": "Tray labels" },
+        ] });
+        assert_eq!(
+            queued_preview(&labelled.to_string()),
+            (
+                "review this".to_owned(),
+                Some("@Claude Opus $review @src/a.ts @Sign-in fix #42 Tray labels".to_owned()),
+                0,
+                false
+            )
         );
         assert_eq!(
             queued_text(&rows[0].message).as_deref(),
@@ -7823,13 +7857,15 @@ mod tests {
             Ok(json!({ "usage": {
                 "untracked_providers": ["pi"],
                 "model_prices": [{ "model": "m-old",
-                    "input_per_million": 1.0, "output_per_million": 2.0 }],
+                    "input_per_million": 1.0, "output_per_million": 2.0,
+                    "cache_write_1h_per_million": 9.0 }],
                 "model_mappings": [{ "from": "a", "to": "b" }],
             } })),
             &NotifyPrefs::default(),
         );
         f.pricing_edits[1] = TextEdit::new("3.5");
         f.pricing_edits[2] = TextEdit::new("7");
+        f.pricing_edits[7] = TextEdit::new("11");
         f.add_price();
         f.pricing_edits[5] = TextEdit::new("preview");
         f.pricing_edits[6] = TextEdit::new("release");
@@ -7855,6 +7891,9 @@ mod tests {
             2
         );
         assert!(base.0["usage"]["model_prices"].as_array().unwrap().len() == 1);
+        let saved = settings.0["usage"]["model_prices"].as_array().unwrap();
+        assert_eq!(saved[0]["cache_write_1h_per_million"], json!(9.0));
+        assert_eq!(saved[1]["cache_write_1h_per_million"], json!(11.0));
         let (method, params) = f.outbox.last().unwrap().rpc();
         assert_eq!(method, "settings.update");
         assert!(params.get("base").is_some());

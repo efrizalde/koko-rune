@@ -1,12 +1,12 @@
 name: refs-r2
 # Capture v1 R2 reference snaps (transcript, composer draft,
-# model picker) at efrizalde/koko 49fe014
-# (docs/refs-49fe014.md). Manual + on harness changes on the refs-49fe014 branch only; PNGs land in the repo from a reviewed
+# model picker) at efrizalde/koko 4f45f35
+# (docs/refs-4f45f35.md). Manual + on harness changes on the refs-d80a6a2 branch only; PNGs land in the repo from a reviewed
 # artifact download, not straight from CI.
 on:
   workflow_dispatch:
   push:
-    branches: [feat/refs-49fe014]
+    branches: [feat/refs-d80a6a2]
     paths:
       - tools/refs/**
       - xtask/**
@@ -39,7 +39,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-49fe014-v1
+          key: refs-addon-4f45f35-v1
       - name: Capture seeded R2 refs (light + dark)
         run: bash tools/refs/capture-v1-r2.sh "$GITHUB_WORKSPACE/refs-out"
       # actions/cache's post-save is skipped on job failure;
@@ -49,9 +49,9 @@ jobs:
         if: always()
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-49fe014-v1
+          key: refs-addon-4f45f35-v1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: r2-refs-49fe014
+          name: r2-refs-4f45f35
           path: refs-out/
