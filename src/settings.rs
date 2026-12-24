@@ -6152,7 +6152,7 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
                         "Delete",
                         t,
                         move |s: &mut State| {
-                            let _ = std::fs::remove_file(&delete_path);
+                            drop(std::fs::remove_file(&delete_path));
                             let target =
                                 s.settings.theme_target.unwrap_or(if s.mode == Mode::Dark {
                                     Variant::Dark

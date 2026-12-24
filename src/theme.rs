@@ -1931,7 +1931,7 @@ impl ThemeState {
         };
         let target = self.custom.remove(index);
         if let Some(file) = &target.custom_file {
-            let _ = std::fs::remove_file(file);
+            drop(std::fs::remove_file(file));
         }
         let active_id = if variant.is_dark() {
             &mut self.dark_id
