@@ -140,3 +140,14 @@ re-measure: see `docs/refs-d80a6a2.md`. Until that lands,
 every parity number stays labelled vs `reference-49fe014/`,
 never as vs latest main. Delete `reference-49fe014/` dirs
 in a separate commit once the new gate is accepted.
+
+Superseded as pin target mid-lane by `4f45f35`
+(`docs/v1-4f45f35-delta.md`); this audit stands for the
+49fe014..d80a6a2 bulk. Small ports landed in this lane:
+usage token counting, 1h pricing field, queued mention
+labels, Create-schedule add glyph. Keeper zone, clone
+dismiss, archive title reason, glyph swaps for commit
+history/mermaid have no corresponding rune surface yet
+(no Runs-on keeper picker, no pending-member clone UI,
+no archive match-reason label, no mermaid zoom/history
+action) and stay owed with those surfaces.

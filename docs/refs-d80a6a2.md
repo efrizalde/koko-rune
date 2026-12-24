@@ -45,3 +45,7 @@ r5}/reference-d80a6a2/`, and parity is re-measured against
 them, all numbers stay labelled vs `reference-49fe014/`
 (round13 exact mean 95.98 vs 49fe014 refs) — never as vs
 latest main.
+
+Superseded mid-lane: koko main moved to `4f45f35`
+before filing; see `docs/refs-4f45f35.md`. The d80a6a2
+artifacts were not filed.
