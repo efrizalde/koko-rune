@@ -23,18 +23,15 @@ jobs:
               done
             done
           }
-          run_variant none KOKO_AA_HINT=none
-          run_variant none-expl090 KOKO_AA_HINT=none KOKO_AA_EXP_LIGHT=0.90
-          run_variant none-expl095 KOKO_AA_HINT=none KOKO_AA_EXP_LIGHT=0.95
-          run_variant none-expl105 KOKO_AA_HINT=none KOKO_AA_EXP_LIGHT=1.05
-          run_variant none-expd090 KOKO_AA_HINT=none KOKO_AA_EXP_DARK=0.90
-          run_variant none-expd095 KOKO_AA_HINT=none KOKO_AA_EXP_DARK=0.95
-          run_variant none-expd105 KOKO_AA_HINT=none KOKO_AA_EXP_DARK=1.05
-          run_variant none-off027 KOKO_AA_HINT=none KOKO_AA_OFFSET=0.27
-          run_variant none-off0285 KOKO_AA_HINT=none KOKO_AA_OFFSET=0.285
-          run_variant none-off0315 KOKO_AA_HINT=none KOKO_AA_OFFSET=0.315
-          run_variant none-exp095 KOKO_AA_HINT=none KOKO_AA_EXP=0.95
-          run_variant none-exp105 KOKO_AA_HINT=none KOKO_AA_EXP=1.05
+          run_variant none-expd0925 KOKO_AA_HINT=none KOKO_AA_EXP_DARK=0.925
+          run_variant none-expd0975 KOKO_AA_HINT=none KOKO_AA_EXP_DARK=0.975
+          run_variant none-expd095-expl095 KOKO_AA_HINT=none KOKO_AA_EXP_DARK=0.95 KOKO_AA_EXP_LIGHT=0.95
+          run_variant none-expd095-off0285 KOKO_AA_HINT=none KOKO_AA_EXP_DARK=0.95 KOKO_AA_OFFSET=0.285
+          run_variant none-exp0925 KOKO_AA_HINT=none KOKO_AA_EXP=0.925
+          run_variant none-exp0975 KOKO_AA_HINT=none KOKO_AA_EXP=0.975
+          SCENES="sidebar-selected transcript composer-draft picker-open dock-changes dock-history dock-files dock-editor dock-pulls dock-previews dock-notes projects settings-general settings-appearance settings-agents settings-accounts requests schedules palette find onboarding machines terminal tasks"
+          run_variant full48-base
+          run_variant full48-cand KOKO_AA_HINT=none KOKO_AA_EXP_DARK=0.95
           ls aa/*/*.png | wc -l
       - uses: actions/upload-artifact@v4
         with: { name: aa-variants, path: "aa" }
