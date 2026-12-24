@@ -5759,6 +5759,11 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                         .key("dock-file-content")
                         .w_full()
                         .pt(4.0)
+                        // items_start: cross-axis stretch would
+                        // clamp gutter/field to the viewport
+                        // height and zero the scroll range
+                        // (same bug as transcript-scroll).
+                        .items_start()
                         .child(gutter)
                         .child(field)
                         .scroll(ScrollSpec::default())
