@@ -79,14 +79,14 @@ House rules: `AGENTS.md`. Unit state: `docs/port-map.md`.
   byte-identical, 60 changed). Eye-checked
   sidebar-selected light, picker-open light,
   dock-editor dark: v1-like, no clipping/breakage.
-- Windows deliverables, from `9a5be28`'s
-  `koko-windows` artifact (CI 51514117342),
-  byte-identical to artifact, single-entry,
-  `unzip -t` clean:
+- Windows deliverables, from `9a394c9`'s
+  `koko-windows` artifact (CI 51522429421, linux +
+  windows green), byte-identical to artifact,
+  single-entry, `unzip -t` clean:
   - `~/workspace/koko-rune-windows-single.zip`
-    53,806,695 B, sha256
-    `548d6a271b81ad7f5ed897060054e2ec3d1e703bfa24f46cd2bca46bdb62ea3a`
-    — exactly `koko-rune.exe` (136,487,936 B).
+    53,905,250 B, sha256
+    `c386864522ad4449d7e9dde12e3265df8c1e067a9ca50a18fce54d836832a42a`
+    — exactly `koko-rune.exe` (136,783,872 B).
     Double-click: auto-starts bundled kokod
     (49fe014, embedded), own `%LOCALAPPDATA%\KokoRune`
     data/port/token, kills it on exit; v1 `~/.koko`
@@ -94,16 +94,16 @@ House rules: `AGENTS.md`. Unit state: `docs/port-map.md`.
     `KOKO_TOKEN` only for a remote daemon override.
     See `docs/bundled-kokod.md`.
   - `~/workspace/koko-rune-windows-installer.zip`
-    58,501,830 B, sha256
-    `812e822885557fbb1e21200bba669c868f166526d603c1f3a9714a54a827b150`
-    — exactly `koko-rune-setup.exe` (59,036,413 B),
+    58,554,632 B, sha256
+    `80d9e8b505a1bf84afc67f91b590646c9714babd8fe80aae4d227d0d41389f6b`
+    — exactly `koko-rune-setup.exe` (59,089,204 B),
     per-user Inno Setup, no admin, silent
     install/uninstall CI-tested.
   - Unsigned: SmartScreen may warn (More info → Run
     anyway). Signing is Grope's cert decision.
     Device test zero: not release-ready.
 
-## In flight (not in 9a5be28, not in the zips)
+## In flight (not in 9a394c9, not in the zips)
 
 The d80a6a2 pin chase (above): 72-commit delta
 audit, refs re-capture, bundled kokod + harness

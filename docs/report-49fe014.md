@@ -1,3 +1,41 @@
+# Report: koko-rune `9a394c9` windows deliver — round 14
+
+Round-14 deliver lane, 2026-12-24. First green CI
+at or after `9a394c9` is run 51522429421
+(`9a394c99ea066091e768a4c7ab8416a096ccec9c`),
+completed success, linux + windows both green
+(linux 2026-12-24T05:59:31–06:02:05Z, windows
+05:59:28–06:50:06Z). No new parity mean is claimed
+in this lane; the round-13 exact mean below stays
+the last measured number, vs the 49fe014 refs only,
+never as vs-latest (koko main had moved to d80a6a2;
+the pin chase was in flight in another lane).
+
+Windows zips refreshed from `9a394c9` itself
+(`koko-windows` artifact, CI 51522429421 success),
+verified byte-identical to the artifact download,
+single-entry, `unzip -t` clean both:
+`~/workspace/koko-rune-windows-single.zip`
+53,905,250 B sha256
+`c386864522ad4449d7e9dde12e3265df8c1e067a9ca50a18fce54d836832a42a`
+(exactly `koko-rune.exe`, 136,783,872 B,
+double-click, bundled kokod 49fe014 embedded, own
+KokoRune data/port/token, v1 `~/.koko` never read);
+`~/workspace/koko-rune-windows-installer.zip`
+58,554,632 B sha256
+`80d9e8b505a1bf84afc67f91b590646c9714babd8fe80aae4d227d0d41389f6b`
+(exactly `koko-rune-setup.exe`, 59,089,204 B,
+per-user, no admin). These supersede the round-13
+`9a5be28` zips and carry the owed multi-machine
+account merge. Bundled kokod is still 49fe014 —
+the pin chase to d80a6a2 was in flight in another
+lane and is not in these zips. Unsigned,
+SmartScreen may warn (More info → Run anyway);
+Grope device test still zero — not release-ready,
+and no release-ready claim without that device test.
+
+---
+
 # Report: koko-rune `9a5be28` vs v1 refs `49fe014` (0.4.3) — round 13
 
 Round-13 pin+deliver lane, 2026-12-24. Pin chase:
