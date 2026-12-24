@@ -2719,28 +2719,28 @@ fn segmented(
         } else {
             accent(t).alpha(0.12)
         };
+        // Neutral thumb casts a soft shadow into the
+        // track padding: ref ring #e1e1db / #dbdad5
+        // light, #212121 / #1e1e1e dark above/below
+        // the white thumb (04b022b pulls); accent
+        // thumbs paint no ring (changes/history),
+        // ours painted none. Conditional call: a
+        // zero-offset shadow still paints its blur.
+        let mut segment = row()
+            .key(format!("{key}-{i}"))
+            .role("button")
+            .label((*option).to_owned())
+            .a11y_selected(active)
+            .h(20.0)
+            .items_center()
+            .px(pad_x)
+            .radius(7.0)
+            .fill(if active { thumb } else { Color::TRANSPARENT });
+        if active && neutral {
+            segment = segment.shadow(1.0, 2.0, Color::BLACK.alpha(0.08));
+        }
         track = track.child(
-            row()
-                .key(format!("{key}-{i}"))
-                .role("button")
-                .label((*option).to_owned())
-                .a11y_selected(active)
-                .h(20.0)
-                .items_center()
-                .px(pad_x)
-                .radius(7.0)
-                .fill(if active { thumb } else { Color::TRANSPARENT })
-                // Neutral thumb casts a soft shadow into
-                // the track padding: ref ring #e1e1db /
-                // #dbdad5 light, #212121 / #1e1e1e dark
-                // above/below the white thumb (04b022b
-                // pulls); accent thumbs paint no ring
-                // (changes/history), ours painted none.
-                .shadow(
-                    if active && neutral { 1.0 } else { 0.0 },
-                    3.0,
-                    Color::BLACK.alpha(0.05),
-                )
+            segment
                 .hover(t.wash(0.05))
                 .on_press(move |s: &mut State| on_pick(s, i))
                 .child(label(
