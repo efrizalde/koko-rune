@@ -4785,11 +4785,13 @@ fn tree_row(
         .role("button")
         .label(name.to_owned())
         .a11y_selected(selected)
-        .h(29.0)
+        // Pitch 29, selected fill 28 (195-222 in
+        // the refs) with the gap below the row.
+        .h(28.0)
+        .mb(1.0)
         .items_center()
         .gap(6.0)
         .mx(6.0)
-        .pb(1.0)
         .pl(match depth {
             0 => 6.0,
             1 => 20.0,

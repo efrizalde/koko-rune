@@ -2468,7 +2468,9 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .w(307.0)
         .h_full()
         .items_center()
-        .pl(8.0)
+        // Toggle/wordmark/arrows paint 5px right of
+        // the unadjusted flow in the refs.
+        .pl(13.0)
         .child(
             el().key("tb-panel")
                 .size(28.0, 28.0)
@@ -2555,7 +2557,9 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     .w(307.0)
                     .h_full()
                     .items_center()
-                    .pl(44.0)
+                    // Settings wordmark at x20 in the
+                    // refs, not inset past the rail.
+                    .pl(13.0)
                     .child(
                         row()
                             .key("app-menu")
@@ -4611,7 +4615,10 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     let narrow = s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2;
     let mut tab = row()
         .key("composer-modes")
-        .h(36.0)
+        // Bottom border y406 in the centred draft
+        // refs, y794 bottom-anchored: half pixel
+        // rounds to both.
+        .h(36.5)
         .items_center()
         .gap(2.0)
         // Ref tab left edge is straight (x898 wide /
@@ -5065,7 +5072,9 @@ fn model_picker(s: &State, t: Tokens) -> El {
                     })
                     .child(
                         col()
-                            .w(185.0)
+                            // Desc truncates at x1040 in
+                            // the refs, before Ctrl caps.
+                            .w(198.0)
                             .shrink()
                             .child(
                                 row()
