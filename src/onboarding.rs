@@ -13,9 +13,11 @@ use rune::{Color, El, Icon, Key, KeyEvent, col, el, icon, row};
 use crate::gargantua::{self, BannerKind};
 use crate::gargantua_paint::{self, BackdropMode};
 use crate::rest::{ghost, segmented};
+use crate::settings::Out;
 use crate::settings::{On, switch};
 use crate::{
-    AGENTS, ARROW_R, CHECK, FOLDER, LOGO, PERMISSION_MODES, State, Tokens, font, glyph, hue, label,
+    AGENT_KINDS, AGENTS, ARROW_R, CHECK, FOLDER, LOGO, PERMISSION_MODES, PERMISSION_WIRE, State,
+    Tokens, font, glyph, hue, label,
 };
 
 /// Paint selection state for chips/capsules.
@@ -69,10 +71,195 @@ pub(crate) fn go(s: &mut State, to: usize) {
     s.rest.onboard = Some(to);
 }
 
-/// End the flow (v1 `finishFlow`): mark completed,
-/// land in the workspace.
+/// One onboarding choice into the daemon settings
+/// document (v1 `updateSettings({...})` per scene):
+/// record the patch, edit the held whole document at
+/// its v1 field (nested `source_control.*` keeps its
+/// siblings, v1 ProjectsScene spread), and queue the
+/// whole-document `settings.update` the poll drains
+/// (`settings::Out::SettingsDoc`, coalesced: the drain
+/// reads the document then, so one queued write
+/// carries every edit since the last drain). Without a
+/// held document (seeded/offline) the patch records
+/// locally only and nothing is claimed sent, exactly
+/// like `Settings::patch`. Returns whether a daemon
+/// write was queued.
+pub(crate) fn write_setting(s: &mut State, key: &str, value: serde_json::Value) -> bool {
+    let shown = match &value {
+        serde_json::Value::Bool(flag) => flag.to_string(),
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    s.settings.patches.push(format!("{key}={shown}"));
+    let Some(doc) = s
+        .settings
+        .doc
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    match key.split_once('.') {
+        Some((parent, leaf)) => {
+            let section = doc
+                .entry(parent.to_owned())
+                .or_insert_with(|| serde_json::json!({}));
+            if !section.is_object() {
+                *section = serde_json::json!({});
+            }
+            if let Some(section) = section.as_object_mut() {
+                section.insert(leaf.to_owned(), value);
+            }
+        }
+        None => {
+            doc.insert(key.to_owned(), value);
+        }
+    }
+    if !s.settings.outbox.contains(&Out::SettingsDoc) {
+        s.settings.outbox.push(Out::SettingsDoc);
+    }
+    true
+}
+
+/// Leaving Agents writes the default agent (v1
+/// `saveDefaultAgent`: `updateSettings({
+/// default_provider: kind })`, every ready agent stays
+/// usable), then advances. The settings pane field
+/// follows so Settings shows the same default.
+pub(crate) fn continue_agents(s: &mut State) {
+    let agent = s.rest.onboard_agent.min(AGENTS.len() - 1);
+    s.agent = agent;
+    s.settings.default_provider = agent;
+    write_setting(
+        s,
+        "default_provider",
+        serde_json::Value::String(AGENT_KINDS[agent].to_owned()),
+    );
+    go(s, 2);
+}
+
+/// The `sessions.import_all` params v1 `startImport`
+/// sends for the checked rows: `{roots: [{root,
+/// project_id?, limit}], scan_id}` with the mode limit
+/// (All chats `null`, Recent 50 = v1 `LATEST_CHATS`,
+/// Projects only 0; v1 `limitFor`). Rune rows are the
+/// daemon projects already listed, not scan rows, so
+/// only rows carrying a real folder qualify and there
+/// is no scan to name (`scan_id: null`, as v1 sends
+/// while its scan still runs). Empty roots = nothing
+/// to import.
+pub(crate) fn import_params(s: &State) -> serde_json::Value {
+    let limit = match s.rest.onboard_import_mode {
+        1 => serde_json::json!(50),
+        2 => serde_json::json!(0),
+        _ => serde_json::Value::Null,
+    };
+    let roots: Vec<serde_json::Value> = s
+        .projects
+        .iter()
+        .zip(&s.rest.onboard_projects)
+        .filter(|(project, picked)| **picked && !project.path.is_empty())
+        .map(|(project, _)| {
+            let mut root = serde_json::json!({ "root": project.path, "limit": limit });
+            if !project.id.is_empty() {
+                root["project_id"] = serde_json::Value::String(project.id.clone());
+            }
+            root
+        })
+        .collect();
+    serde_json::json!({ "roots": roots, "scan_id": null })
+}
+
+/// Leaving Projects (v1 primary): the picked permission
+/// becomes the composer's, a checked import starts,
+/// then advance. The import call itself is still owed
+/// its drain: v1 sends `sessions.import_all` (params
+/// from `import_params`) after `sessions.scan_projects`
+/// discovers the rows, and rune has neither the scan
+/// engine nor a drained generic-call seam in these
+/// files (a `settings::Call` variant + settle, or a
+/// daemon command drained in `poll`, completes it).
+/// Until then the exact params record as an intent and
+/// no import is claimed started.
+pub(crate) fn continue_projects(s: &mut State) {
+    s.permission = s.rest.onboard_permission;
+    let params = import_params(s);
+    if params["roots"]
+        .as_array()
+        .is_some_and(|roots| !roots.is_empty())
+    {
+        s.rest.intent(format!("sessions.import_all {params}"));
+    }
+    go(s, 3);
+}
+
+/// v1 completion mark key (`flow.ts` KEY), kept in the
+/// device-local store beside the other rune UI prefs
+/// (`onboarding.json` next to `notify-prefs.json`):
+/// v1 marks it in per-environment local persist
+/// (`shell/persist.ts`), never in daemon settings.
+const COMPLETED_KEY: &str = "koko.onboarding.completed";
+
+fn completed_path() -> Option<std::path::PathBuf> {
+    crate::bundle::data_dir()
+        .parent()
+        .map(|root| root.join("onboarding.json"))
+}
+
+/// Whether the stored mark says the flow already ran
+/// (v1 `isCompleted`); missing/unreadable is false.
+/// The startup gate that reads this is still owed in
+/// the shell: nothing auto-opens onboarding live yet,
+/// so today the mark only persists.
+#[expect(
+    dead_code,
+    reason = "startup gate owed in the shell; mark persists meanwhile"
+)]
+pub(crate) fn load_completed() -> bool {
+    completed_path().is_some_and(|path| load_completed_from(&path))
+}
+
+fn load_completed_from(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|doc| doc.get(COMPLETED_KEY).and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// Mark completed (v1 `markCompleted`), preserving any
+/// sibling keys already stored; temp file + rename so
+/// a crash mid-write keeps the old file (v1 persist).
+fn save_completed_to(path: &std::path::Path) -> Result<(), String> {
+    let mut doc = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert(COMPLETED_KEY.to_owned(), serde_json::Value::Bool(true));
+    }
+    let root = path.parent().ok_or("no app data directory")?;
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// End the flow (v1 `finishFlow`): mark completed
+/// locally, land in the workspace. Seeded scenes and
+/// tests hold no client and write nothing.
 pub(crate) fn finish(s: &mut State) {
-    s.rest.intent("onboarding.completed = true".to_owned());
+    if s.client.is_some() {
+        match completed_path().ok_or_else(|| "no app data directory".to_owned()) {
+            Ok(path) => {
+                if let Err(reason) = save_completed_to(&path) {
+                    eprintln!("onboarding completion not saved: {reason}");
+                }
+            }
+            Err(reason) => eprintln!("onboarding completion not saved: {reason}"),
+        }
+    }
     s.rest.onboard = None;
     s.new_chat = true;
 }
@@ -142,11 +329,10 @@ pub(crate) fn key(s: &mut State, ev: &KeyEvent) -> bool {
             match scene {
                 1 => {
                     if crate::orbital::agent_ready(s).iter().any(|r| *r) {
-                        s.agent = s.rest.onboard_agent;
-                        go(s, 2);
+                        continue_agents(s);
                     }
                 }
-                2 => go(s, 3),
+                2 => continue_projects(s),
                 3 => go(s, 4),
                 _ => finish(s),
             }
@@ -494,9 +680,10 @@ fn projects_scene(s: &State, t: Tokens) -> El {
                     ],
                     s.rest.onboard_import_mode,
                     t,
+                    // v1 `setMode` is flow-local state;
+                    // it only shapes the import limit.
                     |s: &mut State, i: usize| {
                         s.rest.onboard_import_mode = i;
-                        s.rest.intent(format!("onboarding.import_mode = {i}"));
                     },
                 )),
         )
@@ -528,7 +715,15 @@ fn projects_scene(s: &State, t: Tokens) -> El {
                 .radius(10.0)
                 .fill(if on { t.wash(0.05) } else { Color::TRANSPARENT })
                 .hover(t.wash(0.04))
-                .on_press(move |s: &mut State| s.rest.onboard_permission = i)
+                .on_press(move |s: &mut State| {
+                    s.rest.onboard_permission = i;
+                    s.settings.default_permission = i;
+                    write_setting(
+                        s,
+                        "default_permission_mode",
+                        serde_json::Value::String(PERMISSION_WIRE[i].to_owned()),
+                    );
+                })
                 .child(
                     col()
                         .grow(1.0)
@@ -571,10 +766,11 @@ fn projects_scene(s: &State, t: Tokens) -> El {
                     t,
                     |s: &mut State| {
                         s.settings.worktrees_default = !s.settings.worktrees_default;
-                        s.rest.intent(format!(
-                            "settings.update {{ worktrees_default: {} }}",
-                            s.settings.worktrees_default
-                        ));
+                        write_setting(
+                            s,
+                            "worktrees_default",
+                            serde_json::Value::Bool(s.settings.worktrees_default),
+                        );
                     },
                 )),
         )
@@ -595,10 +791,13 @@ fn projects_scene(s: &State, t: Tokens) -> El {
                     t,
                     |s: &mut State, i: usize| {
                         s.rest.onboard_writing = i;
-                        s.rest.intent(format!(
-                            "settings.update {{ source_control.writing_style: {} }}",
-                            ["repository", "conventional", "custom"][i.min(2)]
-                        ));
+                        write_setting(
+                            s,
+                            "source_control.writing_style",
+                            serde_json::Value::String(
+                                ["repository", "conventional", "custom"][i.min(2)].to_owned(),
+                            ),
+                        );
                     },
                 )),
         );
@@ -637,18 +836,7 @@ fn projects_scene(s: &State, t: Tokens) -> El {
             },
             primary,
             "projects-primary",
-            |s: &mut State| {
-                s.permission = s.rest.onboard_permission;
-                let picked = s
-                    .rest
-                    .onboard_projects
-                    .iter()
-                    .filter(|flag| **flag)
-                    .count();
-                s.rest
-                    .intent(format!("projects.import {{ count: {picked} }}"));
-                go(s, 3);
-            },
+            continue_projects,
             t,
         ))
 }
@@ -674,4 +862,158 @@ pub(crate) fn banner_frame(
         .child(gargantua_paint::banner_el(
             key, t, width, height, kind, elapsed, phase,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn live_doc() -> State {
+        let mut s = State::default();
+        s.settings.apply_doc(serde_json::json!({
+            "default_provider": "claude-code",
+            "notifications": false,
+            "source_control": { "writing_style": "repository", "sign_commits": true },
+        }));
+        s
+    }
+
+    #[test]
+    fn write_setting_edits_held_doc_and_queues_one_update() {
+        let mut s = live_doc();
+        assert!(write_setting(
+            &mut s,
+            "notifications",
+            serde_json::Value::Bool(true)
+        ));
+        assert!(write_setting(
+            &mut s,
+            "source_control.writing_style",
+            serde_json::Value::String("conventional".to_owned())
+        ));
+        let doc = s.settings.doc.as_ref().expect("doc");
+        assert_eq!(doc["notifications"], serde_json::json!(true));
+        assert_eq!(
+            doc.pointer("/source_control/writing_style"),
+            Some(&serde_json::json!("conventional"))
+        );
+        // Nested sibling kept (v1 spread), one coalesced
+        // whole-document write queued for the drain.
+        assert_eq!(
+            doc.pointer("/source_control/sign_commits"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(s.settings.outbox, vec![Out::SettingsDoc]);
+        assert_eq!(
+            s.settings.patches,
+            vec![
+                "notifications=true".to_owned(),
+                "source_control.writing_style=conventional".to_owned()
+            ]
+        );
+        // Base stays the document as received until drain.
+        assert_eq!(
+            s.settings.base_doc.as_ref().expect("base")["notifications"],
+            serde_json::json!(false)
+        );
+    }
+
+    #[test]
+    fn write_setting_without_doc_records_only() {
+        let mut s = State::default();
+        assert!(!write_setting(
+            &mut s,
+            "auto_update_harnesses",
+            serde_json::Value::Bool(true)
+        ));
+        assert!(s.settings.outbox.is_empty());
+        assert_eq!(s.settings.patches, vec!["auto_update_harnesses=true"]);
+    }
+
+    #[test]
+    fn continue_agents_writes_default_provider() {
+        let mut s = live_doc();
+        s.rest.onboard = Some(1);
+        s.rest.onboard_agent = 0;
+        continue_agents(&mut s);
+        assert_eq!(s.rest.onboard, Some(2));
+        assert_eq!(s.agent, 0);
+        assert_eq!(s.settings.default_provider, 0);
+        assert_eq!(
+            s.settings.doc.as_ref().expect("doc")["default_provider"],
+            serde_json::json!(AGENT_KINDS[0])
+        );
+        assert_eq!(s.settings.outbox, vec![Out::SettingsDoc]);
+    }
+
+    #[test]
+    fn import_params_carry_checked_roots_and_mode_limit() {
+        let mut s = State::default();
+        s.projects[0].path = "/work/alpha".to_owned();
+        s.projects[0].id = "p1".to_owned();
+        s.projects[1].path = "/work/beta".to_owned();
+        s.rest.onboard_projects = vec![true, true, true];
+        // Third seed row has no folder: never a root.
+        s.rest.onboard_import_mode = 1;
+        assert_eq!(
+            import_params(&s),
+            serde_json::json!({
+                "roots": [
+                    { "root": "/work/alpha", "project_id": "p1", "limit": 50 },
+                    { "root": "/work/beta", "limit": 50 },
+                ],
+                "scan_id": null,
+            })
+        );
+        s.rest.onboard_import_mode = 0;
+        assert_eq!(
+            import_params(&s)["roots"][0]["limit"],
+            serde_json::Value::Null
+        );
+        s.rest.onboard_import_mode = 2;
+        assert_eq!(import_params(&s)["roots"][0]["limit"], serde_json::json!(0));
+        s.rest.onboard_projects = vec![false, false, false];
+        assert_eq!(import_params(&s)["roots"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn continue_projects_records_exact_import_params() {
+        let mut s = State::default();
+        s.rest.onboard = Some(2);
+        s.rest.onboard_permission = 2;
+        s.projects[0].path = "/work/alpha".to_owned();
+        s.rest.onboard_projects = vec![true, false, false];
+        continue_projects(&mut s);
+        assert_eq!(s.rest.onboard, Some(3));
+        assert_eq!(s.permission, 2);
+        assert_eq!(s.rest.intents.len(), 1);
+        assert!(s.rest.intents[0].starts_with("sessions.import_all {"));
+        assert!(s.rest.intents[0].contains(r#""root":"/work/alpha""#));
+    }
+
+    #[test]
+    fn completed_mark_round_trips_and_keeps_siblings() {
+        let dir = std::env::temp_dir().join(format!("koko-onb-r25-{}", std::process::id()));
+        let path = dir.join("onboarding.json");
+        assert!(!load_completed_from(&path));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(&path, r#"{"other": 1}"#).expect("seed");
+        save_completed_to(&path).expect("save");
+        assert!(load_completed_from(&path));
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert_eq!(doc["other"], serde_json::json!(1));
+        assert_eq!(doc[COMPLETED_KEY], serde_json::json!(true));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn finish_without_client_writes_nothing_and_lands() {
+        let mut s = State::default();
+        s.rest.onboard = Some(4);
+        finish(&mut s);
+        assert_eq!(s.rest.onboard, None);
+        assert!(s.new_chat);
+        assert!(s.rest.intents.is_empty());
+    }
 }
