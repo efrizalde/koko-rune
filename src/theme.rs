@@ -635,9 +635,9 @@ impl ThemeDef {
         out
     }
 
-    /// Share code (v1 `exportThemeShareString` without a
-    /// background; backdrops are slice 7).
-    pub fn share_string(&self) -> String {
+    /// Share code (v1 `exportThemeShareString`): the active
+    /// backdrop rides along unless its kind is `none`.
+    pub fn share_string_with(&self, background: Option<&crate::background::Config>) -> String {
         let mut payload = json!({
             "v": 1,
             "id": self.id,
@@ -647,6 +647,9 @@ impl ThemeDef {
         });
         if let Some(syntax) = &self.syntax {
             payload["syntax"] = syntax.clone();
+        }
+        if let Some(background) = background.filter(|bg| bg.kind != crate::background::Kind::None) {
+            payload["background"] = background.to_json();
         }
         format!("koko-theme-v1:{payload}")
     }
@@ -803,11 +806,35 @@ fn parse_custom(value: &Value, fallback_name: &str) -> Option<ThemeDef> {
     })
 }
 
+/// One imported theme (v1 `ImportedThemeResult`): the
+/// definition, the backdrop a Koko share code carried, and
+/// the detected format id (`koko`/`codex`/`vscode`/`zed`/
+/// `ghostty`/`base16`) for the sheet's detected line.
+#[derive(Debug)]
+pub struct ImportedTheme {
+    pub def: ThemeDef,
+    pub background: Option<crate::background::Config>,
+    pub format: &'static str,
+}
+
+fn imported_theme(def: ThemeDef, format: &'static str) -> ImportedTheme {
+    ImportedTheme {
+        def,
+        background: None,
+        format,
+    }
+}
+
 /// Import a theme from pasted text (v1
 /// `importThemeFromText`): Koko/Codex share codes, VS Code
 /// JSON, Zed JSON, Ghostty config, base16 JSON/YAML, and
 /// plain `themes/*.json` bodies. Error wording is v1's.
+#[cfg(test)]
 pub fn import_text(raw: &str) -> Result<ThemeDef, String> {
+    import_text_full(raw).map(|imported| imported.def)
+}
+
+pub fn import_text_full(raw: &str) -> Result<ImportedTheme, String> {
     let text = raw.trim();
     if text.is_empty() {
         return Err("Paste a theme share code, JSON file, or Ghostty config first.".to_owned());
@@ -845,7 +872,7 @@ pub fn import_text(raw: &str) -> Result<ThemeDef, String> {
         if let Some(variant) = value.get("variant") {
             payload["variant"] = variant.clone();
         }
-        let mut def = import_koko(&payload)?;
+        let mut def = import_koko(&payload)?.def;
         def.name = code_id
             .split('-')
             .map(|word| {
@@ -857,7 +884,7 @@ pub fn import_text(raw: &str) -> Result<ThemeDef, String> {
             .collect::<Vec<_>>()
             .join(" ");
         def.id = slug(&code_id);
-        return Ok(def);
+        return Ok(imported_theme(def, "codex"));
     }
     if text.starts_with('{') {
         // VS Code JSONC: strip full-line comments and
@@ -893,10 +920,10 @@ pub fn import_text(raw: &str) -> Result<ThemeDef, String> {
             return import_koko(&value);
         }
         if value.get("themes").is_some_and(Value::is_array) {
-            return import_zed(&value);
+            return import_zed(&value).map(|def| imported_theme(def, "zed"));
         }
         if value.get("colors").is_some_and(Value::is_object) {
-            return import_vscode(&value);
+            return import_vscode(&value).map(|def| imported_theme(def, "vscode"));
         }
         if value.get("base00").is_some_and(Value::is_string)
             && value.get("base05").is_some_and(Value::is_string)
@@ -911,14 +938,14 @@ pub fn import_text(raw: &str) -> Result<ThemeDef, String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            return import_base16(&map);
+            return import_base16(&map).map(|def| imported_theme(def, "base16"));
         }
         return Err(
             "Unrecognized theme JSON format. Supported: Koko, VS Code, Zed, and Base16.".to_owned(),
         );
     }
     if let Some(def) = import_ghostty(text) {
-        return Ok(def);
+        return Ok(imported_theme(def, "ghostty"));
     }
     if text.lines().any(|line| {
         line.trim_start()
@@ -942,7 +969,7 @@ pub fn import_text(raw: &str) -> Result<ThemeDef, String> {
                 }
             }
         }
-        return import_base16(&map);
+        return import_base16(&map).map(|def| imported_theme(def, "base16"));
     }
     Err(
         "Unrecognized theme format. Supported: Koko share code, Codex share code, VS Code JSON, Zed JSON, Ghostty, and Base16."
@@ -952,13 +979,11 @@ pub fn import_text(raw: &str) -> Result<ThemeDef, String> {
 
 /// Koko payload core (v1 `parseKokoPayload`): surface/ink/
 /// accent must be valid hex, unlike the tolerant file load.
-fn import_koko(value: &Value) -> Result<ThemeDef, String> {
+fn import_koko(value: &Value) -> Result<ImportedTheme, String> {
     let seed = value
         .get("seed")
         .filter(|seed| seed.is_object())
-        .ok_or_else(|| {
-            "Unrecognized theme JSON format. Supported: Koko, VS Code, Zed, and Base16.".to_owned()
-        })?;
+        .ok_or_else(|| "Missing theme colors in Koko theme data.".to_owned())?;
     for key in ["surface", "ink", "accent"] {
         if clean_hex(seed.get(key)).is_none() {
             return Err(
@@ -979,7 +1004,18 @@ fn import_koko(value: &Value) -> Result<ThemeDef, String> {
     if def.name.trim().is_empty() {
         def.name = "Custom theme".to_owned();
     }
-    Ok(def)
+    // A carried backdrop normalizes against the theme's
+    // variant (v1 `normalizeBackgroundConfig`); the sheet
+    // applies it on commit.
+    let background = value
+        .get("background")
+        .filter(|bg| bg.is_object())
+        .map(|bg| crate::background::Config::parse(bg, def.variant));
+    Ok(ImportedTheme {
+        def,
+        background,
+        format: "koko",
+    })
 }
 
 /// Imported-theme constructor for the foreign-format
@@ -1315,10 +1351,10 @@ fn percent_decode(text: &str) -> String {
 }
 
 /// Palette extraction (v1 `theme/extractPalette.ts`):
-/// balanced seeds from sampled pixels. PNG file decode
-/// needs an inflate the app does not carry; SVG hex colors
-/// and gradient/live stops extract here, PNG/JPG image
-/// match is named owed in docs/theme-studio-port.md.
+/// balanced seeds from sampled pixels. PNG (8-bit,
+/// non-interlaced) and SVG hex colors decode here like
+/// v1; JPG has no v1 decoder either, so image match
+/// names PNG/SVG in its error sentence.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -1437,6 +1473,435 @@ pub fn extract_from_stops(stops: &[u32], variant: Variant, name: &str) -> ThemeD
         extract_seeds(&pixels, variant),
         Vec::new(),
     )
+}
+
+/// SVG hex colors as stops (v1 `extractHexColorsFromSvg`:
+/// `#rgb` and `#rrggbb` words).
+pub fn svg_color_stops(svg: &str) -> Vec<u32> {
+    let bytes = svg.as_bytes();
+    let mut stops = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'#' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+            end += 1;
+        }
+        let word = &svg[start..end];
+        // v1 regex takes 6 or 3 digits at a word boundary.
+        let take = if word.len() >= 6 && (word.len() == 6 || !bytes[end].is_ascii_alphanumeric()) {
+            Some(6)
+        } else if word.len() == 3 {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(take) = take {
+            let hex = &word[..take];
+            if take == 6 {
+                if let Ok(rgb) = u32::from_str_radix(hex, 16) {
+                    stops.push(rgb);
+                }
+            } else {
+                let doubled: String = hex.chars().flat_map(|c| [c, c]).collect();
+                if let Ok(rgb) = u32::from_str_radix(&doubled, 16) {
+                    stops.push(rgb);
+                }
+            }
+        }
+        i = end.max(i + 1);
+    }
+    stops
+}
+
+/// PNG color stops (v1 `decodePngPixels` +
+/// `extractThemeFromPixels` sampling): 8-bit non-interlaced
+/// gray/gray+alpha/RGB/RGBA/indexed, every
+/// `total/2048`-th pixel, alpha under 64 skipped. `None`
+/// for anything else, like v1.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "decoder values are range-checked before casting"
+)]
+pub fn png_color_stops(bytes: &[u8]) -> Option<Vec<u32>> {
+    if bytes.len() < 33 || bytes[..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
+        return None;
+    }
+    let (mut width, mut height, mut bit_depth, mut color_type, mut interlace) =
+        (0_u32, 0_u32, 0_u8, 0_u8, 0_u8);
+    let mut idat: Vec<u8> = Vec::new();
+    let mut palette: &[u8] = &[];
+    let mut at = 8_usize;
+    while at + 8 <= bytes.len() {
+        let len = usize::try_from(u32::from_be_bytes([
+            bytes[at],
+            bytes[at + 1],
+            bytes[at + 2],
+            bytes[at + 3],
+        ]))
+        .ok()?;
+        let kind = &bytes[at + 4..at + 8];
+        let data = bytes.get(at + 8..at + 8 + len)?;
+        match kind {
+            b"IHDR" if len >= 13 => {
+                width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                bit_depth = data[8];
+                color_type = data[9];
+                interlace = data[12];
+            }
+            b"PLTE" => palette = data,
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 8 + len + 4;
+    }
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || bit_depth != 8
+        || interlace != 0
+        || idat.is_empty()
+    {
+        return None;
+    }
+    let bpp = match color_type {
+        6 => 4_usize,
+        2 => 3,
+        4 => 2,
+        0 | 3 => 1,
+        _ => return None,
+    };
+    if color_type == 3 && palette.is_empty() {
+        return None;
+    }
+    let (width, height) = (width as usize, height as usize);
+    let stride = width * bpp;
+    let raw = inflate_zlib(&idat, height * (stride + 1))?;
+    if raw.len() < height * (stride + 1) {
+        return None;
+    }
+    let total = width * height;
+    let step = (total / 2048).max(1);
+    let mut stops = Vec::new();
+    let mut prev = vec![0_u8; stride];
+    let mut row = vec![0_u8; stride];
+    for y in 0..height {
+        let filter = raw[y * (stride + 1)];
+        let src = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+        for x in 0..stride {
+            let a = if x >= bpp { row[x - bpp] } else { 0 };
+            let b = prev[x];
+            let c = if x >= bpp { prev[x - bpp] } else { 0 };
+            row[x] = match filter {
+                0 => src[x],
+                1 => src[x].wrapping_add(a),
+                2 => src[x].wrapping_add(b),
+                3 => src[x].wrapping_add(((u16::from(a) + u16::from(b)) >> 1) as u8),
+                4 => src[x].wrapping_add(paeth(a, b, c)),
+                _ => return None,
+            };
+        }
+        for x in 0..width {
+            if (y * width + x) % step != 0 {
+                continue;
+            }
+            let px = &row[x * bpp..(x + 1) * bpp];
+            let (r, g, b, alpha) = match color_type {
+                6 => (px[0], px[1], px[2], px[3]),
+                2 => (px[0], px[1], px[2], 255),
+                4 => (px[0], px[0], px[0], px[1]),
+                0 => (px[0], px[0], px[0], 255),
+                _ => {
+                    let pi = usize::from(px[0]) * 3;
+                    (
+                        palette.get(pi).copied().unwrap_or(0),
+                        palette.get(pi + 1).copied().unwrap_or(0),
+                        palette.get(pi + 2).copied().unwrap_or(0),
+                        255,
+                    )
+                }
+            };
+            if alpha >= 64 {
+                stops.push((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
+            }
+        }
+        std::mem::swap(&mut prev, &mut row);
+    }
+    (!stops.is_empty()).then_some(stops)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "decoder values are range-checked before casting"
+)]
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (a, b, c) = (i32::from(a), i32::from(b), i32::from(c));
+    let p = a + b - c;
+    let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+/// zlib inflate (RFC 1950/1951), the subset PNG IDAT
+/// needs; output capped at `limit` bytes. v1 uses
+/// `node:zlib`; the app carries no compression dep, so
+/// this is the port. Adler-32 is not verified (chunk CRCs
+/// are not either, matching v1's decoder).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "decoder values are range-checked before casting"
+)]
+fn inflate_zlib(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    if data.len() < 2 {
+        return None;
+    }
+    let mut bits = Bits {
+        data: &data[2..],
+        at: 0,
+    };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let last = bits.take(1)?;
+        match bits.take(2)? {
+            0 => {
+                bits.align();
+                let len = usize::from(u16::from(bits.byte()?) | (u16::from(bits.byte()?) << 8));
+                let nlen = u16::from(bits.byte()?) | (u16::from(bits.byte()?) << 8);
+                if len != usize::from(!nlen) || out.len() + len > limit {
+                    return None;
+                }
+                for _ in 0..len {
+                    out.push(bits.byte()?);
+                }
+            }
+            kind @ (1 | 2) => {
+                let (lit, dist) = if kind == 1 {
+                    let mut lit_len = [8_u8; 288];
+                    lit_len[144..256].fill(9);
+                    lit_len[256..280].fill(7);
+                    (Huffman::new(&lit_len)?, Huffman::new(&[5_u8; 32])?)
+                } else {
+                    dynamic_tables(&mut bits)?
+                };
+                loop {
+                    let symbol = lit.decode(&mut bits)?;
+                    match symbol {
+                        0..=255 => {
+                            out.push(symbol as u8);
+                            if out.len() > limit {
+                                return None;
+                            }
+                        }
+                        256 => break,
+                        257..=285 => {
+                            let i = usize::from(symbol - 257);
+                            let length = LENGTH_BASE[i] + bits.take(LENGTH_EXTRA[i])? as usize;
+                            let d = usize::from(dist.decode(&mut bits)?);
+                            if d >= 30 {
+                                return None;
+                            }
+                            let distance = DIST_BASE[d] + bits.take(DIST_EXTRA[d])? as usize;
+                            if distance > out.len() || out.len() + length > limit {
+                                return None;
+                            }
+                            let start = out.len() - distance;
+                            for k in 0..length {
+                                let byte = out[start + k];
+                                out.push(byte);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if last == 1 {
+            return Some(out);
+        }
+    }
+}
+
+const LENGTH_BASE: [usize; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [usize; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl Bits<'_> {
+    fn take(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0_u32;
+        for i in 0..count {
+            let byte = *self.data.get(self.at / 8)?;
+            value |= u32::from((byte >> (self.at % 8)) & 1) << i;
+            self.at += 1;
+        }
+        Some(value)
+    }
+
+    fn align(&mut self) {
+        self.at = self.at.div_ceil(8) * 8;
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        let byte = *self.data.get(self.at / 8)?;
+        self.at += 8;
+        Some(byte)
+    }
+}
+
+/// Canonical Huffman decoder (counts + symbols sorted by
+/// code, the zlib puff.c shape).
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Option<Self> {
+        let mut counts = [0_u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                return None;
+            }
+            counts[usize::from(len)] += 1;
+        }
+        if counts[0] as usize == lengths.len() {
+            return None;
+        }
+        // Reject over-subscribed codes.
+        let mut left = 1_i32;
+        for &count in &counts[1..] {
+            left <<= 1;
+            left -= i32::from(count);
+            if left < 0 {
+                return None;
+            }
+        }
+        let mut offsets = [0_u16; 16];
+        for len in 1..15 {
+            offsets[len + 1] = offsets[len] + counts[len];
+        }
+        let mut symbols = vec![0_u16; lengths.len() - counts[0] as usize];
+        for (symbol, &len) in lengths.iter().enumerate() {
+            if len != 0 {
+                symbols[usize::from(offsets[usize::from(len)])] = u16::try_from(symbol).ok()?;
+                offsets[usize::from(len)] += 1;
+            }
+        }
+        Some(Self { counts, symbols })
+    }
+
+    fn decode(&self, bits: &mut Bits) -> Option<u16> {
+        let (mut code, mut first, mut index) = (0_i32, 0_i32, 0_i32);
+        for len in 1..16 {
+            code |= bits.take(1)? as i32;
+            let count = i32::from(self.counts[len]);
+            if code - count < first {
+                return self
+                    .symbols
+                    .get(usize::try_from(index + (code - first)).ok()?)
+                    .copied();
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        None
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "decoder values are range-checked before casting"
+)]
+fn dynamic_tables(bits: &mut Bits) -> Option<(Huffman, Huffman)> {
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let hlit = bits.take(5)? as usize + 257;
+    let hdist = bits.take(5)? as usize + 1;
+    let hclen = bits.take(4)? as usize + 4;
+    if hlit > 288 || hdist > 32 {
+        return None;
+    }
+    let mut code_len = [0_u8; 19];
+    for &slot in ORDER.iter().take(hclen) {
+        code_len[slot] = bits.take(3)? as u8;
+    }
+    let code_table = Huffman::new(&code_len)?;
+    let mut lengths = vec![0_u8; hlit + hdist];
+    let mut i = 0;
+    while i < lengths.len() {
+        match code_table.decode(bits)? {
+            symbol @ 0..=15 => {
+                lengths[i] = symbol as u8;
+                i += 1;
+            }
+            16 => {
+                if i == 0 {
+                    return None;
+                }
+                let prev = lengths[i - 1];
+                let repeat = 3 + bits.take(2)? as usize;
+                if i + repeat > lengths.len() {
+                    return None;
+                }
+                lengths[i..i + repeat].fill(prev);
+                i += repeat;
+            }
+            17 => {
+                let repeat = 3 + bits.take(3)? as usize;
+                if i + repeat > lengths.len() {
+                    return None;
+                }
+                i += repeat;
+            }
+            18 => {
+                let repeat = 11 + bits.take(7)? as usize;
+                if i + repeat > lengths.len() {
+                    return None;
+                }
+                i += repeat;
+            }
+            _ => return None,
+        }
+    }
+    if lengths[256] == 0 {
+        return None;
+    }
+    Some((
+        Huffman::new(&lengths[..hlit])?,
+        Huffman::new(&lengths[hlit..])?,
+    ))
 }
 
 /// v1 `hexToHsl`: hue 0..=360, saturation/lightness percent.
@@ -2152,7 +2617,7 @@ mod tests {
         def.name = "Mocha Custom".to_owned();
         def.id = slug(&def.name);
         def.contrast = 35;
-        let code = def.share_string();
+        let code = def.share_string_with(None);
         assert!(code.starts_with("koko-theme-v1:"));
         let back = import_text(&code).expect("own share code imports");
         assert_eq!(back.id, "mocha-custom");
@@ -2295,6 +2760,104 @@ mod tests {
         assert!(import_text("nonsense").is_err());
         assert!(import_text("").is_err());
     }
+    #[test]
+    fn share_code_carries_background() {
+        let def = ThemeDef::from(find("catppuccin", Variant::Dark));
+        let mut bg = crate::background::Config::default_for(Variant::Dark);
+        // kind none: omitted, like v1.
+        assert!(!def.share_string_with(Some(&bg)).contains("background"));
+        bg.kind = crate::background::Kind::Live;
+        bg.live_preset = "deep-nebula".to_owned();
+        bg.opacity = 70;
+        let code = def.share_string_with(Some(&bg));
+        let back = import_text_full(&code).expect("share code with background imports");
+        assert_eq!(back.format, "koko");
+        let carried = back.background.expect("background carried");
+        assert_eq!(carried.kind, crate::background::Kind::Live);
+        assert_eq!(carried.live_preset, "deep-nebula");
+        assert_eq!(carried.opacity, 70);
+        // Junk background values normalize, never error.
+        let junk = import_text_full(
+            r##"koko-theme-v1:{"name":"J","variant":"dark","seed":{"surface":"#101010","ink":"#eeeeee","accent":"#ff0000"},"background":{"kind":"live","opacity":999,"live":{"preset":"nope","speed":1}}}"##,
+        )
+        .expect("junk background normalizes");
+        let carried = junk.background.expect("background present");
+        assert_eq!(carried.opacity, 100);
+        assert_eq!(carried.live_preset, "lime-aurora");
+        assert_eq!(carried.live_speed, 25);
+        // Missing seed names the problem in v1's sentence;
+        // foreign formats report their own format id.
+        assert_eq!(
+            import_text("koko-theme-v1:{\"name\":\"x\"}").unwrap_err(),
+            "Missing theme colors in Koko theme data."
+        );
+        let ghostty =
+            import_text_full("background = #101010\nforeground = #eeeeee\n").expect("ghostty");
+        assert_eq!(ghostty.format, "ghostty");
+        assert!(ghostty.background.is_none());
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex vector"))
+            .collect()
+    }
+
+    #[test]
+    fn png_stops_decode_like_v1() {
+        // 4x2 RGBA: transparent blue skipped (alpha < 64).
+        let rgba = unhex(
+            "89504e470d0a1a0a0000000d49484452000000040000000208060000007fa87d630000001a4944415478da63f8cfc0f0ff849c1c886260380124402c640c00f2160ec07f2675f00000000049454e44ae426082",
+        );
+        assert_eq!(
+            png_color_stops(&rgba),
+            Some(vec![
+                0xFF0000, 0xC81E1E, 0x00C800, 0xFF0000, 0xFF0000, 0xFF0000, 0xFF0000
+            ])
+        );
+        // Indexed + gray/alpha.
+        let indexed = unhex(
+            "89504e470d0a1a0a0000000d49484452000000030000000108030000002c3ee48600000006504c54450000ffffff0056de76a10000000c4944415478da63606064000000060002a6284a3e0000000049454e44ae426082",
+        );
+        assert_eq!(
+            png_color_stops(&indexed),
+            Some(vec![0x0000FF, 0xFFFF00, 0x0000FF])
+        );
+        let gray_alpha = unhex(
+            "89504e470d0a1a0a0000000d49484452000000020000000108040000005e2bb7010000000d4944415478da6368f8ef200000059201d0f16f98c90000000049454e44ae426082",
+        );
+        assert_eq!(png_color_stops(&gray_alpha), Some(vec![0x808080]));
+        // Not a PNG / truncated: None, like v1.
+        assert_eq!(png_color_stops(b"\xff\xd8\xff jpeg"), None);
+        assert_eq!(png_color_stops(&rgba[..40]), None);
+        // SVG stops take #rgb and #rrggbb words only.
+        assert_eq!(
+            svg_color_stops(
+                "<svg><rect fill=\"#f00\"/><circle fill=\"#00ff00\"/><path fill=\"#12345\"/></svg>"
+            ),
+            vec![0xFF0000, 0x00FF00]
+        );
+    }
+
+    #[test]
+    fn inflate_dynamic_and_stored_blocks() {
+        // zlib stream (dynamic Huffman) over 2150 bytes of
+        // repeated words; sum pins the exact output.
+        let stream = unhex(
+            "78da8d54016ec33008fc0a5fcbd628abb23552d4fe7f726ce0384337558d620c071c47b673b9ddd7c7f363f9dcb7f3783d6efbb11fdff79ff5f9b58ec7f23a8f7391eb7d1bfefd241ee6ee0da0fdae0339885d20a83bb5c4ed3fe0a5c4e9e16ed5ba5a805b078c15dda35a02c69368d4887e69744c5d2b5957a11d1d2bb9cc6ad826aab98986c436ea00019b3b9ec56720918758592cdf28b62ec768065b31167387a28637cd376846c98aea520b228b3391358cee26b9b93bb13b92504547d48092438dcd0e524dd6a3a59a999e3d94469f5d54155bbf23e9ace7c05aecc4352639332a0b1d988dd133e2134294a820371d64b5e2b13aba4c24cfab2995236f18ed0a8acba251c28cc4dd151c9bd8b315720ae344f9fb588c46706f111fb6d08f5357b34e268e240187eb79fc8c909f55047c4bd3c1ac4c3f5258b093b3fcc74ebc1561fe29559682be23a5f4914d7628a32326cfdb205454a4658953fbc737474a61c26a631528197fff05a8c36cd1",
+        );
+        let out = inflate_zlib(&stream, 4096).expect("dynamic inflate");
+        assert_eq!(out.len(), 2150);
+        assert_eq!(out.iter().map(|b| u32::from(*b)).sum::<u32>(), 224_419);
+        assert!(out.starts_with(b"gradientbackgroundko"));
+        // Over the cap: refused, not truncated.
+        assert_eq!(inflate_zlib(&stream, 100), None);
+        // Stored block.
+        let stored = unhex("7801010500faff68656c6c6f00000000");
+        assert_eq!(inflate_zlib(&stored, 16), Some(b"hello".to_vec()));
+    }
+
     #[test]
     fn extraction_seeds_are_balanced() {
         let def = extract_from_stops(&[0x10_140D, 0x1F_2B15, 0x36_4A1C], Variant::Dark, "Match");

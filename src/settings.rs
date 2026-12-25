@@ -3687,7 +3687,7 @@ impl Settings {
     /// applies. Parse/save failures stay on the sheet.
     pub fn commit_theme_import(&mut self) -> Option<String> {
         let sheet = self.theme_sheet.as_ref()?;
-        let parsed = match crate::theme::import_text(&sheet.import_text.text) {
+        let parsed = match crate::theme::import_text_full(&sheet.import_text.text) {
             Ok(parsed) => parsed,
             Err(error) => {
                 if let Some(sheet) = &mut self.theme_sheet {
@@ -3696,7 +3696,8 @@ impl Settings {
                 return None;
             }
         };
-        let mut def = parsed;
+        let background = parsed.background;
+        let mut def = parsed.def;
         let override_name = sheet.import_name.text.trim();
         if !override_name.is_empty() {
             def.name = override_name.to_owned();
@@ -3705,6 +3706,10 @@ impl Settings {
         def.custom_file = None;
         match self.theme_studio.save_custom(&def) {
             Ok(saved) => {
+                if let Some(background) = background {
+                    *self.backgrounds.get_mut(saved.variant) = background;
+                    self.backgrounds.save();
+                }
                 self.theme_sheet = None;
                 Some(format!("{} imported and applied.", saved.name))
             }
@@ -6008,8 +6013,11 @@ fn theme_picker(s: &State, t: Tokens) -> El {
             "Copy code",
             t.dim(0.8),
             Box::new(move |s: &mut State| {
+                let bg = s.settings.backgrounds.get(copy_def.variant).clone();
                 s.rest.notice = Some(
-                    match crate::copy_file::write_clipboard_text(&copy_def.share_string()) {
+                    match crate::copy_file::write_clipboard_text(
+                        &copy_def.share_string_with(Some(&bg)),
+                    ) {
                         Ok(()) => format!("{} code copied.", copy_def.name),
                         Err(_) => "Could not copy the theme code.".to_owned(),
                     },
@@ -6739,19 +6747,19 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
                         Kind::Image => config
                             .image_path
                             .as_deref()
-                            .filter(|path| path.to_lowercase().ends_with(".svg"))
-                            .and_then(|path| std::fs::read_to_string(path).ok())
-                            .map(|svg| {
-                                svg.split('#')
-                                    .skip(1)
-                                    .filter_map(|part| {
-                                        let hex: String = part
-                                            .chars()
-                                            .take_while(|c| c.is_ascii_hexdigit())
-                                            .collect();
-                                        crate::theme::parse_hex6(&format!("#{hex}"))
-                                    })
-                                    .collect()
+                            .and_then(|path| {
+                                let lower = path.to_lowercase();
+                                if lower.ends_with(".svg") {
+                                    std::fs::read_to_string(path)
+                                        .ok()
+                                        .map(|svg| crate::theme::svg_color_stops(&svg))
+                                } else if lower.ends_with(".png") {
+                                    std::fs::read(path)
+                                        .ok()
+                                        .and_then(|bytes| crate::theme::png_color_stops(&bytes))
+                                } else {
+                                    None
+                                }
                             })
                             .unwrap_or_default(),
                         Kind::None => Vec::new(),
@@ -10469,7 +10477,7 @@ fn theme_sheet_view(s: &State, t: Tokens) -> Option<El> {
         let parsed = if sheet.import_text.text.trim().is_empty() {
             None
         } else {
-            Some(crate::theme::import_text(&sheet.import_text.text))
+            Some(crate::theme::import_text_full(&sheet.import_text.text))
         };
         body = body.child(
             col()
@@ -10554,7 +10562,8 @@ fn theme_sheet_view(s: &State, t: Tokens) -> Option<El> {
                 ),
         );
         match &parsed {
-            Some(Ok(def)) => {
+            Some(Ok(imported)) => {
+                let def = &imported.def;
                 let mut preview = def.clone();
                 let override_name = sheet.import_name.text.trim();
                 if !override_name.is_empty() {
@@ -10564,7 +10573,16 @@ fn theme_sheet_view(s: &State, t: Tokens) -> Option<El> {
                     col()
                         .gap(10.0)
                         .child(label(
-                            &format!("Detected KOKO {} theme", def.variant.name()),
+                            &format!(
+                                "Detected {} {} theme{}",
+                                imported.format.to_uppercase(),
+                                def.variant.name(),
+                                if imported.background.is_some() {
+                                    " with background"
+                                } else {
+                                    ""
+                                }
+                            ),
                             12.0,
                             400.0,
                             t.dim(0.62),
@@ -10712,16 +10730,19 @@ fn theme_sheet_view(s: &State, t: Tokens) -> Option<El> {
                         "Copy code",
                         t.dim(0.8),
                         t,
-                        move |s: &mut State| match crate::copy_file::write_clipboard_text(
-                            &copy_def.share_string(),
-                        ) {
-                            Ok(()) => {
-                                s.rest.notice = Some("Theme share code copied.".to_owned());
-                            }
-                            Err(_) => {
-                                if let Some(sheet) = &mut s.settings.theme_sheet {
-                                    sheet.error =
-                                        Some("Could not copy to the clipboard.".to_owned());
+                        move |s: &mut State| {
+                            let bg = s.settings.backgrounds.get(copy_def.variant).clone();
+                            match crate::copy_file::write_clipboard_text(
+                                &copy_def.share_string_with(Some(&bg)),
+                            ) {
+                                Ok(()) => {
+                                    s.rest.notice = Some("Theme share code copied.".to_owned());
+                                }
+                                Err(_) => {
+                                    if let Some(sheet) = &mut s.settings.theme_sheet {
+                                        sheet.error =
+                                            Some("Could not copy to the clipboard.".to_owned());
+                                    }
                                 }
                             }
                         },

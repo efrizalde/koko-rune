@@ -87,6 +87,24 @@ root, never v1's config dir.
   Window material Advanced summary reads `Contrast 0%`
   only (8b581ff refs), and the material model itself is
   still owed, so the window stays solid.
+- **Share strings carry the backdrop (slice 5 remainder,
+  r30 vs `04b022b`).** Copy code in the picker and the
+  studio sheet exports the variant's active background
+  unless its kind is `none` (v1 `exportThemeShareString`);
+  import normalizes a carried background against the
+  theme variant and applies+persists it on commit. The
+  sheet's detected line names the real format and
+  `with background` (was hardcoded KOKO); a share code
+  without seed colors errors `Missing theme colors in
+  Koko theme data.` (v1 sentence). PNG palette
+  extraction landed with it: 8-bit non-interlaced
+  gray/gray+alpha/RGB/RGBA/indexed decode + own zlib
+  inflate in `src/theme.rs` (no new dep; v1 uses
+  `node:zlib`), sampled `total/2048` with alpha < 64
+  skipped, wired into Background-page Match theme;
+  SVG stops now take `#rgb` too. JPG stays undecoded —
+  v1 has no JPG decoder either, and its error sentence
+  says PNG or SVG.
 - **Palette Themes group (slice 9, part).** Toggle theme,
   then `Theme: {name}` for every catalog theme of the
   current variant (Active meta, accent swatch, v1
@@ -104,10 +122,11 @@ root, never v1's config dir.
    sections (pre-existing gap in this pane), window
    material model (opacity/blur sliders painting the 80
    default).
-2. Slice 5 remainder: share strings carrying a
-   background, problem-sentence error wording audit,
-   sheet-side Match background parity vs v1 (extraction
-   + Background-page match landed on this branch).
+2. Slice 5 remainder: sheet-side Match background button
+   parity vs v1 (extraction incl. PNG + Background-page
+   match landed; the sheet has no Match button yet, and
+   its error sentence differs from the Background
+   page's).
 3. Slice 6 remainder: theme fonts (Linear/Raycast/Vercel/
    Matrix UI/code fonts) — custom seeds preserve
    fonts/syntax verbatim but nothing renders fonts yet;
@@ -118,7 +137,9 @@ root, never v1's config dir.
    page, gradient/live rendering landed on main
    (`src/background.rs`); image backdrops paint their
    extracted dominant tint until Rune has an image layer,
-   and live idle cost is unmeasured.
+   and live idle cost is unmeasured. (PNG extraction
+   for Match theme landed r30; the image layer itself
+   is still Rune-blocked.)
 5. Slice 9 remainder: palette Live background item (Koko
    Lime Aurora) — live backdrops exist now, the palette
    row does not.
