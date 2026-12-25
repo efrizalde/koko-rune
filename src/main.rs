@@ -11765,7 +11765,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let outbox = std::mem::take(&mut s.rest.palette_outbox);
         for call in outbox {
             if s.conn != daemon::Conn::Connected {
-                if !matches!(call, rest::PaletteCall::ListSpaces) {
+                // A dropped target check is silent too:
+                // v1 with no client never checks and
+                // paints no guidance (save stays blocked).
+                if !matches!(
+                    call,
+                    rest::PaletteCall::ListSpaces | rest::PaletteCall::SecretTarget { .. }
+                ) {
                     // Roll the optimistic settle/rename back too.
                     if let rest::PaletteCall::Rename {
                         thread_id,
@@ -11817,7 +11823,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.conn = daemon::Conn::Unavailable {
                     reason: "daemon client stopped".to_owned(),
                 };
-                if !matches!(call, rest::PaletteCall::ListSpaces) {
+                if !matches!(
+                    call,
+                    rest::PaletteCall::ListSpaces | rest::PaletteCall::SecretTarget { .. }
+                ) {
                     s.rest.apply_palette(
                         &call,
                         Err("Daemon client stopped — change not sent.".to_owned()),

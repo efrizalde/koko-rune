@@ -144,9 +144,15 @@ pub fn rows(entries: &[PopupEntry], masked: Masked) -> Vec<MenuRow> {
 }
 
 /// Whether `key` names a currently-masked secret field:
-/// a Tools env/header value whose Secret box is checked.
-/// Other secret surfaces are not ported yet (module docs).
+/// a Tools env/header value whose Secret box is checked,
+/// or the add-secret sheet's value while unrevealed
+/// (v1 `secure: !revealed`).
 pub fn masked_field(s: &State, key: Option<&str>) -> Masked {
+    if key == Some("add-secret-value") {
+        return (!s.rest.secret.revealed
+            && matches!(s.rest.dialog, Some(crate::rest::Dialog::AddSecret { .. })))
+        .into();
+    }
     let Some(index) = key
         .and_then(|key| key.strip_prefix("tools-form-value-"))
         .and_then(|index| index.parse::<usize>().ok())
