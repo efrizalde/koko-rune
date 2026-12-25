@@ -356,13 +356,6 @@ fn day_label(at: &str) -> String {
 
 /// Find pages probed at most resolving one search jump
 /// (v1 `MAX_JUMP_PROBES` in `find/store.ts`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-    )
-)]
 pub const MAX_JUMP_PROBES: usize = 24;
 /// Older-history pages loaded at most for one jump (v1
 /// `MAX_FIND_PAGES` in `find/jump.ts`).
@@ -545,13 +538,6 @@ pub fn matches_before(text: &str, query: &str, offset: usize) -> usize {
 /// The identity a cross-thread search hit carries for its
 /// matched message (v1 `SearchJumpTarget`, #734).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-    )
-)]
 pub struct SearchJumpTarget {
     /// The search text that matched, for highlighting.
     pub query: String,
@@ -565,13 +551,6 @@ impl ArchivedRow {
     /// This row's jump target, or `None` for a title/browse
     /// hit (or an older daemon that sent no identity) —
     /// v1 `searchJumpTarget`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-        )
-    )]
     pub fn jump_target(&self, query: &str) -> Option<SearchJumpTarget> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -592,13 +571,6 @@ impl ArchivedRow {
 /// is not the message the snippet promised. v1 matches by
 /// `item_id`; [`FindHit`] does not parse it here, so the
 /// matched row's `seq` stands in (docs/search-r5.md).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-    )
-)]
 pub fn resolve_search_hit(hits: &[FindHit], matched_seq: i64) -> Option<usize> {
     hits.iter()
         .position(|hit| hit.part == "message" && hit.seq == matched_seq)
@@ -610,13 +582,6 @@ pub fn resolve_search_hit(hits: &[FindHit], matched_seq: i64) -> Option<usize> {
 /// covers `matched_seq` without holding the message means
 /// the message is gone or no longer matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-    )
-)]
 pub enum SearchHitPage {
     /// Probe an earlier page.
     Earlier,
@@ -627,13 +592,6 @@ pub enum SearchHitPage {
 }
 
 /// [`SearchHitPage`] for `matched_seq` against `hits`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "archived-hit jump hookup is rest.rs work (parallel lane); core landed first, docs/search-r5.md"
-    )
-)]
 pub fn search_hit_page_direction(hits: &[FindHit], matched_seq: i64) -> SearchHitPage {
     match (hits.first(), hits.last()) {
         (Some(_), Some(last)) if last.seq < matched_seq => SearchHitPage::Later,

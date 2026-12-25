@@ -10916,6 +10916,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         });
     }
+    // A settled search-jump/step target reveals once its
+    // turn is loaded (v1 `useFindJump`); while the
+    // transcript is still on its way, keep polling.
+    if s.rest.find_reveal_pending() {
+        if s.rest.reveal_pending_find(&mut s.transcript, tx) {
+            changed = true;
+        } else if s.transcript.is_empty() {
+            tx.request_poll();
+        }
+    }
     if s.client.is_some() {
         for fetch in s.rest.take_pending() {
             let sent = s.client.as_ref().is_some_and(|client| {
