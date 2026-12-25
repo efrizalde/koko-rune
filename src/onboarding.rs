@@ -20,6 +20,16 @@ use crate::{
     Tokens, font, glyph, hue, label,
 };
 
+mod import;
+
+#[cfg(test)]
+use import::Engine;
+pub(crate) use import::settle;
+use import::{
+    LATEST_CHATS, RootImport, ScanRow, ScanStatus, engine, engine_cancel_scan, engine_rescan,
+    engine_reset, engine_start_import, engine_tick,
+};
+
 /// Paint selection state for chips/capsules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Selected {
@@ -172,23 +182,21 @@ pub(crate) fn import_params(s: &State) -> serde_json::Value {
 
 /// Leaving Projects (v1 primary): the picked permission
 /// becomes the composer's, a checked import starts,
-/// then advance. The import call itself is still owed
-/// its drain: v1 sends `sessions.import_all` (params
-/// from `import_params`) after `sessions.scan_projects`
-/// discovers the rows, and rune has neither the scan
-/// engine nor a drained generic-call seam in these
-/// files (a `settings::Call` variant + settle, or a
-/// daemon command drained in `poll`, completes it).
-/// Until then the exact params record as an intent and
-/// no import is claimed started.
+/// then advance. With scan rows the import is the real
+/// `sessions.import_all` (engine below, drained through
+/// the sessions seam in `poll`); without them (seeded/
+/// offline, no scan ran) the exact params record as an
+/// intent and no import is claimed started.
 pub(crate) fn continue_projects(s: &mut State) {
     s.permission = s.rest.onboard_permission;
-    let params = import_params(s);
-    if params["roots"]
-        .as_array()
-        .is_some_and(|roots| !roots.is_empty())
-    {
-        s.rest.intent(format!("sessions.import_all {params}"));
+    if !engine_start_import(s) {
+        let params = import_params(s);
+        if params["roots"]
+            .as_array()
+            .is_some_and(|roots| !roots.is_empty())
+        {
+            s.rest.intent(format!("sessions.import_all {params}"));
+        }
     }
     go(s, 3);
 }
@@ -250,6 +258,7 @@ fn save_completed_to(path: &std::path::Path) -> Result<(), String> {
 /// locally, land in the workspace. Seeded scenes and
 /// tests hold no client and write nothing.
 pub(crate) fn finish(s: &mut State) {
+    engine_cancel_scan(s);
     if s.client.is_some() {
         match completed_path().ok_or_else(|| "no app data directory".to_owned()) {
             Ok(path) => {
@@ -267,6 +276,7 @@ pub(crate) fn finish(s: &mut State) {
 /// Restart cleanly at hero (v1 `reopenFlow` /
 /// Settings About "Setup Again").
 pub(crate) fn reopen(s: &mut State) {
+    engine_reset();
     s.rest.onboard_visited = [false; 5];
     s.rest.onboard_card = None;
     s.rest.onboard_card_dismissed = false;
@@ -281,8 +291,11 @@ pub(crate) fn reopen(s: &mut State) {
 /// Advance the Gargantua clock (poll, live only):
 /// 12.5fps tick, phase step per tick. Returns changed.
 pub(crate) fn tick(s: &mut State, dt: f32) -> bool {
+    // Scan/import progress polls ride the same tick;
+    // the import keeps polling after Continue (v1).
+    let engine_busy = engine_tick(s, dt);
     if s.rest.onboard_still || !matches!(s.rest.onboard, Some(0 | 1)) {
-        return false;
+        return engine_busy;
     }
     s.rest.onboard_elapsed += dt;
     s.rest.onboard_phase += gargantua::PHASE_STEP * (dt * 1000.0 / gargantua::TICK_MS);
@@ -591,57 +604,227 @@ pub(crate) fn card_bg(t: Tokens) -> Color {
 
 // ── Projects & workflow ──────────────────────────────
 
+/// Row subline (v1 `countLine`, or `importLine` once
+/// the import reaches the row).
+fn scan_row_line(row: &ScanRow, mode: usize, held: Option<&RootImport>) -> String {
+    if let Some(held) = held {
+        return match held.state.as_str() {
+            "queued" => "Waiting".to_owned(),
+            "running" if held.total > 0 => {
+                format!("Importing {} of {}", held.done, held.total)
+            }
+            "running" => "Importing…".to_owned(),
+            "failed" => "Couldn’t import".to_owned(),
+            _ => {
+                let mut parts = Vec::new();
+                if held.imported > 0 {
+                    parts.push(format!("{} imported", held.imported));
+                }
+                if held.already_imported > 0 {
+                    parts.push(format!("{} already imported", held.already_imported));
+                }
+                if held.skipped_count > 0 {
+                    parts.push(format!("{} skipped", held.skipped_count));
+                }
+                if parts.is_empty() {
+                    "Added".to_owned()
+                } else {
+                    parts.join(" · ")
+                }
+            }
+        };
+    }
+    if row.added {
+        return "No past chats".to_owned();
+    }
+    if mode == 2 {
+        return "Project only".to_owned();
+    }
+    let line = if mode == 1 && row.session_count > LATEST_CHATS {
+        format!("Last {LATEST_CHATS} of {}", row.session_count)
+    } else {
+        format!(
+            "{} {}",
+            row.session_count,
+            if row.session_count == 1 {
+                "chat"
+            } else {
+                "chats"
+            }
+        )
+    };
+    if row.imported_count > 0 {
+        format!("{line} · {} already imported", row.imported_count)
+    } else {
+        line
+    }
+}
+
+fn project_row(
+    key: String,
+    name: &str,
+    subline: String,
+    selected: Selected,
+    t: Tokens,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    let on = selected == Selected::Yes;
+    row()
+        .key(key)
+        .role("button")
+        .label(name.to_owned())
+        .a11y_selected(on)
+        .h(48.0)
+        .items_center()
+        .gap(12.0)
+        .px(12.0)
+        .radius(10.0)
+        .fill(card_bg(t))
+        .border(1.0, t.wash(0.08))
+        .hover(t.wash(0.04))
+        .on_press(press)
+        .child(
+            el().size(20.0, 20.0)
+                .radius(6.0)
+                .center()
+                .fill(if on { t.text } else { Color::TRANSPARENT })
+                .border(1.0, t.wash(0.18))
+                .child(if on {
+                    icon(&CHECK, 13.0).color(t.composer)
+                } else {
+                    el().size(13.0, 13.0)
+                }),
+        )
+        .child(icon(&FOLDER, 17.0).color(hue(0x00FE_C844)))
+        .child(
+            col()
+                .grow(1.0)
+                .child(label(name, 14.5, 500.0, t.text).truncate())
+                .child(label(&subline, 12.5, 400.0, t.dim(0.55)).truncate()),
+        )
+}
+
 fn projects_scene(s: &State, t: Tokens) -> El {
-    let picked = s.rest.onboard_projects.iter().filter(|flag| **flag).count();
+    // Engine snapshot; idle (seeded/offline) paints the
+    // seeded project rows exactly as before.
+    let (active, status, scan_error, failure, hidden, found, rows, imports, job, import_error) = {
+        let engine = engine();
+        (
+            engine.started || !engine.added.is_empty() || engine.job.is_some(),
+            engine.status,
+            engine.scan_error.clone(),
+            engine.failure.clone(),
+            engine.hidden,
+            engine.sessions_found,
+            engine
+                .rows()
+                .map(|row| (row.clone(), engine.selected.contains(&row.root)))
+                .collect::<Vec<_>>(),
+            engine.imports.clone(),
+            engine.job.clone(),
+            engine.import_error.clone(),
+        )
+    };
+    let picked = if active {
+        rows.iter().filter(|(_, on)| *on).count()
+    } else {
+        s.rest.onboard_projects.iter().filter(|flag| **flag).count()
+    };
     let mut list = col().gap(6.0);
-    for (i, project) in s.projects.iter().enumerate() {
-        let on = s.rest.onboard_projects.get(i).copied().unwrap_or(false);
-        list = list.child(
-            row()
-                .key(format!("onboarding-project-{i}"))
-                .role("button")
-                .label(project.name.clone())
-                .a11y_selected(on)
-                .h(48.0)
-                .items_center()
-                .gap(12.0)
-                .px(12.0)
-                .radius(10.0)
-                .fill(card_bg(t))
-                .border(1.0, t.wash(0.08))
-                .hover(t.wash(0.04))
-                .on_press(move |s: &mut State| {
+    if active {
+        for (row, on) in &rows {
+            let held = imports.iter().find(|held| held.root == row.root);
+            let root = row.root.clone();
+            list = list.child(project_row(
+                format!("onboarding-scan-{root}"),
+                &row.name,
+                format!(
+                    "{} · {}",
+                    scan_row_line(row, s.rest.onboard_import_mode, held),
+                    row.root
+                ),
+                if *on { Selected::Yes } else { Selected::No },
+                t,
+                move |_: &mut State| engine().toggle(&root),
+            ));
+        }
+        if rows.is_empty() && status == ScanStatus::Done {
+            list = list.child(label(
+                "No past projects found. Scan again, or choose a folder to work in.",
+                12.5,
+                400.0,
+                t.dim(0.55),
+            ));
+        }
+    } else {
+        for (i, project) in s.projects.iter().enumerate() {
+            let on = s.rest.onboard_projects.get(i).copied().unwrap_or(false);
+            list = list.child(project_row(
+                format!("onboarding-project-{i}"),
+                &project.name,
+                format!("{} threads", project.threads.len()),
+                if on { Selected::Yes } else { Selected::No },
+                t,
+                move |s: &mut State| {
                     if let Some(flag) = s.rest.onboard_projects.get_mut(i) {
                         *flag = !*flag;
                     }
-                })
-                .child(
-                    el().size(20.0, 20.0)
-                        .radius(6.0)
-                        .center()
-                        .fill(if on { t.text } else { Color::TRANSPARENT })
-                        .border(1.0, t.wash(0.18))
-                        .child(if on {
-                            icon(&CHECK, 13.0).color(t.composer)
-                        } else {
-                            el().size(13.0, 13.0)
-                        }),
-                )
-                .child(icon(&FOLDER, 17.0).color(hue(0x00FE_C844)))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .child(label(&project.name, 14.5, 500.0, t.text))
-                        .child(label(
-                            &format!("{} threads", project.threads.len()),
-                            12.5,
-                            400.0,
-                            t.dim(0.55),
-                        )),
-                ),
-        );
+                },
+            ));
+        }
     }
-    let left = col()
+    let mut status_lines: Vec<String> = Vec::new();
+    if active {
+        match status {
+            ScanStatus::Scanning => status_lines.push(if found > 0 {
+                format!("Scanning your chat history… {found} chats found")
+            } else {
+                "Scanning your chat history…".to_owned()
+            }),
+            ScanStatus::Failed => {
+                if let Some(error) = &scan_error {
+                    status_lines.push(format!("{error} Or choose a folder to work in."));
+                }
+            }
+            _ => {}
+        }
+        if let Some(failure) = &failure {
+            status_lines.push(failure.clone());
+        }
+        if hidden > 0 {
+            status_lines.push(format!(
+                "{hidden} {} whose {} no longer {} hidden.",
+                if hidden == 1 { "project" } else { "projects" },
+                if hidden == 1 { "folder" } else { "folders" },
+                if hidden == 1 {
+                    "exists is"
+                } else {
+                    "exist are"
+                },
+            ));
+        }
+        if let Some((_, done)) = &job {
+            let progress = {
+                let engine = engine();
+                engine.progress()
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "percent of clamped progress"
+            )]
+            let percent = (progress * 100.0) as u32;
+            status_lines.push(if *done {
+                "Import finished.".to_owned()
+            } else {
+                format!("Importing… {percent}%")
+            });
+        }
+        if let Some(error) = &import_error {
+            status_lines.push(error.clone());
+        }
+    }
+    let mut left = col()
         .grow(1.0)
         .gap(10.0)
         .child(
@@ -649,14 +832,42 @@ fn projects_scene(s: &State, t: Tokens) -> El {
                 .items_center()
                 .gap(10.0)
                 .child(label("Projects", 13.0, 600.0, t.text).grow(1.0))
-                .child(ghost(
-                    "projects-choose-folder",
-                    "Choose a folder",
-                    t,
-                    |s: &mut State| {
-                        s.rest.intent("projects.choose_folder".to_owned());
+                .child(
+                    if active && status != ScanStatus::Scanning && job.is_none() {
+                        ghost("projects-rescan", "Scan again", t, |s: &mut State| {
+                            engine_rescan(s);
+                        })
+                    } else {
+                        el().size(0.0, 0.0)
                     },
-                ))
+                )
+                .child(
+                    // v1 `chooseFolder` local arm: native
+                    // folder panel, folder joins Suggested
+                    // checked. Remote-machine browser arm
+                    // still owed (needs the project dialog).
+                    row()
+                        .key("projects-choose-folder")
+                        .role("button")
+                        .label("Choose a folder")
+                        .h(28.0)
+                        .items_center()
+                        .px(10.0)
+                        .radius(7.0)
+                        .hover(t.wash(0.05))
+                        .on_press(|_: &mut State, tx: &mut rune::Tx| {
+                            let options = rune::FileDialogOptions {
+                                title: "Choose a folder".into(),
+                                ..Default::default()
+                            };
+                            tx.open_folder(options, |_: &mut State, result, _| {
+                                if let Ok(Some(path)) = result {
+                                    engine().add_folder(&path.to_string_lossy());
+                                }
+                            });
+                        })
+                        .child(label("Choose a folder", 13.0, 400.0, t.dim(0.8))),
+                )
                 .child(ghost(
                     "projects-free-chat",
                     "Free chat",
@@ -680,14 +891,19 @@ fn projects_scene(s: &State, t: Tokens) -> El {
                     ],
                     s.rest.onboard_import_mode,
                     t,
-                    // v1 `setMode` is flow-local state;
-                    // it only shapes the import limit.
+                    // v1 `setMode` is flow-local state and
+                    // locks once an import starts.
                     |s: &mut State, i: usize| {
-                        s.rest.onboard_import_mode = i;
+                        if !engine().locked() {
+                            s.rest.onboard_import_mode = i;
+                        }
                     },
                 )),
-        )
-        .child(list);
+        );
+    for line in &status_lines {
+        left = left.child(label(line, 12.0, 400.0, t.dim(0.62)).wrap());
+    }
+    let left = left.child(list.scroll(rune::ScrollSpec::default()).shrink().min_h(0.0));
     let mut permissions = col()
         .gap(10.0)
         .padding(16.0)
@@ -801,7 +1017,10 @@ fn projects_scene(s: &State, t: Tokens) -> El {
                     },
                 )),
         );
-    let primary = if picked > 0 {
+    let primary = if job.is_some() {
+        // v1 `ctaLabel`: importing reads Continue.
+        "Continue".to_owned()
+    } else if picked > 0 {
         format!(
             "Import {picked} {} & continue",
             if picked == 1 { "project" } else { "projects" }
@@ -1005,6 +1224,131 @@ mod tests {
         assert_eq!(doc["other"], serde_json::json!(1));
         assert_eq!(doc[COMPLETED_KEY], serde_json::json!(true));
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    fn scan_json(state: &str) -> serde_json::Value {
+        serde_json::json!({
+            "scan_id": "scan1",
+            "state": state,
+            "sessions_found": 323,
+            "providers": [
+                { "provider": "claude-code", "instance": "default", "state": "done", "sessions": 300 },
+                { "provider": "codex", "instance": "default", "state": "failed", "sessions": 0, "error": "boom" },
+                { "provider": "cursor", "instance": "default", "state": "unavailable", "sessions": 0 },
+            ],
+            "projects": [
+                { "root": "/work/alpha", "name": "alpha", "project_id": "p1",
+                  "session_count": 323, "imported_count": 3, "recent_count": 9,
+                  "last_activity": "2026-12-24T00:00:00Z", "folder_missing": false,
+                  "suggested": true },
+                { "root": "/work/beta", "name": "beta",
+                  "session_count": 4, "imported_count": 0, "recent_count": 0,
+                  "last_activity": "2026-11-01T00:00:00Z", "folder_missing": false,
+                  "suggested": false },
+                { "root": "/gone", "name": "gone",
+                  "session_count": 7, "imported_count": 0, "recent_count": 0,
+                  "last_activity": "2026-12-20T00:00:00Z", "folder_missing": true,
+                  "suggested": true },
+            ],
+        })
+    }
+
+    #[test]
+    fn scan_folds_rows_prechecks_suggested_and_names_failure() {
+        let mut engine = Engine::default();
+        engine.apply_scan(&scan_json("running"));
+        assert_eq!(engine.status, ScanStatus::Scanning);
+        assert_eq!(engine.suggested.len(), 1);
+        assert_eq!(engine.others.len(), 1);
+        assert_eq!(engine.hidden, 1);
+        assert!(engine.selected.contains("/work/alpha"));
+        assert!(!engine.selected.contains("/work/beta"));
+        assert_eq!(
+            engine.failure.as_deref(),
+            Some("Codex history couldn’t be read.")
+        );
+        // A stale scan id never replaces the live one.
+        let mut stale = scan_json("done");
+        stale["scan_id"] = serde_json::json!("other");
+        engine.apply_scan(&stale);
+        assert_eq!(engine.status, ScanStatus::Scanning);
+        engine.apply_scan(&scan_json("done"));
+        assert_eq!(engine.status, ScanStatus::Done);
+        // Unchecking sticks across re-scans (seen set).
+        engine.toggle("/work/alpha");
+        engine.apply_scan(&scan_json("done"));
+        assert!(!engine.selected.contains("/work/alpha"));
+    }
+
+    #[test]
+    fn added_folder_leads_suggested_and_plans_limit_zero() {
+        let mut engine = Engine::default();
+        engine.apply_scan(&scan_json("done"));
+        engine.add_folder("/work/fresh/");
+        assert_eq!(engine.suggested[0].root, "/work/fresh");
+        assert!(engine.selected.contains("/work/fresh"));
+        let plan = engine.plan(1);
+        // Newest first: alpha (activity) before the added
+        // folder (no activity); added always limit 0.
+        let fresh = plan
+            .iter()
+            .find(|(row, ..)| row.root == "/work/fresh")
+            .expect("fresh planned");
+        assert_eq!(fresh.1, Some(0));
+        let alpha = plan
+            .iter()
+            .find(|(row, ..)| row.root == "/work/alpha")
+            .expect("alpha planned");
+        assert_eq!(alpha.1, Some(50));
+        assert_eq!(alpha.2, 50);
+        assert_eq!(engine.plan(0)[0].1, None);
+        assert_eq!(engine.plan(2)[0].1, Some(0));
+    }
+
+    #[test]
+    fn import_job_folds_progress_and_never_reopens() {
+        let mut engine = Engine::default();
+        engine.apply_scan(&scan_json("done"));
+        engine.imports = vec![RootImport {
+            root: "/work/alpha".to_owned(),
+            state: "queued".to_owned(),
+            total: 0,
+            done: 0,
+            imported: 0,
+            already_imported: 0,
+            skipped_count: 0,
+            error: None,
+            expected: 50,
+        }];
+        engine.job = Some((None, false));
+        engine.apply_job(&serde_json::json!({
+            "job_id": "job1", "state": "running",
+            "projects": [{ "root": "/work/alpha", "state": "running",
+                           "total": 50, "done": 25, "imported": 20,
+                           "already_imported": 4, "skipped_count": 1 }],
+        }));
+        assert_eq!(engine.job, Some((Some("job1".to_owned()), false)));
+        assert!((engine.progress() - 0.5).abs() < f32::EPSILON);
+        assert_eq!(
+            scan_row_line(&engine.suggested[0], 1, Some(&engine.imports[0])),
+            "Importing 25 of 50"
+        );
+        engine.apply_job(&serde_json::json!({
+            "job_id": "job1", "state": "done",
+            "projects": [{ "root": "/work/alpha", "state": "done",
+                           "total": 50, "done": 50, "imported": 45,
+                           "already_imported": 4, "skipped_count": 1 }],
+        }));
+        assert_eq!(engine.job, Some((Some("job1".to_owned()), true)));
+        assert_eq!(
+            scan_row_line(&engine.suggested[0], 1, Some(&engine.imports[0])),
+            "45 imported · 4 already imported · 1 skipped"
+        );
+        // A late running reply cannot reopen it (v1).
+        engine.apply_job(&serde_json::json!({
+            "job_id": "job1", "state": "running", "projects": [],
+        }));
+        assert_eq!(engine.job, Some((Some("job1".to_owned()), true)));
     }
 
     #[test]

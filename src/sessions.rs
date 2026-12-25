@@ -199,6 +199,22 @@ pub enum Call {
         project_id: Option<String>,
         key: String,
     },
+    /// Onboarding scan/import (v1 `projectsStore.ts`):
+    /// `sessions.scan_projects {}` starts the chat-history
+    /// scan; settles fold in `crate::onboarding`, not the
+    /// picker. Progress is polled with the `*_get` calls
+    /// until the daemon notifications get a seam
+    /// (`sessions.scan.changed` / `sessions.import.*`).
+    ScanProjects,
+    /// `sessions.scan_get {scan_id}`: scan progress poll.
+    ScanGet { scan_id: String },
+    /// `sessions.scan_cancel {scan_id}` (free-chat/finish).
+    ScanCancel { scan_id: String },
+    /// `sessions.import_all` with the exact params JSON
+    /// text (`Call` stays `Eq`).
+    ImportAll { params: String },
+    /// `sessions.import_get {job_id}`: import poll.
+    ImportGet { job_id: String },
 }
 
 impl Call {
@@ -232,6 +248,14 @@ impl Call {
                     "project_id": project_id,
                 }),
             ),
+            Self::ScanProjects => ("sessions.scan_projects", json!({})),
+            Self::ScanGet { scan_id } => ("sessions.scan_get", json!({ "scan_id": scan_id })),
+            Self::ScanCancel { scan_id } => ("sessions.scan_cancel", json!({ "scan_id": scan_id })),
+            Self::ImportAll { params } => (
+                "sessions.import_all",
+                serde_json::from_str(params).unwrap_or_else(|_| json!({ "roots": [] })),
+            ),
+            Self::ImportGet { job_id } => ("sessions.import_get", json!({ "job_id": job_id })),
         }
     }
 }
@@ -357,6 +381,14 @@ impl Picker {
                     }
                     Err(reason) => self.errors.push((provider.clone(), reason)),
                 }
+                None
+            }
+            Call::ScanProjects
+            | Call::ScanGet { .. }
+            | Call::ScanCancel { .. }
+            | Call::ImportAll { .. }
+            | Call::ImportGet { .. } => {
+                crate::onboarding::settle(call, result);
                 None
             }
             Call::Resume { key, .. } => {
