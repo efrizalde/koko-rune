@@ -37,8 +37,8 @@ use crate::dock_rpc::{
 };
 use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
 use crate::rest::{
-    PaletteCall, PaletteOutcome, Space, Task, TaskCall, TaskRun, TaskStatus, relative_when,
-    split_criteria,
+    PaletteCall, PaletteOutcome, SecretTarget, Space, Task, TaskCall, TaskRun, TaskStatus,
+    relative_when, split_criteria,
 };
 use crate::search_rpc::{SearchData, SearchFetch, parse_archived, parse_find};
 use tungstenite::client::IntoClientRequest;
@@ -1219,7 +1219,49 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
             "projects.update",
             json!({ "project_id": project_id, "space_id": space_id }),
         ),
+        // v1 `SecretsWorkspace`: exactly one id rides.
+        PaletteCall::SecretTarget {
+            thread_id,
+            project_id,
+            env_key,
+            file,
+        } => (
+            "secrets.target",
+            secret_params(thread_id, project_id, env_key, file, None),
+        ),
+        PaletteCall::SecretAdd {
+            thread_id,
+            project_id,
+            env_key,
+            value,
+            file,
+        } => (
+            "secrets.add",
+            secret_params(thread_id, project_id, env_key, file, Some(&value.0)),
+        ),
     }
+}
+
+/// `secrets.target`/`secrets.add` params (v1
+/// `SecretsTargetParams`/`SecretsAddParams`).
+fn secret_params(
+    thread_id: &Option<String>,
+    project_id: &Option<String>,
+    env_key: &str,
+    file: &str,
+    value: Option<&str>,
+) -> Value {
+    let mut params = json!({ "env_key": env_key, "file": file });
+    if let Some(thread_id) = thread_id {
+        params["thread_id"] = json!(thread_id);
+    }
+    if let Some(project_id) = project_id {
+        params["project_id"] = json!(project_id);
+    }
+    if let Some(value) = value {
+        params["value"] = json!(value);
+    }
+    params
 }
 
 /// One space row; blank id/name names no space.
@@ -1267,8 +1309,43 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<PaletteOutc
                 return Err("spaces.delete answered without moved_to".to_owned());
             }
             Ok(PaletteOutcome {
-                spaces: Vec::new(),
                 moved_to: Some(moved_to.to_owned()),
+                ..PaletteOutcome::default()
+            })
+        }
+        PaletteCall::SecretTarget { .. } => {
+            let file = str_field(value, "file").trim();
+            if file.is_empty() {
+                return Err("secrets.target answered without a file".to_owned());
+            }
+            let flag = |name: &str| value.get(name).and_then(Value::as_bool).unwrap_or(false);
+            Ok(PaletteOutcome {
+                secret_target: Some(SecretTarget {
+                    file: file.to_owned(),
+                    replaces: flag("replaces"),
+                    ignored: flag("ignored"),
+                    tracked: flag("tracked"),
+                    exists: flag("exists"),
+                }),
+                ..PaletteOutcome::default()
+            })
+        }
+        PaletteCall::SecretAdd { .. } => {
+            let env_key = str_field(value, "env_key").trim();
+            let file = str_field(value, "file").trim();
+            if env_key.is_empty() || file.is_empty() {
+                return Err("secrets.add answered without env_key/file".to_owned());
+            }
+            Ok(PaletteOutcome {
+                secret_saved: Some((
+                    env_key.to_owned(),
+                    file.to_owned(),
+                    value
+                        .get("replaced")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )),
+                ..PaletteOutcome::default()
             })
         }
         // `spaces.place` answers the whole list (adopted);
@@ -6805,6 +6882,63 @@ mod tests {
         let parsed =
             parse_palette_result(&fallback, &json!({"id": "p1", "space_id": "sp0"})).unwrap();
         assert!(parsed.spaces.is_empty());
+    }
+
+    /// Add-secret calls carry v1 shapes: target checks
+    /// without a value, add writes it; exactly one
+    /// workspace id rides either call.
+    #[test]
+    fn secret_calls_carry_v1_rpc_shapes() {
+        use crate::rest::SecretValue;
+        let target = PaletteCall::SecretTarget {
+            thread_id: Some("t1".into()),
+            project_id: None,
+            env_key: "STRIPE_SECRET_KEY".into(),
+            file: ".env".into(),
+        };
+        assert_eq!(
+            palette_call_rpc(&target),
+            (
+                "secrets.target",
+                json!({"thread_id": "t1", "env_key": "STRIPE_SECRET_KEY", "file": ".env"})
+            )
+        );
+        let parsed = parse_palette_result(
+            &target,
+            &json!({"file": ".env", "replaces": true, "ignored": true,
+                    "tracked": false, "exists": true}),
+        )
+        .unwrap();
+        let answered = parsed.secret_target.unwrap();
+        assert!(answered.replaces && answered.ignored && !answered.tracked);
+        assert!(parse_palette_result(&target, &json!({})).is_err());
+        let add = PaletteCall::SecretAdd {
+            thread_id: None,
+            project_id: Some("p1".into()),
+            env_key: "STRIPE_SECRET_KEY".into(),
+            value: SecretValue("sk-test".into()),
+            file: ".env.local".into(),
+        };
+        assert_eq!(
+            palette_call_rpc(&add),
+            (
+                "secrets.add",
+                json!({"project_id": "p1", "env_key": "STRIPE_SECRET_KEY",
+                       "value": "sk-test", "file": ".env.local"})
+            )
+        );
+        // The value never Debug-prints.
+        assert!(!format!("{add:?}").contains("sk-test"));
+        let parsed = parse_palette_result(
+            &add,
+            &json!({"env_key": "STRIPE_SECRET_KEY", "file": ".env.local", "replaced": true}),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.secret_saved,
+            Some(("STRIPE_SECRET_KEY".into(), ".env.local".into(), true))
+        );
+        assert!(parse_palette_result(&add, &json!({"env_key": "K"})).is_err());
     }
 
     #[test]

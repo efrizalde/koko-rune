@@ -143,6 +143,12 @@ static CHEV_U: Icon = glyph(
     "chevron-up",
     r#"<path d="m5.5 14.5 6.5-6.5 6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
+/// Key (v1 `key-01` Current artwork): palette
+/// `secret-add` glyph.
+static KEY: Icon = glyph(
+    "key",
+    r#"<path d="M15.5 14.5C18.8137 14.5 21.5 11.8137 21.5 8.5C21.5 5.18629 18.8137 2.5 15.5 2.5C12.1863 2.5 9.5 5.18629 9.5 8.5C9.5 9.38041 9.68962 10.2165 10.0303 10.9697L2.5 18.5V21.5H5.5V19.5H7.5V17.5H9.5L13.0303 13.9697C13.7835 14.3104 14.6196 14.5 15.5 14.5Z" fill="currentColor" fill-opacity="0.34"/><path d="M15.5 14.5C18.8137 14.5 21.5 11.8137 21.5 8.5C21.5 5.18629 18.8137 2.5 15.5 2.5C12.1863 2.5 9.5 5.18629 9.5 8.5C9.5 9.38041 9.68962 10.2165 10.0303 10.9697L2.5 18.5V21.5H5.5V19.5H7.5V17.5H9.5L13.0303 13.9697C13.7835 14.3104 14.6196 14.5 15.5 14.5Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M17.5 6.5L16.5 7.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static MOON: Icon = glyph(
     "moon",
     r#"<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#,
@@ -625,6 +631,177 @@ pub enum Dialog {
         /// Project being moved (daemon id).
         project_id: String,
     },
+    /// Add a workspace secret through the masked prompt
+    /// (v1 `dialogs/AddSecret.tsx`, palette `secret-add`):
+    /// exactly one of thread/project names the workspace
+    /// (`SecretsWorkspace`); `project_name` paints the
+    /// "For {name}." subtitle, empty when unknown.
+    AddSecret {
+        /// Thread whose workspace takes the secret.
+        thread_id: Option<String>,
+        /// Project whose workspace takes the secret.
+        project_id: Option<String>,
+        /// Owning project name for the subtitle.
+        project_name: String,
+    },
+}
+
+/// What `secrets.target` answered (v1
+/// `SecretsTargetResult`): checked without a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretTarget {
+    /// Env file the daemon resolved, workspace-relative.
+    pub file: String,
+    /// The key is already in the file; saving replaces it.
+    pub replaces: bool,
+    /// Git ignores the file (true outside a repository).
+    pub ignored: bool,
+    /// Git tracks the file, so it can never take a secret.
+    pub tracked: bool,
+    /// The file already exists.
+    pub exists: bool,
+}
+
+/// A secret value in flight: never Debug-printed, logged,
+/// or stored past the `secrets.add` call (v1 keeps it in a
+/// ref, cleared on save/cancel/unmount).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretValue(pub String);
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretValue(<redacted>)")
+    }
+}
+
+/// The add-secret sheet's form (v1 `AddSecretSheet`
+/// state). The value lives here only while the dialog is
+/// open; closing clears the whole form.
+#[derive(Clone)]
+pub struct SecretForm {
+    /// Variable name (uppercased as typed, v1 onChange).
+    pub name: TextEdit,
+    /// Env file, `.env` until edited.
+    pub file: TextEdit,
+    /// The masked value.
+    pub value: TextEdit,
+    /// Show/Hide toggle (v1 `revealed`).
+    pub revealed: bool,
+    /// A `secrets.add` is in flight (close/save disabled).
+    pub busy: bool,
+    /// Settled `secrets.target` for `check_key`, or its
+    /// refusal line; `None` = unchecked (save blocked).
+    pub check: Option<Result<SecretTarget, String>>,
+    /// (name, trimmed file) `check` belongs to.
+    pub check_key: Option<(String, String)>,
+    /// Last seen (name, file) for the 200 ms debounce.
+    seen: (String, String),
+    /// When `seen` last changed (tick clock).
+    seen_at: f64,
+}
+
+impl std::fmt::Debug for SecretForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretForm")
+            .field("name", &self.name.text)
+            .field("file", &self.file.text)
+            .field("value", &SecretValue(String::new()))
+            .field("revealed", &self.revealed)
+            .field("busy", &self.busy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for SecretForm {
+    fn default() -> Self {
+        Self {
+            name: TextEdit::default(),
+            file: TextEdit::new(".env"),
+            value: TextEdit::default(),
+            revealed: false,
+            busy: false,
+            check: None,
+            check_key: None,
+            seen: (String::new(), ".env".to_owned()),
+            seen_at: 0.0,
+        }
+    }
+}
+
+/// v1 `NAME_RULE`: `/^[A-Z_][A-Z0-9_]*$/`.
+#[must_use]
+pub fn secret_name_valid(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+impl SecretForm {
+    /// v1 `blocked`: no settled check, a refused check, a
+    /// tracked file, or a file git does not ignore yet.
+    #[must_use]
+    pub fn blocked(&self) -> bool {
+        match &self.check {
+            None | Some(Err(_)) => true,
+            Some(Ok(target)) => target.tracked || !target.ignored,
+        }
+    }
+
+    /// The guidance line under the fields (v1 `message`)
+    /// and whether it paints red (v1 `failing`).
+    #[must_use]
+    pub fn message(&self) -> Option<(String, bool)> {
+        if !secret_name_valid(&self.name.text) {
+            return None;
+        }
+        let file = self.file.text.trim();
+        match &self.check {
+            None => None,
+            Some(Err(reason)) => Some((reason.clone(), true)),
+            Some(Ok(target)) if target.tracked => Some((
+                format!("Git tracks {file}, so it can't hold a key. Choose another file."),
+                true,
+            )),
+            Some(Ok(target)) if !target.ignored => Some((
+                format!("Git doesn't ignore {file} yet. Add it to .gitignore, then save."),
+                true,
+            )),
+            Some(Ok(target)) if target.replaces => Some((
+                format!(
+                    "{} already has {}. Saving replaces it.",
+                    target.file, self.name.text
+                ),
+                false,
+            )),
+            Some(Ok(target)) => Some((
+                format!("Saves to {}, which Git ignores.", target.file),
+                false,
+            )),
+        }
+    }
+
+    /// Save enablement (v1: busy/valid/hasValue/blocked).
+    #[must_use]
+    pub fn can_save(&self) -> bool {
+        !self.busy
+            && secret_name_valid(&self.name.text)
+            && !self.value.text.is_empty()
+            && !self.blocked()
+    }
+
+    /// Primary button label (v1 busy/replaces/save copy).
+    #[must_use]
+    pub fn save_label(&self) -> &'static str {
+        if self.busy {
+            "Saving…"
+        } else if matches!(&self.check, Some(Ok(target)) if target.replaces) {
+            "Replace"
+        } else {
+            "Save securely"
+        }
+    }
 }
 
 /// One space (`spaces.list`/`spaces.create` subset).
@@ -790,6 +967,32 @@ pub enum PaletteCall {
         /// Space before the move, restored on refusal.
         previous: Option<String>,
     },
+    /// `secrets.target` (v1 add-secret target check, no
+    /// value): exactly one workspace id rides.
+    SecretTarget {
+        /// Thread workspace, when opened on a thread.
+        thread_id: Option<String>,
+        /// Project workspace, when opened on a project.
+        project_id: Option<String>,
+        /// Variable name being checked.
+        env_key: String,
+        /// Env file (trimmed).
+        file: String,
+    },
+    /// `secrets.add` (v1 masked-prompt save; the value is
+    /// written by the daemon and never returned).
+    SecretAdd {
+        /// Thread workspace, when opened on a thread.
+        thread_id: Option<String>,
+        /// Project workspace, when opened on a project.
+        project_id: Option<String>,
+        /// Variable name.
+        env_key: String,
+        /// The secret (redacted in Debug).
+        value: SecretValue,
+        /// Env file (trimmed).
+        file: String,
+    },
 }
 
 /// What a settled palette call answered: the spaces it
@@ -801,6 +1004,10 @@ pub struct PaletteOutcome {
     pub spaces: Vec<Space>,
     /// `spaces.delete` result: where its projects went.
     pub moved_to: Option<String>,
+    /// `secrets.target` answer.
+    pub secret_target: Option<SecretTarget>,
+    /// `secrets.add` answer: (env_key, file, replaced).
+    pub secret_saved: Option<(String, String, bool)>,
 }
 
 impl From<Vec<Space>> for PaletteOutcome {
@@ -808,6 +1015,8 @@ impl From<Vec<Space>> for PaletteOutcome {
         Self {
             spaces,
             moved_to: None,
+            secret_target: None,
+            secret_saved: None,
         }
     }
 }
@@ -1044,6 +1253,9 @@ pub struct Rest {
     pub task_run_busy: bool,
     pub dialog: Option<Dialog>,
     pub dialog_input: TextEdit,
+    /// Add-secret sheet form; reset on open and close so
+    /// the value never outlives the dialog (v1).
+    pub secret: SecretForm,
     /// Add-machine address field (v1 join needs code+address).
     pub dialog_address: TextEdit,
     /// Add-machine failure, painted inside the dialog.
@@ -1200,6 +1412,7 @@ impl Default for Rest {
             task_run_busy: false,
             dialog: None,
             dialog_input: TextEdit::default(),
+            secret: SecretForm::default(),
             dialog_address: TextEdit::default(),
             dialog_error: None,
             rename_thread: None,
@@ -1451,6 +1664,49 @@ impl Rest {
             self.seen_palette_tab = self.palette_tab;
             self.palette_highlight = 0;
         }
+        // Add-secret: v1 uppercases the name on change and
+        // re-checks the target 200 ms after name/file settle
+        // (`secrets.target`, no value). A criteria change
+        // drops the settled check at once, so save can never
+        // ride a check for another name/file (v1 keeps the
+        // old guidance painted until the new answer lands;
+        // the gate here is stricter, the copy identical).
+        if let Some(Dialog::AddSecret {
+            thread_id,
+            project_id,
+            ..
+        }) = self.dialog.clone()
+        {
+            let upper = self.secret.name.text.to_uppercase();
+            if upper != self.secret.name.text {
+                self.secret.name.text = upper;
+            }
+            let seen = (self.secret.name.text.clone(), self.secret.file.text.clone());
+            if seen != self.secret.seen {
+                self.secret.seen = seen;
+                self.secret.seen_at = now;
+                self.secret.check = None;
+                self.secret.check_key = None;
+            }
+            let key = (
+                self.secret.name.text.clone(),
+                self.secret.file.text.trim().to_owned(),
+            );
+            if live
+                && secret_name_valid(&key.0)
+                && !key.1.is_empty()
+                && self.secret.check_key.as_ref() != Some(&key)
+                && now - self.secret.seen_at >= 0.2
+            {
+                self.secret.check_key = Some(key.clone());
+                self.palette_outbox.push(PaletteCall::SecretTarget {
+                    thread_id,
+                    project_id,
+                    env_key: key.0,
+                    file: key.1,
+                });
+            }
+        }
         if live && self.archived_wanted() {
             let query = self.palette_query.text.trim().to_owned();
             // A failed search retries on the next tab switch
@@ -1603,6 +1859,12 @@ impl Rest {
     /// A debounce is still pending: poll must keep ticking
     /// until it fires.
     pub fn needs_tick(&self, live: Link) -> bool {
+        // The add-secret sheet ticks while open even
+        // offline: name uppercasing rides `tick` (the
+        // target check itself queues only when live).
+        if matches!(self.dialog, Some(Dialog::AddSecret { .. })) {
+            return true;
+        }
         if live != Link::Online {
             return self.term.sync_held();
         }
@@ -2906,6 +3168,8 @@ enum PaletteAction {
     NextAttention,
     CopySurface,
     NewSpace,
+    /// Add a secret to this workspace (v1 `secret-add`).
+    AddSecret,
     /// Switch the active space (v1 palette `switchTo`).
     SwitchSpace(String),
     /// Edit the active space (v1 palette `paletteRename`).
@@ -3167,7 +3431,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         &'static Icon,
         u32,
         PaletteAction,
-    ); 21] = [
+    ); 22] = [
         (
             "Resume session",
             &[],
@@ -3246,6 +3510,16 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             &PLUS,
             0x0070_B8F3,
             PaletteAction::NewSpace,
+        ),
+        // v1 `secret-add`, after the space commands and
+        // before project-add; skipped when no workspace
+        // is selected (v1 selectedId/secretProjectId).
+        (
+            "Add a secret to this workspace",
+            &[],
+            &KEY,
+            0x00E8_C468,
+            PaletteAction::AddSecret,
         ),
         (
             "Find in thread",
@@ -3332,10 +3606,21 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         } else {
             (name, keys, glyph, action)
         };
+        // v1 `secret-add` paints only with a workspace
+        // (selected thread, or a draft project).
+        if matches!(action, PaletteAction::AddSecret) && secret_workspace(s).is_none() {
+            continue;
+        }
         let item = PaletteItem {
             group: "Suggested",
             label: name.to_owned(),
-            keywords: name.to_owned(),
+            // v1 keywords for secret-add; other Suggested
+            // rows search by label (existing subset rule).
+            keywords: if matches!(action, PaletteAction::AddSecret) {
+                "add secret api key token password credential env store private".to_owned()
+            } else {
+                name.to_owned()
+            },
             highlights: query.label_ranges(name),
             meta: String::new(),
             updated_at: String::new(),
@@ -3922,8 +4207,140 @@ impl Rest {
                     "Unable to move {project_name}. Check the connection and try again."
                 ));
             }
+            (PaletteCall::SecretTarget { env_key, file, .. }, Ok(outcome)) => {
+                // Stale answers (name/file moved on, dialog
+                // closed) drop, as v1's alive guard drops them.
+                if matches!(self.dialog, Some(Dialog::AddSecret { .. }))
+                    && self.secret.check_key.as_ref() == Some(&(env_key.clone(), file.clone()))
+                {
+                    self.secret.check = outcome.secret_target.map(Ok);
+                    if self.secret.check.is_none() {
+                        self.secret.check_key = None;
+                    }
+                }
+            }
+            (PaletteCall::SecretTarget { env_key, file, .. }, Err(reason)) => {
+                if matches!(self.dialog, Some(Dialog::AddSecret { .. }))
+                    && self.secret.check_key.as_ref() == Some(&(env_key.clone(), file.clone()))
+                {
+                    // v1: problemLine "check that file"; the
+                    // daemon's reason names itself here.
+                    self.secret.check = Some(Err(reason));
+                }
+            }
+            (PaletteCall::SecretAdd { .. }, Ok(outcome)) => {
+                self.secret = SecretForm::default();
+                if matches!(self.dialog, Some(Dialog::AddSecret { .. })) {
+                    self.dialog = None;
+                    self.dialog_error = None;
+                }
+                // v1 toast.success; the notice pill is this
+                // client's toast surface (description rides
+                // as a second sentence).
+                self.notice = outcome.secret_saved.map(|(env_key, file, replaced)| {
+                    if replaced {
+                        format!("Saved {env_key} to {file}. It replaced the current value.")
+                    } else {
+                        format!("Saved {env_key} to {file}")
+                    }
+                });
+            }
+            (PaletteCall::SecretAdd { .. }, Err(reason)) => {
+                // v1 keeps the sheet open with the refusal
+                // inline; the value stays for a retry.
+                self.secret.busy = false;
+                self.dialog_error = Some(reason);
+            }
         }
     }
+}
+
+/// Open the add-secret sheet (palette `secret-add`):
+/// the selected thread's workspace, or the new-chat
+/// draft's project (v1 `selectedId`/`secretProjectId`).
+/// `None` when neither names a workspace (no row paints).
+pub(crate) fn secret_workspace(s: &State) -> Option<Dialog> {
+    if !s.new_chat {
+        let mut index = 0;
+        for project in &s.projects {
+            for thread in &project.threads {
+                if index == s.selected {
+                    return Some(Dialog::AddSecret {
+                        thread_id: Some(thread.id.clone()),
+                        project_id: None,
+                        project_name: project.name.clone(),
+                    });
+                }
+                index += 1;
+            }
+        }
+        for thread in &s.recents {
+            if index == s.selected {
+                // Free chat: v1 still opens on the thread;
+                // the daemon resolves its workspace, and no
+                // project name paints.
+                return Some(Dialog::AddSecret {
+                    thread_id: Some(thread.id.clone()),
+                    project_id: None,
+                    project_name: String::new(),
+                });
+            }
+            index += 1;
+        }
+        return None;
+    }
+    // New chat: v1 opens on the draft's project
+    // (`secretProjectId`); this client carries no
+    // draft-project state yet, so no row paints there —
+    // the same null v1 gives a free-chat draft.
+    None
+}
+
+/// Open the sheet with a fresh form (v1 mount state).
+pub(crate) fn open_add_secret(s: &mut State) {
+    if let Some(dialog) = secret_workspace(s) {
+        s.rest.secret = SecretForm::default();
+        s.rest.dialog_error = None;
+        s.rest.dialog = Some(dialog);
+    }
+}
+
+/// Close the sheet, clearing the value (v1 unmount);
+/// a save in flight refuses close (v1 busy guard).
+pub(crate) fn close_add_secret(s: &mut State) {
+    if s.rest.secret.busy {
+        return;
+    }
+    s.rest.secret = SecretForm::default();
+    s.rest.dialog = None;
+    s.rest.dialog_error = None;
+}
+
+/// Commit the sheet: v1 `save` gates (busy/valid/value/
+/// blocked), then `secrets.add` rides the palette outbox;
+/// the settle closes + notices, a refusal stays inline.
+pub(crate) fn commit_add_secret(s: &mut State) {
+    let Some(Dialog::AddSecret {
+        thread_id,
+        project_id,
+        ..
+    }) = s.rest.dialog.clone()
+    else {
+        return;
+    };
+    if !s.rest.secret.can_save() {
+        return;
+    }
+    s.rest.secret.busy = true;
+    s.rest.dialog_error = None;
+    let call = PaletteCall::SecretAdd {
+        thread_id,
+        project_id,
+        env_key: s.rest.secret.name.text.clone(),
+        value: SecretValue(s.rest.secret.value.text.clone()),
+        file: s.rest.secret.file.text.trim().to_owned(),
+    };
+    s.rest.palette_outbox.push(call);
 }
 
 /// Open the new-space name entry (palette + rail plus).
@@ -4512,6 +4929,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         }
         PaletteAction::CopySurface => return Some(surface_copy_text(s)),
         PaletteAction::NewSpace => open_new_space(s),
+        PaletteAction::AddSecret => open_add_secret(s),
         PaletteAction::SwitchSpace(id) => {
             // v1 `switchSpace`: another space becomes
             // active (persisted); per-space remembered
@@ -4863,6 +5281,13 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             run_palette_tx(s, action, tx);
             return true;
         }
+    }
+    // Add-secret sheet: Escape closes unless a save is in
+    // flight (v1 Dialog onClose busy guard), clearing the
+    // value with the form.
+    if ev.key == Key::Escape && matches!(s.rest.dialog, Some(Dialog::AddSecret { .. })) {
+        close_add_secret(s);
+        return true;
     }
     if tasks_key(s, ev) {
         return true;
@@ -10165,6 +10590,236 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                 t,
             )
         }
+        Some(Dialog::AddSecret { project_name, .. }) => {
+            // v1 `dialogs/AddSecret.tsx` on the overlay
+            // Dialog (480, radius 24, scrim 0.6): pad
+            // 20/20/20/16, gap 14; kit fields md 28 /
+            // value lg 32; kit buttons md 28.
+            let form = &s.rest.secret;
+            let valid = secret_name_valid(&form.name.text);
+            let field_fill = t.wash(if t.dark { 0.06 } else { 0.04 });
+            let field_label = |text: &'static str| label(text, 12.0, 400.0, t.dim(0.68));
+            let name_invalid = !form.name.text.is_empty() && !valid;
+            let mut name_field = row()
+                .h(28.0)
+                .items_center()
+                .gap(6.0)
+                .px(10.0)
+                .radius(9.0)
+                .fill(field_fill)
+                .child(label("$", 12.5, 400.0, t.dim(0.45)).font(font(12.5, 400.0).mono()))
+                .child(
+                    text_input(&form.name, font(13.0, 400.0).mono())
+                        .single_line()
+                        .key("add-secret-name")
+                        .label("Variable name")
+                        .color(t.text)
+                        .placeholder("STRIPE_SECRET_KEY", t.dim(0.4))
+                        .on_edit(|s: &mut State| &mut s.rest.secret.name)
+                        .grow(1.0)
+                        .shrink(),
+                );
+            if name_invalid {
+                name_field = name_field.border(1.0, t.red);
+            }
+            let mut name_group = col()
+                .gap(6.0)
+                .child(field_label("Variable name"))
+                .child(name_field);
+            if name_invalid {
+                name_group = name_group.child(
+                    label(
+                        "Use capital letters, digits and underscores, and do not start with a digit.",
+                        12.0,
+                        400.0,
+                        t.red,
+                    )
+                    .key("add-secret-name-error")
+                    .wrap(),
+                );
+            }
+            let mut value_input = text_input(&form.value, font(14.0, 400.0))
+                .single_line()
+                .key("add-secret-value")
+                .label("Secret value")
+                .color(t.text)
+                .on_edit(|s: &mut State| &mut s.rest.secret.value)
+                .on_submit(|s: &mut State, _| commit_add_secret(s))
+                .grow(1.0)
+                .shrink();
+            if !form.revealed {
+                value_input = value_input.secure();
+            }
+            let subtitle = if project_name.is_empty() {
+                "Koko writes it to the file. The agent never sees it.".to_owned()
+            } else {
+                format!("For {project_name}. Koko writes it to the file. The agent never sees it.")
+            };
+            let mut body = col()
+                .gap(14.0)
+                .px(20.0)
+                .pt(20.0)
+                .pb(16.0)
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(label("Add a secret", 17.0, 600.0, t.text))
+                        .child(
+                            label(&subtitle, 12.5, 400.0, t.dim(0.68))
+                                .key("add-secret-subtitle")
+                                .wrap(),
+                        ),
+                )
+                .child(name_group)
+                .child(
+                    col().gap(6.0).child(field_label("Env file")).child(
+                        row()
+                            .h(28.0)
+                            .items_center()
+                            .px(10.0)
+                            .radius(9.0)
+                            .fill(field_fill)
+                            .child(
+                                text_input(&form.file, font(13.0, 400.0).mono())
+                                    .single_line()
+                                    .key("add-secret-file")
+                                    .label("Env file")
+                                    .color(t.text)
+                                    .placeholder(".env", t.dim(0.4))
+                                    .on_edit(|s: &mut State| &mut s.rest.secret.file)
+                                    .grow(1.0)
+                                    .shrink(),
+                            ),
+                    ),
+                )
+                .child(
+                    col().gap(6.0).child(field_label("Value")).child(
+                        row()
+                            .h(32.0)
+                            .items_center()
+                            .gap(6.0)
+                            .pl(12.0)
+                            .pr(4.0)
+                            .radius(9.0)
+                            .fill(field_fill)
+                            .child(value_input)
+                            .child(
+                                row()
+                                    .key("add-secret-reveal")
+                                    .role("button")
+                                    .label(if form.revealed {
+                                        "Hide value"
+                                    } else {
+                                        "Show value"
+                                    })
+                                    .h(24.0)
+                                    .items_center()
+                                    .px(8.0)
+                                    .radius(8.0)
+                                    .hover(t.wash(0.06))
+                                    .press_fill(t.wash(0.09))
+                                    .on_press(|s: &mut State| {
+                                        s.rest.secret.revealed = !s.rest.secret.revealed;
+                                    })
+                                    .child(label(
+                                        if form.revealed { "Hide" } else { "Show" },
+                                        12.0,
+                                        400.0,
+                                        t.dim(0.68),
+                                    )),
+                            ),
+                    ),
+                );
+            if let Some((message, failing)) = form.message() {
+                body = body.child(
+                    label(
+                        &message,
+                        12.0,
+                        400.0,
+                        if failing { t.red } else { t.dim(0.45) },
+                    )
+                    .key("add-secret-message")
+                    .wrap(),
+                );
+            }
+            if let Some(error) = &s.rest.dialog_error {
+                body = body.child(
+                    label(error, 12.0, 400.0, t.red)
+                        .key("add-secret-error")
+                        .wrap(),
+                );
+            }
+            let can_save = form.can_save();
+            let save_label = form.save_label();
+            let button = |key: &'static str,
+                          text: &'static str,
+                          fill: Color,
+                          ink: Color,
+                          weight: f32,
+                          on_press: fn(&mut State)| {
+                row()
+                    .key(key)
+                    .role("button")
+                    .label(text)
+                    .h(28.0)
+                    .items_center()
+                    .px(12.0)
+                    .radius(9.0)
+                    .fill(fill)
+                    .hover(t.wash(0.08))
+                    .press_fill(t.wash(0.10))
+                    .on_press(on_press)
+                    .child(label(text, 13.0, weight, ink))
+            };
+            let footer = row()
+                .justify_end()
+                .items_center()
+                .gap(8.0)
+                .child(button(
+                    "add-secret-cancel",
+                    "Cancel",
+                    t.wash(if t.dark { 0.075 } else { 0.05 }),
+                    if form.busy { t.dim(0.45) } else { t.text },
+                    400.0,
+                    close_add_secret,
+                ))
+                .child(button(
+                    "add-secret-save",
+                    save_label,
+                    if can_save {
+                        t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
+                    } else {
+                        t.wash(0.035)
+                    },
+                    if can_save { t.accent_fg() } else { t.dim(0.45) },
+                    600.0,
+                    commit_add_secret,
+                ));
+            let panel = col()
+                .key("add-secret")
+                .w(480.0)
+                .radius(24.0)
+                .fill(t.popover)
+                .border(1.0, t.border_light())
+                .shadow(
+                    16.0,
+                    50.0,
+                    Color::BLACK.alpha(if t.dark { 0.7 } else { 0.34 }),
+                )
+                .clip_rounded(24.0)
+                .child(body.child(footer));
+            // Outside-press close is owed with the other
+            // dialogs (no scrim press precedent; a press
+            // inside must never bubble into a close).
+            col()
+                .key("dialog-scrim")
+                .w_full()
+                .h_full()
+                .center()
+                .fill(Color::BLACK.alpha(0.6))
+                .child(panel)
+                .absolute(0.0, 0.0)
+        }
         None => el().size(0.0, 0.0),
     }
 }
@@ -11910,6 +12565,130 @@ mod tests {
     }
 
     #[test]
+    fn add_secret_sheet_checks_then_saves() {
+        // v1 AddSecret: palette row after New space,
+        // name uppercased, target check debounced 200 ms,
+        // save blocked until a clean check + value, the
+        // settle closes with the saved notice.
+        let mut s = State::default();
+        s.rest.open_palette();
+        let items = palette_items(&s);
+        let at = items
+            .iter()
+            .position(|i| i.label == "Add a secret to this workspace")
+            .expect("secret-add row paints with a selected thread");
+        assert_eq!(items[at - 1].label, "New space\u{2026}");
+        // New-chat surface: no draft project, no row.
+        s.new_chat = true;
+        assert!(
+            palette_items(&s)
+                .iter()
+                .all(|i| i.label != "Add a secret to this workspace")
+        );
+        s.new_chat = false;
+        run_palette(&mut s, PaletteAction::AddSecret);
+        assert!(matches!(s.rest.dialog, Some(Dialog::AddSecret { .. })));
+        assert_eq!(s.rest.secret.file.text, ".env");
+        // Typing lower-case uppercases in tick; no check
+        // queues inside the debounce, none while invalid.
+        s.rest.secret.name = TextEdit::new("stripe_key");
+        s.rest.tick(10.0, Link::Online, "");
+        assert_eq!(s.rest.secret.name.text, "STRIPE_KEY");
+        assert!(s.rest.palette_outbox.is_empty(), "debounce holds");
+        s.rest.tick(10.3, Link::Online, "");
+        assert_eq!(s.rest.palette_outbox.len(), 1);
+        let check = s.rest.palette_outbox.remove(0);
+        assert!(matches!(
+            check,
+            PaletteCall::SecretTarget { ref env_key, ref file, .. }
+                if env_key == "STRIPE_KEY" && file == ".env"
+        ));
+        // Unchecked: save blocked even with a value.
+        s.rest.secret.value = TextEdit::new("sk-test");
+        commit_add_secret(&mut s);
+        assert!(s.rest.palette_outbox.is_empty());
+        // Tracked file: guidance paints red, save blocked.
+        s.rest.apply_palette(
+            &check,
+            Ok(PaletteOutcome {
+                secret_target: Some(SecretTarget {
+                    file: ".env".into(),
+                    replaces: false,
+                    ignored: false,
+                    tracked: true,
+                    exists: true,
+                }),
+                ..PaletteOutcome::default()
+            }),
+        );
+        assert_eq!(
+            s.rest.secret.message(),
+            Some((
+                "Git tracks .env, so it can't hold a key. Choose another file.".into(),
+                true
+            ))
+        );
+        commit_add_secret(&mut s);
+        assert!(s.rest.palette_outbox.is_empty());
+        // Clean check replacing an existing key: Replace
+        // label, save queues secrets.add, busy refuses
+        // close, settle closes + notices + clears value.
+        s.rest.secret.check = Some(Ok(SecretTarget {
+            file: ".env".into(),
+            replaces: true,
+            ignored: true,
+            tracked: false,
+            exists: true,
+        }));
+        assert_eq!(s.rest.secret.save_label(), "Replace");
+        commit_add_secret(&mut s);
+        assert_eq!(s.rest.palette_outbox.len(), 1);
+        let add = s.rest.palette_outbox.remove(0);
+        assert!(matches!(add, PaletteCall::SecretAdd { .. }));
+        assert!(!format!("{add:?}").contains("sk-test"));
+        close_add_secret(&mut s);
+        assert!(s.rest.dialog.is_some(), "busy refuses close");
+        s.rest.apply_palette(
+            &add,
+            Ok(PaletteOutcome {
+                secret_saved: Some(("STRIPE_KEY".into(), ".env".into(), true)),
+                ..PaletteOutcome::default()
+            }),
+        );
+        assert!(s.rest.dialog.is_none());
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("Saved STRIPE_KEY to .env. It replaced the current value.")
+        );
+        assert!(s.rest.secret.value.text.is_empty(), "value cleared");
+        // Refusal keeps the sheet open, error inline.
+        run_palette(&mut s, PaletteAction::AddSecret);
+        s.rest.secret.name = TextEdit::new("K");
+        s.rest.secret.value = TextEdit::new("v");
+        s.rest.secret.check = Some(Ok(SecretTarget {
+            file: ".env".into(),
+            replaces: false,
+            ignored: true,
+            tracked: false,
+            exists: false,
+        }));
+        commit_add_secret(&mut s);
+        let add = s.rest.palette_outbox.remove(0);
+        s.rest.apply_palette(
+            &add,
+            Err("Not connected to kokod — change not sent.".into()),
+        );
+        assert!(s.rest.dialog.is_some());
+        assert!(!s.rest.secret.busy);
+        assert!(s.rest.dialog_error.is_some());
+        // Name rule edges (v1 NAME_RULE).
+        assert!(secret_name_valid("_A1"));
+        assert!(!secret_name_valid("1A"));
+        assert!(!secret_name_valid("A-B"));
+        assert!(!secret_name_valid(""));
+    }
+
+    #[test]
     fn palette_ranking_tiers_keywords_and_highlights() {
         // v1 paletteSearch.test.ts shape (9d88482): title
         // matches ahead of project-name matches, exact
@@ -12960,6 +13739,7 @@ mod tests {
             Ok(PaletteOutcome {
                 spaces: Vec::new(),
                 moved_to: Some("sp-home".to_owned()),
+                ..PaletteOutcome::default()
             }),
         );
         assert_eq!(s.rest.spaces.len(), 1);
