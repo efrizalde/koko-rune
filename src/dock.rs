@@ -1355,7 +1355,7 @@ impl Dock {
         self.pending.clear();
         self.turns.clear();
         self.turn_id = None;
-        self.base_picker = Box::default();
+        *self.base_picker = BasePicker::default();
         self.commit_hash = None;
         self.changes = Load::Idle;
         self.changes_key = None;
