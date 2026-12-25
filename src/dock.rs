@@ -477,7 +477,7 @@ fn file_size_label(size: u64) -> String {
     let tenths = (size * 10 + divisor / 2) / divisor;
     if tenths >= 1000 {
         format!("{} {unit}", (tenths + 5) / 10)
-    } else if tenths % 10 == 0 {
+    } else if tenths.is_multiple_of(10) {
         format!("{} {unit}", tenths / 10)
     } else {
         format!("{}.{} {unit}", tenths / 10, tenths % 10)
