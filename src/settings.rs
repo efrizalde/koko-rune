@@ -3004,7 +3004,7 @@ impl Settings {
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
         self.theme = appearance_theme(doc.as_ref());
         self.appearance_path = Some(path);
-        resolved_mode(self.theme, launch_dark())
+        resolved_mode(self.theme, launch_mode())
     }
 
     /// Adopts a daemon settings document: known fields land
@@ -4823,11 +4823,11 @@ fn appearance_theme(doc: Option<&serde_json::Value>) -> usize {
 /// v1 `resolvedAppearance`: light/dark as picked, system
 /// through the launch variant.
 pub(crate) fn appearance_mode(theme: usize) -> Mode {
-    resolved_mode(theme, launch_dark())
+    resolved_mode(theme, launch_mode())
 }
 
-fn resolved_mode(theme: usize, launch_dark: bool) -> Mode {
-    if theme == 1 || (theme == 2 && launch_dark) {
+fn resolved_mode(theme: usize, launch: Mode) -> Mode {
+    if theme == 1 || (theme == 2 && launch == Mode::Dark) {
         Mode::Dark
     } else {
         Mode::Light
@@ -4839,12 +4839,20 @@ fn resolved_mode(theme: usize, launch_dark: bool) -> Mode {
 /// GNOME color-scheme, everything else (Windows included,
 /// where v1's gsettings spawn simply fails) launches
 /// light. The live macOS poll is still owed.
-fn launch_dark() -> bool {
+fn launch_mode() -> Mode {
     match std::env::var("KOKO_APPEARANCE").as_deref() {
-        Ok("dark") => return true,
-        Ok("light") => return false,
+        Ok("dark") => return Mode::Dark,
+        Ok("light") => return Mode::Light,
         _ => {}
     }
+    if launch_dark() {
+        Mode::Dark
+    } else {
+        Mode::Light
+    }
+}
+
+fn launch_dark() -> bool {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("defaults")
@@ -16216,10 +16224,10 @@ mod tests {
         assert_eq!(Settings::default().theme, 2);
         // resolvedAppearance: system rides the launch
         // variant, explicit picks ignore it.
-        assert_eq!(resolved_mode(2, true), Mode::Dark);
-        assert_eq!(resolved_mode(2, false), Mode::Light);
-        assert_eq!(resolved_mode(0, true), Mode::Light);
-        assert_eq!(resolved_mode(1, false), Mode::Dark);
+        assert_eq!(resolved_mode(2, Mode::Dark), Mode::Dark);
+        assert_eq!(resolved_mode(2, Mode::Light), Mode::Light);
+        assert_eq!(resolved_mode(0, Mode::Dark), Mode::Light);
+        assert_eq!(resolved_mode(1, Mode::Light), Mode::Dark);
 
         let dir = std::env::temp_dir().join(format!("koko-rune-appearance-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
