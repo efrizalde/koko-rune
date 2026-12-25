@@ -2254,19 +2254,23 @@ struct State {
     new_chat: bool,
     /// Sends the daemon settled ok (draft text, in order).
     sent: Vec<String>,
-    /// R3 right dock (src/dock.rs).
-    dock: dock::Dock,
+    /// R3 right dock (src/dock.rs). The six surface
+    /// states are boxed: inline they made State so
+    /// large that constructing/moving it overflowed
+    /// test-thread stacks (CI 51742504726 linux,
+    /// lane_c_slash_commands_and_prompt_links).
+    dock: Box<dock::Dock>,
     /// R3 projects org/create/search state (src/projects.rs).
-    projects_ui: projects::Ui,
+    projects_ui: Box<projects::Ui>,
     /// R4 settings/requests/schedules (src/settings.rs).
-    settings: settings::Settings,
+    settings: Box<settings::Settings>,
     /// R4 rest surfaces (src/rest.rs).
-    rest: rest::Rest,
+    rest: Box<rest::Rest>,
     /// Lane-C features (src/features.rs): /btw cards, goal,
     /// usage page, migrate dialog.
-    features: features::Features,
+    features: Box<features::Features>,
     /// Resume-session picker (src/sessions.rs).
-    sessions: sessions::Picker,
+    sessions: Box<sessions::Picker>,
     /// Open in-window field edit menu (src/edit_menu.rs);
     /// only platforms without a native popup menu fill it.
     edit_menu: Option<edit_menu::OpenMenu>,
@@ -2364,12 +2368,12 @@ impl Default for State {
             perm_open: false,
             new_chat: false,
             sent: Vec::new(),
-            dock: dock::Dock::default(),
-            projects_ui: projects::Ui::default(),
-            settings: settings::Settings::default(),
-            rest: rest::Rest::default(),
-            features: features::Features::default(),
-            sessions: sessions::Picker::default(),
+            dock: Box::default(),
+            projects_ui: Box::default(),
+            settings: Box::default(),
+            rest: Box::default(),
+            features: Box::default(),
+            sessions: Box::default(),
             edit_menu: None,
             window_focused: true,
             window_visible: true,
@@ -12070,7 +12074,7 @@ fn seed_dock(s: &mut State, mode: Mode, scene: &'static str) {
     if let Some(last) = s.transcript.last_mut() {
         last.edited_card = true;
     }
-    s.dock = dock::Dock::seeded(scene);
+    *s.dock = dock::Dock::seeded(scene);
 }
 
 /// Seeded add-project menu scene: the two-row menu over
