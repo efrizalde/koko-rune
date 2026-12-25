@@ -6282,6 +6282,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
         // automatic ?? 'automatic'}`.
         let automatic = dock.changes.data().and_then(|data| data.base.clone());
         let shown = dock
+            .base_picker
             .branch_base
             .clone()
             .or(automatic)
