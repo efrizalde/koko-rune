@@ -4687,11 +4687,18 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
             true
         }
         "j" | "k" => {
-            move_task_focus(s, text == "j");
+            move_task_focus(s, if text == "j" { Step::Next } else { Step::Prev });
             true
         }
         _ if ev.key == Key::Down || ev.key == Key::Up => {
-            move_task_focus(s, ev.key == Key::Down);
+            move_task_focus(
+                s,
+                if ev.key == Key::Down {
+                    Step::Next
+                } else {
+                    Step::Prev
+                },
+            );
             true
         }
         _ if ev.key == Key::Enter => {
@@ -4733,7 +4740,7 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
             let step: isize = if ev.key == Key::Right { 1 } else { -1 };
             let mut at = from as isize + step;
             while (0..columns.len() as isize).contains(&at) {
-                let rows = column(columns[at as usize]);
+                let rows = column(columns[at.cast_unsigned()]);
                 if let Some(target) = rows.get(row.min(rows.len().saturating_sub(1))) {
                     s.rest.task_focused = Some(*target);
                     break;
@@ -4750,7 +4757,8 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
 /// (or a focus outside the painted sequence) down lands
 /// on the first row, up on the last. In the detail the
 /// step opens that task instead of only focusing it.
-fn move_task_focus(s: &mut State, down: bool) {
+fn move_task_focus(s: &mut State, step: Step) {
+    let down = matches!(step, Step::Next);
     let sequence = task_sequence(s);
     if sequence.is_empty() {
         return;
