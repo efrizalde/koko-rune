@@ -1,13 +1,13 @@
 name: refs-r5
 # Capture v1 R5 reference snaps (projects, palette, find,
 # terminal, tasks, machines, onboarding) at efrizalde/koko
-# f568c48 (docs/refs-f568c48.md). Manual + on harness
-# changes on the refs-f568c48 branch only; PNGs land in the repo
+# 3a8730e (docs/refs-3a8730e.md). Manual + on harness
+# changes on the pin-3a8730e branch only; PNGs land in the repo
 # from a reviewed artifact download, not straight from CI.
 on:
   workflow_dispatch:
   push:
-    branches: [feat/refs-f568c48]
+    branches: [feat/pin-3a8730e]
     paths:
       - tools/refs/**
       - xtask/**
@@ -40,7 +40,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-f568c48-v1
+          key: refs-addon-3a8730e-v1
       - name: Capture seeded r5 refs (light + dark)
         run: bash tools/refs/capture-v1-r5.sh "$GITHUB_WORKSPACE/refs-out"
       # actions/cache's post-save is skipped on job failure;
@@ -50,9 +50,9 @@ jobs:
         if: always()
         with:
           path: ~/.cache/koko-rune-refs/koko-v1/apps/gpuix/native/build
-          key: refs-addon-f568c48-v1
+          key: refs-addon-3a8730e-v1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: r5-refs-f568c48
+          name: r5-refs-3a8730e
           path: refs-out/

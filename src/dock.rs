@@ -428,6 +428,93 @@ fn is_markdown(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".mdx") || lower.ends_with(".markdown")
 }
 
+/// Archive extensions held from outside opens (v1
+/// `previewFiles.ts` ARCHIVE_FILE, 3a8730e): opening one
+/// can unpack untrusted entries.
+const ARCHIVE_EXTS: [&str; 15] = [
+    "zip", "tar", "tgz", "gz", "bz2", "xz", "zst", "7z", "rar", "jar", "war", "ear", "epub", "dmg",
+    "iso",
+];
+/// Office extensions held the same way (v1 OFFICE_FILE):
+/// opening one can run macros.
+const OFFICE_EXTS: [&str; 18] = [
+    "doc", "docx", "docm", "dotm", "odt", "xls", "xlsx", "xlsm", "xlsb", "xltm", "ods", "ppt",
+    "pptx", "pptm", "potm", "ppsx", "ppsm", "odp",
+];
+
+fn has_ext(path: &str, exts: &[&str]) -> bool {
+    path.rsplit('.')
+        .next()
+        .filter(|_| path.contains('.'))
+        .is_some_and(|ext| exts.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
+/// Archives and office documents never open in an outside
+/// app on their own (v1 `opensOutsideOnOpen`); that step
+/// stays a deliberate click. Rune has no outside-open arm
+/// yet, so nothing auto-opens — the hold is named in the
+/// binary pane copy below.
+fn opens_outside_on_open(path: &str) -> bool {
+    !has_ext(path, &ARCHIVE_EXTS) && !has_ext(path, &OFFICE_EXTS)
+}
+
+/// v1 `fileSizeLabel`: B under 1KiB, then KB/MB/GB with
+/// one decimal under 100, whole at/above.
+fn file_size_label(size: u64) -> String {
+    if size < 1024 {
+        return format!("{size} B");
+    }
+    let units = ["KB", "MB", "GB"];
+    let mut divisor = 1024u64;
+    let mut unit = units[0];
+    for next in &units[1..] {
+        if size / divisor < 1024 {
+            break;
+        }
+        divisor *= 1024;
+        unit = next;
+    }
+    // Tenths, rounded half up like v1 Math.round.
+    let tenths = (size * 10 + divisor / 2) / divisor;
+    if tenths >= 1000 {
+        format!("{} {unit}", (tenths + 5) / 10)
+    } else if tenths.is_multiple_of(10) {
+        format!("{} {unit}", tenths / 10)
+    } else {
+        format!("{}.{} {unit}", tenths / 10, tenths % 10)
+    }
+}
+
+/// What the pane says for a binary file Koko cannot
+/// preview yet (v1 `binaryFileNote`): archives and office
+/// documents name kind + size and that nothing ran; other
+/// binary files keep the pre-hold copy.
+fn binary_file_note(path: &str, size: u64) -> (String, String) {
+    let label = file_size_label(size);
+    if opens_outside_on_open(path) {
+        return (
+            "Binary file".to_owned(),
+            "Open this file in your editor to view it.".to_owned(),
+        );
+    }
+    if has_ext(path, &ARCHIVE_EXTS) {
+        (
+            "Archive file".to_owned(),
+            format!(
+                "{label}. Koko does not preview archives yet, and nothing in this file has been unpacked."
+            ),
+        )
+    } else {
+        // Held and not an archive: an office document.
+        (
+            "Office document".to_owned(),
+            format!(
+                "{label}. Koko does not preview office documents yet, and no macros or scripts in this file have run."
+            ),
+        )
+    }
+}
+
 /// Open note editor (v1 `NoteEditor`/`NoteSession` subset):
 /// title + markdown body fields, 500ms debounced autosave
 /// (`notes.update` with the loaded revision as base).
@@ -7316,14 +7403,22 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         ));
     }
     match dock.file.data() {
-        Some(data) if data.binary => pane.child(
-            col()
-                .key("dock-file-binary")
-                .grow(1.0)
-                .center()
-                .px(20.0)
-                .child(label("Binary file", 12.0, 400.0, t.dim(0.62))),
-        ),
+        Some(data) if data.binary => {
+            // v1 DockEmpty: title + body grouped, centered.
+            // The held-file "Open outside Koko" button is
+            // owed with the outside-open arm itself.
+            let (title, body) = binary_file_note(&dock.file_path, data.size);
+            pane.child(
+                col()
+                    .key("dock-file-binary")
+                    .grow(1.0)
+                    .center()
+                    .px(20.0)
+                    .gap(8.0)
+                    .child(label(&title, 13.0, 500.0, t.text))
+                    .child(label(&body, 12.0, 400.0, t.dim(0.62)).wrap()),
+            )
+        }
         Some(data) if data.editable() => match buffer {
             Some(buffer) => {
                 // Editable buffer (v1 FileEditor geometry:
@@ -9752,6 +9847,60 @@ pub fn view(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_and_office_files_hold_outside_opens() {
+        // v1 previewFiles.test.ts at 3a8730e.
+        for path in [
+            "bundle.zip",
+            "src.tar.gz",
+            "notes.DOCX",
+            "book.xlsm",
+            "deck.pptx",
+            "sheet.ods",
+            "book.xlsb",
+            "template.xltm",
+            "letter.dotm",
+            "theme.potm",
+            "show.ppsx",
+            "show.PPSM",
+            "data.gz",
+            "data.bz2",
+            "data.xz",
+            "data.zst",
+            "app.jar",
+            "app.war",
+            "app.ear",
+            "book.epub",
+            "setup.dmg",
+            "image.iso",
+        ] {
+            assert!(!opens_outside_on_open(path), "{path}");
+        }
+        for path in ["report.pdf", "clip.mp4", "photo.png", "data.csv", "zip"] {
+            assert!(opens_outside_on_open(path), "{path}");
+        }
+        assert_eq!(
+            binary_file_note("bundle.zip", 1536),
+            (
+                "Archive file".to_owned(),
+                "1.5 KB. Koko does not preview archives yet, and nothing in this file has been unpacked."
+                    .to_owned(),
+            )
+        );
+        let office = binary_file_note("book.xlsx", 2 * 1024 * 1024);
+        assert_eq!(office.0, "Office document");
+        assert!(office.1.contains("2 MB"), "{}", office.1);
+        assert_eq!(
+            binary_file_note("blob.bin", 42),
+            (
+                "Binary file".to_owned(),
+                "Open this file in your editor to view it.".to_owned(),
+            )
+        );
+        assert_eq!(binary_file_note("book.epub", 42).0, "Archive file");
+        assert_eq!(binary_file_note("book.xlsb", 42).0, "Office document");
+    }
 
     #[test]
     fn highlight_matches_v1_semantic_classes() {

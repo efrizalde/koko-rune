@@ -7350,11 +7350,17 @@ fn save_notify(st: &mut Settings) {
 }
 
 fn keyboard_pane(_s: &State, t: Tokens) -> Vec<El> {
-    let chords: [(&str, &str); 6] = [
+    // v1 TAB_COMMANDS (3a8730e): tab cycling ships on
+    // Ctrl+Tab / Ctrl+Shift+Tab and is rebindable there;
+    // rune lists the pair, the rebind engine is owed with
+    // the rest of Settings > Keyboard.
+    let chords: [(&str, &str); 8] = [
         ("New chat", "Ctrl N"),
         ("Search threads", "Ctrl K"),
         ("Open settings", "Ctrl ,"),
         ("Toggle sidebar", "Ctrl B"),
+        ("Next tab", "Ctrl Tab"),
+        ("Previous tab", "Ctrl Shift Tab"),
         ("Quote selection", "Ctrl Shift Q"),
         ("Save selection to notes", "Ctrl Shift S"),
     ];
