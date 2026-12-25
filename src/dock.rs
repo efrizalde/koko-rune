@@ -464,19 +464,23 @@ fn file_size_label(size: u64) -> String {
         return format!("{size} B");
     }
     let units = ["KB", "MB", "GB"];
-    let mut value = size as f64 / 1024.0;
+    let mut divisor = 1024u64;
     let mut unit = units[0];
     for next in &units[1..] {
-        if value < 1024.0 {
+        if size / divisor < 1024 {
             break;
         }
-        value /= 1024.0;
+        divisor *= 1024;
         unit = next;
     }
-    if value >= 100.0 {
-        format!("{} {unit}", value.round())
+    // Tenths, rounded half up like v1 Math.round.
+    let tenths = (size * 10 + divisor / 2) / divisor;
+    if tenths >= 1000 {
+        format!("{} {unit}", (tenths + 5) / 10)
+    } else if tenths % 10 == 0 {
+        format!("{} {unit}", tenths / 10)
     } else {
-        format!("{} {unit}", (value * 10.0).round() / 10.0)
+        format!("{}.{} {unit}", tenths / 10, tenths % 10)
     }
 }
 
