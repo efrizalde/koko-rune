@@ -5998,8 +5998,8 @@ fn comment_bar(dock: &Dock, t: Tokens) -> El {
 
 /// Branch base menu (v1 `DiffBaseMenu` at 3a8730e): a
 /// short list stays plain; past one page it gains search
-/// + paging so every branch stays reachable by name or
-/// page, footer naming the range. Paints in flow under
+/// and paging so every branch stays reachable by name
+/// or page, footer naming the range. Paints in flow under
 /// the header (file-actions menu shape); seeded scenes
 /// never open it. Current branch is never a candidate.
 fn base_menu(dock: &Dock, t: Tokens) -> El {
