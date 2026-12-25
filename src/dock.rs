@@ -221,7 +221,8 @@ impl Source {
                 let base = if dock.seeded {
                     "main".to_owned()
                 } else {
-                    dock.branch_base
+                    dock.base_picker
+                        .branch_base
                         .clone()
                         .or_else(|| dock.changes.data().and_then(|data| data.base.clone()))
                         .unwrap_or_else(|| "the base branch".into())
@@ -245,7 +246,7 @@ impl Source {
             Self::Uncommitted => Some(DiffSource::Uncommitted),
             Self::Staged => Some(DiffSource::Staged),
             Self::Branch => Some(DiffSource::Branch {
-                base: dock.branch_base.clone(),
+                base: dock.base_picker.branch_base.clone(),
             }),
             Self::Commit => dock
                 .commit_hash
@@ -537,6 +538,28 @@ impl Default for CommentDraftState {
     }
 }
 
+/// Branch base picker state (v1 `branchBase`/`bases` +
+/// menu-local search/page). Boxed: Dock rides inside
+/// State on the stack and the extra TextEdit tipped a
+/// frame test over it (same as the comment editor).
+#[derive(Default)]
+struct BasePicker {
+    /// Picked base; `None` = daemon's automatic base.
+    /// Survives source switches, like v1 state above the
+    /// strip.
+    branch_base: Option<String>,
+    /// Candidates once loaded; empty until the Branch
+    /// source first asks, and after a failed ask.
+    bases: Vec<BranchRow>,
+    /// Candidates asked for this project (v1 effect guard:
+    /// once while empty; a project switch re-asks).
+    bases_asked: bool,
+    /// Menu open; search/page reset on every open/close.
+    base_menu: bool,
+    base_query: TextEdit,
+    base_page: usize,
+}
+
 pub struct Dock {
     pub open: bool,
     tabs: Vec<Tab>,
@@ -622,22 +645,7 @@ pub struct Dock {
     pending: Vec<DockFetch>,
     turns: Vec<TurnRow>,
     turn_id: Option<String>,
-    /// Picked branch base (v1 `branchBase`); `None` = the
-    /// daemon's automatic base. Survives source switches,
-    /// like v1 state above the strip.
-    branch_base: Option<String>,
-    /// Base candidates once loaded (v1 `bases`); empty
-    /// until the Branch source first asks, and after a
-    /// failed ask (automatic still works, v1 catch).
-    bases: Vec<BranchRow>,
-    /// Candidates asked for this project (v1 effect guard:
-    /// once while empty; a project switch re-asks).
-    bases_asked: bool,
-    /// Base menu open + its search/page (v1 menu-local
-    /// state, reset on every open/close).
-    base_menu: bool,
-    base_query: TextEdit,
-    base_page: usize,
+    base_picker: Box<BasePicker>,
     commit_hash: Option<String>,
     changes: Load<ChangesData>,
     changes_key: Option<(String, DiffSource)>,
@@ -800,12 +808,7 @@ impl Default for Dock {
             pending: Vec::new(),
             turns: Vec::new(),
             turn_id: None,
-            branch_base: None,
-            bases: Vec::new(),
-            bases_asked: false,
-            base_menu: false,
-            base_query: TextEdit::default(),
-            base_page: 0,
+            base_picker: Box::default(),
             commit_hash: None,
             changes: Load::Idle,
             changes_key: None,
@@ -1352,12 +1355,7 @@ impl Dock {
         self.pending.clear();
         self.turns.clear();
         self.turn_id = None;
-        self.branch_base = None;
-        self.bases.clear();
-        self.bases_asked = false;
-        self.base_menu = false;
-        self.base_query = TextEdit::default();
-        self.base_page = 0;
+        self.base_picker = Box::default();
         self.commit_hash = None;
         self.changes = Load::Idle;
         self.changes_key = None;
@@ -2114,7 +2112,7 @@ impl Dock {
             (DockFetch::Branches { project_id }, Ok(DockData::Branches(bases)))
                 if *project_id == self.project_id =>
             {
-                self.bases = bases;
+                self.base_picker.bases = bases;
             }
             // A failed candidate load is silent (v1 catch):
             // the automatic base still works without them.
@@ -3083,7 +3081,7 @@ impl Dock {
             return;
         }
         self.notice = None;
-        self.base_menu = false;
+        self.base_picker.base_menu = false;
         self.queue_changes(Refresh::Force);
         if source == Source::Branch {
             self.queue_branches();
@@ -3108,10 +3106,10 @@ impl Dock {
     /// source showing and none loaded yet). A failure is
     /// silent in apply(): automatic base still works.
     fn queue_branches(&mut self) {
-        if self.seeded || self.project_id.is_empty() || self.bases_asked {
+        if self.seeded || self.project_id.is_empty() || self.base_picker.bases_asked {
             return;
         }
-        self.bases_asked = true;
+        self.base_picker.bases_asked = true;
         self.queue(DockFetch::Branches {
             project_id: self.project_id.clone(),
         });
@@ -3120,13 +3118,13 @@ impl Dock {
     /// Pick a base (v1 `pickBase`): find patches describe
     /// the old diff, so they clear with the re-diff.
     fn pick_base(&mut self, base: Option<String>) {
-        self.base_menu = false;
-        self.base_query = TextEdit::default();
-        self.base_page = 0;
-        if base == self.branch_base {
+        self.base_picker.base_menu = false;
+        self.base_picker.base_query = TextEdit::default();
+        self.base_picker.base_page = 0;
+        if base == self.base_picker.branch_base {
             return;
         }
-        self.branch_base = base;
+        self.base_picker.branch_base = base;
         self.queue_changes(Refresh::Force);
     }
 
@@ -6003,16 +6001,16 @@ fn comment_bar(dock: &Dock, t: Tokens) -> El {
 /// the header (file-actions menu shape); seeded scenes
 /// never open it. Current branch is never a candidate.
 fn base_menu(dock: &Dock, t: Tokens) -> El {
-    let candidates = base_matches(&dock.bases, "");
+    let candidates = base_matches(&dock.base_picker.bases, "");
     let long = candidates.len() > BASE_PAGE_SIZE;
     let query = if long {
-        dock.base_query.text.as_str()
+        dock.base_picker.base_query.text.as_str()
     } else {
         ""
     };
-    let matches = base_matches(&dock.bases, query);
+    let matches = base_matches(&dock.base_picker.bases, query);
     let pages = matches.len().div_ceil(BASE_PAGE_SIZE).max(1);
-    let page = dock.base_page.min(pages - 1);
+    let page = dock.base_picker.base_page.min(pages - 1);
     let start = page * BASE_PAGE_SIZE;
     let automatic = dock.changes.data().and_then(|data| data.base.clone());
     let item = |key: String, text: String, checked: On, pick: Option<Option<String>>| {
@@ -6045,7 +6043,7 @@ fn base_menu(dock: &Dock, t: Tokens) -> El {
         row_
     };
     let auto_label = match &automatic {
-        Some(name) if dock.branch_base.is_none() => format!("Automatic \u{b7} {name}"),
+        Some(name) if dock.base_picker.branch_base.is_none() => format!("Automatic \u{b7} {name}"),
         _ => "Automatic".into(),
     };
     let mut menu = col()
@@ -6060,20 +6058,20 @@ fn base_menu(dock: &Dock, t: Tokens) -> El {
         .child(item(
             "diff-base-automatic".into(),
             auto_label,
-            dock.branch_base.is_none().into(),
+            dock.base_picker.branch_base.is_none().into(),
             Some(None),
         ));
     if long {
         menu = menu.child(
             search(
                 "diff-base-search",
-                &dock.base_query,
+                &dock.base_picker.base_query,
                 "Search branches",
                 24.0,
                 t,
                 |s: &mut State| {
-                    s.dock.base_page = 0;
-                    &mut s.dock.base_query
+                    s.dock.base_picker.base_page = 0;
+                    &mut s.dock.base_picker.base_query
                 },
             )
             .px(4.0),
@@ -6092,7 +6090,7 @@ fn base_menu(dock: &Dock, t: Tokens) -> El {
             list = list.child(item(
                 format!("diff-base-item-{}", branch.name),
                 branch.name.clone(),
-                (dock.branch_base.as_deref() == Some(branch.name.as_str())).into(),
+                (dock.base_picker.branch_base.as_deref() == Some(branch.name.as_str())).into(),
                 Some(Some(branch.name.clone())),
             ));
         }
@@ -6108,7 +6106,9 @@ fn base_menu(dock: &Dock, t: Tokens) -> El {
             } else {
                 ButtonKind::Ghost
             },
-            |s: &mut State| s.dock.base_page = s.dock.base_page.saturating_sub(1),
+            |s: &mut State| {
+                s.dock.base_picker.base_page = s.dock.base_picker.base_page.saturating_sub(1)
+            },
         );
         let next = button(
             "diff-base-next",
@@ -6119,7 +6119,7 @@ fn base_menu(dock: &Dock, t: Tokens) -> El {
             } else {
                 ButtonKind::Ghost
             },
-            |s: &mut State| s.dock.base_page += 1,
+            |s: &mut State| s.dock.base_picker.base_page += 1,
         );
         menu = menu.child(
             row()
@@ -6292,10 +6292,10 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             t,
             ButtonKind::Ghost,
             |s: &mut State| {
-                s.dock.base_menu = !s.dock.base_menu;
-                s.dock.base_page = 0;
-                s.dock.base_query = TextEdit::default();
-                if s.dock.base_menu {
+                s.dock.base_picker.base_menu = !s.dock.base_picker.base_menu;
+                s.dock.base_picker.base_page = 0;
+                s.dock.base_picker.base_query = TextEdit::default();
+                if s.dock.base_picker.base_menu {
                     s.dock.queue_branches();
                 }
             },
@@ -6390,7 +6390,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
         header = header.child(find_row);
     }
     pane = pane.child(header);
-    if !dock.seeded && dock.base_menu && dock.source == Source::Branch {
+    if !dock.seeded && dock.base_picker.base_menu && dock.source == Source::Branch {
         pane = pane.child(base_menu(dock, t));
     }
     if !dock.seeded && !dock.queued_comments().is_empty() {
@@ -10307,9 +10307,9 @@ mod tests {
                 },
             ])),
         );
-        dock.base_menu = true;
+        dock.base_picker.base_menu = true;
         dock.pick_base(Some("release/1".into()));
-        assert!(!dock.base_menu);
+        assert!(!dock.base_picker.base_menu);
         assert_eq!(
             dock.take_pending(),
             vec![DockFetch::Changes {
@@ -10338,7 +10338,7 @@ mod tests {
             },
             Ok(DockData::Branches(vec![])),
         );
-        assert_eq!(dock.bases.len(), 2);
+        assert_eq!(dock.base_picker.bases.len(), 2);
     }
 
     #[test]
