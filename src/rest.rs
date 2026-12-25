@@ -4359,6 +4359,13 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         s.dock.open_quick();
         return true;
     }
+    if ev.is_command('s') && ev.mods.shift && !ev.mods.alt {
+        // v1 Cmd/Ctrl+Shift+S: stash the current
+        // composer draft (text, attachments, quote
+        // chips) for later restore.
+        crate::stash_current(s);
+        return true;
+    }
     if s.dock.quick_note().is_some() {
         if ev.key == Key::Escape {
             // v1: Esc saves and closes.

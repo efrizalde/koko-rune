@@ -65,6 +65,7 @@ mod search_rpc;
 mod secret;
 mod sessions;
 mod settings;
+mod stash;
 mod storage_rpc;
 mod syntax_palette;
 mod terminal;
@@ -889,6 +890,251 @@ fn can_send(s: &State) -> bool {
         && (!s.draft.text.trim().is_empty()
             || !s.attachments.is_empty()
             || !current_quotes(s).is_empty())
+}
+
+/// Nothing to stash/send: no text, attachments, or
+/// quote chips on the open thread (v1 `empty`).
+fn composer_empty(s: &State) -> bool {
+    s.draft.text.trim().is_empty() && s.attachments.is_empty() && current_quotes(s).is_empty()
+}
+
+/// Stash the current draft and clear the composer
+/// (v1 `stashCurrent`, ⌘⇧S): text, attachments and
+/// quote chips ride the entry; leaving chips behind
+/// would strand them on the next draft. False when
+/// there is nothing to stash, an upload is in
+/// flight, or the stash is full — each named, never
+/// silently dropped.
+pub(crate) fn stash_current(s: &mut State) -> bool {
+    if composer_empty(s) {
+        s.rest.notice = Some("Nothing to stash yet".to_owned());
+        return false;
+    }
+    if s.attachments
+        .iter()
+        .any(|a| matches!(a.state, AttachState::Uploading))
+    {
+        s.rest.notice = Some("Wait for attachments to finish uploading, then stash".to_owned());
+        return false;
+    }
+    let thread_id = current_thread_id(s);
+    let quotes: Vec<quote::TerminalQuote> = s
+        .quotes
+        .iter()
+        .filter(|quote| quote.thread_id == thread_id && !thread_id.is_empty())
+        .cloned()
+        .collect();
+    let entry = stash::StashEntry {
+        id: s.next_stash_key,
+        at: daemon::rfc3339_utc(daemon::now_unix()),
+        text: s.draft.text.clone(),
+        attachments: s
+            .attachments
+            .iter()
+            .map(|a| match &a.state {
+                AttachState::Ready {
+                    asset_id,
+                    media_type,
+                    size,
+                } => stash::StashedAttachment {
+                    name: a.name.clone(),
+                    image: a.image,
+                    asset_id: asset_id.clone(),
+                    media_type: media_type.clone(),
+                    size: *size,
+                },
+                // Failed uploads ride as name-only and
+                // restore as failed chips, never faked
+                // ready.
+                _ => stash::StashedAttachment {
+                    name: a.name.clone(),
+                    image: a.image,
+                    asset_id: String::new(),
+                    media_type: media_type_for(&a.name).to_owned(),
+                    size: 0,
+                },
+            })
+            .collect(),
+        quotes,
+        thread_id: (!thread_id.is_empty()).then_some(thread_id.clone()),
+    };
+    if !s.stashes.add(entry) {
+        s.send_error = Some(
+            "The stash is full (100 prompts). Restore or delete one, then stash again.".to_owned(),
+        );
+        return false;
+    }
+    s.next_stash_key += 1;
+    s.draft = TextEdit::default();
+    s.attachments.clear();
+    s.quotes.retain(|quote| quote.thread_id != thread_id);
+    if s.quote_editing.is_some() {
+        s.quote_editing = None;
+    }
+    s.rest.notice = Some("Prompt stashed".to_owned());
+    true
+}
+
+/// Restore a stash entry; it leaves the stash (v1
+/// `restoreStash`). A draft in the way is stashed
+/// first, so nothing is lost. A quote tied to
+/// another conversation keeps its prompt stashed:
+/// dropping the chip to restore the rest would lose
+/// it silently.
+fn restore_stash(s: &mut State, id: u64) {
+    let Some(entry) = s.stashes.get(id).cloned() else {
+        return;
+    };
+    if !entry.fits_thread(&current_thread_id(s)) {
+        s.rest.notice =
+            Some("That prompt has a quote for another conversation. Restore it there.".to_owned());
+        return;
+    }
+    if !composer_empty(s) && !stash_current(s) {
+        return;
+    }
+    let Some(entry) = s.stashes.remove(id) else {
+        return;
+    };
+    s.stash_open = false;
+    s.draft = TextEdit::new(&entry.text);
+    s.attachments = entry
+        .attachments
+        .iter()
+        .map(|a| {
+            let key = s.next_attach_key;
+            s.next_attach_key += 1;
+            Attachment {
+                key,
+                name: a.name.clone(),
+                image: a.image,
+                state: if a.asset_id.is_empty() {
+                    AttachState::Failed("Attachment upload failed.".to_owned())
+                } else {
+                    AttachState::Ready {
+                        asset_id: a.asset_id.clone(),
+                        media_type: a.media_type.clone(),
+                        size: a.size,
+                    }
+                },
+            }
+        })
+        .collect();
+    s.quotes.extend(entry.quotes);
+    s.rest.notice = Some("Stashed prompt restored".to_owned());
+}
+
+/// Stashed-prompts tray above the pill (v1
+/// `stash-list`): newest first, preview line,
+/// Restore + delete per entry. Hidden while closed
+/// or empty, like v1's PanelPresence gate.
+fn stash_tray(s: &State, t: Tokens) -> El {
+    if !s.stash_open || s.stashes.is_empty() {
+        return el().size(0.0, 0.0);
+    }
+    let mut tray = col()
+        .key("stash-list")
+        .w_full()
+        .padding(7.0)
+        .mb(8.0)
+        .radius(14.0)
+        .fill(t.composer)
+        .border(1.0, t.wash(0.08))
+        .shadow(1.0, 6.0, Color::BLACK.alpha(0.03))
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .pl(4.0)
+                .pr(2.0)
+                .h(28.0)
+                .child(label("Stashed prompts", 13.0, 500.0, t.text))
+                .child(label(
+                    &format!("{} of 100", s.stashes.len()),
+                    12.0,
+                    400.0,
+                    t.dim(0.45),
+                ))
+                .child(el().grow(1.0))
+                .child(
+                    el().key("stash-close")
+                        .role("button")
+                        .label("Close stashed prompts")
+                        .size(24.0, 24.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| s.stash_open = false)
+                        .child(label("\u{00d7}", 14.0, 400.0, t.dim(0.62))),
+                ),
+        );
+    for entry in s.stashes.list() {
+        let id = entry.id;
+        let meta = if entry.attachments.is_empty() {
+            entry.at.clone()
+        } else {
+            format!(
+                "{} \u{00b7} {} attachment{}",
+                entry.at,
+                entry.attachments.len(),
+                if entry.attachments.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            )
+        };
+        tray = tray.child(
+            row()
+                .key(format!("stash-entry-{id}"))
+                .items_center()
+                .gap(8.0)
+                .min_h(34.0)
+                .pl(4.0)
+                .pr(2.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .child(
+                            label(&stash::stash_preview(entry), 13.0, 400.0, t.text)
+                                .shrink()
+                                .truncate(),
+                        )
+                        .child(label(&meta, 11.0, 400.0, t.dim(0.45)).shrink().truncate()),
+                )
+                .child(
+                    el().key(format!("stash-restore-{id}"))
+                        .role("button")
+                        .label("Restore")
+                        .h(26.0)
+                        .items_center()
+                        .px(8.0)
+                        .radius(6.0)
+                        .hover(t.wash(0.05))
+                        .on_press(move |s: &mut State| restore_stash(s, id))
+                        .child(label("Restore", 13.0, 500.0, t.text)),
+                )
+                .child(
+                    el().key(format!("stash-delete-{id}"))
+                        .role("button")
+                        .label("Delete stashed prompt")
+                        .size(24.0, 24.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(move |s: &mut State| {
+                            s.stashes.remove(id);
+                            if s.stashes.is_empty() {
+                                s.stash_open = false;
+                            }
+                            s.rest.notice = Some("Draft discarded".to_owned());
+                        })
+                        .child(label("\u{00d7}", 14.0, 400.0, t.dim(0.62))),
+                ),
+        );
+    }
+    tray
 }
 
 /// The composer thread's turn is running (v1 `running`):
@@ -1840,6 +2086,13 @@ struct State {
     /// mirrored into the chip as typed.
     quote_editing: Option<u64>,
     quote_comment: TextEdit,
+    /// Prompt stash (v1 `composer/stash.ts`):
+    /// drafts set aside with attachments + quote
+    /// chips, restored from any composer.
+    stashes: stash::StashStore,
+    /// Stash list tray open above the pill.
+    stash_open: bool,
+    next_stash_key: u64,
     /// Live `providers.list` catalog; empty = seeded rail.
     catalog: Vec<daemon::ProviderRow>,
     /// Ask the client for a force-refresh on the next poll.
@@ -1977,6 +2230,9 @@ impl Default for State {
             next_quote_key: 1,
             quote_editing: None,
             quote_comment: TextEdit::default(),
+            stashes: stash::StashStore::default(),
+            stash_open: false,
+            next_stash_key: 1,
             catalog: Vec::new(),
             pending_catalog_refresh: false,
             send_busy: false,
@@ -5600,6 +5856,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 ),
         );
     }
+    composer_col = composer_col.child(stash_tray(s, t));
     composer_col = composer_col.child(queued_tray(s, t));
     composer_col.child(pill).child(
         row()
@@ -5685,6 +5942,28 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                         });
                     })
                     .child(label("Copy prompt link", 12.5, 400.0, t.dim(0.75)))
+            })
+            .child(if s.stashes.is_empty() || narrow {
+                el().size(0.0, 0.0).ml(-14.0)
+            } else {
+                // Stash count (v1 ComposerAdd stashCount):
+                // press toggles the stashed-prompts tray.
+                row()
+                    .key("stash-toggle")
+                    .role("button")
+                    .label(format!("Stashed prompts ({})", s.stashes.len()))
+                    .h(26.0)
+                    .items_center()
+                    .px(6.0)
+                    .radius(7.0)
+                    .hover(t.wash(0.05))
+                    .on_press(|s: &mut State| s.stash_open = !s.stash_open)
+                    .child(label(
+                        &format!("Stashed ({})", s.stashes.len()),
+                        12.5,
+                        400.0,
+                        t.dim(0.75),
+                    ))
             })
             .child(icon(&KEYBOARD, 16.0).color(t.dim(0.55)))
             .child(el().grow(1.0))
@@ -13327,6 +13606,54 @@ mod tests {
         assert!(rt.find("draft-marker").is_some(), "draft pencil paints");
         assert!(rt.find("worktree-marker").is_some(), "worktree fork paints");
         assert!(rt.find("activity-list").is_some());
+    }
+
+    #[test]
+    fn prompt_stash_carries_quote_chips_and_refuses_other_threads() {
+        let mut s = State {
+            open_thread: "thread-1".to_owned(),
+            draft: TextEdit::new("check the retry loop"),
+            ..State::default()
+        };
+        let mut chip = quote::make_terminal_quote(
+            1,
+            "thread-1".into(),
+            quote::Intent::Explain,
+            "/work".into(),
+            None,
+            None,
+            "the retry loop never backs off",
+        )
+        .expect("chip");
+        chip.comment = "check this".to_owned();
+        s.quotes.push(chip);
+        assert!(stash_current(&mut s));
+        assert_eq!(s.draft.text, "", "composer cleared");
+        assert!(s.quotes.is_empty(), "chips ride the entry, not stranded");
+        assert_eq!(s.stashes.len(), 1);
+        assert_eq!(s.stashes.list()[0].quotes[0].comment, "check this");
+        assert_eq!(s.rest.notice.as_deref(), Some("Prompt stashed"));
+        // Empty composer refuses, named.
+        assert!(!stash_current(&mut s));
+        assert_eq!(s.rest.notice.as_deref(), Some("Nothing to stash yet"));
+        // Another conversation: entry stays stashed whole.
+        s.open_thread = "thread-2".to_owned();
+        restore_stash(&mut s, 1);
+        assert_eq!(s.stashes.len(), 1, "quote keeps its prompt stashed");
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("That prompt has a quote for another conversation. Restore it there.")
+        );
+        // Back home, a draft in the way is stashed first.
+        s.open_thread = "thread-1".to_owned();
+        s.draft = TextEdit::new("in the way");
+        restore_stash(&mut s, 1);
+        assert_eq!(s.draft.text, "check the retry loop");
+        assert_eq!(s.quotes.len(), 1, "chip restored with its comment");
+        assert_eq!(s.quotes[0].comment, "check this");
+        assert_eq!(s.stashes.len(), 1, "the way draft was stashed");
+        assert_eq!(s.stashes.list()[0].text, "in the way");
+        assert_eq!(s.rest.notice.as_deref(), Some("Stashed prompt restored"));
     }
 
     #[test]

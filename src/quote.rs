@@ -166,25 +166,7 @@ impl TerminalQuote {
     /// The chip's one-line face (v1 `quotePreview`):
     /// first non-blank line, clipped at 64.
     pub fn preview(&self) -> String {
-        let line = self
-            .text
-            .lines()
-            .find(|part| !part.trim().is_empty())
-            .map_or("", str::trim);
-        if utf16_len(line) > 64 {
-            let mut units = 0;
-            let mut end = 0;
-            for (at, ch) in line.char_indices() {
-                if units + ch.len_utf16() > 63 {
-                    break;
-                }
-                units += ch.len_utf16();
-                end = at + ch.len_utf8();
-            }
-            format!("{}…", &line[..end])
-        } else {
-            line.to_owned()
-        }
+        quote_preview(&self.text, 64)
     }
 
     /// The expanded meta line (v1 QuoteChip):
@@ -236,6 +218,30 @@ impl TerminalQuote {
             parts.push(self.comment.trim().to_owned());
         }
         parts.join("\n")
+    }
+}
+
+/// A quote's one-line face (v1 `quotePreview`):
+/// first non-blank line, clipped at `width`
+/// UTF-16 units with an ellipsis.
+pub fn quote_preview(text: &str, width: usize) -> String {
+    let line = text
+        .lines()
+        .find(|part| !part.trim().is_empty())
+        .map_or("", str::trim);
+    if utf16_len(line) > width {
+        let mut units = 0;
+        let mut end = 0;
+        for (at, ch) in line.char_indices() {
+            if units + ch.len_utf16() > width - 1 {
+                break;
+            }
+            units += ch.len_utf16();
+            end = at + ch.len_utf8();
+        }
+        format!("{}…", &line[..end])
+    } else {
+        line.to_owned()
     }
 }
 
