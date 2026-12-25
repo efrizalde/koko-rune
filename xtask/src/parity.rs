@@ -241,15 +241,9 @@ pub fn side_by_side(args: &[String]) -> Result<(), Error> {
         );
     }
     let cells = [
-        labelled(
-            &load_rgb(Path::new(&args[0]))?,
-            "v1 04b022b reference - light",
-        )?,
+        labelled(&load_rgb(Path::new(&args[0]))?, "v1 reference - light")?,
         labelled(&load_rgb(Path::new(&args[2]))?, "koko-rune - light")?,
-        labelled(
-            &load_rgb(Path::new(&args[1]))?,
-            "v1 04b022b reference - dark",
-        )?,
+        labelled(&load_rgb(Path::new(&args[1]))?, "v1 reference - dark")?,
         labelled(&load_rgb(Path::new(&args[3]))?, "koko-rune - dark")?,
     ];
     let width = cells[0].width + cells[1].width;
@@ -302,6 +296,19 @@ fn write_manifest(dir: &Path, manifest: &Value) -> Result<(), Error> {
     file.write_all(serde_json::to_string_pretty(manifest)?.as_bytes())?;
     file.write_all(b"\n")?;
     Ok(())
+}
+
+/// Reference dir for a v1 rev: `reference-<short7>`, matching
+/// what the capture harness writes. Hardcoding the previous
+/// pin here broke every manifest step after the 3a8730e
+/// retarget (capture wrote reference-6b5042c/, manifest
+/// looked in reference-04b022b/).
+fn reference_dir(rev: &str) -> Result<String, Error> {
+    let short = rev.get(..7).ok_or("v1 rev too short")?;
+    if !short.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("v1 rev not hex: {rev}").into());
+    }
+    Ok(format!("reference-{short}"))
 }
 
 pub fn manifest_sidebar(args: &[String]) -> Result<(), Error> {
@@ -365,7 +372,7 @@ pub fn manifest_r2(args: &[String]) -> Result<(), Error> {
         ),
     ];
     for (surface, names, seed) in surfaces {
-        let dir = out.join(surface).join("reference-04b022b");
+        let dir = out.join(surface).join(reference_dir(&args[1])?);
         let mut files = Map::new();
         for name in &names {
             manifest_entry(&dir, name, &mut files)?;
@@ -393,7 +400,7 @@ pub fn manifest_dock(args: &[String]) -> Result<(), Error> {
     }
     let dir = PathBuf::from(&args[0])
         .join("dock")
-        .join("reference-04b022b");
+        .join(reference_dir(&args[1])?);
     let mut files = Map::new();
     let mut names = Vec::new();
     for scene in [
@@ -425,7 +432,9 @@ pub fn manifest_r4(args: &[String]) -> Result<(), Error> {
     if args.len() != 2 {
         return Err("usage: xtask manifest-r4 OUT_ROOT V1_REV".into());
     }
-    let dir = PathBuf::from(&args[0]).join("r4").join("reference-04b022b");
+    let dir = PathBuf::from(&args[0])
+        .join("r4")
+        .join(reference_dir(&args[1])?);
     let mut files = Map::new();
     let mut names = Vec::new();
     for scene in [
@@ -462,7 +471,9 @@ pub fn manifest_r5(args: &[String]) -> Result<(), Error> {
     if args.len() != 2 {
         return Err("usage: xtask manifest-r5 OUT_ROOT V1_REV".into());
     }
-    let dir = PathBuf::from(&args[0]).join("r5").join("reference-04b022b");
+    let dir = PathBuf::from(&args[0])
+        .join("r5")
+        .join(reference_dir(&args[1])?);
     let mut files = Map::new();
     let mut names = Vec::new();
     for scene in [
@@ -506,6 +517,16 @@ mod tests {
             height,
             pixels: px.repeat(usize::try_from(width * height).unwrap()),
         }
+    }
+
+    #[test]
+    fn reference_dir_from_rev() {
+        assert_eq!(
+            reference_dir("6b5042ce0c87edec6bdc500f44cbbdac98d2bc85").unwrap(),
+            "reference-6b5042c"
+        );
+        assert!(reference_dir("xyz").is_err());
+        assert!(reference_dir("not-hex!").is_err());
     }
 
     #[test]
