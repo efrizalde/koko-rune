@@ -142,3 +142,11 @@ from reviewed artifact download, then parity is
 re-measured vs f568c48 and old `reference-04b022b/`
 dirs retire in a separate commit. Until then every
 parity number stays labelled vs 04b022b refs.
+
+Addendum 2026-12-25 08:15 WIB: koko main moved again
+during this lane, f568c48 -> `7897521` (+17 commits,
+32 files: #1759 archive/office open guard, #1779
+tab-cycling rebindable, #1777 locate missing main
+folder). This lane's pin/refs target f568c48 as
+assigned; the 7897521 chase is owed next heartbeat
+and f568c48 must not be presented as latest main.
