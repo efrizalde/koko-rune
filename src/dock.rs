@@ -486,6 +486,12 @@ fn file_size_label(size: u64) -> String {
 /// binary files keep the pre-hold copy.
 fn binary_file_note(path: &str, size: u64) -> (String, String) {
     let label = file_size_label(size);
+    if opens_outside_on_open(path) {
+        return (
+            "Binary file".to_owned(),
+            "Open this file in your editor to view it.".to_owned(),
+        );
+    }
     if has_ext(path, &ARCHIVE_EXTS) {
         (
             "Archive file".to_owned(),
@@ -493,17 +499,13 @@ fn binary_file_note(path: &str, size: u64) -> (String, String) {
                 "{label}. Koko does not preview archives yet, and nothing in this file has been unpacked."
             ),
         )
-    } else if has_ext(path, &OFFICE_EXTS) {
+    } else {
+        // Held and not an archive: an office document.
         (
             "Office document".to_owned(),
             format!(
                 "{label}. Koko does not preview office documents yet, and no macros or scripts in this file have run."
             ),
-        )
-    } else {
-        (
-            "Binary file".to_owned(),
-            "Open this file in your editor to view it.".to_owned(),
         )
     }
 }
