@@ -11016,6 +11016,10 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Device-local switches (device-prefs.json) load
     // live only; seeded scenes keep the v1 defaults.
     s.settings.load_device_prefs();
+    // Appearance choice (appearance.json) loads live only
+    // and resolves the launch mode; seeded scenes keep
+    // their seeded mode (v1 settings/appearance.ts).
+    s.mode = s.settings.load_appearance();
     // Dismissed suggested schedules load live only;
     // seeded scenes offer all three templates.
     s.settings.load_suggestions();

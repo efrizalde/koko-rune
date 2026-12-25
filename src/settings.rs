@@ -2712,6 +2712,11 @@ pub struct Settings {
     /// seeded scenes/tests, where device-local switches
     /// record locally and write nothing.
     pub device_prefs_path: Option<std::path::PathBuf>,
+    /// Appearance file (`appearance.json`, v1
+    /// settings/appearance.ts v3 shape), set by
+    /// `load_appearance` live only; `None` in seeded
+    /// scenes/tests, where theme picks write nothing.
+    pub appearance_path: Option<std::path::PathBuf>,
     /// Last daemon `settings.get`/`settings.update` document;
     /// `None` in seeded scenes (patches record locally only).
     pub doc: Option<serde_json::Value>,
@@ -2752,7 +2757,7 @@ impl Default for Settings {
             tell_agents_about_koko: true,
             ask_before_close: true,
             wrap_lines: true,
-            theme: 0,
+            theme: 2, // System, v1 default
             theme_studio: crate::theme::ThemeState::default(),
             backgrounds: crate::background::BackgroundState::default(),
             background_image_path: TextEdit::default(),
@@ -2848,6 +2853,7 @@ impl Default for Settings {
             account_sel: 0,
             update_track_dev: false,
             device_prefs_path: None,
+            appearance_path: None,
             doc: None,
             base_doc: None,
             outbox: Vec::new(),
@@ -2877,7 +2883,7 @@ impl Settings {
         TABS[self.tab.min(TABS.len() - 1)].label
     }
 
-    fn patch(&mut self, key: &str, value: &str) {
+    pub(crate) fn patch(&mut self, key: &str, value: &str) {
         self.patches.push(format!("{key}={value}"));
         if let Some(doc) = &mut self.doc {
             // Local/device rows have no daemon field:
@@ -2892,6 +2898,16 @@ impl Settings {
         // Device-local switches (v1 app.json / shell
         // persist, never daemon settings) write through
         // to `device-prefs.json` once loaded live.
+        // Appearance (v1 setAppearance): theme choice
+        // persists in the appearance file, never the
+        // daemon doc; seeded scenes write nothing.
+        if key == "appearance"
+            && matches!(value, "light" | "dark" | "system")
+            && let Some(path) = self.appearance_path.clone()
+            && let Err(reason) = save_appearance(&path, value)
+        {
+            eprintln!("appearance not saved: {reason}");
+        }
         if let Some((pref_key, pref_value)) = device_pref(key, value)
             && let Some(path) = self.device_prefs_path.clone()
             && let Err(reason) = save_device_pref(&path, pref_key, pref_value)
@@ -2962,6 +2978,33 @@ impl Settings {
             }
         }
         self.device_prefs_path = Some(path);
+    }
+
+    /// Loads the appearance choice from `appearance.json`
+    /// beside `device-prefs.json` (live only) and returns
+    /// the resolved mode: v1 `migrate` keeps only
+    /// light/dark, anything else (missing/corrupt file
+    /// included) is system, and system resolves through
+    /// the launch-variant probe (v1 platform/
+    /// launchVariant.ts). The live macOS poll that follows
+    /// later OS switches is still owed.
+    pub fn load_appearance(&mut self) -> Mode {
+        let path = crate::bundle::data_dir()
+            .parent()
+            .map(|root| root.join("appearance.json"));
+        match path {
+            Some(path) => self.load_appearance_from(path),
+            None => Mode::Light,
+        }
+    }
+
+    fn load_appearance_from(&mut self, path: std::path::PathBuf) -> Mode {
+        let doc = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        self.theme = appearance_theme(doc.as_ref());
+        self.appearance_path = Some(path);
+        resolved_mode(self.theme, launch_mode())
     }
 
     /// Adopts a daemon settings document: known fields land
@@ -4763,6 +4806,98 @@ impl Settings {
 /// `koko.files.wrap`). These never enter daemon settings;
 /// `patch` writes them to `device-prefs.json` instead.
 /// `None` = not a device-local switch.
+/// v1 settings/appearance.ts `migrate`: only an explicit
+/// light/dark survives; missing, corrupt, or unknown reads
+/// as system (2), the fresh-install default.
+fn appearance_theme(doc: Option<&serde_json::Value>) -> usize {
+    match doc
+        .and_then(|d| d.get("theme"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("light") => 0,
+        Some("dark") => 1,
+        _ => 2,
+    }
+}
+
+/// v1 `resolvedAppearance`: light/dark as picked, system
+/// through the launch variant.
+pub(crate) fn appearance_mode(theme: usize) -> Mode {
+    resolved_mode(theme, launch_mode())
+}
+
+fn resolved_mode(theme: usize, launch: Mode) -> Mode {
+    if theme == 1 || (theme == 2 && launch == Mode::Dark) {
+        Mode::Dark
+    } else {
+        Mode::Light
+    }
+}
+
+/// v1 platform/launchVariant.ts: `KOKO_APPEARANCE` forces;
+/// macOS reads AppleInterfaceStyle, other Unix reads the
+/// GNOME color-scheme, everything else (Windows included,
+/// where v1's gsettings spawn simply fails) launches
+/// light. The live macOS poll is still owed.
+fn launch_mode() -> Mode {
+    match std::env::var("KOKO_APPEARANCE").as_deref() {
+        Ok("dark") => return Mode::Dark,
+        Ok("light") => return Mode::Light,
+        _ => {}
+    }
+    if launch_dark() {
+        Mode::Dark
+    } else {
+        Mode::Light
+    }
+}
+
+fn launch_dark() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "Dark")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("'prefer-dark'"))
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Writes the theme choice into the appearance file,
+/// preserving siblings (v1 spreads the stored prefs, so a
+/// `window` material section survives a theme pick) and
+/// stamping the v3 schema; temp file + rename like
+/// `save_device_pref`.
+fn save_appearance(path: &std::path::Path, theme: &str) -> Result<(), String> {
+    let mut doc = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("version".to_owned(), serde_json::json!(3));
+        obj.insert(
+            "theme".to_owned(),
+            serde_json::Value::String(theme.to_owned()),
+        );
+    }
+    let root = path.parent().ok_or("no app data directory")?;
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
 fn device_pref(key: &str, value: &str) -> Option<(&'static str, serde_json::Value)> {
     let boolean = serde_json::Value::Bool(value == "true");
     Some(match key {
@@ -6936,7 +7071,7 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
             .grow(1.0)
             .on_press(move |s: &mut State| {
                 s.settings.theme = i;
-                s.mode = if i == 1 { Mode::Dark } else { Mode::Light };
+                s.mode = appearance_mode(i);
                 s.settings
                     .patch("appearance", ["light", "dark", "system"][i]);
             })
@@ -16075,6 +16210,69 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["badge.enabled"], serde_json::json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appearance_choice_persists_like_v1() {
+        // v1 appearance.ts migrate: only light/dark
+        // survive; missing/corrupt/unknown is system,
+        // the fresh-install default.
+        assert_eq!(appearance_theme(None), 2);
+        assert_eq!(
+            appearance_theme(Some(&serde_json::json!({"theme": "sepia"}))),
+            2
+        );
+        assert_eq!(
+            appearance_theme(Some(&serde_json::json!({"theme": "dark"}))),
+            1
+        );
+        assert_eq!(Settings::default().theme, 2);
+        // resolvedAppearance: system rides the launch
+        // variant, explicit picks ignore it.
+        assert_eq!(resolved_mode(2, Mode::Dark), Mode::Dark);
+        assert_eq!(resolved_mode(2, Mode::Light), Mode::Light);
+        assert_eq!(resolved_mode(0, Mode::Dark), Mode::Light);
+        assert_eq!(resolved_mode(1, Mode::Light), Mode::Dark);
+
+        let dir = std::env::temp_dir().join(format!("koko-rune-appearance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("appearance.json");
+        // A window-material sibling survives a theme pick
+        // (v1 spreads the stored prefs) and the file is
+        // stamped v3.
+        std::fs::write(
+            &path,
+            serde_json::json!({"version": 3, "theme": "light", "window": {"dark": {"material": "solid"}}})
+                .to_string(),
+        )
+        .unwrap();
+        let mut st = Settings::default();
+        assert_eq!(st.load_appearance_from(path.clone()), Mode::Light);
+        assert_eq!(st.theme, 0);
+        st.patch("appearance", "dark");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], serde_json::json!(3));
+        assert_eq!(saved["theme"], serde_json::json!("dark"));
+        assert_eq!(
+            saved["window"]["dark"]["material"],
+            serde_json::json!("solid")
+        );
+        // Relaunch reads the pick back; a bogus value
+        // writes nothing.
+        let mut st = Settings::default();
+        assert_eq!(st.load_appearance_from(path.clone()), Mode::Dark);
+        assert_eq!(st.theme, 1);
+        st.patch("appearance", "sepia");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["theme"], serde_json::json!("dark"));
+        // Seeded (no path): picks record, write nothing.
+        let mut seeded = Settings::default();
+        seeded.patch("appearance", "dark");
+        assert_eq!(seeded.patches, vec!["appearance=dark".to_owned()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

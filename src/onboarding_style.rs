@@ -294,11 +294,9 @@ pub(crate) fn style_scene(s: &State, t: Tokens) -> El {
                     t,
                     |s: &mut State, i: usize| {
                         s.settings.theme = i;
-                        s.mode = if i == 1 {
-                            crate::Mode::Dark
-                        } else {
-                            crate::Mode::Light
-                        };
+                        s.settings
+                            .patch("appearance", ["light", "dark", "system"][i.min(2)]);
+                        s.mode = crate::settings::appearance_mode(i);
                     },
                 )),
         )

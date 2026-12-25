@@ -4655,6 +4655,8 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
                 crate::Mode::Light
             };
             s.settings.theme = usize::from(dark);
+            s.settings
+                .patch("appearance", if dark { "dark" } else { "light" });
         }
         PaletteAction::SelectTheme(id) => {
             // v1 `selectTheme(def.variant, def.id)`: applies
