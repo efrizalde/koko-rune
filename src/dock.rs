@@ -557,10 +557,12 @@ pub struct Dock {
     /// Where the queue persists; set by the live load, so a
     /// dock that never loaded (tests, seeded) never writes.
     comments_path: Option<std::path::PathBuf>,
-    /// Comment editor open under one changed file.
-    comment_draft: Option<CommentDraftState>,
+    /// Comment editor open under one changed file. Boxed:
+    /// Dock rides inside State on the stack and the editor's
+    /// three TextEdits tipped a frame test over it.
+    comment_draft: Option<Box<CommentDraftState>>,
     /// Card being edited: (comment id, text).
-    comment_editing: Option<(String, TextEdit)>,
+    comment_editing: Option<Box<(String, TextEdit)>>,
     /// Loaded comment patches by path for the current
     /// (thread, source): the editor quotes from these and a
     /// refreshed patch revalidates the file's queue.
@@ -2908,14 +2910,14 @@ impl Dock {
             self.notice = Some("No diff lines in that file to comment on.".to_owned());
             return;
         };
-        self.comment_draft = Some(CommentDraftState {
+        self.comment_draft = Some(Box::new(CommentDraftState {
             path: path.to_owned(),
             side,
             source: source.comment_key(),
             start: TextEdit::new(line.to_string()),
             end: TextEdit::new(line.to_string()),
             text: TextEdit::default(),
-        });
+        }));
     }
 
     /// Comment button under a changed file: quote from the
@@ -5631,11 +5633,11 @@ fn comment_card(dock: &Dock, comment: &DiffComment, t: Tokens) -> El {
                         .dock
                         .comment_editing
                         .as_ref()
-                        .is_some_and(|(id, _)| id == &edit_id)
+                        .is_some_and(|editing| editing.0 == edit_id)
                     {
                         None
                     } else {
-                        Some((edit_id.clone(), TextEdit::new(&edit_text)))
+                        Some(Box::new((edit_id.clone(), TextEdit::new(&edit_text))))
                     };
                 },
             ))
@@ -5650,7 +5652,7 @@ fn comment_card(dock: &Dock, comment: &DiffComment, t: Tokens) -> El {
                     if s.dock
                         .comment_editing
                         .as_ref()
-                        .is_some_and(|(id, _)| id == &remove_id)
+                        .is_some_and(|editing| editing.0 == remove_id)
                     {
                         s.dock.comment_editing = None;
                     }
@@ -5669,9 +5671,10 @@ fn comment_card(dock: &Dock, comment: &DiffComment, t: Tokens) -> El {
             t.dim(0.45),
         ));
     }
-    if let Some((id, edit)) = &dock.comment_editing
-        && id == &comment.id
+    if let Some(editing) = &dock.comment_editing
+        && editing.0 == comment.id
     {
+        let edit = &editing.1;
         let save_id = comment.id.clone();
         card = card
             .child(
@@ -5683,7 +5686,7 @@ fn comment_card(dock: &Dock, comment: &DiffComment, t: Tokens) -> El {
                         &mut s
                             .dock
                             .comment_editing
-                            .get_or_insert_with(|| (String::new(), TextEdit::default()))
+                            .get_or_insert_with(|| Box::new((String::new(), TextEdit::default())))
                             .1
                     })
                     .w_full(),
@@ -5709,10 +5712,10 @@ fn comment_card(dock: &Dock, comment: &DiffComment, t: Tokens) -> El {
                             ButtonKind::Primary
                         },
                         move |s: &mut State| {
-                            let Some((_, edit)) = s.dock.comment_editing.take() else {
+                            let Some(editing) = s.dock.comment_editing.take() else {
                                 return;
                             };
-                            let text = edit.text.trim().to_owned();
+                            let text = editing.1.text.trim().to_owned();
                             if text.is_empty() {
                                 return;
                             }
