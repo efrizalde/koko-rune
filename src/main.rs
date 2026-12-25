@@ -923,6 +923,20 @@ fn composer_empty(s: &State) -> bool {
     s.draft.text.trim().is_empty() && s.attachments.is_empty() && current_quotes(s).is_empty()
 }
 
+/// Save the stash after a change and name the
+/// outcome (v1 `publish` persists on add/remove).
+/// Seeded scenes and tests hold no client and
+/// write nothing; a failed write is named, never
+/// pretended stuck.
+fn persist_stashes(s: &mut State, ok: &str) {
+    s.rest.notice = Some(ok.to_owned());
+    if s.client.is_some()
+        && let Err(reason) = s.stashes.save()
+    {
+        s.rest.notice = Some(format!("{ok}, but the stash could not be saved: {reason}"));
+    }
+}
+
 /// Stash the current draft and clear the composer
 /// (v1 `stashCurrent`, ⌘⇧S): text, attachments and
 /// quote chips ride the entry; leaving chips behind
@@ -990,13 +1004,14 @@ pub(crate) fn stash_current(s: &mut State) -> bool {
         return false;
     }
     s.next_stash_key += 1;
+    s.stash_deleted = None;
     s.draft = TextEdit::default();
     s.attachments.clear();
     s.quotes.retain(|quote| quote.thread_id != thread_id);
     if s.quote_editing.is_some() {
         s.quote_editing = None;
     }
-    s.rest.notice = Some("Prompt stashed".to_owned());
+    persist_stashes(s, "Prompt stashed");
     true
 }
 
@@ -1046,7 +1061,8 @@ fn restore_stash(s: &mut State, id: u64) {
         })
         .collect();
     s.quotes.extend(entry.quotes);
-    s.rest.notice = Some("Stashed prompt restored".to_owned());
+    s.stash_deleted = None;
+    persist_stashes(s, "Stashed prompt restored");
 }
 
 /// Stashed-prompts tray above the pill (v1
@@ -1054,7 +1070,7 @@ fn restore_stash(s: &mut State, id: u64) {
 /// Restore + delete per entry. Hidden while closed
 /// or empty, like v1's PanelPresence gate.
 fn stash_tray(s: &State, t: Tokens) -> El {
-    if !s.stash_open || s.stashes.is_empty() {
+    if !s.stash_open || (s.stashes.is_empty() && s.stash_deleted.is_none()) {
         return el().size(0.0, 0.0);
     }
     let mut tray = col()
@@ -1089,10 +1105,69 @@ fn stash_tray(s: &State, t: Tokens) -> El {
                         .radius(6.0)
                         .center()
                         .hover(t.wash(0.06))
-                        .on_press(|s: &mut State| s.stash_open = false)
+                        .on_press(|s: &mut State| {
+                            s.stash_open = false;
+                            s.stash_deleted = None;
+                        })
                         .child(label("\u{00d7}", 14.0, 400.0, t.dim(0.62))),
                 ),
         );
+    if s.stash_deleted.is_some() {
+        tray = tray.child(
+            row()
+                .key("stash-deleted")
+                .items_center()
+                .gap(8.0)
+                .min_h(34.0)
+                .pl(4.0)
+                .pr(2.0)
+                .child(
+                    label("Draft discarded", 13.0, 400.0, t.dim(0.62))
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    el().key("stash-undo-delete")
+                        .role("button")
+                        .label("Undo")
+                        .h(26.0)
+                        .items_center()
+                        .px(8.0)
+                        .radius(6.0)
+                        .hover(t.wash(0.05))
+                        .on_press(|s: &mut State| {
+                            if s.stashes.len() >= stash::STASH_LIMIT {
+                                s.rest.notice = Some(
+                                    "The stash is full (100 prompts). Restore or delete one first."
+                                        .to_owned(),
+                                );
+                            } else if let Some((at, gone)) = s.stash_deleted.take()
+                                && s.stashes.insert_at(at, gone)
+                            {
+                                persist_stashes(s, "Draft restored to the stash");
+                            }
+                        })
+                        .child(label("Undo", 13.0, 500.0, t.text)),
+                )
+                .child(
+                    el().key("stash-deleted-dismiss")
+                        .role("button")
+                        .label("Dismiss")
+                        .size(24.0, 24.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| {
+                            s.stash_deleted = None;
+                            if s.stashes.is_empty() {
+                                s.stash_open = false;
+                            }
+                        })
+                        .child(label("\u{00d7}", 14.0, 400.0, t.dim(0.62))),
+                ),
+        );
+    }
     for entry in s.stashes.list() {
         let id = entry.id;
         let meta = if entry.attachments.is_empty() {
@@ -1149,11 +1224,12 @@ fn stash_tray(s: &State, t: Tokens) -> El {
                         .center()
                         .hover(t.wash(0.06))
                         .on_press(move |s: &mut State| {
-                            s.stashes.remove(id);
-                            if s.stashes.is_empty() {
-                                s.stash_open = false;
+                            if let Some(at) = s.stashes.position(id)
+                                && let Some(gone) = s.stashes.remove(id)
+                            {
+                                s.stash_deleted = Some((at, gone));
                             }
-                            s.rest.notice = Some("Draft discarded".to_owned());
+                            persist_stashes(s, "Draft discarded");
                         })
                         .child(label("\u{00d7}", 14.0, 400.0, t.dim(0.62))),
                 ),
@@ -2115,6 +2191,10 @@ struct State {
     /// drafts set aside with attachments + quote
     /// chips, restored from any composer.
     stashes: stash::StashStore,
+    /// Last deleted stash entry + its place, for
+    /// the tray's Undo row (v1 `undoToast`);
+    /// closing the tray dismisses it.
+    stash_deleted: Option<(usize, stash::StashEntry)>,
     /// Stash list tray open above the pill.
     stash_open: bool,
     next_stash_key: u64,
@@ -2256,6 +2336,7 @@ impl Default for State {
             quote_editing: None,
             quote_comment: TextEdit::default(),
             stashes: stash::StashStore::default(),
+            stash_deleted: None,
             stash_open: false,
             next_stash_key: 1,
             catalog: Vec::new(),
@@ -10952,6 +11033,12 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // Agent toasts: nothing predating this window announces.
     s.toasts.started_unix = daemon::now_unix();
     s.settings.load_question_drafts();
+    // Prompt stash (composer-stashes.json) loads
+    // live only; seeded scenes keep an empty stash.
+    // Ids continue past the loaded entries/chips.
+    s.stashes = stash::StashStore::load();
+    s.next_stash_key = s.stashes.next_key();
+    s.next_quote_key = s.next_quote_key.max(s.stashes.max_quote_key() + 1);
     s.features.follow.load();
     s.client = Some(daemon::start(waker));
 }

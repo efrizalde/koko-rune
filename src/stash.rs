@@ -8,12 +8,19 @@
 //! one. Quote chips ride the entry, comments
 //! included, in draft order; a quote tied to
 //! another conversation keeps its prompt in the
-//! stash until restored there. The store is
-//! in-memory for now; v1 persists it under
-//! `koko.composer.stashes` (leftover, named in
-//! docs/composer-r31.md).
+//! stash until restored there. Persisted like
+//! v1's `koko.composer.stashes` preference, in
+//! own-KokoRune `composer-stashes.json` beside
+//! the other device-local prefs (never v1's
+//! `~/.koko`); seeded scenes never read or write
+//! it. A corrupt file loads as an empty stash
+//! and is only replaced on the next real change
+//! (v1 persist moves it aside instead; named in
+//! docs/composer-r32.md).
 
-use crate::quote::{TerminalQuote, quote_preview};
+use serde_json::{Value, json};
+
+use crate::quote::{Intent, TerminalQuote, quote_preview};
 
 /// Entries the stash holds (v1 `STASH_LIMIT`).
 pub const STASH_LIMIT: usize = 100;
@@ -111,6 +118,200 @@ impl StashStore {
     pub fn get(&self, id: u64) -> Option<&StashEntry> {
         self.entries.iter().find(|entry| entry.id == id)
     }
+
+    /// Where an entry sits (oldest-first), so a
+    /// delete Undo puts it back in place.
+    pub fn position(&self, id: u64) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.id == id)
+    }
+
+    /// Put an entry back at its old place (delete
+    /// Undo, v1 `undoToast`); false when full.
+    pub fn insert_at(&mut self, at: usize, entry: StashEntry) -> bool {
+        if self.entries.len() >= STASH_LIMIT {
+            return false;
+        }
+        self.entries.insert(at.min(self.entries.len()), entry);
+        true
+    }
+
+    /// Next free entry id after a load, so a
+    /// restored stash never reissues an id.
+    pub fn next_key(&self) -> u64 {
+        self.entries
+            .iter()
+            .map(|entry| entry.id)
+            .max()
+            .map_or(1, |id| id.saturating_add(1).max(1))
+    }
+
+    /// Highest quote-chip id held, so chips
+    /// restored after a restart never collide
+    /// with freshly staged ones.
+    pub fn max_quote_key(&self) -> u64 {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.quotes.iter().map(|quote| quote.id))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The persisted document: entries oldest-first
+    /// (v1 `savePreference('koko.composer.stashes')`).
+    pub fn to_json(&self) -> Value {
+        Value::Array(self.entries.iter().map(entry_json).collect())
+    }
+
+    /// Entries from a persisted document. Malformed
+    /// rows are skipped, absent `quotes` (entries
+    /// stashed before chips rode along, v1) reads
+    /// as none, and an over-long file keeps its
+    /// newest hundred, the store's own bound.
+    pub fn parse(value: &Value) -> Self {
+        let mut entries: Vec<StashEntry> = value
+            .as_array()
+            .map(|rows| rows.iter().filter_map(parse_entry).collect())
+            .unwrap_or_default();
+        if entries.len() > STASH_LIMIT {
+            entries.drain(..entries.len() - STASH_LIMIT);
+        }
+        Self { entries }
+    }
+
+    /// Load from own-KokoRune
+    /// `composer-stashes.json`; missing or
+    /// unreadable is an empty stash, never an
+    /// error surface (v1 persist load).
+    pub fn load() -> Self {
+        Self::load_from(&stash_path())
+    }
+
+    fn load_from(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .map_or_else(Self::default, |value| Self::parse(&value))
+    }
+
+    /// Persist every change (v1 `publish` saves on
+    /// add/remove); temp file + rename so a crash
+    /// mid-write keeps the old file. Failure is
+    /// returned so the caller can name it instead
+    /// of pretending the stash stuck.
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&stash_path())
+    }
+
+    fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
+        let root = path.parent().ok_or("no app data directory")?;
+        std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, self.to_json().to_string()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+}
+
+/// Own-KokoRune stash file, beside the other
+/// device-local prefs; never v1's `~/.koko`.
+fn stash_path() -> std::path::PathBuf {
+    crate::bundle::app_root().join("composer-stashes.json")
+}
+
+fn entry_json(entry: &StashEntry) -> Value {
+    json!({
+        "id": entry.id,
+        "at": entry.at,
+        "text": entry.text,
+        "attachments": entry.attachments.iter().map(|a| json!({
+            "name": a.name,
+            "image": a.image,
+            "asset_id": a.asset_id,
+            "media_type": a.media_type,
+            "size": a.size,
+        })).collect::<Vec<_>>(),
+        "quotes": entry.quotes.iter().map(quote_json).collect::<Vec<_>>(),
+        "thread_id": entry.thread_id,
+    })
+}
+
+fn quote_json(quote: &TerminalQuote) -> Value {
+    json!({
+        "id": quote.id,
+        "thread_id": quote.thread_id,
+        "text": quote.text,
+        "truncated": quote.truncated,
+        "comment": quote.comment,
+        "intent": match quote.intent {
+            Intent::Explain => "explain",
+            Intent::Fix => "fix",
+        },
+        "cwd": quote.cwd,
+        "command": quote.command,
+        "exit_code": quote.exit_code,
+        "omitted": quote.omitted,
+    })
+}
+
+fn text_of<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+    row.get(key).and_then(Value::as_str)
+}
+
+fn parse_entry(row: &Value) -> Option<StashEntry> {
+    Some(StashEntry {
+        id: row.get("id")?.as_u64()?,
+        at: text_of(row, "at")?.to_owned(),
+        text: text_of(row, "text")?.to_owned(),
+        attachments: row
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter_map(parse_attachment).collect())
+            .unwrap_or_default(),
+        quotes: row
+            .get("quotes")
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter_map(parse_quote).collect())
+            .unwrap_or_default(),
+        thread_id: text_of(row, "thread_id").map(str::to_owned),
+    })
+}
+
+fn parse_attachment(row: &Value) -> Option<StashedAttachment> {
+    Some(StashedAttachment {
+        name: text_of(row, "name")?.to_owned(),
+        image: row.get("image").and_then(Value::as_bool).unwrap_or(false),
+        asset_id: text_of(row, "asset_id").unwrap_or_default().to_owned(),
+        media_type: text_of(row, "media_type").unwrap_or_default().to_owned(),
+        size: row.get("size").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
+fn parse_quote(row: &Value) -> Option<TerminalQuote> {
+    Some(TerminalQuote {
+        id: row.get("id")?.as_u64()?,
+        thread_id: text_of(row, "thread_id")?.to_owned(),
+        text: text_of(row, "text")?.to_owned(),
+        truncated: row
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        comment: text_of(row, "comment").unwrap_or_default().to_owned(),
+        intent: match text_of(row, "intent") {
+            Some("fix") => Intent::Fix,
+            _ => Intent::Explain,
+        },
+        cwd: text_of(row, "cwd").unwrap_or_default().to_owned(),
+        command: text_of(row, "command").map(str::to_owned),
+        exit_code: row
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|code| i32::try_from(code).ok()),
+        omitted: row
+            .get("omitted")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0),
+        expanded: false,
+    })
 }
 
 /// One line for the stash list: the prompt's
@@ -239,5 +440,66 @@ mod tests {
         // The chip is tied to its conversation.
         assert!(listed.fits_thread("thread-1"));
         assert!(!listed.fits_thread("thread-2"));
+    }
+
+    #[test]
+    fn entries_survive_a_save_and_load_round_trip() {
+        let mut held = entry(7, "fix it");
+        held.thread_id = Some("thread-1".to_owned());
+        held.attachments.push(StashedAttachment {
+            name: "log.txt".to_owned(),
+            image: false,
+            asset_id: "asset-1".to_owned(),
+            media_type: "text/plain".to_owned(),
+            size: 42,
+        });
+        held.quotes.push(quote("thread-1", "check this"));
+        let mut stashes = StashStore::default();
+        assert!(stashes.add(entry(3, "older")));
+        assert!(stashes.add(held));
+        let dir = std::env::temp_dir().join(format!("koko-rune-stash-{}", std::process::id()));
+        let path = dir.join("composer-stashes.json");
+        stashes.save_to(&path).expect("save");
+        let loaded = StashStore::load_from(&path);
+        assert_eq!(loaded.to_json(), stashes.to_json());
+        assert_eq!(loaded.next_key(), 8, "ids never reissued");
+        assert_eq!(loaded.max_quote_key(), 1);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn a_corrupt_or_legacy_file_loads_what_it_can() {
+        // Not an array at all: empty, never an error.
+        assert!(StashStore::parse(&json!({"nope": true})).is_empty());
+        // Absent quotes (pre-chip entries) and a
+        // malformed row: the good entry still loads.
+        let loaded = StashStore::parse(&json!([
+            {"id": 1, "at": "2026-01-01T00:00:00Z", "text": "old"},
+            {"id": "x", "text": "broken"},
+            {"id": 2, "at": "2026-01-01T00:00:00Z", "text": "new", "quotes": []},
+        ]));
+        let ids: Vec<u64> = loaded.list().iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, [2, 1]);
+        assert!(loaded.get(1).expect("kept").quotes.is_empty());
+        // Over the bound: newest hundred kept.
+        let rows: Vec<Value> = (0..=STASH_LIMIT as u64)
+            .map(|id| json!({"id": id, "at": "t", "text": "p"}))
+            .collect();
+        let loaded = StashStore::parse(&Value::Array(rows));
+        assert_eq!(loaded.len(), STASH_LIMIT);
+        assert!(loaded.get(0).is_none(), "oldest past the bound goes");
+    }
+
+    #[test]
+    fn delete_undo_puts_the_entry_back_in_place() {
+        let mut stashes = StashStore::default();
+        for id in 1..=3 {
+            assert!(stashes.add(entry(id, "prompt")));
+        }
+        let at = stashes.position(2).expect("held");
+        let gone = stashes.remove(2).expect("removed");
+        assert!(stashes.insert_at(at, gone));
+        let ids: Vec<u64> = stashes.list().iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, [3, 2, 1]);
     }
 }
