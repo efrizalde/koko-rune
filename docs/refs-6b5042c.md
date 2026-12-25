@@ -28,3 +28,14 @@ artifacts under
 eye-check (Pals nav/sidebar changes expected),
 re-measure Δ8 vs CI snaps, and record run ids + mean
 here before any number is quoted vs 6b5042c.
+
+First capture round, push 271dd38, 2026-12-26:
+refs-sidebar 51849331616 success, refs-r2
+51849331426 success, refs-r4 51849331394 success,
+refs-r5 51849331395 failure (dark scene:
+`transcript-tail never appeared` in capture-r5 —
+harness scene drift at v0.5.0, artifact still
+uploaded; fix owed in refs lane), refs-dock
+51849331467 + CI 51849331455 in progress at record
+time. Frames not yet filed/re-measured; parity vs
+3a8730e refs remains stale-pin.
