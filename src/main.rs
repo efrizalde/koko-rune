@@ -42,6 +42,7 @@ mod background;
 mod bundle;
 mod copy_file;
 mod daemon;
+mod diff_comments;
 mod dock;
 mod dock_rpc;
 mod edit_menu;

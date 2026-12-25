@@ -24,6 +24,7 @@ use rune::{
     text_input,
 };
 
+use crate::diff_comments::{self, DiffComment, LineKind, Side};
 use crate::dock_rpc::{
     ArtifactRow, ChangeRow, ChangesData, CommitRow, DiffSource, DockData, DockFetch, EntryRow,
     FIND_FILE_CAP, FileData, FileVerb, FindMatch, GitAction, GitFileStatus, GitRow, LinksData,
@@ -507,6 +508,32 @@ pub struct QuickNote {
     error: Option<String>,
 }
 
+/// A diff line comment being written (v1 `CommentDraft` +
+/// editor text): where it anchors, before its text exists.
+/// The range fields are the keyboard path to a range.
+struct CommentDraftState {
+    path: String,
+    side: Side,
+    /// Source key the anchor revalidates against.
+    source: String,
+    start: TextEdit,
+    end: TextEdit,
+    text: TextEdit,
+}
+
+impl Default for CommentDraftState {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            side: Side::New,
+            source: String::new(),
+            start: TextEdit::default(),
+            end: TextEdit::default(),
+            text: TextEdit::default(),
+        }
+    }
+}
+
 pub struct Dock {
     pub open: bool,
     tabs: Vec<Tab>,
@@ -522,6 +549,33 @@ pub struct Dock {
     /// narrows the visible list only, never stage/discard/
     /// commit/copy-patch (those act on the full tree).
     changes_filter: TextEdit,
+    /// Queued diff line comments by thread (v1 #105 queue,
+    /// client-local, persisted in `diff-comments.json`).
+    comment_queue: diff_comments::Queue,
+    /// Saved queue read from disk (live only, once).
+    comments_loaded: bool,
+    /// Where the queue persists; set by the live load, so a
+    /// dock that never loaded (tests, seeded) never writes.
+    comments_path: Option<std::path::PathBuf>,
+    /// Comment editor open under one changed file.
+    comment_draft: Option<CommentDraftState>,
+    /// Card being edited: (comment id, text).
+    comment_editing: Option<(String, TextEdit)>,
+    /// Loaded comment patches by path for the current
+    /// (thread, source): the editor quotes from these and a
+    /// refreshed patch revalidates the file's queue.
+    comment_patches: Vec<(String, String)>,
+    comment_patch_key: Option<(String, DiffSource)>,
+    /// File whose patch load will open the editor (v1
+    /// Comment button / line click start).
+    comment_pending_start: Option<String>,
+    /// Paths already rechecked against the cumulative thread
+    /// patch since the last changes refresh (v1 bar recheck:
+    /// turn/commit comments go stale when a later turn
+    /// changed their quoted added lines).
+    comment_rechecked: Vec<String>,
+    /// Comment id counter (with a time stamp, v1 randomUUID).
+    comment_seq: u64,
     /// Find in diff query (v1 `findQuery`, DiffPane mode
     /// `all`; here the Changes pane is the diff view, so the
     /// field sits under Filter files, live only — the seeded
@@ -693,6 +747,16 @@ impl Default for Dock {
             tree_selected: String::new(),
             file_search: TextEdit::default(),
             changes_filter: TextEdit::default(),
+            comment_queue: diff_comments::Queue::default(),
+            comments_loaded: false,
+            comments_path: None,
+            comment_draft: None,
+            comment_editing: None,
+            comment_patches: Vec::new(),
+            comment_patch_key: None,
+            comment_pending_start: None,
+            comment_rechecked: Vec::new(),
+            comment_seq: 0,
             find_query: TextEdit::default(),
             find_patches: Vec::new(),
             find_failed: Vec::new(),
@@ -1226,6 +1290,7 @@ impl Dock {
         if self.seeded {
             return false;
         }
+        self.load_comments();
         let mut changed = false;
         if thread_id != self.thread_id || project_id != self.project_id {
             self.reset_live();
@@ -1304,6 +1369,14 @@ impl Dock {
         self.note_error = None;
         self.seen_note.clear();
         self.busy = None;
+        // The queue itself is app-level by thread and stands;
+        // the old thread's editor/patches/recheck marks go.
+        self.comment_draft = None;
+        self.comment_editing = None;
+        self.comment_patches.clear();
+        self.comment_patch_key = None;
+        self.comment_pending_start = None;
+        self.comment_rechecked.clear();
         self.clear_find();
         self.clear_selection();
         self.confirming_discard = None;
@@ -1603,6 +1676,16 @@ impl Dock {
             // find patches describe the old one (v1 clears on
             // generation and on every source pick).
             self.clear_find();
+            // Comment patches describe the old diff too; the
+            // editor (if open) reloads its file's patch, which
+            // also revalidates that file's queue (v1 FileDiff
+            // effect on a refreshed patch).
+            self.comment_patches.clear();
+            self.comment_patch_key = None;
+            if let Some(draft) = &self.comment_draft {
+                let path = draft.path.clone();
+                self.queue_comment_patch(&path);
+            }
         }
         if self.thread_id.is_empty() {
             return;
@@ -1981,6 +2064,11 @@ impl Dock {
                 if !rediffing {
                     self.queue_find();
                 }
+                // A refreshed diff may carry a later turn that
+                // changed a turn/commit comment's lines: the
+                // bar recheck runs again (v1 turn_completed).
+                self.comment_rechecked.clear();
+                self.queue_comment_rechecks();
             }
             (DockFetch::Changes { thread_id, source }, Err(reason))
                 if self.changes_key.as_ref() == Some(&(thread_id.clone(), source.clone())) =>
@@ -2023,6 +2111,32 @@ impl Dock {
                     self.find_failed.push(path.clone());
                 }
                 self.queue_find();
+            }
+            (
+                DockFetch::CommentPatch {
+                    thread_id,
+                    source,
+                    path,
+                },
+                Ok(DockData::CommentPatch { patch, truncated }),
+            ) if *thread_id == self.thread_id => {
+                self.apply_comment_patch(source, path, &patch, truncated);
+            }
+            (
+                DockFetch::CommentPatch {
+                    thread_id, path, ..
+                },
+                Err(reason),
+            ) if *thread_id == self.thread_id => {
+                // A failed recheck leaves the queue as it is
+                // (v1 bar catch); a failed editor start names
+                // itself instead of opening on nothing.
+                if self.comment_pending_start.as_deref() == Some(path.as_str()) {
+                    self.comment_pending_start = None;
+                    self.notice = Some(format!(
+                        "Couldn't load that diff to comment on it. {reason}"
+                    ));
+                }
             }
             (
                 DockFetch::History {
@@ -2648,6 +2762,271 @@ impl Dock {
             verb,
             paths,
         });
+    }
+
+    // --- Diff line comments (v1 #105) --------------------
+
+    /// Saved queue from `diff-comments.json` beside the other
+    /// app-root prefs (v1 `koko.diff.comments` in the saved
+    /// UI state), read once live. Off-shape entries drop in
+    /// the parser, never trusted.
+    fn load_comments(&mut self) {
+        if self.comments_loaded {
+            return;
+        }
+        self.comments_loaded = true;
+        let path = crate::bundle::app_root().join("diff-comments.json");
+        self.comments_path = Some(path.clone());
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            self.comment_queue = diff_comments::Queue::from_stored(&value);
+        }
+    }
+
+    /// Persist the queue after a change (v1 save on every
+    /// queue mutation; an empty queue drops the file).
+    fn save_comments(&self) {
+        let Some(path) = &self.comments_path else {
+            return;
+        };
+        match self.comment_queue.to_stored() {
+            Some(value) => {
+                if let Some(root) = path.parent()
+                    && std::fs::create_dir_all(root).is_ok()
+                {
+                    drop(std::fs::write(path, value.to_string()));
+                }
+            }
+            None => drop(std::fs::remove_file(path)),
+        }
+    }
+
+    /// This thread's queued comments (bar + cards read).
+    fn queued_comments(&self) -> &[DiffComment] {
+        self.comment_queue.comments_for(&self.thread_id)
+    }
+
+    /// Queue one file's patch load for comments under the
+    /// current source.
+    fn queue_comment_patch(&mut self, path: &str) {
+        if self.thread_id.is_empty() {
+            return;
+        }
+        let Some(source) = self.source.diff_source(self) else {
+            return;
+        };
+        self.queue(DockFetch::CommentPatch {
+            thread_id: self.thread_id.clone(),
+            source,
+            path: path.to_owned(),
+        });
+    }
+
+    /// Recheck loads for turn/commit comments whose quoted
+    /// added lines a later turn may have changed (v1 bar
+    /// effect): one cumulative thread patch per path, once
+    /// per changes refresh. A truncated patch proves nothing
+    /// and is skipped on apply, as v1.
+    fn queue_comment_rechecks(&mut self) {
+        if self.thread_id.is_empty() {
+            return;
+        }
+        let mut paths: Vec<String> = Vec::new();
+        for comment in self.queued_comments() {
+            let historical =
+                comment.source.starts_with("turn:") || comment.source.starts_with("commit:");
+            if historical
+                && !comment.stale
+                && comment.side == Side::New
+                && !comment.quoted.is_empty()
+                && comment.quoted.iter().all(|line| line.kind == LineKind::Add)
+                && !self.comment_rechecked.contains(&comment.path)
+                && !paths.contains(&comment.path)
+            {
+                paths.push(comment.path.clone());
+            }
+        }
+        for path in paths {
+            self.queue(DockFetch::CommentPatch {
+                thread_id: self.thread_id.clone(),
+                source: DiffSource::Thread,
+                path,
+            });
+        }
+    }
+
+    /// One settled comment patch: cache it for the editor,
+    /// revalidate the file's same-source queue, recheck
+    /// historical comments against the thread patch, and open
+    /// a pending editor start on the first changed line (v1
+    /// Comment button). A truncated patch anchors nothing
+    /// new and revalidates nothing (v1 skips it).
+    fn apply_comment_patch(
+        &mut self,
+        source: &DiffSource,
+        path: &str,
+        patch: &str,
+        truncated: Truncated,
+    ) {
+        let whole = truncated == Truncated::No;
+        if whole && *source == DiffSource::Thread {
+            if self
+                .comment_queue
+                .recheck_against_thread(&self.thread_id, path, patch)
+            {
+                self.save_comments();
+            }
+            if !self.comment_rechecked.iter().any(|kept| kept == path) {
+                self.comment_rechecked.push(path.to_owned());
+            }
+        }
+        if self.source.diff_source(self).as_ref() != Some(source) {
+            return;
+        }
+        self.comment_patch_key = Some((self.thread_id.clone(), source.clone()));
+        self.comment_patches.retain(|(kept, _)| kept != path);
+        self.comment_patches
+            .push((path.to_owned(), patch.to_owned()));
+        if whole
+            && self
+                .comment_queue
+                .revalidate(&self.thread_id, path, &source.comment_key(), patch)
+        {
+            self.save_comments();
+        }
+        if self.comment_pending_start.as_deref() == Some(path) {
+            self.comment_pending_start = None;
+            self.open_comment_editor(path, patch, source);
+        }
+    }
+
+    /// Editor on the first changed line (v1 keyboard start);
+    /// a patch with no quotable line opens nothing.
+    fn open_comment_editor(&mut self, path: &str, patch: &str, source: &DiffSource) {
+        let Some((side, line)) = diff_comments::first_changed_line(patch, path) else {
+            self.notice = Some("No diff lines in that file to comment on.".to_owned());
+            return;
+        };
+        self.comment_draft = Some(CommentDraftState {
+            path: path.to_owned(),
+            side,
+            source: source.comment_key(),
+            start: TextEdit::new(line.to_string()),
+            end: TextEdit::new(line.to_string()),
+            text: TextEdit::default(),
+        });
+    }
+
+    /// Comment button under a changed file: quote from the
+    /// loaded patch, or load it first and open on settle.
+    fn start_comment(&mut self, path: &str) {
+        if self.seeded || self.thread_id.is_empty() {
+            return;
+        }
+        let Some(source) = self.source.diff_source(self) else {
+            return;
+        };
+        if let Some((_, patch)) = self
+            .comment_patches
+            .iter()
+            .find(|(kept, _)| kept == path)
+            .cloned()
+        {
+            self.open_comment_editor(path, &patch, &source);
+            return;
+        }
+        self.comment_pending_start = Some(path.to_owned());
+        self.queue_comment_patch(path);
+    }
+
+    /// The editor's parsed range + quote against the loaded
+    /// patch (one line past the cap tells a full quote from
+    /// a truncated one, v1 editor).
+    fn draft_quote(&self) -> Option<(u32, u32, Vec<diff_comments::QuotedLine>, bool)> {
+        let draft = self.comment_draft.as_ref()?;
+        let start: u32 = draft.start.text.trim().parse().ok()?;
+        let end: u32 = draft.end.text.trim().parse().ok()?;
+        if start < 1 || end < 1 {
+            return None;
+        }
+        let patch = self
+            .comment_patches
+            .iter()
+            .find(|(kept, _)| kept == &draft.path)
+            .map(|(_, patch)| patch.as_str())?;
+        let quoted_all = diff_comments::quote_range(
+            patch,
+            &draft.path,
+            draft.side,
+            start,
+            end,
+            diff_comments::MAX_QUOTED_LINES + 1,
+        );
+        let truncated = quoted_all.len() > diff_comments::MAX_QUOTED_LINES;
+        let mut quoted = quoted_all;
+        quoted.truncate(diff_comments::MAX_QUOTED_LINES);
+        Some((start, end, quoted, truncated))
+    }
+
+    /// Queue the editor's comment; queueing never sends (v1).
+    fn submit_comment(&mut self) {
+        let Some((start, end, quoted, truncated)) = self.draft_quote() else {
+            return;
+        };
+        let Some(draft) = &self.comment_draft else {
+            return;
+        };
+        let text = draft.text.text.trim().to_owned();
+        if text.is_empty() || quoted.is_empty() {
+            return;
+        }
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let label = diff_comments::diff_comment_label(&draft.path, draft.side, lo, hi);
+        self.comment_seq += 1;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let comment = DiffComment {
+            id: format!("c{stamp}-{}", self.comment_seq),
+            path: draft.path.clone(),
+            side: draft.side,
+            start_line: lo,
+            end_line: hi,
+            quoted,
+            truncated: truncated.then_some(true),
+            text,
+            stale: false,
+            source: draft.source.clone(),
+        };
+        if !self.comment_queue.queue(&self.thread_id, comment) {
+            self.notice =
+                Some("The comment queue is full. Send or remove some comments first.".into());
+            return;
+        }
+        self.save_comments();
+        self.comment_draft = None;
+        self.notice = Some(format!("Comment queued on {label}"));
+        self.queue_comment_rechecks();
+    }
+
+    /// Send to composer (v1 bar): the serialized queue for
+    /// the draft, queue cleared. The caller seeds the
+    /// composer draft; the message itself never sends here.
+    fn take_comments_text(&mut self) -> Option<(String, usize)> {
+        let comments = self.queued_comments().to_vec();
+        if comments.is_empty() {
+            return None;
+        }
+        let text = diff_comments::serialize_diff_comments(&comments);
+        self.comment_queue.clear(&self.thread_id);
+        self.save_comments();
+        self.comment_editing = None;
+        Some((text, comments.len()))
     }
 
     fn pick_source(&mut self, source: Source) {
@@ -5116,6 +5495,432 @@ fn find_match_summary(path: &str, found: &FindMatch, t: Tokens) -> El {
     block
 }
 
+/// Quoted lines in the theme's diff colors (v1
+/// `QuotedLines`): sign + mono text, add/del wash.
+fn quoted_lines(quoted: &[diff_comments::QuotedLine], t: Tokens) -> El {
+    let mut block = col().radius(6.0);
+    for line in quoted {
+        let (color, bg) = match line.kind {
+            LineKind::Add => (t.green, t.green.alpha(0.08)),
+            LineKind::Del => (t.red, t.red.alpha(0.08)),
+            LineKind::Ctx => (t.dim(0.45), Color::TRANSPARENT),
+        };
+        block = block.child(
+            row()
+                .px(8.0)
+                .fill(bg)
+                .child(label(line.kind.sign(), 12.0, 400.0, color).w(12.0))
+                .child(
+                    label(&line.text, 12.0, 400.0, t.text)
+                        .font(font(12.0, 400.0).mono())
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                ),
+        );
+    }
+    block
+}
+
+/// Comment card chrome (v1 `cardStyle`): bordered, radius 8.
+fn comment_card_chrome(key: String, t: Tokens) -> El {
+    col()
+        .key(key)
+        .gap(6.0)
+        .padding(10.0)
+        .radius(8.0)
+        .border(1.0, t.wash(0.10))
+        .fill(t.content)
+}
+
+/// One file's queued comments + editor / Comment button
+/// (v1 `DiffCommentCards` + `DiffCommentEditor`).
+fn comment_section(dock: &Dock, path: &str, t: Tokens) -> El {
+    let mut section = col()
+        .key(format!("diff-comments-{path}"))
+        .mx(6.0)
+        .px(2.0)
+        .pt(2.0)
+        .pb(6.0)
+        .gap(6.0);
+    for comment in dock
+        .queued_comments()
+        .iter()
+        .filter(|comment| comment.path == path)
+    {
+        section = section.child(comment_card(dock, comment, t));
+    }
+    if dock
+        .comment_draft
+        .as_ref()
+        .is_some_and(|draft| draft.path == path)
+    {
+        section = section.child(comment_editor(dock, t));
+    } else {
+        let owned = path.to_owned();
+        let starting = dock.comment_pending_start.as_deref() == Some(path);
+        section = section.child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    label(
+                        if starting {
+                            "Loading that diff\u{2026}"
+                        } else {
+                            "Comment on a line in this diff."
+                        },
+                        11.0,
+                        400.0,
+                        t.dim(0.45),
+                    )
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+                )
+                .child(button(
+                    &format!("diff-comment-start-{path}"),
+                    "Comment",
+                    t,
+                    if starting {
+                        ButtonKind::Disabled
+                    } else {
+                        ButtonKind::Ghost
+                    },
+                    move |s: &mut State| s.dock.start_comment(&owned),
+                )),
+        );
+    }
+    section
+}
+
+/// One queued comment card: label, stale mark, quoted lines,
+/// text, Edit/Remove (v1 `DiffCommentCard`).
+fn comment_card(dock: &Dock, comment: &DiffComment, t: Tokens) -> El {
+    let label_text = diff_comments::diff_comment_label(
+        &comment.path,
+        comment.side,
+        comment.start_line,
+        comment.end_line,
+    );
+    let edit_id = comment.id.clone();
+    let remove_id = comment.id.clone();
+    let edit_text = comment.text.clone();
+    let mut card = comment_card_chrome(format!("diff-comment-{}", comment.id), t).child(
+        row()
+            .items_center()
+            .gap(6.0)
+            .child(
+                label(&label_text, 12.0, 400.0, t.text)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(if comment.stale {
+                label("Stale, code changed since", 11.0, 400.0, t.red)
+            } else {
+                el().size(0.0, 0.0)
+            })
+            .child(button(
+                &format!("diff-comment-edit-{}", comment.id),
+                "Edit",
+                t,
+                ButtonKind::Ghost,
+                move |s: &mut State| {
+                    s.dock.comment_editing = if s
+                        .dock
+                        .comment_editing
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == &edit_id)
+                    {
+                        None
+                    } else {
+                        Some((edit_id.clone(), TextEdit::new(&edit_text)))
+                    };
+                },
+            ))
+            .child(button(
+                &format!("diff-comment-remove-{}", comment.id),
+                "Remove",
+                t,
+                ButtonKind::Ghost,
+                move |s: &mut State| {
+                    s.dock.comment_queue.remove(&s.dock.thread_id, &remove_id);
+                    s.dock.save_comments();
+                    if s.dock
+                        .comment_editing
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == &remove_id)
+                    {
+                        s.dock.comment_editing = None;
+                    }
+                },
+            )),
+    );
+    card = card.child(quoted_lines(&comment.quoted, t));
+    if diff_comments::diff_comment_truncated(comment) {
+        card = card.child(label(
+            &format!(
+                "Quote shows the first {} lines.",
+                diff_comments::MAX_QUOTED_LINES
+            ),
+            11.0,
+            400.0,
+            t.dim(0.45),
+        ));
+    }
+    if let Some((id, edit)) = &dock.comment_editing
+        && id == &comment.id
+    {
+        let save_id = comment.id.clone();
+        card = card
+            .child(
+                text_input(edit, font(12.0, 400.0).lh(17.0))
+                    .key(format!("diff-comment-edit-text-{}", comment.id))
+                    .label(format!("Comment on {label_text}"))
+                    .color(t.text)
+                    .on_edit(|s: &mut State| {
+                        &mut s
+                            .dock
+                            .comment_editing
+                            .get_or_insert_with(|| (String::new(), TextEdit::default()))
+                            .1
+                    })
+                    .w_full(),
+            )
+            .child(
+                row()
+                    .justify_end()
+                    .gap(6.0)
+                    .child(button(
+                        &format!("diff-comment-edit-cancel-{}", comment.id),
+                        "Cancel",
+                        t,
+                        ButtonKind::Ghost,
+                        |s: &mut State| s.dock.comment_editing = None,
+                    ))
+                    .child(button(
+                        &format!("diff-comment-save-{}", comment.id),
+                        "Save",
+                        t,
+                        if edit.text.trim().is_empty() {
+                            ButtonKind::Disabled
+                        } else {
+                            ButtonKind::Primary
+                        },
+                        move |s: &mut State| {
+                            let Some((_, edit)) = s.dock.comment_editing.take() else {
+                                return;
+                            };
+                            let text = edit.text.trim().to_owned();
+                            if text.is_empty() {
+                                return;
+                            }
+                            s.dock
+                                .comment_queue
+                                .update_text(&s.dock.thread_id, &save_id, &text);
+                            s.dock.save_comments();
+                        },
+                    )),
+            );
+    } else {
+        card = card.child(label(&comment.text, 12.0, 400.0, t.dim(0.68)).wrap());
+    }
+    card
+}
+
+/// The comment editor (v1 `DiffCommentEditor`): range fields
+/// are the keyboard path to a range; Queue never sends.
+fn comment_editor(dock: &Dock, t: Tokens) -> El {
+    let Some(draft) = &dock.comment_draft else {
+        return el().size(0.0, 0.0);
+    };
+    let quote = dock.draft_quote();
+    let (start, end) = quote
+        .as_ref()
+        .map_or((0, 0), |(start, end, _, _)| (*start, *end));
+    let label_text = diff_comments::diff_comment_label(&draft.path, draft.side, start, end);
+    let line_field = |key: &str, edit: &TextEdit, field_label: &str, start_field: bool| {
+        text_input(edit, font(12.0, 400.0))
+            .key(key.to_owned())
+            .label(field_label.to_owned())
+            .color(t.text)
+            .on_edit(move |s: &mut State| {
+                let draft = s.dock.comment_draft.get_or_insert_with(Default::default);
+                if start_field {
+                    &mut draft.start
+                } else {
+                    &mut draft.end
+                }
+            })
+            .w(64.0)
+    };
+    let mut card = comment_card_chrome("diff-comment-editor".into(), t).child(
+        row()
+            .items_center()
+            .gap(6.0)
+            .child(
+                label(&format!("Comment on {label_text}"), 12.0, 400.0, t.text)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(label("Lines", 11.0, 400.0, t.dim(0.45)))
+            .child(line_field(
+                "diff-comment-start",
+                &draft.start,
+                "Start line",
+                true,
+            ))
+            .child(label("to", 11.0, 400.0, t.dim(0.45)))
+            .child(line_field(
+                "diff-comment-end",
+                &draft.end,
+                "End line",
+                false,
+            )),
+    );
+    match &quote {
+        Some((_, _, quoted, truncated)) if !quoted.is_empty() => {
+            card = card.child(quoted_lines(quoted, t));
+            if *truncated {
+                card = card.child(label(
+                    &format!(
+                        "Quote shows the first {} lines.",
+                        diff_comments::MAX_QUOTED_LINES
+                    ),
+                    11.0,
+                    400.0,
+                    t.dim(0.45),
+                ));
+            }
+        }
+        _ => {
+            card = card.child(label(
+                "No diff lines in that range. Pick lines the diff shows.",
+                11.0,
+                400.0,
+                t.red,
+            ));
+        }
+    }
+    let can_queue = quote
+        .as_ref()
+        .is_some_and(|(_, _, quoted, _)| !quoted.is_empty())
+        && !draft.text.text.trim().is_empty();
+    card.child(
+        text_input(&draft.text, font(12.0, 400.0).lh(17.0))
+            .key("diff-comment-text".to_owned())
+            .label(format!("Comment on {label_text}"))
+            .color(t.text)
+            .placeholder(
+                "Your comment on these lines\u{2026}".to_owned(),
+                t.dim(0.45),
+            )
+            .on_edit(|s: &mut State| {
+                &mut s
+                    .dock
+                    .comment_draft
+                    .get_or_insert_with(Default::default)
+                    .text
+            })
+            .w_full(),
+    )
+    .child(
+        row()
+            .items_center()
+            .gap(6.0)
+            .child(el().grow(1.0))
+            .child(button(
+                "diff-comment-cancel",
+                "Cancel",
+                t,
+                ButtonKind::Ghost,
+                |s: &mut State| s.dock.comment_draft = None,
+            ))
+            .child(button(
+                "diff-comment-queue",
+                "Queue",
+                t,
+                if can_queue {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Disabled
+                },
+                |s: &mut State| s.dock.submit_comment(),
+            )),
+    )
+}
+
+/// The queue bar (v1 `DiffCommentBar`): how many comments
+/// wait, how many went stale, and the one explicit handoff.
+/// Sending inserts the blocks into the composer draft and
+/// clears the queue; it never sends the message itself.
+fn comment_bar(dock: &Dock, t: Tokens) -> El {
+    let comments = dock.queued_comments();
+    let stale = comments.iter().filter(|comment| comment.stale).count();
+    let text = format!(
+        "{} queued {}{}",
+        comments.len(),
+        if comments.len() == 1 {
+            "comment"
+        } else {
+            "comments"
+        },
+        if stale > 0 {
+            format!(" \u{00b7} {stale} stale")
+        } else {
+            String::new()
+        }
+    );
+    row()
+        .key("diff-comment-bar".to_owned())
+        .items_center()
+        .gap(6.0)
+        .mx(8.0)
+        .mt(6.0)
+        .mb(6.0)
+        .pl(10.0)
+        .pr(6.0)
+        .py(6.0)
+        .radius(8.0)
+        .border(1.0, t.wash(0.10))
+        .child(
+            label(&text, 12.0, 400.0, t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(button(
+            "diff-comment-clear",
+            "Clear",
+            t,
+            ButtonKind::Ghost,
+            |s: &mut State| {
+                s.dock.comment_queue.clear(&s.dock.thread_id);
+                s.dock.save_comments();
+                s.dock.comment_editing = None;
+            },
+        ))
+        .child(button(
+            "diff-comment-send",
+            "Send to composer",
+            t,
+            ButtonKind::Primary,
+            |s: &mut State| {
+                let Some((text, count)) = s.dock.take_comments_text() else {
+                    return;
+                };
+                let merged = crate::settings::merge_restore_text(&s.draft.text, &[text]);
+                s.draft = TextEdit::new(&merged);
+                s.dock.notice = Some(format!(
+                    "{count} {} added to the draft",
+                    if count == 1 { "comment" } else { "comments" }
+                ));
+            },
+        ))
+}
+
 fn changes_pane(dock: &Dock, t: Tokens) -> El {
     let sources = [
         Source::Thread,
@@ -5338,6 +6143,9 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
         header = header.child(find_row);
     }
     pane = pane.child(header);
+    if !dock.seeded && !dock.queued_comments().is_empty() {
+        pane = pane.child(comment_bar(dock, t));
+    }
     if dock.source == Source::Commit {
         pane = pane.child(history_pane(dock, t));
     }
@@ -5542,6 +6350,14 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                     && found.count > 0
                 {
                     list = list.child(find_match_summary(&change.path, found, t));
+                }
+                // Diff line comments (v1 #105): cards + editor
+                // under their file. v1 mounts these in the
+                // open file diff; this pane is the file list,
+                // so they sit under the file row instead.
+                // Binary files carry no comment surface (v1).
+                if !change.binary {
+                    list = list.child(comment_section(dock, &change.path, t));
                 }
             }
             pane.child(
@@ -9025,6 +9841,168 @@ mod tests {
         dock.set_context("t1", "p1", "Live", "/work/app", Link::Online);
         dock.toggle();
         dock
+    }
+
+    const COMMENT_PATCH: &str = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,4 +1,4 @@\n const a = 1\n-const b = 2\n+const b = 3\n const c = 4\n const d = 5\n";
+
+    fn comment_dock() -> Dock {
+        // Never read or write the real saved queue in tests.
+        let mut dock = Dock {
+            comments_loaded: true,
+            ..Dock::default()
+        };
+        dock.set_context("t1", "p1", "Live", "/work/app", Link::Online);
+        dock.toggle();
+        dock.choose(Tab::Changes);
+        let _ = dock.take_pending();
+        dock
+    }
+
+    #[test]
+    fn comment_start_loads_patch_then_queues_and_sends() {
+        let mut dock = comment_dock();
+        // Comment button: patch loads first, editor opens on
+        // the first changed line when it settles.
+        dock.start_comment("src/a.ts");
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::CommentPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "src/a.ts".into(),
+            }]
+        );
+        dock.apply(
+            &DockFetch::CommentPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "src/a.ts".into(),
+            },
+            Ok(DockData::CommentPatch {
+                patch: COMMENT_PATCH.into(),
+                truncated: Truncated::No,
+            }),
+        );
+        let draft = dock.comment_draft.as_ref().expect("editor open");
+        assert_eq!(draft.side, Side::Old, "first changed line is the removal");
+        assert_eq!(draft.start.text, "2");
+        // Widen to the added line on the new side and queue.
+        let draft = dock.comment_draft.as_mut().expect("editor open");
+        draft.side = Side::New;
+        draft.start = TextEdit::new("2");
+        draft.end = TextEdit::new("3");
+        draft.text = TextEdit::new("why 3?");
+        dock.submit_comment();
+        assert!(dock.comment_draft.is_none());
+        assert_eq!(
+            dock.notice.as_deref(),
+            Some("Comment queued on src/a.ts:2-3")
+        );
+        assert_eq!(dock.queued_comments().len(), 1);
+        assert_eq!(dock.queued_comments()[0].source, "thread");
+        // Send to composer: serialized block, queue cleared.
+        let (text, count) = dock.take_comments_text().expect("queued text");
+        assert_eq!(count, 1);
+        assert!(
+            text.contains("Review comment on `src/a.ts#L2-L3` (lines 2-3):"),
+            "{text}"
+        );
+        assert!(text.contains("+const b = 3"), "{text}");
+        assert!(dock.queued_comments().is_empty());
+        assert!(dock.take_comments_text().is_none());
+    }
+
+    #[test]
+    fn turn_comment_rechecks_stale_against_thread_patch() {
+        let mut dock = comment_dock();
+        // A turn-anchored all-added comment, as queued earlier.
+        assert!(dock.comment_queue.queue(
+            "t1",
+            DiffComment {
+                id: "c1".into(),
+                path: "src/a.ts".into(),
+                side: Side::New,
+                start_line: 2,
+                end_line: 2,
+                quoted: diff_comments::quote_range(
+                    COMMENT_PATCH,
+                    "src/a.ts",
+                    Side::New,
+                    2,
+                    2,
+                    diff_comments::MAX_QUOTED_LINES,
+                ),
+                truncated: None,
+                text: "why 3?".into(),
+                stale: false,
+                source: "turn:old".into(),
+            },
+        ));
+        // The recheck load is queued once per refresh.
+        dock.queue_comment_rechecks();
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::CommentPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "src/a.ts".into(),
+            }]
+        );
+        // A later turn changed the line: stale on settle, and
+        // no second recheck queues for the same refresh.
+        dock.apply(
+            &DockFetch::CommentPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "src/a.ts".into(),
+            },
+            Ok(DockData::CommentPatch {
+                patch: COMMENT_PATCH.replace("const b = 3", "const b = 30"),
+                truncated: Truncated::No,
+            }),
+        );
+        assert!(dock.queued_comments()[0].stale);
+        dock.queue_comment_rechecks();
+        assert!(dock.take_pending().is_empty());
+    }
+
+    #[test]
+    fn truncated_patch_never_revalidates_or_rechecks() {
+        let mut dock = comment_dock();
+        assert!(dock.comment_queue.queue(
+            "t1",
+            DiffComment {
+                id: "c1".into(),
+                path: "src/a.ts".into(),
+                side: Side::New,
+                start_line: 2,
+                end_line: 2,
+                quoted: diff_comments::quote_range(
+                    COMMENT_PATCH,
+                    "src/a.ts",
+                    Side::New,
+                    2,
+                    2,
+                    diff_comments::MAX_QUOTED_LINES,
+                ),
+                truncated: None,
+                text: "why 3?".into(),
+                stale: false,
+                source: "turn:old".into(),
+            },
+        ));
+        dock.apply(
+            &DockFetch::CommentPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "src/a.ts".into(),
+            },
+            Ok(DockData::CommentPatch {
+                patch: String::new(),
+                truncated: Truncated::Yes,
+            }),
+        );
+        assert!(!dock.queued_comments()[0].stale, "truncated proves nothing");
     }
 
     #[test]
