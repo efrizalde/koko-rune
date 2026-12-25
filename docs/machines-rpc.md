@@ -185,9 +185,7 @@ duplicate ids are dropped, never fired back verbatim.
   rows. Also v1's MachinesFooter ("N machines · N
   offline…") and machine glyphs on remote thread rows
   ride on that.
-- Pane depth remainder: follow-updates switch (needs
-  `follow_updates`/`keep_reachable` parsed into the status
-  fold in rest), clipboard-auto, doctor and outbox and
+- Pane depth remainder: clipboard-auto, doctor and outbox and
   update-all (answers are not a status — each needs a new
   `MachineOutcome` arm in rest's exhaustive fold), SSH
   add (v1 opens the environment dialog; no dialog here
@@ -215,14 +213,17 @@ Updates section row in `settings::machines_sections`
 unchanged; single-flight optimistic toggle like
 keep-reachable once the slot is known).
 
-Seam owed at merge (parallel-lane files): the status
-fold must copy the answer into `Settings::follow_updates`
-— add `follow_updates: Option<bool>` to `NetworkStatus`
-(parse via the helper; rest's fold-test literal gains
-the field) and copy it in main's `Event::Machines` fold
-before `apply_machines`. Until then the slot stays
-`None` and the switch paints v1's disabled-undefined
-state; the toggle itself is real RPC, never a faked
-intent. Doctor/outbox/update-all/clipboard-auto/SSH-add
-remain owed as recorded above (answers are not a status;
+Seam landed (feat/mach-r34, v1 shape re-verified at
+3a8730e `packages/koko-client/src/types.ts`:
+`follow_updates?: boolean` on `NetworkStatus`,
+`network.follow_updates.set {enabled}` answers it):
+`NetworkStatus.follow_updates` parsed in `parse_status`,
+copied into `Settings::follow_updates` in main's
+`Event::Machines` fold before `apply_machines`, so a
+live status reporting it enables the switch and an
+absent field (older daemon) keeps v1's disabled state.
+Fake-daemon proof: bootstrap status carries it, the
+toggle's fresh status carries the new value.
+Doctor/outbox/update-all/clipboard-auto/SSH-add remain
+owed as recorded above (answers are not a status;
 clipboard set answers a MachineCard).

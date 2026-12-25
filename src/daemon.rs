@@ -6535,7 +6535,7 @@ mod tests {
         use std::sync::Arc;
 
         let status = |enabled: bool| {
-            json!({"enabled": enabled, "members": [
+            json!({"enabled": enabled, "follow_updates": true, "members": [
                 {"machine_id": "m-self", "name": "fake", "is_self": true,
                  "os": "Windows", "version": "0.3.2", "status": "online"},
                 {"machine_id": "m-studio", "name": "Studio Mac",
@@ -6581,6 +6581,12 @@ mod tests {
                             &json!({"code": "KOKO-1234", "address": "100.64.0.2:4173"})
                         );
                         status(true)
+                    }
+                    "network.follow_updates.set" => {
+                        assert_eq!(params, &json!({"enabled": false}));
+                        let mut next = status(true);
+                        next["follow_updates"] = json!(false);
+                        next
                     }
                     "network.code.create" => {
                         assert_eq!(params, &json!({}));
@@ -6649,6 +6655,7 @@ mod tests {
             unreachable!("expected status outcome");
         };
         assert!(!boot.enabled);
+        assert_eq!(boot.follow_updates, Some(true));
         assert_eq!(boot.machines.len(), 2);
         assert_eq!(boot.found.len(), 1);
         let run = |handle: &Handle, action: MachineAction| {
@@ -6663,6 +6670,14 @@ mod tests {
             unreachable!("expected status outcome");
         };
         assert!(on.enabled);
+        // Follow-updates toggle answers the fresh status
+        // carrying the new value (v1 types map).
+        let MachineOutcome::Status(follow) =
+            run(&handle, MachineAction::SetFollowUpdates(false)).unwrap()
+        else {
+            unreachable!("expected status outcome");
+        };
+        assert_eq!(follow.follow_updates, Some(false));
         assert!(matches!(
             run(
                 &handle,

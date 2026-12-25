@@ -2898,6 +2898,12 @@ impl State {
                 self.rest.apply_task_changed(task, deleted_id);
             }
             daemon::Event::Machines { action, result } => {
+                // v1: the status answer drives the Updates
+                // follow switch; absent (older daemon) is
+                // its disabled state, never a guessed off.
+                if let Ok(machines_rpc::MachineOutcome::Status(status)) = &result {
+                    self.settings.follow_updates = status.follow_updates;
+                }
                 self.rest.apply_machines(&action, result);
             }
             daemon::Event::ProjectAdded { request, result } => {
