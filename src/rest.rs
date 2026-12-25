@@ -10892,7 +10892,8 @@ mod tests {
         // Board: sequence is columns left to right, arrows cross.
         s.rest.task_view = TaskView::Board;
         s.rest.task_focused = Some(4);
-        assert_eq!(task_sequence(&s)[0], 4, "Inbox column first");
+        // S above cycled task 1 into Inbox, ahead of task 4.
+        assert_eq!(task_sequence(&s)[0], 1, "Inbox column first");
         assert!(key(&mut s, &plain(Key::Right), &mut tx));
         assert_eq!(
             s.rest.tasks[s.rest.task_focused.unwrap()].status,
