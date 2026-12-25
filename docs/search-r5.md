@@ -192,20 +192,41 @@ carried `updated_at` (seeded rows empty, stable), so
 no `main.rs` change was needed and the seeded
 palette snap is unchanged by construction.
 
+## Landed (feat/behav-r32)
+
+- Archived-hit jump call-site (v1 latest main `3a8730e`
+  `find/store.ts` `jumpToSearchHit` re-read; pin/refs
+  still `04b022b`, delta in flight in a parallel lane):
+  a message-matched palette archived row carries
+  `row.jump_target(palette_query)`; pressing it opens
+  the thread and seeds the find session with the search
+  text, probing `threads.find` first page, then last
+  page, then binary search by seq (uncounting daemon
+  walks forward), bounded by `MAX_JUMP_PROBES` (24),
+  message part only (`resolve_search_hit` /
+  `search_hit_page_direction`). Resolve publishes the
+  exact target and the poll reveals it once the turn is
+  loaded; failure keeps the thread open on the first
+  page with v1's `Couldn't jump to the matched message`
+  copy on the notice pill. Criteria edits, closing the
+  bar, and navigating to another thread cancel probing
+  (v1 `criteriaChanged`/`cancelSearchJump(sExcept)`).
+  The find window now carries `hitsOffset`: count names
+  the rank inside a jump window, stepping prev loads
+  the page before it (`selectPrev` prepend), wrapping
+  forward from its end re-reads the first page
+  (`replace`), and paging landings reveal their target.
+  Title/browse hits still open plainly. Unit tests:
+  first-page resolve, reasoning-only failure, last-page
+  + binary probing, prev-page prepend, uncounted walk,
+  probe failure, criteria-edit cancel, bad-query refuse.
+
 ## Deviations / owed
 
-- Archived-hit jump call-site still owed: archived row
-  press calls `row.jump_target(&palette_query)`, seeds
-  the find session and probes `threads.find` pages
-  bounded by `MAX_JUMP_PROBES` with
-  `resolve_search_hit`/`search_hit_page_direction`,
-  toast copy above on failure. Until then a
-  message-matched archived hit opens the thread
-  plainly. Also owed: reading-row tracking so the
-  first jump lands at/after it instead of the tail
-  default, and ⇧Enter find-back (field submit cannot
-  see shift; a root chord would steal composer
-  shift+Enter while the bar is open).
+- Reading-row tracking so the first jump lands at/after
+  it instead of the tail default, and ⇧Enter find-back
+  (field submit cannot see shift; a root chord would
+  steal composer shift+Enter while the bar is open).
 - Placement centres the active match unless already
   visible (Rune `scroll_center_unless_visible_in`);
   v1 places it a third down below the bar. Wash/active

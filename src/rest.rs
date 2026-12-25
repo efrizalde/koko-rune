@@ -125,8 +125,10 @@ use rune::{
 use crate::dock::{Link, Load};
 use crate::machines_rpc::{FoundRow, MachineAction, MachineOutcome};
 use crate::search_rpc::{
-    ArchivedRow, FIND_DEBOUNCE, FIND_RENDER_PAGE, FindHit, FindPage, FindStep, FindTarget,
-    PALETTE_DEBOUNCE, SearchData, SearchFetch, find_day, first_index_from, step_index, target_of,
+    ArchivedRow, FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindHit, FindPage, FindStep,
+    FindTarget, MAX_JUMP_PROBES, PALETTE_DEBOUNCE, SearchData, SearchFetch, SearchHitPage,
+    SearchJumpTarget, find_day, first_index_from, resolve_search_hit, search_hit_page_direction,
+    step_index, target_of,
 };
 use crate::{
     ARCHIVE, CALENDAR, CHECK, CHEV_D, CHEV_R, EDIT, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP, MARK,
@@ -873,6 +875,25 @@ pub struct Rest {
     /// The paging answer should land on its first new hit
     /// (v1 `selectNext` stepping past the loaded page).
     find_select_next: bool,
+    /// Rank of the first loaded hit in the whole history
+    /// (v1 `hitsOffset`): 0 except in a search-jump window
+    /// and pages prepended before it.
+    find_hits_offset: u64,
+    /// The paging answer is the page before a jump window
+    /// and should land on its last new hit (v1
+    /// `selectPrev`); `find_replace` wraps forward from a
+    /// jump window's end back to the first match overall.
+    find_select_prev: bool,
+    find_replace: bool,
+    /// A cross-thread search jump still resolving its
+    /// matched message through `threads.find` probes
+    /// (v1 `pendingJumps`); newer navigation or criteria
+    /// edits cancel it.
+    find_jump: Option<FindJump>,
+    /// A settled jump/step target still owes the transcript
+    /// a scroll reveal (its turn may not be loaded yet when
+    /// the probe lands; the poll retries).
+    find_reveal: bool,
     /// Search fetches the main poll drains into daemon
     /// commands (the dock's pending pattern).
     pending: Vec<SearchFetch>,
@@ -1087,6 +1108,11 @@ impl Default for Rest {
             find_target: None,
             find_generation: 0,
             find_select_next: false,
+            find_hits_offset: 0,
+            find_select_prev: false,
+            find_replace: false,
+            find_jump: None,
+            find_reveal: false,
             pending: Vec::new(),
             seen_palette_query: String::new(),
             palette_query_at: 0.0,
@@ -1184,6 +1210,17 @@ impl Default for Rest {
     }
 }
 
+/// How a queued find fetch settles (v1 `search` page
+/// options): a fresh criteria search, a further page
+/// (append, or prepend before a jump window), or the
+/// wrap-forward replace back to the first page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindPageMode {
+    Fresh,
+    Page,
+    Replace,
+}
+
 /// Find stepping direction (v1 `stepFind` backwards flag).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -1192,6 +1229,26 @@ pub enum Step {
     /// Previous match (⇧⌘G / previous button).
     Prev,
 }
+
+/// One pending archived-hit jump (v1 `jumpToSearchHit`
+/// probing state): pages probed so far, the first page
+/// (kept for the failure settle), and the binary-search
+/// rank bounds once probing narrows to them.
+#[derive(Debug)]
+struct FindJump {
+    thread_id: String,
+    query: String,
+    matched_seq: i64,
+    probes: usize,
+    first: Option<FindPage>,
+    binary: Option<(u64, u64)>,
+    last_probed: bool,
+}
+
+/// v1 `jumpFailedToast` copy, on the notice pill (no toast
+/// surface yet).
+const JUMP_FAILED: &str = "Couldn't jump to the matched message \u{2014} the thread is open, \
+    but that message could not be found. It may have been removed.";
 
 impl Rest {
     pub(crate) fn intent(&mut self, call: String) {
@@ -1221,23 +1278,114 @@ impl Rest {
     /// (v1 `openFind`); a thread switch re-searches them.
     pub fn open_find(&mut self, thread_id: &str) {
         if !thread_id.is_empty() && thread_id != self.find_thread {
+            // Newer navigation cancels a pending jump for
+            // another thread (v1 `cancelSearchJumpsExcept`).
+            self.find_jump = None;
             self.find_thread = thread_id.to_owned();
             self.find_key = None;
             self.find = Load::Idle;
             self.find_index = 0;
+            self.find_hits_offset = 0;
             self.find_render_cap = FIND_RENDER_PAGE;
             self.find_paging = false;
             self.find_searched.clear();
             self.find_target = None;
+            self.find_reveal = false;
         }
         self.find_open = true;
     }
 
     /// Close find; criteria stay for the next open (v1
     /// session survives close in the bar's fields here).
+    /// Closing cancels a jump still probing (v1
+    /// `cancelSearchJump`).
     pub fn close_find(&mut self) {
         self.find_open = false;
         self.find_paging = false;
+        self.find_jump = None;
+        self.find_reveal = false;
+    }
+
+    /// Open a message-matched archived hit at its message
+    /// (v1 `jumpToSearchHit`, #734): seed the find session
+    /// with the search text and probe `threads.find` pages
+    /// (first, then last, then binary search by seq, at
+    /// most [`MAX_JUMP_PROBES`]) until the matched message
+    /// resolves; `apply` drives the probing. A query the
+    /// daemon matcher cannot take fails named at once,
+    /// thread already open.
+    pub fn jump_to_search_hit(&mut self, thread_id: &str, jump: SearchJumpTarget) {
+        let query = jump.query.trim().to_owned();
+        if query.is_empty() || query.contains(['\n', '\r']) || query.chars().count() > 1000 {
+            self.notice = Some(JUMP_FAILED.to_owned());
+            return;
+        }
+        self.find_thread = thread_id.to_owned();
+        self.find_query = TextEdit::new(&query);
+        self.find_from = TextEdit::default();
+        self.find_to = TextEdit::default();
+        self.find_from_day.clear();
+        self.find_to_day.clear();
+        self.seen_find = (query.clone(), String::new(), String::new());
+        self.find = Load::Loading(None);
+        self.find_key = Some((
+            thread_id.to_owned(),
+            query.clone(),
+            String::new(),
+            String::new(),
+        ));
+        self.find_index = 0;
+        self.find_hits_offset = 0;
+        self.find_render_cap = FIND_RENDER_PAGE;
+        self.find_paging = false;
+        self.find_searched.clear();
+        self.find_target = None;
+        self.find_reveal = false;
+        self.find_open = true;
+        self.find_jump = Some(FindJump {
+            thread_id: thread_id.to_owned(),
+            query: query.clone(),
+            matched_seq: jump.matched_seq,
+            probes: 0,
+            first: None,
+            binary: None,
+            last_probed: false,
+        });
+        self.queue(SearchFetch::Find {
+            thread_id: thread_id.to_owned(),
+            query,
+            from: String::new(),
+            to: String::new(),
+            offset: 0,
+        });
+    }
+
+    /// A settled target owes the transcript a reveal.
+    pub fn find_reveal_pending(&self) -> bool {
+        self.find_reveal
+    }
+
+    /// Reveal the settled target once its turn is loaded;
+    /// false keeps it pending for the next poll (the
+    /// thread's transcript may still be on its way).
+    pub fn reveal_pending_find(
+        &mut self,
+        turns: &mut [crate::transcript::Turn],
+        tx: &mut rune::Tx,
+    ) -> bool {
+        if !self.find_reveal {
+            return false;
+        }
+        let Some(target) = self.find_target.clone() else {
+            self.find_reveal = false;
+            return false;
+        };
+        if crate::transcript::jump_to_target(tx, turns, &target) {
+            self.find_reveal = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Fetches the main poll drains into daemon commands.
@@ -1329,6 +1477,10 @@ impl Rest {
             self.find_to_day.clone(),
         );
         if seen != self.seen_find {
+            // Editing the criteria supersedes a jump still
+            // resolving (v1 `criteriaChanged`).
+            self.find_jump = None;
+            self.find_reveal = false;
             self.seen_find = seen;
             self.find_at = now;
             self.find_render_cap = FIND_RENDER_PAGE;
@@ -1338,6 +1490,7 @@ impl Rest {
                 self.find = Load::Idle;
                 self.find_key = None;
                 self.find_index = 0;
+                self.find_hits_offset = 0;
                 self.find_paging = false;
                 self.find_searched.clear();
                 self.find_target = None;
@@ -1381,8 +1534,24 @@ impl Rest {
 
     /// Queue the current find criteria unless that exact
     /// search already settled or is in flight. `offset`
-    /// pages append; 0 replaces.
+    /// pages append (or prepend before a jump window);
+    /// 0 replaces.
     fn queue_find(&mut self, offset: u64) {
+        self.queue_find_page(
+            offset,
+            if offset > 0 {
+                FindPageMode::Page
+            } else {
+                FindPageMode::Fresh
+            },
+        );
+    }
+
+    /// [`Self::queue_find`] with v1's wrap-forward
+    /// `replace`: offset 0 re-reads the first page even
+    /// though the criteria already settled in a jump
+    /// window.
+    fn queue_find_page(&mut self, offset: u64, mode: FindPageMode) {
         if self.find_thread.is_empty() {
             return;
         }
@@ -1395,7 +1564,7 @@ impl Rest {
             from.clone(),
             to.clone(),
         );
-        if offset == 0 {
+        if mode == FindPageMode::Fresh {
             // Settled, in flight, or failed for these exact
             // criteria: no requeue (a failure retries on
             // criteria change or step, v1, never per frame).
@@ -1409,6 +1578,7 @@ impl Rest {
                 return;
             }
             self.find_paging = true;
+            self.find_replace = mode == FindPageMode::Replace;
         }
         self.queue(SearchFetch::Find {
             thread_id: self.find_thread.clone(),
@@ -1438,6 +1608,30 @@ impl Rest {
     /// Stale answers (query/criteria/thread moved on) are
     /// dropped, as v1's request-id guard drops them.
     pub fn apply(&mut self, fetch: &SearchFetch, result: Result<SearchData, String>) {
+        // A pending search jump owns find settles for its
+        // thread+query until it resolves or fails (v1
+        // probing); anything else is the plain find fold.
+        if let SearchFetch::Find {
+            thread_id,
+            query,
+            from,
+            to,
+            offset,
+        } = fetch
+            && from.is_empty()
+            && to.is_empty()
+            && self
+                .find_jump
+                .as_ref()
+                .is_some_and(|jump| jump.thread_id == *thread_id && jump.query == *query)
+        {
+            match result {
+                Ok(SearchData::Find(page)) => self.apply_jump_page(*offset, page),
+                Err(reason) => self.fail_jump(Some(reason)),
+                Ok(SearchData::Archived(_)) => {}
+            }
+            return;
+        }
         match (fetch, result) {
             (SearchFetch::Archived { query }, Ok(SearchData::Archived(rows)))
                 if self.archived_key.as_deref() == Some(query.as_str()) =>
@@ -1462,15 +1656,55 @@ impl Rest {
                 == Some(&(thread_id.clone(), query.clone(), from.clone(), to.clone())) =>
             {
                 self.find_paging = false;
-                if *offset == 0 {
+                if self.find_replace {
+                    // Wrap forward from a jump window's end:
+                    // the first page again, first match
+                    // active (v1 `replace`).
+                    self.find_replace = false;
+                    self.find_hits_offset = 0;
+                    self.find_index = 0;
+                    self.find_searched.clone_from(query);
+                    self.find = Load::Ready(page);
+                    self.publish_find_target();
+                    self.find_reveal = self.find_target.is_some();
+                } else if *offset == 0 && self.find_hits_offset == 0 {
                     // First jump lands at/after the reading
                     // row; no reading row is tracked here, so
                     // the tail default applies (v1
                     // `firstIndexFrom` with no position).
+                    self.find_hits_offset = 0;
                     self.find_index = first_index_from(&page.hits, None).unwrap_or(0);
                     self.find_searched.clone_from(query);
                     self.find = Load::Ready(page);
                     self.publish_find_target();
+                } else if *offset < self.find_hits_offset {
+                    // The page before a jump window: prepend
+                    // only the part that precedes it (v1).
+                    let gap = usize::try_from(self.find_hits_offset - offset).unwrap_or(usize::MAX);
+                    if let Load::Ready(current) = &mut self.find {
+                        let take = gap.min(page.hits.len());
+                        let mut hits: Vec<FindHit> = page.hits.into_iter().take(gap).collect();
+                        hits.append(&mut current.hits);
+                        current.hits = hits;
+                        if page.total.is_some() {
+                            current.total = page.total;
+                        }
+                        // v1 lands on `gap - 1` (its page is
+                        // full); clamp to the hits actually
+                        // prepended on a short page.
+                        self.find_index = if self.find_select_prev && take > 0 {
+                            take - 1
+                        } else {
+                            self.find_index + take
+                        };
+                    }
+                    self.find_hits_offset = *offset;
+                    let landed = self.find_select_prev;
+                    self.find_select_prev = false;
+                    if landed {
+                        self.publish_find_target();
+                        self.find_reveal = self.find_target.is_some();
+                    }
                 } else if let Load::Ready(current) = &mut self.find {
                     // Append the next page; the total the
                     // daemon just counted wins (v1 paging).
@@ -1486,6 +1720,7 @@ impl Rest {
                     }
                     if landed {
                         self.publish_find_target();
+                        self.find_reveal = self.find_target.is_some();
                     }
                 }
             }
@@ -1502,10 +1737,13 @@ impl Rest {
                 == Some(&(thread_id.clone(), query.clone(), from.clone(), to.clone())) =>
             {
                 self.find_paging = false;
+                self.find_select_next = false;
+                self.find_select_prev = false;
+                self.find_replace = false;
                 // A failed further page keeps the results
                 // already shown (v1); a failed search names
                 // itself in the count.
-                if *offset == 0 {
+                if *offset == 0 && self.find_hits_offset == 0 {
                     self.find_searched.clear();
                     self.find_target = None;
                     self.find.fail(reason);
@@ -1513,6 +1751,136 @@ impl Rest {
             }
             _ => {}
         }
+    }
+
+    /// One probe page of a pending search jump settled
+    /// (v1 `jumpToSearchHit` loop): resolve the matched
+    /// message in it, probe the next page (last page
+    /// first, then binary search by seq; an uncounting
+    /// daemon walks forward), or fail named keeping the
+    /// first page. Bounded by [`MAX_JUMP_PROBES`] pages.
+    fn apply_jump_page(&mut self, offset: u64, page: FindPage) {
+        let Some(mut jump) = self.find_jump.take() else {
+            return;
+        };
+        jump.probes += 1;
+        if offset == 0 && jump.first.is_none() {
+            jump.first = Some(page.clone());
+        }
+        if let Some(index) = resolve_search_hit(&page.hits, jump.matched_seq) {
+            self.find_hits_offset = offset;
+            self.find_index = index;
+            self.find_searched.clone_from(&jump.query);
+            self.find = Load::Ready(page);
+            self.publish_find_target();
+            self.find_reveal = self.find_target.is_some();
+            return;
+        }
+        let next = self.jump_next_probe(&mut jump, offset, &page);
+        match next {
+            Some(next_offset) if jump.probes < MAX_JUMP_PROBES => {
+                let fetch = SearchFetch::Find {
+                    thread_id: jump.thread_id.clone(),
+                    query: jump.query.clone(),
+                    from: String::new(),
+                    to: String::new(),
+                    offset: next_offset,
+                };
+                self.find_jump = Some(jump);
+                self.queue(fetch);
+            }
+            _ => {
+                self.find_jump = Some(jump);
+                self.fail_jump(None);
+            }
+        }
+    }
+
+    /// The next probe offset for a jump page that did not
+    /// resolve, or `None` when probing is done (v1 order:
+    /// no more pages, the message's page already read, or
+    /// the binary bounds closed).
+    fn jump_next_probe(&self, jump: &mut FindJump, offset: u64, page: &FindPage) -> Option<u64> {
+        if let Some((lo, hi)) = jump.binary {
+            // Binary search between the ruled-out ranks.
+            if page.hits.is_empty() {
+                return None;
+            }
+            let (lo, hi) = match search_hit_page_direction(&page.hits, jump.matched_seq) {
+                // v1: `lo = max(lo + 1, offset + hits.length)`
+                // keeps the bound moving on a short page.
+                SearchHitPage::Later => (
+                    (lo + 1).max(offset + u64::try_from(page.hits.len()).unwrap_or(u64::MAX)),
+                    hi,
+                ),
+                SearchHitPage::Earlier => (lo, offset),
+                SearchHitPage::Here => return None,
+            };
+            jump.binary = Some((lo, hi));
+            if lo >= hi {
+                return None;
+            }
+            return Some(lo + (hi - lo) / 2);
+        }
+        if !page.truncated {
+            return None;
+        }
+        let Some(total) = page.total else {
+            // An older daemon does not count: walk forward,
+            // still bounded by the probe cap.
+            if page.hits.is_empty() {
+                return None;
+            }
+            return Some(offset + u64::try_from(page.hits.len()).unwrap_or(u64::MAX));
+        };
+        // Narrow from the page just read, then probe the
+        // last page first (the snippet is the newest
+        // matching message, so it is the likeliest holder).
+        let (low, high) = match search_hit_page_direction(&page.hits, jump.matched_seq) {
+            SearchHitPage::Later => (
+                offset + u64::try_from(page.hits.len()).unwrap_or(u64::MAX),
+                total,
+            ),
+            SearchHitPage::Earlier => (0, offset),
+            SearchHitPage::Here => return None,
+        };
+        if !jump.last_probed
+            && search_hit_page_direction(&page.hits, jump.matched_seq) == SearchHitPage::Later
+        {
+            jump.last_probed = true;
+            let last = low.max(total.saturating_sub(FIND_LIMIT));
+            if last <= offset {
+                return None;
+            }
+            return Some(last);
+        }
+        jump.binary = Some((low, high));
+        if low >= high {
+            return None;
+        }
+        Some(low + (high - low) / 2)
+    }
+
+    /// A jump that could not resolve (or whose probe
+    /// failed): the thread stays open, the first page
+    /// paints with no active match, and the failure names
+    /// itself (v1 settle + `jumpFailedToast`). A probe
+    /// error before any page paints as the find failure.
+    fn fail_jump(&mut self, reason: Option<String>) {
+        let Some(jump) = self.find_jump.take() else {
+            return;
+        };
+        self.find_searched.clone_from(&jump.query);
+        self.find_hits_offset = 0;
+        self.find_index = 0;
+        self.find_target = None;
+        self.find_reveal = false;
+        match (jump.first, reason) {
+            (Some(first), _) => self.find = Load::Ready(first),
+            (None, Some(reason)) => self.find.fail(reason),
+            (None, None) => self.find = Load::Ready(FindPage::default()),
+        }
+        self.notice = Some(JUMP_FAILED.to_owned());
     }
 
     /// Publish the active match for `find_index` (v1
@@ -1593,11 +1961,32 @@ impl Rest {
             }
             return;
         }
-        if !backwards && self.find_index >= hits - 1 && page.truncated {
-            let offset = u64::try_from(hits).unwrap_or(u64::MAX);
+        if !backwards && self.find_index >= hits - 1 && page.truncated && !self.find_paging {
+            let offset = self.find_hits_offset + u64::try_from(hits).unwrap_or(u64::MAX);
             self.find_select_next = true;
             self.queue_find(offset);
             self.find_index = hits - 1;
+            return;
+        }
+        // Before a jump window, the previous hit comes in
+        // with its page (v1 `selectPrev`).
+        if backwards && self.find_index == 0 && self.find_hits_offset > 0 && !self.find_paging {
+            self.find_select_prev = true;
+            self.queue_find_page(
+                self.find_hits_offset.saturating_sub(FIND_LIMIT),
+                FindPageMode::Page,
+            );
+            return;
+        }
+        // Wrapping forward from a jump window's end goes
+        // to the first match overall (v1 `replace`).
+        if !backwards
+            && self.find_index >= hits - 1
+            && !page.truncated
+            && self.find_hits_offset > 0
+            && !self.find_paging
+        {
+            self.queue_find_page(0, FindPageMode::Replace);
             return;
         }
         self.find_index = step_index(
@@ -2526,8 +2915,10 @@ enum PaletteAction {
     MigrateThread,
     Thread(usize),
     /// Archived thread by daemon id (viewing it never
-    /// un-archives it, v1).
-    ArchivedThread(String),
+    /// un-archives it, v1); a message-matched hit carries
+    /// its jump target (v1 `searchJumpTarget`), a title
+    /// hit opens plainly.
+    ArchivedThread(String, Option<SearchJumpTarget>),
     Project(usize),
     Task(usize),
     NewNote,
@@ -3055,7 +3446,10 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                     keys: &[],
                     glyph: &ARCHIVE,
                     color: 0x0083_BEEE,
-                    action: PaletteAction::ArchivedThread(row.id.clone()),
+                    action: PaletteAction::ArchivedThread(
+                        row.id.clone(),
+                        row.jump_target(&s.rest.palette_query.text),
+                    ),
                 });
             }
         }
@@ -4195,10 +4589,12 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             s.features.migrate_query = TextEdit::default();
         }
         PaletteAction::Thread(idx) => s.select_thread(idx),
-        PaletteAction::ArchivedThread(id) => {
+        PaletteAction::ArchivedThread(id, jump) => {
             // Viewing an archived thread never un-archives
             // it (v1); it is not in the sidebar lists, so
-            // open it by id directly.
+            // open it by id directly. A message hit opens
+            // at the matched message (v1 `jumpToSearchHit`
+            // seeds the find session); a title hit plainly.
             s.record_nav();
             s.rest.page = Page::Home;
             s.settings.open = false;
@@ -4206,8 +4602,11 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             s.new_chat = false;
             if id != s.open_thread {
                 s.open_thread = id.clone();
-                s.pending_open = Some(id);
+                s.pending_open = Some(id.clone());
                 s.transcript.clear();
+            }
+            if let Some(jump) = jump {
+                s.rest.jump_to_search_hit(&id, jump);
             }
         }
         PaletteAction::Project(pi) => {
@@ -4962,7 +5361,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
             || {
                 format!(
                     "{}{}",
-                    rows.len(),
+                    s.rest.find_hits_offset + u64::try_from(rows.len()).unwrap_or(u64::MAX),
                     if page.is_some_and(|page| page.truncated) {
                         "+"
                     } else {
@@ -4972,7 +5371,12 @@ fn find_bar(s: &State, t: Tokens) -> El {
             },
             |total| total.to_string(),
         );
-        format!("{} of {}", s.rest.find_index.min(rows.len() - 1) + 1, total)
+        format!(
+            "{} of {}",
+            s.rest.find_hits_offset
+                + u64::try_from(s.rest.find_index.min(rows.len() - 1) + 1).unwrap_or(u64::MAX),
+            total
+        )
     };
     let shown = rows.len().min(s.rest.find_render_cap);
     let more_shown = shown < rows.len();
@@ -5223,7 +5627,9 @@ fn find_bar(s: &State, t: Tokens) -> El {
             } else if let Some(total) = page.and_then(|page| page.total) {
                 format!(
                     "Show more ({} more)",
-                    total.saturating_sub(u64::try_from(rows.len()).unwrap_or(u64::MAX))
+                    total.saturating_sub(
+                        s.rest.find_hits_offset + u64::try_from(rows.len()).unwrap_or(u64::MAX)
+                    )
                 )
             } else {
                 "Show more results".to_owned()
@@ -5241,8 +5647,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     .on_press(move |s: &mut State| {
                         s.rest.find_render_cap += FIND_RENDER_PAGE;
                         if !more_shown {
-                            let offset =
-                                u64::try_from(s.rest.find.data().map_or(0, |p| p.hits.len()))
+                            let offset = s.rest.find_hits_offset
+                                + u64::try_from(s.rest.find.data().map_or(0, |p| p.hits.len()))
                                     .unwrap_or(u64::MAX);
                             s.rest.queue_find(offset);
                         }
@@ -10475,6 +10881,188 @@ mod tests {
         assert!(rest.find_key.is_none());
         assert!(rest.find_target.is_none(), "clear drops the target");
         assert!(rest.find_mark().is_none(), "clear drops the wash");
+    }
+
+    #[test]
+    fn archived_hit_jump_probes_and_resolves() {
+        let hit = |seq: i64, part: &str| FindHit {
+            seq,
+            part: part.to_owned(),
+            snippet: "swap".to_owned(),
+            role: Some("assistant".to_owned()),
+            at: None,
+        };
+        let page = |hits: Vec<FindHit>, truncated: bool, total: Option<u64>| {
+            Ok(SearchData::Find(FindPage {
+                hits,
+                truncated,
+                total,
+            }))
+        };
+        let jump = |seq: i64| SearchJumpTarget {
+            query: "swap".to_owned(),
+            matched_seq: seq,
+            matched_item_id: "m1".to_owned(),
+        };
+        // First page resolves: session seeded, target exact.
+        let mut rest = Rest::default();
+        rest.jump_to_search_hit("t9", jump(7));
+        assert!(rest.find_open);
+        assert_eq!(rest.find_query.text, "swap");
+        let pending = rest.take_pending();
+        assert_eq!(
+            pending,
+            [SearchFetch::Find {
+                thread_id: "t9".to_owned(),
+                query: "swap".to_owned(),
+                from: String::new(),
+                to: String::new(),
+                offset: 0,
+            }]
+        );
+        rest.apply(&pending[0], page(vec![hit(7, "message")], false, Some(1)));
+        assert_eq!(rest.find_target.as_ref().map(|t| t.seq), Some(7));
+        assert!(rest.find_reveal_pending(), "reveal owed");
+        assert_eq!(rest.find_searched, "swap");
+        // A reasoning hit at the matched seq is not the
+        // message the snippet promised: probing continues
+        // to the last page, then binary-searches.
+        let mut rest = Rest::default();
+        rest.jump_to_search_hit("t9", jump(900));
+        let first = rest.take_pending();
+        rest.apply(
+            &first[0],
+            page(vec![hit(1, "message"), hit(2, "message")], true, Some(1000)),
+        );
+        let pending = rest.take_pending();
+        assert_eq!(
+            pending,
+            [SearchFetch::Find {
+                thread_id: "t9".to_owned(),
+                query: "swap".to_owned(),
+                from: String::new(),
+                to: String::new(),
+                offset: 500,
+            }],
+            "last page probed second (newest snippet)"
+        );
+        rest.apply(
+            &pending[0],
+            page(
+                vec![hit(800, "message"), hit(900, "reasoning")],
+                false,
+                Some(1000),
+            ),
+        );
+        // Only reasoning at the matched seq and no further
+        // pages: the message part is gone, so the jump
+        // fails named and the first page paints.
+        assert!(
+            rest.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Couldn't jump"))
+        );
+        assert_eq!(rest.find.data().unwrap().hits.len(), 2);
+        assert_eq!(rest.find_hits_offset, 0);
+        assert!(rest.find_target.is_none());
+        // Binary search: matched seq between pages.
+        let mut rest = Rest::default();
+        rest.jump_to_search_hit("t9", jump(450));
+        let first = rest.take_pending();
+        rest.apply(&first[0], page(vec![hit(1, "message")], true, Some(1000)));
+        let last = rest.take_pending();
+        // Total grew between probes, so the last page is
+        // truncated and binary search engages (v1 order).
+        rest.apply(&last[0], page(vec![hit(900, "message")], true, Some(1500)));
+        let mid = rest.take_pending();
+        assert_eq!(
+            mid,
+            [SearchFetch::Find {
+                thread_id: "t9".to_owned(),
+                query: "swap".to_owned(),
+                from: String::new(),
+                to: String::new(),
+                offset: 250,
+            }],
+            "binary probe between ruled-out ranks"
+        );
+        rest.apply(
+            &mid[0],
+            page(
+                vec![hit(450, "message"), hit(451, "message")],
+                true,
+                Some(1000),
+            ),
+        );
+        assert_eq!(rest.find_hits_offset, 250);
+        assert_eq!(rest.find_index, 0);
+        assert_eq!(rest.find_target.as_ref().map(|t| t.seq), Some(450));
+        // Stepping prev from the window start loads the page
+        // before it and lands on its last new hit.
+        rest.step_find(Step::Prev, 0);
+        let prev = rest.take_pending();
+        assert_eq!(
+            prev,
+            [SearchFetch::Find {
+                thread_id: "t9".to_owned(),
+                query: "swap".to_owned(),
+                from: String::new(),
+                to: String::new(),
+                offset: 0,
+            }]
+        );
+        rest.apply(
+            &prev[0],
+            page(vec![hit(1, "message"), hit(2, "message")], true, Some(1000)),
+        );
+        assert_eq!(rest.find_hits_offset, 0);
+        assert_eq!(rest.find.data().unwrap().hits.len(), 4);
+        assert_eq!(rest.find_index, 1, "last prepended hit active");
+        // Uncounting daemon walks forward, bounded.
+        let mut rest = Rest::default();
+        rest.jump_to_search_hit("t9", jump(50));
+        let first = rest.take_pending();
+        rest.apply(&first[0], page(vec![hit(1, "message")], true, None));
+        let walk = rest.take_pending();
+        assert_eq!(
+            walk,
+            [SearchFetch::Find {
+                thread_id: "t9".to_owned(),
+                query: "swap".to_owned(),
+                from: String::new(),
+                to: String::new(),
+                offset: 1,
+            }]
+        );
+        rest.apply(&walk[0], page(vec![hit(50, "message")], false, None));
+        assert_eq!(rest.find_hits_offset, 1);
+        assert_eq!(rest.find_target.as_ref().map(|t| t.seq), Some(50));
+        // Probe failure before any page: find failure +
+        // named jump failure; criteria edit cancels probing.
+        let mut rest = Rest::default();
+        rest.jump_to_search_hit("t9", jump(50));
+        let first = rest.take_pending();
+        rest.apply(&first[0], Err("connection lost".to_owned()));
+        assert_eq!(rest.find.error(), Some("connection lost"));
+        assert!(rest.notice.is_some());
+        let mut rest = Rest::default();
+        rest.jump_to_search_hit("t9", jump(50));
+        let _ = rest.take_pending();
+        rest.find_query = TextEdit::new("other");
+        rest.tick(1.0, Link::Online, "t9");
+        assert!(rest.find_jump.is_none(), "criteria edit cancels");
+        // A query the matcher cannot take fails named, no fetch.
+        let mut rest = Rest::default();
+        rest.jump_to_search_hit(
+            "t9",
+            SearchJumpTarget {
+                query: "a\nb".to_owned(),
+                matched_seq: 1,
+                matched_item_id: "m".to_owned(),
+            },
+        );
+        assert!(rest.take_pending().is_empty());
+        assert!(rest.notice.is_some());
     }
 
     #[test]
