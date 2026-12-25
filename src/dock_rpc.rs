@@ -179,6 +179,13 @@ pub enum DockFetch {
         /// Diff source picked in the strip.
         source: DiffSource,
     },
+    /// Branch base candidates (`git.branches`, v1 loads
+    /// once when the Branch source first shows; a failure
+    /// leaves the automatic base working, never an error).
+    Branches {
+        /// Owning project.
+        project_id: String,
+    },
     /// One file's patch for Find in diff (v1 DiffPane find:
     /// `threads.diff{thread_id, source, path,
     /// include_patch:true}`, loaded one file at a time).
@@ -413,6 +420,43 @@ pub struct ChangeRow {
     pub generated: bool,
     /// Binary change (no line counts).
     pub binary: bool,
+}
+
+/// One branch base candidate (v1 `BranchInfo` subset the
+/// picker paints; upstream/remote/committed_at unpainted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRow {
+    /// Branch name (`origin/feature` for remote-tracking).
+    pub name: String,
+    /// Checked out here: never a base candidate (v1 filter).
+    pub is_current: bool,
+}
+
+/// Base picker page size (v1 `BASE_PAGE_SIZE`).
+pub const BASE_PAGE_SIZE: usize = 32;
+
+/// Candidates matching the picker search (v1 `DiffBaseMenu`):
+/// current branch excluded; a blank query keeps daemon
+/// order; otherwise case-sensitive hits rank before
+/// case-insensitive-only hits (v1 exact-before-folded;
+/// diacritic folding is the search lane's, not faked here).
+pub fn base_matches<'a>(bases: &'a [BranchRow], query: &str) -> Vec<&'a BranchRow> {
+    let candidates: Vec<&BranchRow> = bases.iter().filter(|b| !b.is_current).collect();
+    let needle = query.trim();
+    if needle.is_empty() {
+        return candidates;
+    }
+    let lower = needle.to_lowercase();
+    let (mut exact, mut folded) = (Vec::new(), Vec::new());
+    for branch in candidates {
+        if branch.name.contains(needle) {
+            exact.push(branch);
+        } else if branch.name.to_lowercase().contains(&lower) {
+            folded.push(branch);
+        }
+    }
+    exact.extend(folded);
+    exact
 }
 
 /// One turn checkpoint (Turn source picker data).
@@ -670,6 +714,8 @@ pub enum DockData {
         /// never revalidates or rechecks (v1 skips it).
         truncated: Truncated,
     },
+    /// Branch base candidates (`git.branches`).
+    Branches(Vec<BranchRow>),
     /// History page + whether older commits exist.
     History {
         /// Commits, newest first.
@@ -1186,6 +1232,23 @@ pub fn parse_diff(result: &Value) -> (Vec<ChangeRow>, Option<String>) {
         .unwrap_or_default();
     files.sort_by_key(|file| file.generated);
     (files, opt_str(result, "base"))
+}
+
+/// Parses `git.branches` (`{branches:[BranchInfo]}`).
+pub fn parse_branches(result: &Value) -> Vec<BranchRow> {
+    result
+        .get("branches")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| !str_field(row, "name").is_empty())
+                .map(|row| BranchRow {
+                    name: str_field(row, "name").to_owned(),
+                    is_current: bool_field(row, "is_current"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Parses `threads.checkpoints`.
@@ -1931,6 +1994,42 @@ mod tests {
             .params(),
             json!({"kind": "commit", "commit": "a41f9c2"})
         );
+    }
+
+    #[test]
+    fn branch_candidates_parse_page_and_search_like_v1() {
+        // v1 DiffBaseMenu.test.tsx: 100 branches page 32 at
+        // a time, search reaches beyond the visible page;
+        // the current branch is never a candidate.
+        let mut rows: Vec<Value> = (0..100)
+            .map(|i| {
+                json!({"name": format!("feature/{i}"), "is_current": false,
+                            "committed_at": 0})
+            })
+            .collect();
+        rows.push(json!({"name": "main", "is_current": true, "committed_at": 0}));
+        rows.push(json!({"name": "", "is_current": false}));
+        let bases = parse_branches(&json!({"branches": rows}));
+        assert_eq!(bases.len(), 101);
+        let all = base_matches(&bases, "");
+        assert_eq!(all.len(), 100);
+        assert_eq!(all[31].name, "feature/31");
+        assert_eq!(all[32].name, "feature/32");
+        let found = base_matches(&bases, "feature/99");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "feature/99");
+        // Exact-case hits rank before folded-only hits.
+        let mixed = parse_branches(&json!({"branches": [
+            {"name": "Release/1", "is_current": false},
+            {"name": "release/2", "is_current": false},
+        ]}));
+        let ranked: Vec<&str> = base_matches(&mixed, "release")
+            .iter()
+            .map(|b| b.name.as_str())
+            .collect();
+        assert_eq!(ranked, ["release/2", "Release/1"]);
+        assert!(base_matches(&mixed, "nope").is_empty());
+        assert!(parse_branches(&json!({})).is_empty());
     }
 
     #[test]

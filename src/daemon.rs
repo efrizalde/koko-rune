@@ -31,9 +31,9 @@ use serde_json::{Value, json};
 
 use crate::dock_rpc::{
     ChangesData, DockData, DockFetch, EDITABLE_BYTES, GitAction, HISTORY_PAGE, LINKS_LIMIT,
-    LinksKind, git_notice, parse_artifacts, parse_diff, parse_file, parse_file_saved,
-    parse_find_patch, parse_git, parse_history, parse_issues, parse_note, parse_notes, parse_pulls,
-    parse_search, parse_tree, parse_turns, publish_prompt,
+    LinksKind, git_notice, parse_artifacts, parse_branches, parse_diff, parse_file,
+    parse_file_saved, parse_find_patch, parse_git, parse_history, parse_issues, parse_note,
+    parse_notes, parse_pulls, parse_search, parse_tree, parse_turns, publish_prompt,
 };
 use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
 use crate::rest::{
@@ -3177,6 +3177,12 @@ impl Client<'_> {
                     turns,
                 })))
             }
+            DockFetch::Branches { project_id } => self
+                .call_rpc(
+                    "git.branches",
+                    json!({ "project_id": project_id, "include_remote": true }),
+                )?
+                .map(|result| DockData::Branches(parse_branches(&result))),
             DockFetch::FindPatch {
                 thread_id,
                 source,
