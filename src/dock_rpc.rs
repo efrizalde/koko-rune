@@ -80,6 +80,19 @@ impl DiffSource {
             Self::Commit { commit } => json!({ "kind": "commit", "commit": commit }),
         }
     }
+
+    /// Identity a queued diff comment revalidates against
+    /// (v1 `diffSourceKey`): same source, same turn/commit.
+    pub fn comment_key(&self) -> String {
+        match self {
+            Self::Thread => "thread".into(),
+            Self::Turn { turn_id } => format!("turn:{turn_id}"),
+            Self::Uncommitted => "uncommitted".into(),
+            Self::Staged => "staged".into(),
+            Self::Branch { base } => format!("branch:{}", base.as_deref().unwrap_or("")),
+            Self::Commit { commit } => format!("commit:{commit}"),
+        }
+    }
 }
 
 /// One per-file git write (v1 `actOnFiles` kinds, #109/#1623):
@@ -170,6 +183,20 @@ pub enum DockFetch {
     /// `threads.diff{thread_id, source, path,
     /// include_patch:true}`, loaded one file at a time).
     FindPatch {
+        /// Thread whose workspace is read.
+        thread_id: String,
+        /// Diff source the patch belongs to.
+        source: DiffSource,
+        /// Changed file whose patch loads.
+        path: String,
+    },
+    /// One file's patch for diff line comments (v1 FileDiff
+    /// `threads.diff{..., include_patch:true}`): anchors a
+    /// new comment, revalidates the file's queue, and (with
+    /// the thread source) rechecks turn/commit comments for
+    /// stale marking. Same wire call as FindPatch; separate
+    /// fetch so find's load bookkeeping stays its own.
+    CommentPatch {
         /// Thread whose workspace is read.
         thread_id: String,
         /// Diff source the patch belongs to.
@@ -633,6 +660,14 @@ pub enum DockData {
         /// Unified patch text (may be empty).
         patch: String,
         /// The daemon cut the patch short.
+        truncated: Truncated,
+    },
+    /// One file's patch for diff line comments.
+    CommentPatch {
+        /// Unified patch text (may be empty).
+        patch: String,
+        /// The daemon cut the patch short; a truncated patch
+        /// never revalidates or rechecks (v1 skips it).
         truncated: Truncated,
     },
     /// History page + whether older commits exist.
