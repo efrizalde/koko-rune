@@ -2291,6 +2291,26 @@ impl Tense {
     }
 }
 
+/// Whether a call settled in error, for label arms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Ok,
+    Error,
+}
+
+impl Outcome {
+    fn is_error(self) -> bool {
+        self == Self::Error
+    }
+}
+
+/// Which changed-paths arm a call gets (v1 `edit` flag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangedFor {
+    Edit,
+    Other,
+}
+
 /// What kind of work a tool call is, for live naming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivityKind {
@@ -2331,10 +2351,24 @@ impl Activity {
     }
 
     fn text(&self) -> String {
-        if self.detail.is_empty() {
+        // An empty verb means the detail is the whole label
+        // (agent-item/orchestration/preview rows, v1 `line`
+        // with a full label and no detail split).
+        if self.verb.is_empty() {
+            self.detail.clone()
+        } else if self.detail.is_empty() {
             self.verb.to_owned()
         } else {
             format!("{} {}", self.verb, self.detail)
+        }
+    }
+
+    fn labelled(kind: ActivityKind, label: String) -> Self {
+        Self {
+            kind,
+            verb: "",
+            detail: label,
+            image: false,
         }
     }
 }
@@ -2418,8 +2452,7 @@ fn title_case_words(value: &str) -> String {
 }
 
 /// v1 `humanizeToolName`: a provider namespace is context,
-/// its transport spelling is not. Agent-item/orchestration
-/// labels are their own surfaces (owed), not guessed here.
+/// its transport spelling is not.
 fn humanize_tool_name(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     if lower == "web__run" {
@@ -2497,15 +2530,106 @@ fn changed_file_paths(input: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Changed paths, else ACP locations (v1 `changedPaths`
-/// without its patch-header arm; patch paths stay owed).
-fn changed_paths(input: &serde_json::Value) -> Vec<String> {
-    let paths = changed_file_paths(input);
-    if paths.is_empty() {
-        location_paths(input)
-    } else {
-        paths
+/// Full multi-line text under a key (v1 `inputText`): a
+/// string as-is (trimmed), or a string list joined by
+/// newlines. Unlike `input_string`, no first-line cut —
+/// patch headers live past line one.
+fn input_text(input: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| match input.get(key) {
+        Some(serde_json::Value::String(text)) if !text.trim().is_empty() => {
+            Some(text.trim().to_owned())
+        }
+        Some(serde_json::Value::Array(parts)) => {
+            let lines: Vec<&str> = parts
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<Vec<_>>>()?;
+            let joined = lines.join("\n");
+            (!joined.trim().is_empty()).then(|| joined.trim().to_owned())
+        }
+        _ => None,
+    })
+}
+
+/// Paths a patch text names (v1 `patchPaths`): OMP
+/// hashline headers (`[path#ab12]`, optionally after
+/// `*** Begin Patch`) name the file even when an edit
+/// failed before producing a result; so do the
+/// `*** Add/Update/Delete/Edit File:` headers. Any other
+/// text names nothing.
+fn patch_paths(input: &serde_json::Value) -> Vec<String> {
+    let Some(text) = input_text(input, &["input", "patch", "patchText", "patch_text"]) else {
+        return Vec::new();
+    };
+    let hashline = text.starts_with('[')
+        || (text.starts_with("*** Begin Patch")
+            && text["*** Begin Patch".len()..]
+                .trim_start_matches([' ', '\t', '\r', '\n'])
+                .starts_with('['));
+    if !hashline && !text.starts_with("*** ") {
+        return Vec::new();
     }
+    let mut paths: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let raw = if hashline {
+            line.strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+                .map(str::trim)
+        } else {
+            ["Add", "Update", "Delete", "Edit"].iter().find_map(|verb| {
+                line.strip_prefix(&format!("*** {verb} File:"))
+                    .map(str::trim)
+            })
+        };
+        let Some(raw) = raw.filter(|path| !path.is_empty()) else {
+            continue;
+        };
+        // Hashline tags carry a 4-hex content hash; either
+        // spelling may be quoted.
+        let untagged = if hashline {
+            match raw.rsplit_once('#') {
+                Some((path, tag))
+                    if tag.len() == 4 && tag.chars().all(|c| c.is_ascii_hexdigit()) =>
+                {
+                    path
+                }
+                _ => raw,
+            }
+        } else {
+            raw
+        };
+        let path = untagged
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .or_else(|| {
+                untagged
+                    .strip_prefix('\'')
+                    .and_then(|rest| rest.strip_suffix('\''))
+            })
+            .unwrap_or(untagged);
+        if !path.is_empty() && !paths.iter().any(|seen| seen == path) {
+            paths.push(path.to_owned());
+        }
+    }
+    paths
+}
+
+/// Changed paths (v1 `changedPaths`): `changes[]` first,
+/// else ACP locations; an edit naming neither a location
+/// nor a direct path falls back to its patch headers.
+fn changed_paths(input: &serde_json::Value, arm: ChangedFor) -> Vec<String> {
+    let paths = changed_file_paths(input);
+    if !paths.is_empty() {
+        return paths;
+    }
+    let locations = location_paths(input);
+    if !locations.is_empty()
+        || arm == ChangedFor::Other
+        || input_string(input, &["file_path", "filePath", "path"]).is_some()
+    {
+        return locations;
+    }
+    patch_paths(input)
 }
 
 /// Web-search query (v1 `inputQuery`): direct keys, then
@@ -3334,14 +3458,364 @@ fn command_activity(raw_command: &str, tense: Tense) -> Activity {
     )
 }
 
-/// Activity line for one tool call (v1 `toolLine` at
-/// 62b5248, tense by `complete`). Agent-item, orchestration
-/// and preview-open labels are their own surfaces in v1
-/// and stay owed here; those calls read as humanized
-/// "Using …" rather than a guessed label.
+/// The `koko_<tool>` a call ran under any harness spelling
+/// (v1 agentItemTools/orchestrationTools/previewTool
+/// patterns): the name, lowercased, ends with
+/// `koko_<tool>` at a non-alphanumeric boundary.
+fn koko_tool<'a>(name: &str, tools: &[&'a str]) -> Option<&'a str> {
+    let lower = name.to_ascii_lowercase();
+    tools.iter().copied().find(|tool| {
+        let suffix = format!("koko_{tool}");
+        lower.strip_suffix(&suffix).is_some_and(|head| {
+            head.chars()
+                .last()
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+        })
+    })
+}
+
+const AGENT_ITEM_TOOLS: [&str; 10] = [
+    "notes_search",
+    "note_read",
+    "tasks_list",
+    "task_read",
+    "note_create",
+    "note_append",
+    "note_update",
+    "task_create",
+    "task_update",
+    "task_claim",
+];
+
+const ORCHESTRATION_TOOLS: [&str; 8] = [
+    "agent_delegate",
+    "agent_status",
+    "agent_wait",
+    "agent_cancel",
+    "agent_capabilities",
+    "thread_interrupt",
+    "thread_rename",
+    "thread_send",
+];
+
+/// A quoted title for a row label (v1 `quoted`): one
+/// line, clipped, curly quotes; empty when nothing named.
+fn quoted_label(title: &str, max: usize) -> String {
+    let clean = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return String::new();
+    }
+    let clipped: String = clean.chars().take(max).collect();
+    format!("\u{201c}{clipped}\u{201d}")
+}
+
+/// What an agent-item result names (v1
+/// `parseAgentItemResult`, the label arms): a note title,
+/// a task key, and how many more tasks one claim took.
+/// The daemon's JSON rides whatever envelope the harness
+/// put around it (MCP content text, nested result), so
+/// walk the same keys v1 `findToolJson` walks.
+fn agent_item_result(output: &str) -> (String, String, usize) {
+    fn visit(value: &serde_json::Value, depth: usize) -> Option<(String, String, usize)> {
+        if depth > 6 {
+            return None;
+        }
+        match value {
+            serde_json::Value::String(text) => {
+                let text = text.trim();
+                if !text.starts_with('{') || text.len() > 512 * 1024 {
+                    return None;
+                }
+                visit(&serde_json::from_str(text).ok()?, depth + 1)
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(|item| visit(item, depth + 1)),
+            serde_json::Value::Object(fields) => {
+                let kind = fields
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let id = fields
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if !id.is_empty() && (kind == "note" || kind == "task") {
+                    let title = if kind == "note" {
+                        fields
+                            .get("title")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned()
+                    } else {
+                        String::new()
+                    };
+                    let key = if kind == "task" {
+                        fields
+                            .get("key")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned()
+                    } else {
+                        String::new()
+                    };
+                    let more = fields
+                        .get("claimed")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, |claimed| claimed.len().saturating_sub(1));
+                    return Some((title, key, more));
+                }
+                [
+                    "structuredContent",
+                    "structured",
+                    "result",
+                    "content",
+                    "contentItems",
+                    "_koko_content",
+                    "output",
+                    "text",
+                ]
+                .iter()
+                .find_map(|key| fields.get(*key).and_then(|v| visit(v, depth + 1)))
+            }
+            _ => None,
+        }
+    }
+    visit(&parse_input(output), 0).unwrap_or_default()
+}
+
+/// A task key the agent passed (`ADE-14`), not an id or
+/// link (v1 `inputTaskKey`).
+fn input_task_key(input: &serde_json::Value) -> String {
+    let task = input
+        .get("task")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let valid = task.split_once('-').is_some_and(|(head, tail)| {
+        !head.is_empty()
+            && head.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && head.chars().all(|c| c.is_ascii_alphanumeric())
+            && !tail.is_empty()
+            && tail.chars().all(|c| c.is_ascii_digit())
+    });
+    if valid {
+        task.to_ascii_uppercase()
+    } else {
+        String::new()
+    }
+}
+
+/// One agent-item row's label (v1 `agentItemLabel`).
+fn agent_item_label(
+    tool: &str,
+    call: &ToolCall,
+    input: &serde_json::Value,
+    tense: Tense,
+    outcome: Outcome,
+) -> String {
+    let complete = tense.complete();
+    let is_error = outcome.is_error();
+    let (note_title, result_key, more) = agent_item_result(&call.output);
+    let mut key = if result_key.is_empty() {
+        input_task_key(input)
+    } else {
+        result_key
+    };
+    if more > 0 {
+        key = format!("{key} +{more}");
+    }
+    let note_title = quoted_label(&note_title, 60);
+    let query = input
+        .get("query")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if is_error {
+        return match tool {
+            "notes_search" => "Failed to search notes".to_owned(),
+            "note_read" => "Failed to read a note".to_owned(),
+            "tasks_list" => "Failed to list tasks".to_owned(),
+            "task_read" if !key.is_empty() => format!("Failed to read {key}"),
+            "task_read" => "Failed to read a task".to_owned(),
+            "note_create" => "Failed to create a note".to_owned(),
+            "note_append" => "Failed to add to a note".to_owned(),
+            "note_update" => "Failed to update a note".to_owned(),
+            "task_create" => "Failed to create a task".to_owned(),
+            "task_update" if !key.is_empty() => format!("Failed to update {key}"),
+            "task_update" => "Failed to update a task".to_owned(),
+            "task_claim" if !key.is_empty() => format!("Failed to claim {key}"),
+            _ => "Failed to claim a task".to_owned(),
+        };
+    }
+    match tool {
+        "notes_search" => {
+            let verb = if complete { "Searched" } else { "Searching" };
+            if query.is_empty() {
+                format!("{verb} notes")
+            } else {
+                format!("{verb} notes for {}", quoted_label(query, 60))
+            }
+        }
+        "note_read" if complete && !note_title.is_empty() => format!("Read note {note_title}"),
+        "note_read" if complete => "Read a note".to_owned(),
+        "note_read" => "Reading a note".to_owned(),
+        "tasks_list" if complete => "Listed tasks".to_owned(),
+        "tasks_list" => "Listing tasks".to_owned(),
+        "task_read" if complete && !key.is_empty() => format!("Read task {key}"),
+        "task_read" if complete => "Read a task".to_owned(),
+        "task_read" if !key.is_empty() => format!("Reading task {key}"),
+        "task_read" => "Reading a task".to_owned(),
+        "note_create" if complete => "Created note".to_owned(),
+        "note_create" => "Creating a note".to_owned(),
+        "note_append" if complete => "Added to note".to_owned(),
+        "note_append" => "Adding to a note".to_owned(),
+        "note_update" if complete => "Updated note".to_owned(),
+        "note_update" => "Updating a note".to_owned(),
+        "task_create" if complete => "Created task".to_owned(),
+        "task_create" => "Creating a task".to_owned(),
+        "task_update" if complete && !key.is_empty() => format!("Updated task {key}"),
+        "task_update" if complete => "Updated a task".to_owned(),
+        "task_update" if !key.is_empty() => format!("Updating task {key}"),
+        "task_update" => "Updating a task".to_owned(),
+        "task_claim" if complete && !key.is_empty() => format!("Claimed {key}"),
+        "task_claim" if complete => "Claimed a task".to_owned(),
+        "task_claim" if !key.is_empty() => format!("Claiming {key}"),
+        _ => "Claiming a task".to_owned(),
+    }
+}
+
+/// One orchestration row's label (v1 `orchestrationLabel`;
+/// delegate/send have richer rows in v1, this is the
+/// one-line arm `toolLine` uses).
+fn orchestration_label(tool: &str, tense: Tense, outcome: Outcome) -> &'static str {
+    let complete = tense.complete();
+    if outcome.is_error() {
+        return match tool {
+            "agent_delegate" => "Unable to delegate",
+            "agent_status" => "Unable to check delegated agents",
+            "agent_wait" => "Unable to wait for delegated agents",
+            "agent_cancel" => "Unable to stop a delegated agent",
+            "agent_capabilities" => "Unable to list agents",
+            "thread_interrupt" => "Unable to stop a thread",
+            "thread_rename" => "Unable to rename a thread",
+            _ => "Unable to send a message",
+        };
+    }
+    match (tool, complete) {
+        ("agent_delegate", true) => "Delegated an agent",
+        ("agent_delegate", false) => "Delegating an agent",
+        ("agent_status", true) => "Checked delegated agents",
+        ("agent_status", false) => "Checking delegated agents",
+        ("agent_wait", true) => "Waited for delegated agents",
+        ("agent_wait", false) => "Waiting for delegated agents",
+        ("agent_cancel", true) => "Stopped a delegated agent",
+        ("agent_cancel", false) => "Stopping a delegated agent",
+        ("agent_capabilities", true) => "Listed available agents",
+        ("agent_capabilities", false) => "Listing available agents",
+        ("thread_interrupt", true) => "Stopped a thread",
+        ("thread_interrupt", false) => "Stopping a thread",
+        ("thread_rename", true) => "Renamed a thread",
+        ("thread_rename", false) => "Renaming a thread",
+        (_, true) => "Sent a message",
+        (_, false) => "Sending a message",
+    }
+}
+
+/// One preview-open row's label (v1 `previewToolLabel`):
+/// "Opened preview · mockup.html" — title, else file
+/// name, else host.
+fn preview_label(input: &serde_json::Value, tense: Tense, outcome: Outcome) -> String {
+    let complete = tense.complete();
+    if outcome.is_error() {
+        return "Unable to open preview".to_owned();
+    }
+    let verb = if complete { "Opened" } else { "Opening" };
+    let target = input
+        .get("target")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if target.is_empty() {
+        return format!("{verb} preview");
+    }
+    let title = input
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let name = if !title.is_empty() {
+        title.to_owned()
+    } else if target.to_ascii_lowercase().starts_with("http://")
+        || target.to_ascii_lowercase().starts_with("https://")
+    {
+        target
+            .split("://")
+            .nth(1)
+            .unwrap_or(target)
+            .split(['/', '?', '#', ':'])
+            .next()
+            .unwrap_or(target)
+            .to_owned()
+    } else {
+        let clean = target
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(target)
+            .trim_end_matches('/');
+        clean.rsplit('/').next().unwrap_or(target).to_owned()
+    };
+    format!("{verb} preview \u{b7} {name}")
+}
+
+/// Whether a call drove the user's computer (v1
+/// `toolSurface` name arm + result `_meta` kind): the
+/// summary counts those apart.
+fn is_computer_call(call: &ToolCall) -> bool {
+    let lower = call.name.to_ascii_lowercase();
+    let named = lower.contains("computer_use")
+        || lower.contains("computer use")
+        || lower.contains("computer-use")
+        || lower.contains("koko_computer_")
+        || lower.split([':', '/', '_']).any(|part| part == "cua");
+    if named {
+        return true;
+    }
+    let output = parse_input(&call.output);
+    let meta = output
+        .get("result")
+        .and_then(|result| result.get("_meta"))
+        .or_else(|| output.get("_meta"));
+    meta.and_then(|meta| meta.get("codex/toolSurface"))
+        .and_then(|surface| surface.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        == Some("computerUse")
+}
+
+/// Activity line for one tool call (v1 `toolLine`,
+/// tense by `complete`).
 fn tool_activity(call: &ToolCall, tense: Tense) -> Activity {
+    tool_activity_state(call, tense, Outcome::Ok)
+}
+
+fn tool_activity_state(call: &ToolCall, tense: Tense, outcome: Outcome) -> Activity {
     let complete = tense.complete();
     let input = parse_input(&call.input);
+    // Koko's own tools name themselves first (v1 order):
+    // notes/tasks, orchestration, preview-open.
+    if let Some(tool) = koko_tool(&call.name, &AGENT_ITEM_TOOLS) {
+        return Activity::labelled(
+            ActivityKind::Other,
+            agent_item_label(tool, call, &input, tense, outcome),
+        );
+    }
+    if let Some(tool) = koko_tool(&call.name, &ORCHESTRATION_TOOLS) {
+        return Activity::labelled(
+            ActivityKind::Delegate,
+            orchestration_label(tool, tense, outcome).to_owned(),
+        );
+    }
+    if koko_tool(&call.name, &["preview_open"]).is_some() {
+        return Activity::labelled(ActivityKind::Other, preview_label(&input, tense, outcome));
+    }
     let tool = normalized(&call.name);
     let leaf = tool_leaf(&call.name);
     let namespaced = call.name.contains("__") || call.name.starts_with("mcp:");
@@ -3416,7 +3890,7 @@ fn tool_activity(call: &ToolCall, tense: Tense) -> Activity {
         || leaf.starts_with("removefile")
         || leaf.starts_with("unlink")
     {
-        let paths: Vec<String> = changed_paths(&input)
+        let paths: Vec<String> = changed_paths(&input, ChangedFor::Other)
             .iter()
             .map(|path| compact_path(path))
             .collect();
@@ -3480,7 +3954,7 @@ fn tool_activity(call: &ToolCall, tense: Tense) -> Activity {
         || leaf.starts_with("updatefile")
         || leaf.starts_with("applypatch")
     {
-        let paths: Vec<String> = changed_paths(&input)
+        let paths: Vec<String> = changed_paths(&input, ChangedFor::Edit)
             .iter()
             .map(|path| compact_path(path))
             .collect();
@@ -4241,7 +4715,14 @@ fn tool_target(call: &ToolCall, activity: &Activity) -> Option<ToolTarget> {
         | ActivityKind::Write
         | ActivityKind::Delete
         | ActivityKind::Move => {
-            let changed = changed_paths(&input);
+            let changed = changed_paths(
+                &input,
+                if activity.kind == ActivityKind::Edit {
+                    ChangedFor::Edit
+                } else {
+                    ChangedFor::Other
+                },
+            );
             if !changed.is_empty() {
                 return Some(ToolTarget::Files(changed));
             }
@@ -4391,8 +4872,8 @@ fn live_action(call: &ToolCall) -> String {
 
 /// Settled summary phrases (v1 `toolSummaryPhrases`):
 /// counted by category in importance order, reads/edits by
-/// distinct file. Agent-item/computer categories are their
-/// own surfaces (owed); those calls count as tools here.
+/// distinct file; computer, agent-item and orchestration
+/// calls count in their own categories.
 fn summary_phrases(tools: &[&ToolCall]) -> Vec<String> {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Category {
@@ -4402,6 +4883,9 @@ fn summary_phrases(tools: &[&ToolCall]) -> Vec<String> {
         ImageRead,
         Search,
         Agent,
+        Computer,
+        Item,
+        ItemWrite,
         Tool,
     }
     let mut counts: std::collections::BTreeMap<Category, usize> = std::collections::BTreeMap::new();
@@ -4409,7 +4893,25 @@ fn summary_phrases(tools: &[&ToolCall]) -> Vec<String> {
         std::collections::BTreeMap::new();
     for call in tools {
         let activity = tool_activity(call, Tense::Settled);
-        let category = if activity.image {
+        // v1 order: computer surface, then agent-item,
+        // then orchestration as a plain tool.
+        let category = if is_computer_call(call) {
+            Category::Computer
+        } else if let Some(tool) = koko_tool(&call.name, &AGENT_ITEM_TOOLS) {
+            if tool.ends_with("_create")
+                || tool.ends_with("_append")
+                || tool.ends_with("_update")
+                || tool.ends_with("_claim")
+            {
+                Category::ItemWrite
+            } else if tool == "notes_search" || tool == "tasks_list" {
+                Category::Search
+            } else {
+                Category::Item
+            }
+        } else if koko_tool(&call.name, &ORCHESTRATION_TOOLS).is_some() {
+            Category::Tool
+        } else if activity.image {
             Category::ImageRead
         } else {
             match activity.kind {
@@ -4429,7 +4931,14 @@ fn summary_phrases(tools: &[&ToolCall]) -> Vec<String> {
             Category::Read | Category::ImageRead | Category::Edit
         ) {
             let input = parse_input(&call.input);
-            let mut keys = changed_paths(&input);
+            let mut keys = changed_paths(
+                &input,
+                if activity.kind == ActivityKind::Edit {
+                    ChangedFor::Edit
+                } else {
+                    ChangedFor::Other
+                },
+            );
             if keys.is_empty()
                 && let Some(direct) = input_string(&input, &["file_path", "filePath", "path"])
             {
@@ -4477,6 +4986,23 @@ fn summary_phrases(tools: &[&ToolCall]) -> Vec<String> {
             }
             Category::Agent => {
                 format!("delegated {count} {}", plural("task"))
+            }
+            Category::Computer => {
+                format!("used your computer {count} {}", plural("time"))
+            }
+            Category::Item => {
+                if count == 1 {
+                    "read 1 note or task".to_owned()
+                } else {
+                    format!("read {count} notes and tasks")
+                }
+            }
+            Category::ItemWrite => {
+                if count == 1 {
+                    "changed 1 note or task".to_owned()
+                } else {
+                    format!("changed {count} notes and tasks")
+                }
             }
             Category::Tool => format!("used {count} {}", plural("tool")),
         }
@@ -4688,12 +5214,17 @@ pub fn has_live_work(turn: &Turn) -> bool {
 /// A live member row's words (v1 `memberVerb`): tense by
 /// state, "Failed to …" for the kinds that name it.
 fn member_label(call: &ToolCall) -> String {
-    let activity = tool_activity(
+    let activity = tool_activity_state(
         call,
         if call.complete {
             Tense::Settled
         } else {
             Tense::Live
+        },
+        if call.is_error && !call.result_unknown {
+            Outcome::Error
+        } else {
+            Outcome::Ok
         },
     );
     if call.is_error && !call.result_unknown {
@@ -6055,6 +6586,116 @@ mod tests {
         let summary = run_summary(&tools, RunWait::Waiting);
         assert_eq!(summary.label, "Read image shot.png");
         assert_eq!(summary.live.as_deref(), Some("thinking"));
+    }
+
+    #[test]
+    fn koko_tool_labels_and_summary_categories_match_v1() {
+        // Agent items under any harness spelling, tense +
+        // error + result-named title/key (v1 agentItemLabel).
+        let label = |call: &ToolCall| member_label(call);
+        let mut note = settled_call("mcp__koko__koko_note_read", json!({"note": "n1"}));
+        note.output = json!({"content": [{"type": "text", "text":
+            "{\"kind\":\"note\",\"id\":\"n1\",\"title\":\"Release  plan\"}"}]})
+        .to_string();
+        assert_eq!(label(&note), "Read note \u{201c}Release plan\u{201d}");
+        assert_eq!(
+            label(&live_call("koko_notes_search", json!({"query": "scroll"}))),
+            "Searching notes for \u{201c}scroll\u{201d}"
+        );
+        let mut claim = settled_call("koko_task_claim", json!({"task": "ade-14"}));
+        claim.output =
+            json!({"kind": "task", "id": "t1", "key": "ADE-14", "claimed": [{}, {}, {}]})
+                .to_string();
+        assert_eq!(label(&claim), "Claimed ADE-14 +2");
+        let mut failed = settled_call("koko_task_update", json!({"task": "ADE-9"}));
+        failed.is_error = true;
+        assert_eq!(label(&failed), "Failed to update ADE-9");
+        // A lookalike suffix at no boundary is not Koko's.
+        assert_ne!(
+            label(&settled_call("xkoko_task_claim", json!({}))),
+            "Claimed a task"
+        );
+        // Orchestration + preview-open one-liners.
+        assert_eq!(
+            label(&live_call("mcp__koko__koko_agent_wait", json!({}))),
+            "Waiting for delegated agents"
+        );
+        let mut rename = settled_call("koko_thread_rename", json!({}));
+        rename.is_error = true;
+        assert_eq!(label(&rename), "Unable to rename a thread");
+        assert_eq!(
+            label(&settled_call(
+                "koko_preview_open",
+                json!({"target": "docs/mockup.html?v=2"})
+            )),
+            "Opened preview \u{b7} mockup.html"
+        );
+        assert_eq!(
+            label(&live_call(
+                "koko_preview_open",
+                json!({"target": "https://example.com:8443/x"})
+            )),
+            "Opening preview \u{b7} example.com"
+        );
+        // Summary categories: items read/changed apart,
+        // orchestration a plain tool, computer its own.
+        let tools = vec![
+            settled_call("koko_note_read", json!({})),
+            settled_call("koko_task_read", json!({})),
+            settled_call("koko_task_create", json!({})),
+            settled_call("koko_notes_search", json!({"query": "x"})),
+            settled_call("koko_agent_status", json!({})),
+            settled_call("mcp__cua__click", json!({})),
+        ];
+        assert_eq!(
+            run_summary(&tools, RunWait::Settled).label,
+            "Searched 1 time \u{b7} used your computer 1 time \u{b7} read 2 notes and tasks \u{b7} changed 1 note or task \u{b7} used 1 tool"
+        );
+        // Grouped image reads: distinct images, repeats once.
+        let tools = vec![
+            settled_call("Read", json!({"file_path": "/w/a.png"})),
+            settled_call("Read", json!({"file_path": "/w/b.jpg"})),
+            settled_call("Read", json!({"file_path": "/w/a.png"})),
+            settled_call("Read", json!({"file_path": "/w/c.ts"})),
+        ];
+        assert_eq!(
+            run_summary(&tools, RunWait::Settled).label,
+            "Read 1 file \u{b7} read 2 images"
+        );
+    }
+
+    #[test]
+    fn patch_header_paths_name_failed_edits() {
+        // v1 patchPaths: hashline + *** File headers, only
+        // for an edit naming no location/direct path.
+        let hashline = settled_call(
+            "edit",
+            json!({"input": "*** Begin Patch\n[src/a.ts#1a2b]\n@@\n-x\n+y\n[src/b.ts]\n@@\n-p\n+q"}),
+        );
+        assert_eq!(member_label(&hashline), "Edited src/a.ts, src/b.ts");
+        let star = settled_call(
+            "apply_patch",
+            json!({"patch": "*** Begin Patch\n*** Update File: src/c.ts\n@@\n-x\n+y\n*** Add File: \"src/new.ts\"\n+z\n*** End Patch"}),
+        );
+        assert_eq!(member_label(&star), "Edited src/c.ts, src/new.ts");
+        // Summary counts the patch files, distinct.
+        let tools = vec![hashline, star];
+        assert_eq!(
+            run_summary(&tools, RunWait::Settled).label,
+            "Edited 4 files"
+        );
+        // A direct path wins over patch headers; plain text
+        // and non-edit calls name nothing from a patch.
+        let direct = settled_call(
+            "edit",
+            json!({"file_path": "src/direct.ts", "input": "[src/other.ts#abcd]\n@@\n-x"}),
+        );
+        assert_eq!(member_label(&direct), "Edited src/direct.ts");
+        assert!(patch_paths(&json!({"input": "just [brackets] in prose"})).is_empty());
+        assert_eq!(
+            changed_paths(&json!({"input": "[src/a.ts#abcd]"}), ChangedFor::Other),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
