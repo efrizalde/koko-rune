@@ -536,6 +536,30 @@ enum Status {
     Running,
 }
 
+/// Words for the thread row's status glyph, in the glyph's
+/// own precedence (v1 `sidebar/statusLabel.ts` at
+/// f568c48): pending, working, failed, unread, pinned.
+/// An idle read thread has no status to name. Rune `El`
+/// has no separate a11y description/tooltip, so the words
+/// ride the row label after the title (v1 keeps the name
+/// as title only — named deviation, docs/v1-f568c48-delta.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadState {
+    Read,
+    Unread,
+}
+
+fn thread_status_label(status: Status, read: ReadState) -> Option<&'static str> {
+    match status {
+        Status::Pending => Some("Pending approval"),
+        Status::Running => Some("Working"),
+        Status::Failed => Some("Failed"),
+        Status::Pinned | Status::Idle if read == ReadState::Unread => Some("Unread"),
+        Status::Pinned => Some("Pinned"),
+        Status::Idle => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Thread {
     id: String,
@@ -3651,7 +3675,19 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     let mut row_ = row()
         .key(format!("thread-{idx}"))
         .role("button")
-        .label(th.title.clone())
+        .label(
+            match thread_status_label(
+                th.status,
+                if th.unread {
+                    ReadState::Unread
+                } else {
+                    ReadState::Read
+                },
+            ) {
+                Some(words) => format!("{}, {words}", th.title),
+                None => th.title.clone(),
+            },
+        )
         .a11y_selected(selected)
         .h(28.0)
         .w_full()
@@ -12372,6 +12408,36 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn thread_status_label_follows_glyph_precedence() {
+        // v1 statusLabel.ts at f568c48, mapped to rune Status.
+        assert_eq!(
+            thread_status_label(Status::Pending, ReadState::Unread),
+            Some("Pending approval")
+        );
+        assert_eq!(
+            thread_status_label(Status::Running, ReadState::Unread),
+            Some("Working")
+        );
+        assert_eq!(
+            thread_status_label(Status::Failed, ReadState::Unread),
+            Some("Failed")
+        );
+        assert_eq!(
+            thread_status_label(Status::Pinned, ReadState::Unread),
+            Some("Unread")
+        );
+        assert_eq!(
+            thread_status_label(Status::Idle, ReadState::Unread),
+            Some("Unread")
+        );
+        assert_eq!(
+            thread_status_label(Status::Pinned, ReadState::Read),
+            Some("Pinned")
+        );
+        assert_eq!(thread_status_label(Status::Idle, ReadState::Read), None);
+    }
 
     #[test]
     fn pack_colours_are_muted_ink_except_selection_fill() {
