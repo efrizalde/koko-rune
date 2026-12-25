@@ -12499,6 +12499,7 @@ mod tests {
                 found: Vec::new(),
                 tailscale_note: None,
                 tailscale_missing: false,
+                follow_updates: None,
             }))),
         );
         assert!(rest.dialog.is_none() && rest.dialog_error.is_none());

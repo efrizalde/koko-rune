@@ -71,6 +71,11 @@ pub struct NetworkStatus {
     /// paints v1's "Koko couldn't find Tailscale" card row
     /// instead of the found-section note.
     pub tailscale_missing: bool,
+    /// "Keep all machines on the same version" (v1
+    /// `NetworkStatus.follow_updates`); `None` where the
+    /// daemon does not report it (older daemon), which is
+    /// v1's disabled-switch state.
+    pub follow_updates: Option<bool>,
 }
 
 /// One machines call the UI asks the daemon client to run.
@@ -338,6 +343,7 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
         found,
         tailscale_note,
         tailscale_missing: matches!(tailscale, Some(ts) if !bool_field(ts, "installed")),
+        follow_updates: follow_updates(result),
     })
 }
 
@@ -366,18 +372,9 @@ pub fn parse_code(result: &Value) -> Result<MachineOutcome, String> {
 }
 
 /// `follow_updates` off a raw `network.status` answer
-/// ("Keep all machines on the same version"); absent on
-/// older daemons, where v1's switch stays disabled. Not
-/// folded into [`NetworkStatus`] yet: that struct's
-/// literal in rest's fold test and the settings slot copy
-/// are the merge seam (docs/machines-rpc.md).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "status-fold copy into Settings::follow_updates is the merge seam (docs/machines-rpc.md)"
-    )
-)]
+/// ("Keep all machines on the same version"); absent or
+/// non-bool on older daemons, where v1's switch stays
+/// disabled — never guessed.
 pub fn follow_updates(result: &Value) -> Option<bool> {
     result.get("follow_updates").and_then(Value::as_bool)
 }
@@ -567,7 +564,21 @@ mod tests {
             &json!({"enabled": true, "follow_updates": true, "members": []}),
         )
         .unwrap();
-        assert!(matches!(outcome, MachineOutcome::Status(_)));
+        let MachineOutcome::Status(status) = outcome else {
+            unreachable!("status outcome");
+        };
+        assert_eq!(status.follow_updates, Some(true));
+        // A status without the field (older daemon) folds
+        // to None, not a guessed off.
+        let outcome = parse_outcome(
+            &MachineAction::Refresh,
+            &json!({"enabled": true, "members": []}),
+        )
+        .unwrap();
+        let MachineOutcome::Status(status) = outcome else {
+            unreachable!("status outcome");
+        };
+        assert_eq!(status.follow_updates, None);
         assert_eq!(follow_updates(&json!({"follow_updates": true})), Some(true));
         assert_eq!(
             follow_updates(&json!({"follow_updates": false})),
