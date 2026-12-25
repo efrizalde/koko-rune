@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Capture the v1 R5 rest/projects reference snaps at efrizalde/koko
-# 3a8730e (v0.4.5): projects add-menu, palette, find,
+# 3a8730e (v0.4.6): projects add-menu, palette, find,
 # terminal, tasks, machines, onboarding, light + dark
 # at 1280x820.
 # Same harness as the dock refs (capture-v1-dock.sh);

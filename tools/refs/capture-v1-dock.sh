@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Capture the v1 R3 dock reference snaps at efrizalde/koko
-# 3a8730e (v0.4.5): changes, history, files, editor, pulls,
+# 3a8730e (v0.4.6): changes, history, files, editor, pulls,
 # previews, notes, light + dark at 1280x820. Same harness as
 # the R2 refs (capture-v1-r2.sh); scene/seed definitions:
 # docs/refs-3a8730e.md.

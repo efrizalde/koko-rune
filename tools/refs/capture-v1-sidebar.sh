@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Re-capture the v1 sidebar reference snaps at efrizalde/koko
-# 3a8730e (v0.4.5), seeded identically to the Rune
+# 3a8730e (v0.4.6), seeded identically to the Rune
 # `sidebar-selected{,-dark}` scenes (docs/r1-sidebar-audit.md
 # §7.2). Method + local blocker: docs/refs-3a8730e.md.
 #

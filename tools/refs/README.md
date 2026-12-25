@@ -6,7 +6,7 @@ built into or shipped with the Windows exe/installer (CI
 gates both), and exists for one reason: recording the v1
 judge.
 
-koko v1 (`efrizalde/koko` 3a8730e, v0.4.5) is a TypeScript/gpuix
+koko v1 (`efrizalde/koko` 3a8730e, v0.4.6) is a TypeScript/gpuix
 app. Its automation API (`@gpuix/react/automation`) is
 TypeScript and only resolves inside the v1 checkout, so the
 drivers that launch v1, seed it, click through a scene and

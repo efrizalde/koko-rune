@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Capture the v1 R4 settings/requests/schedules reference snaps at efrizalde/koko
-# 3a8730e (v0.4.5): settings general/appearance/agents/
+# 3a8730e (v0.4.6): settings general/appearance/agents/
 # accounts, requests, schedules, light + dark at 1280x820.
 # Same harness as the dock refs (capture-v1-dock.sh);
 # scene/seed definitions: docs/refs-3a8730e.md.
