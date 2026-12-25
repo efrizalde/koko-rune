@@ -16,7 +16,7 @@ sidecar is smaller and honest: v1's own desktop bootstrap
 handshake already exists for exactly this.
 
 - Source: `efrizalde/koko` pinned
-  `04b022b1c907021d032c49e50e300ce0875c1948` (v0.4.5),
+  `f568c48a088ddc6cb621a058edb413df64563601` (v0.4.5),
   package `koko`, bin `kokod`
   (`crates/koko/src/bin/kokod.rs` → `koko_daemon::run()`),
   built in Windows CI with this repo's Rust 1.100.1
