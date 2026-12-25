@@ -990,6 +990,15 @@ pub struct Rest {
     pub task_query: TextEdit,
     pub task_view: TaskView,
     pub task_open: Option<usize>,
+    /// Keyboard-focused task index (v1 `focused`): j/k/↑↓
+    /// move it, Enter opens it, S/P act on it. `None`
+    /// until a key or row press focuses one, so seeded
+    /// scenes paint unchanged.
+    pub task_focused: Option<usize>,
+    /// A tasks text field (search/quick-add/run draft)
+    /// holds focus (v1 `isTaskTyping`): plain task keys
+    /// yield to typing.
+    pub task_typing: bool,
     pub task_quick_open: bool,
     pub task_quick: TextEdit,
     pub task_display_open: bool,
@@ -1152,6 +1161,8 @@ impl Default for Rest {
             task_query: TextEdit::default(),
             task_view: TaskView::List,
             task_open: None,
+            task_focused: None,
+            task_typing: false,
             task_quick_open: false,
             task_quick: TextEdit::default(),
             task_display_open: false,
@@ -4452,6 +4463,9 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             return true;
         }
     }
+    if tasks_key(s, ev) {
+        return true;
+    }
     if s.sessions.open {
         match &ev.key {
             Key::Escape => {
@@ -4538,6 +4552,231 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Painted task order for keyboard moves (v1 `sequence`):
+/// list groups in `TaskStatus::ORDER` with the collapsed
+/// Done group left out, board columns left to right
+/// (Canceled has no board column). Indices into
+/// `rest.tasks`, filtered exactly as painted.
+fn task_sequence(s: &State) -> Vec<usize> {
+    let visible = visible_tasks(s);
+    let order: &[TaskStatus] = match s.rest.task_view {
+        TaskView::List => &[
+            TaskStatus::Running,
+            TaskStatus::NeedsReview,
+            TaskStatus::Todo,
+            TaskStatus::Inbox,
+            TaskStatus::Canceled,
+        ],
+        TaskView::Board => &[
+            TaskStatus::Inbox,
+            TaskStatus::Todo,
+            TaskStatus::Running,
+            TaskStatus::NeedsReview,
+            TaskStatus::Done,
+        ],
+    };
+    order
+        .iter()
+        .flat_map(|status| {
+            visible
+                .iter()
+                .copied()
+                .filter(move |i| s.rest.tasks[*i].status == *status)
+        })
+        .collect()
+}
+
+/// Tasks page keyboard (v1 `TasksPage` window key
+/// handler, 3a8730e): the hints bar's keys are real.
+/// ⌘N/C quick-add, j/k/↑↓ move focus (in the detail they
+/// open the next/previous task), ←/→ cross board columns,
+/// Enter opens, S/P cycle status/priority (v1 opens the
+/// status/priority menu; the menu is still owed, the
+/// detail cycle buttons are the standing substitute),
+/// ⌘↵ opens the run composer, ⌘⌫ asks the existing
+/// delete confirm (v1 deletes at once with Undo),
+/// Esc closes the composer / leaves the detail / clears
+/// focus. Selection keys (x, ⌘A, ⇧j/k range) stay owed
+/// with the selection/batch bar. Plain keys yield while
+/// typing in a tasks field, quick-add, or the composer.
+fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
+    if s.rest.page != Page::Tasks
+        || s.rest.palette_open
+        || s.rest.dialog.is_some()
+        || s.settings.open
+    {
+        return false;
+    }
+    // Off macOS not with Alt: Windows AltGr is Ctrl+Alt
+    // (v1 handler's cmd rule).
+    let cmd = (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.alt;
+    if cmd && ev.is_command('n') && !ev.mods.shift {
+        s.rest.task_open = None;
+        s.rest.task_quick_open = true;
+        return true;
+    }
+    let current = s
+        .rest
+        .task_open
+        .filter(|i| *i < s.rest.tasks.len())
+        .or_else(|| s.rest.task_focused.filter(|i| *i < s.rest.tasks.len()));
+    if cmd && ev.key == Key::Enter {
+        if s.rest.task_run_open.is_some() || s.rest.task_typing {
+            return false;
+        }
+        let Some(i) = current else { return false };
+        // v1 floats the batch composer over the list; here
+        // the composer lives in the detail, so ⌘↵ opens it.
+        s.rest.task_open = Some(i);
+        s.rest.task_focused = Some(i);
+        open_task_run(s, i);
+        return true;
+    }
+    if ev.key == Key::Escape {
+        if s.rest.task_run_open.is_some() && s.rest.task_open.is_none() {
+            s.rest.task_run_open = None;
+        } else if s.rest.task_open.is_some() {
+            // v1 openTask(null) also puts the composer away.
+            s.rest.task_open = None;
+            s.rest.task_run_open = None;
+        } else {
+            s.rest.task_focused = None;
+        }
+        return true;
+    }
+    if s.rest.task_typing || s.rest.task_quick_open || s.rest.task_run_open.is_some() {
+        return false;
+    }
+    if cmd && ev.key == Key::Backspace {
+        let Some(i) = current else { return false };
+        let title = s.rest.tasks[i].title.clone();
+        s.rest.dialog = Some(Dialog::Confirm {
+            title: "Delete this task?".to_owned(),
+            desc: format!("\u{201c}{title}\u{201d} is deleted for everyone on this machine."),
+            action: "Delete".to_owned(),
+            intent: "tasks.items.delete { id }".to_owned(),
+            drop_task: Some(i),
+            drop_machine: None,
+            archive_thread: None,
+        });
+        return true;
+    }
+    if cmd || ev.mods.alt {
+        return false;
+    }
+    let text = match &ev.key {
+        Key::Text(text) => text.to_lowercase(),
+        _ => String::new(),
+    };
+    match text.as_str() {
+        "c" => {
+            s.rest.task_open = None;
+            s.rest.task_quick_open = true;
+            true
+        }
+        "s" | "p" => {
+            let Some(i) = current else { return false };
+            if text == "s" {
+                cycle_status(s, i);
+            } else {
+                cycle_priority(s, i);
+            }
+            true
+        }
+        "j" | "k" => {
+            move_task_focus(s, text == "j");
+            true
+        }
+        _ if ev.key == Key::Down || ev.key == Key::Up => {
+            move_task_focus(s, ev.key == Key::Down);
+            true
+        }
+        _ if ev.key == Key::Enter => {
+            if s.rest.task_open.is_some() {
+                return false;
+            }
+            let Some(i) = current else { return false };
+            s.rest.task_open = Some(i);
+            true
+        }
+        _ if (ev.key == Key::Left || ev.key == Key::Right)
+            && s.rest.task_view == TaskView::Board
+            && s.rest.task_open.is_none() =>
+        {
+            let Some(i) = current else { return false };
+            let columns: [TaskStatus; 5] = [
+                TaskStatus::Inbox,
+                TaskStatus::Todo,
+                TaskStatus::Running,
+                TaskStatus::NeedsReview,
+                TaskStatus::Done,
+            ];
+            let visible = visible_tasks(s);
+            let column = |status: TaskStatus| -> Vec<usize> {
+                visible
+                    .iter()
+                    .copied()
+                    .filter(|j| s.rest.tasks[*j].status == status)
+                    .collect()
+            };
+            let from = columns
+                .iter()
+                .position(|status| *status == s.rest.tasks[i].status);
+            let Some(from) = from else { return false };
+            let row = column(columns[from])
+                .iter()
+                .position(|j| *j == i)
+                .unwrap_or(0);
+            let step: isize = if ev.key == Key::Right { 1 } else { -1 };
+            let mut at = from as isize + step;
+            while (0..columns.len() as isize).contains(&at) {
+                let rows = column(columns[at as usize]);
+                if let Some(target) = rows.get(row.min(rows.len().saturating_sub(1))) {
+                    s.rest.task_focused = Some(*target);
+                    break;
+                }
+                at += step;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// j/k/↑↓ step (v1): clamped at both ends; from no focus
+/// (or a focus outside the painted sequence) down lands
+/// on the first row, up on the last. In the detail the
+/// step opens that task instead of only focusing it.
+fn move_task_focus(s: &mut State, down: bool) {
+    let sequence = task_sequence(s);
+    if sequence.is_empty() {
+        return;
+    }
+    let current = s.rest.task_open.or(s.rest.task_focused);
+    let at = current.and_then(|i| sequence.iter().position(|j| *j == i));
+    let next = match at {
+        None => {
+            if down {
+                sequence[0]
+            } else {
+                sequence[sequence.len() - 1]
+            }
+        }
+        Some(at) => {
+            let stepped = if down {
+                (at + 1).min(sequence.len() - 1)
+            } else {
+                at.saturating_sub(1)
+            };
+            sequence[stepped]
+        }
+    };
+    s.rest.task_focused = Some(next);
+    if s.rest.task_open.is_some() {
+        s.rest.task_open = Some(next);
     }
 }
 
@@ -7692,6 +7931,9 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
                             .color(t.text)
                             .placeholder("Search", t.dim(0.4))
                             .on_edit(|s: &mut State| &mut s.rest.task_query)
+                            .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                                s.rest.task_typing = focused;
+                            })
                             .grow(1.0)
                             .shrink(),
                     ),
@@ -7849,9 +8091,18 @@ fn task_row(s: &State, i: usize, t: Tokens) -> El {
         .items_center()
         .pl(9.0)
         .pr(20.0)
+        // v1 focused row wash (tasks.css focused step).
+        .fill(if s.rest.task_focused == Some(i) {
+            t.wash(0.06)
+        } else {
+            Color::TRANSPARENT
+        })
         .hover(t.wash(0.035))
         .press_fill(t.wash(0.06))
-        .on_press(move |s: &mut State| s.rest.task_open = Some(i))
+        .on_press(move |s: &mut State| {
+            s.rest.task_focused = Some(i);
+            s.rest.task_open = Some(i);
+        })
         .child(el().size(16.0, 16.0).radius(5.0).border(1.2, t.wash(0.22)))
         .child(el().w(10.0))
         .child(el().w(16.0).center().child(priority))
@@ -8384,6 +8635,9 @@ fn tasks_content(s: &State, t: Tokens) -> El {
                         .color(t.text)
                         .placeholder("Task title", t.dim(0.4))
                         .on_edit(|s: &mut State| &mut s.rest.task_quick)
+                        .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                            s.rest.task_typing = focused;
+                        })
                         .grow(1.0)
                         .shrink(),
                 )
@@ -8621,10 +8875,25 @@ fn task_board(s: &State, visible: &[usize], t: Tokens) -> El {
                     .padding(12.0)
                     .radius(10.0)
                     .fill(t.card)
-                    .border(0.5, t.wash(0.10))
+                    // v1 focused card: 1.5px ink ring.
+                    .border(
+                        if s.rest.task_focused == Some(i) {
+                            1.5
+                        } else {
+                            0.5
+                        },
+                        if s.rest.task_focused == Some(i) {
+                            t.wash(0.14)
+                        } else {
+                            t.wash(0.10)
+                        },
+                    )
                     .shadow(1.0, 2.0, Color::BLACK.alpha(0.05))
                     .hover(t.wash(0.02))
-                    .on_press(move |s: &mut State| s.rest.task_open = Some(i))
+                    .on_press(move |s: &mut State| {
+                        s.rest.task_focused = Some(i);
+                        s.rest.task_open = Some(i);
+                    })
                     .child(label(&task.key, 12.0, 400.0, t.dim(0.45)))
                     .child(label(&task.title, 13.0, 400.0, t.text).wrap())
                     .child(label(&task.project, 12.0, 400.0, t.dim(0.55)).truncate()),
@@ -8861,6 +9130,9 @@ fn task_run_composer(s: &State, i: usize, t: Tokens) -> El {
                         t.dim(0.4),
                     )
                     .on_edit(|s: &mut State| &mut s.rest.task_run_draft)
+                    .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                        s.rest.task_typing = focused;
+                    })
                     .grow(1.0)
                     .shrink(),
             )
@@ -10524,6 +10796,104 @@ mod tests {
         };
         assert!(!key(&mut s, &plain, &mut tx));
     }
+    #[test]
+    fn tasks_keyboard_moves_opens_and_cycles() {
+        use rune::Mods;
+        let text = |t: &str| KeyEvent {
+            key: Key::Text(t.to_owned()),
+            mods: Mods::default(),
+        };
+        let plain = |key: Key| KeyEvent {
+            key,
+            mods: Mods::default(),
+        };
+        let cmd = |key: Key| KeyEvent {
+            key,
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        s.rest.seed_scene();
+        // Off the tasks page the keys are not ours.
+        assert!(!key(&mut s, &text("j"), &mut tx));
+        s.rest.page = Page::Tasks;
+        // Sequence is painted order: Running, NeedsReview,
+        // Todo, Todo, Inbox (Done collapsed out).
+        assert_eq!(task_sequence(&s), vec![0, 1, 2, 3, 4]);
+        assert!(key(&mut s, &text("j"), &mut tx));
+        assert_eq!(s.rest.task_focused, Some(0), "down from none: first");
+        assert!(key(&mut s, &plain(Key::Down), &mut tx));
+        assert_eq!(s.rest.task_focused, Some(1));
+        assert!(key(&mut s, &text("k"), &mut tx));
+        assert_eq!(s.rest.task_focused, Some(0));
+        assert!(key(&mut s, &text("k"), &mut tx));
+        assert_eq!(s.rest.task_focused, Some(0), "clamped at the top");
+        // Enter opens; j in the detail opens the next task.
+        assert!(key(&mut s, &plain(Key::Enter), &mut tx));
+        assert_eq!(s.rest.task_open, Some(0));
+        assert!(key(&mut s, &text("j"), &mut tx));
+        assert_eq!(s.rest.task_open, Some(1));
+        // S/P cycle the open task (seeded: local mutate).
+        let (status, priority) = (s.rest.tasks[1].status, s.rest.tasks[1].priority);
+        assert!(key(&mut s, &text("s"), &mut tx));
+        assert_eq!(s.rest.tasks[1].status, status.next_user());
+        assert!(key(&mut s, &text("p"), &mut tx));
+        assert_eq!(s.rest.tasks[1].priority, (priority + 1) % 5);
+        // Esc leaves the detail, focus kept; Esc again clears it.
+        assert!(key(&mut s, &plain(Key::Escape), &mut tx));
+        assert_eq!(s.rest.task_open, None);
+        assert_eq!(s.rest.task_focused, Some(1));
+        assert!(key(&mut s, &plain(Key::Escape), &mut tx));
+        assert_eq!(s.rest.task_focused, None);
+        // Up from no focus lands on the last painted row.
+        assert!(key(&mut s, &plain(Key::Up), &mut tx));
+        assert_eq!(s.rest.task_focused, Some(4));
+        // Typing in a tasks field yields plain keys.
+        s.rest.task_typing = true;
+        assert!(!key(&mut s, &text("j"), &mut tx));
+        assert_eq!(s.rest.task_focused, Some(4));
+        s.rest.task_typing = false;
+        // C and Cmd+N open quick-add; plain keys then yield.
+        assert!(key(&mut s, &text("c"), &mut tx));
+        assert!(s.rest.task_quick_open);
+        assert!(!key(&mut s, &text("j"), &mut tx));
+        s.rest.task_quick_open = false;
+        assert!(key(&mut s, &cmd(Key::Command('n')), &mut tx));
+        assert!(s.rest.task_quick_open);
+        s.rest.task_quick_open = false;
+        // Cmd+Enter opens the detail with the run composer.
+        assert!(key(&mut s, &cmd(Key::Enter), &mut tx));
+        assert_eq!(s.rest.task_open, Some(4));
+        assert!(s.rest.task_run_open.is_some());
+        // Cmd+Backspace asks the delete confirm for it.
+        s.rest.task_run_open = None;
+        assert!(key(&mut s, &cmd(Key::Backspace), &mut tx));
+        assert!(matches!(
+            s.rest.dialog,
+            Some(Dialog::Confirm {
+                drop_task: Some(4),
+                ..
+            })
+        ));
+        s.rest.dialog = None;
+        s.rest.task_open = None;
+        // Board: sequence is columns left to right, arrows cross.
+        s.rest.task_view = TaskView::Board;
+        s.rest.task_focused = Some(4);
+        assert_eq!(task_sequence(&s)[0], 4, "Inbox column first");
+        assert!(key(&mut s, &plain(Key::Right), &mut tx));
+        assert_eq!(
+            s.rest.tasks[s.rest.task_focused.unwrap()].status,
+            TaskStatus::Todo
+        );
+        assert!(key(&mut s, &plain(Key::Left), &mut tx));
+        assert_eq!(s.rest.task_focused, Some(4));
+    }
+
     #[test]
     fn terminal_pane_keys_reach_daemon_and_history_wires() {
         use crate::terminal::{HistoryEntry, HistoryPage, HistoryPick, In, Info, Out};

@@ -126,8 +126,9 @@ send; global task needs `project_id`).
   inline quick-add rows, drag reorder (`before_id`),
   selection/batch bar, status/priority menus (cycle buttons
   stand in), project filter rows in the sidebar (inert),
-  title/body in-place editing (autosave), notes attach,
-  keyboard (j/k/c/s/p).
+  title/body in-place editing (autosave), notes attach.
+  Keyboard landed r33 (docs/tasks-keyboard-r33.md);
+  selection keys (x/⌘A/⇧ range) stay with the batch bar.
 - Counts/filter semantics still the R4 subset: sidebar
   counts include done/canceled (v1 counts open only),
   Recently done is status-only (v1: done within 14 days),
