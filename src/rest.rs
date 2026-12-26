@@ -1138,6 +1138,9 @@ pub struct Rest {
     /// Projects import mode + style-scene local picks.
     pub onboard_import_mode: usize,
     pub onboard_writing: usize,
+    /// "Open files in" pick (v1 `koko.files.editor`);
+    /// None resolves the detected default at paint.
+    pub onboard_editor: Option<String>,
     pub onboard_backdrop: usize,
     pub onboard_icon_anim: bool,
     pub onboard_density: usize,
@@ -1376,6 +1379,7 @@ impl Default for Rest {
             onboard_tick: 0,
             onboard_import_mode: 0,
             onboard_writing: 0,
+            onboard_editor: None,
             onboard_backdrop: 0,
             onboard_icon_anim: true,
             onboard_density: 0,

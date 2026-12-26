@@ -46,6 +46,7 @@ mod diff_comments;
 mod dock;
 mod dock_rpc;
 mod edit_menu;
+mod editors;
 mod features;
 mod file_icons;
 mod file_preview;
@@ -13187,6 +13188,7 @@ mod tests {
                     id: "gpt-x".to_owned(),
                     display_name: "GPT-X".to_owned(),
                     description: "live".to_owned(),
+                    provider: None,
                     efforts: vec!["low".to_owned(), "high".to_owned()],
                     default_effort: Some("high".to_owned()),
                     is_default: true,

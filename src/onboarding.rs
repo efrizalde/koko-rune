@@ -14,7 +14,7 @@ use crate::gargantua::{self, BannerKind};
 use crate::gargantua_paint::{self, BackdropMode};
 use crate::rest::{ghost, segmented};
 use crate::settings::Out;
-use crate::settings::{On, switch};
+use crate::settings::{On, select, switch};
 use crate::{
     AGENT_KINDS, AGENTS, ARROW_R, CHECK, FOLDER, LOGO, PERMISSION_MODES, PERMISSION_WIRE, State,
     Tokens, font, glyph, hue, label,
@@ -143,7 +143,7 @@ pub(crate) fn write_setting(s: &mut State, key: &str, value: serde_json::Value) 
 /// usable), then advances. The settings pane field
 /// follows so Settings shows the same default.
 pub(crate) fn continue_agents(s: &mut State) {
-    let agent = s.rest.onboard_agent.min(AGENTS.len() - 1);
+    let agent = crate::orbital::effective_default(s);
     s.agent = agent;
     s.settings.default_provider = agent;
     write_setting(
@@ -258,6 +258,45 @@ fn save_completed_to(path: &std::path::Path) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Editor pick key (v1 `koko.files.editor`), same
+/// device-local store as the completion mark.
+const EDITOR_KEY: &str = "koko.files.editor";
+
+fn load_editor_pref() -> Option<String> {
+    let path = completed_path()?;
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    doc.get(EDITOR_KEY)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn save_editor_pref(id: &str) {
+    let Some(path) = completed_path() else { return };
+    let mut doc = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert(
+            EDITOR_KEY.to_owned(),
+            serde_json::Value::String(id.to_owned()),
+        );
+    }
+    let saved = path
+        .parent()
+        .ok_or("no app data directory")
+        .and_then(|root| {
+            std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        });
+    if let Err(reason) = saved {
+        eprintln!("editor preference not saved: {reason}");
+    }
 }
 
 /// End the flow (v1 `finishFlow`): mark completed
@@ -711,6 +750,44 @@ fn project_row(
         )
 }
 
+/// "Open files in" (v1 ProjectsScene workflow): the
+/// installed editors, hidden when none are detected
+/// (macOS without a bundle). Press cycles the select
+/// like the settings selects; the pick persists.
+fn editor_row(s: &State, t: Tokens) -> El {
+    let editors = crate::editors::installed_editors();
+    if editors.is_empty() {
+        return el().size(0.0, 0.0);
+    }
+    let saved = s.rest.onboard_editor.clone().or_else(load_editor_pref);
+    let current = crate::editors::default_editor(editors, saved.as_deref())
+        .map_or("Default app", |editor| editor.name);
+    col()
+        .gap(14.0)
+        .child(el().h(1.0).fill(t.border_light()))
+        .child(
+            row()
+                .items_center()
+                .gap(12.0)
+                .child(label("Open files in", 13.0, 500.0, t.text).grow(1.0))
+                .child(select("onboarding-editor", current, t, |s: &mut State| {
+                    let editors = crate::editors::installed_editors();
+                    if editors.is_empty() {
+                        return;
+                    }
+                    let saved = s.rest.onboard_editor.clone().or_else(load_editor_pref);
+                    let at = crate::editors::default_editor(editors, saved.as_deref())
+                        .and_then(|current| editors.iter().position(|e| e.id == current.id))
+                        .unwrap_or(0);
+                    let next = &editors[(at + 1) % editors.len()];
+                    s.rest.onboard_editor = Some(next.id.to_owned());
+                    if s.client.is_some() {
+                        save_editor_pref(next.id);
+                    }
+                })),
+        )
+}
+
 fn projects_scene(s: &State, t: Tokens) -> El {
     // Engine snapshot; idle (seeded/offline) paints the
     // seeded project rows exactly as before.
@@ -997,6 +1074,7 @@ fn projects_scene(s: &State, t: Tokens) -> El {
                     },
                 )),
         )
+        .child(editor_row(s, t))
         .child(el().h(1.0).fill(t.border_light()))
         .child(
             row()
