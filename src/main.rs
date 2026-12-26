@@ -313,11 +313,13 @@ impl Tokens {
     }
 
     /// Titlebar chrome glyph ink: refs paint #949490
-    /// light / #82817F dark. Glyph strokes composite at
-    /// ~0.68 alpha, so dim strengths are pre-compensated
-    /// (opaque #949490 painted 178, pack dim(0.72) 120).
+    /// light / #82817F dark. Square panel glyphs
+    /// composite at ~0.64 stroke coverage, so dim
+    /// strengths are pre-compensated: dim 0.62/0.52
+    /// painted cores 120 dark / 156 light vs ref
+    /// 130 / 148 (6b5042c dock refs, split glyph).
     pub(crate) fn chrome(self) -> Color {
-        self.dim(if self.dark { 0.62 } else { 0.52 })
+        self.dim(if self.dark { 0.70 } else { 0.58 })
     }
 
     /// Glyph ink by its old icon-pack colour value: the
@@ -4478,13 +4480,15 @@ fn dock_toggle(t: Tokens) -> El {
         .fill(hue(if t.dark { 0x0046_4B3B } else { 0x00C6_D1D5 }))
         .hover(t.wash(0.08))
         .on_press(|s: &mut State| s.dock.toggle())
-        // Glyph alpha 0.85: full-strength cores painted
-        // 222/245/152 dark and 11/102/189 light vs ref
-        // 193/220/135 and 40/118/194 (6b5042c dock refs,
-        // x1239-1252 y16-29, 128 failing px per frame).
+        // Solid glyph: at alpha 0.85 the square glyph
+        // painted cores 152/167/110 dark and 97/150/200
+        // light vs ref 179/203/126 and 65/132/196
+        // (6b5042c dock refs, x1240-1253 y16-29); the
+        // 0.85 was compensation for the old half-pixel
+        // 18x16 rect, solid lands closer both themes.
         .child(
             icon(&PANEL_R, 16.0)
-                .color(hue(if t.dark { 0x00E7_FF9E } else { 0x0000_5FBC }).alpha(0.85)),
+                .color(hue(if t.dark { 0x00E7_FF9E } else { 0x0000_5FBC })),
         )
 }
 
