@@ -95,10 +95,17 @@ pub enum MachineAction {
         /// New name (trimmed, non-empty).
         name: String,
     },
-    /// `network.remove` (also_remove, not stolen).
+    /// `network.remove` (v1 `RemoveDialog`): the member
+    /// leaves the network everywhere.
     Remove {
         /// Machine to remove.
         machine_id: String,
+        /// "This machine might be lost or stolen": every
+        /// machine drops the keys/tokens it gave it.
+        stolen: bool,
+        /// Other members ticked under "Also remove
+        /// machines it added", daemon order.
+        also_remove: Vec<String>,
     },
     /// `network.join`: pair by the other machine's code.
     Join {
@@ -229,9 +236,15 @@ impl MachineAction {
             Self::Rename { machine_id, name } => {
                 json!({ "machine_id": machine_id, "name": name })
             }
-            Self::Remove { machine_id } => {
-                json!({ "machine_id": machine_id, "stolen": false, "also_remove": true })
-            }
+            Self::Remove {
+                machine_id,
+                stolen,
+                also_remove,
+            } => json!({
+                "machine_id": machine_id,
+                "stolen": stolen,
+                "also_remove": also_remove,
+            }),
             Self::Join { code, address } => json!({ "code": code, "address": address }),
             Self::Pause { machine_id, paused } => {
                 json!({ "machine_id": machine_id, "paused": paused })
@@ -1063,10 +1076,15 @@ mod tests {
         );
         assert_eq!(
             MachineAction::Remove {
-                machine_id: "m1".into()
+                machine_id: "m1".into(),
+                stolen: true,
+                also_remove: vec!["m2".into(), "m3".into()],
             }
             .params(),
-            json!({"machine_id": "m1", "stolen": false, "also_remove": true})
+            // v1 `NetworkRemoveParams`: also_remove is the
+            // ticked member id list, never a bool.
+            json!({"machine_id": "m1", "stolen": true,
+                   "also_remove": ["m2", "m3"]})
         );
         assert_eq!(MachineAction::ShowCode.method(), "network.code.create");
         assert!(!MachineAction::Refresh.is_mutation());
