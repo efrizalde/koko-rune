@@ -1216,6 +1216,12 @@ pub struct Rest {
     pub onboard_icon_anim: bool,
     pub onboard_density: usize,
     pub onboard_diff: usize,
+    /// Agent detection probed this run (v1
+    /// `startDetection` once per run).
+    pub onboard_detected: bool,
+    /// Startup gate settled (opened, completed, or
+    /// returning-user mark written); never re-opens.
+    pub onboard_gate_done: bool,
     pub machines: Vec<Machine>,
     /// A `network.status` answer has landed (or the scene
     /// seeded its rows): the loading line hides.
@@ -1466,6 +1472,8 @@ impl Default for Rest {
             onboard_icon_anim: true,
             onboard_density: 0,
             onboard_diff: 0,
+            onboard_detected: false,
+            onboard_gate_done: false,
             machines: Vec::new(),
             machines_loaded: false,
             machines_live: false,
