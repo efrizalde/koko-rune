@@ -4486,10 +4486,7 @@ fn dock_toggle(t: Tokens) -> El {
         // (6b5042c dock refs, x1240-1253 y16-29); the
         // 0.85 was compensation for the old half-pixel
         // 18x16 rect, solid lands closer both themes.
-        .child(
-            icon(&PANEL_R, 16.0)
-                .color(hue(if t.dark { 0x00E7_FF9E } else { 0x0000_5FBC })),
-        )
+        .child(icon(&PANEL_R, 16.0).color(hue(if t.dark { 0x00E7_FF9E } else { 0x0000_5FBC })))
 }
 
 fn titlebar(s: &State, t: Tokens) -> El {
