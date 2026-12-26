@@ -62,9 +62,10 @@
 //! Card menu (r39): move/pin/hide/duplicate/
 //! settings/export/delete; Export opens the
 //! transfer export dialog above (one dialog).
-//! Preset portraits (`assets/pals/*.jpg`, `riri.webp`) are
-//! not bundled yet: a preset avatar paints v1's own
-//! fallback, the hue initial disc (`oklch(0.62 0.12 hue)`).
+//! Preset portraits are the bundled v1 assets
+//! (`crate::pals_portraits`); an unknown preset id
+//! paints v1's own fallback, the hue initial disc
+//! (`oklch(0.62 0.12 hue)`).
 
 use rune::{Color, El, Icon, Key, TextEdit, col, el, icon, row, text_input};
 use serde_json::Value;
@@ -175,15 +176,20 @@ impl Mark {
     }
 }
 
-/// v1 `PalAvatar`: emoji on a quiet disc, a bundled preset
-/// portrait (initial disc until portraits bundle), or the
-/// hue initial.
+/// v1 `PalAvatar`: emoji on a quiet disc, a bundled
+/// preset portrait, an uploaded image, or the hue
+/// initial.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Avatar {
     Emoji(String),
     Preset(String),
-    /// Uploaded/unknown avatar kind: hue initial disc
-    /// until avatar bytes bundle (owed).
+    /// Uploaded picture; its bytes ride
+    /// `pals.avatar.get` (owed lane), so it paints the
+    /// hue initial meanwhile — except the built-in
+    /// Pal, whose instant fallback is Riri's bundled
+    /// portrait (v1 `PalAvatar`).
+    Image,
+    /// Unknown avatar kind: hue initial disc.
     Initial,
 }
 
@@ -2104,7 +2110,7 @@ impl PalsUi {
             }
             (PalAction::Create(_), Ok(value)) => match action.parse_outcome(&value) {
                 Ok(PalOutcome::Pal(pal)) => {
-                    if let Some(image) = self.create.image.take() {
+                    if let Some(image) = crate::pals_create::take_create_upload(&mut self.create) {
                         self.create.pending_open = Some(pal.id.clone());
                         self.queue_remote(
                             machine_id,
@@ -2473,7 +2479,9 @@ impl PalsUi {
                         }
                         self.selected_pal = Some(pal.id.clone());
                         self.selected_group = None;
-                        if let Some(image) = self.create.image.take() {
+                        if let Some(image) =
+                            crate::pals_create::take_create_upload(&mut self.create)
+                        {
                             self.create.pending_open = Some(pal.id.clone());
                             self.queue(PalAction::AvatarSet {
                                 pal_id: pal.id.clone(),
@@ -3221,7 +3229,8 @@ fn fold_pal(pal: &crate::pals_rpc::Pal) -> Pal {
         avatar: match &pal.profile.avatar {
             PalAvatar::Emoji { emoji } => Avatar::Emoji(emoji.clone()),
             PalAvatar::Preset { id } => Avatar::Preset(id.clone()),
-            PalAvatar::Image { .. } | PalAvatar::Unknown { .. } => Avatar::Initial,
+            PalAvatar::Image { .. } => Avatar::Image,
+            PalAvatar::Unknown { .. } => Avatar::Initial,
         },
         hue: pal.profile.hue.and_then(|hue| i32::try_from(hue).ok()),
         pinned: pal.pinned,
@@ -3345,19 +3354,31 @@ pub fn ring_color(t: Tokens, mark: Mark) -> Color {
     }
 }
 
-/// The avatar disc at `size`, optionally state-ringed
-/// (v1 `PalAvatarView`: pad 2 / stroke 1 idle, 2 active
-/// at card size 28).
-pub fn avatar(pal: &Pal, size: f32, ring: Option<Mark>, t: Tokens) -> El {
-    let core = match &pal.avatar {
+/// The avatar core at `size`/`radius` (v1
+/// `PalAvatarView` without the ring): bundled preset
+/// portrait (built-in image avatars fall back to
+/// Riri's, v1 `PalAvatar`), else emoji on a quiet
+/// disc, else the hue initial.
+pub(crate) fn avatar_core(pal: &Pal, size: f32, radius: f32, t: Tokens) -> El {
+    let portrait = match &pal.avatar {
+        Avatar::Preset(id) => Some(id.as_str()),
+        Avatar::Image if pal.built_in => Some("riri"),
+        _ => None,
+    };
+    if let Some(id) = portrait
+        && let Some(el) = crate::pals_portraits::portrait_el(id, size, radius, t)
+    {
+        return el;
+    }
+    match &pal.avatar {
         Avatar::Emoji(emoji) => el()
             .size(size, size)
-            .radius(size / 2.0)
+            .radius(radius)
             .fill(t.wash(0.065))
             .border(1.0, t.wash(0.06))
             .center()
             .child(label(emoji, (size * 0.58).round().max(9.0), 400.0, t.text)),
-        Avatar::Preset(_) | Avatar::Initial => {
+        _ => {
             let initial = pal
                 .name
                 .trim()
@@ -3365,7 +3386,7 @@ pub fn avatar(pal: &Pal, size: f32, ring: Option<Mark>, t: Tokens) -> El {
                 .next()
                 .map_or_else(|| "P".to_owned(), |c| c.to_uppercase().to_string());
             el().size(size, size)
-                .radius(size / 2.0)
+                .radius(radius)
                 .fill(oklch_disc(pal_hue(&pal.id, pal.hue)))
                 .center()
                 .child(label(
@@ -3375,20 +3396,41 @@ pub fn avatar(pal: &Pal, size: f32, ring: Option<Mark>, t: Tokens) -> El {
                     Color::WHITE,
                 ))
         }
-    };
+    }
+}
+
+/// Ring geometry (v1 `PalAvatarView`): pad/stroke by
+/// size tier, idle thinner than active.
+pub(crate) fn ring_geometry(size: f32, mark: Mark) -> (f32, f32) {
+    let active = mark != Mark::None;
+    if size >= 56.0 {
+        (3.0, if active { 2.5 } else { 1.5 })
+    } else if size >= 28.0 {
+        (2.0, if active { 2.0 } else { 1.0 })
+    } else {
+        (1.5, 1.5)
+    }
+}
+
+/// The avatar at `size`, optionally state-ringed (v1
+/// `PalAvatar` circle, radius `size / 2`).
+pub fn avatar(pal: &Pal, size: f32, ring: Option<Mark>, t: Tokens) -> El {
+    avatar_sized(pal, size, size / 2.0, ring, t)
+}
+
+/// The avatar at `size` with an explicit corner
+/// `radius` (detail pane's rounded square), ringed
+/// when `ring` is given (v1 `PalAvatarView` ring:
+/// outer radius follows the corner).
+pub(crate) fn avatar_sized(pal: &Pal, size: f32, radius: f32, ring: Option<Mark>, t: Tokens) -> El {
+    let core = avatar_core(pal, size, radius, t);
     match ring {
         None => core,
         Some(mark) => {
-            let active = mark != Mark::None;
-            let pad = if size >= 28.0 { 2.0 } else { 1.5 };
-            let stroke = if size >= 28.0 {
-                if active { 2.0 } else { 1.0 }
-            } else {
-                1.5
-            };
+            let (pad, stroke) = ring_geometry(size, mark);
             let outer = size + (pad + stroke) * 2.0;
             el().size(outer, outer)
-                .radius(outer / 2.0)
+                .radius(radius + pad + stroke)
                 .border(stroke, ring_color(t, mark))
                 .center()
                 .child(core)
@@ -3409,6 +3451,7 @@ pub(crate) fn avatar_for(
     id: &str,
     kind: &PalAvatar,
     hue: Option<u32>,
+    built_in: On,
     size: f32,
     t: Tokens,
 ) -> El {
@@ -3418,7 +3461,8 @@ pub(crate) fn avatar_for(
         avatar: match kind {
             PalAvatar::Emoji { emoji } => Avatar::Emoji(emoji.clone()),
             PalAvatar::Preset { id } => Avatar::Preset(id.clone()),
-            PalAvatar::Image { .. } | PalAvatar::Unknown { .. } => Avatar::Initial,
+            PalAvatar::Image { .. } => Avatar::Image,
+            PalAvatar::Unknown { .. } => Avatar::Initial,
         },
         hue: hue.and_then(|hue| i32::try_from(hue).ok()),
         pinned: false,
@@ -3428,7 +3472,7 @@ pub(crate) fn avatar_for(
         created_at: String::new(),
         last_activity_at: String::new(),
         description: String::new(),
-        built_in: false,
+        built_in: built_in == On::Yes,
         canonical_thread_id: None,
         thread_ids: Vec::new(),
         attention_blocked: false,

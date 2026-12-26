@@ -65,6 +65,7 @@ mod pals_create;
 mod pals_detail;
 mod pals_group_chat;
 mod pals_memory;
+mod pals_portraits;
 mod pals_receipts;
 mod pals_settings;
 // Pals/memory RPC data layer; pub keeps the not-yet-

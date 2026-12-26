@@ -1268,6 +1268,7 @@ fn profile_page(
                     &drawer.pal_id,
                     &drawer.avatar,
                     drawer.hue,
+                    drawer.built_in.into(),
                     52.0,
                     t,
                 ))
@@ -2229,6 +2230,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
             &drawer.pal_id,
             &drawer.avatar,
             drawer.hue,
+            drawer.built_in.into(),
             36.0,
             t,
         ))

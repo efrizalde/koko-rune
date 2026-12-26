@@ -13,9 +13,14 @@
 //! failure named, Pal still opens); then the Pal opens
 //! (`pals.open`, v1 `openPalOn` on this computer).
 //!
-//! Owed, named: preset portrait bytes upload (portraits
-//! not bundled yet — the preset avatar itself travels
-//! in create), PNG centre-square crop (JPEG/WebP/PNG
+//! Preset portraits paint from the bundled v1 assets
+//! (`crate::pals_portraits`): preset cards and the
+//! picker preview show the portrait until the avatar
+//! is touched, and creating from a non-Riri preset
+//! uploads its portrait bytes after create (v1
+//! `readPresetPortrait`); Riri's preset avatar travels
+//! in create. Owed, named: PNG centre-square crop
+//! (JPEG/WebP/PNG
 //! go as picked, daemon crops to the circle), the
 //! multi-computer create target, and the full model
 //! picker popover (this is an inline provider/model/
@@ -300,6 +305,28 @@ pub fn create_params(form: &CreateForm) -> CreatePal {
     }
 }
 
+/// The picture to set after `pals.create` (v1
+/// `create`): a picked image wins; else, while the
+/// avatar is untouched, a selected non-Riri preset's
+/// bundled portrait uploads as the saved avatar.
+/// Riri needs none (preset avatar + daemon portrait),
+/// and a touched avatar (emoji/image pick) or no
+/// preset uploads nothing.
+pub fn take_create_upload(form: &mut CreateForm) -> Option<PickedImage> {
+    if let Some(image) = form.image.take() {
+        return Some(image);
+    }
+    if form.touched.avatar {
+        return None;
+    }
+    let preset = form.selected_preset.as_deref()?;
+    if preset == "riri" {
+        return None;
+    }
+    crate::pals_portraits::read_preset_portrait(Some(preset))
+        .map(|(mime, data_base64)| PickedImage { mime, data_base64 })
+}
+
 /// First emoji of a typed value: v1 `firstGrapheme`
 /// with its Extended_Pictographic test, approximated
 /// to the pictographic ranges plus VS16/ZWJ chain.
@@ -495,9 +522,22 @@ fn button(
 }
 
 /// Avatar disc for the form/preview (v1
-/// `PalAvatarView`: emoji on a quiet disc, else the
-/// hue initial; preset portraits not bundled yet).
-fn disc(name: &str, avatar: Option<&PalAvatar>, hue: Option<u32>, size: f32, t: Tokens) -> El {
+/// `PalAvatarView` with `presetId`): bundled preset
+/// portrait first (emoji-backed presets included),
+/// else emoji on a quiet disc, else the hue initial.
+fn disc(
+    name: &str,
+    avatar: Option<&PalAvatar>,
+    preset_id: Option<&str>,
+    hue: Option<u32>,
+    size: f32,
+    t: Tokens,
+) -> El {
+    if let Some(id) = crate::pals_portraits::portrait_id(avatar, preset_id)
+        && let Some(el) = crate::pals_portraits::portrait_el(id, size, size / 2.0, t)
+    {
+        return el;
+    }
     match avatar {
         Some(PalAvatar::Emoji { emoji }) => el()
             .size(size, size)
@@ -572,6 +612,7 @@ fn preset_card(preset: &PalPreset, active: On, t: Tokens) -> El {
                 .child(disc(
                     &preset.name,
                     Some(&preset.avatar),
+                    Some(&preset.id),
                     preset.hue,
                     34.0,
                     t,
@@ -758,7 +799,7 @@ fn describe_panel(form: &CreateForm, t: Tokens) -> El {
                 row()
                     .items_center()
                     .gap(10.0)
-                    .child(disc(&draft.name, Some(&draft.avatar), None, 28.0, t))
+                    .child(disc(&draft.name, Some(&draft.avatar), None, None, 28.0, t))
                     .child(
                         col()
                             .gap(2.0)
@@ -1172,6 +1213,13 @@ fn avatar_field(form: &CreateForm, t: Tokens) -> El {
     } else {
         form.avatar.as_ref()
     };
+    // v1 AvatarPicker presetId: the selected preset's
+    // portrait shows until a custom emoji/image pick.
+    let preview_preset = if form.image.is_none() && !form.touched.avatar {
+        form.selected_preset.as_deref()
+    } else {
+        None
+    };
     col()
         .gap(6.0)
         .child(field_head("Avatar", None, None, On::No, t))
@@ -1189,6 +1237,7 @@ fn avatar_field(form: &CreateForm, t: Tokens) -> El {
                                 &form.name.text
                             },
                             preview_avatar,
+                            preview_preset,
                             form.hue,
                             56.0,
                             t,
@@ -1616,6 +1665,40 @@ mod tests {
         let caps = create_params(&form).capabilities.expect("capabilities");
         assert!(caps.memory && caps.tasks && caps.automations && caps.own_skills);
         assert_eq!(caps.model.model.as_deref(), Some("claude-sonnet-4-5"));
+    }
+
+    #[test]
+    fn create_upload_is_v1_preset_portrait_rule() {
+        // Non-Riri preset, avatar untouched: portrait bytes.
+        let mut form = CreateForm::default();
+        apply_preset(&mut form, &preset());
+        let upload = take_create_upload(&mut form).expect("portrait upload");
+        assert_eq!(upload.mime, "image/jpeg");
+        assert!(!upload.data_base64.is_empty());
+        // Riri: preset avatar travels, no upload.
+        let mut form = CreateForm {
+            selected_preset: Some("riri".into()),
+            ..CreateForm::default()
+        };
+        assert!(take_create_upload(&mut form).is_none());
+        // Touched avatar (emoji pick): no portrait upload.
+        let mut form = CreateForm::default();
+        apply_preset(&mut form, &preset());
+        form.touched.avatar = true;
+        assert!(take_create_upload(&mut form).is_none());
+        // Picked image wins over the preset portrait.
+        let mut form = CreateForm::default();
+        apply_preset(&mut form, &preset());
+        form.image = Some(PickedImage {
+            mime: "image/png".into(),
+            data_base64: "AAAA".into(),
+        });
+        form.touched.avatar = true;
+        let upload = take_create_upload(&mut form).expect("picked");
+        assert_eq!(upload.mime, "image/png");
+        assert!(form.image.is_none());
+        // No preset, nothing picked: nothing.
+        assert!(take_create_upload(&mut CreateForm::default()).is_none());
     }
 
     #[test]

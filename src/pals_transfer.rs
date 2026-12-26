@@ -784,6 +784,7 @@ fn summary_pal(summary: &PalPackageSummary) -> Pal {
         avatar: match &summary.avatar {
             Some(PalAvatar::Emoji { emoji }) => Avatar::Emoji(emoji.clone()),
             Some(PalAvatar::Preset { id }) => Avatar::Preset(id.clone()),
+            Some(PalAvatar::Image { .. }) => Avatar::Image,
             _ => Avatar::Initial,
         },
         hue: summary.hue.and_then(|hue| i32::try_from(hue).ok()),
