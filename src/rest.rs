@@ -13455,8 +13455,7 @@ fn term_menu(s: &State, t: Tokens) -> Option<El> {
             reason = "source count is a handful of machines; f32 paint precision is enough"
         )]
         let sub_h = sources.len() as f32 * 28.0 + 8.0;
-        let sub_y = (y + 4.0 + TERM_PASTE_FROM_ROW as f32 * 28.0)
-            .clamp(8.0, (820.0 - sub_h - 8.0).max(8.0));
+        let sub_y = (y + 4.0 + 6.0 * 28.0).clamp(8.0, (820.0 - sub_h - 8.0).max(8.0));
         let mut sub = col()
             .key("terminal-paste-from-menu")
             .w(216.0)
