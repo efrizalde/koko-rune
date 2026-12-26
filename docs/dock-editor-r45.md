@@ -6,7 +6,7 @@ to the 6b5042c refs, 0px Δ8 diff, so r36-r42 editor
 tuning still stands). Δ8/255 whole frame 1280x820,
 seeded CI snaps: base run 52008997251 (b744974, docs
 only to cf8b560), lane runs 52012243607 /
-52013138948 / 52013985632 + final. Dock region
+52013138948 / 52013985632 / final 52014758031. Dock region
 x726-1280 beside whole frame.
 
 Base reproduced exact: editor-dark 94.3060 whole /
@@ -32,8 +32,12 @@ Landed:
   at 3.25; single-stroke steps regressed one theme
   (3.5 light 17, 3.25 dark 22, 3.75 dark 22/light 26),
   so dark 3.5 / light 3.25 like the dim-token splits.
-  Editor-dark -6px, editor-light -3px, every other
-  dock frame byte-identical (no other tab paints it).
+  Final: editor-dark 94.3060 -> 94.3066 whole /
+  96.4282 -> 96.4295 region (-6px), editor-light
+  95.0526 -> 95.0529 / 97.5473 -> 97.5480 (-3px),
+  dock mean 95.0827 -> 95.0827 (+0.0001), every
+  other dock frame 0px change (no other tab paints
+  it), eye-checked editor-dark vs the ref.
 
 Simulated / measured and dropped:
 
