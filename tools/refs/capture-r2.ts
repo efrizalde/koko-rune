@@ -131,6 +131,34 @@ async function cleanFrame(app: App, theme: string) {
   20_000)
 }
 
+/** Select the seeded thread, retrying the row click until
+ * `probe` holds. At v1 6b5042c the sidebar Pals section
+ * loads async and shifts every project row down ~54px; a
+ * click dispatched at pre-shift bounds lands on the row
+ * above (r5 dark capture 51849331395 selected Approval
+ * fixture, transcript-tail never appeared). Bounds
+ * re-read per attempt, so a retry after layout settles
+ * hits the seeded row. The caller's `until` still owns
+ * the final debug shot. */
+async function selectThread(
+  app: App,
+  theme: string,
+  threadId: string,
+  probe: () => Promise<boolean>,
+) {
+  for (let attempt = 1; attempt <= 6; attempt++) {
+    await app.getByTestId(`thread-${threadId}`).click()
+    await cleanFrame(app, theme)
+    const deadline = Date.now() + 10_000
+    for (;;) {
+      if (await probe().catch(() => false)) return
+      if (Date.now() > deadline) break
+      await sleep(1000)
+    }
+    console.log(`[refs] ${theme}: seeded click ${attempt} missed, retrying`)
+  }
+}
+
 async function captureTranscript(theme: 'light' | 'dark') {
   const app = await launchSeeded(theme, TRANSCRIPT_TITLE)
   try {
@@ -138,19 +166,19 @@ async function captureTranscript(theme: 'light' | 'dark') {
       (await app.getByTestId(`thread-${TRANSCRIPT_ID}`).count()) > 0)
     // Select by row (restore timing must not decide the scene), then
     // wait for the fixture tail to paint before framing it.
-    await app.getByTestId(`thread-${TRANSCRIPT_ID}`).click()
-    await cleanFrame(app, theme)
     // Testids, not text: prose/inline-code text nodes split, and
     // getByText matched nothing on a correctly painted tail
     // (second R2 CI run, debug shot was the exact scene).
     // turn-row:u4 is the last seeded user turn ("What about
     // metrics?"), so its presence frames the tail.
-    await until(app, theme, 'transcript-tail', async () => {
+    const tail = async () => {
       const surface = await app.getByTestId('transcript-surface').count()
-      const tail = await app.getByTestId('turn-row:u4').count()
-      console.log(`[refs] ${group} ${theme}: surface=${surface} tail=${tail}`)
-      return surface > 0 && tail > 0
-    })
+      const rows = await app.getByTestId('turn-row:u4').count()
+      console.log(`[refs] ${group} ${theme}: surface=${surface} tail=${rows}`)
+      return surface > 0 && rows > 0
+    }
+    await selectThread(app, theme, TRANSCRIPT_ID, tail)
+    await until(app, theme, 'transcript-tail', tail)
     await cleanFrame(app, theme)
     // Park on the empty titlebar centre: over transcript content the
     // pointer would paint a turn hover footer into the reference.
