@@ -12569,6 +12569,418 @@ fn limits_view(s: &State, t: Tokens) -> El {
     body.child(sections.scroll(ScrollSpec::default()).shrink().min_h(0.0))
 }
 
+/// Metric amount text (v1 ActivityChart `format`).
+fn usage_metric_text(n: f64, metric: usize) -> String {
+    match metric {
+        0 => {
+            if n == 0.0 {
+                "$0.00".to_owned()
+            } else {
+                features::format_usd(n)
+            }
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "turn count display")]
+        2 => format!("{}", n as u64),
+        #[expect(clippy::cast_possible_truncation, reason = "token count display")]
+        _ => features::format_tokens(n.max(0.0) as u64),
+    }
+}
+
+/// Activity chart (v1 usage/ActivityChart): headline +
+/// provider filter rows left, bucketed per-provider
+/// columns right (Rune has no SVG path element, so the
+/// v1 monotone curve paints as stacked columns whose
+/// segment heights are the same per-provider amounts;
+/// axis/ceiling/labels are v1's). Buckets are UTC, as
+/// v1, and the axis says so.
+fn usage_chart(s: &State, t: Tokens, summary: &features::UsageSummary) -> El {
+    let f = &s.features;
+    let metric = f.usage_metric.min(2);
+    let mut providers = if summary.rows.first().is_some_and(|r| r.provider.is_some()) {
+        features::combine_usage(&summary.rows, "", true)
+    } else {
+        Vec::new()
+    };
+    providers.sort_by(|a, b| {
+        features::usage_amount(b, metric).total_cmp(&features::usage_amount(a, metric))
+    });
+    let provider = if providers.iter().any(|p| p.key == f.usage_provider) {
+        f.usage_provider.clone()
+    } else {
+        String::new()
+    };
+    let total = providers
+        .iter()
+        .find(|p| p.key == provider && !provider.is_empty())
+        .unwrap_or(&summary.total);
+    let timeline: &[features::UsageRow] = if f.usage_group == 3 && f.usage_period != 0 {
+        &summary.rows
+    } else {
+        &f.usage_timeline
+    };
+    let now = if f.usage_now > 0 {
+        f.usage_now
+    } else {
+        daemon::now_unix()
+    };
+    let activity = features::activity_buckets(timeline, f.usage_period, now, metric, &provider);
+    let visible: Vec<&features::UsageRow> = providers
+        .iter()
+        .filter(|p| provider.is_empty() || p.key == provider)
+        .collect();
+    #[expect(clippy::cast_precision_loss, reason = "layout height")]
+    let frame = (if visible.len() == 2 { 300.0 } else { 278.0 })
+        .max(66.0 + 58.0 * visible.len() as f32)
+        + if total.unmeasured_turns > 0 {
+            18.0
+        } else {
+            0.0
+        }
+        + if total.partial_turns > 0 { 18.0 } else { 0.0 };
+    let height = frame - 66.0;
+    let max_part = activity
+        .buckets
+        .iter()
+        .flat_map(|b| b.parts.iter().map(|(_, n)| *n))
+        .fold(0.0_f64, f64::max);
+    let top = features::usage_ceiling(max_part, metric);
+    let value = features::usage_amount(total, metric);
+    let headline = if features::usage_missing(total, metric) {
+        "—".to_owned()
+    } else if metric == 0 && total.turns == 0 && value == 0.0 {
+        "$0".to_owned()
+    } else {
+        usage_metric_text(value, metric)
+    };
+    let cost = if features::usage_missing(total, 0) {
+        "Partial cost".to_owned()
+    } else {
+        format!(
+            "{}{}",
+            usage_metric_text(total.cost_usd, 0),
+            if total.unpriced { "+" } else { "" }
+        )
+    };
+    let note = if metric == 0 {
+        if total.unpriced {
+            "Partial cost · see Prices".to_owned()
+        } else if total.estimated {
+            "API estimate".to_owned()
+        } else {
+            "Reported cost".to_owned()
+        }
+    } else {
+        format!("{cost} API equivalent")
+    };
+    let mut left = col().key("usage-stats").w(288.0).h(frame).gap(14.0).child(
+        col()
+            .gap(4.0)
+            .child(label(&headline, 36.0, 600.0, t.text))
+            .child(
+                label(
+                    &format!(
+                        "{} · {note}",
+                        if metric == 2 {
+                            format!(
+                                "{} tokens",
+                                features::format_tokens(total.input + total.output)
+                            )
+                        } else {
+                            format!("{} turns", total.turns)
+                        }
+                    ),
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .wrap(),
+            ),
+    );
+    if total.unmeasured_turns > 0 {
+        left = left.child(label(
+            &format!("{} turns without usage", total.unmeasured_turns),
+            11.0,
+            400.0,
+            t.red,
+        ));
+    }
+    if total.partial_turns > 0 {
+        left = left.child(label(
+            &format!("{} partial turns", total.partial_turns),
+            11.0,
+            400.0,
+            t.red,
+        ));
+    }
+    for p in &visible {
+        let n = features::usage_amount(p, metric);
+        let share = if value > 0.0 && !features::usage_missing(p, metric) {
+            format!(
+                "{:.1}% of {}",
+                100.0 * n / value,
+                features::USAGE_METRICS[metric].0
+            )
+        } else {
+            "—".to_owned()
+        };
+        let detail = if metric == 0 {
+            format!("{} tokens", features::format_tokens(p.input + p.output))
+        } else if features::usage_missing(p, 0) {
+            "Cost unknown".to_owned()
+        } else {
+            usage_metric_text(p.cost_usd, 0)
+        };
+        let key = p.key.clone();
+        let filtered = !provider.is_empty();
+        left = left.child(
+            col()
+                .key(format!("usage-filter-{key}"))
+                .role("button")
+                .label(format!("Filter {}", features::provider_name(&key)))
+                .a11y_selected(filtered)
+                .gap(5.0)
+                .py(3.0)
+                .px(4.0)
+                .radius(6.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.features.usage_provider = if filtered { String::new() } else { key.clone() };
+                })
+                .child(
+                    row()
+                        .items_center()
+                        .gap(7.0)
+                        .child(
+                            el().size(8.0, 8.0)
+                                .radius(4.0)
+                                .fill(hue(features::provider_color(&p.key, !t.dark))),
+                        )
+                        .child(settings::provider_mark(&p.key, 15.0, t))
+                        .child(label(features::provider_name(&p.key), 13.0, 500.0, t.text))
+                        .child(
+                            label(
+                                &if metric == 2 {
+                                    String::new()
+                                } else {
+                                    format!("{} turns", p.turns)
+                                },
+                                11.0,
+                                400.0,
+                                t.dim(0.62),
+                            )
+                            .grow(1.0),
+                        )
+                        .child(label(
+                            &if features::usage_missing(p, metric) {
+                                "—".to_owned()
+                            } else {
+                                usage_metric_text(n, metric)
+                            },
+                            14.0,
+                            600.0,
+                            t.text,
+                        )),
+                )
+                .child(label(
+                    &format!("{share} · {detail}"),
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                )),
+        );
+    }
+    if visible.len() < 3 {
+        let mut split = col().gap(8.0).pt(12.0).border(0.6, t.card_edge);
+        for (name, count) in [
+            ("Input", total.input),
+            ("Output", total.output),
+            ("Cache read", total.cached),
+        ] {
+            split = split.child(
+                row()
+                    .gap(12.0)
+                    .child(label(name, 12.0, 400.0, t.dim(0.62)).grow(1.0))
+                    .child(label(
+                        &if features::usage_missing(total, 1) {
+                            "—".to_owned()
+                        } else {
+                            features::format_tokens(count)
+                        },
+                        12.0,
+                        400.0,
+                        t.text,
+                    )),
+            );
+        }
+        left = left.child(split);
+    }
+    let grain = if f.usage_period == 0 {
+        "Hourly".to_owned()
+    } else if f.usage_period != 3 {
+        "Daily".to_owned()
+    } else if activity.stride == 1 {
+        "Monthly".to_owned()
+    } else {
+        format!("Every {} months ·", activity.stride)
+    };
+    let mut metric_row = row().items_center().gap(4.0);
+    for (i, (_, name)) in features::USAGE_METRICS.iter().enumerate() {
+        metric_row = metric_row.child(
+            row()
+                .key(format!("usage-metric-{i}"))
+                .role("button")
+                .label((*name).to_owned())
+                .a11y_selected(i == metric)
+                .h(24.0)
+                .items_center()
+                .px(9.0)
+                .radius(7.0)
+                .fill(if i == metric {
+                    t.wash(0.105)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| s.features.usage_metric = i)
+                .child(label(name, 12.0, 500.0, t.text)),
+        );
+    }
+    let mut axis = col().w(56.0).h(height).gap((height - 80.0) / 4.0);
+    for i in (0..=4).rev() {
+        axis = axis.child(
+            label(
+                &if top > 0.0 || i == 0 {
+                    usage_metric_text(top * f64::from(i) / 4.0, metric)
+                } else {
+                    String::new()
+                },
+                11.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .h(16.0),
+        );
+    }
+    let mut bars = row()
+        .key("usage-chart")
+        .h(height)
+        .items_end()
+        .gap(2.0)
+        .grow(1.0);
+    for (i, bucket) in activity.buckets.iter().enumerate() {
+        let help = {
+            let mut parts = vec![format!("{} UTC", bucket.key.replace('T', " "))];
+            for (key, n) in &bucket.parts {
+                parts.push(format!(
+                    "{}: {}",
+                    if key.is_empty() {
+                        "All providers"
+                    } else {
+                        features::provider_name(key)
+                    },
+                    if bucket.missing.contains(key) {
+                        "Unknown".to_owned()
+                    } else {
+                        usage_metric_text(*n, metric)
+                    }
+                ));
+            }
+            if bucket.incomplete {
+                parts.push("Partial data".to_owned());
+            }
+            parts.join(" · ")
+        };
+        let mut column = col()
+            .key(format!("usage-point-{i}"))
+            .label(help)
+            .h(height)
+            .grow(1.0)
+            .justify_end();
+        // Stack bottom-up in reverse so first provider
+        // sits at the baseline like v1's first curve.
+        for (key, n) in bucket.parts.iter().rev() {
+            #[expect(clippy::cast_possible_truncation, reason = "pixel height")]
+            let px = if top > 0.0 && *n > 0.0 {
+                ((*n / top) * f64::from(height)) as f32
+            } else {
+                0.0
+            };
+            if px > 0.0 {
+                column = column.child(
+                    el().w_full()
+                        .h(px.max(2.0))
+                        .radius(2.0)
+                        .fill(hue(features::provider_color(key, !t.dark))),
+                );
+            }
+        }
+        bars = bars.child(column);
+    }
+    let last = activity.buckets.len().saturating_sub(1);
+    let mid = last / 2;
+    let mut x_labels = row().h(14.0).ml(64.0).mt(8.0).items_center();
+    for (i, bucket) in activity.buckets.iter().enumerate() {
+        if i == 0 || i == last || (last > 2 && i == mid) {
+            if i > 0 {
+                x_labels = x_labels.child(el().grow(1.0));
+            }
+            x_labels = x_labels.child(label(
+                &bucket.label.to_uppercase(),
+                10.0,
+                400.0,
+                t.dim(0.62),
+            ));
+        }
+    }
+    let mut right = col()
+        .key("usage-plot-pane")
+        .grow(1.0)
+        .h(frame)
+        .gap(20.0)
+        .child(
+            row()
+                .h(24.0)
+                .items_center()
+                .gap(12.0)
+                .child(
+                    label(
+                        &format!("{grain} {}", features::USAGE_METRICS[metric].0),
+                        14.0,
+                        600.0,
+                        t.text,
+                    )
+                    .grow(1.0),
+                )
+                .child(metric_row),
+        )
+        .child(
+            col()
+                .child(row().gap(8.0).child(axis).child(bars))
+                .child(el().ml(64.0).h(1.0).fill(t.card_edge))
+                .child(x_labels),
+        );
+    let mut footnotes = Vec::new();
+    if f.usage_period == 0 {
+        footnotes.push("UTC · First and last hours are partial".to_owned());
+    }
+    if activity.unknown > 0 {
+        footnotes.push(format!(
+            "{} turns without an hour excluded",
+            activity.unknown
+        ));
+    }
+    if !footnotes.is_empty() {
+        right = right.child(label(&footnotes.join(" · "), 11.0, 400.0, t.dim(0.62)).ml(64.0));
+    }
+    row()
+        .key("usage-activity")
+        .gap(28.0)
+        .pt(4.0)
+        .pb(24.0)
+        .child(left)
+        .child(right)
+}
+
 /// Usage page (v1 usage/UsagePage): Usage tab period +
 /// group pickers over live `usage.summary`; Limits tab
 /// pooled account cards over live `usage.limits`
@@ -12726,34 +13138,7 @@ fn usage_view(s: &State, t: Tokens) -> El {
                     t.text,
                 ));
             } else {
-                let mut stats = row().key("usage-total").gap(28.0);
-                for (name, value) in [
-                    ("Cost", features::format_usd(total.cost_usd)),
-                    ("Turns", total.turns.to_string()),
-                    (
-                        "Tokens",
-                        features::format_tokens(total.input + total.output),
-                    ),
-                    ("Input", features::format_tokens(total.input)),
-                    ("Output", features::format_tokens(total.output)),
-                    ("Cached", features::format_tokens(total.cached)),
-                ] {
-                    stats = stats.child(
-                        col()
-                            .gap(2.0)
-                            .child(label(&value, 22.0, 600.0, t.text))
-                            .child(label(name, 12.0, 400.0, t.dim(0.62))),
-                    );
-                }
-                if let Some(saved) = total.cache_saved_usd.filter(|v| *v > 0.0) {
-                    stats = stats.child(
-                        col()
-                            .gap(2.0)
-                            .child(label(&features::format_usd(saved), 22.0, 600.0, t.text))
-                            .child(label("Cache savings", 12.0, 400.0, t.dim(0.62))),
-                    );
-                }
-                body = body.child(stats);
+                body = body.child(usage_chart(s, t, summary));
                 if summary.unreadable_turns > 0 {
                     body = body.child(label(
                         &format!(
@@ -12782,7 +13167,17 @@ fn usage_view(s: &State, t: Tokens) -> El {
                     header = header.child(label(name, 12.0, 600.0, t.dim(0.55)).w(76.0));
                 }
                 let mut table = col().key("usage-rows").gap(2.0).child(header);
-                for usage_row in &summary.rows {
+                let mut rows = features::combine_usage(&summary.rows, &f.usage_provider, false);
+                if f.usage_group == 3 {
+                    rows.sort_by(|a, b| b.key.cmp(&a.key));
+                } else {
+                    rows.sort_by(|a, b| {
+                        features::usage_amount(b, f.usage_metric.min(2))
+                            .total_cmp(&features::usage_amount(a, f.usage_metric.min(2)))
+                            .then(b.turns.cmp(&a.turns))
+                    });
+                }
+                for usage_row in &rows {
                     let mut line = row()
                         .key(format!("usage-row-{}", usage_row.key))
                         .items_center()
@@ -13972,16 +14367,25 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         {
             s.features.usage_requested = true;
             s.features.usage_loading = true;
-            let days = features::USAGE_PERIODS[s
-                .features
-                .usage_period
-                .min(features::USAGE_PERIODS.len() - 1)]
-            .1;
+            let now = daemon::now_unix();
+            s.features.usage_now = now;
+            let since = features::usage_since(now, s.features.usage_period);
             s.features.outbox.push(features::Call::Usage {
                 period: s.features.usage_period,
                 group: s.features.usage_group,
-                since: days.map(|d| features::since_rfc3339(daemon::now_unix(), d)),
+                since: since.clone(),
+                timeline: false,
             });
+            // Activity chart series (v1 second call); the
+            // day group already is the timeline.
+            if s.features.usage_period == 0 || s.features.usage_group != 3 {
+                s.features.outbox.push(features::Call::Usage {
+                    period: s.features.usage_period,
+                    group: s.features.usage_group,
+                    since,
+                    timeline: true,
+                });
+            }
         }
     }
     // Pull-follow poller (v1 follow.ts): due records read
