@@ -2343,7 +2343,9 @@ pub struct PalPackageOrigin {
 }
 
 impl PalPackageOrigin {
-    fn parse(value: &Value) -> Option<Self> {
+    /// Parse an origin object; `None` on null or no
+    /// package id.
+    pub fn parse(value: &Value) -> Option<Self> {
         if value.is_null() {
             return None;
         }
@@ -2512,10 +2514,10 @@ impl CreatePal {
         if !self.description.trim().is_empty() {
             map.insert("description".to_owned(), json!(self.description.trim()));
         }
-        if let Some(avatar) = &self.avatar {
-            if !avatar.is_image() {
-                map.insert("avatar".to_owned(), avatar.to_json());
-            }
+        if let Some(avatar) = &self.avatar
+            && !avatar.is_image()
+        {
+            map.insert("avatar".to_owned(), avatar.to_json());
         }
         put(&mut map, "hue", self.hue.map(|h| json!(h)));
         if !self.soul.trim().is_empty() {
@@ -2569,10 +2571,10 @@ impl UpdatePal {
         map.insert("expected_version".to_owned(), json!(self.expected_version));
         put_str(&mut map, "name", &self.name);
         put_str(&mut map, "description", &self.description);
-        if let Some(avatar) = &self.avatar {
-            if !avatar.is_image() {
-                map.insert("avatar".to_owned(), avatar.to_json());
-            }
+        if let Some(avatar) = &self.avatar
+            && !avatar.is_image()
+        {
+            map.insert("avatar".to_owned(), avatar.to_json());
         }
         put(&mut map, "hue", self.hue.map(|h| json!(h)));
         put_str(&mut map, "soul", &self.soul);
@@ -3796,7 +3798,13 @@ mod tests {
         // Absent switches default on (protocol `yes`).
         assert!(pal.profile.capabilities.automations);
         assert_eq!(
-            pal.profile.capabilities.model.provider.unwrap().kind,
+            pal.profile
+                .capabilities
+                .model
+                .provider
+                .as_ref()
+                .unwrap()
+                .kind,
             "grok-build"
         );
         assert_eq!(pal.activity_at(), "2026-12-25T00:00:00Z");
@@ -3828,13 +3836,13 @@ mod tests {
             }))
             .unwrap();
         let PalOutcome::List(list) = outcome else {
-            panic!("expected list");
+            unreachable!("expected list");
         };
         assert_eq!(list.pals.len(), 1);
         assert_eq!(list.presets.len(), 1);
         // Missing lists read empty, like the v1 client.
         let PalOutcome::List(empty) = PalAction::List.parse_outcome(&json!({})).unwrap() else {
-            panic!("expected list");
+            unreachable!("expected list");
         };
         assert!(empty.pals.is_empty() && empty.presets.is_empty());
     }
@@ -3976,7 +3984,7 @@ mod tests {
         }))
         .unwrap();
         let PalOutcome::MemorySearch(hits) = hits else {
-            panic!("expected hits");
+            unreachable!("expected hits");
         };
         assert_eq!(hits[0].summary.kind.label(), "Preferences");
         assert_eq!(hits[0].score, 1.5);
@@ -4157,7 +4165,7 @@ mod tests {
         }))
         .unwrap();
         let PalOutcome::Learning(state) = state else {
-            panic!("expected learning");
+            unreachable!("expected learning");
         };
         assert_eq!(
             state.last_review.unwrap().outcome,
@@ -4206,7 +4214,7 @@ mod tests {
         }))
         .unwrap();
         let PalOutcome::PackageSummary(summary) = summary else {
-            panic!("expected summary");
+            unreachable!("expected summary");
         };
         assert!(!summary.capabilities.automations);
         assert_eq!(

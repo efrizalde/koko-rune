@@ -93,7 +93,7 @@ Covered:
 ## Gate
 
 fmt + clippy `-D warnings` + unit tests in-module
-(12 tests: method table = 45 unique methods, 13
+(13 tests: method table = 45 unique methods, 13
 reads; params shapes; parse defaults/unknowns;
 secret redaction; package round-trip). No parity
 claim: no surface painted, seeded scenes untouched.
