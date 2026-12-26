@@ -13276,7 +13276,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // What's new launch decision (1200ms beat,
         // never over onboarding) + banner clock.
         #[expect(clippy::cast_possible_truncation, reason = "frame dt clamped to 1s")]
-        if s.whats_new.tick(now, s.rest.onboard.is_some(), dt as f32) {
+        if s.whats_new
+            .tick(now, s.rest.onboard.is_some().into(), dt as f32)
+        {
             clicks_changed = true;
             tx.request_poll();
         }

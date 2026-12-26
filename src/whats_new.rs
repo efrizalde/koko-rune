@@ -42,6 +42,7 @@ use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row};
 
 use crate::gargantua::BannerKind;
 use crate::gargantua_paint::banner_el;
+use crate::settings::On;
 use crate::{LOGO, State, Tokens, glyph, label};
 
 static CLOSE: Icon = glyph(
@@ -72,7 +73,6 @@ pub(crate) struct ReleaseLink {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReleaseEntry {
     pub(crate) version: String,
-    #[allow(dead_code, reason = "bundled shape; dialog paints version/date/notes")]
     pub(crate) channel: String,
     pub(crate) date: Option<String>,
     pub(crate) summary: String,
@@ -83,9 +83,7 @@ pub(crate) struct ReleaseEntry {
 /// `RELEASE_HISTORY`).
 pub(crate) fn history() -> &'static [ReleaseEntry] {
     static HISTORY: OnceLock<Vec<ReleaseEntry>> = OnceLock::new();
-    HISTORY.get_or_init(|| {
-        serde_json::from_str(include_str!("../assets/release-history.json")).unwrap_or_default()
-    })
+    HISTORY.get_or_init(|| parse_history(include_str!("../assets/release-history.json")))
 }
 
 /// Parse the bundled history document (no serde
@@ -332,7 +330,7 @@ impl WhatsNew {
     /// Poll tick: run the decision once due and the
     /// shell is up (never over onboarding). Returns
     /// whether paint changed / polling must continue.
-    pub(crate) fn tick(&mut self, now: f64, onboarding: bool, dt: f32) -> bool {
+    pub(crate) fn tick(&mut self, now: f64, onboarding: On, dt: f32) -> bool {
         if self.open.is_some() {
             self.elapsed += dt;
             return true;
@@ -344,7 +342,7 @@ impl WhatsNew {
             self.due = Some(now + 1.2);
             return true;
         }
-        if now < due || onboarding {
+        if now < due || onboarding == On::Yes {
             return true;
         }
         self.due = None;
@@ -536,7 +534,8 @@ fn artwork_close(t: Tokens) -> El {
         .absolute(576.0 - 20.0 - 32.0, 20.0)
 }
 
-fn dialog_button(key: &str, text: &str, primary: bool, t: Tokens, press: fn(&mut State)) -> El {
+fn dialog_button(key: &str, text: &str, primary: On, t: Tokens, press: fn(&mut State)) -> El {
+    let primary = primary == On::Yes;
     row()
         .key(key.to_owned())
         .role("button")
@@ -608,7 +607,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                 .child(dialog_button(
                     "whats-new-history",
                     "Release history",
-                    false,
+                    On::No,
                     t,
                     |s: &mut State| {
                         s.whats_new.dismiss();
@@ -617,7 +616,7 @@ pub(crate) fn overlay(s: &State, t: Tokens) -> Option<El> {
                     },
                 ))
                 .child(el().grow(1.0))
-                .child(dialog_button("whats-new-done", "Done", true, t, |s| {
+                .child(dialog_button("whats-new-done", "Done", On::Yes, t, |s| {
                     s.whats_new.dismiss();
                 })),
         );
