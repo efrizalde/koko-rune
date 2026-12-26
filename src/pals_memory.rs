@@ -239,17 +239,6 @@ impl MemCall {
     pub fn is_mutation(&self) -> bool {
         matches!(self, Self::Update { .. } | Self::Delete { .. })
     }
-
-    fn slot(&self) -> Option<Slot> {
-        match self {
-            Self::Scopes => None,
-            Self::List { slot, .. }
-            | Self::Search { slot, .. }
-            | Self::Read { slot, .. }
-            | Self::Update { slot, .. }
-            | Self::Delete { slot, .. } => Some(*slot),
-        }
-    }
 }
 
 /// v1 `MEMORY_GROUPS` order + labels.
@@ -585,6 +574,10 @@ impl MemoryState {
 
     /// Pal drawer Memory page opened for `pal_id`:
     /// point both lists at their scopes and read.
+    #[expect(
+        dead_code,
+        reason = "mounted by the Pal drawer lane; kept with the memory state it drives"
+    )]
     pub fn open_pal(&mut self, pal_id: &str) -> Vec<MemCall> {
         let mut calls = Vec::new();
         if self.pal.scope != Scope::Pal(pal_id.to_owned()) {
@@ -936,7 +929,7 @@ fn format_count(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -1036,6 +1029,10 @@ pub fn pane(s: &State, t: Tokens) -> Vec<El> {
 /// routines which is the learning lane's): memory-off
 /// card, the Pal's list, the shared About-you list.
 /// The drawer lane mounts this under its heading.
+#[expect(
+    dead_code,
+    reason = "mounted by the Pal drawer lane; paint lives with the memory state"
+)]
 pub fn pal_memory_section(
     s: &State,
     t: Tokens,
@@ -1416,7 +1413,7 @@ fn editor_view(s: &State, t: Tokens, slot: Slot) -> El {
                 title_issue.as_deref(),
                 field_box(
                     t,
-                    title_issue.is_some(),
+                    title_issue.is_some().into(),
                     text_input(&editor.title, font(13.0, 400.0))
                         .key(format!("memory-title-{slot:?}"))
                         .label("Title")
@@ -1555,14 +1552,21 @@ fn field_block(t: Tokens, title: &str, problem: Option<&str>, field: El) -> El {
     col().gap(6.0).child(head).child(field)
 }
 
-fn field_box(t: Tokens, invalid: bool, input: El) -> El {
+fn field_box(t: Tokens, invalid: crate::settings::On, input: El) -> El {
     row()
         .h(32.0)
         .items_center()
         .px(10.0)
         .radius(8.0)
         .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
-        .border(1.0, if invalid { t.red } else { t.wash(0.09) })
+        .border(
+            1.0,
+            if invalid == crate::settings::On::Yes {
+                t.red
+            } else {
+                t.wash(0.09)
+            },
+        )
         .child(input)
 }
 
@@ -1704,7 +1708,7 @@ mod tests {
                 assert_eq!(expected.as_deref(), Some("2026-12-24T09:00:00Z"));
                 assert_eq!(*force, Force::No);
             }
-            other => panic!("expected update, got {other:?}"),
+            other => assert!(matches!(other, MemCall::Update { .. }), "got {other:?}"),
         }
         // Conflict settles into the choice card state.
         state.apply(&calls[0], Err("conflict: changed".to_owned()));
