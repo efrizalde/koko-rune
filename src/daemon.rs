@@ -429,6 +429,28 @@ pub enum Event {
         /// Approvals ledger (pending + historical, v1
         /// `extractPalApprovals`) for the Pal detail pane.
         approvals: Vec<crate::pals_detail::ApprovalItem>,
+        /// Pinned messages, transcript order (v1
+        /// `threads.get` `pins`; Pal Work tab).
+        pins: Vec<crate::pals_detail::MessagePin>,
+    },
+    /// One `message_pin_updated` event (v1
+    /// `applyMessagePinEvent` fold).
+    PinUpdated {
+        /// Thread the pin belongs to.
+        thread_id: String,
+        /// Message pinned or unpinned.
+        message_id: String,
+        /// Now pinned?
+        pinned: bool,
+        /// The pin row when pinned.
+        pin: Option<crate::pals_detail::MessagePin>,
+    },
+    /// A `threads.pins.set` unpin settled.
+    UnpinSettled {
+        /// Message the unpin named.
+        message_id: String,
+        /// Answered, or the daemon's error line.
+        result: Result<(), String>,
     },
     /// `settings.get`/`settings.update` document.
     SettingsDoc(Value),
@@ -812,6 +834,14 @@ pub enum Command {
         machine_id: String,
         /// The call to run there.
         action: Box<crate::pals_rpc::PalAction>,
+    },
+    /// Unpin one message (`threads.pins.set`
+    /// `pinned: false`, v1 `useUnpin`).
+    UnpinMessage {
+        /// Thread holding the pin.
+        thread_id: String,
+        /// Message to unpin.
+        message_id: String,
     },
 }
 
@@ -2270,6 +2300,19 @@ impl Client<'_> {
                         text,
                     })?;
                 }
+                if kind == "message_pin_updated"
+                    && let Some(thread_id) = event.get("thread_id").and_then(Value::as_str)
+                {
+                    self.post(Event::PinUpdated {
+                        thread_id: thread_id.to_owned(),
+                        message_id: str_field(event, "message_id").to_owned(),
+                        pinned: event
+                            .get("pinned")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        pin: event.get("pin").and_then(crate::pals_detail::parse_pin),
+                    })?;
+                }
                 if matches!(
                     kind.as_str(),
                     "turn_completed" | "turn_failed" | "workspace_reverted"
@@ -2810,11 +2853,13 @@ impl Client<'_> {
             .map(|row| crate::settings::request_from_approval(row, &chip))
             .collect();
         let approvals = crate::pals_detail::approvals_from(&pending, &entries);
+        let pins = crate::pals_detail::parse_pins(&result);
         self.post(Event::Transcript {
             thread_id,
             turns: crate::transcript::fold_entries(&entries),
             requests,
             approvals,
+            pins,
         })
     }
 
@@ -3276,6 +3321,23 @@ impl Client<'_> {
                     self.call_rpc("threads.list", json!({ "parent_thread_id": parent_id }))?;
                 let result = answered.map(|value| crate::pals_detail::parse_children(&value));
                 self.post(Event::PalChildren { parent_id, result })
+            }
+            Command::UnpinMessage {
+                thread_id,
+                message_id,
+            } => {
+                let answered = self.call_rpc(
+                    "threads.pins.set",
+                    json!({
+                        "thread_id": thread_id,
+                        "message_id": message_id,
+                        "pinned": false,
+                    }),
+                )?;
+                self.post(Event::UnpinSettled {
+                    message_id,
+                    result: answered.map(|_| ()),
+                })
             }
             Command::PalsRemote { machine_id, action } => {
                 let answered = self.remote_call(&machine_id, action.method(), action.params());
@@ -5556,6 +5618,12 @@ mod tests {
                         assert_eq!(params, &json!({"thread_id": "t1"}));
                         json!({"commit": "b2c3d4e", "message": "Add retry", "ahead": 2})
                     }
+                    "threads.pins.set" => {
+                        assert_eq!(req["params"]["thread_id"], "t1");
+                        assert_eq!(req["params"]["message_id"], "m1");
+                        assert_eq!(req["params"]["pinned"], false);
+                        json!([])
+                    }
                     "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
@@ -6334,6 +6402,14 @@ mod tests {
                             "input": {"command": "cargo test"},
                             "summary": "bash", "suggestions": [],
                           }],
+                          "pins": [
+                            {"message_id": "m2", "turn_id": "turn2", "seq": 9,
+                             "role": "assistant", "preview": "second",
+                             "pinned_at": "2026-12-09T09:20:00Z"},
+                            {"message_id": "m1", "turn_id": "turn1", "seq": 4,
+                             "role": "user", "preview": "first",
+                             "pinned_at": "2026-12-09T09:18:00Z", "reverted": true},
+                          ],
                           "transcript": [
                             {"role": "user", "at": "2026-12-09T09:15:00Z",
                              "message": {"parts": [{"type": "text", "text": "hi"}]}},
@@ -6604,6 +6680,7 @@ mod tests {
             turns,
             requests,
             approvals,
+            pins,
         } = next(&handle)
         else {
             assert!(
@@ -6618,6 +6695,24 @@ mod tests {
         assert_eq!(approvals.len(), 1, "pending approval folds to the ledger");
         assert!(approvals[0].pending);
         assert_eq!(approvals[0].title, "Run command");
+        // Pins fold in transcript order (seq), reverted kept.
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0].message_id, "m1");
+        assert!(pins[0].reverted);
+        assert_eq!(pins[1].preview, "second");
+        // Unpin rides threads.pins.set pinned:false.
+        handle
+            .commands
+            .send(Command::UnpinMessage {
+                thread_id: "t1".to_owned(),
+                message_id: "m1".to_owned(),
+            })
+            .unwrap();
+        let Event::UnpinSettled { message_id, result } = next(&handle) else {
+            unreachable!("expected unpin settle");
+        };
+        assert_eq!(message_id, "m1");
+        assert!(result.is_ok());
         // Model/effort switch inside the thread settles with
         // the resolved target; a busy error settles named
         // without dropping the session; permission rides

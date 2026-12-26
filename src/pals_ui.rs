@@ -996,6 +996,19 @@ impl PalsUi {
         self.pals.iter().find(|pal| pal.owns_thread(thread_id))
     }
 
+    /// The Pal a thread belongs to here or on another
+    /// computer (v1 `useThreadPalAvatar` lookup: local
+    /// first, then each remote feed).
+    pub fn thread_pal(&self, thread_id: &str) -> Option<&Pal> {
+        self.pal_for_thread(thread_id).or_else(|| {
+            self.remotes
+                .iter()
+                .filter_map(|remote| remote.pals.as_deref())
+                .flatten()
+                .find(|pal| pal.owns_thread(thread_id))
+        })
+    }
+
     /// Every Pal-owned thread id (list filtering),
     /// this computer's and every other computer's
     /// (v1 `palThreadIds` + `remotePalThreadIds`).
@@ -3809,6 +3822,15 @@ pub(crate) fn ring_geometry(size: f32, mark: Mark) -> (f32, f32) {
 /// `PalAvatar` circle, radius `size / 2`).
 pub fn avatar(pal: &Pal, size: f32, ring: Option<Mark>, t: Tokens) -> El {
     avatar_sized(pal, size, size / 2.0, ring, t)
+}
+
+/// A Pal thread's avatar wherever a thread would wear
+/// its harness logo (v1 `threadAvatar.tsx`
+/// `PalAvatar ?? ProviderMark`, #1909): keyed
+/// `thread-pal-avatar`, `None` for any other thread.
+pub fn thread_avatar(ui: &PalsUi, thread_id: &str, size: f32, t: Tokens) -> Option<El> {
+    ui.thread_pal(thread_id)
+        .map(|pal| avatar(pal, size, None, t).key("thread-pal-avatar"))
 }
 
 /// The avatar at `size` with an explicit corner

@@ -3472,6 +3472,11 @@ struct PaletteItem {
     keys: &'static [&'static str],
     glyph: &'static Icon,
     color: u32,
+    /// Thread id for thread rows: a Pal-owned thread
+    /// wears the Pal avatar instead of the glyph (v1
+    /// `useThreadPalAvatar` in `Palette.tsx`); empty
+    /// for every other row.
+    thread_id: String,
     action: PaletteAction,
 }
 
@@ -3944,6 +3949,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             keys,
             glyph,
             color,
+            thread_id: String::new(),
             action,
         };
         if !archived_tab && let Some((_, item)) = palette_ranked(&query, item) {
@@ -3982,6 +3988,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                         keys: &[],
                         glyph: &MARK,
                         color: 0x00D9_7757,
+                        thread_id: th.id.clone(),
                         action: PaletteAction::Thread(idx),
                     });
                 }
@@ -4002,6 +4009,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 keys: &[],
                 glyph: &MARK,
                 color: 0x00D9_7757,
+                thread_id: th.id.clone(),
                 action: PaletteAction::Thread(idx),
             });
             idx += 1;
@@ -4059,6 +4067,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                     keys: &[],
                     glyph: &ARCHIVE,
                     color: 0x0083_BEEE,
+                    thread_id: row.id.clone(),
                     action: PaletteAction::ArchivedThread(
                         row.id.clone(),
                         row.jump_target(&s.rest.palette_query.text),
@@ -4127,6 +4136,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 keys,
                 glyph,
                 color: 0x00FF_C740,
+                thread_id: String::new(),
                 action,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -4158,6 +4168,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                     keys: &[],
                     glyph: &NOTE,
                     color: 0x00FF_C740,
+                    thread_id: String::new(),
                     action: PaletteAction::Note {
                         id: note.id.clone(),
                         title: note.title.clone(),
@@ -4199,6 +4210,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 keys: &[],
                 glyph: &TASKS,
                 color: 0x0069_AFEC,
+                thread_id: String::new(),
                 action: PaletteAction::Task(i),
             })
             .collect();
@@ -4225,6 +4237,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 keys: &[],
                 glyph: &FOLDER,
                 color: 0x00FE_C844,
+                thread_id: String::new(),
                 action: PaletteAction::Project(i),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -4251,6 +4264,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                     keys: &[],
                     glyph: &PLUS,
                     color: space_swatch(&space.color).0,
+                    thread_id: String::new(),
                     action: PaletteAction::SwitchSpace(space.id.clone()),
                 };
                 if let Some((_, item)) = palette_ranked(&query, item) {
@@ -4274,6 +4288,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 keys: &[],
                 glyph: &PENCIL,
                 color: space_swatch(&active.color).0,
+                thread_id: String::new(),
                 action: PaletteAction::RenameSpace,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -4307,6 +4322,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
             keys: &[],
             glyph: if dark { &SUN } else { &MOON },
             color: 0x00FA_CE63,
+            thread_id: String::new(),
             action: PaletteAction::ToggleTheme,
         };
         if let Some((_, item)) = palette_ranked(&query, item) {
@@ -4334,6 +4350,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 keys: &[],
                 glyph: &SWATCH,
                 color: def.accent,
+                thread_id: String::new(),
                 action: PaletteAction::SelectTheme(def.id),
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -4351,6 +4368,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
                 keys: &[],
                 glyph: &SWATCH,
                 color: 0x009A_9AA0,
+                thread_id: String::new(),
                 action: PaletteAction::ClearBackground,
             };
             if let Some((_, item)) = palette_ranked(&query, item) {
@@ -6414,9 +6432,10 @@ fn palette(s: &State, t: Tokens) -> El {
                     run_palette_tx(s, action.clone(), tx)
                 })
                 .child(
-                    el().size(20.0, 20.0)
-                        .center()
-                        .child(icon(item.glyph, 15.0).color(t.pack(item.color))),
+                    el().size(20.0, 20.0).center().child(
+                        crate::pals_ui::thread_avatar(&s.pals_ui, &item.thread_id, 14.0, t)
+                            .unwrap_or_else(|| icon(item.glyph, 15.0).color(t.pack(item.color))),
+                    ),
                 )
                 .child(palette_label(item, t))
                 .child(if item.keys.is_empty() {

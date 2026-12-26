@@ -2233,6 +2233,40 @@ fn pals_detail_action(s: &mut State, action: pals_detail::Action) {
                 s.settings.queue_call(settings::Call::ComputerStatus);
             }
         }
+        pals_detail::Action::JumpPin { thread_id, seq } => {
+            // Reveal in poll (it owns the Tx); a jump for
+            // another thread opens it first, as v1's
+            // pane-scoped request lands on its thread.
+            if thread_id != s.open_thread {
+                s.record_nav();
+                s.rest.page = rest::Page::Home;
+                s.settings.open = false;
+                s.new_chat = false;
+                s.open_thread = thread_id.clone();
+                s.pending_open = Some(thread_id.clone());
+                s.transcript.clear();
+            }
+            s.pals_detail.pin_jump = Some((thread_id, seq));
+        }
+        pals_detail::Action::UnpinPin {
+            thread_id,
+            message_id,
+        } => {
+            let sent = s.client.as_ref().is_some_and(|client| {
+                client
+                    .commands
+                    .send(daemon::Command::UnpinMessage {
+                        thread_id,
+                        message_id: message_id.clone(),
+                    })
+                    .is_ok()
+            });
+            if !sent {
+                s.pals_detail.unpin_settled(&message_id, false);
+                s.rest.notice =
+                    Some("Couldn't unpin this message: not connected to kokod.".to_owned());
+            }
+        }
         pals_detail::Action::Settings { pal_id, page } => {
             pals_effect(s, pals_ui::Effect::OpenSettings(pal_id.clone()), None);
             if let Some(drawer) = &mut s.pals_settings {
@@ -4075,9 +4109,11 @@ impl State {
                 turns,
                 requests,
                 approvals,
+                pins,
             } => {
                 if thread_id == self.open_thread {
                     self.pals_detail.apply_approvals(&thread_id, approvals);
+                    self.pals_detail.apply_pins(&thread_id, pins);
                     self.transcript = turns;
                     for turn in &mut self.transcript {
                         if self.steered_ids.contains(&turn.id) {
@@ -4578,6 +4614,22 @@ impl State {
             }
             daemon::Event::PalChildren { parent_id, result } => {
                 self.pals_detail.apply_children(&parent_id, result);
+            }
+            daemon::Event::PinUpdated {
+                thread_id,
+                message_id,
+                pinned,
+                pin,
+            } => {
+                self.pals_detail
+                    .apply_pin_event(&thread_id, &message_id, pinned, pin);
+            }
+            daemon::Event::UnpinSettled { message_id, result } => {
+                self.pals_detail.unpin_settled(&message_id, result.is_ok());
+                if let Err(reason) = result {
+                    // v1 toastProblem action line.
+                    self.rest.notice = Some(format!("Couldn't unpin this message: {reason}"));
+                }
             }
             daemon::Event::PalsRemote {
                 machine_id,
@@ -5298,10 +5350,10 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .ml(19.0)
             .radius(9.0)
             .fill(t.wash(0.05))
-            .child(match current_pal(s) {
-                Some(pal) => pals_ui::avatar(pal, 18.0, None, t),
-                None => icon(&MARK, 14.0).color(CLAUDE),
-            })
+            .child(
+                pals_ui::thread_avatar(&s.pals_ui, &current_thread_id(s), 18.0, t)
+                    .unwrap_or_else(|| icon(&MARK, 14.0).color(CLAUDE)),
+            )
             .child(label(selected_title(s), 13.0, 500.0, t.text));
         let cluster = row()
             .key("titlebar-right")
@@ -5756,9 +5808,10 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .radius(8.0)
             .fill(t.wash(0.037))
             .child(
-                el().size(16.0, 16.0)
-                    .center()
-                    .child(icon(&MARK, 14.0).color(CLAUDE)),
+                el().size(16.0, 16.0).center().child(
+                    pals_ui::thread_avatar(&s.pals_ui, &th.id, 14.0, t)
+                        .unwrap_or_else(|| icon(&MARK, 14.0).color(CLAUDE)),
+                ),
             )
             .child(
                 text_input(&s.rest.rename_input, font(14.0, 400.0))
@@ -5870,9 +5923,10 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .press_fill(t.wash(0.06))
         .on_press(move |s: &mut State| s.select_thread(idx))
         .child(
-            el().size(16.0, 16.0)
-                .center()
-                .child(icon(&MARK, 14.0).color(CLAUDE)),
+            el().size(16.0, 16.0).center().child(
+                pals_ui::thread_avatar(&s.pals_ui, &th.id, 14.0, t)
+                    .unwrap_or_else(|| icon(&MARK, 14.0).color(CLAUDE)),
+            ),
         )
         .child(
             label(
@@ -9024,6 +9078,9 @@ fn split_pane(s: &State, t: Tokens) -> El {
     let title = s
         .thread_at(idx)
         .map_or_else(|| "Thread".to_owned(), |th| th.title.clone());
+    let thread_id = s
+        .thread_at(idx)
+        .map_or_else(String::new, |th| th.id.clone());
     let header = row()
         .key("split-header")
         .h(46.0)
@@ -9044,7 +9101,10 @@ fn split_pane(s: &State, t: Tokens) -> El {
                 .gap(6.0)
                 .hover(t.wash(0.037))
                 .on_press(|s: &mut State| rest::focus_split(s))
-                .child(icon(&MARK, 12.0).color(CLAUDE))
+                .child(
+                    pals_ui::thread_avatar(&s.pals_ui, &thread_id, 14.0, t)
+                        .unwrap_or_else(|| icon(&MARK, 12.0).color(CLAUDE)),
+                )
                 .child(
                     label(&title, 14.0, 500.0, t.text)
                         .grow(1.0)
@@ -14232,6 +14292,22 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             tx.request_poll();
         }
     }
+    // A pinned-message jump reveals once its turn is
+    // loaded (v1 `requestPinJump`); a loaded transcript
+    // without the turn drops it (older-history paging
+    // owed, as with find).
+    if let Some((thread_id, seq)) = s.pals_detail.pin_jump.clone() {
+        if thread_id != s.open_thread {
+            s.pals_detail.pin_jump = None;
+        } else if transcript::jump_to_seq(tx, &s.transcript, seq) {
+            s.pals_detail.pin_jump = None;
+            changed = true;
+        } else if s.transcript.is_empty() {
+            tx.request_poll();
+        } else {
+            s.pals_detail.pin_jump = None;
+        }
+    }
     if s.client.is_some() {
         for fetch in s.rest.take_pending() {
             let sent = s.client.as_ref().is_some_and(|client| {
@@ -17720,6 +17796,71 @@ mod tests {
         s.select_thread(0);
         assert_eq!(s.pals_ui.pals[0].draft, "hello");
         assert_eq!(s.pals_ui.selected_pal, None);
+    }
+
+    #[test]
+    fn pal_work_tab_pinned_section_and_thread_avatar() {
+        // v1 PinnedSection.test: newest four first, the
+        // rest on demand, a row jumps to its message;
+        // no pins = section with no rows/expand. Plus
+        // #1909: the Pal thread row/tab wears the avatar.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_pal_detail(&mut state, Mode::Light, pals_detail::Tab::Work);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("pal-detail-pins").is_some(),
+            "pinned section paints"
+        );
+        assert!(
+            rt.find("pal-detail-pins-all").is_none(),
+            "nothing to expand"
+        );
+        assert!(
+            rt.find("thread-pal-avatar").is_some(),
+            "Pal tab pill wears the avatar"
+        );
+        let pins: Vec<pals_detail::MessagePin> = (1..=6)
+            .map(|n| pals_detail::MessagePin {
+                message_id: format!("m{n}"),
+                turn_id: format!("t{n}"),
+                seq: n,
+                role: "assistant".into(),
+                preview: format!("Pin {n}"),
+                pinned_at: "2026-12-20T09:00:00Z".into(),
+                reverted: false,
+            })
+            .collect();
+        rt.state.pals_detail.apply_pins("seed-thread", pins);
+        rt.frame(0.5);
+        for shown in ["m6", "m5", "m4", "m3"] {
+            assert!(
+                rt.find(&format!("pal-detail-pin-{shown}")).is_some(),
+                "newest pin {shown} paints"
+            );
+        }
+        assert!(rt.find("pal-detail-pin-m2").is_none(), "older pins wait");
+        let (x, y) = rt.find("pal-detail-pins-all").expect("show more");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert!(rt.find("pal-detail-pin-m1").is_some(), "all pins paint");
+        let (x, y) = rt.find("pal-detail-pin-m1").expect("pin row");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.5);
+        assert_eq!(
+            rt.state.pals_detail.action,
+            Some(pals_detail::Action::JumpPin {
+                thread_id: "seed-thread".into(),
+                seq: 1,
+            }),
+            "row press asks for the jump"
+        );
     }
 
     #[test]

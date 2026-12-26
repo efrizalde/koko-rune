@@ -1919,6 +1919,25 @@ pub fn scroll_to_active(tx: &mut rune::Tx) {
 /// the caller pages older history in first
 /// ([`needs_older_page`], bounded by `MAX_FIND_PAGES`)
 /// and retries, as v1 `pageInTarget` does.
+/// Jump to the turn holding message `seq` (v1
+/// `requestPinJump` landing for a pinned message):
+/// reveals its row in the transcript scroll. False
+/// when the turn is not loaded (older-history paging
+/// is owed, as with find jumps).
+pub fn jump_to_seq(tx: &mut rune::Tx, turns: &[Turn], seq: i64) -> bool {
+    if seq == 0 {
+        return false;
+    }
+    let Some(idx) = turns
+        .iter()
+        .position(|turn| turn.user_seq == seq || turn.assistant_seq == seq)
+    else {
+        return false;
+    };
+    tx.scroll_center_unless_visible_in("transcript-scroll", &format!("turn-{idx}"));
+    true
+}
+
 pub fn jump_to_target(tx: &mut rune::Tx, turns: &mut [Turn], target: &FindTarget) -> bool {
     let Some(idx) = turn_index_for_target(turns, target) else {
         return false;
