@@ -18899,8 +18899,10 @@ mod tests {
         assert!(GATEWAY_HARNESSES.contains(&"muse"));
         // Search entry lands on Agent providers, not
         // Appearance (v1 sections.ts muse/agents).
-        let mut st = Settings::default();
-        st.query = TextEdit::new("meta api key");
+        let mut st = Settings {
+            query: TextEdit::new("meta api key"),
+            ..Settings::default()
+        };
         assert!(st.visible_tabs().contains(&AGENTS_TAB));
         assert!(st.open_section("muse"));
         assert_eq!(st.tab, AGENTS_TAB);
