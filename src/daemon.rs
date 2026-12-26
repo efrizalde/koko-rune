@@ -3649,7 +3649,7 @@ fn upload_tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     // leg; rustls deprecates it only for lacking
     // post-quantum groups, and aws-lc-rs would add a C
     // build to the Windows deliverable for one upload.
-    #[allow(
+    #[expect(
         deprecated,
         reason = "ring already ships for wss://; aws-lc-rs adds a C build"
     )]
