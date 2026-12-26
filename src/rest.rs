@@ -123,7 +123,7 @@ use rune::{
 };
 
 use crate::dock::{Link, Load};
-use crate::machines_rpc::{FoundRow, MachineAction, MachineOutcome};
+use crate::machines_rpc::{DoctorReport, FoundRow, MachineAction, MachineOutcome, OutboxItem};
 use crate::search_rpc::{
     ArchivedRow, FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindHit, FindPage, FindStep,
     FindTarget, MAX_JUMP_PROBES, PALETTE_DEBOUNCE, SearchData, SearchFetch, SearchHitPage,
@@ -1166,6 +1166,16 @@ pub struct Rest {
     /// Machines calls queued for the daemon client (poll
     /// drains; offline mutations settle named, v1/v2).
     pub machines_outbox: Vec<MachineAction>,
+    /// Last `network.doctor` report; stays on the pane
+    /// until the next Run check (v1).
+    pub doctor_report: Option<DoctorReport>,
+    /// A doctor check is in flight (Run check busy, v1).
+    pub doctor_busy: bool,
+    /// `outbox.list` items (work waiting for a machine).
+    pub outbox_items: Vec<OutboxItem>,
+    /// Outbox item with a retry/cancel in flight (v1
+    /// `busy === outbox:{id}`).
+    pub outbox_busy: Option<String>,
     pub renaming_machine: Option<usize>,
     pub machine_name: TextEdit,
     pub terminal_open: bool,
@@ -1370,6 +1380,10 @@ impl Default for Rest {
             machines_busy: false,
             join_busy: false,
             machines_outbox: Vec::new(),
+            doctor_report: None,
+            doctor_busy: false,
+            outbox_items: Vec::new(),
+            outbox_busy: None,
             renaming_machine: None,
             machine_name: TextEdit::default(),
             terminal_open: false,
@@ -2286,6 +2300,13 @@ impl Rest {
             }
             self.machines_busy = true;
             self.join_busy = matches!(action, MachineAction::Join { .. });
+            self.doctor_busy = matches!(action, MachineAction::Doctor);
+            self.outbox_busy = match &action {
+                MachineAction::OutboxRetry { id } | MachineAction::OutboxCancel { id } => {
+                    Some(id.clone())
+                }
+                _ => None,
+            };
         }
         self.intent(action.method().to_owned());
         self.machines_outbox.push(action);
@@ -2307,6 +2328,15 @@ impl Rest {
         }
         if matches!(action, MachineAction::Join { .. }) {
             self.join_busy = false;
+        }
+        if matches!(action, MachineAction::Doctor) {
+            self.doctor_busy = false;
+        }
+        if matches!(
+            action,
+            MachineAction::OutboxRetry { .. } | MachineAction::OutboxCancel { .. }
+        ) {
+            self.outbox_busy = None;
         }
         match result {
             Ok(MachineOutcome::Status(status)) => {
@@ -2344,9 +2374,25 @@ impl Rest {
                 self.machine_code_endpoints = endpoints;
                 self.machines_problem = None;
             }
+            Ok(MachineOutcome::Doctor(report)) => {
+                self.doctor_report = Some(*report);
+                self.machines_problem = None;
+            }
+            Ok(MachineOutcome::Outbox(items)) => {
+                self.outbox_items = items;
+            }
+            Ok(MachineOutcome::OutboxSettled(_)) => {
+                self.machines_problem = None;
+                // v1 re-reads the list after retry/cancel.
+                self.machines_outbox.push(MachineAction::OutboxList);
+            }
             Err(reason) => {
                 if matches!(action, MachineAction::Join { .. }) {
                     self.dialog_error = Some(reason);
+                } else if matches!(action, MachineAction::OutboxList) {
+                    // v1 `loadOutbox` catch: a daemon without
+                    // the outbox paints nothing waiting; the
+                    // cached list stands, no problem line.
                 } else {
                     self.machines_problem = Some(reason);
                 }
@@ -6347,6 +6393,7 @@ pub fn open_machines(s: &mut State) {
     s.settings.schedules_open = false;
     s.settings.tab = crate::settings::MACHINES_TAB;
     s.rest.queue_machine(MachineAction::Refresh);
+    s.rest.queue_machine(MachineAction::OutboxList);
 }
 
 /// Opens the add-machine dialog with a clean error line.
@@ -12519,6 +12566,52 @@ mod tests {
         assert_eq!(rest.machines.len(), 1, "cache kept");
         assert_eq!(rest.machines_problem.as_deref(), Some("status down"));
         assert_eq!(rest.machine_code.as_deref(), Some("KOKO-9876"));
+        // Doctor: busy while flying, report stays, a refused
+        // check names the problem and keeps the last report.
+        assert!(rest.queue_machine(MachineAction::Doctor));
+        assert!(rest.doctor_busy && rest.machines_busy);
+        rest.apply_machines(
+            &MachineAction::Doctor,
+            Ok(MachineOutcome::Doctor(Box::new(DoctorReport {
+                checks: Vec::new(),
+            }))),
+        );
+        assert!(!rest.doctor_busy && rest.doctor_report.is_some());
+        assert!(rest.machines_problem.is_none());
+        assert!(rest.queue_machine(MachineAction::Doctor));
+        rest.apply_machines(&MachineAction::Doctor, Err("doctor down".to_owned()));
+        assert!(rest.doctor_report.is_some(), "last report kept");
+        assert_eq!(rest.machines_problem.as_deref(), Some("doctor down"));
+        // Outbox list is a silent read: failure keeps the
+        // cache and paints no problem (v1 loadOutbox catch).
+        rest.outbox_items = vec![OutboxItem {
+            id: "o1".into(),
+            target: "vps".into(),
+            kind: "thread_send".into(),
+            state: "queued".into(),
+            attempts: 0,
+            last_error: None,
+            edit_text: None,
+        }];
+        rest.machines_problem = None;
+        assert!(rest.queue_machine(MachineAction::OutboxList));
+        assert!(!rest.machines_busy, "list never busy-guards");
+        rest.apply_machines(&MachineAction::OutboxList, Err("no outbox".to_owned()));
+        assert_eq!(rest.outbox_items.len(), 1);
+        assert!(rest.machines_problem.is_none());
+        // Retry busy names the item; its settle re-reads.
+        let retry = MachineAction::OutboxRetry { id: "o1".into() };
+        assert!(rest.queue_machine(retry.clone()));
+        assert_eq!(rest.outbox_busy.as_deref(), Some("o1"));
+        rest.machines_outbox.clear();
+        rest.apply_machines(
+            &retry,
+            Ok(MachineOutcome::OutboxSettled(Box::new(
+                rest.outbox_items[0].clone(),
+            ))),
+        );
+        assert!(rest.outbox_busy.is_none());
+        assert_eq!(rest.machines_outbox, vec![MachineAction::OutboxList]);
     }
 
     #[test]

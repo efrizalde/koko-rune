@@ -227,3 +227,12 @@ toggle's fresh status carries the new value.
 Doctor/outbox/update-all/clipboard-auto/SSH-add remain
 owed as recorded above (answers are not a status;
 clipboard set answers a MachineCard).
+
+## Doctor + outbox (feat/mach-r36, 2026-12-26)
+
+Doctor (`network.doctor {machine_id: null}`) and outbox
+(`outbox.list`/`retry`/`cancel`) landed with their own
+`MachineOutcome` arms, v1 row models from
+`networkSettings.ts` read at latest koko main `6b5042c`,
+live-only pane sections; record in docs/mach-r36.md.
+Update-all/clipboard-auto/SSH-add remain owed as above.
