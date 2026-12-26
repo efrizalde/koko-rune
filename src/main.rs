@@ -58,6 +58,7 @@ mod onboarding;
 mod onboarding_hero;
 mod onboarding_style;
 mod orbital;
+mod pals_memory;
 mod projects;
 mod pull_follow;
 mod quote;
@@ -12157,7 +12158,7 @@ fn seed_settings_tab(s: &mut State, mode: Mode, tab: usize) {
     s.settings.open = true;
     s.settings.tab = tab;
     s.settings.theme = 2; // System, v1 default
-    if tab == 4 {
+    if tab == settings::AGENTS_TAB {
         // 8e4c057 settings-agents ref shape (fakedaemon
         // seed): eight installed agents, no version/path,
         // settings doc without disabled_providers (no
@@ -12167,10 +12168,10 @@ fn seed_settings_tab(s: &mut State, mode: Mode, tab: usize) {
         s.settings.disabled_providers = None;
         s.settings.registry = Some(Vec::new());
     }
-    if tab == 7 {
+    if tab == settings::TOOLS_TAB {
         s.settings.seed_tools();
     }
-    if tab == 13 {
+    if tab == settings::DEVICES_TAB {
         // Paired-devices seed: machines for the reach
         // strip + device rows.
         s.rest.seed_scene();
@@ -12661,33 +12662,33 @@ fn main() {
                 );
             }),
             ("settings-agents", |s: &mut State| {
-                seed_settings_tab(s, Mode::Light, 4)
+                seed_settings_tab(s, Mode::Light, settings::AGENTS_TAB)
             }),
             ("settings-agents-dark", |s: &mut State| {
-                seed_settings_tab(s, Mode::Dark, 4);
+                seed_settings_tab(s, Mode::Dark, settings::AGENTS_TAB);
             }),
             ("settings-devices", |s: &mut State| {
-                seed_settings_tab(s, Mode::Light, 13)
+                seed_settings_tab(s, Mode::Light, settings::DEVICES_TAB)
             }),
             ("settings-devices-dark", |s: &mut State| {
-                seed_settings_tab(s, Mode::Dark, 13);
+                seed_settings_tab(s, Mode::Dark, settings::DEVICES_TAB);
             }),
             ("settings-pair", |s: &mut State| {
-                seed_settings_tab(s, Mode::Light, 13);
+                seed_settings_tab(s, Mode::Light, settings::DEVICES_TAB);
                 s.settings.seed_pair();
             }),
             ("settings-pair-dark", |s: &mut State| {
-                seed_settings_tab(s, Mode::Dark, 13);
+                seed_settings_tab(s, Mode::Dark, settings::DEVICES_TAB);
                 s.settings.seed_pair();
             }),
             ("settings-tools", |s: &mut State| {
-                seed_settings_tab(s, Mode::Light, 7)
+                seed_settings_tab(s, Mode::Light, settings::TOOLS_TAB)
             }),
             ("settings-tools-dark", |s: &mut State| {
-                seed_settings_tab(s, Mode::Dark, 7);
+                seed_settings_tab(s, Mode::Dark, settings::TOOLS_TAB);
             }),
             ("settings-tools-sheet", |s: &mut State| {
-                seed_settings_tab(s, Mode::Light, 7);
+                seed_settings_tab(s, Mode::Light, settings::TOOLS_TAB);
                 let entry = s
                     .settings
                     .tools
@@ -12700,11 +12701,19 @@ fn main() {
                     }
                 }
             }),
+            ("settings-memory", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, settings::MEMORY_TAB);
+                s.settings.memory.seed();
+            }),
+            ("settings-memory-dark", |s: &mut State| {
+                seed_settings_tab(s, Mode::Dark, settings::MEMORY_TAB);
+                s.settings.memory.seed();
+            }),
             ("settings-accounts", |s: &mut State| {
-                seed_settings_tab(s, Mode::Light, 5)
+                seed_settings_tab(s, Mode::Light, settings::ACCOUNTS_TAB)
             }),
             ("settings-accounts-dark", |s: &mut State| {
-                seed_settings_tab(s, Mode::Dark, 5);
+                seed_settings_tab(s, Mode::Dark, settings::ACCOUNTS_TAB);
             }),
             ("schedules", |s: &mut State| seed_schedules(s, Mode::Light)),
             ("schedules-dark", |s: &mut State| {
