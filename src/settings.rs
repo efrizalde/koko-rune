@@ -10836,6 +10836,66 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
     if let Some(outbox) = machines_outbox_section(s, t) {
         sections.push(outbox);
     }
+    // Share clipboard automatically (v1 ClipboardAuto):
+    // only with more than one machine, so one computer
+    // sees no setting and no change. State is the
+    // daemon's `clipboard.status` answer (disabled until
+    // it lands / while a toggle flies, v1); the press
+    // queues `network.allow.set` for the local member and
+    // the switch flips only on its settle.
+    if s.rest.machines.len() > 1
+        && let Some(local_id) = s
+            .rest
+            .machines
+            .iter()
+            .find(|m| m.local)
+            .map(|m| m.id.clone())
+    {
+        let control = match s.rest.clipboard_auto {
+            Some(on) if !s.rest.clipboard_auto_busy => switch(
+                "machines-clipboard-auto",
+                on.into(),
+                t,
+                move |s: &mut State| {
+                    s.rest
+                        .queue_machine(crate::machines_rpc::MachineAction::SetClipboardAuto {
+                            machine_id: local_id.clone(),
+                            allowed: !on,
+                        });
+                },
+            ),
+            state => el()
+                .key("machines-clipboard-auto".to_owned())
+                .role("switch")
+                .label("machines-clipboard-auto".to_owned())
+                .a11y_selected(state == Some(true))
+                .size(32.0, 20.0)
+                .radius(10.0)
+                .fill(if state == Some(true) {
+                    accent(t)
+                } else if t.dark {
+                    hue(0x004A_4A4A)
+                } else {
+                    hue(0x00D4_D4D4)
+                })
+                .child(
+                    el().size(16.0, 16.0)
+                        .radius(8.0)
+                        .fill(Color::WHITE.alpha(0.55))
+                        .absolute(if state == Some(true) { 14.0 } else { 2.0 }, 2.0),
+                ),
+        };
+        sections.push(section(
+            "This machine",
+            vec![setting_row(
+                "Share clipboard automatically",
+                "Copies you make here appear on your other machines that also turned this on. Anything that looks like a password or a key is never shared.",
+                control,
+                t,
+            )],
+            t,
+        ));
+    }
     // Updates (v1 settings/Updates.tsx follow row): the
     // switch is disabled until a status answer reports
     // `follow_updates` (v1 `following === undefined`), then
