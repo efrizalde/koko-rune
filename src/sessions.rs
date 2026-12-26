@@ -533,13 +533,10 @@ impl Picker {
                 if *generation != self.generation || !self.open {
                     return None;
                 }
-                let Some(at) = self
+                let at = self
                     .streams
                     .iter()
-                    .position(|stream| &stream.kind == provider)
-                else {
-                    return None;
-                };
+                    .position(|stream| &stream.kind == provider)?;
                 self.streams[at].inflight = false;
                 match result {
                     Ok(value) => {
@@ -1080,7 +1077,7 @@ mod tests {
                 json!({"provider": "claude-code", "project_id": "p1", "query": "", "cursor": null})
             )
         );
-        let calls: Vec<Call> = picker.outbox.drain(..).collect();
+        let calls: Vec<Call> = std::mem::take(&mut picker.outbox);
         let projects = vec![("koko".to_owned(), "/work/koko".to_owned())];
         // The page commits once every provider settles
         // (v1 pager refill waits for the whole round).
@@ -1127,7 +1124,7 @@ mod tests {
     /// Settle every queued list call: `answer` for the
     /// named provider, empty/done for the rest.
     fn settle(picker: &mut Picker, provider: &str, answer: Value) {
-        let calls: Vec<Call> = picker.outbox.drain(..).collect();
+        let calls: Vec<Call> = std::mem::take(&mut picker.outbox);
         for call in &calls {
             let mine = matches!(call, Call::List { provider: kind, .. } if kind == provider);
             picker.apply(
