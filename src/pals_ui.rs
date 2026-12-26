@@ -660,7 +660,8 @@ impl PalsUi {
 
     /// v1: the list collapses when nothing is active.
     fn desk_collapse_if_idle(&mut self) {
-        if !self.desk_parent.is_empty() && self.desk_active(&self.desk_parent.clone()).is_empty() {
+        let idle = !self.desk_parent.is_empty() && self.desk_active(&self.desk_parent).is_empty();
+        if idle {
             self.desk_expanded = false;
         }
     }
@@ -1477,15 +1478,15 @@ impl PalsUi {
     /// native subagent the strip must hide.
     pub fn seeded_desk() -> Self {
         let mut ui = Self::seeded_chat();
-        let task = |id: &str, title: &str, kind: &str, waiting: bool| DeskTask {
+        let task = |id: &str, title: &str, kind: &str, status: &str| DeskTask {
             id: id.to_owned(),
             title: title.to_owned(),
             provider_kind: kind.to_owned(),
             parent_thread_id: Some("seed-thread".to_owned()),
             delegation: true,
             subagent: false,
-            running: !waiting,
-            waiting,
+            running: status == "running",
+            waiting: status == "awaiting-approval",
         };
         ui.desk_parent = "seed-thread".to_owned();
         ui.desk_fetched = vec![
@@ -1495,14 +1496,24 @@ impl PalsUi {
                 "claude-code",
                 false,
             ),
-            task("desk-2", "Draft the changelog entry", "codex", true),
-            task("desk-3", "Compare provider pricing", "claude-code", false),
-            task("desk-4", "Summarize yesterday's notes", "codex", false),
-            task("desk-5", "Watch the deploy queue", "claude-code", false),
+            task(
+                "desk-2",
+                "Draft the changelog entry",
+                "codex",
+                "awaiting-approval",
+            ),
+            task(
+                "desk-3",
+                "Compare provider pricing",
+                "claude-code",
+                "running",
+            ),
+            task("desk-4", "Summarize yesterday's notes", "codex", "running"),
+            task("desk-5", "Watch the deploy queue", "claude-code", "running"),
             DeskTask {
                 delegation: false,
                 subagent: true,
-                ..task("desk-sub", "Native subagent", "claude-code", false)
+                ..task("desk-sub", "Native subagent", "claude-code", "running")
             },
         ];
         ui.desk_expanded = true;
@@ -3885,10 +3896,11 @@ mod tests {
     fn desk_row(
         id: &str,
         parent: Option<&str>,
-        delegation: bool,
-        subagent: bool,
+        kind: &str,
         status: &str,
     ) -> crate::daemon::ThreadRow {
+        let delegation = matches!(kind, "delegated" | "both");
+        let subagent = matches!(kind, "subagent" | "both");
         crate::daemon::ThreadRow {
             id: id.to_owned(),
             project_id: crate::daemon::FREE_CHAT_PROJECT_ID.to_owned(),
@@ -3919,10 +3931,10 @@ mod tests {
         ui.apply_desk(
             "pal-thread",
             Ok(vec![
-                desk_row("a", Some("pal-thread"), true, false, "running"),
-                desk_row("sub", Some("pal-thread"), false, true, "running"),
-                desk_row("idle", Some("pal-thread"), true, false, "idle"),
-                desk_row("both", Some("pal-thread"), true, true, "running"),
+                desk_row("a", Some("pal-thread"), "delegated", "running"),
+                desk_row("sub", Some("pal-thread"), "subagent", "running"),
+                desk_row("idle", Some("pal-thread"), "delegated", "idle"),
+                desk_row("both", Some("pal-thread"), "both", "running"),
             ]),
             100.0,
         );
@@ -3937,10 +3949,10 @@ mod tests {
         // live-only child; other parents never leak in.
         ui.desk_expanded = true;
         ui.fold_desk_live(&[
-            desk_row("a", Some("pal-thread"), true, false, "idle"),
-            desk_row("both", Some("pal-thread"), true, true, "awaiting-approval"),
-            desk_row("live", Some("pal-thread"), true, false, "running"),
-            desk_row("other", Some("elsewhere"), true, false, "running"),
+            desk_row("a", Some("pal-thread"), "delegated", "idle"),
+            desk_row("both", Some("pal-thread"), "both", "awaiting-approval"),
+            desk_row("live", Some("pal-thread"), "delegated", "running"),
+            desk_row("other", Some("elsewhere"), "delegated", "running"),
         ]);
         let active = ui.desk_active("pal-thread");
         let ids: Vec<&str> = active.iter().map(|task| task.id.as_str()).collect();
@@ -3956,7 +3968,7 @@ mod tests {
             "1 background task \u{b7} needs approval"
         );
         // Everything settles: list collapses (v1).
-        ui.fold_desk_live(&[desk_row("both", Some("pal-thread"), true, true, "idle")]);
+        ui.fold_desk_live(&[desk_row("both", Some("pal-thread"), "both", "idle")]);
         ui.apply_desk("pal-thread", Ok(Vec::new()), 101.0);
         assert!(ui.desk_active("pal-thread").is_empty());
         assert!(!ui.desk_expanded);
