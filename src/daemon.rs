@@ -3645,13 +3645,20 @@ fn upload_tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     }
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()
-    .map_err(|e| format!("upload: TLS setup failed: {e}"))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // ring is the provider already shipped for the wss://
+    // leg; rustls deprecates it only for lacking
+    // post-quantum groups, and aws-lc-rs would add a C
+    // build to the Windows deliverable for one upload.
+    #[allow(
+        deprecated,
+        reason = "ring already ships for wss://; aws-lc-rs adds a C build"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("upload: TLS setup failed: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(CONFIG.get_or_init(|| std::sync::Arc::new(config)).clone())
 }
