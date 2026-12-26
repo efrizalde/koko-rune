@@ -205,13 +205,6 @@ pub struct MoveTarget {
     /// It imports a moved Pal's heartbeat settings
     /// (`pals.transfer.heartbeat.v1`, v1 9f61367); false
     /// still takes the Pal, heartbeat left behind.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "model for the heartbeat lane; v1 client paints no label"
-        )
-    )]
     pub heartbeat_import: bool,
 }
 
