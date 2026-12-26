@@ -125,6 +125,9 @@ pub struct Group {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
     OpenPal(String),
+    /// Card menu Settings (secondary press until the
+    /// menu lands): open the Pal settings drawer.
+    OpenSettings(String),
     NewPal,
     SetUpPals,
     ImportPal,
@@ -139,6 +142,9 @@ pub struct PalsUi {
     pub supported: Option<bool>,
     pub groups_supported: Option<bool>,
     pub pals: Vec<Pal>,
+    /// Full daemon Pals behind the cards (profile for
+    /// the settings drawer; the card row is a fold).
+    pub details: Vec<crate::pals_rpc::Pal>,
     pub groups: Vec<Group>,
     pub expanded: bool,
     pub show_hidden: bool,
@@ -168,6 +174,8 @@ pub enum Effect {
         /// Its canonical thread id.
         thread_id: String,
     },
+    /// Open the Pal settings drawer for this Pal.
+    OpenSettings(String),
 }
 
 /// The daemon error code is lost on the call path
@@ -239,6 +247,13 @@ impl PalsUi {
                 self.queue(PalAction::Open { pal_id });
                 None
             }
+            Intent::OpenSettings(pal_id) => {
+                if self.details.iter().any(|pal| pal.id == pal_id) {
+                    Some(Effect::OpenSettings(pal_id))
+                } else {
+                    refusal("That Pal isn't loaded yet — its settings were not opened.")
+                }
+            }
             Intent::OpenGroup(_) => {
                 refusal("Group chat isn't in this build yet — nothing was opened.")
             }
@@ -256,11 +271,26 @@ impl PalsUi {
     /// owner; a refusal names the daemon's line and
     /// rolls the card selection back.
     pub fn apply(&mut self, action: &PalAction, result: Result<Value, String>) -> Option<Effect> {
+        // A fresh Pal (update/lifecycle/get/open) folds
+        // into the detail + its card before settling.
+        if let Ok(value) = &result
+            && let Ok(PalOutcome::Pal(pal)) = action.parse_outcome(value)
+        {
+            self.fold_detail(*pal);
+        }
+        if let (PalAction::Delete { pal_id, .. }, Ok(_)) = (action, &result) {
+            self.details.retain(|pal| &pal.id != pal_id);
+            self.pals.retain(|pal| &pal.id != pal_id);
+            if self.selected_pal.as_deref() == Some(pal_id.as_str()) {
+                self.selected_pal = None;
+            }
+        }
         match (action, result) {
             (PalAction::List, Ok(value)) => {
                 if let Ok(PalOutcome::List(list)) = action.parse_outcome(&value) {
                     self.supported = Some(true);
                     self.pals = list.pals.iter().map(fold_pal).collect();
+                    self.details = list.pals;
                     if let Some(selected) = &self.selected_pal
                         && !self.pals.iter().any(|pal| &pal.id == selected)
                     {
@@ -273,6 +303,7 @@ impl PalsUi {
                 if is_unsupported(&reason) {
                     self.supported = Some(false);
                     self.pals.clear();
+                    self.details.clear();
                     self.selected_pal = None;
                 }
                 None
@@ -335,6 +366,18 @@ impl PalsUi {
             }
             (other, Err(reason)) if other.is_mutation() => Some(Effect::Notice(reason)),
             _ => None,
+        }
+    }
+
+    fn fold_detail(&mut self, pal: crate::pals_rpc::Pal) {
+        let card = fold_pal(&pal);
+        if let Some(slot) = self.pals.iter_mut().find(|p| p.id == pal.id) {
+            *slot = card;
+        }
+        if let Some(slot) = self.details.iter_mut().find(|p| p.id == pal.id) {
+            *slot = pal;
+        } else {
+            self.details.push(pal);
         }
     }
 
@@ -483,6 +526,31 @@ impl PalsUi {
                 talking: true,
             }],
             selected_pal: Some("riri".to_owned()),
+            details: vec![
+                crate::pals_rpc::Pal::parse(&serde_json::json!({
+                    "id": "riri",
+                    "profile": {
+                        "name": "Riri",
+                        "description": "Your first Pal. Keeps track of what matters and says it plainly.",
+                        "avatar": { "kind": "preset", "id": "riri" }, "hue": 352,
+                        "soul": "Warm, direct, a little dry. Short answers first, detail when it helps.",
+                        "user_context": "Works on Koko. In Japan for now; home base is Jakarta.",
+                        "capabilities": {
+                            "memory": true,
+                            "model": {
+                                "provider": { "kind": "grok-build", "instance": "default" },
+                                "model": "grok-4", "effort": "high"
+                            }
+                        }
+                    },
+                    "version": 3, "status": "active", "built_in": true, "pinned": true,
+                    "home_dir": "~/.koko/pals/riri",
+                    "created_at": "2026-11-01T09:00:00Z",
+                    "updated_at": "2026-12-20T09:00:00Z",
+                    "last_activity_at": "2026-12-19T09:00:00Z"
+                }))
+                .expect("seeded pal parses"),
+            ],
             ..Self::default()
         }
     }
@@ -624,6 +692,40 @@ fn avatar(pal: &Pal, size: f32, ring: Option<Mark>, t: Tokens) -> El {
     }
 }
 
+/// Hue disc fill for a swatch/avatar (v1 `oklch` disc).
+pub(crate) fn disc_color(hue: u32) -> Color {
+    #[expect(clippy::cast_possible_wrap, reason = "hue is 0..=359")]
+    oklch_disc(hue as i32)
+}
+
+/// Avatar disc from a full Pal profile (settings
+/// header/profile), same paint as the card's.
+pub(crate) fn avatar_for(
+    name: &str,
+    id: &str,
+    kind: &PalAvatar,
+    hue: Option<u32>,
+    size: f32,
+    t: Tokens,
+) -> El {
+    let pal = Pal {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        avatar: match kind {
+            PalAvatar::Emoji { emoji } => Avatar::Emoji(emoji.clone()),
+            PalAvatar::Preset { id } => Avatar::Preset(id.clone()),
+            PalAvatar::Image { .. } | PalAvatar::Unknown { .. } => Avatar::Initial,
+        },
+        hue: hue.and_then(|hue| i32::try_from(hue).ok()),
+        pinned: false,
+        hidden: false,
+        mark: Mark::None,
+        created_at: String::new(),
+        last_activity_at: String::new(),
+    };
+    avatar(&pal, size, None, t)
+}
+
 fn icon_btn(key: &str, glyph: &'static Icon, name: &str, t: Tokens) -> El {
     el().key(key.to_owned())
         .role("button")
@@ -655,6 +757,7 @@ fn card(pal: &Pal, selected_pal: Option<&str>, t: Tokens) -> El {
         words.push("hidden".to_owned());
     }
     let id = pal.id.clone();
+    let settings_id = pal.id.clone();
     let fill = if selected {
         t.wash(0.07)
     } else {
@@ -689,6 +792,11 @@ fn card(pal: &Pal, selected_pal: Option<&str>, t: Tokens) -> El {
             s.pals_ui.selected_group = None;
             s.pals_ui.intent = Some(Intent::OpenPal(id.clone()));
         })
+        .on_secondary_press_local(
+            move |s: &mut State, _e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                s.pals_ui.intent = Some(Intent::OpenSettings(settings_id.clone()));
+            },
+        )
         .child(avatar(pal, 28.0, Some(pal.mark), t))
         .child(
             label(
