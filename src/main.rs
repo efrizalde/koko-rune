@@ -325,6 +325,18 @@ impl Tokens {
         self.dim(if self.dark { 0.70 } else { 0.58 })
     }
 
+    /// Panel-glyph ink at Lucide stroke 2: the wider
+    /// stroke composites at ~0.667 coverage (toggle
+    /// cores 179/203/126 dark, 65/132/196 light in the
+    /// 6b5042c dock refs, vs 167/183/119 and
+    /// 79/141/198 at stroke 1.8), so dim strengths step
+    /// down by the coverage ratio to hold the split /
+    /// left-panel cores at the ref 130 dark / 148
+    /// light that `chrome()` painted at stroke 1.8.
+    pub(crate) fn panel_chrome(self) -> Color {
+        self.dim(if self.dark { 0.63 } else { 0.52 })
+    }
+
     /// Glyph ink by its old icon-pack colour value: the
     /// 8e4c057 refs paint chrome/sidebar/composer glyphs
     /// muted ink, not pack colour (brand marks keep their
@@ -493,7 +505,7 @@ glyphs! {
     // titlebar panel glyphs 14x14 (toggle x1240-1253
     // y16-29, divider x1248), where the old 18x16 rect
     // painted 13x12 with half-pixel strokes.
-    PANEL = r#"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 3v18" stroke="currentColor" stroke-width="1.8"/>"#;
+    PANEL = r#"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9 3v18" stroke="currentColor" stroke-width="2"/>"#;
     CHEV_D = r#"<path d="m5.5 9.5 6.5 6.5 6.5-6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
     TARGET = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/>"#;
@@ -519,7 +531,7 @@ glyphs! {
     ALERT = r#"<path d="M7.76 3.51 A1.75 1.75 0 0 1 9 3 L15 3 A1.75 1.75 0 0 1 16.24 3.51 L20.49 7.76 A1.75 1.75 0 0 1 21 9 L21 15 A1.75 1.75 0 0 1 20.49 16.24 L16.24 20.49 A1.75 1.75 0 0 1 15 21 L9 21 A1.75 1.75 0 0 1 7.76 20.49 L3.51 16.24 A1.75 1.75 0 0 1 3 15 L3 9 A1.75 1.75 0 0 1 3.51 7.76 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 9 L15 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M15 9 L9 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
     PLUS_CIRCLE = r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8v8M8 12h8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     DOTS = r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#;
-    SWAP = r#"<path d="M5.5 12h13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M9 8 5.5 12 9 16M15 8l3.5 4L15 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    SWAP = r#"<path d="M4 12h16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M10 7 4 12l6 5M14 7l6 5-6 5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SPINNER = r#"<path d="M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
     ARROW_UP = r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -528,8 +540,8 @@ glyphs! {
     SHIELD = r#"<path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m9 11.5 2.2 2.2L15.5 9.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_L = r#"<path d="M19.5 12h-15M10 5.5 4.5 12l5.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_R = r#"<path d="M4 12h15.5M14 5.5l6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    PANEL_R = r##"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 3v18" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
-    WINDOW = r##"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 3v18" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
+    PANEL_R = r##"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15 3v18" fill="none" stroke="currentColor" stroke-width="2"/>"##;
+    WINDOW = r##"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15 3v18" fill="none" stroke="currentColor" stroke-width="2"/>"##;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     STAR_O = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     BOLT = r#"<path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
@@ -4761,7 +4773,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 .radius(7.0)
                 .center()
                 .hover(t.wash(0.037))
-                .child(icon(&PANEL, 16.0).color(t.chrome())),
+                .child(icon(&PANEL, 16.0).color(t.panel_chrome())),
         )
         .child(
             row()
@@ -4828,12 +4840,12 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     }),
             )
             .child(
-                chrome_button("tb-dock", &PANEL_R, t, t.chrome())
+                chrome_button("tb-dock", &PANEL_R, t, t.panel_chrome())
                     .role("button")
                     .label("Toggle Pal details")
                     .on_press(|s: &mut State| s.dock.toggle()),
             )
-            .child(chrome_button("tb-window", &WINDOW, t, t.chrome()))
+            .child(chrome_button("tb-window", &WINDOW, t, t.panel_chrome()))
     } else {
         row()
             .key("titlebar-right")
@@ -4845,17 +4857,17 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     .items_center()
                     .gap(7.0)
                     .mr(12.0)
-                    .child(icon(&SWAP, 16.0).color(t.chrome()))
+                    .child(icon(&SWAP, 16.0).color(t.dim(if t.dark { 0.78 } else { 0.58 })))
                     .child(label("Hand off", 13.0, 400.0, t.dim(0.72))),
             )
             .child(chrome_button("tb-more", &DOTS, t, t.chrome()))
             .child(
-                chrome_button("tb-dock", &PANEL_R, t, t.chrome())
+                chrome_button("tb-dock", &PANEL_R, t, t.panel_chrome())
                     .role("button")
                     .label("Toggle right sidebar")
                     .on_press(|s: &mut State| s.dock.toggle()),
             )
-            .child(chrome_button("tb-window", &WINDOW, t, t.chrome()))
+            .child(chrome_button("tb-window", &WINDOW, t, t.panel_chrome()))
     };
     if s.settings.open || s.settings.schedules_open || s.rest.page != rest::Page::Home {
         let crumb = if s.settings.open {
@@ -4943,7 +4955,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .child(
                 row()
                     .pr(20.0)
-                    .child(chrome_button("tb-window", &WINDOW, t, t.chrome())),
+                    .child(chrome_button("tb-window", &WINDOW, t, t.panel_chrome())),
             );
     }
     if s.rest.terminal_open && !s.dock.open {
@@ -4955,9 +4967,14 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .items_center()
             .gap(8.0)
             .pr(20.0)
-            .child(chrome_button("tb-swap", &SWAP, t, t.chrome()))
+            .child(chrome_button(
+                "tb-swap",
+                &SWAP,
+                t,
+                t.dim(if t.dark { 0.78 } else { 0.58 }),
+            ))
             .child(chrome_button("tb-term", &DOTS, t, t.chrome()))
-            .child(chrome_button("tb-split", &PANEL_R, t, t.chrome()))
+            .child(chrome_button("tb-split", &PANEL_R, t, t.panel_chrome()))
             .child(dock_toggle(t));
         return row()
             .key("titlebar")
@@ -4993,9 +5010,14 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .items_center()
             .gap(8.0)
             .pr(20.0)
-            .child(chrome_button("tb-swap", &SWAP, t, t.chrome()))
+            .child(chrome_button(
+                "tb-swap",
+                &SWAP,
+                t,
+                t.dim(if t.dark { 0.78 } else { 0.58 }),
+            ))
             .child(chrome_button("tb-term", &DOTS, t, t.chrome()))
-            .child(chrome_button("tb-split", &PANEL_R, t, t.chrome()))
+            .child(chrome_button("tb-split", &PANEL_R, t, t.panel_chrome()))
             .child(dock_toggle(t));
         return row()
             .key("titlebar")

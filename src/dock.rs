@@ -86,6 +86,10 @@ macro_rules! glyphs {
 glyphs! {
     DIFF = r##"<path d="M6 3.5h8L19 8.5V20a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V5A1.5 1.5 0 0 1 6.5 3.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8.5 12h7M8.5 15.5h7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"##;
     FOLDER = r##"<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"##;
+    // Expanded tree folder: open flap (6b5042c files
+    // refs paint the inner flap line on src/payments;
+    // the closed glyph was painted for both states).
+    FOLDER_OPEN = r##"<path d="M5 20 A2 2 0 0 1 3 18 V7 A2 2 0 0 1 5 5 H9 L11 7 H17 A2 2 0 0 1 19 9 V11.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 20 L7.18 12.58 A1.5 1.5 0 0 1 8.62 11.5 L19.5 11.5 A1.5 1.5 0 0 1 20.93 13.42 L19.42 18.56 A2 2 0 0 1 17.5 20 Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"##;
     PR = r##"<circle cx="6" cy="5.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="6" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="18.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 8.1v7.8M18 15.9V7.8M14.8 10.8l3.2-3.2 3.2 3.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##;
     // Lucide monitor-smartphone + book-marked (49fe014
     // environment rows: monitor with phone at lower
@@ -94,7 +98,7 @@ glyphs! {
     BOOK = r#"<path d="M10 2v8l3-3 3 3V2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 18v-13.5A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v16.5a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-3.5H20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CUBE = r#"<path d="m12 2.8 8.5 4.7v9L12 21.2l-8.5-4.7v-9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>"#;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#;
-    PANEL_R = r#"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 3v18" stroke="currentColor" stroke-width="1.8"/>"#;
+    PANEL_R = r#"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15 3v18" stroke="currentColor" stroke-width="2"/>"#;
     CHEV_R = r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
     // Branch: circles top-left/top-right/bottom-left
@@ -4195,7 +4199,12 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
                 "dock-add",
                 &PLUS,
                 t,
-                t.dim(if t.dark { 0.71 } else { 0.56 }),
+                // Plus cores painted 145 dark / 144
+                // light vs ref 119 / 160 (same ink as
+                // the split glyph beside it, 6b5042c
+                // dock refs): its centred stroke
+                // composites hotter, so dim steps down.
+                t.dim(if t.dark { 0.56 } else { 0.47 }),
                 |s| {
                     s.dock.add_open = !s.dock.add_open;
                 },
@@ -4207,7 +4216,7 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
                 "dock-collapse",
                 &PANEL_R,
                 t,
-                t.dim(if t.dark { 0.71 } else { 0.56 }),
+                t.dim(if t.dark { 0.64 } else { 0.50 }),
                 |s| {
                     s.dock.open = false;
                     s.dock.add_open = false;
@@ -4290,7 +4299,7 @@ fn empty_pane(dock: &Dock, t: Tokens) -> El {
         .center()
         .gap(8.0)
         .px(24.0)
-        .child(icon(&PANEL_R, 20.0).color(t.dim(0.68)))
+        .child(icon(&PANEL_R, 20.0).color(t.dim(0.61)))
         .child(label("No panels open", 13.0, 500.0, t.text))
         .child(
             label(
@@ -6811,7 +6820,10 @@ fn tree_row(
     // `.lock` the lock glyph, .md the markdown mark);
     // folders keep the pack folder.
     let (glyph, glyph_color) = if is_dir {
-        (&FOLDER, if expanded { t.text } else { t.dim(0.62) })
+        (
+            if expanded { &FOLDER_OPEN } else { &FOLDER },
+            if expanded { t.text } else { t.dim(0.62) },
+        )
     } else {
         crate::file_icons::paint_for_path(path, t)
     };

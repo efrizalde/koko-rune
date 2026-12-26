@@ -8210,7 +8210,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                         s.rest.terminal_open = false;
                     }
                 })
-                .child(icon(&PANEL_R, 17.0).color(t.dim(if t.dark { 0.52 } else { 0.45 }))),
+                .child(icon(&PANEL_R, 17.0).color(t.dim(if t.dark { 0.47 } else { 0.41 }))),
         );
     // v1 screen (Terminal.tsx): JetBrains Mono sized
     // 12 * CELL / 7.2 = 11.667 so a glyph advances one
