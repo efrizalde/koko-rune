@@ -16953,8 +16953,10 @@ mod tests {
 
     #[test]
     fn onboarding_invitation_queues_once_and_settles_link() {
-        let mut st = Settings::default();
-        st.environment_id = "env-1".to_owned();
+        let mut st = Settings {
+            environment_id: "env-1".to_owned(),
+            ..Settings::default()
+        };
         assert!(st.queue_onboarding_invitation());
         assert!(st.onboard_invite_busy);
         // v1 effect runs once per mount: re-entry queues nothing.
