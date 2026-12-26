@@ -13526,22 +13526,21 @@ mod tests {
         s.rest.task_run_combined = false;
         submit_task_batch(&mut s);
         assert!(s.rest.task_run_busy);
-        let [
-            TaskCall::SendBatch {
-                ids,
-                combined,
-                prompt,
-                note_ids,
-                ..
-            },
-        ] = s.rest.task_outbox.as_slice()
-        else {
-            panic!("one send_batch queued: {:?}", s.rest.task_outbox);
-        };
-        assert_eq!(ids, &["k1".to_owned(), "k2".to_owned()]);
-        assert!(!combined);
-        assert_eq!(prompt, "do both");
-        assert_eq!(note_ids, &["n1".to_owned(), "n2".to_owned()]);
+        assert_eq!(s.rest.task_outbox.len(), 1, "one send_batch queued");
+        assert!(matches!(s.rest.task_outbox[0], TaskCall::SendBatch { .. }));
+        if let TaskCall::SendBatch {
+            ids,
+            combined,
+            prompt,
+            note_ids,
+            ..
+        } = &s.rest.task_outbox[0]
+        {
+            assert_eq!(ids, &["k1".to_owned(), "k2".to_owned()]);
+            assert!(!combined);
+            assert_eq!(prompt, "do both");
+            assert_eq!(note_ids, &["n1".to_owned(), "n2".to_owned()]);
+        }
         // Settle: started upserts, skipped stays selected,
         // composer closes, v1 toast copy as the notice.
         let call = s.rest.task_outbox.remove(0);
