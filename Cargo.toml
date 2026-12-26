@@ -24,6 +24,9 @@ rune-notify = { git = "https://github.com/efrizalde/rune", rev = "447f8e0a8416d3
 # mirror v1 findRanges without a second Unicode stack).
 rune-unicode = { git = "https://github.com/efrizalde/rune", rev = "447f8e0a8416d3bc7b411694e6cb11c3688824eb" }
 serde_json = "1"
+# Editor find/replace regex mode (v1 fileFind.ts RegExp);
+# no hand-rolled pattern engine.
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case", "perf"] }
 qrcodegen = "1.8"
 # PNG avatar square-crop zlib (v1 squarePng node:zlib);
 # already in the tree through rune, named directly.
