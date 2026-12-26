@@ -8325,7 +8325,10 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         );
     // v1 screen (Terminal.tsx): JetBrains Mono sized
     // 12 * CELL / 7.2 = 11.667 so a glyph advances one
-    // 7px cell, weight 300 (bold 500), text 24px from
+    // 7px cell, weight 300 (bold 500; weight 250 +
+    // fuller alpha and bold-stroke header glyphs both
+    // measured Δ8-worse at 6b5042c, r41 — see
+    // docs/term-r41.md), text 24px from
     // the dock edge (PAD_X), first line cap y113 on the
     // 8b581ff refs, pitch 21. Foreground is the palette
     // colour at full opacity, not an alpha wash.
