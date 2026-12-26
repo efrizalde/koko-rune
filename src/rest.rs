@@ -8306,6 +8306,8 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         // 13x11, so these two size locally.
         .child(
             el().key("terminal-new")
+                .ml(1.0)
+                .mt(1.0)
                 .role("button")
                 .label("New terminal")
                 .size(24.0, 24.0)
@@ -8325,7 +8327,8 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             el().key("terminal-close-pane")
                 // Bold panel bars land 1px left of the
                 // ref bars (1243-44 vs 1244-45); nudge.
-                .ml(1.0)
+                .ml(2.0)
+                .mt(1.0)
                 .role("button")
                 .label("Close terminal")
                 .size(24.0, 24.0)
