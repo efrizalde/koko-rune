@@ -6178,7 +6178,6 @@ fn palette(s: &State, t: Tokens) -> El {
     }
     let mut group = "";
     for (i, item) in items.iter().enumerate() {
-        let first_in_group = item.group != group;
         if item.group != group {
             if !group.is_empty() {
                 list = list.child(el().h(1.0).mx(8.0).my(5.0).fill(t.wash(0.09)));
@@ -6195,10 +6194,6 @@ fn palette(s: &State, t: Tokens) -> El {
         let highlighted = i == s.rest.palette_highlight.min(items.len().saturating_sub(1));
         list = list.child(
             row()
-                // Rows sit 1px under the group header on
-                // the 6b5042c refs (Resume text y304-313
-                // light; ours painted 303-312).
-                .mt(if first_in_group { 1.0 } else { 0.0 })
                 .key(format!("palette-item-{i}"))
                 .role("option")
                 .label(item.label.clone())
@@ -6292,7 +6287,7 @@ fn palette(s: &State, t: Tokens) -> El {
                 .min_h(0.0)
                 // Panel bottom border paints y574 in
                 // the 49fe014 refs, not 573.
-                .max_h(346.0),
+                .max_h(347.0),
         );
     col()
         .key("palette-scrim")
