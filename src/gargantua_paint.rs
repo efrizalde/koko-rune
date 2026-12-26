@@ -174,10 +174,8 @@ pub(crate) fn block_el(key: &str, t: Tokens, phase: f32) -> El {
 
 /// Banner artwork (v1 `GargantuaBanner`): void fill +
 /// breathing ASCII, clipped by the caller's radius.
-#[expect(
-    dead_code,
-    reason = "update/network-intro banner host surfaces owed in rune; artwork ported"
-)]
+/// Hosted by the What's new dialog (src/whats_new.rs);
+/// update/network-intro hosts still owed.
 pub(crate) fn banner_el(
     key: &str,
     t: Tokens,

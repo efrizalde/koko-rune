@@ -555,6 +555,7 @@ pub const MACHINES_TAB: usize = 13;
 /// it re-asks the terminal-history total (v1 Storage.tsx
 /// `useResource('terminals.history.list', { limit: 1 })`).
 pub const STORAGE_TAB: usize = 16;
+pub const ABOUT_TAB: usize = 17;
 
 /// One queued request card (v1 approval/question shapes).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2771,6 +2772,9 @@ pub struct Settings {
     /// seeded scenes/tests, where device-local switches
     /// record locally and write nothing.
     pub device_prefs_path: Option<std::path::PathBuf>,
+    /// About > Release history expanded entry
+    /// (v1 ReleaseHistorySection open state).
+    pub release_open: Option<String>,
     /// Appearance file (`appearance.json`, v1
     /// settings/appearance.ts v3 shape), set by
     /// `load_appearance` live only; `None` in seeded
@@ -2920,6 +2924,7 @@ impl Default for Settings {
             account_sel: 0,
             update_track_dev: false,
             device_prefs_path: None,
+            release_open: None,
             appearance_path: None,
             doc: None,
             base_doc: None,
@@ -9868,6 +9873,11 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
         _ => vec![
             // About
             section("About", about_rows(st, t), t),
+            section(
+                "Release history",
+                crate::whats_new::history_rows(st.release_open.as_deref(), t),
+                t,
+            ),
             section(
                 "Command line",
                 vec![value_row(

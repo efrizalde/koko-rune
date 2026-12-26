@@ -42,10 +42,6 @@ pub(crate) fn palette(t: Tokens) -> [Color; 4] {
 }
 
 /// Banner void behind the ASCII (v1 `gargantuaVoidBg`).
-#[expect(
-    dead_code,
-    reason = "banner host surfaces owed in rune; artwork ported"
-)]
 pub(crate) fn void_bg(t: Tokens) -> Color {
     if t.dark {
         hue(0x000B_0B0C)
@@ -231,13 +227,6 @@ pub(crate) enum BannerKind {
 }
 
 /// Calm ~18s breathing camera for banners.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Gargantua banner/morph host surfaces owed in rune; engine ported and tested"
-    )
-)]
 pub(crate) fn sample_banner(elapsed: f32, kind: BannerKind) -> Camera {
     let safe = if elapsed.is_finite() { elapsed } else { 0.0 };
     let w1 = (safe * 0.34).sin();

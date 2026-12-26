@@ -130,6 +130,8 @@ jobs:
           cargo run -- --snap pals-group-menu.png --scene pals-group-menu --scale 1
           cargo run -- --snap pals-group-menu-dark.png --scene pals-group-menu-dark --scale 1
           cargo run -- --snap pal-group-delete.png --scene pal-group-delete --scale 1
+          cargo run -- --snap whats-new.png --scene whats-new --scale 1
+          cargo run -- --snap whats-new-dark.png --scene whats-new-dark --scale 1
           cargo run -- --snap pal-export-dark.png --scene pal-export-dark --scale 1
           ls -la *.png
       - uses: actions/upload-artifact@v4
