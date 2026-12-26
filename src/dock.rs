@@ -10132,7 +10132,9 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
                             .key("artifact-path")
                             .label("Artifact file path")
                             .color(t.text)
-                            .placeholder("artifacts/dashboard.html", t.dim(0.45))
+                            // 0.43: ink-scale sim k=0.95 vs 6b5042c previews
+                            // refs, light field-box fails 690->623 (r42).
+                            .placeholder("artifacts/dashboard.html", t.dim(0.43))
                             .on_edit(|s: &mut State| &mut s.dock.artifact_path)
                             .grow(1.0)
                             .shrink(),
@@ -10492,7 +10494,11 @@ fn note_editor_view(editor: &NoteEditor, t: Tokens) -> El {
             .key("note-editor-body")
             .label("Note")
             .color(t.text)
-            .placeholder("Write something. Type / for formatting", t.dim(0.31))
+            // Placeholder ink 0.27: 0.31 painted ~13% over
+            // the 6b5042c notes ref cores (r42 sim k=0.87
+            // cuts placeholder-box fails 793->99 dark,
+            // 531->37 light).
+            .placeholder("Write something. Type / for formatting", t.dim(0.27))
             .on_edit(|s: &mut State| s.dock.editor_body())
             .grow(1.0)
             .min_h(if editor.compact { 80.0 } else { 0.0 }),
@@ -10797,7 +10803,8 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                             .color(t.text)
                             .placeholder(
                                 "Ideas, reminders, to-dos. Type / for formatting",
-                                t.dim(0.31),
+                                // 0.27, not 0.31: see note_editor_view (r42).
+                                t.dim(0.27),
                             )
                             .on_edit(|s: &mut State| &mut s.dock.note)
                             .grow(1.0),
