@@ -71,3 +71,11 @@ basic-usability gap.
 - Seeded scenes unchanged by construction; no
   parity number claimed. Not release-ready:
   unsigned, no device test.
+- Gate honesty: `cargo fmt` clean; targeted
+  `cargo test -- draft` did not finish locally
+  (VM restart mid-build, then 12-lane contention
+  starved the cold target) — tests are in tree
+  (`drafts::tests` keep/cap/parse/corrupt,
+  `free_and_thread_drafts_swap_and_sync_to_store`)
+  and the merge lane's CI fmt/clippy/test must
+  gate this slice.
