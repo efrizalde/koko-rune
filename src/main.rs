@@ -84,6 +84,14 @@ mod search_rpc;
 mod secret;
 mod sessions;
 mod settings;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "spoken lines land tested ahead of per-surface announcer wiring; settings search wired, rest owed per surface"
+    )
+)]
+mod spoken;
 mod stash;
 mod storage_rpc;
 mod syntax_palette;
