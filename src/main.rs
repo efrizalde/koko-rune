@@ -10435,14 +10435,19 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
         let mut text = String::new();
         let mut spans: Vec<Span> = Vec::new();
         let mut strikes: Vec<(usize, usize)> = Vec::new();
+        // Custom glyphs (v1 glyphs.ts, same Screen):
+        // box/block cells hold a space and paint as
+        // cell-filling rects (x, y, w, h, ink).
+        let mut glyphs: Vec<(f32, f32, f32, f32, Color)> = Vec::new();
+        let mut column = 0_usize;
         for run in &paint_row.runs {
-            let span_start = text.len();
-            text.push_str(&run.text);
-            let span_end = text.len();
+            let run_column = column;
+            column += run.columns;
             let pen = &run.pen;
-            if *pen == terminal::Pen::default() {
-                continue;
-            }
+            let (plain, run_glyphs) = terminal::plain_and_glyphs(&run.text, pen, 21.0);
+            let span_start = text.len();
+            text.push_str(&plain);
+            let span_end = text.len();
             let rgb = |color: terminal::TermColor| t.term_color(session, color);
             let bright = |color: terminal::TermColor| match color {
                 terminal::TermColor::Indexed(i) if pen.bold && i < 8 => {
@@ -10455,7 +10460,6 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
             } else {
                 Color::srgb(0x001C_2129)
             };
-            let mut span = Span::new(span_start, span_end);
             let fg = if pen.hidden {
                 Some(Color::TRANSPARENT)
             } else if pen.inverse {
@@ -10463,6 +10467,25 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
             } else {
                 pen.fg.map(bright)
             };
+            if !run_glyphs.is_empty() {
+                // Rect ink follows the span ink (dim at
+                // half alpha; shade blocks multiply).
+                let (color, alpha) = match fg {
+                    Some(color) if pen.dim => (color, 0.5),
+                    Some(color) => (color, 1.0),
+                    None if pen.dim => (default_fg, 0.5),
+                    None => (default_fg, 1.0),
+                };
+                for (col, rect) in run_glyphs {
+                    #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
+                    let x = (run_column + col) as f32 * 7.0 + rect.x;
+                    glyphs.push((x, rect.y, rect.w, rect.h, color.alpha(alpha * rect.alpha)));
+                }
+            }
+            if *pen == terminal::Pen::default() {
+                continue;
+            }
+            let mut span = Span::new(span_start, span_end);
             if let Some(color) = fg {
                 span = span.color(if pen.dim { color.alpha(0.5) } else { color });
             } else if pen.dim {
@@ -10511,6 +10534,14 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
             .key(format!("account-terminal-line-{offset}"))
             .h(21.0)
             .child(line_el);
+        for (n, (x, y, w, h, color)) in glyphs.into_iter().enumerate() {
+            row_el = row_el.child(
+                el().key(format!("account-terminal-glyph-{offset}-{n}"))
+                    .absolute(x, y)
+                    .size(w, h)
+                    .fill(color),
+            );
+        }
         if let Some((cursor_row, cursor_col, shape)) = cursor
             && cursor_row == i
             && session.info.alive
