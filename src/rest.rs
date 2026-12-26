@@ -9281,17 +9281,20 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 // or coloured underlines paint as rects at
                 // (column, columns, style, colour).
                 let mut underlines: Vec<(usize, usize, Option<u8>, Color)> = Vec::new();
+                // Custom glyphs (v1 glyphs.ts): box/block
+                // cells hold a space in the text and paint
+                // as cell-filling rects (x, y, w, h, ink).
+                let mut glyphs: Vec<(f32, f32, f32, f32, Color)> = Vec::new();
                 let mut column = 0_usize;
                 for run in &paint_row.runs {
                     let run_column = column;
                     column += run.columns;
-                    let start = text.len();
-                    text.push_str(&run.text);
-                    let end = text.len();
                     let pen = &run.pen;
-                    if *pen == crate::terminal::Pen::default() {
-                        continue;
-                    }
+                    let (plain, run_glyphs) =
+                        crate::terminal::plain_and_glyphs(&run.text, pen, 21.0);
+                    let start = text.len();
+                    text.push_str(&plain);
+                    let end = text.len();
                     let rgb = |color: crate::terminal::TermColor| t.term_color(session, color);
                     // drawBoldTextInBrightColors (v1
                     // resolveRun): bold ANSI 0-7 fg uses 8-15.
@@ -9306,7 +9309,6 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     } else {
                         Color::srgb(0x001C_2129)
                     };
-                    let mut span = Span::new(start, end);
                     let fg = if pen.hidden {
                         Some(Color::TRANSPARENT)
                     } else if pen.inverse {
@@ -9314,6 +9316,33 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     } else {
                         pen.fg.map(bright)
                     };
+                    if !run_glyphs.is_empty() {
+                        // Rect ink follows the span ink:
+                        // resolved fg, dim at half alpha,
+                        // default fg at the pane ink alpha
+                        // below; shade blocks multiply.
+                        let (color, alpha) = match fg {
+                            Some(color) if pen.dim => (color, 0.5),
+                            Some(color) => (color, 1.0),
+                            None if pen.dim => (default_fg, 0.5),
+                            None => (default_fg, if t.dark { 0.97 } else { 0.90 }),
+                        };
+                        for (col, rect) in run_glyphs {
+                            #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
+                            let x = (run_column + col) as f32 * 7.0 + rect.x;
+                            glyphs.push((
+                                x,
+                                rect.y,
+                                rect.w,
+                                rect.h,
+                                color.alpha(alpha * rect.alpha),
+                            ));
+                        }
+                    }
+                    if *pen == crate::terminal::Pen::default() {
+                        continue;
+                    }
+                    let mut span = Span::new(start, end);
                     if let Some(color) = fg {
                         // Dim blends halfway to the bg (v1
                         // blend 0.5); alpha over the row bg
@@ -9388,6 +9417,14 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                         },
                     )
                     .child(line_el);
+                for (n, (x, y, w, h, color)) in glyphs.into_iter().enumerate() {
+                    row_el = row_el.child(
+                        el().key(format!("terminal-glyph-{i}-{n}"))
+                            .absolute(x, y)
+                            .size(w, h)
+                            .fill(color),
+                    );
+                }
                 if session.find_match == Some(i) {
                     // Find match row (v1 scrolls to it; the
                     // wash is ours so the hit is visible in

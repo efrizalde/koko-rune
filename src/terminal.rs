@@ -79,7 +79,9 @@
 //! (docs/owed-staging-r11.md). Cursor blink/inactive
 //! outline and the agent-CLI create landed r38
 //! (docs/termfind-r38.md); SGR blink/overline pens
-//! stay unpainted, as v1 paints neither.
+//! stay unpainted, as v1 paints neither. Box/block
+//! custom glyph rects (v1 `glyphs.ts`) landed r45
+//! (docs/term-r45.md).
 
 use serde_json::{Value, json};
 
@@ -792,6 +794,300 @@ pub struct PaintRow {
     pub runs: Vec<PaintRun>,
     /// OSC 133 exit mark, when stamped.
     pub exit_code: Option<i32>,
+}
+
+/// One custom-glyph rectangle in cell pixels (v1
+/// `glyphs.ts` `GlyphRect`); `alpha` is the shade-block
+/// opacity, 1 elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlyphRect {
+    /// Left edge within the cell.
+    pub x: f32,
+    /// Top edge within the cell.
+    pub y: f32,
+    /// Width.
+    pub w: f32,
+    /// Height.
+    pub h: f32,
+    /// Opacity multiplier on the pen foreground.
+    pub alpha: f32,
+}
+
+/// Box-drawing line weights [left, right, up, down]
+/// for U+2500..=U+257F: 0 none, 1 light, 2 heavy,
+/// 3 double (v1 `glyphs.ts` `BOX`; the U+2571..=2573
+/// diagonals are absent there and stay font-drawn).
+const BOX_WEIGHTS: [[u8; 4]; 128] = [
+    [1, 1, 0, 0],
+    [2, 2, 0, 0],
+    [0, 0, 1, 1],
+    [0, 0, 2, 2],
+    [1, 1, 0, 0],
+    [2, 2, 0, 0],
+    [0, 0, 1, 1],
+    [0, 0, 2, 2],
+    [1, 1, 0, 0],
+    [2, 2, 0, 0],
+    [0, 0, 1, 1],
+    [0, 0, 2, 2],
+    [0, 1, 0, 1],
+    [0, 2, 0, 1],
+    [0, 1, 0, 2],
+    [0, 2, 0, 2],
+    [1, 0, 0, 1],
+    [2, 0, 0, 1],
+    [1, 0, 0, 2],
+    [2, 0, 0, 2],
+    [0, 1, 1, 0],
+    [0, 2, 1, 0],
+    [0, 1, 2, 0],
+    [0, 2, 2, 0],
+    [1, 0, 1, 0],
+    [2, 0, 1, 0],
+    [1, 0, 2, 0],
+    [2, 0, 2, 0],
+    [0, 1, 1, 1],
+    [0, 2, 1, 1],
+    [0, 1, 2, 1],
+    [0, 1, 1, 2],
+    [0, 1, 2, 2],
+    [0, 2, 2, 1],
+    [0, 2, 1, 2],
+    [0, 2, 2, 2],
+    [1, 0, 1, 1],
+    [2, 0, 1, 1],
+    [1, 0, 2, 1],
+    [1, 0, 1, 2],
+    [1, 0, 2, 2],
+    [2, 0, 2, 1],
+    [2, 0, 1, 2],
+    [2, 0, 2, 2],
+    [1, 1, 0, 1],
+    [2, 1, 0, 1],
+    [1, 2, 0, 1],
+    [2, 2, 0, 1],
+    [1, 1, 0, 2],
+    [2, 1, 0, 2],
+    [1, 2, 0, 2],
+    [2, 2, 0, 2],
+    [1, 1, 1, 0],
+    [2, 1, 1, 0],
+    [1, 2, 1, 0],
+    [2, 2, 1, 0],
+    [1, 1, 2, 0],
+    [2, 1, 2, 0],
+    [1, 2, 2, 0],
+    [2, 2, 2, 0],
+    [1, 1, 1, 1],
+    [2, 1, 1, 1],
+    [1, 2, 1, 1],
+    [2, 2, 1, 1],
+    [1, 1, 2, 1],
+    [1, 1, 1, 2],
+    [1, 1, 2, 2],
+    [2, 1, 2, 1],
+    [1, 2, 2, 1],
+    [2, 1, 1, 2],
+    [1, 2, 1, 2],
+    [2, 2, 2, 1],
+    [2, 2, 1, 2],
+    [2, 1, 2, 2],
+    [1, 2, 2, 2],
+    [2, 2, 2, 2],
+    [1, 1, 0, 0],
+    [2, 2, 0, 0],
+    [0, 0, 1, 1],
+    [0, 0, 2, 2],
+    [3, 3, 0, 0],
+    [0, 0, 3, 3],
+    [0, 3, 0, 1],
+    [0, 1, 0, 3],
+    [0, 3, 0, 3],
+    [3, 0, 0, 1],
+    [1, 0, 0, 3],
+    [3, 0, 0, 3],
+    [0, 3, 1, 0],
+    [0, 1, 3, 0],
+    [0, 3, 3, 0],
+    [3, 0, 1, 0],
+    [1, 0, 3, 0],
+    [3, 0, 3, 0],
+    [0, 3, 1, 1],
+    [0, 1, 3, 3],
+    [0, 3, 3, 3],
+    [3, 0, 1, 1],
+    [1, 0, 3, 3],
+    [3, 0, 3, 3],
+    [3, 3, 0, 1],
+    [1, 1, 0, 3],
+    [3, 3, 0, 3],
+    [3, 3, 1, 0],
+    [1, 1, 3, 0],
+    [3, 3, 3, 0],
+    [3, 3, 1, 1],
+    [1, 1, 3, 3],
+    [3, 3, 3, 3],
+    [0, 1, 0, 1],
+    [1, 0, 0, 1],
+    [1, 0, 1, 0],
+    [0, 1, 1, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [1, 0, 0, 0],
+    [0, 0, 1, 0],
+    [0, 1, 0, 0],
+    [0, 0, 0, 1],
+    [2, 0, 0, 0],
+    [0, 0, 2, 0],
+    [0, 2, 0, 0],
+    [0, 0, 0, 2],
+    [1, 2, 0, 0],
+    [0, 0, 1, 2],
+    [2, 1, 0, 0],
+    [0, 0, 2, 1],
+];
+
+/// Quadrants for U+2596..=U+259F as [upper-left,
+/// upper-right, lower-left, lower-right] (v1
+/// `glyphs.ts` `QUADRANTS`).
+const QUADRANTS: [[bool; 4]; 10] = [
+    [false, false, true, false],
+    [false, false, false, true],
+    [true, false, false, false],
+    [true, false, true, true],
+    [true, false, false, true],
+    [true, true, true, false],
+    [true, true, false, true],
+    [false, true, false, false],
+    [false, true, true, false],
+    [false, true, true, true],
+];
+
+/// Whether the code point paints as cell-filling
+/// rectangles instead of a font glyph (v1
+/// `isCustomGlyph`): box drawing and block elements,
+/// whose font glyphs are shorter than the row height
+/// and would leave gaps between rows.
+#[must_use]
+pub fn is_custom_glyph(cp: u32) -> bool {
+    (0x2500..=0x259f).contains(&cp)
+        && (cp >= 0x2580 || BOX_WEIGHTS[(cp - 0x2500) as usize] != [0, 0, 0, 0])
+}
+
+/// Rectangles, in cell pixels, that draw the glyph;
+/// empty when the font should draw it (v1
+/// `glyphRects`, same geometry at any cell size).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "code point offsets within U+2500..=U+259F are exact in f32"
+)]
+pub fn glyph_rects(cp: u32, w: f32, h: f32) -> Vec<GlyphRect> {
+    let rect = |x, y, w, h| GlyphRect {
+        x,
+        y,
+        w,
+        h,
+        alpha: 1.0,
+    };
+    if (0x2580..=0x259f).contains(&cp) {
+        return match cp {
+            0x2580 => vec![rect(0.0, 0.0, w, h / 2.0)],
+            0x2581..=0x2588 => {
+                let n = (cp - 0x2580) as f32 / 8.0;
+                vec![rect(0.0, h * (1.0 - n), w, h * n)]
+            }
+            0x2589..=0x258f => {
+                let n = (0x2590 - cp) as f32 / 8.0;
+                vec![rect(0.0, 0.0, w * n, h)]
+            }
+            0x2590 => vec![rect(w / 2.0, 0.0, w / 2.0, h)],
+            0x2591..=0x2593 => vec![GlyphRect {
+                alpha: (cp - 0x2590) as f32 / 4.0,
+                ..rect(0.0, 0.0, w, h)
+            }],
+            0x2594 => vec![rect(0.0, 0.0, w, h / 8.0)],
+            0x2595 => vec![rect(w * 7.0 / 8.0, 0.0, w / 8.0, h)],
+            _ => QUADRANTS[(cp - 0x2596) as usize]
+                .iter()
+                .enumerate()
+                .filter(|(_, on)| **on)
+                .map(|(i, _)| {
+                    rect(
+                        if i % 2 == 1 { w / 2.0 } else { 0.0 },
+                        if i < 2 { 0.0 } else { h / 2.0 },
+                        w / 2.0,
+                        h / 2.0,
+                    )
+                })
+                .collect(),
+        };
+    }
+    if !(0x2500..0x2580).contains(&cp) {
+        return Vec::new();
+    }
+    let weights = BOX_WEIGHTS[(cp - 0x2500) as usize];
+    if weights == [0, 0, 0, 0] {
+        return Vec::new();
+    }
+    let cx = (w / 2.0).floor();
+    let cy = (h / 2.0).floor()
+        + if (h / 2.0).floor() * 2.0 == h.floor() {
+            0.0
+        } else {
+            0.5
+        };
+    let mut rects = Vec::new();
+    // Directions in v1 order: left, right, up, down.
+    for (direction, weight) in weights.into_iter().enumerate() {
+        if weight == 0 {
+            continue;
+        }
+        let thickness = [0.0, 1.0, 3.0, 1.0][usize::from(weight)];
+        let offsets: &[f32] = if weight == 3 { &[-1.5, 1.5] } else { &[0.0] };
+        for offset in offsets {
+            let centre = if direction < 2 { cy } else { cx };
+            let mid = centre + offset - thickness / 2.0 + if weight == 3 { 0.5 } else { 0.0 };
+            let reach = thickness / 2.0 + if weight == 3 { 1.5 } else { 0.0 };
+            rects.push(match direction {
+                0 => rect(0.0, mid, cx + reach, thickness),
+                1 => rect(cx - reach, mid, w - (cx - reach), thickness),
+                2 => rect(mid, 0.0, thickness, cy + reach),
+                _ => rect(mid, cy - reach, thickness, h - (cy - reach)),
+            });
+        }
+    }
+    rects
+}
+
+/// Split a run's text for paint (v1 `TerminalLine`):
+/// custom-glyph cells hold a space in the plain text
+/// and paint as rectangles at (column within the run,
+/// rect) over a 7px cell and `row_h` row; hidden runs
+/// keep the font glyph (painted transparent) and get
+/// no rectangles.
+#[must_use]
+pub fn plain_and_glyphs(text: &str, pen: &Pen, row_h: f32) -> (String, Vec<(usize, GlyphRect)>) {
+    let mut plain = String::with_capacity(text.len());
+    let mut glyphs = Vec::new();
+    let mut column = 0_usize;
+    for ch in text.chars() {
+        let width = char_width(ch);
+        let cp = ch as u32;
+        if width == 1 && !pen.hidden && is_custom_glyph(cp) {
+            plain.push(' ');
+            glyphs.extend(
+                glyph_rects(cp, 7.0, row_h)
+                    .into_iter()
+                    .map(|rect| (column, rect)),
+            );
+        } else {
+            plain.push(ch);
+        }
+        column += width;
+    }
+    (plain, glyphs)
 }
 
 /// xterm 256 palette (v1 `paletteColor` + XTERM_ANSI).
@@ -5696,6 +5992,54 @@ mod tests {
                 ("\u{754c}", true)
             ]
         );
+    }
+
+    #[test]
+    fn custom_glyph_rects_fill_the_cell() {
+        // v1 glyphs.test.ts at 9f61367, plus the paint
+        // split: custom cells blank in the plain text,
+        // diagonals and hidden runs stay font-drawn.
+        assert!(is_custom_glyph(0x2502));
+        assert!(!is_custom_glyph(0x41));
+        assert!(!is_custom_glyph(0x2571));
+        let vertical = glyph_rects(0x2502, 7.0, 21.5);
+        assert_eq!(vertical.len(), 2);
+        assert_eq!(vertical.iter().map(|r| r.y).fold(f32::MAX, f32::min), 0.0);
+        assert_eq!(vertical.iter().map(|r| r.y + r.h).fold(0.0, f32::max), 21.5);
+        assert_eq!(vertical[0].w, 1.0);
+        assert_eq!(
+            glyph_rects(0x2588, 7.0, 21.5),
+            [GlyphRect {
+                x: 0.0,
+                y: 0.0,
+                w: 7.0,
+                h: 21.5,
+                alpha: 1.0
+            }]
+        );
+        assert_eq!(glyph_rects(0x2584, 8.0, 16.0)[0].y, 8.0);
+        assert_eq!(glyph_rects(0x259a, 8.0, 16.0).len(), 2);
+        assert_eq!(glyph_rects(0x2593, 8.0, 16.0)[0].alpha, 0.75);
+        assert!(
+            glyph_rects(0x250c, 7.0, 21.5)
+                .iter()
+                .all(|r| r.x >= 0.0 && r.w > 0.0)
+        );
+        // Double lines paint two offset strokes.
+        assert_eq!(glyph_rects(0x2550, 7.0, 21.0).len(), 4);
+        let (plain, glyphs) = plain_and_glyphs("a\u{2500}\u{2588}\u{2571}b", &Pen::default(), 21.0);
+        assert_eq!(plain, "a  \u{2571}b");
+        assert_eq!(
+            glyphs.iter().map(|(col, _)| *col).collect::<Vec<_>>(),
+            [1, 1, 2]
+        );
+        let hidden = Pen {
+            hidden: true,
+            ..Pen::default()
+        };
+        let (plain, glyphs) = plain_and_glyphs("\u{2500}", &hidden, 21.0);
+        assert_eq!(plain, "\u{2500}");
+        assert!(glyphs.is_empty());
     }
 
     #[test]
