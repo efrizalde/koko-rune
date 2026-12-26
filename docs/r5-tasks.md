@@ -132,7 +132,8 @@ send; global task needs `project_id`).
 - Counts/filter semantics still the R4 subset: sidebar
   counts include done/canceled (v1 counts open only),
   Recently done is status-only (v1: done within 14 days),
-  search is title-substring (v1: key/title/body ranked).
+  search is title-substring (v1: key/title/body ranked;
+  ranked search landed r45, docs/tasks-search-r45.md).
   Changing these would move the seeded snaps; they belong
   with the tasks ref capture.
 - Structured daemon problems (`data.problem` kind/subject)

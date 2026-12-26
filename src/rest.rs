@@ -10012,19 +10012,57 @@ fn status_glyph(status: TaskStatus, t: Tokens) -> El {
     icon(glyph, 15.0).color(color)
 }
 
+/// Tasks search rank (v1 key/title/body ranked,
+/// docs/r5-tasks.md): exact key, key prefix, key
+/// substring, title prefix, title substring, body
+/// substring; `None` = no match. Case-insensitive,
+/// whole query as typed (trimmed by the caller).
+fn task_search_rank(task: &Task, q: &str) -> Option<u8> {
+    let key = task.key.to_lowercase();
+    if key == q {
+        return Some(0);
+    }
+    if key.starts_with(q) {
+        return Some(1);
+    }
+    if key.contains(q) {
+        return Some(2);
+    }
+    let title = task.title.to_lowercase();
+    if title.starts_with(q) {
+        return Some(3);
+    }
+    if title.contains(q) {
+        return Some(4);
+    }
+    task.body.to_lowercase().contains(q).then_some(5)
+}
+
 fn visible_tasks(s: &State) -> Vec<usize> {
     let q = s.rest.task_query.text.trim().to_lowercase();
-    s.rest
+    let mut rows: Vec<(u8, usize)> = s
+        .rest
         .tasks
         .iter()
         .enumerate()
         .filter(|(_, task)| {
             s.rest.task_filter.matches(task)
-                && (q.is_empty() || task.title.to_lowercase().contains(&q))
                 && (s.rest.task_show_done || task.status != TaskStatus::Done)
         })
-        .map(|(i, _)| i)
-        .collect()
+        .filter_map(|(i, task)| {
+            if q.is_empty() {
+                Some((0, i))
+            } else {
+                task_search_rank(task, &q).map(|rank| (rank, i))
+            }
+        })
+        .collect();
+    // Stable: painted order holds inside a rank tier;
+    // no query keeps the list order untouched.
+    if !q.is_empty() {
+        rows.sort_by_key(|(rank, _)| *rank);
+    }
+    rows.into_iter().map(|(_, i)| i).collect()
 }
 
 /// Tasks page (v1 `tasks/TasksPage.tsx` + sidebar/header).
@@ -13677,6 +13715,32 @@ mod tests {
     fn filter_matches_v1_labels() {
         assert_eq!(TaskFilter::Done.label(), "Recently done");
         assert_eq!(TaskFilter::All.label(), "All tasks");
+    }
+
+    #[test]
+    fn task_search_ranks_key_title_body() {
+        let mut s = State::default();
+        let row = |key: &str, title: &str, body: &str| {
+            let mut task = live_task(key, 1, "2026-12-09T10:00:00Z");
+            task.key = key.to_owned();
+            task.title = title.to_owned();
+            task.body = body.to_owned();
+            task
+        };
+        s.rest.tasks = vec![
+            row("TSK-9", "Unrelated", "the needle hides here"),
+            row("TSK-8", "A needle in title", ""),
+            row("NEEDLE-2", "Key prefix", ""),
+            row("TSK-7", "Needle first", ""),
+            row("needle", "Exact key", ""),
+            row("TSK-6", "Nothing", "nothing either"),
+        ];
+        // No query: list order untouched.
+        assert_eq!(visible_tasks(&s), [0, 1, 2, 3, 4, 5]);
+        s.rest.task_query.text = "  Needle ".to_owned();
+        // Exact key, key prefix, title prefix, title
+        // substring, body substring; non-match drops out.
+        assert_eq!(visible_tasks(&s), [4, 2, 3, 1, 0]);
     }
 
     fn live_task(id: &str, revision: i64, updated_at: &str) -> Task {
