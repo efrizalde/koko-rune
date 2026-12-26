@@ -70,6 +70,7 @@ mod pals_settings;
 // surfaced actions (create/settings/channels/…) out
 // of the dead-code gate until their lanes consume them.
 pub mod pals_rpc;
+mod pals_transfer;
 mod pals_ui;
 mod projects;
 mod pull_follow;
@@ -1848,9 +1849,74 @@ fn open_thread_by_id(s: &mut State, thread_id: &str) {
 /// Settle a Pals shell effect: refusal/failure paints
 /// the notice; `pals.open` opens the canonical thread
 /// (composer follows `open_thread`, Sessions pattern).
-fn pals_effect(s: &mut State, effect: pals_ui::Effect) {
+fn pals_effect(s: &mut State, effect: pals_ui::Effect, tx: Option<&mut Tx>) {
     match effect {
         pals_ui::Effect::Notice(words) => s.rest.notice = Some(words),
+        pals_ui::Effect::ImportPal { machine_id } => {
+            // v1 `useImportPal`: pick a `.kokopal`, then
+            // inspect it for the selected computer.
+            match tx {
+                Some(tx) => {
+                    let options = rune::FileDialogOptions {
+                        title: "Import".into(),
+                        ..Default::default()
+                    }
+                    .filter("Pal package", &["kokopal"]);
+                    tx.open_files(options, move |s: &mut State, result, _| match result {
+                        Ok(Some(files)) => {
+                            if let Some(path) = files.first()
+                                && let Some(effect) =
+                                    s.pals_ui.inspect_package_file(path, machine_id)
+                            {
+                                pals_effect(s, effect, None);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            s.rest.notice = Some(format!("File picker failed: {err}"));
+                        }
+                    });
+                }
+                None => {
+                    s.rest.notice = Some(
+                        "The file picker is not available here — a Pal was not imported."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        pals_ui::Effect::OpenRemoteThread {
+            machine_id,
+            pal_id,
+            thread_id: _,
+        } => {
+            // The Pal opened on its computer; its
+            // conversation paint is the multi-machine
+            // chat lane. Select that computer and name
+            // it — never paint a local thread for it.
+            s.pals_ui.selected_computer = Some(machine_id.clone());
+            let computer = s
+                .pals_ui
+                .remotes
+                .iter()
+                .find(|remote| remote.machine_id == machine_id)
+                .map_or_else(|| machine_id.clone(), |remote| remote.name.clone());
+            let pal = s
+                .pals_ui
+                .remotes
+                .iter()
+                .find(|remote| remote.machine_id == machine_id)
+                .and_then(|remote| remote.pals.as_deref())
+                .and_then(|pals| pals.iter().find(|pal| pal.id == pal_id))
+                .map_or_else(
+                    || "This Pal".to_owned(),
+                    |pal| pal.display_name().to_owned(),
+                );
+            s.rest.notice = Some(format!(
+                "{pal} is open on {computer}. Its conversation lives there — \
+                 remote Pal chat isn't in this build yet."
+            ));
+        }
         pals_ui::Effect::OpenGroup { .. } => {
             // v1 `openGroup`: home page, settings closed;
             // the group chat stage paints from
@@ -2000,7 +2066,7 @@ fn pals_settle(
     if let Some(effect) = s.pals_ui.apply(action, result.clone())
         && !drawer_wants
     {
-        pals_effect(s, effect);
+        pals_effect(s, effect, None);
     }
     if matches!(action, pals_rpc::PalAction::List)
         && let Some(drawer) = &mut s.pals_settings
@@ -2070,7 +2136,7 @@ fn pals_detail_action(s: &mut State, action: pals_detail::Action) {
             }
         }
         pals_detail::Action::Settings { pal_id, page } => {
-            pals_effect(s, pals_ui::Effect::OpenSettings(pal_id.clone()));
+            pals_effect(s, pals_ui::Effect::OpenSettings(pal_id.clone()), None);
             if let Some(drawer) = &mut s.pals_settings {
                 drawer.page = page;
             }
@@ -4276,6 +4342,25 @@ impl State {
             }
             daemon::Event::PalChildren { parent_id, result } => {
                 self.pals_detail.apply_children(&parent_id, result);
+            }
+            daemon::Event::PalsRemote {
+                machine_id,
+                action,
+                result,
+            } => {
+                if let Some(effect) = self.pals_ui.apply_remote(&machine_id, &action, result) {
+                    pals_effect(self, effect, None);
+                }
+                prune_pal_threads(self);
+            }
+            daemon::Event::RemotePalsChanged { machine_id } => {
+                self.pals_ui.remote_pals_changed(&machine_id);
+            }
+            daemon::Event::RemoteFeatures {
+                machine_id,
+                features,
+            } => {
+                self.pals_ui.remote_features(&machine_id, features);
             }
             daemon::Event::Agent(event) => {
                 let thread_id = event
@@ -12547,6 +12632,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(overlay) = pals_create::overlay(s, t) {
         root = root.child(overlay);
     }
+    if let Some(overlay) = pals_transfer::overlay(s, t) {
+        root = root.child(overlay);
+    }
     if let Some(overlay) = pals_settings::overlay(s, t) {
         root = root.child(overlay);
     }
@@ -13134,8 +13222,27 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         } else {
             dock::Link::Offline
         };
+        // Machines feed -> transfer facts + remote Pals
+        // feed (v1 `useRemotePalsFeed`): a newly online
+        // member's `pals.list` queues here.
+        if live && s.rest.machines_live {
+            let machines: Vec<(String, String, bool, bool)> = s
+                .rest
+                .machines
+                .iter()
+                .map(|machine| {
+                    (
+                        machine.id.clone(),
+                        machine.name.clone(),
+                        machine.online,
+                        machine.local,
+                    )
+                })
+                .collect();
+            s.pals_ui.sync_computers(&machines);
+        }
         if let Some(effect) = s.pals_ui.take_intent(link) {
-            pals_effect(s, effect);
+            pals_effect(s, effect, Some(tx));
             changed = true;
         }
         // Pal desk: read the open Pal's children when
@@ -13201,6 +13308,96 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     break;
                 }
             }
+        }
+        // Other computers' queued pals.* calls (relay).
+        if !s.pals_ui.remote_outbox.is_empty() {
+            let outbox = std::mem::take(&mut s.pals_ui.remote_outbox);
+            for (machine_id, action) in outbox {
+                if !live {
+                    if action.is_mutation()
+                        && let Some(effect) = s.pals_ui.apply_remote(
+                            &machine_id,
+                            &action,
+                            Err("Not connected to kokod — change not sent.".to_owned()),
+                        )
+                    {
+                        pals_effect(s, effect, None);
+                    }
+                    changed = true;
+                    continue;
+                }
+                let sent = s.client.as_ref().is_some_and(|client| {
+                    client
+                        .commands
+                        .send(daemon::Command::PalsRemote {
+                            machine_id: machine_id.clone(),
+                            action: Box::new(action.clone()),
+                        })
+                        .is_ok()
+                });
+                if !sent {
+                    s.client = None;
+                    s.conn = daemon::Conn::Unavailable {
+                        reason: "daemon client stopped".to_owned(),
+                    };
+                    if let Some(effect) = s.pals_ui.apply_remote(
+                        &machine_id,
+                        &action,
+                        Err("daemon client stopped".to_owned()),
+                    ) {
+                        pals_effect(s, effect, None);
+                    }
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        // Export answered: the save panel (v1
+        // `saveAppFile`). Dismissed keeps the dialog;
+        // saved closes it with the toast.
+        if let Some(save) = s.pals_ui.transfer.pending_save.take() {
+            let options = rune::FileDialogOptions {
+                title: "Export Pal".into(),
+                file_name: Some(save.file_name.clone()),
+                ..Default::default()
+            }
+            .filter("Pal package", &["kokopal"]);
+            tx.save_file(options, move |s: &mut State, result, _| match result {
+                Ok(Some(path)) => match std::fs::write(&path, &save.package) {
+                    Ok(()) => {
+                        s.pals_ui.transfer.dialog = None;
+                        let mut words = format!("Exported {}", save.pal_name);
+                        if let Some(gap) = &save.gap_line {
+                            words = format!("{words}. {gap}");
+                        }
+                        s.rest.notice = Some(words);
+                    }
+                    Err(err) => {
+                        if let Some(pals_transfer::Dialog::Export { busy, error, .. }) =
+                            &mut s.pals_ui.transfer.dialog
+                        {
+                            *busy = false;
+                            *error = Some(format!("Could not save the Pal package: {err}"));
+                        }
+                    }
+                },
+                Ok(None) => {
+                    if let Some(pals_transfer::Dialog::Export { busy, .. }) =
+                        &mut s.pals_ui.transfer.dialog
+                    {
+                        *busy = false;
+                    }
+                }
+                Err(err) => {
+                    if let Some(pals_transfer::Dialog::Export { busy, error, .. }) =
+                        &mut s.pals_ui.transfer.dialog
+                    {
+                        *busy = false;
+                        *error = Some(format!("File picker failed: {err}"));
+                    }
+                }
+            });
+            changed = true;
         }
     }
     // R4 daemon writes queued by controls (settings doc,
@@ -14331,6 +14528,41 @@ fn main() {
                 s.pals_ui = pals_ui::PalsUi::seeded();
                 s.pals_ui.creating_group = true;
                 s.pals_ui.create_group.picked = vec!["riri".to_owned(), "rhea".to_owned()];
+            }),
+            ("pals-remote", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_remote();
+            }),
+            ("pals-remote-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_remote();
+            }),
+            ("pal-export", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.ask_export("riri", None);
+            }),
+            ("pal-inspect", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.transfer.dialog = Some(pals_transfer::Dialog::Inspect {
+                    text: "{}".to_owned(),
+                    summary: Box::new(pals_transfer::seeded_summary()),
+                    machine_id: None,
+                    busy: None,
+                    error: None,
+                });
+            }),
+            ("pal-move", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_remote();
+                s.pals_ui.selected_computer = None;
+                s.pals_ui.ask_move("scout", None);
             }),
             ("pal-settings", |s: &mut State| {
                 s.mode = Mode::Light;

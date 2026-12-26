@@ -1927,7 +1927,7 @@ impl ScheduleTiming {
         }
     }
 
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         match self {
             Self::Once { at } => json!({ "kind": "once", "at": at }),
             Self::EveryHours { hours, from } => {

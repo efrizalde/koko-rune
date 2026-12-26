@@ -38,15 +38,19 @@
 //! `pals.groups.changed` re-reads the list plus, for
 //! the open group, the messages after the last held
 //! `seq` (a deletion drops the group and closes it).
-//! Presses whose surface is not built yet
-//! (create/set-up/import Pal) and any press with no
-//! daemon behind it (seeded scenes) settle as a named
-//! refusal notice, never a faked surface. The group
-//! chat timeline paint/composer, group settings/delete
-//! menu, Pal create/settings/detail surfaces, drag
-//! reorder, card context menu, working/unread marks
-//! from thread state, and the multi-computer filter
-//! land in their own lanes.
+//! Presses whose surface is not built yet (set-up Pal)
+//! and any press with no daemon behind it (seeded
+//! scenes) settle as a named refusal notice, never a
+//! faked surface. Transfer (r39, `crate::pals_transfer`):
+//! export/import/inspect/install/update/move dialogs
+//! plus the multi-computer filter — another computer's
+//! Pals read over the daemon relay (`pals.list` per
+//! online member, re-read on its `pals.changed`),
+//! New Pal / Import target the selected computer, and
+//! a remote Pal's menu exports/moves it from there.
+//! Opening a remote Pal runs `pals.open` there; its
+//! conversation paint is the multi-machine chat lane
+//! (named in the notice, never faked locally).
 //! Preset portraits (`assets/pals/*.jpg`, `riri.webp`) are
 //! not bundled yet: a preset avatar paints v1's own
 //! fallback, the hue initial disc (`oklch(0.62 0.12 hue)`).
@@ -60,6 +64,10 @@ use crate::pals_rpc::{
     CreateGroup, PAL_GROUP_MAX_MEMBERS, PAL_GROUP_MIN_MEMBERS, PAL_GROUP_NAME_MAX_CHARS, PalAction,
     PalAttentionReason, PalAvatar, PalGroup, PalGroupMemberStatus, PalGroupMessage,
     PalGroupReplyMode, PalGroupsChanged, PalLifecycleAction, PalOutcome, PalPreset, PalStatus,
+};
+use crate::pals_transfer::{
+    ComputerChoice, ComputerPals, Dialog as TransferDialog, InspectBusy, MachineFacts, PendingSave,
+    TransferPal, TransferUi,
 };
 use crate::{State, Tokens, font, glyph, label};
 
@@ -421,6 +429,14 @@ pub enum Intent {
     /// Desk row press: open that background thread
     /// (v1 `openThread`).
     OpenDeskThread(String),
+    /// Another computer's Pal row: open it there
+    /// (v1 `openRemotePal`).
+    OpenRemotePal {
+        /// Computer it lives on.
+        machine_id: String,
+        /// Pal id there.
+        pal_id: String,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -504,6 +520,45 @@ pub struct PalsUi {
     pub desk_pulse_on: bool,
     /// Poll clock of the last pulse flip.
     pub desk_pulse_at: f64,
+    /// Open transfer dialog + pending save (r39).
+    pub transfer: Box<TransferUi>,
+    /// Other computers' Pals (v1 `useRemotePalsFeed`):
+    /// one entry per online non-local member the feed
+    /// follows, `pals: None` while unread/unsupported.
+    pub remotes: Vec<ComputerPals>,
+    /// Full daemon Pals behind the remote rows (name /
+    /// version / built-in for export + move), by
+    /// machine id.
+    pub remote_details: Vec<(String, Vec<crate::pals_rpc::Pal>)>,
+    /// Computer whose Pals the sidebar lists; `None`
+    /// is this computer (v1 `selected`).
+    pub selected_computer: Option<String>,
+    /// Computer filter menu open.
+    pub computer_menu_open: bool,
+    /// Remote Pal row menu open: (machine, pal id).
+    pub remote_menu: Option<(String, String)>,
+    /// Every member with what a move needs to know
+    /// (synced from the machines feed in poll).
+    pub machine_facts: Vec<MachineFacts>,
+    /// This computer's member id, once known.
+    pub local_machine_id: Option<String>,
+    /// This computer's name (v1 `useLocalComputerName`
+    /// fallback "This computer" when empty).
+    pub local_computer_name: String,
+    /// Remote daemon features by machine id, learned
+    /// on relay connect (`daemon.info`).
+    pub machine_features: Vec<(String, Vec<String>)>,
+    /// Daemon calls queued for other computers, drained
+    /// by poll over the relay.
+    pub remote_outbox: Vec<(String, PalAction)>,
+    /// Machines the remote feed currently follows
+    /// (online non-local members); a change re-reads.
+    remote_feed_ids: Vec<String>,
+    /// Computer the open create dialog targets
+    /// (`None` = this computer).
+    create_machine: Option<String>,
+    /// Remote Pal whose `pals.open` is in flight.
+    opening_remote: Option<(String, String)>,
 }
 
 /// What a settled intent/call asks the shell owner to
@@ -535,6 +590,25 @@ pub enum Effect {
         /// Background thread id.
         thread_id: String,
     },
+    /// Import Pal…: show the file picker, then inspect
+    /// the pick for this computer (`None` = this one).
+    /// Only poll can show it (it owns the `Tx`).
+    ImportPal {
+        /// Computer the package installs on.
+        machine_id: Option<String>,
+    },
+    /// A Pal opened on another computer: its
+    /// conversation lives there (multi-machine chat
+    /// lane); the owner selects that computer and
+    /// names it, never paints a local thread for it.
+    OpenRemoteThread {
+        /// Computer it lives on.
+        machine_id: String,
+        /// Pal that was opened.
+        pal_id: String,
+        /// Its canonical thread id there.
+        thread_id: String,
+    },
 }
 
 /// The daemon error code is lost on the call path
@@ -551,10 +625,17 @@ impl PalsUi {
         self.pals.iter().find(|pal| pal.owns_thread(thread_id))
     }
 
-    /// Every Pal-owned thread id (list filtering).
+    /// Every Pal-owned thread id (list filtering),
+    /// this computer's and every other computer's
+    /// (v1 `palThreadIds` + `remotePalThreadIds`).
     pub fn pal_thread_ids(&self) -> Vec<String> {
         let mut ids = Vec::new();
-        for pal in &self.pals {
+        let remote_pals = self
+            .remotes
+            .iter()
+            .filter_map(|remote| remote.pals.as_deref())
+            .flatten();
+        for pal in self.pals.iter().chain(remote_pals) {
             if let Some(id) = &pal.canonical_thread_id {
                 ids.push(id.clone());
             }
@@ -692,6 +773,162 @@ impl PalsUi {
         self.outbox.push(action);
     }
 
+    /// Queue one call for another computer (relay);
+    /// its list re-reads coalesce like the local ones.
+    pub fn queue_remote(&mut self, machine_id: &str, action: PalAction) {
+        if action == PalAction::List
+            && self
+                .remote_outbox
+                .iter()
+                .any(|(machine, queued)| machine == machine_id && *queued == action)
+        {
+            return;
+        }
+        self.remote_outbox.push((machine_id.to_owned(), action));
+    }
+
+    /// Queue on the computer a Pal/package lives on
+    /// (`None` = this computer, v1 `clientOfComputer`).
+    fn queue_on(&mut self, machine_id: Option<&str>, action: PalAction) {
+        match machine_id {
+            Some(machine) if Some(machine) != self.local_machine_id.as_deref() => {
+                self.queue_remote(machine, action);
+            }
+            _ => self.queue(action),
+        }
+    }
+
+    /// This computer's display name (v1 fallback).
+    pub fn local_name(&self) -> &str {
+        if self.local_computer_name.is_empty() {
+            "This computer"
+        } else {
+            &self.local_computer_name
+        }
+    }
+
+    /// The computer filter's choices (v1
+    /// `computerChoices` over the held lists).
+    pub fn choices(&self) -> Vec<ComputerChoice> {
+        crate::pals_transfer::computer_choices(
+            self.local_name(),
+            &self.pals,
+            &self.remotes,
+            self.selected_computer.as_deref(),
+        )
+    }
+
+    /// The selected choice (this computer when the
+    /// selected one is no longer offered).
+    pub fn choice(&self) -> ComputerChoice {
+        let choices = self.choices();
+        crate::pals_transfer::selected_choice(&choices, self.selected_computer.as_deref()).clone()
+    }
+
+    /// Sync the machines feed in (poll): facts for the
+    /// move dialog, this computer's id/name, and the
+    /// remote Pals feed — every online non-local member
+    /// is read once when it joins the feed, a computer
+    /// that leaves/offlines publishes nothing and a
+    /// selected one falls back to this computer (v1
+    /// `useRemotePalsFeed`). `machines` rows are
+    /// (id, name, online, local).
+    pub fn sync_computers(&mut self, machines: &[(String, String, bool, bool)]) {
+        self.machine_facts = machines
+            .iter()
+            .map(|(id, name, online, _local)| MachineFacts {
+                machine_id: id.clone(),
+                name: name.clone(),
+                offline: !online,
+                member: true,
+                features: self
+                    .machine_features
+                    .iter()
+                    .find(|(machine, _)| machine == id)
+                    .map(|(_, features)| features.clone()),
+            })
+            .collect();
+        if let Some((id, name, _, _)) = machines.iter().find(|(_, _, _, local)| *local) {
+            self.local_machine_id = Some(id.clone());
+            self.local_computer_name.clone_from(name);
+        }
+        let feed: Vec<&(String, String, bool, bool)> = machines
+            .iter()
+            .filter(|(_, _, online, local)| *online && !local)
+            .collect();
+        let feed_ids: Vec<String> = feed.iter().map(|(id, _, _, _)| id.clone()).collect();
+        if feed_ids == self.remote_feed_ids {
+            // Names may still have moved.
+            for remote in &mut self.remotes {
+                if let Some((_, name, _, _)) =
+                    feed.iter().find(|(id, _, _, _)| *id == remote.machine_id)
+                {
+                    remote.name.clone_from(name);
+                }
+            }
+            return;
+        }
+        self.remotes
+            .retain(|remote| feed_ids.contains(&remote.machine_id));
+        self.remote_details
+            .retain(|(machine, _)| feed_ids.contains(machine));
+        if let Some(selected) = &self.selected_computer
+            && !feed_ids.contains(selected)
+        {
+            self.selected_computer = None;
+        }
+        for (id, name, _, _) in feed {
+            if !self.remotes.iter().any(|remote| &remote.machine_id == id) {
+                self.remotes.push(ComputerPals {
+                    machine_id: id.clone(),
+                    name: name.clone(),
+                    pals: None,
+                });
+                self.queue_remote(id, PalAction::List);
+            } else if let Some(remote) = self
+                .remotes
+                .iter_mut()
+                .find(|remote| &remote.machine_id == id)
+            {
+                remote.name.clone_from(name);
+            }
+        }
+        self.remote_feed_ids = feed_ids;
+    }
+
+    /// A remote daemon named its features on relay
+    /// connect; the move dialog reads them.
+    pub fn remote_features(&mut self, machine_id: &str, features: Vec<String>) {
+        match self
+            .machine_features
+            .iter_mut()
+            .find(|(machine, _)| machine == machine_id)
+        {
+            Some((_, held)) => *held = features,
+            None => self
+                .machine_features
+                .push((machine_id.to_owned(), features)),
+        }
+        for fact in &mut self.machine_facts {
+            if fact.machine_id == machine_id {
+                fact.features = self
+                    .machine_features
+                    .iter()
+                    .find(|(machine, _)| machine == machine_id)
+                    .map(|(_, features)| features.clone());
+            }
+        }
+    }
+
+    /// Another computer's `pals.changed`: re-read its
+    /// list (v1 80ms coalesce approximated by the
+    /// queue's list coalescing).
+    pub fn remote_pals_changed(&mut self, machine_id: &str) {
+        if self.remote_feed_ids.iter().any(|id| id == machine_id) {
+            self.queue_remote(machine_id, PalAction::List);
+        }
+    }
+
     /// Connected (or reconnected): v1 re-reads the
     /// Pals + groups lists; an older daemon answers
     /// method-not-found and the section stays hidden.
@@ -768,6 +1005,16 @@ impl PalsUi {
         self.timeline_loading = false;
         self.create_group.busy = false;
         self.desk_in_flight = false;
+        // Transfer calls in flight never settle; the
+        // dialog unbusies so it can close/retry.
+        self.opening_remote = None;
+        self.transfer.inspecting = None;
+        match &mut self.transfer.dialog {
+            Some(TransferDialog::Export { busy, .. }) => *busy = false,
+            Some(TransferDialog::Inspect { busy, .. }) => *busy = None,
+            Some(TransferDialog::Move { busy, .. }) => *busy = None,
+            None => {}
+        }
     }
 
     /// Create press (v1 `create`): attempted shows all
@@ -787,7 +1034,210 @@ impl PalsUi {
         form.busy = true;
         form.error.clear();
         let params = crate::pals_create::create_params(form);
-        self.queue(PalAction::Create(Box::new(params)));
+        // New Pal creates on the selected computer
+        // (v1 `openCreatePal` + `clientOfComputer`).
+        let machine = self.create_machine.clone();
+        self.queue_on(machine.as_deref(), PalAction::Create(Box::new(params)));
+    }
+
+    /// The Pal a transfer dialog acts on, from the
+    /// held details of the computer it lives on.
+    fn transfer_pal(&self, pal_id: &str, machine_id: Option<&str>) -> Option<TransferPal> {
+        let detail = match machine_id {
+            Some(machine) => self
+                .remote_details
+                .iter()
+                .find(|(id, _)| id == machine)
+                .and_then(|(_, pals)| pals.iter().find(|pal| pal.id == pal_id)),
+            None => self.details.iter().find(|pal| pal.id == pal_id),
+        };
+        if let Some(pal) = detail {
+            return Some(TransferPal {
+                id: pal.id.clone(),
+                name: pal.profile.name.clone(),
+                version: pal.version,
+                built_in: pal.built_in,
+            });
+        }
+        // Card-only fallback (seeded scenes): export
+        // needs no version; a move's expected version
+        // is then the daemon's to refuse, named.
+        let card = match machine_id {
+            Some(machine) => self
+                .remotes
+                .iter()
+                .find(|remote| remote.machine_id == machine)
+                .and_then(|remote| remote.pals.as_deref())
+                .and_then(|pals| pals.iter().find(|pal| pal.id == pal_id)),
+            None => self.pals.iter().find(|pal| pal.id == pal_id),
+        }?;
+        Some(TransferPal {
+            id: card.id.clone(),
+            name: card.name.clone(),
+            version: 0,
+            built_in: card.built_in,
+        })
+    }
+
+    /// Export… (v1 `askExportPal`): open the dialog
+    /// for a Pal on `machine_id` (`None` = this one).
+    pub fn ask_export(&mut self, pal_id: &str, machine_id: Option<String>) {
+        if let Some(pal) = self.transfer_pal(pal_id, machine_id.as_deref()) {
+            self.transfer.dialog = Some(TransferDialog::Export {
+                pal,
+                machine_id,
+                memory: false,
+                about_you: false,
+                busy: false,
+                error: None,
+            });
+        }
+    }
+
+    /// Move to computer… (v1 `askMovePal`).
+    pub fn ask_move(&mut self, pal_id: &str, machine_id: Option<String>) {
+        if let Some(pal) = self.transfer_pal(pal_id, machine_id.as_deref()) {
+            self.transfer.dialog = Some(TransferDialog::Move {
+                pal,
+                machine_id,
+                busy: None,
+                error: None,
+            });
+        }
+    }
+
+    /// Dismiss the transfer dialog unless a call is in
+    /// flight (v1 `dismiss`).
+    pub fn close_transfer(&mut self) {
+        if self
+            .transfer
+            .dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.busy())
+        {
+            self.transfer.dialog = None;
+        }
+    }
+
+    /// Save file press (v1 `exportPalPackage`): queue
+    /// `pals.packages.export` on the Pal's computer;
+    /// its answer waits for the save panel in poll.
+    pub fn submit_export(&mut self) {
+        let Some(TransferDialog::Export {
+            pal,
+            machine_id,
+            memory,
+            about_you,
+            busy,
+            error,
+        }) = &mut self.transfer.dialog
+        else {
+            return;
+        };
+        if *busy {
+            return;
+        }
+        *busy = true;
+        *error = None;
+        let action = PalAction::PackagesExport {
+            pal_id: pal.id.clone(),
+            include_memory: *memory,
+            include_user_context: *about_you,
+        };
+        let machine = machine_id.clone();
+        self.queue_on(machine.as_deref(), action);
+    }
+
+    /// Install press (v1 `installInspected`).
+    pub fn submit_install(&mut self) {
+        self.submit_inspect(InspectBusy::Install);
+    }
+
+    /// Update press (v1 `updateFromInspected`).
+    pub fn submit_update(&mut self) {
+        self.submit_inspect(InspectBusy::Update);
+    }
+
+    fn submit_inspect(&mut self, kind: InspectBusy) {
+        let Some(TransferDialog::Inspect {
+            text,
+            summary,
+            machine_id,
+            busy,
+            error,
+        }) = &mut self.transfer.dialog
+        else {
+            return;
+        };
+        if busy.is_some() {
+            return;
+        }
+        let action = match kind {
+            InspectBusy::Install => PalAction::PackagesInstall {
+                package: text.clone(),
+            },
+            InspectBusy::Update => {
+                let Some(installed) = &summary.installed else {
+                    return;
+                };
+                PalAction::PackagesUpdate {
+                    pal_id: installed.pal_id.clone(),
+                    package: text.clone(),
+                }
+            }
+        };
+        *busy = Some(kind);
+        *error = None;
+        let machine = machine_id.clone();
+        self.queue_on(machine.as_deref(), action);
+    }
+
+    /// Move here press (v1 `movePal`): `pals.move` on
+    /// the computer the Pal lives on.
+    pub fn submit_move(&mut self, target_machine: &str, _target_name: &str) {
+        let Some(TransferDialog::Move {
+            pal,
+            machine_id,
+            busy,
+            error,
+        }) = &mut self.transfer.dialog
+        else {
+            return;
+        };
+        if busy.is_some() {
+            return;
+        }
+        *busy = Some(target_machine.to_owned());
+        *error = None;
+        let action = PalAction::Move {
+            pal_id: pal.id.clone(),
+            machine_id: target_machine.to_owned(),
+            expected_version: pal.version,
+        };
+        let machine = machine_id.clone();
+        self.queue_on(machine.as_deref(), action);
+    }
+
+    /// A `.kokopal` file was picked (v1
+    /// `inspectPalPackageFile`): cap-check + read it,
+    /// then `pals.packages.inspect` on the target
+    /// computer; the sheet opens on the answer.
+    pub fn inspect_package_file(
+        &mut self,
+        path: &std::path::Path,
+        machine_id: Option<String>,
+    ) -> Option<Effect> {
+        match crate::pals_transfer::read_package_file(path) {
+            Ok(text) => {
+                self.transfer.inspecting = Some((text.clone(), machine_id.clone()));
+                self.queue_on(
+                    machine_id.as_deref(),
+                    PalAction::PackagesInspect { package: text },
+                );
+                None
+            }
+            Err(reason) => Some(Effect::Notice(reason)),
+        }
     }
 
     /// `pals.changed`: re-read the list; the groups
@@ -862,6 +1312,8 @@ impl PalsUi {
                     return refusal("Not connected to kokod \u{2014} a Pal was not created.");
                 }
                 *self.create = CreateForm::default();
+                // Creates on the selected computer (v1).
+                self.create_machine = self.choice().machine_id;
                 self.create_open = true;
                 None
             }
@@ -873,7 +1325,27 @@ impl PalsUi {
                 }
             }
             Intent::SetUpPals => refusal("Setting up Pals isn't in this build yet."),
-            Intent::ImportPal => refusal("Importing a Pal isn't in this build yet."),
+            Intent::ImportPal => {
+                if live == Link::Offline {
+                    return refusal("Not connected to kokod \u{2014} a Pal was not imported.");
+                }
+                // Installs on the selected computer (v1
+                // `useImportPal(choice.machineId)`).
+                Some(Effect::ImportPal {
+                    machine_id: self.choice().machine_id,
+                })
+            }
+            Intent::OpenRemotePal { machine_id, pal_id } => {
+                if live == Link::Offline {
+                    return refusal("Not connected to kokod — this Pal was not opened.");
+                }
+                if self.opening_remote.is_some() {
+                    return None;
+                }
+                self.opening_remote = Some((machine_id.clone(), pal_id.clone()));
+                self.queue_remote(&machine_id, PalAction::Open { pal_id });
+                None
+            }
             Intent::NewGroup => {
                 // v1 opens the dialog regardless; only the
                 // create call needs the daemon.
@@ -899,7 +1371,384 @@ impl PalsUi {
     /// rows. `pals.open` hands its thread to the
     /// owner; a refusal names the daemon's line and
     /// rolls the card selection back.
+    /// Settle one transfer call (export/inspect/
+    /// install/update/move) on the computer it ran on
+    /// (`None` = this one), v1 `transfer/store.ts`.
+    /// Failures keep their dialog open with the line;
+    /// inspect's failure is a toast (no sheet yet).
+    fn apply_transfer(
+        &mut self,
+        machine_id: Option<&str>,
+        action: &PalAction,
+        result: Result<Value, String>,
+    ) -> Option<Effect> {
+        use crate::pals_transfer::{gap_summary, move_summary, update_summary};
+        let dialog_error = |ui: &mut Self, reason: String| {
+            match &mut ui.transfer.dialog {
+                Some(TransferDialog::Export { busy, error, .. }) => {
+                    *busy = false;
+                    *error = Some(reason);
+                }
+                Some(TransferDialog::Inspect { busy, error, .. }) => {
+                    *busy = None;
+                    *error = Some(reason);
+                }
+                Some(TransferDialog::Move { busy, error, .. }) => {
+                    *busy = None;
+                    *error = Some(reason);
+                }
+                None => return Some(Effect::Notice(reason)),
+            }
+            None
+        };
+        match (action, result) {
+            (PalAction::PackagesInspect { .. }, Ok(value)) => {
+                let (text, target) = self.transfer.inspecting.take()?;
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::PackageSummary(summary)) => {
+                        self.transfer.dialog = Some(TransferDialog::Inspect {
+                            text,
+                            summary,
+                            machine_id: target,
+                            busy: None,
+                            error: None,
+                        });
+                        None
+                    }
+                    _ => Some(Effect::Notice(
+                        "The daemon could not read that package.".to_owned(),
+                    )),
+                }
+            }
+            (PalAction::PackagesInspect { .. }, Err(reason)) => {
+                self.transfer.inspecting = None;
+                Some(Effect::Notice(format!(
+                    "Could not read the Pal package: {reason}"
+                )))
+            }
+            (PalAction::PackagesExport { .. }, Ok(value)) => {
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::PackageExport(exported)) => {
+                        // Save panel next poll; dialog stays
+                        // busy until it answers (v1).
+                        let pal_name = match &self.transfer.dialog {
+                            Some(TransferDialog::Export { pal, .. }) => {
+                                pal.display_name().to_owned()
+                            }
+                            _ => exported.summary.name.clone(),
+                        };
+                        self.transfer.pending_save = Some(PendingSave {
+                            file_name: exported.file_name,
+                            package: exported.package,
+                            pal_name,
+                            gap_line: gap_summary(&exported.gaps),
+                        });
+                        None
+                    }
+                    _ => dialog_error(self, "The daemon did not export the Pal.".to_owned()),
+                }
+            }
+            (PalAction::PackagesInstall { .. }, Ok(value)) => {
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::PackageInstall(installed)) => {
+                        self.transfer.dialog = None;
+                        let name = installed.pal.profile.name.clone();
+                        let pal_id = installed.pal.id.clone();
+                        let added = installed.routines_added;
+                        let mut lines = Vec::new();
+                        if let Some(welcome) = &installed.welcome
+                            && !welcome.is_empty()
+                        {
+                            lines.push(welcome.clone());
+                        }
+                        if added > 0 {
+                            lines.push(format!(
+                                "{} off until you turn {} on.",
+                                if added == 1 {
+                                    "Its routine is".to_owned()
+                                } else {
+                                    format!("Its {added} routines are")
+                                },
+                                if added == 1 { "it" } else { "them" }
+                            ));
+                        }
+                        if let Some(gaps) = gap_summary(&installed.gaps) {
+                            lines.push(gaps);
+                        }
+                        // Open it where it installed (v1
+                        // `openPalOn`); the notice rides
+                        // after via the open settle's own
+                        // surface, so name it now.
+                        match machine_id {
+                            None => {
+                                self.put(fold_pal(&installed.pal));
+                                self.fold_detail(installed.pal);
+                                self.queue(PalAction::Open { pal_id });
+                            }
+                            Some(machine) => {
+                                self.queue_remote(machine, PalAction::Open { pal_id });
+                                self.queue_remote(machine, PalAction::List);
+                            }
+                        }
+                        let mut words = format!("Installed {name}");
+                        if !lines.is_empty() {
+                            words = format!("{words}. {}", lines.join(" "));
+                        }
+                        Some(Effect::Notice(words))
+                    }
+                    _ => dialog_error(self, "The daemon did not install the package.".to_owned()),
+                }
+            }
+            (PalAction::PackagesUpdate { .. }, Ok(value)) => match action.parse_outcome(&value) {
+                Ok(PalOutcome::PackageUpdate(updated)) => {
+                    self.transfer.dialog = None;
+                    let name = updated.pal.profile.name.clone();
+                    if machine_id.is_none() {
+                        self.put(fold_pal(&updated.pal));
+                        self.fold_detail(updated.pal);
+                    } else if let Some(machine) = machine_id {
+                        self.queue_remote(machine, PalAction::List);
+                    }
+                    let description = [
+                        update_summary(&updated.updated, &updated.kept, updated.routines_added),
+                        gap_summary(&updated.gaps),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                    let mut words = format!("Updated {name} to {}", updated.package_version);
+                    if !description.is_empty() {
+                        words = format!("{words}. {description}");
+                    }
+                    Some(Effect::Notice(words))
+                }
+                _ => dialog_error(self, "The daemon did not update the Pal.".to_owned()),
+            },
+            (PalAction::Move { .. }, Ok(value)) => {
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::Move(moved)) => {
+                        let name = match &self.transfer.dialog {
+                            Some(TransferDialog::Move { pal, .. }) => pal.display_name().to_owned(),
+                            _ => "This Pal".to_owned(),
+                        };
+                        self.transfer.dialog = None;
+                        let (title, description) = move_summary(&name, &moved);
+                        // Show it there (v1 `selectComputer`
+                        // + open its thread).
+                        let here = Some(moved.machine_id.as_str())
+                            == self.local_machine_id.as_deref()
+                            || moved.machine_id.is_empty();
+                        self.selected_computer = (!here).then(|| moved.machine_id.clone());
+                        self.queue(PalAction::List);
+                        if !here {
+                            self.queue_remote(&moved.machine_id, PalAction::List);
+                        }
+                        let mut words = title;
+                        if let Some(description) = description {
+                            words = format!("{words}. {description}");
+                        }
+                        match moved.thread_id {
+                            Some(thread_id) if here => {
+                                // Notice first would be lost
+                                // under the open; carry it in
+                                // the open by queueing the
+                                // notice as the effect and
+                                // opening via pals.open.
+                                self.queue(PalAction::Open {
+                                    pal_id: moved.pal_id,
+                                });
+                                let _ = thread_id;
+                                Some(Effect::Notice(words))
+                            }
+                            Some(thread_id) => Some(Effect::OpenRemoteThread {
+                                machine_id: moved.machine_id,
+                                pal_id: moved.pal_id,
+                                thread_id,
+                            }),
+                            None => Some(Effect::Notice(words)),
+                        }
+                    }
+                    _ => dialog_error(self, "The daemon did not move the Pal.".to_owned()),
+                }
+            }
+            (_, Err(reason)) => dialog_error(self, reason),
+            _ => None,
+        }
+    }
+
+    /// Settle one call that ran on another computer
+    /// (relay): its list folds into the remote rows, a
+    /// refusal/unsupported list publishes nothing (v1),
+    /// transfer/create/open settle like local ones.
+    pub fn apply_remote(
+        &mut self,
+        machine_id: &str,
+        action: &PalAction,
+        result: Result<Value, String>,
+    ) -> Option<Effect> {
+        match action {
+            PalAction::PackagesInspect { .. }
+            | PalAction::PackagesExport { .. }
+            | PalAction::PackagesInstall { .. }
+            | PalAction::PackagesUpdate { .. }
+            | PalAction::Move { .. } => {
+                return self.apply_transfer(Some(machine_id), action, result);
+            }
+            _ => {}
+        }
+        match (action, result) {
+            (PalAction::List, Ok(value)) => {
+                if let Ok(PalOutcome::List(list)) = action.parse_outcome(&value) {
+                    let folded: Vec<Pal> = list
+                        .pals
+                        .iter()
+                        .filter(|pal| pal.status != PalStatus::Deleting)
+                        .map(fold_pal)
+                        .collect();
+                    match self
+                        .remotes
+                        .iter_mut()
+                        .find(|remote| remote.machine_id == machine_id)
+                    {
+                        Some(remote) => remote.pals = Some(folded),
+                        None => self.remotes.push(ComputerPals {
+                            machine_id: machine_id.to_owned(),
+                            name: machine_id.to_owned(),
+                            pals: Some(folded),
+                        }),
+                    }
+                    match self
+                        .remote_details
+                        .iter_mut()
+                        .find(|(machine, _)| machine == machine_id)
+                    {
+                        Some((_, pals)) => *pals = list.pals,
+                        None => self.remote_details.push((machine_id.to_owned(), list.pals)),
+                    }
+                }
+                None
+            }
+            (PalAction::List, Err(_)) => {
+                // A daemon without Pals (or unreachable)
+                // publishes none (v1).
+                if let Some(remote) = self
+                    .remotes
+                    .iter_mut()
+                    .find(|remote| remote.machine_id == machine_id)
+                {
+                    remote.pals = None;
+                }
+                None
+            }
+            (PalAction::Open { .. }, Ok(value)) => {
+                self.opening_remote = None;
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::Open(opened)) => Some(Effect::OpenRemoteThread {
+                        machine_id: machine_id.to_owned(),
+                        pal_id: opened.pal.id,
+                        thread_id: opened.thread_id,
+                    }),
+                    _ => Some(Effect::Notice(
+                        "The daemon did not open the Pal.".to_owned(),
+                    )),
+                }
+            }
+            (PalAction::Open { .. }, Err(reason)) => {
+                self.opening_remote = None;
+                Some(Effect::Notice(reason))
+            }
+            (PalAction::Create(_), Ok(value)) => match action.parse_outcome(&value) {
+                Ok(PalOutcome::Pal(pal)) => {
+                    if let Some(image) = self.create.image.take() {
+                        self.create.pending_open = Some(pal.id.clone());
+                        self.queue_remote(
+                            machine_id,
+                            PalAction::AvatarSet {
+                                pal_id: pal.id.clone(),
+                                expected_version: pal.version,
+                                mime: image.mime,
+                                data_base64: image.data_base64,
+                            },
+                        );
+                    } else {
+                        self.create.busy = false;
+                        self.create_open = false;
+                        self.queue_remote(machine_id, PalAction::List);
+                        self.queue_remote(machine_id, PalAction::Open { pal_id: pal.id });
+                    }
+                    None
+                }
+                _ => {
+                    self.create.busy = false;
+                    self.create.error = "The daemon did not create the Pal.".to_owned();
+                    None
+                }
+            },
+            (PalAction::Create(_), Err(reason)) => {
+                self.create.busy = false;
+                self.create.error = reason;
+                None
+            }
+            (PalAction::AvatarSet { pal_id, .. }, result) => {
+                if self.create.pending_open.as_deref() == Some(pal_id.as_str()) {
+                    self.create.pending_open = None;
+                    self.create.busy = false;
+                    self.create_open = false;
+                    self.queue_remote(machine_id, PalAction::List);
+                    self.queue_remote(
+                        machine_id,
+                        PalAction::Open {
+                            pal_id: pal_id.clone(),
+                        },
+                    );
+                    match result {
+                        Ok(_) => None,
+                        Err(reason) => Some(Effect::Notice(format!(
+                            "Couldn't set the Pal's picture: {reason}"
+                        ))),
+                    }
+                } else {
+                    match result {
+                        Ok(_) => None,
+                        Err(reason) => Some(Effect::Notice(reason)),
+                    }
+                }
+            }
+            (PalAction::DraftsCreate { .. }, Ok(value)) => {
+                self.create.describe_busy = false;
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::Draft(draft)) => {
+                        self.create.draft_preview = Some(*draft);
+                        None
+                    }
+                    _ => {
+                        self.create.describe_error = "Koko did not write a draft.".to_owned();
+                        None
+                    }
+                }
+            }
+            (PalAction::DraftsCreate { .. }, Err(reason)) => {
+                self.create.describe_busy = false;
+                self.create.describe_error = reason;
+                None
+            }
+            (other, Err(reason)) if other.is_mutation() => Some(Effect::Notice(reason)),
+            _ => None,
+        }
+    }
+
     pub fn apply(&mut self, action: &PalAction, result: Result<Value, String>) -> Option<Effect> {
+        if matches!(
+            action,
+            PalAction::PackagesInspect { .. }
+                | PalAction::PackagesExport { .. }
+                | PalAction::PackagesInstall { .. }
+                | PalAction::PackagesUpdate { .. }
+                | PalAction::Move { .. }
+        ) {
+            return self.apply_transfer(None, action, result);
+        }
         // A fresh Pal (update/lifecycle/get/open) folds
         // into the detail + its card before settling.
         if let Ok(value) = &result
@@ -1519,6 +2368,56 @@ impl PalsUi {
         ui.desk_pulse_on = true;
         ui
     }
+
+    /// Seeded multi-computer scene: Studio publishes
+    /// two Pals (one waiting), selected in the filter.
+    pub fn seeded_remote() -> Self {
+        let mut ui = Self::seeded();
+        ui.local_machine_id = Some("m-local".into());
+        ui.local_computer_name = "This Mac".into();
+        let mut nova = ui.pals[1].clone();
+        nova.id = "nova".into();
+        nova.name = "Nova".into();
+        nova.pinned = true;
+        nova.has_attention = true;
+        nova.attention_blocked = true;
+        nova.mark = Mark::Waiting;
+        let mut iris = ui.pals[5].clone();
+        iris.id = "iris".into();
+        iris.name = "Iris".into();
+        iris.pinned = false;
+        iris.hidden = false;
+        ui.remotes = vec![ComputerPals {
+            machine_id: "m-studio".into(),
+            name: "Studio".into(),
+            pals: Some(vec![nova, iris]),
+        }];
+        ui.machine_facts = vec![
+            MachineFacts {
+                machine_id: "m-local".into(),
+                name: "This Mac".into(),
+                offline: false,
+                member: true,
+                features: Some(vec![crate::pals_rpc::PALS_TRANSFER_V1.into()]),
+            },
+            MachineFacts {
+                machine_id: "m-studio".into(),
+                name: "Studio".into(),
+                offline: false,
+                member: true,
+                features: Some(vec![crate::pals_rpc::PALS_TRANSFER_V1.into()]),
+            },
+            MachineFacts {
+                machine_id: "m-laptop".into(),
+                name: "Laptop".into(),
+                offline: true,
+                member: true,
+                features: None,
+            },
+        ];
+        ui.selected_computer = Some("m-studio".into());
+        ui
+    }
 }
 
 /// Seeded Riri detail (settings drawer scene + card
@@ -1976,6 +2875,291 @@ fn group_row(ui: &PalsUi, group: &Group, t: Tokens) -> El {
 
 /// Section options menu (v1 `pals-options`, 200 wide):
 /// New Pal / Set up Pals… / Import Pal… / Show hidden.
+/// Waiting dot (v1 `PalMarkGlyph` waiting) for the
+/// computer filter + remote rows.
+fn waiting_dot(t: Tokens) -> El {
+    el().size(7.0, 7.0)
+        .radius(3.5)
+        .fill(ring_color(t, Mark::Waiting))
+}
+
+/// The computer whose Pals the list shows, as a small
+/// menu beside the section title (v1 `ComputerFilter`).
+fn computer_filter(ui: &PalsUi, choices: &[ComputerChoice], t: Tokens) -> El {
+    let choice = crate::pals_transfer::selected_choice(choices, ui.selected_computer.as_deref());
+    let waiting_elsewhere = choices
+        .iter()
+        .any(|other| other.waiting && other.machine_id != choice.machine_id);
+    let mut trigger = row()
+        .key("pals-computer-filter-button")
+        .role("button")
+        .label(format!(
+            "Pals on {}{}",
+            choice.name,
+            if waiting_elsewhere {
+                ", a Pal on another computer waits for you"
+            } else {
+                ""
+            }
+        ))
+        .h(22.0)
+        .items_center()
+        .gap(4.0)
+        .pl(6.0)
+        .pr(4.0)
+        .radius(6.0)
+        .max_w(140.0)
+        .hover(t.wash(0.037))
+        .on_press(|s: &mut State| {
+            s.pals_ui.computer_menu_open = !s.pals_ui.computer_menu_open;
+        })
+        .child(label(&choice.name, 12.0, 400.0, t.dim(0.7)).truncate());
+    if waiting_elsewhere {
+        trigger = trigger.child(waiting_dot(t));
+    }
+    let mut out = col().child(trigger);
+    if ui.computer_menu_open {
+        let mut menu = col()
+            .key("pals-computer-filter")
+            .w(200.0)
+            .padding(4.0)
+            .radius(10.0)
+            .fill(t.popover)
+            .border(1.0, t.wash(0.08))
+            .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+            .child(
+                label("Show Pals on", 11.0, 600.0, t.dim(0.55))
+                    .key("pals-computer-filter-label")
+                    .px(8.0)
+                    .py(4.0),
+            );
+        for option in choices {
+            let machine_id = option.machine_id.clone();
+            let checked = option.machine_id == choice.machine_id;
+            let detail = if option.waiting {
+                "Waiting for you".to_owned()
+            } else {
+                option.count.to_string()
+            };
+            menu = menu.child(
+                row()
+                    .key(format!(
+                        "pals-computer-{}",
+                        option.machine_id.as_deref().unwrap_or("local")
+                    ))
+                    .role("button")
+                    .label(option.name.clone())
+                    .h(28.0)
+                    .items_center()
+                    .gap(6.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .hover(t.wash(0.037))
+                    .on_press(move |s: &mut State| {
+                        s.pals_ui.selected_computer = machine_id.clone();
+                        s.pals_ui.computer_menu_open = false;
+                        s.pals_ui.remote_menu = None;
+                    })
+                    .child(
+                        label(if checked { "\u{2713}" } else { "" }, 12.0, 400.0, t.text).w(14.0),
+                    )
+                    .child(
+                        label(&option.name, 13.0, 400.0, t.text)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(label(&detail, 12.0, 400.0, t.dim(0.55))),
+            );
+        }
+        out = out.child(menu.absolute(0.0, 24.0));
+    }
+    out
+}
+
+/// Why a computer's list is empty, painted (v1
+/// `PalsEmptyLine`).
+fn pals_empty_line(pals: &[Pal], computer: &str, t: Tokens) -> Option<El> {
+    let state = crate::pals_transfer::pals_empty_state(pals)?;
+    let built_in = pals
+        .iter()
+        .find(|pal| pal.built_in)
+        .map(|pal| pal.name.as_str());
+    Some(
+        row()
+            .key("pals-empty")
+            .h(28.0)
+            .items_center()
+            .pl(ROW_INDENT + INSET + 20.0)
+            .child(
+                label(
+                    &crate::pals_transfer::empty_state_line(state, computer, built_in),
+                    14.0,
+                    400.0,
+                    t.dim(0.48),
+                )
+                .truncate(),
+            ),
+    )
+}
+
+/// Another computer's Pals in local order: pinned by
+/// creation, then by last activity, hidden excluded
+/// (v1 `palSections` tiles + rows).
+fn remote_ordered(pals: &[Pal]) -> Vec<&Pal> {
+    let mut pinned: Vec<&Pal> = pals.iter().filter(|p| p.pinned && !p.hidden).collect();
+    pinned.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut rest: Vec<&Pal> = pals.iter().filter(|p| !p.pinned && !p.hidden).collect();
+    rest.sort_by(|a, b| {
+        b.last_activity_at
+            .cmp(&a.last_activity_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    pinned.extend(rest);
+    pinned
+}
+
+/// One remote Pal row (v1 `RemotePalRow`): avatar,
+/// name, waiting mark or last-activity age, overflow
+/// menu (Open / Export… / Move to computer…).
+fn remote_pal_row(ui: &PalsUi, machine_id: &str, pal: &Pal, t: Tokens) -> El {
+    let name = pal.display_name().to_owned();
+    let ago = crate::pals_transfer::activity_ago(&pal.last_activity_at, crate::daemon::now_unix());
+    let open_machine = machine_id.to_owned();
+    let open_id = pal.id.clone();
+    let menu_machine = machine_id.to_owned();
+    let menu_id = pal.id.clone();
+    let menu_open = ui
+        .remote_menu
+        .as_ref()
+        .is_some_and(|(machine, id)| machine == machine_id && id == &pal.id);
+    let mut row_el = row()
+        .key(format!("remote-pal-row-{}", pal.id))
+        .role("button")
+        .label(name.clone())
+        .h(28.0)
+        .items_center()
+        .gap(ICON_GAP + 2.0)
+        .pl(ROW_INDENT - 1.0)
+        .pr(6.0)
+        .radius(8.0)
+        .hover(t.wash(0.037))
+        .press_fill(t.wash(0.06))
+        .on_press(move |s: &mut State| {
+            s.pals_ui.remote_menu = None;
+            s.pals_ui.intent = Some(Intent::OpenRemotePal {
+                machine_id: open_machine.clone(),
+                pal_id: open_id.clone(),
+            });
+        })
+        .child(avatar(pal, 18.0, None, t))
+        .child(label(&name, 14.0, 400.0, t.dim(0.95)).grow(1.0).truncate());
+    if pal.has_attention {
+        row_el = row_el.child(waiting_dot(t));
+    } else if !ago.is_empty() {
+        row_el = row_el.child(label(&ago, 11.0, 400.0, t.dim(0.5)));
+    }
+    row_el = row_el.child(
+        icon_btn(
+            &format!("remote-pal-row-more-{}", pal.id),
+            &DOTS,
+            &format!("{name} actions"),
+            t,
+        )
+        .on_press(move |s: &mut State| {
+            let entry = (menu_machine.clone(), menu_id.clone());
+            s.pals_ui.remote_menu = if s.pals_ui.remote_menu.as_ref() == Some(&entry) {
+                None
+            } else {
+                Some(entry)
+            };
+        }),
+    );
+    let mut out = col().px(INSET).pt(2.0).child(row_el);
+    if menu_open {
+        let networked = ui.machine_facts.iter().filter(|fact| fact.member).count() > 1;
+        let export_machine = machine_id.to_owned();
+        let export_id = pal.id.clone();
+        let move_machine = machine_id.to_owned();
+        let move_id = pal.id.clone();
+        let open_machine2 = machine_id.to_owned();
+        let open_id2 = pal.id.clone();
+        let item = |key: &str, text: &str, act: Box<dyn Fn(&mut State)>| {
+            row()
+                .key(key.to_owned())
+                .role("button")
+                .label(text.to_owned())
+                .h(28.0)
+                .items_center()
+                .px(8.0)
+                .radius(6.0)
+                .hover(t.wash(0.037))
+                .on_press(move |s: &mut State| act(s))
+                .child(label(text, 13.0, 400.0, t.text))
+        };
+        let mut menu = col()
+            .key("remote-pal-menu")
+            .w(200.0)
+            .padding(4.0)
+            .radius(10.0)
+            .fill(t.popover)
+            .border(1.0, t.wash(0.08))
+            .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+            .child(item(
+                "remote-pal-open",
+                "Open",
+                Box::new(move |s: &mut State| {
+                    s.pals_ui.remote_menu = None;
+                    s.pals_ui.intent = Some(Intent::OpenRemotePal {
+                        machine_id: open_machine2.clone(),
+                        pal_id: open_id2.clone(),
+                    });
+                }),
+            ))
+            .child(item(
+                "pal-menu-export",
+                "Export\u{2026}",
+                Box::new(move |s: &mut State| {
+                    s.pals_ui.remote_menu = None;
+                    s.pals_ui
+                        .ask_export(&export_id, Some(export_machine.clone()));
+                }),
+            ));
+        if networked && !pal.built_in {
+            menu = menu.child(item(
+                "pal-menu-move",
+                "Move to computer\u{2026}",
+                Box::new(move |s: &mut State| {
+                    s.pals_ui.remote_menu = None;
+                    s.pals_ui.ask_move(&move_id, Some(move_machine.clone()));
+                }),
+            ));
+        }
+        out = out.child(menu.absolute(256.0 - INSET - 200.0, 30.0));
+    }
+    out
+}
+
+/// Another computer's list + its empty line (v1
+/// `RemotePalsList`).
+fn remote_pals_list(ui: &PalsUi, remote: &ComputerPals, t: Tokens) -> El {
+    let pals: &[Pal] = remote.pals.as_deref().unwrap_or(&[]);
+    let rows = remote_ordered(pals);
+    let mut out = col().key("remote-pals-list");
+    for pal in &rows {
+        out = out.child(remote_pal_row(ui, &remote.machine_id, pal, t));
+    }
+    if (rows.is_empty() || rows.iter().all(|pal| pal.built_in))
+        && let Some(line) = pals_empty_line(pals, &remote.name, t)
+    {
+        out = out.child(line);
+    }
+    out
+}
+
 fn options_menu(ui: &PalsUi, t: Tokens) -> El {
     let hidden = ui.hidden_count();
     let item = |key: &str, text: String, disabled: bool, act: fn(&mut State)| {
@@ -2011,10 +3195,15 @@ fn options_menu(ui: &PalsUi, t: Tokens) -> El {
         .fill(t.popover)
         .border(1.0, t.wash(0.08))
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
-        .child(item("pals-opt-new", "New Pal".into(), false, |s| {
-            s.pals_ui.options_open = false;
-            s.pals_ui.intent = Some(Intent::NewPal);
-        }))
+        .child(item(
+            "pals-opt-new",
+            crate::pals_transfer::new_pal_label(&ui.choice()),
+            false,
+            |s| {
+                s.pals_ui.options_open = false;
+                s.pals_ui.intent = Some(Intent::NewPal);
+            },
+        ))
         .child(item(
             "pals-opt-onboarding",
             "Set up Pals\u{2026}".into(),
@@ -2054,13 +3243,34 @@ pub fn section_height(ui: &PalsUi) -> f32 {
     if ui.supported != Some(true) {
         return 0.0;
     }
+    let mut height = 6.0 + 28.0 + 2.0;
+    // Another computer selected: its rows + empty line
+    // replace the grid/groups (v1 section shape).
+    if let Some(machine_id) = &ui.choice().machine_id {
+        if let Some(remote) = ui
+            .remotes
+            .iter()
+            .find(|remote| &remote.machine_id == machine_id)
+        {
+            let pals: &[Pal] = remote.pals.as_deref().unwrap_or(&[]);
+            let rows = remote_ordered(pals);
+            for _ in &rows {
+                height += 30.0;
+            }
+            if (rows.is_empty() || rows.iter().all(|pal| pal.built_in))
+                && crate::pals_transfer::pals_empty_state(pals).is_some()
+            {
+                height += 28.0;
+            }
+        }
+        return height;
+    }
     let cards = ui.ordered();
     let shown = if ui.expanded {
         cards.len()
     } else {
         cards.len().min(CARD_LIMIT)
     };
-    let mut height = 6.0 + 28.0 + 2.0;
     if shown > 0 {
         height += 2.0 + 4.0;
         for row in 0..shown.div_ceil(COLS) {
@@ -2072,6 +3282,21 @@ pub fn section_height(ui: &PalsUi) -> f32 {
     }
     if ui.pals.is_empty() {
         height += 28.0;
+    } else if crate::pals_transfer::show_computer_filter(&ui.choices())
+        && crate::pals_transfer::pals_empty_state(&ui.pals).is_some()
+    {
+        // Built-in only, with the filter up (v1).
+        height += 28.0;
+        if ui.groups_supported == Some(true) {
+            height += 4.0 + 24.0;
+            if ui.groups.is_empty() {
+                height += 26.0;
+            } else {
+                for _ in &ui.groups {
+                    height += 30.0;
+                }
+            }
+        }
     } else if ui.groups_supported == Some(true) {
         height += 4.0 + 24.0;
         if ui.groups.is_empty() {
@@ -2406,18 +3631,31 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
         cards.len().min(CARD_LIMIT)
     };
     let more = cards.len() - shown;
+    let choices = ui.choices();
+    let choice =
+        crate::pals_transfer::selected_choice(&choices, ui.selected_computer.as_deref()).clone();
+    let remote = choice.machine_id.as_ref().and_then(|machine_id| {
+        ui.remotes
+            .iter()
+            .find(|remote| &remote.machine_id == machine_id)
+    });
+    let new_label = crate::pals_transfer::new_pal_label(&choice);
 
-    let header = row()
+    let mut header = row()
         .key("pals-header")
         .h(28.0)
         .items_center()
         .gap(ICON_GAP)
         .pl(ROW_INDENT + INSET)
         .pr(6.0 + INSET)
-        .child(label("Pals", 14.0, 400.0, t.dim(0.58)))
+        .child(label("Pals", 14.0, 400.0, t.dim(0.58)));
+    if crate::pals_transfer::show_computer_filter(&choices) {
+        header = header.child(computer_filter(ui, &choices, t));
+    }
+    let header = header
         .child(el().grow(1.0))
         .child(
-            icon_btn("pals-new", &PLUS, "New Pal", t).on_press(|s: &mut State| {
+            icon_btn("pals-new", &PLUS, &new_label, t).on_press(|s: &mut State| {
                 s.pals_ui.intent = Some(Intent::NewPal);
             }),
         )
@@ -2429,7 +3667,11 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
 
     let mut out = col().key("pals-section").pt(6.0).pb(2.0).child(header);
 
-    if shown > 0 {
+    if let Some(remote) = remote {
+        out = out.child(remote_pals_list(ui, remote, t));
+    }
+
+    if remote.is_none() && shown > 0 {
         let mut grid = col()
             .key("pals-grid")
             .gap(6.0)
@@ -2449,7 +3691,7 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
         out = out.child(grid);
     }
 
-    if more > 0 || ui.expanded {
+    if remote.is_none() && (more > 0 || ui.expanded) {
         let text = if ui.expanded {
             "Show fewer".to_owned()
         } else {
@@ -2478,15 +3720,29 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
         );
     }
 
-    if ui.pals.is_empty() {
-        out = out.child(
-            row()
-                .h(28.0)
-                .items_center()
-                .pl(ROW_INDENT + INSET + 20.0)
-                .child(label("No Pals yet", 14.0, 400.0, t.dim(0.48))),
-        );
-    } else if ui.groups_supported == Some(true) {
+    if remote.is_none() && ui.pals.is_empty() {
+        // With the filter up the empty line names the
+        // computer (v1 `PalsEmptyLine`); alone it is
+        // the plain "No Pals yet".
+        if crate::pals_transfer::show_computer_filter(&choices) {
+            if let Some(line) = pals_empty_line(&ui.pals, ui.local_name(), t) {
+                out = out.child(line);
+            }
+        } else {
+            out = out.child(
+                row()
+                    .h(28.0)
+                    .items_center()
+                    .pl(ROW_INDENT + INSET + 20.0)
+                    .child(label("No Pals yet", 14.0, 400.0, t.dim(0.48))),
+            );
+        }
+    } else if remote.is_none() && ui.groups_supported == Some(true) {
+        if crate::pals_transfer::show_computer_filter(&choices)
+            && let Some(line) = pals_empty_line(&ui.pals, ui.local_name(), t)
+        {
+            out = out.child(line);
+        }
         // Groups area (v1 `PalGroupsArea`): only under a
         // non-empty Pals list, nothing while unsupported.
         let mut groups = col().key("pal-groups").pt(4.0).child(
@@ -3023,8 +4279,9 @@ pub fn empty_hero(ui: &PalsUi, pal: &Pal, mark: Mark, status: Option<String>, t:
 
 /// Title-bar Pal actions menu (v1 `PalTitleActions`):
 /// find, technical steps, pause/resume, restart, pin,
-/// settings, delete. Transfer items land with the
-/// multi-computer lane.
+/// export/move (v1 `PalTransferItems`: move only while
+/// networked and never for the built-in Pal),
+/// settings, delete.
 pub fn actions_menu(ui: &PalsUi, pal: &Pal, thread_id: &str, t: Tokens) -> El {
     let paused = pal.status == PalStatus::Paused;
     let item = |key: &str, text: &str, danger: bool, act: Box<dyn Fn(&mut State)>| {
@@ -3052,7 +4309,11 @@ pub fn actions_menu(ui: &PalsUi, pal: &Pal, thread_id: &str, t: Tokens) -> El {
     let pinned = pal.pinned;
     let settings_id = pal.id.clone();
     let delete_id = pal.id.clone();
-    col()
+    let export_id = pal.id.clone();
+    let move_id = pal.id.clone();
+    let networked = ui.machine_facts.iter().filter(|fact| fact.member).count() > 1;
+    let can_move = networked && !pal.built_in;
+    let mut menu = col()
         .key("pal-actions-menu")
         .w(216.0)
         .padding(4.0)
@@ -3125,25 +4386,45 @@ pub fn actions_menu(ui: &PalsUi, pal: &Pal, thread_id: &str, t: Tokens) -> El {
             }),
         ))
         .child(item(
-            "pal-action-settings",
-            "Pal settings\u{2026}",
+            "pal-menu-export",
+            "Export\u{2026}",
             false,
             Box::new(move |s: &mut State| {
                 s.pals_ui.actions_open = false;
-                s.pals_ui.intent = Some(Intent::OpenSettings(settings_id.clone()));
+                s.pals_ui.ask_export(&export_id, None);
             }),
-        ))
-        .child(el().h(1.0).mx(4.0).my(4.0).fill(t.wash(0.08)))
-        .child(item(
-            "pal-action-delete",
-            "Delete\u{2026}",
-            true,
+        ));
+    if can_move {
+        menu = menu.child(item(
+            "pal-menu-move",
+            "Move to computer\u{2026}",
+            false,
             Box::new(move |s: &mut State| {
                 s.pals_ui.actions_open = false;
-                s.pals_ui.intent = Some(Intent::DeletePal(delete_id.clone()));
+                s.pals_ui.ask_move(&move_id, None);
             }),
-        ))
-        .absolute(1040.0, 40.0)
+        ));
+    }
+    menu.child(item(
+        "pal-action-settings",
+        "Pal settings\u{2026}",
+        false,
+        Box::new(move |s: &mut State| {
+            s.pals_ui.actions_open = false;
+            s.pals_ui.intent = Some(Intent::OpenSettings(settings_id.clone()));
+        }),
+    ))
+    .child(el().h(1.0).mx(4.0).my(4.0).fill(t.wash(0.08)))
+    .child(item(
+        "pal-action-delete",
+        "Delete\u{2026}",
+        true,
+        Box::new(move |s: &mut State| {
+            s.pals_ui.actions_open = false;
+            s.pals_ui.intent = Some(Intent::DeletePal(delete_id.clone()));
+        }),
+    ))
+    .absolute(1040.0, 40.0)
 }
 
 /// v1 desk pill summary, verbatim.
@@ -3433,13 +4714,23 @@ mod tests {
         let effect = ui.apply(&action, Err("Pal is paused".into()));
         assert_eq!(effect, Some(Effect::Notice("Pal is paused".into())));
         assert_eq!(ui.selected_pal, None);
-        for intent in [Intent::SetUpPals, Intent::ImportPal] {
-            ui.intent = Some(intent);
-            assert!(matches!(
-                ui.take_intent(Link::Online),
-                Some(Effect::Notice(_))
-            ));
-        }
+        ui.intent = Some(Intent::SetUpPals);
+        assert!(matches!(
+            ui.take_intent(Link::Online),
+            Some(Effect::Notice(_))
+        ));
+        // Import opens the picker for this computer;
+        // offline it refuses named.
+        ui.intent = Some(Intent::ImportPal);
+        assert_eq!(
+            ui.take_intent(Link::Online),
+            Some(Effect::ImportPal { machine_id: None })
+        );
+        ui.intent = Some(Intent::ImportPal);
+        assert!(matches!(
+            ui.take_intent(Link::Offline),
+            Some(Effect::Notice(_))
+        ));
         // Offline group press refuses and rolls back.
         ui.selected_group = Some("group-release".into());
         ui.intent = Some(Intent::OpenGroup("group-release".into()));
@@ -3998,5 +5289,183 @@ mod tests {
                 thread_id: "a".into()
             })
         );
+    }
+
+    #[test]
+    fn transfer_export_inspect_install_and_move_settle() {
+        let mut ui = PalsUi::seeded_remote();
+        ui.selected_computer = None;
+        // Export dialog queues with both choices off by
+        // default; the answer waits for the save panel.
+        ui.ask_export("riri", None);
+        ui.submit_export();
+        assert_eq!(
+            ui.outbox.last().map(PalAction::method),
+            Some("pals.packages.export")
+        );
+        assert_eq!(
+            ui.outbox.last().unwrap().params(),
+            serde_json::json!({
+                "pal_id": "riri",
+                "include_memory": false,
+                "include_user_context": false
+            })
+        );
+        let action = ui.outbox.pop().unwrap();
+        let summary = serde_json::json!({
+            "package_id": "pal-riri", "package_version": "1.0.0",
+            "format_version": 1, "name": "Riri",
+            "capabilities": {}, "file_count": 1, "content_bytes": 10
+        });
+        assert_eq!(
+            ui.apply(
+                &action,
+                Ok(serde_json::json!({
+                    "file_name": "riri.kokopal", "package": "{}",
+                    "summary": summary, "gaps": []
+                })),
+            ),
+            None
+        );
+        let save = ui.transfer.pending_save.take().unwrap();
+        assert_eq!(save.file_name, "riri.kokopal");
+        assert_eq!(save.pal_name, "Riri");
+        ui.transfer.dialog = None;
+
+        // Inspect answer opens the sheet; install queues
+        // on the target computer and opens the new Pal.
+        ui.transfer.inspecting = Some(("{}".into(), None));
+        let inspect = PalAction::PackagesInspect {
+            package: "{}".into(),
+        };
+        assert_eq!(ui.apply(&inspect, Ok(summary)), None);
+        assert!(matches!(
+            ui.transfer.dialog,
+            Some(TransferDialog::Inspect { .. })
+        ));
+        ui.submit_install();
+        assert_eq!(
+            ui.outbox.last().map(PalAction::method),
+            Some("pals.packages.install")
+        );
+        let action = ui.outbox.pop().unwrap();
+        let effect = ui.apply(
+            &action,
+            Ok(serde_json::json!({
+                "pal": pal_answer("scout2", "active"),
+                "routines_added": 1,
+                "welcome": "Hi.",
+                "gaps": []
+            })),
+        );
+        assert!(
+            matches!(effect, Some(Effect::Notice(words)) if words.contains("Installed Riri") && words.contains("routine is off"))
+        );
+        assert!(ui.transfer.dialog.is_none());
+        assert_eq!(ui.outbox.last().map(PalAction::method), Some("pals.open"));
+
+        // Move queues expected_version from the detail
+        // and selects the target computer on settle.
+        ui.outbox.clear();
+        ui.ask_move("riri", None);
+        ui.submit_move("m-studio", "Studio");
+        let action = ui.outbox.pop().unwrap();
+        assert_eq!(action.method(), "pals.move");
+        assert_eq!(
+            action.params(),
+            serde_json::json!({
+                "pal_id": "riri",
+                "machine_id": "m-studio",
+                "expected_version": 3
+            })
+        );
+        let effect = ui.apply(
+            &action,
+            Ok(serde_json::json!({
+                "machine_id": "m-studio", "machine_name": "Studio",
+                "pal_id": "riri", "thread_id": "thread-9",
+                "carried_messages": 2, "gaps": []
+            })),
+        );
+        assert_eq!(
+            effect,
+            Some(Effect::OpenRemoteThread {
+                machine_id: "m-studio".into(),
+                pal_id: "riri".into(),
+                thread_id: "thread-9".into()
+            })
+        );
+        assert_eq!(ui.selected_computer.as_deref(), Some("m-studio"));
+
+        // A refusal keeps its dialog open with the line.
+        ui.ask_export("riri", None);
+        ui.submit_export();
+        let action = ui.outbox.pop().unwrap();
+        assert_eq!(ui.apply(&action, Err("nope".into())), None);
+        assert!(matches!(
+            &ui.transfer.dialog,
+            Some(TransferDialog::Export { busy: false, error: Some(words), .. }) if words == "nope"
+        ));
+    }
+
+    #[test]
+    fn remote_feed_sync_choices_and_list_fold() {
+        let mut ui = PalsUi::seeded();
+        let machines = vec![
+            ("m-local".to_owned(), "This Mac".to_owned(), true, true),
+            ("m-studio".to_owned(), "Studio".to_owned(), true, false),
+            ("m-laptop".to_owned(), "Laptop".to_owned(), false, false),
+        ];
+        ui.sync_computers(&machines);
+        // Only the online remote is read, once.
+        assert_eq!(ui.remote_outbox.len(), 1);
+        assert_eq!(ui.remote_outbox[0].0, "m-studio");
+        ui.sync_computers(&machines);
+        assert_eq!(ui.remote_outbox.len(), 1);
+        assert_eq!(ui.local_name(), "This Mac");
+        // Unread remote publishes nothing: no filter yet.
+        assert!(!crate::pals_transfer::show_computer_filter(&ui.choices()));
+
+        let action = ui.remote_outbox.pop().unwrap().1;
+        let mut nova = pal_answer("nova", "active");
+        nova["profile"]["name"] = serde_json::json!("Nova");
+        nova["attention"] = serde_json::json!({
+            "reason": "blocked", "message": "Sign in",
+            "at": "2026-12-26T00:00:00Z"
+        });
+        assert_eq!(
+            ui.apply_remote(
+                "m-studio",
+                &action,
+                Ok(serde_json::json!({ "pals": [nova] })),
+            ),
+            None
+        );
+        let choices = ui.choices();
+        assert!(crate::pals_transfer::show_computer_filter(&choices));
+        assert_eq!(choices[1].count, 1);
+        assert!(choices[1].waiting);
+
+        // Selecting Studio targets New Pal + Import there.
+        ui.selected_computer = Some("m-studio".into());
+        ui.intent = Some(Intent::ImportPal);
+        assert_eq!(
+            ui.take_intent(Link::Online),
+            Some(Effect::ImportPal {
+                machine_id: Some("m-studio".into())
+            })
+        );
+        ui.intent = Some(Intent::NewPal);
+        assert_eq!(ui.take_intent(Link::Online), None);
+        assert_eq!(ui.create_machine.as_deref(), Some("m-studio"));
+
+        // Studio going offline drops it and the selection.
+        let machines = vec![
+            ("m-local".to_owned(), "This Mac".to_owned(), true, true),
+            ("m-studio".to_owned(), "Studio".to_owned(), false, false),
+        ];
+        ui.sync_computers(&machines);
+        assert!(ui.remotes.is_empty());
+        assert_eq!(ui.selected_computer, None);
     }
 }
