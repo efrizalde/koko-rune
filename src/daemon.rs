@@ -123,6 +123,49 @@ pub struct ProjectRow {
     pub group: bool,
 }
 
+/// Durable problem keeping a thread from being read
+/// (v1 9f61367 `ThreadProblem`, `threadProblem.ts`):
+/// startup recovery marks it, status stays Failed (or
+/// Archived). Unknown spellings read as no problem,
+/// never an error that hides the thread (v1
+/// `from_stored`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadProblem {
+    /// A stored event this build cannot decode.
+    StoredEventUnreadable,
+}
+
+impl ThreadProblem {
+    /// Parse the wire word; anything else is no problem.
+    pub fn from_wire(word: &str) -> Option<Self> {
+        match word.trim() {
+            "stored_event_unreadable" => Some(Self::StoredEventUnreadable),
+            _ => None,
+        }
+    }
+
+    /// Short status word for lists (v1
+    /// `THREAD_PROBLEM_LABEL`), replacing Failed/Archived.
+    pub fn label(self) -> &'static str {
+        "Damaged"
+    }
+
+    /// Problem-row headline (v1 `THREAD_PROBLEM_TITLE`).
+    pub fn title(self) -> &'static str {
+        "This thread cannot be read"
+    }
+
+    /// Problem-row explanation (v1 `threadProblemBody`):
+    /// an archived thread is told to delete, not archive.
+    pub fn body(self, archived: bool) -> &'static str {
+        if archived {
+            "A stored event is damaged, so Koko cannot open this conversation. Its data is untouched. Delete it, or update Koko and restart."
+        } else {
+            "A stored event is damaged, so Koko cannot open this conversation. Its data is untouched. Archive or delete it, or update Koko and restart."
+        }
+    }
+}
+
 /// One thread row from `threads.list` (sidebar subset).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadRow {
@@ -180,6 +223,9 @@ pub struct ThreadRow {
     /// Interaction mode wire word (#111, `interaction_mode`);
     /// empty when absent, which v1 reads as `default`.
     pub interaction_mode: String,
+    /// Durable damage state (wire `problem`, v1 9f61367);
+    /// absent on older daemons and healthy threads.
+    pub problem: Option<ThreadProblem>,
 }
 
 /// Initial/refresh lists, replace semantics.
@@ -1688,6 +1734,7 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .unwrap_or_default()
                         .to_owned(),
                     interaction_mode: str_field(row, "interaction_mode").to_owned(),
+                    problem: ThreadProblem::from_wire(str_field(row, "problem")),
                 })
                 .collect()
         })
@@ -5115,6 +5162,33 @@ mod tests {
             &json!({"threads": [], "head_seq": 1, "complete": false}),
         );
         assert!(!partial.complete);
+        // Thread problem (v1 9f61367): known word parses,
+        // absent/unknown reads as no problem.
+        let damaged = parse_lists(
+            &json!({}),
+            &json!({"threads": [
+                {"id": "d1", "project_id": "p1", "status": "failed",
+                 "problem": "stored_event_unreadable"},
+                {"id": "d2", "project_id": "p1", "status": "archived",
+                 "problem": "stored_event_unreadable"},
+                {"id": "d3", "project_id": "p1", "status": "idle",
+                 "problem": "from_the_future"},
+                {"id": "d4", "project_id": "p1", "status": "idle"},
+            ], "head_seq": 1}),
+        );
+        assert_eq!(
+            damaged.threads[0].problem,
+            Some(ThreadProblem::StoredEventUnreadable)
+        );
+        assert!(damaged.threads[0].failed);
+        assert!(damaged.threads[1].archived);
+        assert_eq!(damaged.threads[2].problem, None);
+        assert_eq!(damaged.threads[3].problem, None);
+        let problem = ThreadProblem::StoredEventUnreadable;
+        assert_eq!(problem.label(), "Damaged");
+        assert_eq!(problem.title(), "This thread cannot be read");
+        assert!(problem.body(false).contains("Archive or delete it"));
+        assert!(problem.body(true).contains("Delete it, or update"));
         // Malformed heads clamp/saturate, never replay blindly.
         assert_eq!(head_seq_of(&json!({"head_seq": -3})), 0);
         assert_eq!(head_seq_of(&json!({"head_seq": "41"})), 0);

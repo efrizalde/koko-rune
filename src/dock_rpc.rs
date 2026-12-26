@@ -1379,6 +1379,101 @@ pub fn parse_diff(result: &Value) -> (Vec<ChangeRow>, Option<String>) {
     (files, opt_str(result, "base"))
 }
 
+/// One git stash entry (v1 9f61367 `GitStash`, newest
+/// first in `git.stash_list`). Model only: rune has no
+/// stash surface yet, and none is faked here; when the
+/// Environment stash UI lands it reads these rows and
+/// sends actions through [`GitStashAction::params`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitStashEntry {
+    /// The `stash@{index}` position; shifts as entries
+    /// are created or dropped.
+    pub index: u32,
+    /// The stash commit id, stable while the entry
+    /// exists. Empty from daemons predating the identity
+    /// guard; such an entry cannot be acted on safely.
+    pub id: String,
+    /// Stash message.
+    pub message: String,
+    /// When the stash was created, unix seconds.
+    pub created_at: i64,
+}
+
+/// A stash write (v1 `git.stash_apply` keeps the entry,
+/// `git.stash_pop` applies and drops it, `git.stash_drop`
+/// deletes it without applying).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitStashAction {
+    /// `git.stash_apply`.
+    Apply,
+    /// `git.stash_pop`.
+    Pop,
+    /// `git.stash_drop`.
+    Drop,
+}
+
+impl GitStashAction {
+    /// RPC method for the action.
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Apply => "git.stash_apply",
+            Self::Pop => "git.stash_pop",
+            Self::Drop => "git.stash_drop",
+        }
+    }
+
+    /// Wire params naming the picked entry by index and
+    /// stable id (`expected_id`): a 9f61367 daemon refuses
+    /// an action that omits it, and refuses when the entry
+    /// at `index` is no longer this stash, rather than
+    /// acting on a shifted number. An entry without an id
+    /// (older daemon) is refused here with the daemon's
+    /// own words, never sent index-only.
+    pub fn params(
+        self,
+        thread_id: &str,
+        root_id: Option<&str>,
+        entry: &GitStashEntry,
+    ) -> Result<Value, String> {
+        let expected_id = entry.id.trim();
+        if expected_id.is_empty() {
+            return Err(
+                "Update Koko to apply, pop or drop a stash safely. Nothing was changed.".to_owned(),
+            );
+        }
+        let mut params = json!({
+            "thread_id": thread_id,
+            "index": entry.index,
+            "expected_id": expected_id,
+        });
+        if let Some(root_id) = root_id.filter(|root| !root.is_empty()) {
+            params["root_id"] = json!(root_id);
+        }
+        Ok(params)
+    }
+}
+
+/// Parses `git.stash_list` (`{stashes:[GitStash]}`).
+pub fn parse_git_stashes(result: &Value) -> Vec<GitStashEntry> {
+    result
+        .get("stashes")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| GitStashEntry {
+                    index: u64_field(row, "index") as u32,
+                    id: str_field(row, "id").trim().to_owned(),
+                    message: str_field(row, "message").to_owned(),
+                    created_at: row
+                        .get("created_at")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Parses `git.branches` (`{branches:[BranchInfo]}`).
 pub fn parse_branches(result: &Value) -> Vec<BranchRow> {
     result
@@ -2096,6 +2191,44 @@ pub fn relative_time(iso: &str, now_secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn git_stash_identity_guard_model() {
+        use serde_json::json;
+        // v1 9f61367 GitStash rows: id stable, index shifts.
+        let rows = parse_git_stashes(&json!({"stashes": [
+            {"index": 0, "id": "abc123", "message": "wip", "created_at": 42},
+            {"index": 1, "message": "old daemon row", "created_at": 7},
+        ]}));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "abc123");
+        assert_eq!(rows[1].id, "");
+        assert_eq!(parse_git_stashes(&json!({})), Vec::new());
+        // Actions name the picked entry's id, never index alone.
+        for (action, method) in [
+            (GitStashAction::Apply, "git.stash_apply"),
+            (GitStashAction::Pop, "git.stash_pop"),
+            (GitStashAction::Drop, "git.stash_drop"),
+        ] {
+            assert_eq!(action.method(), method);
+            let params = action.params("t1", None, &rows[0]).unwrap();
+            assert_eq!(params["thread_id"], "t1");
+            assert_eq!(params["index"], 0);
+            assert_eq!(params["expected_id"], "abc123");
+            assert!(params.get("root_id").is_none());
+        }
+        let scoped = GitStashAction::Pop
+            .params("t1", Some("root-2"), &rows[0])
+            .unwrap();
+        assert_eq!(scoped["root_id"], "root-2");
+        // No id: refused locally in the daemon's words.
+        assert_eq!(
+            GitStashAction::Drop
+                .params("t1", None, &rows[1])
+                .unwrap_err(),
+            "Update Koko to apply, pop or drop a stash safely. Nothing was changed."
+        );
+    }
+
     #[test]
     fn diff_settings_normalize_like_v1() {
         use serde_json::json;

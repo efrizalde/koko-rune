@@ -65,6 +65,23 @@ pub const PAL_MEMORY_TOOL: &str = "koko_memory";
 /// Network capability a move needs on the receiving
 /// computer.
 pub const PALS_TRANSFER_V1: &str = "pals.transfer.v1";
+/// Network capability (v1 9f61367
+/// `PALS_TRANSFER_HEARTBEAT_V1`): the receiving machine
+/// imports heartbeat settings, ideas and HEARTBEAT.md
+/// before enabling routines (`peer.pals.adopt` carries
+/// `heartbeat`/`heartbeat_guide`, answers
+/// `heartbeat_imported`). A machine without it still
+/// takes the Pal; the heartbeat simply does not import
+/// and the original is kept until import is confirmed,
+/// so this never blocks a move.
+pub const PALS_TRANSFER_HEARTBEAT_V1: &str = "pals.transfer.heartbeat.v1";
+
+/// Whether a receiving machine's features import a moved
+/// Pal's heartbeat. Unknown features (`None`) cannot
+/// claim the import.
+pub fn transfer_heartbeat_supported(features: Option<&[String]>) -> bool {
+    features.is_some_and(|features| features.iter().any(|f| f == PALS_TRANSFER_HEARTBEAT_V1))
+}
 
 /// Longest Pal display name, in characters.
 pub const PAL_NAME_MAX_CHARS: usize = 200;

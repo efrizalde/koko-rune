@@ -591,21 +591,28 @@ enum Status {
 
 /// Words for the thread row's status glyph, in the glyph's
 /// own precedence (v1 `sidebar/statusLabel.ts` at
-/// f568c48): pending, working, failed, unread, pinned.
-/// An idle read thread has no status to name. Rune `El`
-/// has no separate a11y description/tooltip, so the words
-/// ride the row label after the title (v1 keeps the name
-/// as title only — named deviation, docs/v1-f568c48-delta.md).
+/// 9f61367): pending, working, damaged, failed, unread,
+/// pinned. A damaged thread names the damage instead of
+/// the generic failure or archive state. An idle read
+/// thread has no status to name. Rune `El` has no
+/// separate a11y description/tooltip, so the words ride
+/// the row label after the title (v1 keeps the name as
+/// title only — named deviation, docs/v1-f568c48-delta.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadState {
     Read,
     Unread,
 }
 
-fn thread_status_label(status: Status, read: ReadState) -> Option<&'static str> {
+fn thread_status_label(
+    status: Status,
+    read: ReadState,
+    problem: Option<daemon::ThreadProblem>,
+) -> Option<&'static str> {
     match status {
         Status::Pending => Some("Pending approval"),
         Status::Running => Some("Working"),
+        _ if problem.is_some() => problem.map(daemon::ThreadProblem::label),
         Status::Failed => Some("Failed"),
         Status::Pinned | Status::Idle if read == ReadState::Unread => Some("Unread"),
         Status::Pinned => Some("Pinned"),
@@ -651,6 +658,14 @@ struct Thread {
     /// Interaction mode index (#111, wire
     /// `interaction_mode`); seed rows are Default.
     interaction: usize,
+    /// Durable damage state (wire `problem`, v1
+    /// 9f61367); the row names it Damaged and the open
+    /// thread shows the problem row, no composer.
+    problem: Option<daemon::ThreadProblem>,
+    /// Archived (wire status); archived rows hide from
+    /// the lists today, kept so the problem body can
+    /// pick its archived wording when one is shown.
+    archived: bool,
 }
 
 impl Thread {
@@ -721,6 +736,8 @@ impl From<&SeedThread> for Thread {
             updated_at: String::new(),
             provider_kind: String::new(),
             interaction: 0,
+            problem: None,
+            archived: false,
         }
     }
 }
@@ -999,7 +1016,8 @@ fn current_quotes(s: &State) -> Vec<&quote::TerminalQuote> {
 /// every attachment uploaded, and a non-empty draft, a
 /// ready attachment, or a staged quote chip.
 fn can_send(s: &State) -> bool {
-    s.secret_queue.is_empty()
+    current_problem(s).is_none()
+        && s.secret_queue.is_empty()
         && current_pal(s).is_none_or(|pal| pal.model_ready)
         && !s.send_busy
         && !s.target_busy
@@ -1459,6 +1477,24 @@ fn current_thread_id(s: &State) -> String {
     } else {
         s.open_thread.clone()
     }
+}
+
+/// The open thread's durable damage state, when the
+/// daemon marked it (v1 `threadHasProblem` over the
+/// listed row: the list is the daemon's current word).
+/// Returns the problem plus its archived flag, which
+/// picks the problem-row wording.
+fn current_problem(s: &State) -> Option<(daemon::ThreadProblem, bool)> {
+    let thread_id = current_thread_id(s);
+    if thread_id.is_empty() {
+        return None;
+    }
+    s.projects
+        .iter()
+        .flat_map(|p| p.threads.iter())
+        .chain(s.recents.iter())
+        .find(|th| th.id == thread_id)
+        .and_then(|th| th.problem.map(|problem| (problem, th.archived)))
 }
 
 /// Answer the front request; a declined question's typed
@@ -4065,6 +4101,7 @@ impl State {
                 self.settings.acp_supported = Some(features.iter().any(|f| f == "acp.agents.v1"));
                 self.features.queue_pause_supported =
                     features.iter().any(|f| f == "queue.pause.v1");
+                self.features.pal_queue_join_supported = features::supports_pal_join(&features);
                 self.settings.environment_id = environment_id;
                 self.settings.access_writes = scopes.iter().any(|scope| scope == "access_write");
                 sync_terminal_votes(self);
@@ -4721,6 +4758,8 @@ impl State {
                 updated_at: t.updated_at.clone(),
                 provider_kind: t.provider_kind.clone(),
                 interaction: interaction_index(&t.interaction_mode),
+                problem: t.problem,
+                archived: t.archived,
             }
         };
         // Pal-owned threads stay out of the ordinary
@@ -5812,6 +5851,11 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         hue(0x00E1_7100)
     };
     let trailing = match th.status {
+        // Damaged (v1 9f61367): the failed octagon, even
+        // when the status word is archived/pinned.
+        _ if th.problem.is_some() && !matches!(th.status, Status::Pending | Status::Running) => {
+            icon(&ALERT, 13.0).color(t.red)
+        }
         Status::Pending => row()
             .items_center()
             .gap(4.0)
@@ -5842,6 +5886,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
                 } else {
                     ReadState::Read
                 },
+                th.problem,
             ) {
                 Some(words) => format!("{}, {words}", th.title),
                 None => th.title.clone(),
@@ -7092,8 +7137,36 @@ fn queued_tray(s: &State, t: Tokens) -> El {
     let running = s
         .thread_at(s.selected)
         .is_some_and(|th| th.status == Status::Running);
+    // Pal queue-join (v1 9f61367 `supportsPalJoin`): when
+    // the daemon hands a Pal's queued message into the
+    // running turn itself, rows offer no Steer and carry
+    // the wait note instead. An older daemon without the
+    // feature keeps the ordinary Steer affordance.
+    let pal = current_pal(s);
+    let joins = pal.is_some() && f.pal_queue_join_supported;
+    let pal_running = pal.is_some()
+        && (s.pals_ui.running_threads.contains(&thread_id)
+            || s.pals_ui.waiting_threads.contains(&thread_id));
     let steerable =
-        running && current_pal(s).is_none() && features::can_steer(agent_kind(s, s.agent));
+        (running || pal_running) && !joins && features::can_steer(agent_kind(s, s.agent));
+    let pal_note = if joins {
+        let status = if s.pals_ui.waiting_threads.contains(&thread_id) {
+            "awaiting-approval"
+        } else if s.pals_ui.running_threads.contains(&thread_id) {
+            "running"
+        } else {
+            "idle"
+        };
+        let kind = agent_kind(s, s.agent);
+        let version = s
+            .catalog
+            .iter()
+            .find(|row| row.kind == kind)
+            .and_then(|row| row.version.as_deref());
+        pal.and_then(|pal| features::pal_queue_note(&pal.name, status, kind, version))
+    } else {
+        None
+    };
     let mut card = col()
         .key("composer-tray")
         .w_full()
@@ -7130,6 +7203,14 @@ fn queued_tray(s: &State, t: Tokens) -> El {
                 .pl(14.0)
                 .pb(6.0)
                 .wrap(),
+        );
+    }
+    if let Some(note) = &pal_note {
+        card = card.child(
+            label(note, 12.0, 400.0, t.dim(0.62))
+                .key("pal-queue-note")
+                .pl(14.0)
+                .pb(6.0),
         );
     }
     if !open {
@@ -7516,6 +7597,22 @@ fn stop_pal_turn(s: &mut State) {
 }
 
 pub(crate) fn composer(s: &State, t: Tokens) -> El {
+    // Damaged thread (v1 9f61367 ThreadPage): the problem
+    // row stands where the composer was; no composer, so
+    // nothing can be sent into an unreadable thread.
+    if let Some((problem, archived)) = current_problem(s) {
+        return col()
+            .key("thread-damaged-problem")
+            .w_full()
+            .gap(6.0)
+            .padding(14.0)
+            .mb(8.0)
+            .radius(12.0)
+            .fill(t.composer)
+            .border(1.0, t.wash(0.08))
+            .child(label(problem.title(), 13.0, 600.0, t.text))
+            .child(label(problem.body(archived), 13.0, 400.0, t.dim(0.75)).wrap());
+    }
     // Pal chat is chat-only (v1 `chatOnly`): attach +
     // text + send, no coding footer, queue never steer.
     let pal = current_pal(s);
@@ -15158,6 +15255,8 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             updated_at: String::new(),
             provider_kind: String::new(),
             interaction: 0,
+            problem: None,
+            archived: false,
         })
         .collect();
 }
@@ -16393,30 +16492,52 @@ mod tests {
     fn thread_status_label_follows_glyph_precedence() {
         // v1 statusLabel.ts at f568c48, mapped to rune Status.
         assert_eq!(
-            thread_status_label(Status::Pending, ReadState::Unread),
+            thread_status_label(Status::Pending, ReadState::Unread, None),
             Some("Pending approval")
         );
         assert_eq!(
-            thread_status_label(Status::Running, ReadState::Unread),
+            thread_status_label(Status::Running, ReadState::Unread, None),
             Some("Working")
         );
         assert_eq!(
-            thread_status_label(Status::Failed, ReadState::Unread),
+            thread_status_label(Status::Failed, ReadState::Unread, None),
             Some("Failed")
         );
         assert_eq!(
-            thread_status_label(Status::Pinned, ReadState::Unread),
+            thread_status_label(Status::Pinned, ReadState::Unread, None),
             Some("Unread")
         );
         assert_eq!(
-            thread_status_label(Status::Idle, ReadState::Unread),
+            thread_status_label(Status::Idle, ReadState::Unread, None),
             Some("Unread")
         );
         assert_eq!(
-            thread_status_label(Status::Pinned, ReadState::Read),
+            thread_status_label(Status::Pinned, ReadState::Read, None),
             Some("Pinned")
         );
-        assert_eq!(thread_status_label(Status::Idle, ReadState::Read), None);
+        assert_eq!(
+            thread_status_label(Status::Idle, ReadState::Read, None),
+            None
+        );
+        // Damaged beats Failed/Unread/Pinned, loses to
+        // Pending/Working (v1 9f61367 statusLabel).
+        let damaged = Some(daemon::ThreadProblem::StoredEventUnreadable);
+        assert_eq!(
+            thread_status_label(Status::Failed, ReadState::Unread, damaged),
+            Some("Damaged")
+        );
+        assert_eq!(
+            thread_status_label(Status::Pinned, ReadState::Read, damaged),
+            Some("Damaged")
+        );
+        assert_eq!(
+            thread_status_label(Status::Pending, ReadState::Read, damaged),
+            Some("Pending approval")
+        );
+        assert_eq!(
+            thread_status_label(Status::Running, ReadState::Read, damaged),
+            Some("Working")
+        );
     }
 
     #[test]
@@ -17470,6 +17591,7 @@ mod tests {
                     updated_at: "2026-11-02T09:00:00Z".to_owned(),
                     provider_kind: "claude-code".to_owned(),
                     interaction_mode: "plan".to_owned(),
+                    problem: None,
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -17491,6 +17613,7 @@ mod tests {
                     updated_at: String::new(),
                     provider_kind: String::new(),
                     interaction_mode: String::new(),
+                    problem: None,
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -17512,6 +17635,7 @@ mod tests {
                     updated_at: String::new(),
                     provider_kind: String::new(),
                     interaction_mode: String::new(),
+                    problem: None,
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -17637,6 +17761,7 @@ mod tests {
             updated_at: String::new(),
             provider_kind: String::new(),
             interaction_mode: String::new(),
+            problem: None,
         };
         s.apply(lists(true, vec![row("t1"), row("t2")]));
         s.projects[0].threads[1].draft = "keep me".to_owned();
@@ -17678,6 +17803,7 @@ mod tests {
             updated_at: String::new(),
             provider_kind: "claude-code".to_owned(),
             interaction_mode: String::new(),
+            problem: None,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: Vec::new(),
