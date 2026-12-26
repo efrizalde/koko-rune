@@ -63,6 +63,7 @@ mod onboarding_style;
 mod orbital;
 mod pals_create;
 mod pals_memory;
+mod pals_settings;
 // Pals/memory RPC data layer; pub keeps the not-yet-
 // surfaced actions (create/settings/channels/…) out
 // of the dead-code gate until their lanes consume them.
@@ -797,7 +798,7 @@ const AGENT_KINDS: [&str; 8] = [
 const PERMISSION_WIRE: [&str; 4] = ["supervised", "accept-edits", "auto", "full-access"];
 
 /// Rail length: live catalog when it answered, else seeded.
-fn agent_count(s: &State) -> usize {
+pub(crate) fn agent_count(s: &State) -> usize {
     if s.catalog.is_empty() {
         AGENTS.len()
     } else {
@@ -806,7 +807,7 @@ fn agent_count(s: &State) -> usize {
 }
 
 /// Rail display name for an agent index.
-fn agent_name(s: &State, agent: usize) -> &str {
+pub(crate) fn agent_name(s: &State, agent: usize) -> &str {
     if s.catalog.is_empty() {
         AGENTS.get(agent).copied().unwrap_or("Agent")
     } else {
@@ -817,7 +818,7 @@ fn agent_name(s: &State, agent: usize) -> &str {
 }
 
 /// Harness kind for an agent index (send target).
-fn agent_kind(s: &State, agent: usize) -> &str {
+pub(crate) fn agent_kind(s: &State, agent: usize) -> &str {
     if s.catalog.is_empty() {
         AGENT_KINDS.get(agent).copied().unwrap_or("claude-code")
     } else {
@@ -829,7 +830,7 @@ fn agent_kind(s: &State, agent: usize) -> &str {
 
 /// Account instance for an agent: first configured, else the
 /// CLI account (`default`, v1 `ProviderInstance`).
-fn agent_instance(s: &State, agent: usize) -> String {
+pub(crate) fn agent_instance(s: &State, agent: usize) -> String {
     s.catalog
         .get(agent)
         .and_then(|row| row.instances.first())
@@ -839,18 +840,18 @@ fn agent_instance(s: &State, agent: usize) -> String {
 
 /// One picker model row: selector, display name, description.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ModelChoice {
-    id: String,
-    name: String,
-    desc: String,
-    efforts: Vec<String>,
-    default_effort: Option<String>,
-    is_default: bool,
+pub(crate) struct ModelChoice {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) desc: String,
+    pub(crate) efforts: Vec<String>,
+    pub(crate) default_effort: Option<String>,
+    pub(crate) is_default: bool,
 }
 
 /// Models for an agent: live catalog rows, else the seeded
 /// Codex reference catalog (other seeded agents: none).
-fn models_for(s: &State, agent: usize) -> Vec<ModelChoice> {
+pub(crate) fn models_for(s: &State, agent: usize) -> Vec<ModelChoice> {
     if let Some(row) = s.catalog.get(agent) {
         return row
             .models
@@ -887,7 +888,7 @@ fn models_for(s: &State, agent: usize) -> Vec<ModelChoice> {
 }
 
 /// Effort display label for a wire value (`xhigh` = XHigh).
-fn effort_label(wire: &str) -> String {
+pub(crate) fn effort_label(wire: &str) -> String {
     match wire {
         "xhigh" => "XHigh".to_owned(),
         other => {
@@ -1776,6 +1777,34 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect) {
             s.settings.schedules_open = false;
             s.new_chat = false;
         }
+        pals_ui::Effect::OpenSettings(pal_id) => {
+            if let Some(pal) = s
+                .pals_ui
+                .details
+                .iter()
+                .find(|pal| pal.id == pal_id)
+                .cloned()
+            {
+                let mut drawer = pals_settings::Drawer::open(&pal);
+                // Model page opens on the Pal's agent row.
+                if let Some(kind) = pal
+                    .profile
+                    .capabilities
+                    .model
+                    .provider
+                    .as_ref()
+                    .map(|provider| provider.kind.clone())
+                    && let Some(agent) =
+                        (0..agent_count(s)).find(|agent| agent_kind(s, *agent) == kind)
+                {
+                    drawer.set_model_agent(agent);
+                }
+                s.pals_settings = Some(Box::new(drawer));
+                for call in s.settings.memory.open_pal(&pal_id) {
+                    s.settings.queue_call(settings::Call::Memory(call));
+                }
+            }
+        }
         pals_ui::Effect::OpenThread { thread_id, .. } => {
             // A canonical thread already in the lists
             // selects its row, so a list refresh cannot
@@ -1793,6 +1822,52 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect) {
                 s.open_thread = thread_id.clone();
                 s.pending_open = Some(thread_id);
                 s.transcript.clear();
+            }
+        }
+    }
+}
+
+/// Settle one pals.* call into the shell + drawer:
+/// the drawer settles its own calls (update/lifecycle/
+/// delete/get), the shell folds lists/cards, and a
+/// list answer adopts into an open drawer (v1 store).
+fn pals_settle(
+    s: &mut State,
+    action: &pals_rpc::PalAction,
+    result: Result<serde_json::Value, String>,
+) {
+    let drawer_wants = s
+        .pals_settings
+        .as_ref()
+        .is_some_and(|drawer| drawer.wants(action));
+    if let Some(effect) = s.pals_ui.apply(action, result.clone())
+        && !drawer_wants
+    {
+        pals_effect(s, effect);
+    }
+    if matches!(action, pals_rpc::PalAction::List)
+        && let Some(drawer) = &mut s.pals_settings
+        && let Some(pal) = s
+            .pals_ui
+            .details
+            .iter()
+            .find(|pal| drawer.is_pal(&pal.id))
+            .cloned()
+    {
+        drawer.adopt(&pal);
+    }
+    if drawer_wants && let Some(drawer) = &mut s.pals_settings {
+        let (follow, settled) = drawer.apply(action, result);
+        for action in follow {
+            s.pals_ui.queue(action);
+        }
+        match settled {
+            pals_settings::Settled::None => {}
+            pals_settings::Settled::Notice(words) => s.rest.notice = Some(words),
+            pals_settings::Settled::Close => {
+                s.pals_settings = None;
+                s.pals_ui.queue(pals_rpc::PalAction::List);
+                s.pals_ui.queue(pals_rpc::PalAction::GroupsList);
             }
         }
     }
@@ -3122,6 +3197,9 @@ struct State {
     /// Pals sidebar shell (src/pals_ui.rs, v1 6b5042c);
     /// paints nothing until the daemon feed says supported.
     pals_ui: pals_ui::PalsUi,
+    /// Pal settings drawer (src/pals_settings.rs);
+    /// `None` while closed.
+    pals_settings: Option<Box<pals_settings::Drawer>>,
     /// Last poll frame clock (toast timers).
     toast_clock: f64,
 }
@@ -3219,6 +3297,7 @@ impl Default for State {
             term_notice_seq: 0,
             toasts: agent_toasts::Toasts::default(),
             pals_ui: pals_ui::PalsUi::default(),
+            pals_settings: None,
             toast_clock: 0.0,
         }
     }
@@ -3902,9 +3981,7 @@ impl State {
                 }
             }
             daemon::Event::Pals { action, result } => {
-                if let Some(effect) = self.pals_ui.apply(&action, result) {
-                    pals_effect(self, effect);
-                }
+                pals_settle(self, &action, result);
             }
             daemon::Event::PalsChanged(changed) => {
                 self.pals_ui.pals_changed(&changed);
@@ -11942,6 +12019,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(overlay) = pals_create::overlay(s, t) {
         root = root.child(overlay);
     }
+    if let Some(overlay) = pals_settings::overlay(s, t) {
+        root = root.child(overlay);
+    }
     if let Some(notice) = notice_pill(s, t) {
         root = root.child(notice);
     }
@@ -12455,6 +12535,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    // Pal settings autosave clock (700ms debounce);
+    // poll while open so edits, memory timers and the
+    // save label stay live even without a client.
+    if s.pals_settings.is_some() {
+        if let Some(drawer) = &mut s.pals_settings
+            && let Some(action) = drawer.tick(now)
+        {
+            s.pals_ui.queue(action);
+        }
+        tx.request_poll();
+    }
     // Pals shell: consume the press intent (seeded /
     // offline presses refuse named), then drain queued
     // pals.* calls. Offline reads drop (connect
@@ -12474,13 +12565,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let outbox = std::mem::take(&mut s.pals_ui.outbox);
             for action in outbox {
                 if !live {
-                    if action.is_mutation()
-                        && let Some(effect) = s.pals_ui.apply(
+                    if action.is_mutation() {
+                        pals_settle(
+                            s,
                             &action,
                             Err("Not connected to kokod — change not sent.".to_owned()),
-                        )
-                    {
-                        pals_effect(s, effect);
+                        );
                     }
                     changed = true;
                     continue;
@@ -12496,12 +12586,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     s.conn = daemon::Conn::Unavailable {
                         reason: "daemon client stopped".to_owned(),
                     };
-                    if let Some(effect) = s
-                        .pals_ui
-                        .apply(&action, Err("daemon client stopped".to_owned()))
-                    {
-                        pals_effect(s, effect);
-                    }
+                    pals_settle(s, &action, Err("daemon client stopped".to_owned()));
                     changed = true;
                     break;
                 }
@@ -13596,6 +13681,37 @@ fn main() {
                 s.pals_ui = pals_ui::PalsUi::seeded();
                 s.pals_ui.creating_group = true;
                 s.pals_ui.create_group.picked = vec!["riri".to_owned(), "rhea".to_owned()];
+            }),
+            ("pal-settings", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_settings = Some(Box::new(pals_settings::Drawer::seeded()));
+            }),
+            ("pal-settings-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_settings = Some(Box::new(pals_settings::Drawer::seeded()));
+            }),
+            ("pal-settings-memory", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                let mut drawer = pals_settings::Drawer::seeded();
+                drawer.page = pals_settings::Page::Memory;
+                s.pals_settings = Some(Box::new(drawer));
+                s.settings.memory.seed();
+                let _ = s.settings.memory.open_pal("riri");
+            }),
+            ("pal-settings-model", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.catalog = seed_catalog();
+                let mut drawer = pals_settings::Drawer::seeded();
+                drawer.page = pals_settings::Page::Model;
+                s.pals_settings = Some(Box::new(drawer));
             }),
             ("pals-empty", |s: &mut State| {
                 s.mode = Mode::Light;

@@ -503,7 +503,7 @@ pub struct MemoryState {
     /// Chosen scope key (v1 `chosen`, default user).
     pub chosen: String,
     pub settings: Saved,
-    /// Pal drawer lists (scope set by the drawer lane
+    /// Pal drawer lists (scope set by the drawer
     /// via `open_pal`); user list is the shared one.
     pub pal: Saved,
     pub user: Saved,
@@ -574,10 +574,6 @@ impl MemoryState {
 
     /// Pal drawer Memory page opened for `pal_id`:
     /// point both lists at their scopes and read.
-    #[expect(
-        dead_code,
-        reason = "mounted by the Pal drawer lane; kept with the memory state it drives"
-    )]
     pub fn open_pal(&mut self, pal_id: &str) -> Vec<MemCall> {
         let mut calls = Vec::new();
         if self.pal.scope != Scope::Pal(pal_id.to_owned()) {
@@ -905,6 +901,33 @@ impl MemoryState {
         self.scopes_requested = true;
         self.settings.loaded = true;
         self.settings.requested = true;
+        self.pal.loaded = true;
+        self.pal.requested = true;
+        self.pal.entries = vec![
+            entry(
+                "prefers-short-replies",
+                "feedback",
+                "Prefers short replies",
+                "Keep answers brief unless asked to go deep.",
+                "2026-12-25T09:00:00Z",
+            ),
+            entry(
+                "release-050",
+                "project",
+                "0.5.0 release",
+                "Pals shipped in 0.5.0; memory is part of it.",
+                "2026-12-26T09:00:00Z",
+            ),
+        ];
+        self.user.loaded = true;
+        self.user.requested = true;
+        self.user.entries = vec![entry(
+            "works-on-koko",
+            "user",
+            "Works on Koko",
+            "Building Koko, a desktop app for coding agents.",
+            "2026-12-24T09:00:00Z",
+        )];
         self.settings.entries = vec![
             entry(
                 "prefers-short-replies",
@@ -1055,11 +1078,7 @@ pub fn pane(s: &State, t: Tokens) -> Vec<El> {
 /// `PalSettings` memory section, minus Learning &
 /// routines which is the learning lane's): memory-off
 /// card, the Pal's list, the shared About-you list.
-/// The drawer lane mounts this under its heading.
-#[expect(
-    dead_code,
-    reason = "mounted by the Pal drawer lane; paint lives with the memory state"
-)]
+/// Mounted by the Pal settings drawer (r38).
 pub fn pal_memory_section(
     s: &State,
     t: Tokens,
@@ -1091,8 +1110,9 @@ pub fn pal_memory_section(
                     "Capabilities",
                     t,
                     |s: &mut State| {
-                        s.settings.memory.notice =
-                            Some("Capabilities page is the drawer lane's.".to_owned());
+                        if let Some(drawer) = &mut s.pals_settings {
+                            drawer.page = crate::pals_settings::Page::Capabilities;
+                        }
                     },
                 )),
         );
