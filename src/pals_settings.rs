@@ -6,8 +6,8 @@
 //! each jumping to its page), a 196 rail (Profile,
 //! Personality, About you, Memory, Model, Capabilities,
 //! Chat apps, Advanced, Lifecycle) and one focused page.
-//! The Heartbeat page (v1 9f61367 `pals/Heartbeat.tsx`
-//! + client `palHeartbeat.ts`) sits between Capabilities
+//! The Heartbeat page (v1 9f61367 `pals/Heartbeat.tsx`,
+//! client `palHeartbeat.ts`) sits between Capabilities
 //! and Chat apps: opt-in switch with the consent copy
 //! verbatim, interval presets (Quiet 4h / Balanced 1h /
 //! Curious 30m) + custom minutes, quiet-hour selects,
@@ -2127,10 +2127,11 @@ fn heartbeat_patch(drawer: &Drawer, patch: impl Fn(&mut HeartbeatAction)) -> Pal
 fn hb_button(
     key: String,
     text: &str,
-    disabled: bool,
+    disabled: On,
     t: Tokens,
     press: impl Fn(&mut State) + 'static,
 ) -> El {
+    let disabled = disabled == On::Yes;
     row()
         .key(key)
         .role("button")
@@ -2313,7 +2314,7 @@ fn heartbeat_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
                     .child(hb_button(
                         "pal-heartbeat-custom-set".to_owned(),
                         "Set interval",
-                        ready.is_none(),
+                        ready.is_none().into(),
                         t,
                         move |s: &mut State| {
                             if let Some(drawer) = &s.pals_settings
@@ -2393,7 +2394,7 @@ fn heartbeat_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
                     .child(hb_button(
                         format!("pal-heartbeat-forget-{id}"),
                         "Forget",
-                        false,
+                        On::No,
                         t,
                         move |s: &mut State| {
                             if let Some(drawer) = &s.pals_settings {
@@ -2432,7 +2433,7 @@ fn heartbeat_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
                     .child(hb_button(
                         "pal-heartbeat-idea-save".to_owned(),
                         "Save idea",
-                        !ready,
+                        (!ready).into(),
                         t,
                         |s: &mut State| {
                             if let Some(drawer) = &s.pals_settings
@@ -2451,7 +2452,7 @@ fn heartbeat_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
                 hb_button(
                     "pal-heartbeat-check-now".to_owned(),
                     "Check now",
-                    check_disabled,
+                    check_disabled.into(),
                     t,
                     |s: &mut State| {
                         if let Some(drawer) = &s.pals_settings {
