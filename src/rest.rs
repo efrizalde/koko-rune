@@ -1290,9 +1290,14 @@ pub struct Rest {
     /// Right-click context menu at this window point
     /// (v1 `menuAt`), when open.
     pub term_menu: Option<(f32, f32)>,
+    /// Highlighted context-menu row (v1 overlay
+    /// `active`): none until pointer or key moves.
+    pub term_menu_active: Option<usize>,
     /// New-terminal menu open (v1 tabs-add menu:
     /// New terminal + Agent CLIs).
     pub term_cli_menu: bool,
+    /// Highlighted new-terminal row, same rule.
+    pub term_cli_active: Option<usize>,
     /// A selection that looks like it holds a secret
     /// (v1 `secretHold`): held, not staged, until
     /// the person says so.
@@ -1516,7 +1521,9 @@ impl Default for Rest {
             seen_term_history_query: String::new(),
             term_history_query_at: 0.0,
             term_menu: None,
+            term_menu_active: None,
             term_cli_menu: false,
+            term_cli_active: None,
             term_secret_hold: None,
             term_ask_pending: None,
             term_find_open: false,
@@ -5558,7 +5565,12 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     if ev.key == Key::Escape && (s.rest.term_cli_menu || s.rest.term_menu.is_some()) {
         // v1 menus close on Escape.
         s.rest.term_cli_menu = false;
+        s.rest.term_cli_active = None;
         s.rest.term_menu = None;
+        s.rest.term_menu_active = None;
+        return true;
+    }
+    if term_menu_key(s, ev, tx) {
         return true;
     }
     if ev.is_command('g')
@@ -7988,6 +8000,7 @@ fn term_row_drag(s: &mut State, row: usize, drag: &mut rune::Drag, tx: &mut rune
                 // tracking programs hear the button
                 // instead, shift overrides to the menu.
                 s.rest.term_menu = Some((drag.window[0], drag.window[1]));
+                s.rest.term_menu_active = None;
             } else if button == 0
                 && let Some(session) = s.rest.term.active_session_mut()
             {
@@ -8342,6 +8355,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 // directly.
                 .on_press(|s: &mut State, _: &mut rune::Tx| {
                     s.rest.term_cli_menu = !s.rest.term_cli_menu;
+                    s.rest.term_cli_active = None;
                 })
                 .child(icon(&PLUS, 14.5).color(t.dim(0.52))),
         )
@@ -8458,6 +8472,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 .is_some_and(|session| session.mouse_tracking() != 0);
             if !tracking || tx.mods().shift {
                 s.rest.term_menu = Some((e.window_x, e.window_y));
+                s.rest.term_menu_active = None;
             }
         })
         .on_pointer_move_local(|s: &mut State, e: rune::PointerEvent, tx: &mut rune::Tx| {
@@ -11983,6 +11998,131 @@ fn agent_clis(catalog: &[crate::daemon::ProviderRow]) -> Vec<&crate::daemon::Pro
         .collect()
 }
 
+/// One keyboard step in a menu (v1 overlay `move`):
+/// enabled rows only, wrapping; from no highlight
+/// down lands first, up lands last.
+fn menu_move(active: Option<usize>, enabled: &[bool], step: i32) -> Option<usize> {
+    let rows: Vec<usize> = enabled
+        .iter()
+        .enumerate()
+        .filter_map(|(i, on)| on.then_some(i))
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let at = active.and_then(|a| rows.iter().position(|r| *r == a));
+    let next = match at {
+        None if step > 0 => 0,
+        None => rows.len() - 1,
+        Some(at) => (at as i32 + step).rem_euclid(rows.len() as i32) as usize,
+    };
+    Some(rows[next])
+}
+
+/// Context-menu row enablement in paint order (v1
+/// Terminal.tsx `ContextMenu`): Find, Command
+/// history, Copy, Explain this, Fix this command,
+/// Paste, Scroll to latest.
+fn term_menu_enabled(s: &State) -> [bool; 7] {
+    let explain =
+        s.rest.term.scope_thread().is_some() && !s.rest.term.selected_text().trim().is_empty();
+    let exited = s
+        .rest
+        .term
+        .active_session()
+        .is_some_and(|session| !session.info.alive);
+    [true, true, true, explain, explain, !exited, true]
+}
+
+/// Pick a context-menu row by index (pointer and
+/// keyboard share it; v1 overlay `pick` closes
+/// first, then runs the row).
+fn pick_term_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
+    if !term_menu_enabled(s).get(at).copied().unwrap_or(false) {
+        return;
+    }
+    s.rest.term_menu = None;
+    s.rest.term_menu_active = None;
+    match at {
+        0 => open_term_find(s, tx),
+        1 => open_term_history(s, tx),
+        2 => copy_term_selection(s, tx),
+        3 => ask_term(s, crate::quote::Intent::Explain),
+        4 => ask_term(s, crate::quote::Intent::Fix),
+        5 => paste_term(s, tx),
+        _ => term_latest(s, tx),
+    }
+}
+
+/// Pick a new-terminal row by index: 0 is the
+/// shell, the rest are `agent_clis` in paint order.
+fn pick_term_cli(s: &mut State, tx: &mut rune::Tx, at: usize) {
+    let picked = if at == 0 {
+        None
+    } else {
+        agent_clis(&s.catalog).get(at - 1).map(|p| {
+            (
+                p.kind.clone(),
+                p.display_name.clone(),
+                p.binary_path.clone().unwrap_or_default(),
+            )
+        })
+    };
+    if at > 0 && picked.is_none() {
+        return;
+    }
+    s.rest.term_cli_menu = false;
+    s.rest.term_cli_active = None;
+    match picked {
+        None => s.rest.term.create(),
+        Some((kind, name, binary)) => s.rest.term.create_cli(&kind, &name, &binary),
+    }
+    tx.focus("terminal-screen", false);
+}
+
+/// Terminal menu keys (v1 overlay `onKeyDown`):
+/// up/down move the highlight (macOS Ctrl+P/N too,
+/// `isEmacsCtrl`), Enter/Space pick it, nothing
+/// highlighted until a key or the pointer moves.
+/// The open menu owns these keys; they never reach
+/// the shell. Escape closes in `key` above.
+fn term_menu_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    if !s.rest.term_cli_menu && s.rest.term_menu.is_none() {
+        return false;
+    }
+    let bare = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+    let emacs = cfg!(target_os = "macos") && ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+    let step = match &ev.key {
+        Key::Down if bare => Some(1),
+        Key::Up if bare => Some(-1),
+        Key::Text(text) if emacs && text == "n" => Some(1),
+        Key::Text(text) if emacs && text == "p" => Some(-1),
+        _ => None,
+    };
+    if let Some(step) = step {
+        if s.rest.term_cli_menu {
+            let enabled = vec![true; 1 + agent_clis(&s.catalog).len()];
+            s.rest.term_cli_active = menu_move(s.rest.term_cli_active, &enabled, step);
+        } else {
+            s.rest.term_menu_active =
+                menu_move(s.rest.term_menu_active, &term_menu_enabled(s), step);
+        }
+        return true;
+    }
+    let pick = bare && (ev.key == Key::Enter || matches!(&ev.key, Key::Text(text) if text == " "));
+    if pick {
+        if s.rest.term_cli_menu {
+            if let Some(at) = s.rest.term_cli_active {
+                pick_term_cli(s, tx, at);
+            }
+        } else if let Some(at) = s.rest.term_menu_active {
+            pick_term_menu(s, tx, at);
+        }
+        return true;
+    }
+    false
+}
+
 /// New-terminal menu (v1 tabs-add `AddMenu`, 216
 /// wide): New terminal, then Agent CLIs when any
 /// provider binary is available. Anchored under
@@ -11997,9 +12137,10 @@ fn term_cli_menu(s: &State, t: Tokens) -> Option<El> {
         name: &str,
         leading: El,
         t: Tokens,
-        on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+        at: usize,
+        active: Option<usize>,
     ) -> El {
-        row()
+        let mut row_ = row()
             .key(key)
             .role("menuitem")
             .label(name.to_owned())
@@ -12010,15 +12151,27 @@ fn term_cli_menu(s: &State, t: Tokens) -> Option<El> {
             .py(1.0)
             .radius(8.0)
             .hover(t.wash(0.05))
-            .on_press(on_press)
+            .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                if hovered {
+                    s.rest.term_cli_active = Some(at);
+                } else if s.rest.term_cli_active == Some(at) {
+                    s.rest.term_cli_active = None;
+                }
+            })
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| pick_term_cli(s, tx, at))
             .child(leading)
             .child(
                 label(name, 13.5, 400.0, t.text)
                     .grow(1.0)
                     .shrink()
                     .truncate(),
-            )
+            );
+        if active == Some(at) {
+            row_ = row_.fill(t.wash(0.05));
+        }
+        row_
     }
+    let active = s.rest.term_cli_active;
     let mut panel = col()
         .key("terminal-cli")
         .w(216.0)
@@ -12032,11 +12185,8 @@ fn term_cli_menu(s: &State, t: Tokens) -> Option<El> {
             "New terminal",
             icon(&TERM, 14.0).color(t.dim(0.65)),
             t,
-            |s: &mut State, tx: &mut rune::Tx| {
-                s.rest.term_cli_menu = false;
-                s.rest.term.create();
-                tx.focus("terminal-screen", false);
-            },
+            0,
+            active,
         ));
     let clis = agent_clis(&s.catalog);
     if !clis.is_empty() {
@@ -12047,21 +12197,14 @@ fn term_cli_menu(s: &State, t: Tokens) -> Option<El> {
                     .px(8.0)
                     .py(2.0),
             );
-        for provider in clis {
-            let kind = provider.kind.clone();
-            let display = provider.display_name.clone();
-            let binary = provider.binary_path.clone().unwrap_or_default();
-            let picked = display.clone();
+        for (i, provider) in clis.iter().enumerate() {
             panel = panel.child(item(
-                format!("terminal-cli-{kind}"),
-                &display,
-                crate::settings::provider_mark(&kind, 14.0, t),
+                format!("terminal-cli-{}", provider.kind),
+                &provider.display_name,
+                crate::settings::provider_mark(&provider.kind, 14.0, t),
                 t,
-                move |s: &mut State, tx: &mut rune::Tx| {
-                    s.rest.term_cli_menu = false;
-                    s.rest.term.create_cli(&kind, &picked, &binary);
-                    tx.focus("terminal-screen", false);
-                },
+                i + 1,
+                active,
             ));
         }
     }
@@ -12071,6 +12214,7 @@ fn term_cli_menu(s: &State, t: Tokens) -> Option<El> {
             .h_full()
             .on_press(|s: &mut State| {
                 s.rest.term_cli_menu = false;
+                s.rest.term_cli_active = None;
             })
             .child(panel.absolute(1280.0 - 216.0 - 16.0, 92.0))
             .absolute(0.0, 0.0),
@@ -12087,26 +12231,18 @@ fn term_cli_menu(s: &State, t: Tokens) -> Option<El> {
 fn term_menu(s: &State, t: Tokens) -> Option<El> {
     let (x, y) = s.rest.term_menu?;
     let mac = cfg!(target_os = "macos");
-    let has_thread = s.rest.term.scope_thread().is_some();
-    let has_selection = !s.rest.term.selected_text().trim().is_empty();
-    let exited = s
-        .rest
-        .term
-        .active_session()
-        .is_some_and(|session| !session.info.alive);
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Enabled {
-        Yes,
-        No,
-    }
+    let enabled = term_menu_enabled(s);
+    let active = s.rest.term_menu_active;
     fn item(
         key: &str,
         name: &str,
         shortcut: &str,
-        enabled: Enabled,
+        enabled: &[bool; 7],
         t: Tokens,
-        on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+        at: usize,
+        active: Option<usize>,
     ) -> El {
+        let enabled = enabled[at];
         let mut row_ = row()
             .key(key.to_owned())
             .role("menuitem")
@@ -12122,115 +12258,61 @@ fn term_menu(s: &State, t: Tokens) -> Option<El> {
                     name,
                     13.5,
                     400.0,
-                    if enabled == Enabled::Yes {
-                        t.text
-                    } else {
-                        t.dim(0.45)
-                    },
+                    if enabled { t.text } else { t.dim(0.45) },
                 )
                 .grow(1.0)
                 .shrink()
                 .truncate(),
             )
             .child(label(shortcut, 12.0, 500.0, t.dim(0.55)));
-        if enabled == Enabled::Yes {
-            row_ = row_.hover(t.wash(0.05)).on_press(on_press);
+        if enabled {
+            row_ = row_
+                .hover(t.wash(0.05))
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    if hovered {
+                        s.rest.term_menu_active = Some(at);
+                    } else if s.rest.term_menu_active == Some(at) {
+                        s.rest.term_menu_active = None;
+                    }
+                })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| pick_term_menu(s, tx, at));
+            if active == Some(at) {
+                row_ = row_.fill(t.wash(0.05));
+            }
         }
         row_
     }
-    let explain_enabled = if has_thread && has_selection {
-        Enabled::Yes
-    } else {
-        Enabled::No
-    };
-    let panel = col()
+    // v1 SHORTCUT spells the explain/fix chords with
+    // the command glyph on every platform, though
+    // the chord off macOS is Ctrl+Shift (keys.ts).
+    let rows = [
+        ("terminal-find", "Find", if mac { "⌘F" } else { "⌃⇧F" }),
+        (
+            "terminal-history-menu",
+            "Command history",
+            if mac { "⌘⇧H" } else { "⌃⇧H" },
+        ),
+        ("terminal-copy", "Copy", if mac { "⌘C" } else { "⌃⇧C" }),
+        ("terminal-explain", "Explain this", "⌘⇧I"),
+        ("terminal-fix", "Fix this command", "⌘⇧X"),
+        ("terminal-paste", "Paste", if mac { "⌘V" } else { "⌃⇧V" }),
+        (
+            "terminal-bottom",
+            "Scroll to latest",
+            if mac { "⌘End" } else { "⌃⇧End" },
+        ),
+    ];
+    let mut panel = col()
         .key("terminal-menu")
         .w(192.0)
         .padding(4.0)
         .radius(12.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.10))
-        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
-        .child(item(
-            "terminal-find",
-            "Find",
-            if mac { "⌘F" } else { "⌃⇧F" },
-            Enabled::Yes,
-            t,
-            |s: &mut State, tx: &mut rune::Tx| {
-                s.rest.term_menu = None;
-                open_term_find(s, tx);
-            },
-        ))
-        .child(item(
-            "terminal-history-menu",
-            "Command history",
-            if mac { "⌘⇧H" } else { "⌃⇧H" },
-            Enabled::Yes,
-            t,
-            |s: &mut State, tx: &mut rune::Tx| {
-                s.rest.term_menu = None;
-                open_term_history(s, tx);
-            },
-        ))
-        .child(item(
-            "terminal-copy",
-            "Copy",
-            if mac { "⌘C" } else { "⌃⇧C" },
-            Enabled::Yes,
-            t,
-            |s: &mut State, tx: &mut rune::Tx| {
-                s.rest.term_menu = None;
-                copy_term_selection(s, tx);
-            },
-        ))
-        .child(item(
-            "terminal-explain",
-            "Explain this",
-            // v1 SHORTCUT spells ⌘⇧I/X on every
-            // platform, though the chord off macOS
-            // is Ctrl+Shift (keys.ts).
-            "⌘⇧I",
-            explain_enabled,
-            t,
-            |s: &mut State, _tx: &mut rune::Tx| {
-                s.rest.term_menu = None;
-                ask_term(s, crate::quote::Intent::Explain);
-            },
-        ))
-        .child(item(
-            "terminal-fix",
-            "Fix this command",
-            "⌘⇧X",
-            explain_enabled,
-            t,
-            |s: &mut State, _tx: &mut rune::Tx| {
-                s.rest.term_menu = None;
-                ask_term(s, crate::quote::Intent::Fix);
-            },
-        ))
-        .child(item(
-            "terminal-paste",
-            "Paste",
-            if mac { "⌘V" } else { "⌃⇧V" },
-            if exited { Enabled::No } else { Enabled::Yes },
-            t,
-            |s: &mut State, tx: &mut rune::Tx| {
-                s.rest.term_menu = None;
-                paste_term(s, tx);
-            },
-        ))
-        .child(item(
-            "terminal-bottom",
-            "Scroll to latest",
-            if mac { "⌘End" } else { "⌃⇧End" },
-            Enabled::Yes,
-            t,
-            |s: &mut State, tx: &mut rune::Tx| {
-                s.rest.term_menu = None;
-                term_latest(s, tx);
-            },
-        ));
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (at, (key, name, shortcut)) in rows.iter().enumerate() {
+        panel = panel.child(item(key, name, shortcut, &enabled, t, at, active));
+    }
     // Opens down-right from the pointer, kept inside
     // the seeded window size like the field menu.
     let x = x.clamp(0.0, 1280.0 - 192.0 - 8.0);
@@ -12241,6 +12323,7 @@ fn term_menu(s: &State, t: Tokens) -> Option<El> {
             .h_full()
             .on_press(|s: &mut State| {
                 s.rest.term_menu = None;
+                s.rest.term_menu_active = None;
             })
             .child(panel.absolute(x, y))
             .absolute(0.0, 0.0),
@@ -15526,6 +15609,56 @@ mod tests {
         assert!(term_menu(&s, Tokens::of(crate::Mode::Light)).is_none());
         s.rest.term_menu = Some((900.0, 300.0));
         assert!(term_menu(&s, Tokens::of(crate::Mode::Light)).is_some());
+    }
+
+    #[test]
+    fn terminal_menu_keyboard_nav_skips_disabled_and_picks() {
+        // v1 overlay move: enabled only, wrapping,
+        // from none down is first and up is last.
+        let enabled = [true, true, true, false, false, true, true];
+        assert_eq!(menu_move(None, &enabled, 1), Some(0));
+        assert_eq!(menu_move(None, &enabled, -1), Some(6));
+        assert_eq!(menu_move(Some(2), &enabled, 1), Some(5));
+        assert_eq!(menu_move(Some(5), &enabled, -1), Some(2));
+        assert_eq!(menu_move(Some(6), &enabled, 1), Some(0));
+        assert_eq!(menu_move(None, &[false], 1), None);
+        // Keys own the open context menu: Enter with
+        // no highlight picks nothing, down+Enter
+        // opens find and closes the menu.
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        let press = |s: &mut State, tx: &mut rune::Tx, key: Key| {
+            key(
+                s,
+                &KeyEvent {
+                    key,
+                    mods: rune::Mods::default(),
+                },
+                tx,
+            )
+        };
+        s.rest.term_menu = Some((900.0, 300.0));
+        assert!(press(&mut s, &mut tx, Key::Enter));
+        assert!(s.rest.term_menu.is_some(), "no highlight, no pick");
+        assert!(press(&mut s, &mut tx, Key::Down));
+        assert_eq!(s.rest.term_menu_active, Some(0));
+        assert!(press(&mut s, &mut tx, Key::Up));
+        assert_eq!(s.rest.term_menu_active, Some(6));
+        assert!(press(&mut s, &mut tx, Key::Down));
+        assert_eq!(s.rest.term_menu_active, Some(0));
+        assert!(press(&mut s, &mut tx, Key::Enter));
+        assert!(s.rest.term_menu.is_none());
+        assert_eq!(s.rest.term_menu_active, None);
+        assert!(s.rest.term_find_open, "Find row picked");
+        // Agent menu: down past the shell wraps with
+        // an empty catalog, Space picks the shell.
+        s.rest.term_find_open = false;
+        s.rest.term_cli_menu = true;
+        assert!(press(&mut s, &mut tx, Key::Down));
+        assert_eq!(s.rest.term_cli_active, Some(0));
+        assert!(press(&mut s, &mut tx, Key::Text(" ".to_owned())));
+        assert!(!s.rest.term_cli_menu);
+        assert_eq!(s.rest.term_cli_active, None);
     }
 
     #[test]
