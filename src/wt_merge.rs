@@ -125,7 +125,7 @@ impl Preview {
 /// not one this build can paint honestly.
 pub fn parse_preview(value: &Value) -> Option<Preview> {
     let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
-    let targets = value
+    let targets: Vec<String> = value
         .get("targets")
         .and_then(Value::as_array)
         .map(|rows| {
@@ -135,7 +135,7 @@ pub fn parse_preview(value: &Value) -> Option<Preview> {
                 .collect()
         })
         .unwrap_or_default();
-    let commits = value
+    let commits: Vec<Commit> = value
         .get("commits")
         .and_then(Value::as_array)
         .map(|rows| {
