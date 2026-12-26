@@ -3605,7 +3605,7 @@ fn version_at_least(version: &str, floor: &str) -> bool {
     let parts = |v: &str| {
         v.split('.')
             .map(|part| {
-                part.trim_start_matches(|c: char| !c.is_ascii_digit)
+                part.trim_start_matches(|c: char| !c.is_ascii_digit())
                     .chars()
                     .take_while(char::is_ascii_digit)
                     .collect::<String>()
