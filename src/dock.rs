@@ -4199,12 +4199,13 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
                 "dock-add",
                 &PLUS,
                 t,
-                // Plus cores painted 145 dark / 144
-                // light vs ref 119 / 160 (same ink as
-                // the split glyph beside it, 6b5042c
-                // dock refs): its centred stroke
-                // composites hotter, so dim steps down.
-                t.dim(if t.dark { 0.56 } else { 0.47 }),
+                // Plus ink: Δ8 box simulation over the
+                // 6b5042c dock refs (r41) puts the optimum
+                // a step over the r40 dim 0.56/0.47 —
+                // ink scale 1.05 dark / 1.06 light cuts
+                // plus-box fails 18 -> 6 dark, 17 -> 4
+                // light per frame.
+                t.dim(if t.dark { 0.59 } else { 0.50 }),
                 |s| {
                     s.dock.add_open = !s.dock.add_open;
                 },
@@ -4216,7 +4217,10 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
                 "dock-collapse",
                 &PANEL_R,
                 t,
-                t.dim(if t.dark { 0.64 } else { 0.50 }),
+                // Light ink scale 1.04 in the same r41
+                // box simulation zeroes panel-box fails
+                // (6 -> 0); dark is already optimal.
+                t.dim(if t.dark { 0.64 } else { 0.52 }),
                 |s| {
                     s.dock.open = false;
                     s.dock.add_open = false;
