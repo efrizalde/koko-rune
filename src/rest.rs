@@ -1199,6 +1199,9 @@ pub struct Rest {
     /// Right-click context menu at this window point
     /// (v1 `menuAt`), when open.
     pub term_menu: Option<(f32, f32)>,
+    /// New-terminal menu open (v1 tabs-add menu:
+    /// New terminal + Agent CLIs).
+    pub term_cli_menu: bool,
     /// A selection that looks like it holds a secret
     /// (v1 `secretHold`): held, not staged, until
     /// the person says so.
@@ -1408,6 +1411,7 @@ impl Default for Rest {
             seen_term_history_query: String::new(),
             term_history_query_at: 0.0,
             term_menu: None,
+            term_cli_menu: false,
             term_secret_hold: None,
             term_ask_pending: None,
             term_find_open: false,
@@ -1826,7 +1830,14 @@ impl Rest {
             find_changed = true;
         }
         let sync_changed = self.term.tick_sync();
-        self.pending.len() != before || history_asked || find_changed || sync_changed
+        // Cursor blink (v1 600 ms interval): local
+        // paint, ticks even offline/seeded-off.
+        let blink_changed = self.term.tick_blink(now);
+        self.pending.len() != before
+            || history_asked
+            || find_changed
+            || sync_changed
+            || blink_changed
     }
 
     /// Queue the current find criteria unless that exact
@@ -1895,8 +1906,11 @@ impl Rest {
         if matches!(self.dialog, Some(Dialog::AddSecret { .. })) {
             return true;
         }
+        // Local paint timers tick even offline: the
+        // sync hold release and the cursor blink.
+        let local = self.term.sync_held() || self.term.blink_active();
         if live != Link::Online {
-            return self.term.sync_held();
+            return local;
         }
         let palette = self.archived_wanted()
             && self.archived_key.as_deref() != Some(self.palette_query.text.trim());
@@ -1904,7 +1918,7 @@ impl Rest {
             && self.find_criteria().is_some_and(|(query, from, to)| {
                 self.find_key.as_ref() != Some(&(self.find_thread.clone(), query, from, to))
             });
-        palette || find || self.term.sync_held()
+        palette || find || local
     }
 
     /// Folds one settled search fetch into surface state.
@@ -5317,7 +5331,22 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         }
         return true;
     }
-    if ev.is_command('g') && !ev.mods.alt && s.rest.find_open {
+    if ev.key == Key::Escape && (s.rest.term_cli_menu || s.rest.term_menu.is_some()) {
+        // v1 menus close on Escape.
+        s.rest.term_cli_menu = false;
+        s.rest.term_menu = None;
+        return true;
+    }
+    if ev.is_command('g')
+        && !ev.mods.alt
+        && s.rest.find_open
+        // A focused terminal / other page keeps ⌘G
+        // for itself (v1 `findPane` returns null):
+        // ⇧⌘G there never steps the thread find.
+        && s.rest.page == Page::Home
+        && !s.settings.open
+        && !s.rest.term_focused
+    {
         let local = find_hits(s).len();
         s.rest.step_find(
             if ev.mods.shift {
@@ -7862,6 +7891,59 @@ fn run_terminal_input(s: &mut State) {
     }
 }
 
+/// Cursor cell paint (v1 TerminalLine): 7px cell,
+/// bar 1 wide, underline 1 tall at the row foot,
+/// block the whole cell with its glyph in the
+/// surface colour, inactive outline a 1px box.
+/// Colour: OSC 12 override, else theme palette,
+/// else the fixed palette cursor (light
+/// rgb(38,56,78), dark rgb(180,203,255)).
+pub(crate) fn terminal_cursor_el(
+    session: &crate::terminal::Session,
+    col: usize,
+    shape: crate::terminal::CursorShape,
+    t: Tokens,
+    mono: rune::TextStyle,
+    key: &str,
+) -> El {
+    use crate::terminal::CursorShape;
+    #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
+    let x = col as f32 * 7.0;
+    let color = session.cursor_color().map_or_else(
+        || {
+            if t.dark {
+                Color::srgb(0x00B4_CBFF)
+            } else {
+                Color::srgb(0x0026_384E)
+            }
+        },
+        |(r, g, b)| Color::srgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)),
+    );
+    match shape {
+        CursorShape::Block => el()
+            .key(key.to_owned())
+            .size(7.0, 21.0)
+            .absolute(x, 0.0)
+            .fill(color)
+            .child(label(&session.cursor_char(), 12.0 * 7.0 / 7.2, 300.0, t.content).font(mono)),
+        CursorShape::Outline => el()
+            .key(key.to_owned())
+            .size(7.0, 21.0)
+            .absolute(x, 0.0)
+            .border(1.0, color),
+        CursorShape::Underline => el()
+            .key(key.to_owned())
+            .size(7.0, 1.0)
+            .absolute(x, 20.0)
+            .fill(color),
+        _ => el()
+            .key(key.to_owned())
+            .size(1.0, 21.0)
+            .absolute(x, 0.0)
+            .fill(color),
+    }
+}
+
 /// Terminal dock pane (v1 `terminal/Terminal.tsx`): tab strip
 /// 36, mono 12/16.2 lines, live kokod PTY sessions
 /// (`crate::terminal`) — create/input/resize/close/output,
@@ -7877,7 +7959,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
         .py(4.0);
     for (i, session) in term.sessions.iter().enumerate() {
         let on = term.active.as_deref() == Some(session.info.id.as_str());
-        let name = session.label();
+        let name = term.tab_label(i);
         // v1 kit Tabs sm: label, then the unseen-outcome
         // detail word (Done/Failed/Idle, text3) on a
         // background tab, then a 16px close slot (glyph
@@ -7903,7 +7985,12 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             .fill(if on { t.wash(0.07) } else { Color::TRANSPARENT })
             .hover(t.wash(0.045))
             .on_press(move |s: &mut State| s.rest.term.select(i))
-            .child(icon(&TERM, 14.0).color(t.pack(0x0079_D29C)))
+            // Agent-CLI tabs carry the provider mark
+            // (v1 Tabs `mark`), shells the terminal glyph.
+            .child(match &session.cli {
+                Some((kind, _)) => crate::settings::provider_mark(kind, 14.0, t),
+                None => icon(&TERM, 14.0).color(t.pack(0x0079_D29C)),
+            })
             .child(label(
                 &name,
                 12.5,
@@ -8002,7 +8089,12 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 .center()
                 .hover(t.wash(0.05))
                 .press_fill(t.wash(0.08))
-                .on_press(|s: &mut State, _: &mut rune::Tx| s.rest.term.create())
+                // v1 + opens a menu (tabs-add: New
+                // terminal + Agent CLIs), not a shell
+                // directly.
+                .on_press(|s: &mut State, _: &mut rune::Tx| {
+                    s.rest.term_cli_menu = !s.rest.term_cli_menu;
+                })
                 .child(icon(&PLUS, 14.5).color(t.dim(if t.dark { 0.42 } else { 0.36 }))),
         )
         .child(
@@ -8199,7 +8291,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
             // Styled grid rows (v1 vt.ts runs): SGR pens
             // paint as rich spans over the mono base ink;
             // seeded scenes are plain runs, unchanged.
-            let cursor = session.cursor_paint();
+            let cursor = session.cursor_paint(s.rest.term_focused);
             for (i, paint_row) in session.paint_rows().iter().enumerate() {
                 let mut text = String::new();
                 let mut spans: Vec<Span> = Vec::new();
@@ -8414,26 +8506,14 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     && cursor_row == i
                     && session.info.alive
                 {
-                    // v1 cursor: 7px cell, bar 1 wide,
-                    // underline 1 tall at the row foot,
-                    // block the whole cell; palette cursor
-                    // colour (light rgb(38,56,78), dark
-                    // rgb(180,203,255)).
-                    #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
-                    let x = cursor_col as f32 * 7.0;
-                    let (w, h, y) = match shape {
-                        crate::terminal::CursorShape::Block => (7.0, 21.0, 0.0),
-                        crate::terminal::CursorShape::Underline => (7.0, 1.0, 20.0),
-                        _ => (1.0, 21.0, 0.0),
-                    };
-                    row_el =
-                        row_el.child(el().key("terminal-cursor").size(w, h).absolute(x, y).fill(
-                            if t.dark {
-                                Color::srgb(0x00B4_CBFF)
-                            } else {
-                                Color::srgb(0x0026_384E)
-                            },
-                        ));
+                    row_el = row_el.child(terminal_cursor_el(
+                        session,
+                        cursor_col,
+                        shape,
+                        t,
+                        mono,
+                        "terminal-cursor",
+                    ));
                 }
                 screen = screen.child(row_el);
             }
@@ -11304,6 +11384,118 @@ fn dialog_view(s: &State, t: Tokens) -> El {
     }
 }
 
+/// Agent CLIs the new-terminal menu offers (v1
+/// `selectableProviders(providers).filter(available
+/// && binary_path)`): Cursor's entry only where it
+/// is still needed beside Grok Build.
+fn agent_clis(catalog: &[crate::daemon::ProviderRow]) -> Vec<&crate::daemon::ProviderRow> {
+    let grok = catalog.iter().find(|p| p.kind == "grok-build");
+    catalog
+        .iter()
+        .filter(|p| {
+            p.available
+                && p.binary_path.as_deref().is_some_and(|b| !b.is_empty())
+                && match grok {
+                    None => true,
+                    Some(grok) => p.kind != "cursor" || (p.available && !grok.available),
+                }
+        })
+        .collect()
+}
+
+/// New-terminal menu (v1 tabs-add `AddMenu`, 216
+/// wide): New terminal, then Agent CLIs when any
+/// provider binary is available. Anchored under
+/// the pane header's + (seeded window geometry,
+/// like the context menu clamp).
+fn term_cli_menu(s: &State, t: Tokens) -> Option<El> {
+    if !s.rest.term_cli_menu {
+        return None;
+    }
+    fn item(
+        key: String,
+        name: &str,
+        leading: El,
+        t: Tokens,
+        on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+    ) -> El {
+        row()
+            .key(key)
+            .role("menuitem")
+            .label(name.to_owned())
+            .min_h(26.0)
+            .items_center()
+            .gap(8.0)
+            .px(8.0)
+            .py(1.0)
+            .radius(8.0)
+            .hover(t.wash(0.05))
+            .on_press(on_press)
+            .child(leading)
+            .child(
+                label(name, 13.5, 400.0, t.text)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+    }
+    let mut panel = col()
+        .key("terminal-cli")
+        .w(216.0)
+        .padding(4.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .child(item(
+            "terminal-cli-shell".to_owned(),
+            "New terminal",
+            icon(&TERM, 14.0).color(t.dim(0.65)),
+            t,
+            |s: &mut State, tx: &mut rune::Tx| {
+                s.rest.term_cli_menu = false;
+                s.rest.term.create();
+                tx.focus("terminal-screen", false);
+            },
+        ));
+    let clis = agent_clis(&s.catalog);
+    if !clis.is_empty() {
+        panel = panel
+            .child(el().h(1.0).mx(8.0).my(4.0).fill(t.wash(0.08)))
+            .child(
+                label("Agent CLIs", 11.0, 500.0, t.dim(0.55))
+                    .px(8.0)
+                    .py(2.0),
+            );
+        for provider in clis {
+            let kind = provider.kind.clone();
+            let display = provider.display_name.clone();
+            let binary = provider.binary_path.clone().unwrap_or_default();
+            panel = panel.child(item(
+                format!("terminal-cli-{kind}"),
+                &display,
+                crate::settings::provider_mark(&kind, 14.0, t),
+                t,
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.rest.term_cli_menu = false;
+                    s.rest.term.create_cli(&kind, &display, &binary);
+                    tx.focus("terminal-screen", false);
+                },
+            ));
+        }
+    }
+    Some(
+        el().key("terminal-cli-scrim")
+            .w_full()
+            .h_full()
+            .on_press(|s: &mut State| {
+                s.rest.term_cli_menu = false;
+            })
+            .child(panel.absolute(1280.0 - 216.0 - 16.0, 92.0))
+            .absolute(0.0, 0.0),
+    )
+}
+
 /// Right-click context menu (v1 ContextMenu +
 /// MenuItem at the pointer, 192 wide): Find,
 /// Command history, Copy, Explain this, Fix this
@@ -11672,6 +11864,9 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     }
     if s.rest.find_open {
         return Some(find_bar(s, t));
+    }
+    if let Some(menu) = term_cli_menu(s, t) {
+        return Some(menu);
     }
     if let Some(menu) = term_menu(s, t) {
         return Some(menu);
@@ -14589,5 +14784,70 @@ mod tests {
         assert!(term_menu(&s, Tokens::of(crate::Mode::Light)).is_none());
         s.rest.term_menu = Some((900.0, 300.0));
         assert!(term_menu(&s, Tokens::of(crate::Mode::Light)).is_some());
+    }
+
+    #[test]
+    fn agent_cli_menu_filter_and_find_back_guard() {
+        use crate::daemon::ProviderRow;
+        let row = |kind: &str, available: bool, binary: Option<&str>| ProviderRow {
+            kind: kind.to_owned(),
+            display_name: kind.to_owned(),
+            available,
+            unavailable_reason: None,
+            version: None,
+            binary_path: binary.map(str::to_owned),
+            supported_efforts: Vec::new(),
+            models: Vec::new(),
+            instances: Vec::new(),
+        };
+        // Available + binary only; Cursor drops out
+        // beside an available Grok Build (v1
+        // `selectableProviders`), stays without it.
+        let catalog = vec![
+            row("codex", true, Some("/bin/codex")),
+            row("claude-code", false, Some("/bin/claude")),
+            row("pi", true, None),
+            row("cursor", true, Some("/bin/cursor")),
+            row("grok-build", true, Some("/bin/grok")),
+        ];
+        let kinds: Vec<&str> = agent_clis(&catalog)
+            .iter()
+            .map(|p| p.kind.as_str())
+            .collect();
+        assert_eq!(kinds, ["codex", "grok-build"]);
+        let no_grok = vec![row("cursor", true, Some("/bin/cursor"))];
+        assert_eq!(agent_clis(&no_grok).len(), 1);
+        // Menu paints only when open.
+        let mut s = State::default();
+        assert!(term_cli_menu(&s, Tokens::of(crate::Mode::Light)).is_none());
+        s.catalog = catalog;
+        s.rest.term_cli_menu = true;
+        assert!(term_cli_menu(&s, Tokens::of(crate::Mode::Light)).is_some());
+        // Escape closes it (v1 Menu).
+        let mut tx = rune::Tx::default();
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        assert!(key(&mut s, &esc, &mut tx));
+        assert!(!s.rest.term_cli_menu);
+        // ⇧⌘G steps back only outside the terminal:
+        // a focused terminal keeps the key (v1
+        // `findPane`), find index untouched there.
+        s.rest.find_open = true;
+        s.rest.find_index = 2;
+        let back = KeyEvent {
+            key: Key::Command('g'),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..rune::Mods::default()
+            },
+        };
+        s.rest.term_focused = true;
+        assert!(!key(&mut s, &back, &mut tx), "terminal keeps ⇧⌘G");
+        assert_eq!(s.rest.find_index, 2);
+        s.rest.term_focused = false;
+        assert!(key(&mut s, &back, &mut tx), "pane steps back");
     }
 }

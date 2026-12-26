@@ -5859,6 +5859,10 @@ impl Features {
         };
         let terminal_id = session.info.id.clone();
         let machine = self.login_term_machine.clone();
+        // Typing restarts the cursor solid (v1).
+        if let Some(session) = &mut self.login_term {
+            session.restart_blink();
+        }
         self.login_term_outbox.push((
             machine,
             crate::terminal::Out::Input {

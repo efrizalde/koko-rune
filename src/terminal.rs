@@ -76,8 +76,10 @@
 //! (docs/owed-term-signin-r10.md); explain/fix
 //! staging, the right-click menu, SGR-pixels and
 //! the synchronized-output hold landed round11
-//! (docs/owed-staging-r11.md). Owed: blink/overline
-//! paint (docs/terminal-r5.md).
+//! (docs/owed-staging-r11.md). Cursor blink/inactive
+//! outline and the agent-CLI create landed r38
+//! (docs/termfind-r38.md); SGR blink/overline pens
+//! stay unpainted, as v1 paints neither.
 
 use serde_json::{Value, json};
 
@@ -191,6 +193,9 @@ pub enum Out {
         cols: u16,
         /// Fitted rows.
         rows: u16,
+        /// Agent CLI argv (v1 `create([binary_path])`);
+        /// `None` opens the shell.
+        command: Option<Vec<String>>,
     },
     /// `terminals.subscribe` with scrollback replay.
     Subscribe {
@@ -263,10 +268,14 @@ impl Out {
                 thread_id,
                 cols,
                 rows,
+                command,
             } => {
                 let mut params = scoped(thread_id);
                 params["cols"] = json!(cols);
                 params["rows"] = json!(rows);
+                if let Some(command) = command {
+                    params["command"] = json!(command);
+                }
                 ("terminals.create", params)
             }
             Self::Subscribe { terminal_id } => (
@@ -702,6 +711,9 @@ pub enum CursorShape {
     Underline,
     /// Bar.
     Bar,
+    /// Inactive outline (v1 `cursorInactiveStyle`:
+    /// unfocused, a 1px box inside the cell).
+    Outline,
 }
 
 /// The VT grid (v1 `terminal/vt.ts` at 49fe014, ported
@@ -728,6 +740,16 @@ struct Grid {
     reverse_wrap: bool,
     cursor_visible: bool,
     cursor_shape: CursorShape,
+    /// DECSCUSR blink (`None` = the pane option, v1
+    /// `cursorBlink`): odd styles blink, even steady.
+    cursor_blink: Option<bool>,
+    /// Pane blink option (v1 `blinkOption`, set true
+    /// by the desktop pane; DECSET 12 changes it).
+    blink_option: bool,
+    /// Cursor shown at least once (v1
+    /// `cursorInitialized`: first focus, or an
+    /// alternate-screen switch).
+    cursor_initialized: bool,
     mouse_tracking: u16,
     mouse_sgr: bool,
     mouse_pixels: bool,
@@ -936,6 +958,18 @@ pub struct Session {
     /// update, paint keeps the frame from before the
     /// hold; the grid itself keeps folding.
     held_frame: Option<HeldFrame>,
+    /// Agent CLI this tab was opened as (kind +
+    /// display name, v1 tab `cli`); `None` = shell.
+    pub cli: Option<(String, String)>,
+    /// Cursor blink phase (v1 `blinkOn`): solid
+    /// until the 600 ms tick turns it off.
+    blink_on: bool,
+    /// Tick-clock seconds of the last blink toggle
+    /// or typing restart (v1 interval + `restart`).
+    blink_at: f64,
+    /// Last tick-clock seconds seen, so focus/typing
+    /// restarts between ticks use the same clock.
+    tick_now: f64,
 }
 
 /// The frame paint keeps during a synchronized
@@ -1205,6 +1239,10 @@ impl Session {
             find_match: None,
             pressed_button: None,
             held_frame: None,
+            cli: None,
+            blink_on: true,
+            blink_at: 0.0,
+            tick_now: 0.0,
         }
     }
 
@@ -1271,7 +1309,7 @@ impl Session {
         // ends it paints whole.
         let before = self.held_frame.is_none().then(|| HeldFrame {
             rows: self.paint_rows(),
-            cursor: self.cursor_paint(),
+            cursor: self.cursor_paint(self.focused),
             since: std::time::Instant::now(),
         });
         self.push_text(&text);
@@ -1348,13 +1386,87 @@ impl Session {
         self.grid.paint_rows()
     }
 
-    /// Cursor paint position (row index into paint_rows,
-    /// column, shape), when visible on a live grid.
-    pub fn cursor_paint(&self) -> Option<(usize, usize, CursorShape)> {
+    /// Whether the cursor blinks now (v1 `blink`):
+    /// DECSCUSR blink, else the pane option, only
+    /// while focused and shown. Reduced motion has
+    /// no signal in this app yet (owed, doc'd).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn cursor_blinking(&self, focused: bool) -> bool {
+        self.grid.cursor_blink.unwrap_or(self.grid.blink_option)
+            && focused
+            && self.grid.cursor_visible
+            && self.info.alive
+    }
+
+    /// One blink tick (v1 600 ms interval): toggles
+    /// while blinking and the window shows; solid
+    /// again the moment blinking stops. True when
+    /// paint changed.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameters; an enum would only rename them"
+    )]
+    pub fn tick_blink(&mut self, now: f64, focused: bool, window_visible: bool) -> bool {
+        self.tick_now = now;
+        if !self.cursor_blinking(focused) {
+            let changed = !self.blink_on;
+            self.blink_on = true;
+            self.blink_at = now;
+            return changed;
+        }
+        if window_visible && now - self.blink_at >= 0.6 {
+            self.blink_on = !self.blink_on;
+            self.blink_at = now;
+            return true;
+        }
+        false
+    }
+
+    /// Typing restarts the cursor solid (v1
+    /// `setRestart` on a key that sends bytes), from
+    /// the last tick's clock.
+    pub fn restart_blink(&mut self) {
+        self.blink_on = true;
+        self.blink_at = self.tick_now;
+    }
+
+    /// Screen took focus (v1 onFocus):
+    /// `cursorInitialized` sets, blink restarts solid.
+    pub fn note_focus(&mut self) {
+        self.focused = true;
+        self.grid.cursor_initialized = true;
+        self.restart_blink();
+    }
+
+    /// Screen lost focus (v1 onBlur): the outline
+    /// paints steady.
+    pub fn note_blur(&mut self) {
+        self.focused = false;
+        self.restart_blink();
+    }
+
+    /// Cursor paint position (row index into
+    /// paint_rows, column, shape), when v1 would
+    /// draw it: initialized, shown, alive, and not
+    /// in a blink-off phase; unfocused it is the
+    /// inactive outline, never blinking.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn cursor_paint(&self, focused: bool) -> Option<(usize, usize, CursorShape)> {
         if let Some(held) = &self.held_frame {
             return held.cursor;
         }
-        if !self.grid.cursor_visible || self.info.id.is_empty() {
+        if !self.grid.cursor_visible
+            || !self.grid.cursor_initialized
+            || !self.info.alive
+            || self.info.id.is_empty()
+            || (focused && !self.blink_on)
+        {
             return None;
         }
         let seeded = self.grid.history.is_empty()
@@ -1371,8 +1483,31 @@ impl Session {
         Some((
             base + self.grid.y,
             self.grid.x.min(self.grid.cols - 1),
-            self.grid.cursor_shape,
+            if focused {
+                self.grid.cursor_shape
+            } else {
+                CursorShape::Outline
+            },
         ))
+    }
+
+    /// Cursor colour override (v1 `cursorOverride`
+    /// from OSC 12, else the theme palette cursor);
+    /// `None` paints the fixed palette colour.
+    pub fn cursor_color(&self) -> Option<(u8, u8, u8)> {
+        self.grid.cursor_override.or(self.grid.theme_cursor)
+    }
+
+    /// Glyph under a block cursor (v1 paints it in
+    /// the surface colour over the block); blank
+    /// cells paint a space.
+    pub fn cursor_char(&self) -> String {
+        let row = &self.grid.buf().screen[self.grid.y];
+        let col = self.grid.x.min(self.grid.cols - 1);
+        match row.cells.get(col) {
+            Some(cell) if !cell.text.is_empty() && cell.text != "\0" => cell.text.clone(),
+            _ => " ".to_owned(),
+        }
     }
 
     /// Resolves a pen colour through palette overrides.
@@ -1825,6 +1960,9 @@ impl Grid {
             reverse_wrap: false,
             cursor_visible: true,
             cursor_shape: CursorShape::Default,
+            cursor_blink: None,
+            blink_option: true,
+            cursor_initialized: false,
             mouse_tracking: 0,
             mouse_sgr: false,
             mouse_pixels: false,
@@ -2538,6 +2676,7 @@ impl Grid {
     fn soft_reset(&mut self) {
         self.cursor_visible = true;
         self.cursor_shape = CursorShape::Default;
+        self.cursor_blink = None;
         self.buf_mut().top = 0;
         self.buf_mut().bottom = self.rows - 1;
         self.pen = Pen::default();
@@ -2557,11 +2696,17 @@ impl Grid {
     fn full_reset(&mut self) {
         let (cols, rows) = (self.cols, self.rows);
         let next_id = self.next_id;
+        // v1 fullReset keeps the pane blink option and
+        // the initialized flag; shape/blink clear.
+        let blink_option = self.blink_option;
+        let cursor_initialized = self.cursor_initialized;
         *self = Self::new(
             u16::try_from(cols).unwrap_or(COLS),
             u16::try_from(rows).unwrap_or(ROWS),
         );
         self.next_id = next_id;
+        self.blink_option = blink_option;
+        self.cursor_initialized = cursor_initialized;
     }
 
     /// Private mode set/reset (CSI ? Pm h/l). Returns a
@@ -2578,7 +2723,7 @@ impl Grid {
             }
             7 => self.wrap = on,
             9 => self.mouse_tracking = if on { 9 } else { 0 },
-            12 => {}
+            12 => self.blink_option = on,
             25 => self.cursor_visible = on,
             45 => self.reverse_wrap = on,
             47 | 1047 => {
@@ -2587,6 +2732,7 @@ impl Grid {
                 } else {
                     self.leave_alt(false);
                 }
+                self.cursor_initialized = true;
             }
             66 => self.application_keypad = on,
             1000 => self.mouse_tracking = if on { 1000 } else { 0 },
@@ -2626,6 +2772,7 @@ impl Grid {
                 } else {
                     self.leave_alt(true);
                 }
+                self.cursor_initialized = true;
             }
             2026 => self.synchronized = on,
             _ => {}
@@ -3079,6 +3226,7 @@ impl Session {
                 1 => i64::from(self.application_cursor),
                 6 => i64::from(self.grid.origin),
                 7 => i64::from(self.grid.wrap),
+                12 => i64::from(self.grid.blink_option),
                 25 => i64::from(self.grid.cursor_visible),
                 47 | 1047 | 1049 => i64::from(self.grid.alternate),
                 1004 => i64::from(self.focus_reporting),
@@ -3118,12 +3266,22 @@ impl Session {
                 self.bracketed_paste = false;
             }
             (' ', 'q') => {
-                self.grid.cursor_shape = match param_at(&params, 0, 0) {
-                    1 | 2 => CursorShape::Block,
-                    3 | 4 => CursorShape::Underline,
-                    5 | 6 => CursorShape::Bar,
-                    _ => CursorShape::Default,
-                };
+                // DECSCUSR (v1 `cursorStyle`): 0 back to
+                // the pane default, odd styles blink.
+                let style = param_at(&params, 0, 0);
+                if style == 0 {
+                    self.grid.cursor_shape = CursorShape::Default;
+                    self.grid.cursor_blink = None;
+                } else {
+                    self.grid.cursor_shape = if style <= 2 {
+                        CursorShape::Block
+                    } else if style <= 4 {
+                        CursorShape::Underline
+                    } else {
+                        CursorShape::Bar
+                    };
+                    self.grid.cursor_blink = Some(style % 2 == 1);
+                }
             }
             ('$', 'p') => {
                 let mode = param_at(&params, 0, 0);
@@ -3691,6 +3849,14 @@ pub struct Terminals {
     unseen: Vec<(String, Outcome)>,
     /// Notices waiting for the caller to announce.
     pub notices: Vec<Notice>,
+    /// Agent CLI (kind + display) per create in
+    /// flight, FIFO: the settle stamps its session
+    /// (v1 `kinds` map, set on create answer).
+    pending_cli: std::collections::VecDeque<Option<(String, String)>>,
+    /// Window occluded/minimized (caller told): the
+    /// blink interval skips its toggle (v1
+    /// `isWindowVisible` check inside the timer).
+    window_hidden: bool,
 }
 
 /// One sustained-output episode (v1 attention
@@ -3767,6 +3933,10 @@ impl Terminals {
             find_match: None,
             pressed_button: None,
             held_frame: None,
+            cli: None,
+            blink_on: true,
+            blink_at: 0.0,
+            tick_now: 0.0,
         }];
         self.active = Some(String::new());
     }
@@ -3849,28 +4019,99 @@ impl Terminals {
     /// New-terminal button: ask the daemon; the tab appears
     /// when it answers, never faked locally.
     pub fn create(&mut self) {
+        self.create_command(None, None);
+    }
+
+    /// Agent-CLI menu pick (v1 `create([binary_path],
+    /// kind)`): a new tab running that CLI.
+    pub fn create_cli(&mut self, kind: &str, display_name: &str, binary_path: &str) {
+        self.create_command(
+            Some(vec![binary_path.to_owned()]),
+            Some((kind.to_owned(), display_name.to_owned())),
+        );
+    }
+
+    fn create_command(&mut self, command: Option<Vec<String>>, cli: Option<(String, String)>) {
         if self.seeded {
             return;
         }
         self.loading = true;
         self.error = None;
         let (cols, rows) = self.pane_size();
+        self.pending_cli.push_back(cli);
         self.outbox.push(Out::Create {
             thread_id: self.scope.clone().flatten(),
             cols: cols.max(20),
             rows,
+            command,
         });
     }
 
+    /// Tab label at `index`: an agent-CLI tab reads
+    /// `{display} {n}` among its kind (v1
+    /// TerminalPane `label`); shells keep
+    /// [`Session::label`].
+    pub fn tab_label(&self, index: usize) -> String {
+        let Some(session) = self.sessions.get(index) else {
+            return String::new();
+        };
+        match &session.cli {
+            Some((kind, display)) => {
+                let n = self.sessions[..=index]
+                    .iter()
+                    .filter(|s| s.cli.as_ref().is_some_and(|(k, _)| k == kind))
+                    .count();
+                format!("{display} {n}")
+            }
+            None => session.label(),
+        }
+    }
+
     /// Tab picked. Looking at it clears its marker
-    /// (v1 `terminalAttention.viewed`).
+    /// (v1 `terminalAttention.viewed`). The screen
+    /// remounts per tab in v1, so its cursor starts
+    /// uninitialized and solid until focus lands.
     pub fn select(&mut self, index: usize) {
         if let Some(session) = self.sessions.get(index) {
             self.active = Some(session.info.id.clone());
             let id = session.info.id.clone();
             self.unseen.retain(|(seen, _)| *seen != id);
+            if let Some(session) = self.sessions.get_mut(index) {
+                session.grid.cursor_initialized = false;
+                session.restart_blink();
+            }
             self.ensure_subscribed(index);
             self.ensure_pane_size(index);
+        }
+    }
+
+    /// Window visibility for the blink timer (v1
+    /// `isWindowVisible` inside the interval).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
+    pub fn set_window_visible(&mut self, visible: bool) {
+        self.window_hidden = !visible;
+    }
+
+    /// Whether the active cursor is blinking: the
+    /// caller keeps polling while it is.
+    pub fn blink_active(&self) -> bool {
+        self.focused
+            && self
+                .active_session()
+                .is_some_and(|session| session.cursor_blinking(true))
+    }
+
+    /// Blink tick for the active session; true when
+    /// paint changed.
+    pub fn tick_blink(&mut self, now: f64) -> bool {
+        let focused = self.focused;
+        let visible = !self.window_hidden;
+        match self.active_session_mut() {
+            Some(session) => session.tick_blink(now, focused, visible),
+            None => false,
         }
     }
 
@@ -4344,6 +4585,9 @@ impl Terminals {
     /// input stream as keys and paste.
     pub fn focus_in(&mut self) {
         self.focused = true;
+        if let Some(session) = self.active_session_mut() {
+            session.note_focus();
+        }
         if self
             .active_session()
             .is_some_and(|session| session.focus_reporting)
@@ -4355,6 +4599,9 @@ impl Terminals {
     /// Screen lost focus; see [`Self::focus_in`].
     pub fn focus_out(&mut self) {
         self.focused = false;
+        if let Some(session) = self.active_session_mut() {
+            session.note_blur();
+        }
         if self
             .active_session()
             .is_some_and(|session| session.focus_reporting)
@@ -4381,6 +4628,10 @@ impl Terminals {
         let Some(bytes) = key_bytes(event, cursor) else {
             return false;
         };
+        // Typing restarts the cursor solid (v1).
+        if let Some(session) = self.active_session_mut() {
+            session.restart_blink();
+        }
         self.send_raw(&bytes)
     }
 
@@ -4626,22 +4877,39 @@ impl Terminals {
             In::Created(Ok(info)) => {
                 self.loading = false;
                 self.error = None;
+                let cli = self.pending_cli.pop_front().flatten();
                 if info.id.trim().is_empty() {
                     self.error = Some("Daemon created a terminal without an id".to_owned());
                     return None;
                 }
                 let id = info.id.clone();
                 match self.sessions.iter_mut().find(|s| s.info.id == id) {
-                    Some(session) => session.info = info,
-                    None => self.sessions.push(Session::new(info)),
+                    Some(session) => {
+                        session.info = info;
+                        session.cli = cli;
+                    }
+                    None => {
+                        let mut session = Session::new(info);
+                        session.cli = cli;
+                        self.sessions.push(session);
+                    }
                 }
                 self.active = Some(id);
                 let at = self.sessions.len() - 1;
                 self.ensure_subscribed(at);
+                // Screen already focused (menu pick
+                // focuses it): the new tab's cursor
+                // initializes like v1's attach focus.
+                if self.focused
+                    && let Some(session) = self.active_session_mut()
+                {
+                    session.note_focus();
+                }
                 None
             }
             In::Created(Err(reason)) => {
                 self.loading = false;
+                self.pending_cli.pop_front();
                 self.error = Some(format!("Terminal create failed: {reason}"));
                 None
             }
@@ -5203,9 +5471,30 @@ mod tests {
                 thread_id: None,
                 cols: COLS,
                 rows: ROWS,
+                command: None,
             }
             .call(),
             ("terminals.create", json!({ "cols": COLS, "rows": ROWS }))
+        );
+        // Agent CLI create carries the argv (v1
+        // `create([binary_path], kind)`).
+        assert_eq!(
+            Out::Create {
+                thread_id: Some("t1".into()),
+                cols: COLS,
+                rows: ROWS,
+                command: Some(vec!["/usr/bin/codex".into()]),
+            }
+            .call(),
+            (
+                "terminals.create",
+                json!({
+                    "thread_id": "t1",
+                    "cols": COLS,
+                    "rows": ROWS,
+                    "command": ["/usr/bin/codex"],
+                })
+            )
         );
         let (method, params) = Out::Input {
             terminal_id: "term-1".into(),
@@ -5546,6 +5835,7 @@ mod tests {
                 thread_id: Some("t1".into()),
                 cols: COLS,
                 rows: ROWS,
+                command: None,
             }]
         );
         term.outbox.clear();
@@ -5594,6 +5884,109 @@ mod tests {
         term.apply(In::Created(Err("no shell".into())));
         assert!(term.sessions.is_empty());
         assert!(term.error.as_deref().unwrap().contains("create failed"));
+    }
+
+    #[test]
+    fn cursor_blink_outline_and_agent_cli_create() {
+        let mut term = Terminals::default();
+        term.open(Some("t1".into()));
+        term.outbox.clear();
+        term.apply(In::Listed(Ok(vec![info("term-1")])));
+        term.outbox.clear();
+        let out = |term: &mut Terminals, bytes: &[u8]| {
+            term.apply(In::Output {
+                terminal_id: "term-1".into(),
+                bytes: bytes.to_vec(),
+            });
+        };
+        out(&mut term, b"$ ls");
+        // Uninitialized: no cursor until first focus
+        // (v1 `cursorInitialized`).
+        assert_eq!(term.active_session().unwrap().cursor_paint(false), None);
+        term.focus_in();
+        let session = term.active_session().unwrap();
+        assert_eq!(
+            session.cursor_paint(true).map(|(_, _, shape)| shape),
+            Some(CursorShape::Default),
+            "focused bar (default shape)"
+        );
+        assert_eq!(
+            session.cursor_paint(false).map(|(_, _, shape)| shape),
+            Some(CursorShape::Outline),
+            "unfocused outline"
+        );
+        // Blink: 600 ms toggle while focused, solid
+        // on blur, hidden window skips the toggle.
+        assert!(term.blink_active());
+        assert!(!term.tick_blink(0.5));
+        assert!(term.tick_blink(0.6), "blink off");
+        assert_eq!(term.active_session().unwrap().cursor_paint(true), None);
+        assert!(
+            term.active_session().unwrap().cursor_paint(false).is_some(),
+            "outline never blinks"
+        );
+        term.set_window_visible(false);
+        assert!(!term.tick_blink(1.2), "hidden window skips");
+        term.set_window_visible(true);
+        assert!(term.tick_blink(1.2), "blink back on");
+        term.tick_blink(1.8);
+        term.focus_out();
+        assert!(
+            term.active_session().unwrap().cursor_paint(false).is_some(),
+            "blur restarts solid"
+        );
+        assert!(!term.blink_active());
+        // DECSCUSR steady block (2) stops the blink;
+        // the glyph under it paints over the block.
+        term.focus_in();
+        out(&mut term, b"\x1b[2 q\x1b[1;3H");
+        let session = term.active_session().unwrap();
+        assert!(!session.cursor_blinking(true), "even style is steady");
+        assert_eq!(
+            session.cursor_paint(true).map(|(_, _, shape)| shape),
+            Some(CursorShape::Block)
+        );
+        assert_eq!(session.cursor_char(), "l");
+        // DECSCUSR 0 returns to the pane option;
+        // DECSET 12 turns that option off.
+        out(&mut term, b"\x1b[0 q");
+        assert!(term.active_session().unwrap().cursor_blinking(true));
+        out(&mut term, b"\x1b[?12l");
+        assert!(!term.active_session().unwrap().cursor_blinking(true));
+        out(&mut term, b"\x1b[?12h\x1b[5 q");
+        assert!(term.active_session().unwrap().cursor_blinking(true));
+        // OSC 12 cursor colour wins over the palette.
+        out(&mut term, b"\x1b]12;rgb:ff/00/00\x07");
+        assert_eq!(
+            term.active_session().unwrap().cursor_color(),
+            Some((255, 0, 0))
+        );
+        // Agent CLI create: argv on the wire, kind
+        // stamped on the settle, numbered tab label.
+        term.outbox.clear();
+        term.create_cli("codex", "Codex", "/usr/bin/codex");
+        assert_eq!(
+            term.outbox,
+            [Out::Create {
+                thread_id: Some("t1".into()),
+                cols: COLS,
+                rows: ROWS,
+                command: Some(vec!["/usr/bin/codex".into()]),
+            }]
+        );
+        term.apply(In::Created(Ok(info("term-2"))));
+        assert_eq!(term.tab_label(1), "Codex 1");
+        term.create_cli("codex", "Codex", "/usr/bin/codex");
+        term.apply(In::Created(Ok(info("term-3"))));
+        assert_eq!(term.tab_label(2), "Codex 2");
+        assert_eq!(term.tab_label(1), "Codex 1");
+        // A failed create consumes its pending kind:
+        // the next shell tab is not stamped.
+        term.create_cli("codex", "Codex", "/usr/bin/codex");
+        term.apply(In::Created(Err("no binary".into())));
+        term.create();
+        term.apply(In::Created(Ok(info("term-4"))));
+        assert_eq!(term.active_session().unwrap().cli, None);
     }
 
     #[test]
@@ -6049,10 +6442,10 @@ mod tests {
         out(&mut term, b"\x1b[?2026h\x1b[?25l");
         let session = term.active_session().unwrap();
         assert!(session.synchronized_output());
-        assert!(session.cursor_paint().is_some(), "held frame");
+        assert!(session.cursor_paint(false).is_some(), "held frame");
         out(&mut term, b"\x1b[?2026l");
         assert!(!term.active_session().unwrap().synchronized_output());
-        assert_eq!(term.active_session().unwrap().cursor_paint(), None);
+        assert_eq!(term.active_session().unwrap().cursor_paint(false), None);
         out(&mut term, b"\x1b[?25h");
         // OSC 8 link pen + palette override query.
         out(
