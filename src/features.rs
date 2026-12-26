@@ -700,13 +700,13 @@ pub fn usage_since(now_unix: i64, period: usize) -> Option<String> {
 
 /// Recombine split rows (v1 `combine`): filter to one
 /// provider when set, group by provider or by row key.
-pub fn combine_usage(rows: &[UsageRow], provider: &str, by_provider: bool) -> Vec<UsageRow> {
+pub fn combine_usage(rows: &[UsageRow], provider: &str, by_provider: usize) -> Vec<UsageRow> {
     let mut groups: Vec<UsageRow> = Vec::new();
     for row in rows {
         if !provider.is_empty() && row.provider.as_deref() != Some(provider) {
             continue;
         }
-        let key = if by_provider {
+        let key = if by_provider > 0 {
             row.provider.clone().unwrap_or_default()
         } else {
             row.key.clone()
@@ -812,7 +812,11 @@ pub fn activity_buckets(
                 let (y, mo) = (m.div_euclid(12), m.rem_euclid(12));
                 (
                     format!("{y:04}-{:02}", mo + 1),
-                    format!("{} {:02}", MONTH_SHORT[mo as usize], y.rem_euclid(100)),
+                    format!(
+                        "{} {:02}",
+                        MONTH_SHORT[usize::try_from(mo).unwrap_or(0).min(11)],
+                        y.rem_euclid(100)
+                    ),
                 )
             } else {
                 let at = since_rfc3339((start + i) * unit, 0);
@@ -851,7 +855,7 @@ pub fn activity_buckets(
             }
             let y: i64 = row.key[..4].parse().unwrap_or(year);
             let m: i64 = row.key[5..7].parse().unwrap_or(1);
-            ((y * 12 + m - 1 - first_month) / stride) as usize
+            usize::try_from((y * 12 + m - 1 - first_month) / stride).unwrap_or(usize::MAX)
         } else {
             match buckets.iter().position(|b| b.key == row.key) {
                 Some(i) => i,
@@ -902,7 +906,7 @@ pub fn usage_ceiling(max: f64, metric: usize) -> f64 {
 
 /// Provider chart colour (v1 ActivityChart COLORS,
 /// dark/light pair); unknown providers share slate.
-pub fn provider_color(key: &str, light: bool) -> u32 {
+pub fn provider_color(key: &str, light: usize) -> u32 {
     let pair = match key {
         "claude-code" => (0xF0_8555, 0xC8_5728),
         "codex" => (0xE4_E6EF, 0x3B_4558),
@@ -915,7 +919,7 @@ pub fn provider_color(key: &str, light: bool) -> u32 {
         "acp" => (0xE9_BC5C, 0xAD_7817),
         _ => return 0x81_92AC,
     };
-    if light { pair.1 } else { pair.0 }
+    if light > 0 { pair.1 } else { pair.0 }
 }
 
 // ---------------------------------------------------------------- limits
@@ -7836,7 +7840,7 @@ mod tests {
         assert!(monthly.stride > 1 && monthly.buckets.len() <= 30);
         assert_eq!(usage_ceiling(0.0, 0), 0.0);
         assert_eq!(usage_ceiling(9.0, 0), 10.0);
-        let providers = combine_usage(&rows, "", true);
+        let providers = combine_usage(&rows, "", 1);
         assert_eq!(
             providers.iter().find(|r| r.key == "codex").unwrap().turns,
             8

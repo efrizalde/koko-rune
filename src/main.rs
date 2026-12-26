@@ -12579,9 +12579,17 @@ fn usage_metric_text(n: f64, metric: usize) -> String {
                 features::format_usd(n)
             }
         }
-        #[expect(clippy::cast_possible_truncation, reason = "turn count display")]
-        2 => format!("{}", n as u64),
-        #[expect(clippy::cast_possible_truncation, reason = "token count display")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "turn count display, non-negative"
+        )]
+        2 => format!("{}", n.max(0.0) as u64),
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "token count display, clamped"
+        )]
         _ => features::format_tokens(n.max(0.0) as u64),
     }
 }
@@ -12597,7 +12605,7 @@ fn usage_chart(s: &State, t: Tokens, summary: &features::UsageSummary) -> El {
     let f = &s.features;
     let metric = f.usage_metric.min(2);
     let mut providers = if summary.rows.first().is_some_and(|r| r.provider.is_some()) {
-        features::combine_usage(&summary.rows, "", true)
+        features::combine_usage(&summary.rows, "", 1)
     } else {
         Vec::new()
     };
@@ -12629,8 +12637,12 @@ fn usage_chart(s: &State, t: Tokens, summary: &features::UsageSummary) -> El {
         .filter(|p| provider.is_empty() || p.key == provider)
         .collect();
     #[expect(clippy::cast_precision_loss, reason = "layout height")]
-    let frame: f32 = (if visible.len() == 2 { 300.0_f32 } else { 278.0_f32 })
-        .max(66.0 + 58.0 * visible.len() as f32)
+    let frame: f32 = (if visible.len() == 2 {
+        300.0_f32
+    } else {
+        278.0_f32
+    })
+    .max(66.0 + 58.0 * visible.len() as f32)
         + if total.unmeasured_turns > 0 {
             18.0
         } else {
@@ -12753,7 +12765,7 @@ fn usage_chart(s: &State, t: Tokens, summary: &features::UsageSummary) -> El {
                         .child(
                             el().size(8.0, 8.0)
                                 .radius(4.0)
-                                .fill(hue(features::provider_color(&p.key, !t.dark))),
+                                .fill(hue(features::provider_color(&p.key, usize::from(!t.dark)))),
                         )
                         .child(settings::provider_mark(&p.key, 15.0, t))
                         .child(label(features::provider_name(&p.key), 13.0, 500.0, t.text))
@@ -12910,7 +12922,7 @@ fn usage_chart(s: &State, t: Tokens, summary: &features::UsageSummary) -> El {
                     el().w_full()
                         .h(px.max(2.0))
                         .radius(2.0)
-                        .fill(hue(features::provider_color(key, !t.dark))),
+                        .fill(hue(features::provider_color(key, usize::from(!t.dark)))),
                 );
             }
         }
@@ -13167,7 +13179,7 @@ fn usage_view(s: &State, t: Tokens) -> El {
                     header = header.child(label(name, 12.0, 600.0, t.dim(0.55)).w(76.0));
                 }
                 let mut table = col().key("usage-rows").gap(2.0).child(header);
-                let mut rows = features::combine_usage(&summary.rows, &f.usage_provider, false);
+                let mut rows = features::combine_usage(&summary.rows, &f.usage_provider, 0);
                 if f.usage_group == 3 {
                     rows.sort_by(|a, b| b.key.cmp(&a.key));
                 } else {
