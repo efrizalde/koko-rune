@@ -121,7 +121,7 @@ glyphs! {
     WARN = r#"<path d="M12 4 21 20H3Z" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor"/>"#;
     // Lucide list-tree (49fe014 tab icon: tree branches
     // left of three bars, no list dots).
-    LIST_TREE = r#"<path d="M21 12h-8M21 5H8M21 19h-8M3 5v5c0 1.1.9 2 2 2h3M3 10v7c0 1.1.9 2 2 2h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    LIST_TREE = r#"<path d="M21 12h-8M21 6H8M21 18h-8M3 6v4c0 1.1.9 2 2 2h3M3 10v6c0 1.1.9 2 2 2h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X = r#"<path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
     MORE = r#"<path d="M5 12h.01M12 12h.01M19 12h.01" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>"#;
     CHEV_D = r#"<path d="m6 9.5 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;

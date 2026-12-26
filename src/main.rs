@@ -4857,7 +4857,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     .items_center()
                     .gap(7.0)
                     .mr(12.0)
-                    .child(icon(&SWAP, 16.0).color(t.chrome()))
+                    .child(icon(&SWAP, 16.0).color(t.dim(if t.dark { 0.78 } else { 0.64 })))
                     .child(label("Hand off", 13.0, 400.0, t.dim(0.72))),
             )
             .child(chrome_button("tb-more", &DOTS, t, t.chrome()))
@@ -4967,7 +4967,12 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .items_center()
             .gap(8.0)
             .pr(20.0)
-            .child(chrome_button("tb-swap", &SWAP, t, t.chrome()))
+            .child(chrome_button(
+                "tb-swap",
+                &SWAP,
+                t,
+                t.dim(if t.dark { 0.78 } else { 0.64 }),
+            ))
             .child(chrome_button("tb-term", &DOTS, t, t.chrome()))
             .child(chrome_button("tb-split", &PANEL_R, t, t.panel_chrome()))
             .child(dock_toggle(t));
@@ -5005,7 +5010,12 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .items_center()
             .gap(8.0)
             .pr(20.0)
-            .child(chrome_button("tb-swap", &SWAP, t, t.chrome()))
+            .child(chrome_button(
+                "tb-swap",
+                &SWAP,
+                t,
+                t.dim(if t.dark { 0.78 } else { 0.64 }),
+            ))
             .child(chrome_button("tb-term", &DOTS, t, t.chrome()))
             .child(chrome_button("tb-split", &PANEL_R, t, t.panel_chrome()))
             .child(dock_toggle(t));
