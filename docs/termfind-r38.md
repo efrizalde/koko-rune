@@ -77,24 +77,32 @@ Baseline snaps: main `28ce2f9` CI 51897643138 linux
 `snaps` artifact. Seeded scenes are untouched by
 this slice (menu closed, seeded cursor none, key
 guard only), so after-snaps must match baseline
-exactly; verified below after the gate.
+exactly; verified below (CI 51907170005 linux
+`snaps` at `0de525e`, eye-checked terminal + find
+light against the refs). Delta 0.00 on every frame.
 
 | frame | baseline vs 6b5042c | after |
 | --- | --- | --- |
-| terminal light | 93.13 | (gate) |
-| terminal dark | 90.32 | (gate) |
-| find light | 93.30 | (gate) |
-| find dark | 90.48 | (gate) |
-| terminal pane 735,46-1272,812 light | 98.12 | (gate) |
-| terminal pane dark | 97.95 | (gate) |
-| find panel 816,54-1256,220 light | 96.13 | (gate) |
-| find panel dark | 95.67 | (gate) |
+| terminal light | 93.13 | 93.13 |
+| terminal dark | 90.32 | 90.32 |
+| find light | 93.30 | 93.30 |
+| find dark | 90.48 | 90.48 |
+| terminal pane 735,46-1272,812 light | 98.12 | 98.12 |
+| terminal pane dark | 97.95 | 97.95 |
+| find panel 816,54-1256,220 light | 96.13 | 96.13 |
+| find panel dark | 95.67 | 95.67 |
 
 Whole-frame residual is the seeded sidebar (no Pals
 section in the seeded scene; ref has it) + text AA,
 as measured in docs/parity-termfind-r36.md. No
 parity gain is claimed from this slice; the claim
 is behavior, with no regression.
+
+Gate: CI linux fmt + clippy `-D warnings` +
+test green (438 + 12 xtask tests; first runs
+caught a closure
+borrow and the dead DECSCUSR parse, both fixed).
+ohmyrust audit errors 0 before and after.
 
 ## Left (named, not hidden)
 
