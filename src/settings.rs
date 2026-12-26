@@ -10085,7 +10085,7 @@ fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
     let draft = if st.cleanup_folders_for == sel_key {
         st.cleanup_folders.clone()
     } else {
-        TextEdit::new(&folder_text(&cleanup))
+        TextEdit::new(folder_text(&cleanup))
     };
     let edit_key = sel_key.clone();
     let edit_pid = pid.clone();
@@ -17464,7 +17464,7 @@ mod tests {
             st.doc.as_ref().unwrap()["thread_cleanup"]["p1"]["build_output_folders"],
             serde_json::json!(["target", "out"])
         );
-        st.cleanup_folders = TextEdit::new(&DEFAULT_BUILD_OUTPUT_FOLDERS.join(", "));
+        st.cleanup_folders = TextEdit::new(DEFAULT_BUILD_OUTPUT_FOLDERS.join(", "));
         st.save_cleanup_folders("p1");
         assert_eq!(
             st.doc.as_ref().unwrap()["thread_cleanup"]["p1"]["build_output_folders"],
