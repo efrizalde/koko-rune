@@ -1385,6 +1385,7 @@ pub fn parse_diff(result: &Value) -> (Vec<ChangeRow>, Option<String>) {
 /// Environment stash UI lands it reads these rows and
 /// sends actions through [`GitStashAction::params`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "stash model ahead of its Environment UI; exercised by tests"))]
 pub struct GitStashEntry {
     /// The `stash@{index}` position; shifts as entries
     /// are created or dropped.
@@ -1403,6 +1404,7 @@ pub struct GitStashEntry {
 /// `git.stash_pop` applies and drops it, `git.stash_drop`
 /// deletes it without applying).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "stash model ahead of its Environment UI; exercised by tests"))]
 pub enum GitStashAction {
     /// `git.stash_apply`.
     Apply,
@@ -1412,6 +1414,7 @@ pub enum GitStashAction {
     Drop,
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "stash model ahead of its Environment UI; exercised by tests"))]
 impl GitStashAction {
     /// RPC method for the action.
     pub fn method(self) -> &'static str {
@@ -1454,6 +1457,7 @@ impl GitStashAction {
 }
 
 /// Parses `git.stash_list` (`{stashes:[GitStash]}`).
+#[cfg_attr(not(test), expect(dead_code, reason = "stash model ahead of its Environment UI; exercised by tests"))]
 pub fn parse_git_stashes(result: &Value) -> Vec<GitStashEntry> {
     result
         .get("stashes")
@@ -1461,7 +1465,7 @@ pub fn parse_git_stashes(result: &Value) -> Vec<GitStashEntry> {
         .map(|rows| {
             rows.iter()
                 .map(|row| GitStashEntry {
-                    index: u64_field(row, "index") as u32,
+                    index: u32::try_from(u64_field(row, "index")).unwrap_or(u32::MAX),
                     id: str_field(row, "id").trim().to_owned(),
                     message: str_field(row, "message").to_owned(),
                     created_at: row
