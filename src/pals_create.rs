@@ -28,6 +28,7 @@ use crate::pals_rpc::{
     PAL_NAME_MAX_CHARS, PAL_SOUL_MAX_CHARS, PalAvatar, PalCapabilities, PalDraft, PalModel,
     PalPreset, ProviderInstance,
 };
+use crate::settings::On;
 use crate::{State, Tokens, font, glyph, label};
 
 static CLOSE: Icon = glyph(
@@ -160,7 +161,7 @@ fn grouped(count: usize) -> String {
     let digits = count.to_string();
     let mut out = String::new();
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -207,8 +208,8 @@ pub fn problems(form: &CreateForm) -> [Option<String>; 3] {
 
 /// A problem shows once the field was used, or after
 /// a press of Create (v1 `shown`).
-fn shown(form: &CreateForm, at: usize, touched: bool) -> Option<String> {
-    if form.attempted || touched {
+fn shown(form: &CreateForm, at: usize, touched: On) -> Option<String> {
+    if form.attempted || touched == On::Yes {
         problems(form).into_iter().nth(at).flatten()
     } else {
         None
@@ -301,7 +302,7 @@ pub fn create_params(form: &CreateForm) -> CreatePal {
 
 /// First emoji of a typed value (v1 `firstGrapheme`
 /// + Extended_Pictographic test, approximated to the
-/// pictographic ranges + VS16/ZWJ chain).
+/// pictographic ranges, plus VS16/ZWJ chain).
 pub fn first_emoji(text: &str) -> Option<String> {
     let mut chars = text.trim().chars();
     let first = chars.next()?;
@@ -362,7 +363,7 @@ fn field_head(
     name: &str,
     problem: Option<&str>,
     counter_text: Option<String>,
-    over: bool,
+    over: On,
     t: Tokens,
 ) -> El {
     let mut head = row()
@@ -378,7 +379,7 @@ fn field_head(
             &counter_text,
             12.0,
             400.0,
-            if over { t.red } else { t.dim(0.6) },
+            if over == On::Yes { t.red } else { t.dim(0.6) },
         ));
     }
     head
@@ -389,7 +390,7 @@ fn text_field(
     name: &str,
     edit: &TextEdit,
     placeholder: &str,
-    invalid: bool,
+    invalid: On,
     t: Tokens,
     on_edit: fn(&mut State) -> &mut TextEdit,
 ) -> El {
@@ -403,16 +404,27 @@ fn text_field(
         .padding(9.0)
         .radius(9.0)
         .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
-        .border(1.0, if invalid { t.red } else { t.wash(0.10) })
+        .border(
+            1.0,
+            if invalid == On::Yes {
+                t.red
+            } else {
+                t.wash(0.10)
+            },
+        )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "v1 TextArea props: key, label, value, placeholder, rows, invalid"
+)]
 fn text_area(
     key: &str,
     name: &str,
     edit: &TextEdit,
     placeholder: &str,
     rows: (usize, usize),
-    invalid: bool,
+    invalid: On,
     t: Tokens,
     on_edit: fn(&mut State) -> &mut TextEdit,
 ) -> El {
@@ -429,17 +441,26 @@ fn text_area(
     .padding(9.0)
     .radius(9.0)
     .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
-    .border(1.0, if invalid { t.red } else { t.wash(0.10) })
+    .border(
+        1.0,
+        if invalid == On::Yes {
+            t.red
+        } else {
+            t.wash(0.10)
+        },
+    )
 }
 
 fn button(
     key: &str,
     text: &str,
-    primary: bool,
-    enabled: bool,
+    primary: On,
+    enabled: On,
     t: Tokens,
     on_press: fn(&mut State),
 ) -> El {
+    let primary = primary == On::Yes;
+    let enabled = enabled == On::Yes;
     let mut el = row()
         .key(key.to_owned())
         .role("button")
@@ -506,7 +527,8 @@ fn disc(name: &str, avatar: Option<&PalAvatar>, hue: Option<u32>, size: f32, t: 
     }
 }
 
-fn preset_card(preset: &PalPreset, active: bool, t: Tokens) -> El {
+fn preset_card(preset: &PalPreset, active: On, t: Tokens) -> El {
+    let active = active == On::Yes;
     let id = preset.id.clone();
     let mut card = col()
         .key(format!("create-pal-preset-{}", preset.id))
@@ -576,7 +598,8 @@ fn preset_card(preset: &PalPreset, active: bool, t: Tokens) -> El {
     card
 }
 
-fn describe_card(active: bool, t: Tokens) -> El {
+fn describe_card(active: On, t: Tokens) -> El {
+    let active = active == On::Yes;
     col()
         .key("create-pal-preset-describe")
         .role("button")
@@ -658,7 +681,7 @@ fn describe_panel(form: &CreateForm, t: Tokens) -> El {
             None,
             (!form.describe.text.is_empty())
                 .then(|| counter(&form.describe.text, PAL_DRAFT_DESCRIPTION_MAX_CHARS)),
-            over,
+            over.into(),
             t,
         ))
         .child(text_area(
@@ -667,7 +690,7 @@ fn describe_panel(form: &CreateForm, t: Tokens) -> El {
             &form.describe,
             "A patient Japanese tutor who loves old films and corrects me gently",
             (2, 6),
-            over,
+            over.into(),
             t,
             |s: &mut State| &mut s.pals_ui.create.describe,
         ))
@@ -688,8 +711,8 @@ fn describe_panel(form: &CreateForm, t: Tokens) -> El {
                     } else {
                         "Write a draft"
                     },
-                    false,
-                    can_write,
+                    On::No,
+                    can_write.into(),
                     t,
                     |s: &mut State| {
                         let form = &mut s.pals_ui.create;
@@ -780,11 +803,18 @@ fn describe_panel(form: &CreateForm, t: Tokens) -> El {
                 t.dim(0.8),
             )
         } else {
-            button("describe-pal-apply", "Use this draft", true, true, t, |s| {
-                if let Some(draft) = s.pals_ui.create.draft_preview.clone() {
-                    apply_generated(&mut s.pals_ui.create, draft);
-                }
-            })
+            button(
+                "describe-pal-apply",
+                "Use this draft",
+                On::Yes,
+                On::Yes,
+                t,
+                |s| {
+                    if let Some(draft) = s.pals_ui.create.draft_preview.clone() {
+                        apply_generated(&mut s.pals_ui.create, draft);
+                    }
+                },
+            )
         });
         panel = panel.child(preview);
     }
@@ -831,7 +861,7 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
     };
     let mut field = col()
         .gap(6.0)
-        .child(field_head("Model", problem, None, false, t))
+        .child(field_head("Model", problem, None, On::No, t))
         .child(
             row()
                 .key("create-pal-model-picker")
@@ -933,7 +963,7 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
                 chips = chips.child(chip(
                     &format!("create-pal-effort-{effort}"),
                     &crate::effort_label(&effort),
-                    active,
+                    active.into(),
                     t,
                     move |s: &mut State| {
                         s.pals_ui.create.model.effort = Some(picked.clone());
@@ -959,7 +989,7 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
                 chips = chips.child(chip(
                     &format!("create-pal-account-{instance}"),
                     &instance,
-                    active,
+                    active.into(),
                     t,
                     move |s: &mut State| {
                         if let Some(provider) = &mut s.pals_ui.create.model.provider {
@@ -977,10 +1007,11 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
 fn chip(
     key: &str,
     text: &str,
-    active: bool,
+    active: On,
     t: Tokens,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
+    let active = active == On::Yes;
     row()
         .key(key.to_owned())
         .role("button")
@@ -1143,7 +1174,7 @@ fn avatar_field(form: &CreateForm, t: Tokens) -> El {
     };
     col()
         .gap(6.0)
-        .child(field_head("Avatar", None, None, false, t))
+        .child(field_head("Avatar", None, None, On::No, t))
         .child(
             row()
                 .gap(14.0)
@@ -1184,7 +1215,7 @@ fn avatar_field(form: &CreateForm, t: Tokens) -> El {
                                         "Another emoji",
                                         &form.custom_emoji,
                                         "Another emoji",
-                                        false,
+                                        On::No,
                                         t,
                                         |s: &mut State| {
                                             // Pick the first emoji as
@@ -1271,9 +1302,9 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
         return None;
     }
     let form = &s.pals_ui.create;
-    let name_problem = shown(form, 0, form.touched.name);
-    let desc_problem = shown(form, 1, form.touched.description);
-    let soul_problem = shown(form, 2, form.touched.soul);
+    let name_problem = shown(form, 0, form.touched.name.into());
+    let desc_problem = shown(form, 1, form.touched.description.into());
+    let soul_problem = shown(form, 2, form.touched.soul.into());
     let soul_over = char_count(&form.soul.text) > PAL_SOUL_MAX_CHARS;
 
     // Preset grid: daemon presets + Describe card,
@@ -1286,12 +1317,12 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
         .map(|preset| {
             preset_card(
                 preset,
-                form.selected_preset.as_deref() == Some(preset.id.as_str()),
+                (form.selected_preset.as_deref() == Some(preset.id.as_str())).into(),
                 t,
             )
         })
         .collect();
-    cards.push(describe_card(form.show_describe, t));
+    cards.push(describe_card(form.show_describe.into(), t));
     let mut cards = cards.into_iter();
     loop {
         let row_cards: Vec<El> = cards.by_ref().take(3).collect();
@@ -1312,7 +1343,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     let mut body = col().gap(18.0).px(20.0).pt(10.0).pb(16.0).child(
         col()
             .gap(6.0)
-            .child(field_head("Start from a preset", None, None, false, t))
+            .child(field_head("Start from a preset", None, None, On::No, t))
             .child(grid),
     );
     if form.show_describe {
@@ -1324,13 +1355,13 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
         .child(
             col()
                 .gap(6.0)
-                .child(field_head("Name", name_problem.as_deref(), None, false, t))
+                .child(field_head("Name", name_problem.as_deref(), None, On::No, t))
                 .child(text_field(
                     "create-pal-name-input",
                     "Name",
                     &form.name,
                     "What should your Pal be called?",
-                    name_problem.is_some(),
+                    name_problem.is_some().into(),
                     t,
                     |s: &mut State| {
                         s.pals_ui.create.touched.name = true;
@@ -1346,7 +1377,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                     desc_problem.as_deref(),
                     (!form.description.text.is_empty())
                         .then(|| counter(&form.description.text, PAL_DESCRIPTION_MAX_CHARS)),
-                    char_count(&form.description.text) > PAL_DESCRIPTION_MAX_CHARS,
+                    (char_count(&form.description.text) > PAL_DESCRIPTION_MAX_CHARS).into(),
                     t,
                 ))
                 .child(text_area(
@@ -1355,7 +1386,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                     &form.description,
                     "A line or two the Pal says about itself",
                     (2, 4),
-                    desc_problem.is_some(),
+                    desc_problem.is_some().into(),
                     t,
                     |s: &mut State| {
                         s.pals_ui.create.touched.description = true;
@@ -1370,7 +1401,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                     "Personality",
                     soul_problem.as_deref(),
                     Some(counter(&form.soul.text, PAL_SOUL_MAX_CHARS)),
-                    soul_over,
+                    soul_over.into(),
                     t,
                 ))
                 .child(text_area(
@@ -1379,7 +1410,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                     &form.soul,
                     "Warm and direct. Asks before big changes. Keeps answers short.",
                     (4, 10),
-                    soul_problem.is_some(),
+                    soul_problem.is_some().into(),
                     t,
                     |s: &mut State| {
                         s.pals_ui.create.touched.soul = true;
@@ -1460,16 +1491,16 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                 .child(button(
                     "create-pal-cancel",
                     "Cancel",
-                    false,
-                    !form.busy,
+                    On::No,
+                    (!form.busy).into(),
                     t,
                     |s: &mut State| s.pals_ui.create_open = false,
                 ))
                 .child(button(
                     "create-pal-create",
                     "Create Pal",
-                    true,
-                    !form.busy,
+                    On::Yes,
+                    (!form.busy).into(),
                     t,
                     |s: &mut State| s.pals_ui.submit_create(),
                 )),
@@ -1509,15 +1540,15 @@ mod tests {
         let mut form = CreateForm::default();
         assert_eq!(problems(&form)[0].as_deref(), Some("Add a name"));
         // Untouched + not attempted: nothing shows.
-        assert_eq!(shown(&form, 0, false), None);
+        assert_eq!(shown(&form, 0, On::No), None);
         form.attempted = true;
-        assert_eq!(shown(&form, 0, false).as_deref(), Some("Add a name"));
-        form.name = TextEdit::new(&"x".repeat(PAL_NAME_MAX_CHARS + 1));
+        assert_eq!(shown(&form, 0, On::No).as_deref(), Some("Add a name"));
+        form.name = TextEdit::new("x".repeat(PAL_NAME_MAX_CHARS + 1));
         assert_eq!(
             problems(&form)[0].as_deref(),
             Some("Name is 201 of 200 characters")
         );
-        form.soul = TextEdit::new(&"y".repeat(12_040));
+        form.soul = TextEdit::new("y".repeat(12_040));
         assert_eq!(
             problems(&form)[2].as_deref(),
             Some("Personality is 12,040 of 12,000 characters")

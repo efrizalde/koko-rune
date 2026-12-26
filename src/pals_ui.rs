@@ -277,7 +277,7 @@ impl PalsUi {
                 if live == Link::Offline {
                     return refusal("Not connected to kokod \u{2014} a Pal was not created.");
                 }
-                self.create = Box::default();
+                *self.create = CreateForm::default();
                 self.create_open = true;
                 None
             }
@@ -1367,11 +1367,14 @@ mod tests {
         ui.intent = Some(Intent::NewPal);
         ui.take_intent(Link::Online);
         ui.create.name = rune::TextEdit::new("Nova");
-        ui.create.model.model = Some("m".into());
-        ui.create.model.provider = Some(crate::pals_rpc::ProviderInstance {
-            kind: "codex".into(),
-            instance: "default".into(),
-        });
+        ui.create.model = crate::pals_rpc::PalModel {
+            provider: Some(crate::pals_rpc::ProviderInstance {
+                kind: "codex".into(),
+                instance: "default".into(),
+            }),
+            model: Some("m".into()),
+            effort: None,
+        };
         ui.create.image = Some(crate::pals_create::PickedImage {
             mime: "image/png".into(),
             data_base64: "aGk=".into(),
