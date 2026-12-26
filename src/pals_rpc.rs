@@ -123,10 +123,16 @@ pub const MEMORY_TITLE_MAX_CHARS: usize = 100;
 /// A string-spelled wire enum that keeps spellings this
 /// build does not know instead of failing the parse.
 macro_rules! wire_enum {
-    ($(#[$meta:meta])* $name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
+    ($(#[$meta:meta])* $name:ident {
+        $first:ident => $first_wire:literal
+        $(, $variant:ident => $wire:literal)+ $(,)?
+    }) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
         pub enum $name {
+            #[doc = concat!("Wire spelling `", $first_wire, "` (the default).")]
+            #[default]
+            $first,
             $(
                 #[doc = concat!("Wire spelling `", $wire, "`.")]
                 $variant,
@@ -140,6 +146,7 @@ macro_rules! wire_enum {
             /// is kept as [`Self::Unknown`].
             pub fn parse(raw: &str) -> Self {
                 match raw {
+                    $first_wire => Self::$first,
                     $($wire => Self::$variant,)+
                     other => Self::Unknown(other.to_owned()),
                 }
@@ -148,6 +155,7 @@ macro_rules! wire_enum {
             /// The wire spelling.
             pub fn as_str(&self) -> &str {
                 match self {
+                    Self::$first => $first_wire,
                     $(Self::$variant => $wire,)+
                     Self::Unknown(raw) => raw,
                 }
@@ -241,12 +249,6 @@ wire_enum! {
         Error => "error",
         Archived => "archived",
         Deleting => "deleting",
-    }
-}
-
-impl Default for PalStatus {
-    fn default() -> Self {
-        Self::Active
     }
 }
 
@@ -924,12 +926,6 @@ wire_enum! {
     }
 }
 
-impl Default for PalGroupReplyMode {
-    fn default() -> Self {
-        Self::All
-    }
-}
-
 wire_enum! {
     /// How the first circle of a broadcast round runs.
     PalGroupSpeakingMode {
@@ -938,23 +934,11 @@ wire_enum! {
     }
 }
 
-impl Default for PalGroupSpeakingMode {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
-
 wire_enum! {
     /// A member's standing in one group.
     PalGroupMemberStatus {
         Active => "active",
         Inactive => "inactive",
-    }
-}
-
-impl Default for PalGroupMemberStatus {
-    fn default() -> Self {
-        Self::Active
     }
 }
 
@@ -1046,12 +1030,6 @@ wire_enum! {
     }
 }
 
-impl Default for PalGroupPlanStatus {
-    fn default() -> Self {
-        Self::Proposed
-    }
-}
-
 impl PalGroupPlanStatus {
     /// Whether the plan still takes part in the group.
     pub fn is_open(&self) -> bool {
@@ -1066,12 +1044,6 @@ wire_enum! {
         Running => "running",
         Done => "done",
         Failed => "failed",
-    }
-}
-
-impl Default for PalGroupPlanStepStatus {
-    fn default() -> Self {
-        Self::Pending
     }
 }
 
@@ -1265,12 +1237,6 @@ wire_enum! {
         RoundEnd => "round_end",
         Plan => "plan",
         PlanEnd => "plan_end",
-    }
-}
-
-impl Default for PalGroupMessageKind {
-    fn default() -> Self {
-        Self::Message
     }
 }
 
@@ -1617,16 +1583,10 @@ impl PalChannelProvider {
 wire_enum! {
     /// Whether a connection is running right now.
     PalChannelStatus {
+        Stopped => "stopped",
         Connecting => "connecting",
         Connected => "connected",
         Error => "error",
-        Stopped => "stopped",
-    }
-}
-
-impl Default for PalChannelStatus {
-    fn default() -> Self {
-        Self::Stopped
     }
 }
 
@@ -1639,23 +1599,11 @@ wire_enum! {
     }
 }
 
-impl Default for PalChannelAudience {
-    fn default() -> Self {
-        Self::Owner
-    }
-}
-
 wire_enum! {
     /// When the Pal answers in a group chat or channel.
     PalChannelGroupReplies {
         Mentioned => "mentioned",
         Ambient => "ambient",
-    }
-}
-
-impl Default for PalChannelGroupReplies {
-    fn default() -> Self {
-        Self::Mentioned
     }
 }
 
@@ -1668,24 +1616,12 @@ wire_enum! {
     }
 }
 
-impl Default for PalChannelGuestAccess {
-    fn default() -> Self {
-        Self::AskOwner
-    }
-}
-
 wire_enum! {
     /// Whether a token is stored. Values never leave
     /// the daemon.
     PalChannelSecretState {
-        Set => "set",
         Missing => "missing",
-    }
-}
-
-impl Default for PalChannelSecretState {
-    fn default() -> Self {
-        Self::Missing
+        Set => "set",
     }
 }
 
@@ -1875,12 +1811,6 @@ wire_enum! {
     PalPackageEncoding {
         Utf8 => "utf8",
         Base64 => "base64",
-    }
-}
-
-impl Default for PalPackageEncoding {
-    fn default() -> Self {
-        Self::Utf8
     }
 }
 
@@ -3674,7 +3604,7 @@ impl PalAction {
                 .ok_or_else(|| "The daemon returned no draft.".to_owned()),
             Self::LearningGet { .. } | Self::LearningSet { .. } | Self::LearningRun { .. } => {
                 PalLearningState::parse(result)
-                    .map(PalOutcome::Learning)
+                    .map(|state| PalOutcome::Learning(Box::new(state)))
                     .ok_or_else(|| "The daemon returned no learning state.".to_owned())
             }
             Self::PackagesExport { .. } => {
@@ -3788,7 +3718,7 @@ pub enum PalOutcome {
     /// `pals.drafts.create`.
     Draft(Box<PalDraft>),
     /// `pals.learning.*` state.
-    Learning(PalLearningState),
+    Learning(Box<PalLearningState>),
     /// `pals.packages.export`.
     PackageExport(Box<PalsPackagesExportResult>),
     /// `pals.packages.inspect`.
