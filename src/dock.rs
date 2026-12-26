@@ -1368,6 +1368,31 @@ impl Dock {
         }
     }
 
+    /// Close-pane shortcut: close the active dock
+    /// tab, returning it for Reopen tab; a dirty
+    /// editor asks first and returns `None` (the
+    /// press is still consumed by the confirm bar).
+    pub fn close_active_tab(&mut self) -> Option<Tab> {
+        let tab = self.active?;
+        if !self.open || !self.tabs.contains(&tab) {
+            return None;
+        }
+        self.close(tab);
+        (!self.tabs.contains(&tab)).then_some(tab)
+    }
+
+    /// Whether the dock holds an active tab a
+    /// close-pane press would act on.
+    pub fn has_active_tab(&self) -> bool {
+        self.open && self.active.is_some_and(|tab| self.tabs.contains(&tab))
+    }
+
+    /// Reopen-tab shortcut: restore a closed dock
+    /// tab as the active pane.
+    pub fn reopen_tab(&mut self, tab: Tab) {
+        self.choose(tab);
+    }
+
     fn close_tab(&mut self, tab: Tab) {
         let Some(index) = self.tabs.iter().position(|t| *t == tab) else {
             return;

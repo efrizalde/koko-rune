@@ -54,6 +54,7 @@ mod file_preview;
 mod front_matter;
 mod gargantua;
 mod gargantua_paint;
+mod keybindings;
 mod machines_rpc;
 mod markdown_preview;
 mod notify;
@@ -670,6 +671,11 @@ struct Thread {
     /// "Compare 1 of 3" for a live model-comparison run
     /// (#1888); runs share one title. `None` otherwise.
     compare_label: Option<String>,
+    /// Parent thread (wire `parent_thread_id`); the
+    /// open-parent shortcut's target for subagents.
+    parent_thread_id: Option<String>,
+    /// Native subagent child (wire `subagent`).
+    subagent: bool,
 }
 
 impl Thread {
@@ -743,6 +749,8 @@ impl From<&SeedThread> for Thread {
             problem: None,
             archived: false,
             compare_label: None,
+            parent_thread_id: None,
+            subagent: false,
         }
     }
 }
@@ -3982,6 +3990,9 @@ impl State {
             return;
         }
         self.rest.nav_back.push(entry);
+        // A fresh navigation leaves the forward stack
+        // behind (v1 history).
+        self.rest.nav_forward.clear();
         if self.rest.nav_back.len() > 50 {
             self.rest.nav_back.remove(0);
         }
@@ -4826,6 +4837,8 @@ impl State {
                 problem: t.problem,
                 archived: t.archived,
                 compare_label: compare_labels.get(&t.id).cloned(),
+                parent_thread_id: t.parent_thread_id.clone(),
+                subagent: t.subagent,
             }
         };
         // Pal-owned threads stay out of the ordinary
@@ -5170,14 +5183,27 @@ fn titlebar(s: &State, t: Tokens) -> El {
             chrome_button("tb-back", &ARROW_L, t, t.chrome())
                 .role("button")
                 .label("Go back")
-                .on_press(|s: &mut State| rest::go_back(s)),
+                .on_press(|s: &mut State| {
+                    rest::go_back(s);
+                }),
         )
-        .child(chrome_button(
-            "tb-forward",
-            &ARROW_R,
-            t,
-            t.dim(if t.dark { 0.13 } else { 0.16 }),
-        ));
+        .child(
+            chrome_button(
+                "tb-forward",
+                &ARROW_R,
+                t,
+                if s.rest.nav_forward.is_empty() {
+                    t.dim(if t.dark { 0.13 } else { 0.16 })
+                } else {
+                    t.chrome()
+                },
+            )
+            .role("button")
+            .label("Go forward")
+            .on_press(|s: &mut State| {
+                rest::go_forward(s);
+            }),
+        );
     let divider = el()
         .key("titlebar-divider")
         .size(1.0, 20.0)
@@ -9323,15 +9349,22 @@ fn split_pane(s: &State, t: Tokens) -> El {
             );
         }
     }
-    col()
+    let pane = col()
         .key("split-pane")
-        .w(380.0)
-        .h_full()
-        .min_h(0.0)
         .fill(t.content)
-        .border_sides([0.0, 0.0, 0.0, 0.6], t.card_edge)
         .child(header)
-        .child(body.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+        .child(body.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+    if s.rest.split_down {
+        pane.h(320.0)
+            .w_full()
+            .min_w(0.0)
+            .border_sides([0.6, 0.0, 0.0, 0.0], t.card_edge)
+    } else {
+        pane.w(380.0)
+            .h_full()
+            .min_h(0.0)
+            .border_sides([0.0, 0.0, 0.0, 0.6], t.card_edge)
+    }
 }
 
 /// Notice pill (toast equivalent): copy/settle/space
@@ -14138,9 +14171,23 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     } else if s.rest.page == rest::Page::Usage {
         card = card.child(usage_view(s, t));
     } else {
-        card = card.child(sidebar(s, t)).child(content(s, t));
-        if s.rest.panes.len() == 2 {
-            card = card.child(split_pane(s, t));
+        card = card.child(sidebar(s, t));
+        if s.rest.panes.len() == 2 && s.rest.split_down {
+            // Split down: content over the second
+            // pane, sidebar full height (v1 vertical
+            // group).
+            card = card.child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(content(s, t))
+                    .child(split_pane(s, t)),
+            );
+        } else {
+            card = card.child(content(s, t));
+            if s.rest.panes.len() == 2 {
+                card = card.child(split_pane(s, t));
+            }
         }
         if s.rest.terminal_open {
             if s.rest.panes.len() != 2 {
@@ -15767,6 +15814,8 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             problem: None,
             archived: false,
             compare_label: None,
+            parent_thread_id: None,
+            subagent: false,
         })
         .collect();
 }

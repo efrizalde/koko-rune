@@ -2514,6 +2514,22 @@ impl ThemeSheet {
 
 /// Settings + requests + schedules state. Field names track
 /// the v1 daemon settings keys they patch.
+/// A recorded chord held for confirmation: it
+/// conflicts with another command (`replace`), a
+/// built-in, or layout typing (v1 Keyboard
+/// `Pending`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KbPending {
+    /// Command being rebound.
+    pub id: &'static str,
+    /// The recorded chord.
+    pub chord: crate::keybindings::Chord,
+    /// Warning copy painted on the row.
+    pub message: String,
+    /// Conflicting command a replace unassigns.
+    pub replace: Option<&'static str>,
+}
+
 pub struct Settings {
     pub open: bool,
     pub schedules_open: bool,
@@ -2815,6 +2831,15 @@ pub struct Settings {
     /// `load_appearance` live only; `None` in seeded
     /// scenes/tests, where theme picks write nothing.
     pub appearance_path: Option<std::path::PathBuf>,
+    /// Rebindable shortcuts (v1 `koko.keybindings`
+    /// in device-prefs.json; src/keybindings.rs).
+    pub keybindings: crate::keybindings::Bindings,
+    /// Keyboard recorder target command id.
+    pub kb_recording: Option<&'static str>,
+    /// Recorded chord awaiting Replace/Use-anyway.
+    pub kb_pending: Option<KbPending>,
+    /// Recorder refusal copy for the recording row.
+    pub kb_error: Option<String>,
     /// Last daemon `settings.get`/`settings.update` document;
     /// `None` in seeded scenes (patches record locally only).
     pub doc: Option<serde_json::Value>,
@@ -2968,6 +2993,10 @@ impl Default for Settings {
             account_projects_checked: Vec::new(),
             update_track_dev: false,
             device_prefs_path: None,
+            keybindings: crate::keybindings::Bindings::default(),
+            kb_recording: None,
+            kb_pending: None,
+            kb_error: None,
             release_open: None,
             appearance_path: None,
             doc: None,
@@ -3211,6 +3240,7 @@ impl Settings {
             // v1 composer/surface.ts `composer.shape`;
             // rune's control has Attached/Flat only, so
             // v1 `legacy` paints Flat until re-picked.
+            self.keybindings = crate::keybindings::Bindings::from_json(doc.get("koko.keybindings"));
             match doc
                 .get("composer.shape")
                 .and_then(serde_json::Value::as_str)
@@ -3221,6 +3251,19 @@ impl Settings {
             }
         }
         self.device_prefs_path = Some(path);
+    }
+
+    /// Persist the shortcut bindings beside the
+    /// other device prefs (v1 `koko.keybindings`);
+    /// seeded scenes (no path) keep them in memory.
+    pub fn save_keybindings(&mut self) {
+        self.patches.push("keybindings=save".to_owned());
+        if let Some(path) = self.device_prefs_path.clone()
+            && let Err(reason) =
+                save_device_pref(&path, "koko.keybindings", self.keybindings.to_json())
+        {
+            eprintln!("keybindings not saved: {reason}");
+        }
     }
 
     /// Loads the appearance choice from `appearance.json`
@@ -8676,14 +8719,156 @@ fn save_notify(st: &mut Settings) {
     st.notify_error = st.notify.save().err();
 }
 
-fn keyboard_pane(_s: &State, t: Tokens) -> Vec<El> {
-    // v1 TAB_COMMANDS (3a8730e): tab cycling ships on
-    // Ctrl+Tab / Ctrl+Shift+Tab and is rebindable there;
-    // rune lists the pair, the rebind engine is owed with
-    // the rest of Settings > Keyboard.
-    let chords: [(&str, &str); 8] = [
-        ("New chat", "Ctrl N"),
-        ("Search threads", "Ctrl K"),
+fn keyboard_pane(s: &State, t: Tokens) -> Vec<El> {
+    // v1 9f61367 Keyboard.tsx, long-tail table
+    // (src/keybindings.rs): every row records,
+    // unassigns and resets; a conflicting or
+    // built-in chord holds for Replace/Use anyway.
+    // The recorder capture lives in rest::key.
+    let st = &s.settings;
+    let chip = |text: String| {
+        row()
+            .h(24.0)
+            .items_center()
+            .px(8.0)
+            .radius(6.0)
+            .fill(t.wash(0.05))
+            .border(1.0, t.wash(0.12))
+            .child(label(&text, 12.0, 500.0, t.dim(0.75)))
+    };
+    let mut rows: Vec<El> = Vec::new();
+    if !st.keybindings.dropped.is_empty() {
+        rows.push(setting_row(
+            "Some saved shortcuts were skipped",
+            &format!(
+                "These config entries could not be read, so their defaults are in use: {}. Fix them in the config file, then restart Koko.",
+                st.keybindings.dropped.join(", ")
+            ),
+            ghost_button("keyboard-dismiss-dropped", "Dismiss", t, |s: &mut State| {
+                s.settings.keybindings.dropped.clear();
+            }),
+            t,
+        ));
+    }
+    rows.push(setting_row(
+        "",
+        "Select Record, then press a chord. Escape cancels; Backspace unassigns. A modifier is required except for function keys.",
+        el().size(0.0, 0.0),
+        t,
+    ));
+    for command in crate::keybindings::COMMANDS {
+        let chord = st.keybindings.chord(command);
+        let recording = st.kb_recording == Some(command.id);
+        let pending = st.kb_pending.as_ref().filter(|p| p.id == command.id);
+        let status = if recording {
+            st.kb_error
+                .clone()
+                .unwrap_or_else(|| "Press a shortcut…".to_owned())
+        } else if let Some(pending) = pending {
+            pending.message.clone()
+        } else if st.keybindings.customized(command.id) {
+            format!("{} · Custom", command.context)
+        } else if chord.is_some() {
+            format!("{} · Default", command.context)
+        } else {
+            command.context.to_owned()
+        };
+        let id = command.id;
+        let mut controls = row().items_center().gap(6.0);
+        if let Some(chord) = &chord {
+            controls = controls.child(chip(chord.label()));
+        } else {
+            controls = controls.child(ghost_button(
+                &format!("keyboard-unassigned-{id}"),
+                "Unassigned",
+                t,
+                move |s: &mut State| {
+                    s.settings.kb_pending = None;
+                    s.settings.kb_error = None;
+                    s.settings.kb_recording = Some(id);
+                },
+            ));
+        }
+        if let Some(pending) = pending {
+            let replace = pending.replace.is_some();
+            controls = controls
+                .child(primary_btn(
+                    &format!("keyboard-confirm-{id}"),
+                    if replace { "Replace" } else { "Use anyway" },
+                    t,
+                    move |s: &mut State| {
+                        if let Some(pending) = s.settings.kb_pending.take() {
+                            if pending.replace.is_some() {
+                                s.settings.keybindings.move_to(pending.id, pending.chord);
+                            } else {
+                                s.settings.keybindings.set(pending.id, Some(pending.chord));
+                            }
+                            s.settings.save_keybindings();
+                        }
+                    },
+                ))
+                .child(ghost_button(
+                    &format!("keyboard-cancel-{id}"),
+                    "Cancel",
+                    t,
+                    |s: &mut State| s.settings.kb_pending = None,
+                ));
+        } else {
+            controls = controls.child(if recording {
+                primary_btn(
+                    &format!("keyboard-record-{id}"),
+                    "Listening…",
+                    t,
+                    |s: &mut State| {
+                        s.settings.kb_recording = None;
+                        s.settings.kb_error = None;
+                    },
+                )
+            } else {
+                ghost_button(
+                    &format!("keyboard-record-{id}"),
+                    "Record",
+                    t,
+                    move |s: &mut State| {
+                        s.settings.kb_pending = None;
+                        s.settings.kb_error = None;
+                        s.settings.kb_recording = Some(id);
+                    },
+                )
+            });
+            if chord.is_some() {
+                controls = controls.child(ghost_button(
+                    &format!("keyboard-unassign-{id}"),
+                    "Unassign",
+                    t,
+                    move |s: &mut State| {
+                        s.settings.kb_pending = None;
+                        s.settings.kb_recording = None;
+                        s.settings.keybindings.set(id, None);
+                        s.settings.save_keybindings();
+                    },
+                ));
+            }
+            if st.keybindings.customized(id) {
+                controls = controls.child(ghost_button(
+                    &format!("keyboard-reset-{id}"),
+                    "Reset",
+                    t,
+                    move |s: &mut State| {
+                        s.settings.kb_pending = None;
+                        s.settings.kb_recording = None;
+                        s.settings.keybindings.reset(id);
+                        s.settings.save_keybindings();
+                    },
+                ));
+            }
+        }
+        rows.push(setting_row(command.label, &status, controls, t));
+    }
+    // Rows outside this lane's table stay listed
+    // fixed, as before; their rebind rows ride
+    // their own slices.
+    let fixed: [(&str, &str); 6] = [
         ("Open settings", "Ctrl ,"),
         ("Toggle sidebar", "Ctrl B"),
         ("Next tab", "Ctrl Tab"),
@@ -8691,34 +8876,40 @@ fn keyboard_pane(_s: &State, t: Tokens) -> Vec<El> {
         ("Quote selection", "Ctrl Shift Q"),
         ("Save selection to notes", "Ctrl Shift S"),
     ];
-    let rows = chords
+    let fixed_rows: Vec<El> = fixed
         .iter()
-        .map(|(name, chord)| {
-            setting_row(
-                name,
-                "",
-                row()
-                    .h(24.0)
-                    .items_center()
-                    .px(8.0)
-                    .radius(6.0)
-                    .fill(t.wash(0.05))
-                    .border(1.0, t.wash(0.12))
-                    .child(label(chord, 12.0, 500.0, t.dim(0.75))),
-                t,
-            )
-        })
+        .map(|(name, chord)| setting_row(name, "", chip((*chord).to_owned()), t))
         .collect();
+    let reset_all = if st.keybindings.any_custom() {
+        Some(ghost_button(
+            "keyboard-reset-all",
+            "Reset all",
+            t,
+            |s: &mut State| {
+                s.settings.kb_pending = None;
+                s.settings.kb_recording = None;
+                s.settings.kb_error = None;
+                s.settings.keybindings.reset_all();
+                s.settings.save_keybindings();
+            },
+        ))
+    } else {
+        None
+    };
     vec![
-        section("Shortcuts", rows, t),
+        section_trailing("Shortcuts", reset_all, rows, t),
         section(
             "Built-in shortcuts",
-            vec![setting_row(
-                "",
-                "These chords are fixed for now. A custom binding above shadows one while its command's surface is showing; the last matching rule wins.",
-                el().size(0.0, 0.0),
-                t,
-            )],
+            {
+                let mut rows = vec![setting_row(
+                    "",
+                    "These chords are fixed for now. A custom binding above shadows one while its command's surface is showing; the last matching rule wins.",
+                    el().size(0.0, 0.0),
+                    t,
+                )];
+                rows.extend(fixed_rows);
+                rows
+            },
             t,
         ),
     ]

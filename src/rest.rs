@@ -1113,6 +1113,24 @@ pub struct NavEntry {
     pub schedules_open: bool,
 }
 
+/// A pane Close pane removed, for Reopen tab
+/// (v1 `reopenTab`): the split's inactive thread
+/// (with its orientation) or a dock tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosedPane {
+    /// Split pane holding this flat thread index.
+    Split {
+        /// Flat thread index the pane held.
+        thread: usize,
+        /// The split was stacked (split-down).
+        down: bool,
+    },
+    /// A closed dock tab.
+    Dock(crate::dock::Tab),
+    /// The terminal pane was closed.
+    Terminal,
+}
+
 /// R4 rest state, owned by `State`.
 #[derive(Debug)]
 pub struct Rest {
@@ -1410,12 +1428,20 @@ pub struct Rest {
     pub intents: Vec<String>,
     /// Back stack of opened threads/pages (Go back pops).
     pub nav_back: Vec<NavEntry>,
+    /// Forward stack (Go forward pops; a fresh
+    /// navigation clears it, v1 history).
+    pub nav_forward: Vec<NavEntry>,
+    /// Last closed pane/tab (Reopen tab restores).
+    pub closed_pane: Option<ClosedPane>,
     /// Split panes as flat thread indices; empty = single
     /// pane, two = split right (active pane is the main
     /// content/composer, inactive paints its cached turns).
     pub panes: Vec<usize>,
     /// Which pane the main content shows (0 left, 1 right).
     pub active_pane: usize,
+    /// Split orientation: false right, true down
+    /// (v1 split-down).
+    pub split_down: bool,
     /// Inactive pane's transcript, swapped on focus.
     pub split_cache: Vec<crate::transcript::Turn>,
     /// Spaces for the rail (daemon list/create, local seeded).
@@ -1577,8 +1603,11 @@ impl Default for Rest {
             rename_input: TextEdit::default(),
             intents: Vec::new(),
             nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            closed_pane: None,
             panes: Vec::new(),
             active_pane: 0,
+            split_down: false,
             split_cache: Vec::new(),
             spaces: Vec::new(),
             active_space: None,
@@ -4947,31 +4976,210 @@ pub(crate) fn move_project_to_space(s: &mut State, project_id: &str, space_id: &
     });
 }
 
-/// Go back: pop the back stack to the previous thread/page
-/// (entries naming the current surface are skipped).
-pub(crate) fn go_back(s: &mut State) {
+/// Apply one history entry (back/forward share
+/// the surface restore).
+fn apply_nav(s: &mut State, entry: NavEntry) {
+    s.selected = entry.selected.min(s.thread_count().saturating_sub(1));
+    s.rest.page = entry.page;
+    s.new_chat = entry.new_chat;
+    s.settings.open = entry.settings_open;
+    s.settings.schedules_open = entry.schedules_open;
+    if s.rest.panes.len() == 2
+        && let Some(pane) = s.rest.panes.get_mut(s.rest.active_pane)
+    {
+        *pane = s.selected;
+    }
+    if !s.new_chat
+        && let Some(th) = s.thread_at_mut(s.selected)
+    {
+        th.unread = false;
+    }
+    s.request_open();
+}
+
+/// Go back: pop the back stack to the previous
+/// thread/page (entries naming the current surface
+/// are skipped); the left surface joins the
+/// forward stack. With no stack, Back closes
+/// Settings (v1 history). True when it moved.
+pub(crate) fn go_back(s: &mut State) -> bool {
     while let Some(entry) = s.rest.nav_back.pop() {
         if entry == s.nav_entry() {
             continue;
         }
-        s.selected = entry.selected.min(s.thread_count().saturating_sub(1));
-        s.rest.page = entry.page;
-        s.new_chat = entry.new_chat;
-        s.settings.open = entry.settings_open;
-        s.settings.schedules_open = entry.schedules_open;
-        if s.rest.panes.len() == 2
-            && let Some(pane) = s.rest.panes.get_mut(s.rest.active_pane)
-        {
-            *pane = s.selected;
-        }
-        if !s.new_chat
-            && let Some(th) = s.thread_at_mut(s.selected)
-        {
-            th.unread = false;
-        }
-        s.request_open();
-        return;
+        let leaving = s.nav_entry();
+        s.rest.nav_forward.push(leaving);
+        apply_nav(s, entry);
+        return true;
     }
+    if s.settings.open {
+        s.settings.open = false;
+        return true;
+    }
+    false
+}
+
+/// Go forward: pop the forward stack (v1
+/// `goForward`); stands down in Settings, where
+/// Back is the way out. True when it moved.
+pub(crate) fn go_forward(s: &mut State) -> bool {
+    if s.settings.open {
+        return false;
+    }
+    while let Some(entry) = s.rest.nav_forward.pop() {
+        if entry == s.nav_entry() {
+            continue;
+        }
+        let leaving = s.nav_entry();
+        s.rest.nav_back.push(leaving);
+        apply_nav(s, entry);
+        return true;
+    }
+    false
+}
+
+/// Split orientation (v1 split-right/split-down).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitDir {
+    /// Second pane beside the first.
+    Right,
+    /// Second pane below the first.
+    Down,
+}
+
+/// Split the open thread into a second pane;
+/// already split,
+/// the press focuses the other pane / restacks
+/// it (v1 `splitActive` at the split limit still
+/// consumes). True when a pane exists after.
+pub(crate) fn split_pane(s: &mut State, dir: SplitDir) -> bool {
+    let down = dir == SplitDir::Down;
+    if s.rest.panes.len() == 2 {
+        if s.rest.split_down != down {
+            s.rest.split_down = down;
+        } else {
+            focus_split(s);
+        }
+        return true;
+    }
+    if s.thread_count() == 0 {
+        return false;
+    }
+    s.rest.split_cache = s.transcript.clone();
+    s.rest.panes = vec![s.selected, s.selected];
+    s.rest.active_pane = 1;
+    s.rest.split_down = down;
+    s.rest.page = Page::Home;
+    s.settings.open = false;
+    s.settings.schedules_open = false;
+    s.new_chat = false;
+    true
+}
+
+/// Close pane (v1 `closeFocusedPane`): the split
+/// first, then the terminal pane, then the active
+/// dock tab; what closed is remembered for Reopen
+/// tab. True when a pane actually closed (a dirty
+/// editor's confirm bar also consumes).
+pub(crate) fn close_pane(s: &mut State) -> bool {
+    if s.rest.panes.len() == 2 {
+        let inactive = 1 - s.rest.active_pane.min(1);
+        s.rest.closed_pane = Some(ClosedPane::Split {
+            thread: s.rest.panes[inactive],
+            down: s.rest.split_down,
+        });
+        close_split(s);
+        return true;
+    }
+    if s.rest.terminal_open {
+        s.rest.terminal_open = false;
+        s.rest.closed_pane = Some(ClosedPane::Terminal);
+        return true;
+    }
+    if s.dock.has_active_tab() {
+        if let Some(tab) = s.dock.close_active_tab() {
+            s.rest.closed_pane = Some(ClosedPane::Dock(tab));
+        }
+        return true;
+    }
+    false
+}
+
+/// Reopen tab (v1 `reopenTab`): restore the last
+/// closed pane/tab. True when one reopened.
+pub(crate) fn reopen_pane(s: &mut State) -> bool {
+    let Some(closed) = s.rest.closed_pane.take() else {
+        return false;
+    };
+    match closed {
+        ClosedPane::Split { thread, down } => {
+            if s.thread_count() == 0 {
+                return false;
+            }
+            s.rest.split_cache = s.transcript.clone();
+            s.rest.panes = vec![s.selected, thread.min(s.thread_count() - 1)];
+            s.rest.active_pane = 0;
+            s.rest.split_down = down;
+            s.rest.page = Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            true
+        }
+        ClosedPane::Dock(tab) => {
+            s.dock.reopen_tab(tab);
+            true
+        }
+        ClosedPane::Terminal => {
+            s.rest.terminal_open = true;
+            let thread_id = (!s.open_thread.is_empty()).then(|| s.open_thread.clone());
+            s.rest.term.open(thread_id);
+            true
+        }
+    }
+}
+
+/// Open parent thread (v1 `openParentShortcut`):
+/// the open subagent thread's parent opens; no
+/// parent (or not a subagent) consumes nothing.
+pub(crate) fn open_parent(s: &mut State) -> bool {
+    let Some(parent) = s
+        .thread_at(s.selected)
+        .filter(|th| th.subagent)
+        .and_then(|th| th.parent_thread_id.clone())
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    // A listed parent selects in place; an unlisted
+    // one opens by id, as archived threads do.
+    let mut idx = 0;
+    for project in &s.projects {
+        for th in &project.threads {
+            if th.id == parent {
+                s.select_thread(idx);
+                return true;
+            }
+            idx += 1;
+        }
+    }
+    for th in &s.recents {
+        if th.id == parent {
+            s.select_thread(idx);
+            return true;
+        }
+        idx += 1;
+    }
+    s.record_nav();
+    s.rest.page = Page::Home;
+    s.settings.open = false;
+    s.settings.schedules_open = false;
+    s.new_chat = false;
+    if parent != s.open_thread {
+        s.open_thread = parent.clone();
+        s.pending_open = Some(parent);
+        s.transcript.clear();
+    }
+    true
 }
 
 /// Focus the inactive split pane (header press): cached
@@ -5000,6 +5208,7 @@ pub(crate) fn close_split(s: &mut State) {
     s.rest.panes.clear();
     s.rest.split_cache.clear();
     s.rest.active_pane = 0;
+    s.rest.split_down = false;
 }
 
 /// Sidebar mark-all-read (v1 section tool): clears every
@@ -5178,23 +5387,11 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             s.sessions.open(project_id);
         }
         PaletteAction::SplitRight => {
-            // Second pane mirrors the open thread until
-            // another is picked into the active pane (v1/v2
-            // split); the inactive pane paints the cached
-            // turns read-only, header press focuses it.
-            if s.rest.panes.len() == 2 {
-                focus_split(s);
-            } else if s.thread_count() > 0 {
-                s.rest.split_cache = s.transcript.clone();
-                s.rest.panes = vec![s.selected, s.selected];
-                s.rest.active_pane = 1;
-                s.rest.page = Page::Home;
-                s.settings.open = false;
-                s.settings.schedules_open = false;
-                s.new_chat = false;
-            }
+            split_pane(s, SplitDir::Right);
         }
-        PaletteAction::GoBack => go_back(s),
+        PaletteAction::GoBack => {
+            go_back(s);
+        }
         PaletteAction::SettleThread => {
             // v1 settle refusals the local model can see:
             // running/waiting/already settled. Live, the
@@ -5528,6 +5725,282 @@ fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
     }
 }
 
+/// Settings › Keyboard recorder capture (v1
+/// Keyboard.tsx): while recording, every press is
+/// the recorder's — Escape cancels, Backspace/
+/// Delete unassigns, a modifier alone keeps
+/// waiting, an uncapturable or refused chord names
+/// itself in the row, a conflict/built-in/layout
+/// warning holds for Replace/Use anyway.
+fn kb_record(s: &mut State, ev: &KeyEvent) -> bool {
+    let Some(id) = s.settings.kb_recording else {
+        return false;
+    };
+    if !s.settings.open {
+        s.settings.kb_recording = None;
+        return false;
+    }
+    match ev.key {
+        Key::Escape => {
+            s.settings.kb_recording = None;
+            s.settings.kb_error = None;
+        }
+        Key::Backspace | Key::Delete => {
+            s.settings.kb_recording = None;
+            s.settings.kb_error = None;
+            s.settings.keybindings.set(id, None);
+            s.settings.save_keybindings();
+        }
+        _ => {
+            if crate::keybindings::is_modifier_press(ev) {
+                return true;
+            }
+            let Some(chord) = crate::keybindings::chord_from_event(ev) else {
+                s.settings.kb_error = Some(
+                    "That chord cannot be captured here; it types a character on this layout, or the system keeps it. Press another chord, or Escape to cancel."
+                        .to_owned(),
+                );
+                return true;
+            };
+            match crate::keybindings::validate(&chord) {
+                crate::keybindings::Verdict::Refuse(error) => {
+                    s.settings.kb_error = Some(error);
+                }
+                verdict => {
+                    s.settings.kb_recording = None;
+                    s.settings.kb_error = None;
+                    let conflict = s.settings.keybindings.conflict(id, &chord);
+                    let pending = if let Some(other) = conflict {
+                        Some(crate::settings::KbPending {
+                            id,
+                            message: format!(
+                                "{} already runs “{}”. Replace it and leave that command unassigned?",
+                                chord.label(),
+                                other.label
+                            ),
+                            replace: Some(other.id),
+                            chord: chord.clone(),
+                        })
+                    } else if let Some(builtin) = crate::keybindings::builtin_collision(&chord) {
+                        Some(crate::settings::KbPending {
+                            id,
+                            message: format!(
+                                "{} is the built-in shortcut for “{builtin}”. Your binding wins while this command's surface is showing and yields everywhere else.",
+                                chord.label()
+                            ),
+                            replace: None,
+                            chord: chord.clone(),
+                        })
+                    } else if let crate::keybindings::Verdict::Warn(message) = verdict {
+                        Some(crate::settings::KbPending {
+                            id,
+                            message,
+                            replace: None,
+                            chord: chord.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                    match pending {
+                        Some(pending) => s.settings.kb_pending = Some(pending),
+                        None => {
+                            s.settings.keybindings.set(id, Some(chord));
+                            s.settings.save_keybindings();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Table-driven dispatch for the rebindable long
+/// tail (v1 nav/keys.ts + Composer chords): the
+/// chord in force fires its command on the surface
+/// v1 acts on, consumed only where v1 consumes.
+/// A focused terminal off macOS keeps shipped
+/// Ctrl-without-Shift and Alt chords for its shell;
+/// a custom binding is the explicit override (v1
+/// `terminalOwns`). Copy yields to a terminal
+/// selection the same way.
+fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    let Some(command) = s.settings.keybindings.command_for(ev) else {
+        return false;
+    };
+    let Some(chord) = s.settings.keybindings.chord(command) else {
+        return false;
+    };
+    // A bare hand-edited chord never steals typing
+    // from the home composer (v1 editable guard).
+    if chord.bare_printable() && s.rest.page == Page::Home && !s.settings.open {
+        return false;
+    }
+    let custom = s.settings.keybindings.customized(command.id);
+    if s.rest.term_focused && !custom && !crate::keybindings::is_mac() {
+        let shell_chord = ((chord.primary || chord.ctrl) && !chord.shift)
+            || (chord.alt && !chord.primary && !chord.ctrl)
+            || command.id == "copy-surface";
+        if shell_chord {
+            return false;
+        }
+    }
+    let home = s.rest.page == Page::Home && !s.settings.open && !s.rest.palette_open;
+    match command.id {
+        "new-chat" => {
+            s.rest.close_palette();
+            run_palette_tx(s, PaletteAction::NewChat, tx);
+            true
+        }
+        "open-search" => {
+            if s.rest.palette_open {
+                s.rest.close_palette();
+            } else {
+                s.rest.open_palette();
+                s.dock.ensure_notes();
+                tx.focus("palette-input", false);
+            }
+            true
+        }
+        "find-in-thread" => {
+            if s.rest.page != Page::Home || s.settings.open {
+                return false;
+            }
+            let thread_id = crate::current_thread_id(s);
+            if thread_id.is_empty() && !s.open_thread.is_empty() {
+                s.rest.open_find(&s.open_thread.clone());
+            } else if !thread_id.is_empty() {
+                s.rest.open_find(&thread_id);
+            } else if s.client.is_none() {
+                s.rest.open_find("");
+            } else {
+                return false;
+            }
+            tx.focus("thread-find-field", false);
+            true
+        }
+        // History presses consume on their surface
+        // even with an empty stack (v1
+        // historyShortcut); Forward stands down in
+        // Settings, Back closes it.
+        "go-back" => {
+            if s.rest.palette_open {
+                return false;
+            }
+            go_back(s);
+            true
+        }
+        "go-forward" => {
+            if s.rest.palette_open || s.settings.open {
+                return false;
+            }
+            go_forward(s);
+            true
+        }
+        "copy-surface" => {
+            if s.rest.palette_open || s.rest.dialog.is_some() {
+                return false;
+            }
+            run_palette_tx(s, PaletteAction::CopySurface, tx);
+            true
+        }
+        "stash-draft" | "edit-newest-queued" | "send-oldest-queued" => {
+            // Composer chords (v1 Composer.tsx): the
+            // home composer surface only, never a
+            // focused terminal/dialog/palette/settings.
+            if !home || s.rest.dialog.is_some() || s.rest.term_focused {
+                return false;
+            }
+            match command.id {
+                "stash-draft" => {
+                    crate::stash_current(s);
+                }
+                "edit-newest-queued" => {
+                    let newest = (s.features.queued_thread == crate::current_thread_id(s))
+                        .then(|| s.features.queued.last().cloned())
+                        .flatten();
+                    match newest {
+                        Some(item) => match crate::features::queued_text(&item.message) {
+                            Some(text) => {
+                                s.draft = TextEdit::new(&text);
+                                s.features.queued_editing = Some(item.id);
+                                s.send_error = None;
+                            }
+                            None => {
+                                s.features.queue_error = Some(
+                                    "This follow-up carries attachments and cannot be edited as text here."
+                                        .to_owned(),
+                                );
+                            }
+                        },
+                        None => {
+                            s.rest.notice = Some("No queued follow-up to edit".to_owned());
+                        }
+                    }
+                }
+                _ => {
+                    let oldest = (s.features.queued_thread == crate::current_thread_id(s))
+                        .then(|| s.features.queued.first().cloned())
+                        .flatten();
+                    match oldest {
+                        Some(item) => {
+                            s.features.queued.retain(|q| q.id != item.id);
+                            s.features.outbox.push(crate::features::Call::QueueSteer {
+                                thread_id: item.thread_id,
+                                id: item.id,
+                                message: item.message,
+                            });
+                        }
+                        None => {
+                            s.rest.notice = Some("No queued follow-up to send".to_owned());
+                        }
+                    }
+                }
+            }
+            true
+        }
+        _ => {
+            // Thread/tab commands: home page outside
+            // Settings and the palette (v1 guards);
+            // snooze/unread also need an open thread.
+            if !home || s.rest.dialog.is_some() {
+                return false;
+            }
+            match command.id {
+                "snooze-thread" => {
+                    if s.new_chat || s.thread_at(s.selected).is_none() {
+                        return false;
+                    }
+                    let action = if s.thread_at(s.selected).is_some_and(|th| th.snoozed) {
+                        PaletteAction::WakeThread
+                    } else {
+                        PaletteAction::SnoozeThread
+                    };
+                    run_palette_tx(s, action, tx);
+                    true
+                }
+                "mark-thread-unread" => {
+                    if s.new_chat || s.thread_at(s.selected).is_none() {
+                        return false;
+                    }
+                    run_palette_tx(s, PaletteAction::MarkUnread, tx);
+                    true
+                }
+                "next-attention" => {
+                    run_palette_tx(s, PaletteAction::NextAttention, tx);
+                    true
+                }
+                "reopen-tab" => reopen_pane(s),
+                "close-pane" => close_pane(s),
+                "open-parent-thread" => open_parent(s),
+                "split-right" => split_pane(s, SplitDir::Right),
+                "split-down" => split_pane(s, SplitDir::Down),
+                _ => false,
+            }
+        }
+    }
+}
+
 /// Root keyboard entry (Rune `on_key_preview`, capture
 /// phase so chords work while a field has focus): ⌘K
 /// toggles the palette, ⌘F opens find on the open thread,
@@ -5541,6 +6014,9 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     // yield to the PTY (v1 focused terminal).
     if s.features.login_term_focused {
         return false;
+    }
+    if kb_record(s, ev) {
+        return true;
     }
     if crate::onboarding::key(s, ev) {
         return true;
@@ -5599,13 +6075,6 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         s.dock.open_quick();
         return true;
     }
-    if ev.is_command('s') && ev.mods.shift && !ev.mods.alt {
-        // v1 Cmd/Ctrl+Shift+S: stash the current
-        // composer draft (text, attachments, quote
-        // chips) for later restore.
-        crate::stash_current(s);
-        return true;
-    }
     if s.dock.quick_note().is_some() {
         if ev.key == Key::Escape {
             // v1: Esc saves and closes.
@@ -5618,40 +6087,17 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             return true;
         }
     }
-    if ev.is_command('k') && !ev.mods.shift && !ev.mods.alt {
-        if s.rest.palette_open {
-            s.rest.close_palette();
-        } else {
-            s.rest.open_palette();
-            s.dock.ensure_notes();
-            // v1 palette search field autoFocus: typing
-            // lands in the query, not the composer behind.
-            tx.focus("palette-input", false);
-        }
+    // Surface handlers run first (v1): the tasks
+    // page keeps its own Cmd+N quick-add over the
+    // new-chat chord.
+    if tasks_key(s, ev) {
         return true;
     }
-    if ev.is_command('f') && !ev.mods.shift && !ev.mods.alt {
-        // A focused terminal keeps ⌘F for itself (v1); the
-        // tasks/machines/settings pages have their own.
-        if s.rest.page != Page::Home || s.settings.open || s.rest.term_focused {
-            return false;
-        }
-        let thread_id = crate::current_thread_id(s);
-        if thread_id.is_empty() && !s.open_thread.is_empty() {
-            s.rest.open_find(&s.open_thread.clone());
-        } else if !thread_id.is_empty() {
-            s.rest.open_find(&thread_id);
-        } else if s.client.is_none() {
-            // Seeded scenes: find folds the open transcript.
-            s.rest.open_find("");
-        } else {
-            return false;
-        }
-        // v1 `focusGeneration`: the field takes focus with
-        // its query selected whole (open_find selects), so
-        // typing replaces the last query. Re-pressing ⌘F
-        // with the bar open re-focuses the same way.
-        tx.focus("thread-find-field", false);
+    // Rebindable long tail (src/keybindings.rs):
+    // new chat, search, find, snooze, unread, next
+    // attention, reopen, close pane, copy, stash,
+    // parent, queued edit/send, split, back/forward.
+    if kb_dispatch(s, ev, tx) {
         return true;
     }
     if ev.key == Key::Function(2) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift
@@ -5709,47 +6155,11 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         reveal_find(s, tx);
         return true;
     }
-    // Palette command chords (caps in the Suggested rows):
-    // Ctrl+\\ split, Alt+← back, Ctrl+Shift+U unread,
-    // Ctrl+Shift+A next attention, Ctrl+Shift+C copy surface.
-    // A focused terminal claims its keys first (v1):
-    // Ctrl+\\ is ^\, Alt+← an escape sequence, Ctrl+Shift+C
-    // copy, Ctrl+Shift+A select-all there.
-    if !s.rest.palette_open && s.rest.dialog.is_none() && !s.rest.term_focused {
-        let chord = if ev.key == Key::Left && ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd {
-            Some(PaletteAction::GoBack)
-        } else if ev.is_command('\\') && !ev.mods.shift && !ev.mods.alt {
-            Some(PaletteAction::SplitRight)
-        } else if ev.is_command('u') && ev.mods.shift && !ev.mods.alt {
-            Some(PaletteAction::MarkUnread)
-        } else if ev.is_command('a') && ev.mods.shift && !ev.mods.alt {
-            Some(PaletteAction::NextAttention)
-        } else if ev.is_command('c') && ev.mods.shift && !ev.mods.alt {
-            Some(PaletteAction::CopySurface)
-        } else if ev.is_command('z') && ev.mods.shift && !ev.mods.alt {
-            // Snooze shortcut (v1 \u{2318}\u{21e7}Z): opens
-            // the preset dialog, or wakes a snoozed thread.
-            Some(if s.thread_at(s.selected).is_some_and(|th| th.snoozed) {
-                PaletteAction::WakeThread
-            } else {
-                PaletteAction::SnoozeThread
-            })
-        } else {
-            None
-        };
-        if let Some(action) = chord {
-            run_palette_tx(s, action, tx);
-            return true;
-        }
-    }
     // Add-secret sheet: Escape closes unless a save is in
     // flight (v1 Dialog onClose busy guard), clearing the
     // value with the form.
     if ev.key == Key::Escape && matches!(s.rest.dialog, Some(Dialog::AddSecret { .. })) {
         close_add_secret(s);
-        return true;
-    }
-    if tasks_key(s, ev) {
         return true;
     }
     if s.sessions.open {
@@ -15246,6 +15656,184 @@ mod tests {
         assert_eq!(s.selected, 2);
         go_back(&mut s);
         assert_eq!(s.selected, 2, "empty stack is a no-op");
+    }
+
+    #[test]
+    fn rebindable_long_tail_dispatches_through_table() {
+        use rune::Mods;
+        let cmd_shift = |c: char| KeyEvent {
+            key: Key::Command(c),
+            mods: Mods {
+                cmd: true,
+                ctrl: !crate::keybindings::is_mac(),
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        let cmd = |c: char| KeyEvent {
+            key: Key::Command(c),
+            mods: Mods {
+                cmd: true,
+                ctrl: !crate::keybindings::is_mac(),
+                ..Mods::default()
+            },
+        };
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        // New chat ships on mod+n; unbinding kills it,
+        // rebinding search to alt+k moves the palette.
+        assert!(key(&mut s, &cmd('n'), &mut tx));
+        assert!(s.new_chat);
+        s.new_chat = false;
+        s.settings.keybindings.set("new-chat", None);
+        assert!(!key(&mut s, &cmd('n'), &mut tx));
+        s.settings
+            .keybindings
+            .set("open-search", crate::keybindings::parse_chord("alt+k"));
+        assert!(!key(&mut s, &cmd('k'), &mut tx), "default moved");
+        let alt_k = KeyEvent {
+            key: Key::Text("k".to_owned()),
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        };
+        assert!(key(&mut s, &alt_k, &mut tx));
+        assert!(s.rest.palette_open);
+        assert!(key(&mut s, &alt_k, &mut tx));
+        assert!(!s.rest.palette_open);
+        // Back/forward walk the history stack.
+        s.select_thread(3);
+        s.select_thread(8);
+        let back = if crate::keybindings::is_mac() {
+            cmd('[')
+        } else {
+            KeyEvent {
+                key: Key::Left,
+                mods: Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+            }
+        };
+        let forward = if crate::keybindings::is_mac() {
+            cmd(']')
+        } else {
+            KeyEvent {
+                key: Key::Right,
+                mods: Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+            }
+        };
+        assert!(key(&mut s, &back, &mut tx));
+        assert_eq!(s.selected, 3);
+        assert!(key(&mut s, &forward, &mut tx));
+        assert_eq!(s.selected, 8);
+        // Split down, close pane, reopen tab.
+        assert!(key(&mut s, &cmd_shift('\\'), &mut tx));
+        assert_eq!(s.rest.panes.len(), 2);
+        assert!(s.rest.split_down);
+        assert!(key(&mut s, &cmd_shift('w'), &mut tx));
+        assert!(s.rest.panes.is_empty());
+        assert!(key(&mut s, &cmd_shift('t'), &mut tx));
+        assert_eq!(s.rest.panes.len(), 2);
+        assert!(s.rest.split_down, "orientation restored");
+        close_split(&mut s);
+        // Snooze opens the dialog; unread marks.
+        assert!(key(&mut s, &cmd_shift('z'), &mut tx));
+        assert!(matches!(s.rest.dialog, Some(Dialog::Snooze)));
+        s.rest.dialog = None;
+        assert!(key(&mut s, &cmd_shift('u'), &mut tx));
+        assert!(s.thread_at(s.selected).is_some_and(|th| th.unread));
+        // Parent: only a subagent thread has one.
+        let parent_key = if crate::keybindings::is_mac() {
+            KeyEvent {
+                key: Key::Up,
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            }
+        } else {
+            KeyEvent {
+                key: Key::Up,
+                mods: Mods {
+                    alt: true,
+                    ..Mods::default()
+                },
+            }
+        };
+        assert!(!key(&mut s, &parent_key, &mut tx), "no parent");
+        s.projects[0].threads[0].id = "parent-1".to_owned();
+        let at = s.selected;
+        if let Some(th) = s.thread_at_mut(at) {
+            th.subagent = true;
+            th.parent_thread_id = Some("parent-1".to_owned());
+        }
+        assert!(key(&mut s, &parent_key, &mut tx));
+        assert_eq!(s.selected, 0);
+        // Queued: edit newest into the composer, send
+        // oldest as a steer.
+        let item = |id: &str, text: &str| crate::features::QueuedItem {
+            id: id.to_owned(),
+            thread_id: String::new(),
+            message: format!(r#"{{"parts":[{{"type":"text","text":"{text}"}}]}}"#),
+            paused: false,
+            blocked_reason: None,
+        };
+        s.features.queued = vec![item("q1", "oldest"), item("q2", "newest")];
+        s.features.queued_thread = crate::current_thread_id(&s);
+        assert!(key(&mut s, &cmd_shift('e'), &mut tx));
+        assert_eq!(s.draft.text, "newest");
+        assert_eq!(s.features.queued_editing.as_deref(), Some("q2"));
+        let send_oldest = KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ctrl: !crate::keybindings::is_mac(),
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert!(key(&mut s, &send_oldest, &mut tx));
+        assert_eq!(s.features.queued.len(), 1);
+        assert_eq!(s.features.queued[0].id, "q2");
+        assert!(matches!(
+            s.features.outbox.last(),
+            Some(crate::features::Call::QueueSteer { id, .. }) if id == "q1"
+        ));
+        // Recorder: capture, conflict holds, Escape.
+        s.settings.open = true;
+        s.settings.kb_recording = Some("new-chat");
+        assert!(key(&mut s, &cmd_shift('k'), &mut tx));
+        assert!(s.settings.kb_recording.is_none());
+        assert!(s.settings.keybindings.customized("new-chat"));
+        s.settings.kb_recording = Some("open-search");
+        assert!(key(&mut s, &cmd_shift('k'), &mut tx));
+        assert!(s.settings.kb_pending.is_some(), "conflict held");
+        s.settings.kb_pending = None;
+        s.settings.kb_recording = Some("open-search");
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        assert!(key(&mut s, &esc, &mut tx));
+        assert!(s.settings.kb_recording.is_none());
+        // Terminal ownership: shipped mod+n stays the
+        // shell's off macOS; a custom binding reaches.
+        s.settings.open = false;
+        s.settings.keybindings.reset_all();
+        s.rest.term_focused = true;
+        if !crate::keybindings::is_mac() {
+            assert!(!key(&mut s, &cmd('n'), &mut tx));
+            s.settings
+                .keybindings
+                .set("new-chat", crate::keybindings::parse_chord("mod+n"));
+            assert!(key(&mut s, &cmd('n'), &mut tx));
+            assert!(s.new_chat);
+        }
     }
 
     #[test]
