@@ -7113,8 +7113,10 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
         )
     };
     // Light syntax ink a step under the Primer cores:
-    // hinted solid stems vs v1 LCD spread (alpha 0.95
-    // measured +0.02 editor light, dark neutral).
+    // hinted solid stems vs v1 LCD spread. Alpha 0.95
+    // is the optimum vs the 3a8730e refs too (r36:
+    // 0.90 and 0.97 both measured worse, editor light
+    // 94.8879 / 94.8938 vs 94.9383).
     let a = if t.dark { 1.0 } else { 0.95 };
     let (keyword, orange, blue, func, comment, string) = (
         keyword.alpha(a),
@@ -9474,7 +9476,11 @@ fn pull_row(
                                 .pr(6.0)
                                 .radius(5.0)
                                 .fill(t.wash(0.06))
-                                .child(el().size(6.0, 6.0).radius(3.0).fill(hue(0x009B_8CF0)))
+                                .child(el().size(6.0, 6.0).radius(3.0).fill(hue(if t.dark {
+                                    0x00B0_9DE9
+                                } else {
+                                    0x008C_74CC
+                                })))
                                 .child(label(project, 11.5, 500.0, t.dim(0.57))),
                         )
                         .child(
@@ -9538,7 +9544,11 @@ fn issue_row(
             .pr(6.0)
             .radius(5.0)
             .fill(t.wash(0.06))
-            .child(el().size(6.0, 6.0).radius(3.0).fill(hue(0x009B_8CF0)))
+            .child(el().size(6.0, 6.0).radius(3.0).fill(hue(if t.dark {
+                0x00B0_9DE9
+            } else {
+                0x008C_74CC
+            })))
             .child(label(project, 11.5, 500.0, t.dim(0.62))),
     );
     for name in labels.iter().take(2) {
@@ -10473,11 +10483,13 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                 .gap(8.0)
                 .pl(14.0)
                 .pr(6.0)
-                .child(
-                    el().size(14.0, 14.0)
-                        .center()
-                        .child(el().size(7.0, 7.0).radius(3.5).fill(hue(0x009B_8CF0))),
-                )
+                .child(el().size(14.0, 14.0).center().child(
+                    el().size(7.0, 7.0).radius(3.5).fill(hue(if t.dark {
+                        0x00B0_9DE9
+                    } else {
+                        0x008C_74CC
+                    })),
+                ))
                 .child(
                     label(project, 14.0, 500.0, t.dim(0.85))
                         .grow(1.0)
