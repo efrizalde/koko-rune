@@ -60,8 +60,9 @@ mod onboarding_hero;
 mod onboarding_style;
 mod orbital;
 mod pals_memory;
-// Pals/memory RPC data layer; pub until the daemon
-// wiring lane consumes it (dead-code gate).
+// Pals/memory RPC data layer; pub keeps the not-yet-
+// surfaced actions (create/settings/channels/…) out
+// of the dead-code gate until their lanes consume them.
 pub mod pals_rpc;
 mod pals_ui;
 mod projects;
@@ -1742,6 +1743,34 @@ fn open_thread_by_id(s: &mut State, thread_id: &str) {
     }
 }
 
+/// Settle a Pals shell effect: refusal/failure paints
+/// the notice; `pals.open` opens the canonical thread
+/// (composer follows `open_thread`, Sessions pattern).
+fn pals_effect(s: &mut State, effect: pals_ui::Effect) {
+    match effect {
+        pals_ui::Effect::Notice(words) => s.rest.notice = Some(words),
+        pals_ui::Effect::OpenThread { thread_id, .. } => {
+            // A canonical thread already in the lists
+            // selects its row, so a list refresh cannot
+            // yank the view back to the prior selection.
+            if let Some((idx, _, _)) = known_thread(s, &thread_id) {
+                s.select_thread(idx);
+                return;
+            }
+            s.record_nav();
+            s.rest.page = rest::Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.new_chat = false;
+            if thread_id != s.open_thread {
+                s.open_thread = thread_id.clone();
+                s.pending_open = Some(thread_id);
+                s.transcript.clear();
+            }
+        }
+    }
+}
+
 fn open_prompt_link(s: &mut State, link: features::PromptLink) {
     let mut notice = None;
     if let Some(repo) = &link.repo {
@@ -2586,7 +2615,14 @@ impl State {
                     }
                     _ => self.rest.term.disconnected(),
                 }
+                let connected = conn == daemon::Conn::Connected;
                 self.conn = conn;
+                if connected {
+                    // v1 re-reads Pals/groups on reconnect.
+                    self.pals_ui.connected();
+                } else {
+                    self.pals_ui.disconnected();
+                }
                 sync_terminal_votes(self);
             }
             daemon::Event::Info {
@@ -3041,6 +3077,22 @@ impl State {
                 if let Some(doc) = self.features.saved_settings.take() {
                     self.features.untracked = untracked_of(&doc);
                     self.settings.apply_doc(doc);
+                }
+            }
+            daemon::Event::Pals { action, result } => {
+                if let Some(effect) = self.pals_ui.apply(&action, result) {
+                    pals_effect(self, effect);
+                }
+            }
+            daemon::Event::PalsChanged(changed) => {
+                self.pals_ui.pals_changed(&changed);
+            }
+            daemon::Event::PalGroupsChanged => {
+                self.pals_ui.groups_changed();
+            }
+            daemon::Event::PalMemoryChanged(changed) => {
+                for call in self.settings.memory.changed(changed.scope.as_ref()) {
+                    self.settings.queue_call(settings::Call::Memory(call));
                 }
             }
             daemon::Event::Agent(event) => {
@@ -11483,6 +11535,59 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 };
                 changed = true;
                 break;
+            }
+        }
+    }
+    // Pals shell: consume the press intent (seeded /
+    // offline presses refuse named), then drain queued
+    // pals.* calls. Offline reads drop (connect
+    // re-reads); an offline open settles named.
+    {
+        let live = s.client.is_some() && s.conn == daemon::Conn::Connected;
+        let link = if live {
+            dock::Link::Online
+        } else {
+            dock::Link::Offline
+        };
+        if let Some(effect) = s.pals_ui.take_intent(link) {
+            pals_effect(s, effect);
+            changed = true;
+        }
+        if !s.pals_ui.outbox.is_empty() {
+            let outbox = std::mem::take(&mut s.pals_ui.outbox);
+            for action in outbox {
+                if !live {
+                    if action.is_mutation()
+                        && let Some(effect) = s.pals_ui.apply(
+                            &action,
+                            Err("Not connected to kokod — change not sent.".to_owned()),
+                        )
+                    {
+                        pals_effect(s, effect);
+                    }
+                    changed = true;
+                    continue;
+                }
+                let sent = s.client.as_ref().is_some_and(|client| {
+                    client
+                        .commands
+                        .send(daemon::Command::Pals(Box::new(action.clone())))
+                        .is_ok()
+                });
+                if !sent {
+                    s.client = None;
+                    s.conn = daemon::Conn::Unavailable {
+                        reason: "daemon client stopped".to_owned(),
+                    };
+                    if let Some(effect) = s
+                        .pals_ui
+                        .apply(&action, Err("daemon client stopped".to_owned()))
+                    {
+                        pals_effect(s, effect);
+                    }
+                    changed = true;
+                    break;
+                }
             }
         }
     }
