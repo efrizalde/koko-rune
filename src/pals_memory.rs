@@ -517,6 +517,8 @@ pub struct MemoryState {
     /// Last delete/conflict note (v1 toast text;
     /// painted inline until toasts are wired here).
     pub notice: Option<String>,
+    /// Scope picker menu open (Settings > Memory).
+    pub scope_menu_open: bool,
 }
 
 impl Default for MemoryState {
@@ -533,6 +535,7 @@ impl Default for MemoryState {
             receipt: Saved::new(Scope::User),
             receipt_open: false,
             notice: None,
+            scope_menu_open: false,
         }
     }
 }
@@ -603,25 +606,25 @@ impl MemoryState {
         calls
     }
 
-    /// Scope picker cycled (the select's first slice
-    /// cycles, like other settings selects): remount
-    /// the list on the next scope and read it.
-    pub fn cycle_scope(&mut self) -> Vec<MemCall> {
-        if self.scopes.len() < 2 {
+    /// Scope picker row picked (v1 Select onChange):
+    /// close the menu, remount the list on that scope
+    /// and read it. Picking the scope already shown
+    /// (or an unknown key) only closes the menu — the
+    /// loaded list and any open editor stay put.
+    pub fn choose_scope(&mut self, key: &str) -> Vec<MemCall> {
+        self.scope_menu_open = false;
+        let Some(info) = self.scopes.iter().find(|info| info.scope.key() == key) else {
+            return Vec::new();
+        };
+        if info.scope == self.settings.scope && self.chosen == key {
             return Vec::new();
         }
-        let at = self
-            .scopes
-            .iter()
-            .position(|info| info.scope.key() == self.chosen)
-            .unwrap_or(0);
-        let next = &self.scopes[(at + 1) % self.scopes.len()];
-        self.chosen = next.scope.key();
-        self.settings.retarget(next.scope.clone());
+        self.chosen = info.scope.key();
+        self.settings.retarget(info.scope.clone());
         self.settings.requested = true;
         vec![MemCall::List {
             slot: Slot::Settings,
-            scope: next.scope.clone(),
+            scope: info.scope.clone(),
         }]
     }
 
@@ -673,6 +676,21 @@ impl MemoryState {
                 calls.push(MemCall::List {
                     slot,
                     scope: saved.scope.clone(),
+                });
+            }
+            // An open, unedited entry follows the
+            // change; a dirty one keeps the user's
+            // text and meets it as a save conflict.
+            if matches
+                && let Some(editor) = &saved.open
+                && editor.entry.is_some()
+                && !editor.dirty()
+                && !matches!(editor.save, SaveState::Saving | SaveState::Conflict)
+            {
+                calls.push(MemCall::Read {
+                    slot,
+                    scope: saved.scope.clone(),
+                    name: editor.name.clone(),
                 });
             }
         }
@@ -1099,13 +1117,16 @@ pub fn pane(s: &State, t: Tokens) -> Vec<El> {
             &title,
             &desc,
             select("memory-scope", &title, t, |s: &mut State| {
-                let calls = s.settings.memory.cycle_scope();
-                queue(s, calls);
+                let memory = &mut s.settings.memory;
+                memory.scope_menu_open = !memory.scope_menu_open;
             }),
             t,
         )],
         t,
     )];
+    if memory.scope_menu_open {
+        sections.push(scope_menu(memory, current, t));
+    }
     if let Some(notice) = &memory.notice {
         sections.push(label(notice, 13.0, 400.0, t.dim(0.75)).wrap().pb(12.0));
     }
@@ -1124,6 +1145,73 @@ pub fn pane(s: &State, t: Tokens) -> Vec<El> {
             .child(saved_view(s, t, Slot::Settings, "Nothing saved yet")),
     );
     sections
+}
+
+/// Scope picker menu (v1 Select popover): every
+/// scope from `memory.scopes`, About you first, with
+/// its count (and memory-off note) and a check on
+/// the scope shown. Painted over the pane below the
+/// card, right-aligned with it; picking a row or
+/// pressing the trigger again closes it.
+fn scope_menu(memory: &MemoryState, current: &ScopeInfo, t: Tokens) -> El {
+    let mut menu = col()
+        .key("memory-scope-menu")
+        .w(260.0)
+        .padding(4.0)
+        .radius(10.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.08))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for info in &memory.scopes {
+        let key = info.scope.key();
+        let title = if info.scope == Scope::User {
+            "About you".to_owned()
+        } else {
+            info.label.clone()
+        };
+        let detail = format!(
+            "{}{}",
+            if info.entries == 1 {
+                "1 memory".to_owned()
+            } else {
+                format!("{} memories", format_count(info.entries))
+            },
+            if info.enabled {
+                ""
+            } else {
+                " \u{b7} Memory off"
+            }
+        );
+        let checked = info.scope == current.scope;
+        menu = menu.child(
+            row()
+                .key(format!("memory-scope-option-{key}"))
+                .role("menuitem")
+                .label(title.clone())
+                .a11y_selected(checked)
+                .h(30.0)
+                .items_center()
+                .gap(6.0)
+                .px(8.0)
+                .radius(6.0)
+                .hover(t.wash(0.037))
+                .on_press(move |s: &mut State| {
+                    let calls = s.settings.memory.choose_scope(&key);
+                    queue(s, calls);
+                })
+                .child(if checked {
+                    icon(&CHECK, 13.0).color(t.text)
+                } else {
+                    el().size(13.0, 13.0)
+                })
+                .child(label(&title, 13.0, 400.0, t.text).grow(1.0).truncate())
+                .child(label(&detail, 12.0, 400.0, t.dim(0.55))),
+        );
+    }
+    // Zero-height anchor at the card's bottom edge:
+    // the menu floats over what follows instead of
+    // pushing the saved list down.
+    el().h(0.0).child(menu.absolute(680.0 - 260.0, -26.0))
 }
 
 /// Pal settings drawer Memory page body (v1
@@ -1940,5 +2028,66 @@ mod tests {
         assert_eq!(follow, [MemCall::Scopes]);
         assert!(!state.receipt_open);
         assert!(state.receipt.open.is_none());
+    }
+
+    #[test]
+    fn scope_picker_picks_directly_and_same_is_noop() {
+        let mut state = MemoryState::default();
+        state.seed();
+        state.scope_menu_open = true;
+        // Same scope: menu closes, list/editor untouched.
+        assert!(state.choose_scope("user").is_empty());
+        assert!(!state.scope_menu_open);
+        assert!(state.settings.loaded);
+        // Direct pick of the Pal scope remounts + reads.
+        state.scope_menu_open = true;
+        let calls = state.choose_scope("pal:riri");
+        assert_eq!(
+            calls,
+            [MemCall::List {
+                slot: Slot::Settings,
+                scope: Scope::Pal("riri".into()),
+            }]
+        );
+        assert_eq!(state.chosen, "pal:riri");
+        assert!(!state.settings.loaded);
+        // Unknown key only closes.
+        state.scope_menu_open = true;
+        assert!(state.choose_scope("pal:ghost").is_empty());
+        assert!(!state.scope_menu_open);
+        assert_eq!(state.chosen, "pal:riri");
+    }
+
+    #[test]
+    fn changed_rereads_clean_editor_not_dirty() {
+        let mut state = MemoryState::default();
+        state.seed();
+        let calls = state.open_entry(Slot::Settings, "works-on-koko");
+        state.apply(
+            &calls[0],
+            Ok(json!({
+                "name": "works-on-koko", "type": "user", "title": "Works on Koko",
+                "description": "", "updated_at": "2026-12-24T09:00:00Z", "body": "old"
+            })),
+        );
+        let user = crate::pals_rpc::MemoryScope::User;
+        let calls = state.changed(Some(&user));
+        assert!(
+            calls.iter().any(|call| matches!(
+                call,
+                MemCall::Read { slot: Slot::Settings, name, .. } if name == "works-on-koko"
+            )),
+            "clean editor re-reads: {calls:?}"
+        );
+        // Dirty editor keeps the user's text; the
+        // change surfaces as a save conflict instead.
+        state.settings.open.as_mut().expect("editor").body = TextEdit::new("mine");
+        let calls = state.changed(Some(&user));
+        assert!(
+            !calls
+                .iter()
+                .any(|call| matches!(call, MemCall::Read { .. })),
+            "dirty editor not re-read: {calls:?}"
+        );
     }
 }

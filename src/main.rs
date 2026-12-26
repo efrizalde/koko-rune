@@ -15176,6 +15176,11 @@ fn main() {
                 seed_settings_tab(s, Mode::Dark, settings::MEMORY_TAB);
                 s.settings.memory.seed();
             }),
+            ("settings-memory-scope", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, settings::MEMORY_TAB);
+                s.settings.memory.seed();
+                s.settings.memory.scope_menu_open = true;
+            }),
             ("settings-accounts", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, settings::ACCOUNTS_TAB)
             }),
