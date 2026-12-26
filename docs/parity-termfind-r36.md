@@ -52,10 +52,14 @@ filed frame.
 Verification limit, stated plainly: the refs workflows
 trigger on `feat/pin-*` branches, and this branch's
 harness still targets 3a8730e, so a dispatch from here
-can only prove no regression at the old pin. The 6b5042c
-dark completion happens when the pin lane merges/rebases
-with this fix and retriggers refs-r5. Until then there
-is no dark terminal/find number vs 6b5042c.
+can only prove no regression at the old pin. That
+dispatch ran: refs-r5 51884761977 success on this
+branch, all 14 frames captured, terminal/find both
+themes byte-identical to the filed 3a8730e refs. The
+6b5042c dark completion happens when the pin lane
+merges/rebases with this fix and retriggers refs-r5.
+Until then there is no dark terminal/find number vs
+6b5042c.
 
 ## Exact measure: terminal + find
 
