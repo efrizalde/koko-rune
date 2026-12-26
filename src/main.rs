@@ -87,6 +87,7 @@ mod syntax_palette;
 mod terminal;
 mod theme;
 mod transcript;
+mod whats_new;
 
 use rune::{
     App, AppSpec, ClipboardContent, Color, Cx, El, FontSmoothing, Icon, Key, KeyEvent, ScrollSpec,
@@ -3672,6 +3673,8 @@ struct State {
     pals_detail: Box<pals_detail::Detail>,
     /// Last poll frame clock (toast timers).
     toast_clock: f64,
+    /// What's new dialog (src/whats_new.rs).
+    whats_new: whats_new::WhatsNew,
 }
 
 impl Default for State {
@@ -3773,6 +3776,7 @@ impl Default for State {
             pals_settings: None,
             pals_detail: Box::default(),
             toast_clock: 0.0,
+            whats_new: whats_new::WhatsNew::default(),
         }
     }
 }
@@ -12918,6 +12922,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .fill(t.frame)
         .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
             // New Pal dialog: Escape closes it (v1 Dialog).
+            if ev.key == Key::Escape && s.whats_new.open.is_some() {
+                s.whats_new.dismiss();
+                return true;
+            }
             if ev.key == Key::Escape && s.pals_ui.create_open && !s.pals_ui.create.busy {
                 s.pals_ui.create_open = false;
                 return true;
@@ -13056,6 +13064,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(overlay) = pals_receipts::overlay(s, t) {
         root = root.child(overlay);
     }
+    if let Some(overlay) = whats_new::overlay(s, t) {
+        root = root.child(overlay);
+    }
     if let Some(notice) = notice_pill(s, t) {
         root = root.child(notice);
     }
@@ -13128,6 +13139,11 @@ fn setup(s: &mut State, waker: rune::Waker) {
     s.next_stash_key = s.stashes.next_key();
     s.next_quote_key = s.next_quote_key.max(s.stashes.max_quote_key() + 1);
     s.features.follow.load();
+    // What's new: first-install marker before
+    // connecting, launch decision armed (v1
+    // recordFirstInstall + WhatsNewSurface).
+    whats_new::record_first_install(&mut s.whats_new);
+    s.whats_new.arm();
     s.client = Some(daemon::start(waker));
 }
 
@@ -13254,6 +13270,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // seeded stills set onboard_still).
         #[expect(clippy::cast_possible_truncation, reason = "frame dt clamped to 1s")]
         if onboarding::tick(s, dt as f32) {
+            clicks_changed = true;
+            tx.request_poll();
+        }
+        // What's new launch decision (1200ms beat,
+        // never over onboarding) + banner clock.
+        #[expect(clippy::cast_possible_truncation, reason = "frame dt clamped to 1s")]
+        if s.whats_new.tick(now, s.rest.onboard.is_some(), dt as f32) {
             clicks_changed = true;
             tx.request_poll();
         }
@@ -15139,6 +15162,18 @@ fn main() {
                 s.conn = daemon::Conn::Connected;
                 s.pals_ui.supported = Some(true);
                 s.pals_ui.groups_supported = Some(true);
+            }),
+            ("whats-new", |s: &mut State| {
+                seed_pals_empty(s);
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.whats_new = whats_new::WhatsNew::seeded();
+            }),
+            ("whats-new-dark", |s: &mut State| {
+                seed_pals_empty(s);
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.whats_new = whats_new::WhatsNew::seeded();
             }),
             ("pal-chat", |s: &mut State| {
                 s.mode = Mode::Light;
