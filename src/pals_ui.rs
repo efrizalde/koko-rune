@@ -475,7 +475,7 @@ fn group_avatars(ui: &PalsUi, group: &Group, t: Tokens) -> El {
         .filter_map(|id| ui.pals.iter().find(|p| &p.id == id))
         .take(3)
         .collect();
-    let size = 18.0;
+    let size = 18.0_f32;
     let outer = size + 3.0;
     let step = (outer * 0.62).round();
     let width = if members.is_empty() {
@@ -584,7 +584,7 @@ fn options_menu(ui: &PalsUi, t: Tokens) -> El {
     col()
         .key("pals-options-menu")
         .w(200.0)
-        .p(4.0)
+        .padding(4.0)
         .radius(10.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.08))
