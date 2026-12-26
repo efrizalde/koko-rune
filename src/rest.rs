@@ -5861,8 +5861,24 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             tx.focus("thread-find-field", false);
             true
         }
-        "go-back" => !s.rest.palette_open && go_back(s),
-        "go-forward" => !s.rest.palette_open && go_forward(s),
+        // History presses consume on their surface
+        // even with an empty stack (v1
+        // historyShortcut); Forward stands down in
+        // Settings, Back closes it.
+        "go-back" => {
+            if s.rest.palette_open {
+                return false;
+            }
+            go_back(s);
+            true
+        }
+        "go-forward" => {
+            if s.rest.palette_open || s.settings.open {
+                return false;
+            }
+            go_forward(s);
+            true
+        }
         "copy-surface" => {
             if s.rest.palette_open || s.rest.dialog.is_some() {
                 return false;
@@ -6053,6 +6069,12 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             return true;
         }
     }
+    // Surface handlers run first (v1): the tasks
+    // page keeps its own Cmd+N quick-add over the
+    // new-chat chord.
+    if tasks_key(s, ev) {
+        return true;
+    }
     // Rebindable long tail (src/keybindings.rs):
     // new chat, search, find, snooze, unread, next
     // attention, reopen, close pane, copy, stash,
@@ -6120,9 +6142,6 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     // value with the form.
     if ev.key == Key::Escape && matches!(s.rest.dialog, Some(Dialog::AddSecret { .. })) {
         close_add_secret(s);
-        return true;
-    }
-    if tasks_key(s, ev) {
         return true;
     }
     if s.sessions.open {
