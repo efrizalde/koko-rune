@@ -8203,7 +8203,7 @@ mod tests {
                     assert_eq!(value["accounts"][0]["name"], "Work");
                     break;
                 }
-                Event::Lists(_) => {}
+                Event::Lists(_) | Event::RemoteFeatures { .. } => {}
                 other => unreachable!("expected feature settle, got {other:?}"),
             }
         }
