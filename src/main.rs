@@ -58,6 +58,9 @@ mod onboarding;
 mod onboarding_hero;
 mod onboarding_style;
 mod orbital;
+// Pals/memory RPC data layer; pub until the daemon
+// wiring lane consumes it (dead-code gate).
+pub mod pals_rpc;
 mod projects;
 mod pull_follow;
 mod quote;
