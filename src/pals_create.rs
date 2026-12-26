@@ -15,8 +15,7 @@
 //!
 //! Owed, named: preset portrait bytes upload (portraits
 //! not bundled yet — the preset avatar itself travels
-//! in create), PNG centre-square crop (JPEG/WebP/PNG
-//! go as picked, daemon crops to the circle), the
+//! in create), the
 //! multi-computer create target, and the full model
 //! picker popover (this is an inline provider/model/
 //! effort/account list over the same catalog).
@@ -332,9 +331,10 @@ pub fn first_emoji(text: &str) -> Option<String> {
     Some(out)
 }
 
-/// Read a picked avatar file (v1 `readAvatarImage`
-/// minus the PNG square crop, owed): PNG/JPEG/WebP
-/// by extension, under 5 MB, else the v1 refusal.
+/// Read a picked avatar file (v1 `readAvatarImage`):
+/// PNG/JPEG/WebP by extension, a PNG cropped to its
+/// centred square first (`pals_square_png`), then
+/// under 5 MB, else the v1 refusal.
 pub fn read_avatar_image(path: &std::path::Path) -> Result<PickedImage, String> {
     let ext = path
         .extension()
@@ -347,7 +347,12 @@ pub fn read_avatar_image(path: &std::path::Path) -> Result<PickedImage, String> 
         "webp" => "image/webp",
         _ => return Err("Choose a PNG, JPEG or WebP image".to_owned()),
     };
-    let bytes = std::fs::read(path).map_err(|_| "Couldn't read the image.".to_owned())?;
+    let mut bytes = std::fs::read(path).map_err(|_| "Couldn't read the image.".to_owned())?;
+    if mime == "image/png"
+        && let Some(square) = crate::pals_square_png::square_png(&bytes, 512)
+    {
+        bytes = square;
+    }
     if bytes.len() > PAL_AVATAR_MAX_BYTES {
         return Err("Choose an image under 5 MB".to_owned());
     }
@@ -1639,5 +1644,28 @@ mod tests {
         let picked = read_avatar_image(&png).expect("picked");
         assert_eq!(picked.mime, "image/png");
         assert!(!picked.data_base64.is_empty());
+    }
+
+    #[test]
+    fn picked_png_is_cropped_to_its_centred_square() {
+        // 6x2 RGBA, pixel (x, y) = (x, y, 7, 255):
+        // the crop keeps columns 2 and 3 (v1 test).
+        let mut rgba = vec![0u8; 6 * 2 * 4];
+        for y in 0..2usize {
+            for x in 0..6usize {
+                let at = (y * 6 + x) * 4;
+                rgba[at] = u8::try_from(x).expect("small");
+                rgba[at + 1] = u8::try_from(y).expect("small");
+                rgba[at + 2] = 7;
+                rgba[at + 3] = 255;
+            }
+        }
+        let path = std::env::temp_dir().join("koko-rune-avatar-wide-test.png");
+        std::fs::write(&path, crate::pals_square_png::encode_png(6, 2, &rgba)).expect("write");
+        let picked = read_avatar_image(&path).expect("picked");
+        let bytes = crate::terminal::base64_decode(&picked.data_base64).expect("base64");
+        let (width, height, pixels) = crate::pals_square_png::decode_png(&bytes).expect("decoded");
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(&pixels[0..4], &[2, 0, 7, 255]);
     }
 }

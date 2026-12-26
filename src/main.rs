@@ -67,6 +67,7 @@ mod pals_group_chat;
 mod pals_memory;
 mod pals_receipts;
 mod pals_settings;
+mod pals_square_png;
 // Pals/memory RPC data layer; pub keeps the not-yet-
 // surfaced actions (create/settings/channels/…) out
 // of the dead-code gate until their lanes consume them.
