@@ -577,8 +577,10 @@ pub enum Event {
     /// `pals.changed`: re-read `pals.list` (plus groups
     /// when a Pal was deleted).
     PalsChanged(crate::pals_rpc::PalsChanged),
-    /// `pals.groups.changed`: re-read `pals.groups.list`.
-    PalGroupsChanged,
+    /// `pals.groups.changed`: re-read `pals.groups.list`
+    /// (plus the open group's grown timeline; a deletion
+    /// drops it).
+    PalGroupsChanged(crate::pals_rpc::PalGroupsChanged),
     /// `memory.changed`: re-read the named scope.
     PalMemoryChanged(crate::pals_rpc::MemoryChanged),
     /// A lane-C feature call settled (`crate::features`:
@@ -2108,7 +2110,9 @@ impl Client<'_> {
                 )))?;
             }
             crate::pals_rpc::PAL_GROUPS_CHANGED => {
-                self.post(Event::PalGroupsChanged)?;
+                self.post(Event::PalGroupsChanged(
+                    crate::pals_rpc::PalGroupsChanged::parse(params),
+                ))?;
             }
             crate::pals_rpc::MEMORY_CHANGED => {
                 self.post(Event::PalMemoryChanged(

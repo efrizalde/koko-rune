@@ -18,28 +18,52 @@
 //! (`supported !== true` renders null), so pre-Pals
 //! scenes and an older daemon keep the old sidebar.
 //! Card press runs `pals.open {pal_id}` and opens the
-//! canonical thread it answers; presses whose surface
-//! is not built yet (create/set-up/import/group chat/
-//! new group) and any press with no daemon behind it
-//! (seeded scenes) settle as a named refusal notice,
-//! never a faked surface. Create/settings/detail
-//! surfaces, drag reorder, card context menu, working/
-//! unread marks from thread state, and the
-//! multi-computer filter land in their own lanes.
+//! canonical thread it answers. Groups (r38): the New
+//! group dialog (`pals/CreateGroup.tsx`: name, member
+//! picker one-to-six in pick order, who-answers radio)
+//! creates via `pals.groups.create` and opens the new
+//! group; a group row press is the group-chat entry
+//! (`openGroup`): it selects the row, queues the newest
+//! `pals.groups.messages` page into the held timeline
+//! (merged by `seq`, v1 `mergeMessages`), and
+//! `pals.groups.changed` re-reads the list plus, for
+//! the open group, the messages after the last held
+//! `seq` (a deletion drops the group and closes it).
+//! Presses whose surface is not built yet
+//! (create/set-up/import Pal) and any press with no
+//! daemon behind it (seeded scenes) settle as a named
+//! refusal notice, never a faked surface. The group
+//! chat timeline paint/composer, group settings/delete
+//! menu, Pal create/settings/detail surfaces, drag
+//! reorder, card context menu, working/unread marks
+//! from thread state, and the multi-computer filter
+//! land in their own lanes.
 //! Preset portraits (`assets/pals/*.jpg`, `riri.webp`) are
 //! not bundled yet: a preset avatar paints v1's own
 //! fallback, the hue initial disc (`oklch(0.62 0.12 hue)`).
 
-use rune::{Color, El, Icon, col, el, icon, row};
+use rune::{Color, El, Icon, TextEdit, col, el, icon, row, text_input};
 use serde_json::Value;
 
 use crate::dock::Link;
-use crate::pals_rpc::{PalAction, PalAvatar, PalOutcome, PalStatus};
-use crate::{State, Tokens, glyph, label};
+use crate::pals_rpc::{
+    CreateGroup, PAL_GROUP_MAX_MEMBERS, PAL_GROUP_MIN_MEMBERS, PAL_GROUP_NAME_MAX_CHARS, PalAction,
+    PalAvatar, PalGroup, PalGroupMemberStatus, PalGroupMessage, PalGroupReplyMode,
+    PalGroupsChanged, PalOutcome, PalStatus,
+};
+use crate::{State, Tokens, font, glyph, label};
 
 static PLUS: Icon = glyph(
     "pals-plus",
     r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#,
+);
+static CHECK: Icon = glyph(
+    "pals-check",
+    r#"<path d="M5.252 12.7 10.2 18.63 18.748 5.37" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static CLOSE: Icon = glyph(
+    "pals-close",
+    r#"<path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
 );
 static DOTS: Icon = glyph(
     "pals-dots",
@@ -104,20 +128,82 @@ pub struct Pal {
     pub hue: Option<i32>,
     pub pinned: bool,
     pub hidden: bool,
+    /// Life status; the member picker lists every Pal
+    /// except deleting/archived (v1 `MemberPicker`).
+    pub status: PalStatus,
     pub mark: Mark,
     /// ISO stamps; ordering is lexicographic like v1.
     pub created_at: String,
     pub last_activity_at: String,
 }
 
+/// One group member in answering order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub pal_id: String,
+    /// Active members answer; inactive stay listed.
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     pub id: String,
     pub name: String,
-    /// Member Pal ids in answer order.
-    pub members: Vec<String>,
+    /// Members in answering order.
+    pub members: Vec<Member>,
+    /// Who answers an unmentioned message.
+    pub reply_mode: PalGroupReplyMode,
     /// A round is running (the talking dot).
     pub talking: bool,
+}
+
+/// The New group form (v1 `CreateGroupForm` state).
+#[derive(Debug, Default)]
+pub struct CreateForm {
+    pub name: TextEdit,
+    /// Picked Pal ids, in pick (= answering) order.
+    pub picked: Vec<String>,
+    pub reply_mode: PalGroupReplyMode,
+    /// Create pressed once: field problems paint.
+    pub attempted: bool,
+    /// `pals.groups.create` in flight.
+    pub busy: bool,
+    /// The daemon's refusal line, in the footer.
+    pub error: Option<String>,
+}
+
+impl CreateForm {
+    /// v1 `groupDraftProblems`, verbatim words.
+    pub fn problems(&self) -> (Option<String>, Option<String>) {
+        let name = self.name.text.trim();
+        let name_problem = if name.is_empty() {
+            Some("Add a name".to_owned())
+        } else if name.chars().count() > PAL_GROUP_NAME_MAX_CHARS {
+            Some(format!(
+                "Keep it under {PAL_GROUP_NAME_MAX_CHARS} characters"
+            ))
+        } else {
+            None
+        };
+        let members_problem = if self.picked.len() < PAL_GROUP_MIN_MEMBERS {
+            Some("Pick at least one Pal".to_owned())
+        } else if self.picked.len() > PAL_GROUP_MAX_MEMBERS {
+            Some(format!("Pick up to {PAL_GROUP_MAX_MEMBERS} Pals"))
+        } else {
+            None
+        };
+        (name_problem, members_problem)
+    }
+
+    /// v1 `MemberPicker.toggle`: unpick, or pick while
+    /// under the six-Pal cap (order kept).
+    pub fn toggle(&mut self, pal_id: &str) {
+        if let Some(at) = self.picked.iter().position(|id| id == pal_id) {
+            self.picked.remove(at);
+        } else if self.picked.len() < PAL_GROUP_MAX_MEMBERS {
+            self.picked.push(pal_id.to_owned());
+        }
+    }
 }
 
 /// What a shell press asks the owning lane to do; the
@@ -146,6 +232,20 @@ pub struct PalsUi {
     /// Pal whose canonical thread is open (selected card).
     pub selected_pal: Option<String>,
     pub selected_group: Option<String>,
+    /// Group chat shown in the main stage (v1
+    /// `GroupsUi.open`); its timeline is held below for
+    /// the chat surface lane to paint.
+    pub open_group: Option<String>,
+    /// Open group's messages, oldest first by `seq`.
+    pub timeline: Vec<PalGroupMessage>,
+    /// Older messages exist before the first held.
+    pub timeline_has_more: bool,
+    /// A newest/older page read is in flight.
+    pub timeline_loading: bool,
+    /// New group dialog open (v1 `GroupsUi.creating`).
+    pub creating_group: bool,
+    /// New group form; reset on each open.
+    pub create_group: CreateForm,
     pub intent: Option<Intent>,
     /// Daemon calls queued for `poll` to drain.
     pub outbox: Vec<PalAction>,
@@ -167,6 +267,13 @@ pub enum Effect {
         pal_id: String,
         /// Its canonical thread id.
         thread_id: String,
+    },
+    /// Group chat entry (v1 `openGroup`): show the
+    /// group in the main stage; the owner drops any
+    /// settings page over it.
+    OpenGroup {
+        /// Group that was opened.
+        group_id: String,
     },
 }
 
@@ -195,6 +302,63 @@ impl PalsUi {
     pub fn connected(&mut self) {
         self.queue(PalAction::List);
         self.queue(PalAction::GroupsList);
+        // v1 re-reads every held timeline on reconnect.
+        if let Some(group_id) = self.open_group.clone() {
+            self.load_timeline(group_id, None, None);
+        }
+    }
+
+    /// Queue one `pals.groups.messages` page for the
+    /// open group (newest when both cursors are absent).
+    fn load_timeline(&mut self, group_id: String, before_seq: Option<u64>, after_seq: Option<u64>) {
+        if after_seq.is_none() {
+            self.timeline_loading = true;
+        }
+        self.queue(PalAction::GroupsMessages {
+            group_id,
+            before_seq,
+            after_seq,
+            limit: None,
+        });
+    }
+
+    /// v1 `openGroup`: select the row, hold the group
+    /// open, read its newest page. A different group
+    /// starts from an empty timeline.
+    fn open_group(&mut self, group_id: String) -> Effect {
+        if self.open_group.as_deref() != Some(group_id.as_str()) {
+            self.timeline.clear();
+            self.timeline_has_more = false;
+        }
+        self.open_group = Some(group_id.clone());
+        self.selected_group = Some(group_id.clone());
+        self.selected_pal = None;
+        self.load_timeline(group_id.clone(), None, None);
+        Effect::OpenGroup { group_id }
+    }
+
+    /// Submit the New group form (v1 `create`): problems
+    /// paint and nothing is sent; a clean form queues
+    /// `pals.groups.create` busy-guarded.
+    pub fn submit_create_group(&mut self) {
+        if !self.creating_group {
+            return;
+        }
+        let form = &mut self.create_group;
+        form.attempted = true;
+        if form.busy || form.problems() != (None, None) {
+            return;
+        }
+        form.busy = true;
+        form.error = None;
+        let params = CreateGroup {
+            name: form.name.text.trim().to_owned(),
+            pal_ids: form.picked.clone(),
+            reply_mode: Some(form.reply_mode.clone()),
+            speaking_mode: None,
+            group_prompt: None,
+        };
+        self.queue(PalAction::GroupsCreate(Box::new(params)));
     }
 
     /// Connection lost: an in-flight `pals.open` will
@@ -202,22 +366,47 @@ impl PalsUi {
     /// reconnect feed re-reads the lists).
     pub fn disconnected(&mut self) {
         self.opening = None;
+        self.timeline_loading = false;
+        self.create_group.busy = false;
     }
 
-    /// `pals.changed`: re-read the list; a deletion
-    /// also re-reads groups (v1 store rule).
-    pub fn pals_changed(&mut self, changed: &crate::pals_rpc::PalsChanged) {
+    /// `pals.changed`: re-read the list; the groups
+    /// feed also re-reads groups on any Pal change
+    /// (v1 `usePalGroupsFeed`: deleting a Pal takes it
+    /// out of its groups).
+    pub fn pals_changed(&mut self, _changed: &crate::pals_rpc::PalsChanged) {
         self.queue(PalAction::List);
-        if changed.deleted {
-            self.queue(PalAction::GroupsList);
-        }
+        self.queue(PalAction::GroupsList);
     }
 
-    /// `pals.groups.changed`: re-read the groups list
-    /// (an open group's messages re-read lands with
-    /// the group-chat surface, owed).
-    pub fn groups_changed(&mut self) {
+    /// `pals.groups.changed` (v1 feed): a deletion
+    /// drops the group (closing it if open); otherwise
+    /// re-read the list, and a grown open timeline
+    /// reads only what came after the last held `seq`.
+    pub fn groups_changed(&mut self, changed: &PalGroupsChanged) {
+        if changed.deleted {
+            if let Some(group_id) = &changed.group_id {
+                self.groups.retain(|group| &group.id != group_id);
+                if self.open_group.as_deref() == Some(group_id.as_str()) {
+                    self.open_group = None;
+                    self.timeline.clear();
+                    self.timeline_has_more = false;
+                    self.timeline_loading = false;
+                }
+                if self.selected_group.as_deref() == Some(group_id.as_str()) {
+                    self.selected_group = None;
+                }
+            }
+            return;
+        }
         self.queue(PalAction::GroupsList);
+        if changed.seq.is_some()
+            && let Some(group_id) = &changed.group_id
+            && self.open_group.as_deref() == Some(group_id.as_str())
+            && let Some(last) = self.timeline.last().map(|message| message.seq)
+        {
+            self.load_timeline(group_id.clone(), None, Some(last));
+        }
     }
 
     /// Consume the recorded press intent. `live` is a
@@ -239,13 +428,25 @@ impl PalsUi {
                 self.queue(PalAction::Open { pal_id });
                 None
             }
-            Intent::OpenGroup(_) => {
-                refusal("Group chat isn't in this build yet — nothing was opened.")
+            Intent::OpenGroup(group_id) => {
+                if live == Link::Offline {
+                    // Roll the row selection back to the
+                    // group actually open (if any).
+                    self.selected_group = self.open_group.clone();
+                    return refusal("Not connected to kokod — this group was not opened.");
+                }
+                Some(self.open_group(group_id))
             }
             Intent::NewPal => refusal("Creating a Pal isn't in this build yet."),
             Intent::SetUpPals => refusal("Setting up Pals isn't in this build yet."),
             Intent::ImportPal => refusal("Importing a Pal isn't in this build yet."),
-            Intent::NewGroup => refusal("Creating a group isn't in this build yet."),
+            Intent::NewGroup => {
+                // v1 opens the dialog regardless; only the
+                // create call needs the daemon.
+                self.create_group = CreateForm::default();
+                self.creating_group = true;
+                None
+            }
         }
     }
 
@@ -280,23 +481,19 @@ impl PalsUi {
             (PalAction::GroupsList, Ok(value)) => {
                 if let Ok(PalOutcome::Groups(groups)) = action.parse_outcome(&value) {
                     self.groups_supported = Some(true);
-                    self.groups = groups
-                        .iter()
-                        .map(|group| Group {
-                            id: group.id.clone(),
-                            name: group.name.clone(),
-                            members: group
-                                .members
-                                .iter()
-                                .map(|member| member.pal_id.clone())
-                                .collect(),
-                            talking: group.round.is_some(),
-                        })
-                        .collect();
+                    self.groups = groups.iter().map(fold_group).collect();
                     if let Some(selected) = &self.selected_group
                         && !self.groups.iter().any(|group| &group.id == selected)
                     {
                         self.selected_group = None;
+                    }
+                    if let Some(open) = &self.open_group
+                        && !self.groups.iter().any(|group| &group.id == open)
+                    {
+                        self.open_group = None;
+                        self.timeline.clear();
+                        self.timeline_has_more = false;
+                        self.timeline_loading = false;
                     }
                 }
                 None
@@ -306,8 +503,83 @@ impl PalsUi {
                     self.groups_supported = Some(false);
                     self.groups.clear();
                     self.selected_group = None;
+                    self.open_group = None;
+                    self.timeline.clear();
+                    self.timeline_has_more = false;
+                    self.timeline_loading = false;
                 }
                 None
+            }
+            (PalAction::GroupsCreate(_), Ok(value)) => {
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::Group(group)) => {
+                        // v1 `putGroup` + close + openGroup.
+                        self.put_group(&group);
+                        self.creating_group = false;
+                        Some(self.open_group(group.id.clone()))
+                    }
+                    Ok(_) => {
+                        self.create_failed("The daemon did not create the group.");
+                        None
+                    }
+                    Err(reason) => {
+                        self.create_failed(&reason);
+                        None
+                    }
+                }
+            }
+            (PalAction::GroupsCreate(_), Err(reason)) => {
+                // v1 keeps the dialog, error in its footer.
+                self.create_failed(&reason);
+                None
+            }
+            (
+                PalAction::GroupsMessages {
+                    group_id,
+                    after_seq,
+                    ..
+                },
+                Ok(value),
+            ) => {
+                if self.open_group.as_deref() != Some(group_id.as_str()) {
+                    return None;
+                }
+                self.timeline_loading = false;
+                if let Ok(PalOutcome::GroupMessages(page)) = action.parse_outcome(&value) {
+                    if after_seq.is_none() {
+                        self.timeline_has_more = page.has_more;
+                    }
+                    merge_messages(&mut self.timeline, page.messages);
+                    // A long burst may need more than one
+                    // page (v1 `loadTimeline` after).
+                    if after_seq.is_some()
+                        && page.has_more
+                        && let Some(last) = self.timeline.last().map(|m| m.seq)
+                    {
+                        self.load_timeline(group_id.clone(), None, Some(last));
+                    }
+                }
+                None
+            }
+            (
+                PalAction::GroupsMessages {
+                    group_id,
+                    after_seq,
+                    ..
+                },
+                Err(reason),
+            ) => {
+                if self.open_group.as_deref() != Some(group_id.as_str()) {
+                    return None;
+                }
+                self.timeline_loading = false;
+                // v1 toasts only a newest/older failure;
+                // an after-read failure stays quiet.
+                if after_seq.is_some() {
+                    None
+                } else {
+                    Some(Effect::Notice(reason))
+                }
             }
             (PalAction::Open { .. }, Ok(value)) => {
                 self.opening = None;
@@ -336,6 +608,22 @@ impl PalsUi {
             (other, Err(reason)) if other.is_mutation() => Some(Effect::Notice(reason)),
             _ => None,
         }
+    }
+
+    /// v1 `putGroup`: replace in place, else prepend.
+    fn put_group(&mut self, group: &PalGroup) {
+        let folded = fold_group(group);
+        if let Some(at) = self.groups.iter().position(|g| g.id == folded.id) {
+            self.groups[at] = folded;
+        } else {
+            self.groups.insert(0, folded);
+        }
+        self.groups_supported = Some(true);
+    }
+
+    fn create_failed(&mut self, reason: &str) {
+        self.create_group.busy = false;
+        self.create_group.error = Some(reason.to_owned());
     }
 
     /// v1 `palSections`: pinned by creation, the rest by
@@ -389,6 +677,11 @@ impl PalsUi {
             hue,
             pinned,
             hidden,
+            status: match mark {
+                Mark::Paused => PalStatus::Paused,
+                Mark::Error => PalStatus::Error,
+                _ => PalStatus::Active,
+            },
             mark,
             created_at: created.to_owned(),
             last_activity_at: active.to_owned(),
@@ -479,7 +772,14 @@ impl PalsUi {
             groups: vec![Group {
                 id: "group-release".to_owned(),
                 name: "Release crew".to_owned(),
-                members: vec!["riri".into(), "rhea".into(), "milo".into()],
+                members: ["riri", "rhea", "milo"]
+                    .into_iter()
+                    .map(|pal_id| Member {
+                        pal_id: pal_id.to_owned(),
+                        active: true,
+                    })
+                    .collect(),
+                reply_mode: PalGroupReplyMode::All,
                 talking: true,
             }],
             selected_pal: Some("riri".to_owned()),
@@ -504,6 +804,7 @@ fn fold_pal(pal: &crate::pals_rpc::Pal) -> Pal {
         hue: pal.profile.hue.and_then(|hue| i32::try_from(hue).ok()),
         pinned: pal.pinned,
         hidden: pal.hidden,
+        status: pal.status.clone(),
         mark: if pal.attention.is_some() {
             Mark::Waiting
         } else if pal.status == PalStatus::Error {
@@ -516,6 +817,37 @@ fn fold_pal(pal: &crate::pals_rpc::Pal) -> Pal {
         created_at: pal.created_at.clone(),
         last_activity_at: pal.activity_at().to_owned(),
     }
+}
+
+/// One daemon group as a sidebar row.
+fn fold_group(group: &PalGroup) -> Group {
+    Group {
+        id: group.id.clone(),
+        name: group.name.clone(),
+        members: group
+            .members
+            .iter()
+            .map(|member| Member {
+                pal_id: member.pal_id.clone(),
+                active: member.status == PalGroupMemberStatus::Active,
+            })
+            .collect(),
+        reply_mode: group.reply_mode.clone(),
+        talking: group.round.is_some(),
+    }
+}
+
+/// v1 `mergeMessages`: merge a page by `seq`, oldest
+/// first; a re-read message replaces the held copy.
+fn merge_messages(held: &mut Vec<PalGroupMessage>, page: Vec<PalGroupMessage>) {
+    for message in page {
+        if let Some(at) = held.iter().position(|m| m.seq == message.seq) {
+            held[at] = message;
+        } else {
+            held.push(message);
+        }
+    }
+    held.sort_by_key(|message| message.seq);
 }
 
 /// v1 `palHue`: the Pal's own hue, else one hashed from
@@ -708,7 +1040,7 @@ fn group_avatars(ui: &PalsUi, group: &Group, t: Tokens) -> El {
     let members: Vec<&Pal> = group
         .members
         .iter()
-        .filter_map(|id| ui.pals.iter().find(|p| &p.id == id))
+        .filter_map(|member| ui.pals.iter().find(|p| p.id == member.pal_id))
         .take(3)
         .collect();
     let size = 18.0_f32;
@@ -857,6 +1189,313 @@ fn options_menu(ui: &PalsUi, t: Tokens) -> El {
             },
         ))
         .absolute(256.0 - INSET - 200.0, 36.0)
+}
+
+/// v1 `PalField`: label row (problem in red beside it),
+/// control, optional hint under it.
+fn pal_field(
+    key: &str,
+    name: &str,
+    problem: Option<&str>,
+    hint: Option<&str>,
+    control: El,
+    t: Tokens,
+) -> El {
+    let mut head = row()
+        .h(18.0)
+        .items_center()
+        .gap(8.0)
+        .child(label(name, 13.0, 500.0, t.text))
+        .child(el().grow(1.0));
+    if let Some(problem) = problem {
+        head = head.child(
+            label(problem, 12.0, 400.0, t.red)
+                .key(format!("{key}-problem"))
+                .truncate(),
+        );
+    }
+    let mut field = col()
+        .key(key.to_owned())
+        .gap(6.0)
+        .child(head)
+        .child(control);
+    if let Some(hint) = hint {
+        field = field.child(label(hint, 12.0, 400.0, t.dim(0.7)).wrap());
+    }
+    field
+}
+
+/// v1 `MemberPicker`: a checkbox row per listed Pal
+/// (deleting/archived excluded), pick order kept, the
+/// unpicked rows dim once six are picked.
+fn member_picker(ui: &PalsUi, t: Tokens) -> El {
+    let listed: Vec<&Pal> = ui
+        .pals
+        .iter()
+        .filter(|pal| !matches!(pal.status, PalStatus::Deleting | PalStatus::Archived))
+        .collect();
+    if listed.is_empty() {
+        return label("Create a Pal first.", 13.0, 400.0, t.dim(0.7));
+    }
+    let picked = &ui.create_group.picked;
+    let mut rows = col().key("create-group-pal").gap(2.0);
+    for pal in listed {
+        let checked = picked.iter().any(|id| id == &pal.id);
+        let full = !checked && picked.len() >= PAL_GROUP_MAX_MEMBERS;
+        let id = pal.id.clone();
+        let box_el = if checked {
+            el().size(16.0, 16.0)
+                .radius(5.0)
+                .fill(t.accent())
+                .center()
+                .child(icon(&CHECK, 12.0).color(Color::WHITE))
+        } else {
+            el().size(16.0, 16.0).radius(5.0).border(1.5, t.dim(0.45))
+        };
+        let mut row_el = row()
+            .key(format!("create-group-pal-{}", pal.id))
+            .role("checkbox")
+            .label(pal.name.clone())
+            .h(32.0)
+            .items_center()
+            .gap(10.0)
+            .px(4.0)
+            .radius(8.0)
+            .hover(t.wash(0.037))
+            .opacity(if full { 0.5 } else { 1.0 })
+            .on_press(move |s: &mut State| {
+                if !full {
+                    s.pals_ui.create_group.toggle(&id);
+                }
+            })
+            .child(box_el)
+            .child(avatar(pal, 20.0, None, t))
+            .child(label(&pal.name, 13.0, 400.0, t.text).grow(1.0).truncate());
+        if pal.status == PalStatus::Paused {
+            row_el = row_el.child(label("Paused", 12.0, 400.0, t.dim(0.6)));
+        }
+        rows = rows.child(row_el);
+    }
+    rows
+}
+
+/// New group dialog (v1 `CreateGroupDialog`, 520 wide):
+/// name, member picker, who-answers radios, footer
+/// error + Cancel / Create group.
+pub fn overlay(ui: &PalsUi, t: Tokens) -> Option<El> {
+    if !ui.creating_group {
+        return None;
+    }
+    let form = &ui.create_group;
+    let (name_problem, members_problem) = form.problems();
+    let attempted = form.attempted;
+    let mut name_field = row()
+        .h(28.0)
+        .items_center()
+        .px(10.0)
+        .radius(9.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.04 }))
+        .child(
+            text_input(&form.name, font(13.0, 400.0))
+                .single_line()
+                .key("create-group-name-input")
+                .label("Name")
+                .color(t.text)
+                .placeholder("Launch team", t.dim(0.4))
+                .on_edit(|s: &mut State| &mut s.pals_ui.create_group.name)
+                .on_submit(|s: &mut State, _| s.pals_ui.submit_create_group())
+                .grow(1.0)
+                .shrink(),
+        );
+    if attempted && name_problem.is_some() {
+        name_field = name_field.border(1.0, t.red);
+    }
+    let radio = |mode: PalGroupReplyMode, title: &str, desc: &str| {
+        let checked = form.reply_mode == mode;
+        let key = format!("create-group-reply-{}", mode.as_str());
+        let dot = if checked {
+            el().size(16.0, 16.0)
+                .radius(8.0)
+                .fill(t.accent())
+                .center()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(Color::WHITE))
+        } else {
+            el().size(16.0, 16.0).radius(8.0).border(1.5, t.dim(0.45))
+        };
+        row()
+            .key(key)
+            .role("radio")
+            .label(title.to_owned())
+            .items_start()
+            .gap(10.0)
+            .padding(8.0)
+            .radius(12.0)
+            .fill(if checked {
+                t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.wash(0.04))
+            .on_press(move |s: &mut State| {
+                s.pals_ui.create_group.reply_mode = mode.clone();
+            })
+            .child(col().pt(2.0).child(dot))
+            .child(
+                col()
+                    .gap(2.0)
+                    .grow(1.0)
+                    .child(label(title, 14.0, 500.0, t.text))
+                    .child(label(desc, 13.0, 400.0, t.dim(0.68)).wrap()),
+            )
+    };
+    let button = |key: &str, text: &str, primary: bool, act: fn(&mut State)| {
+        row()
+            .key(key.to_owned())
+            .role("button")
+            .label(text.to_owned())
+            .h(32.0)
+            .items_center()
+            .px(14.0)
+            .radius(9.0)
+            .fill(if primary {
+                t.text
+            } else {
+                t.wash(if t.dark { 0.075 } else { 0.05 })
+            })
+            .hover(t.wash(0.10))
+            .press_fill(t.wash(0.14))
+            .opacity(if form.busy && primary { 0.6 } else { 1.0 })
+            .on_press(act)
+            .child(label(
+                text,
+                13.0,
+                if primary { 600.0 } else { 400.0 },
+                if primary { t.composer } else { t.text },
+            ))
+    };
+    let mut footer = row().items_center().gap(8.0).px(16.0).pt(12.0).pb(16.0);
+    if let Some(error) = &form.error {
+        footer = footer.child(
+            label(error, 12.0, 400.0, t.red)
+                .key("create-group-error")
+                .grow(1.0)
+                .truncate(),
+        );
+    } else {
+        footer = footer.child(el().grow(1.0));
+    }
+    footer = footer
+        .child(button("create-group-cancel", "Cancel", false, |s| {
+            if !s.pals_ui.create_group.busy {
+                s.pals_ui.creating_group = false;
+            }
+        }))
+        .child(button("create-group-create", "Create group", true, |s| {
+            s.pals_ui.submit_create_group();
+        }));
+    let panel = col()
+        .key("create-group")
+        .w(520.0)
+        .radius(24.0)
+        .fill(t.popover)
+        .border(1.0, t.border_light())
+        .shadow(
+            16.0,
+            50.0,
+            Color::BLACK.alpha(if t.dark { 0.7 } else { 0.34 }),
+        )
+        .clip_rounded(24.0)
+        .child(
+            row()
+                .items_start()
+                .pl(16.0)
+                .pr(8.0)
+                .pt(16.0)
+                .pb(8.0)
+                .child(
+                    col()
+                        .gap(6.0)
+                        .grow(1.0)
+                        .child(label("New group", 18.0, 600.0, t.text))
+                        .child(
+                            label(
+                                "Talk with several Pals at once. They take turns answering.",
+                                14.0,
+                                400.0,
+                                t.dim(0.68),
+                            )
+                            .wrap(),
+                        ),
+                )
+                .child(
+                    el().key("dialog-close")
+                        .role("button")
+                        .label("Close")
+                        .size(32.0, 32.0)
+                        .radius(10.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| {
+                            if !s.pals_ui.create_group.busy {
+                                s.pals_ui.creating_group = false;
+                            }
+                        })
+                        .child(icon(&CLOSE, 16.0).color(t.dim(0.72))),
+                ),
+        )
+        .child(
+            col()
+                .gap(16.0)
+                .px(16.0)
+                .pt(8.0)
+                .pb(12.0)
+                .child(pal_field(
+                    "create-group-name",
+                    "Name",
+                    attempted.then_some(name_problem.as_deref()).flatten(),
+                    None,
+                    name_field,
+                    t,
+                ))
+                .child(pal_field(
+                    "create-group-members",
+                    "Pals",
+                    attempted.then_some(members_problem.as_deref()).flatten(),
+                    Some("Up to 6. They answer in the order you pick them."),
+                    member_picker(ui, t),
+                    t,
+                ))
+                .child(pal_field(
+                    "create-group-reply-mode",
+                    "Who answers",
+                    None,
+                    None,
+                    col()
+                        .gap(2.0)
+                        .child(radio(
+                            PalGroupReplyMode::All,
+                            "Every Pal answers",
+                            "A message that mentions nobody goes to every active Pal.",
+                        ))
+                        .child(radio(
+                            PalGroupReplyMode::Mentioned,
+                            "Only mentioned Pals answer",
+                            "Pals answer when you @mention them.",
+                        )),
+                    t,
+                )),
+        )
+        .child(footer);
+    Some(
+        col()
+            .key("create-group-scrim")
+            .w_full()
+            .h_full()
+            .center()
+            .fill(Color::BLACK.alpha(0.6))
+            .child(panel)
+            .absolute(0.0, 0.0),
+    )
 }
 
 /// The whole section, or nothing while unsupported.
@@ -1104,27 +1743,215 @@ mod tests {
         let effect = ui.apply(&action, Err("Pal is paused".into()));
         assert_eq!(effect, Some(Effect::Notice("Pal is paused".into())));
         assert_eq!(ui.selected_pal, None);
-        for intent in [
-            Intent::NewPal,
-            Intent::SetUpPals,
-            Intent::ImportPal,
-            Intent::NewGroup,
-            Intent::OpenGroup("group-release".into()),
-        ] {
+        for intent in [Intent::NewPal, Intent::SetUpPals, Intent::ImportPal] {
             ui.intent = Some(intent);
             assert!(matches!(
                 ui.take_intent(Link::Online),
                 Some(Effect::Notice(_))
             ));
         }
-        // Changed feeds re-read; deletion also groups.
+        // Offline group press refuses and rolls back.
+        ui.selected_group = Some("group-release".into());
+        ui.intent = Some(Intent::OpenGroup("group-release".into()));
+        assert!(matches!(
+            ui.take_intent(Link::Offline),
+            Some(Effect::Notice(_))
+        ));
+        assert_eq!(ui.selected_group, None);
+        // Changed feeds re-read pals and groups.
         ui.outbox.clear();
         ui.pals_changed(&crate::pals_rpc::PalsChanged {
             pal_id: None,
+            deleted: false,
+        });
+        ui.groups_changed(&PalGroupsChanged {
+            group_id: None,
+            seq: None,
+            deleted: false,
+        });
+        assert_eq!(ui.outbox, [PalAction::List, PalAction::GroupsList]);
+    }
+
+    fn group_answer(id: &str) -> Value {
+        serde_json::json!({
+            "id": id, "name": "Launch",
+            "reply_mode": "mentioned",
+            "members": [
+                { "pal_id": "rhea" },
+                { "pal_id": "riri", "status": "inactive" }
+            ],
+            "created_at": "2026-12-26T00:00:00Z",
+            "updated_at": "2026-12-26T00:00:00Z"
+        })
+    }
+
+    fn message(seq: u64, text: &str) -> Value {
+        serde_json::json!({
+            "id": format!("msg-{seq}"), "group_id": "group-release",
+            "seq": seq, "author": { "kind": "user" },
+            "text": text, "mentions": [],
+            "created_at": "2026-12-26T00:00:00Z"
+        })
+    }
+
+    #[test]
+    fn create_group_validates_picks_in_order_and_opens() {
+        let mut ui = PalsUi::seeded();
+        ui.intent = Some(Intent::NewGroup);
+        assert_eq!(ui.take_intent(Link::Online), None);
+        assert!(ui.creating_group);
+        // Empty form: problems paint, nothing sent.
+        ui.submit_create_group();
+        assert!(ui.create_group.attempted);
+        assert_eq!(
+            ui.create_group.problems(),
+            (
+                Some("Add a name".into()),
+                Some("Pick at least one Pal".into())
+            )
+        );
+        assert!(ui.outbox.is_empty());
+        // Pick order is answering order; cap is six.
+        ui.create_group.toggle("rhea");
+        ui.create_group.toggle("riri");
+        ui.create_group.toggle("rhea");
+        ui.create_group.toggle("rhea");
+        assert_eq!(ui.create_group.picked, ["riri", "rhea"]);
+        ui.create_group.name = TextEdit::new(" Launch ");
+        ui.create_group.reply_mode = PalGroupReplyMode::Mentioned;
+        ui.submit_create_group();
+        ui.submit_create_group();
+        assert_eq!(ui.outbox.len(), 1);
+        assert_eq!(ui.outbox[0].method(), "pals.groups.create");
+        assert_eq!(
+            ui.outbox[0].params(),
+            serde_json::json!({
+                "name": "Launch",
+                "pal_ids": ["riri", "rhea"],
+                "reply_mode": "mentioned"
+            })
+        );
+        // A refusal keeps the dialog with its error.
+        let action = ui.outbox[0].clone();
+        assert_eq!(ui.apply(&action, Err("name taken".into())), None);
+        assert!(ui.creating_group);
+        assert_eq!(ui.create_group.error.as_deref(), Some("name taken"));
+        assert!(!ui.create_group.busy);
+        // Success folds, closes, and opens the group.
+        ui.outbox.clear();
+        ui.submit_create_group();
+        let action = ui.outbox[0].clone();
+        let effect = ui.apply(&action, Ok(group_answer("group-launch")));
+        assert_eq!(
+            effect,
+            Some(Effect::OpenGroup {
+                group_id: "group-launch".into()
+            })
+        );
+        assert!(!ui.creating_group);
+        assert_eq!(ui.groups[0].id, "group-launch");
+        assert_eq!(ui.groups[0].reply_mode, PalGroupReplyMode::Mentioned);
+        assert!(ui.groups[0].members[0].active);
+        assert!(!ui.groups[0].members[1].active);
+        assert_eq!(ui.open_group.as_deref(), Some("group-launch"));
+        assert_eq!(
+            ui.outbox.last().map(PalAction::method),
+            Some("pals.groups.messages")
+        );
+    }
+
+    #[test]
+    fn group_entry_timeline_merges_and_feed_reads_after() {
+        let mut ui = PalsUi::seeded();
+        ui.intent = Some(Intent::OpenGroup("group-release".into()));
+        assert_eq!(
+            ui.take_intent(Link::Online),
+            Some(Effect::OpenGroup {
+                group_id: "group-release".into()
+            })
+        );
+        assert!(ui.timeline_loading);
+        let action = ui.outbox[0].clone();
+        assert_eq!(
+            action.params(),
+            serde_json::json!({ "group_id": "group-release" })
+        );
+        ui.apply(
+            &action,
+            Ok(serde_json::json!({
+                "messages": [message(1, "hi"), message(2, "yo")],
+                "has_more": true
+            })),
+        );
+        assert!(!ui.timeline_loading);
+        assert!(ui.timeline_has_more);
+        assert_eq!(ui.timeline.len(), 2);
+        // Grown timeline: read after the last held seq.
+        ui.outbox.clear();
+        ui.groups_changed(&PalGroupsChanged {
+            group_id: Some("group-release".into()),
+            seq: Some(3),
+            deleted: false,
+        });
+        assert_eq!(
+            ui.outbox,
+            [
+                PalAction::GroupsList,
+                PalAction::GroupsMessages {
+                    group_id: "group-release".into(),
+                    before_seq: None,
+                    after_seq: Some(2),
+                    limit: None,
+                }
+            ]
+        );
+        let action = ui.outbox[1].clone();
+        ui.apply(
+            &action,
+            Ok(serde_json::json!({
+                "messages": [message(2, "yo!"), message(3, "again")],
+                "has_more": false
+            })),
+        );
+        // Merged by seq, replacement wins, has_more kept.
+        let texts: Vec<&str> = ui.timeline.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["hi", "yo!", "again"]);
+        assert!(ui.timeline_has_more);
+        // A stale page for another group is dropped.
+        let stale = PalAction::GroupsMessages {
+            group_id: "group-other".into(),
+            before_seq: None,
+            after_seq: None,
+            limit: None,
+        };
+        ui.apply(
+            &stale,
+            Ok(serde_json::json!({ "messages": [message(9, "no")], "has_more": false })),
+        );
+        assert_eq!(ui.timeline.len(), 3);
+        // Deletion drops the group and closes it.
+        ui.groups_changed(&PalGroupsChanged {
+            group_id: Some("group-release".into()),
+            seq: None,
             deleted: true,
         });
-        ui.groups_changed();
-        assert_eq!(ui.outbox, [PalAction::List, PalAction::GroupsList]);
+        assert!(ui.groups.is_empty());
+        assert_eq!(ui.open_group, None);
+        assert!(ui.timeline.is_empty());
+    }
+
+    #[test]
+    fn member_picker_cap_and_name_length() {
+        let mut form = CreateForm::default();
+        for n in 0..8 {
+            form.toggle(&format!("pal-{n}"));
+        }
+        assert_eq!(form.picked.len(), PAL_GROUP_MAX_MEMBERS);
+        form.name = TextEdit::new("x".repeat(PAL_GROUP_NAME_MAX_CHARS + 1));
+        assert_eq!(
+            form.problems().0.as_deref(),
+            Some("Keep it under 40 characters")
+        );
     }
 
     #[test]
