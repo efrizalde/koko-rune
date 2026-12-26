@@ -3626,6 +3626,10 @@ struct State {
     /// not leak into the next new chat.
     draft_interaction: usize,
     interaction_open: bool,
+    /// Composer + menu open (v1 `ComposerAdd`): only
+    /// raised when another machine can take/receive the
+    /// clipboard; otherwise + opens the file picker.
+    add_menu_open: bool,
     /// New-chat surface (Free chat headline + centred composer).
     new_chat: bool,
     /// Sends the daemon settled ok (draft text, in order).
@@ -3760,6 +3764,7 @@ impl Default for State {
             interaction: 0,
             draft_interaction: 0,
             interaction_open: false,
+            add_menu_open: false,
             new_chat: false,
             sent: Vec::new(),
             dock: Box::default(),
@@ -7577,18 +7582,28 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                     .center()
                     .hover(t.wash(0.05))
                     .press_fill(t.wash(0.08))
-                    .on_press(|_: &mut State, tx: &mut Tx| {
-                        let options = rune::FileDialogOptions {
-                            title: "Add attachment".into(),
-                            ..Default::default()
-                        };
-                        tx.open_files(options, |s: &mut State, result, _| match result {
-                            Ok(Some(files)) => attach_paths(s, &files),
-                            Ok(None) => {}
-                            Err(err) => {
-                                s.send_error = Some(format!("File picker failed: {err}"));
-                            }
-                        });
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        // v1 + opens the add menu; with no
+                        // other machine to share a clipboard
+                        // with it stays the file picker.
+                        if clipboard_targets_of(s).is_empty() {
+                            let options = rune::FileDialogOptions {
+                                title: "Add attachment".into(),
+                                ..Default::default()
+                            };
+                            tx.open_files(options, |s: &mut State, result, _| match result {
+                                Ok(Some(files)) => attach_paths(s, &files),
+                                Ok(None) => {}
+                                Err(err) => {
+                                    s.send_error = Some(format!("File picker failed: {err}"));
+                                }
+                            });
+                        } else {
+                            s.add_menu_open = !s.add_menu_open;
+                            s.picker_open = false;
+                            s.perm_open = false;
+                            s.interaction_open = false;
+                        }
                     })
                     .child(icon(&PLUS, 16.0).color(t.pack(0x0073_BBF7))),
             )
@@ -8433,6 +8448,197 @@ fn model_picker(s: &State, t: Tokens) -> El {
 }
 
 /// Permission menu: v1 416px wide, 44px two-line rows.
+/// Clipboard send targets from the live machine list
+/// (v1 `sendTargets` over `useMachines`); seeded scenes
+/// never raise the + menu, so snaps stay put.
+fn clipboard_targets_of(s: &State) -> Vec<machines_rpc::ClipboardTarget> {
+    if !s.rest.machines_live {
+        return Vec::new();
+    }
+    machines_rpc::clipboard_targets(s.rest.machines.iter().map(|m| {
+        (
+            m.id.as_str(),
+            m.name.as_str(),
+            m.online,
+            m.local,
+            m.paused,
+            m.status.as_str(),
+        )
+    }))
+}
+
+/// Send this machine's clipboard text to `target`
+/// (v1 `sendClipboardTo`): empty/oversize named before
+/// any call, the daemon relays, settle words the notice.
+fn send_clipboard_to(s: &mut State, tx: &mut Tx, target: machines_rpc::ClipboardTarget) {
+    s.add_menu_open = false;
+    tx.read_clipboard(move |s: &mut State, content, _| {
+        let text = content.text();
+        if text.is_empty() {
+            s.rest.notice =
+                Some("Nothing to send · The clipboard has no text. Copy some text first.".into());
+            return;
+        }
+        if machines_rpc::clipboard_too_large(text) {
+            s.rest.notice = Some(format!(
+                "The clipboard is too big to send · Text can be up to {}. Copy less, or send a file instead.",
+                machines_rpc::format_bytes(1024 * 1024)
+            ));
+            return;
+        }
+        if !s
+            .rest
+            .queue_machine(machines_rpc::MachineAction::ClipboardSend {
+                machine_id: target.id,
+                name: target.name,
+                text: text.to_owned(),
+            })
+        {
+            s.rest.notice =
+                Some("Another machine change is in flight — try again in a moment.".into());
+        }
+    });
+}
+
+/// Composer + menu (v1 `ComposerAdd`, clipboard legs):
+/// Add files, then Send clipboard to… / Paste from…
+/// sections when machines qualify. Folder/stash/link
+/// rows keep their existing surfaces (strip chips).
+fn add_menu(s: &State, t: Tokens) -> El {
+    let targets = clipboard_targets_of(s);
+    let sources = machines_rpc::clipboard_sources(&targets);
+    let mut menu = col()
+        .key("composer-add-menu")
+        .w(260.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .child(
+            row()
+                .key("add-files")
+                .role("button")
+                .label("Add files")
+                .h(36.0)
+                .items_center()
+                .gap(10.0)
+                .px(10.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.add_menu_open = false;
+                    let options = rune::FileDialogOptions {
+                        title: "Add attachment".into(),
+                        ..Default::default()
+                    };
+                    tx.open_files(options, |s: &mut State, result, _| match result {
+                        Ok(Some(files)) => attach_paths(s, &files),
+                        Ok(None) => {}
+                        Err(err) => {
+                            s.send_error = Some(format!("File picker failed: {err}"));
+                        }
+                    });
+                })
+                .child(icon(&PLUS, 15.0).color(t.dim(0.85)))
+                .child(label("Add files", 14.0, 400.0, t.text)),
+        );
+    let section = |menu: El, title: &str| {
+        menu.child(
+            label(title, 12.0, 500.0, t.dim(0.55))
+                .key(format!("add-menu-{title}"))
+                .pl(10.0)
+                .pt(8.0)
+                .pb(2.0),
+        )
+    };
+    if !targets.is_empty() {
+        menu = section(menu, "Send clipboard to…");
+        for target in &targets {
+            let picked = target.clone();
+            menu = menu.child(
+                row()
+                    .key(format!("clipboard-send-{}", target.id))
+                    .role("button")
+                    .label(format!("Send clipboard to {}", target.name))
+                    .h(36.0)
+                    .items_center()
+                    .gap(10.0)
+                    .px(10.0)
+                    .radius(8.0)
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        send_clipboard_to(s, tx, picked.clone());
+                    })
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(if target.online {
+                        t.green
+                    } else {
+                        t.dim(0.35)
+                    }))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .child(label(&target.name, 14.0, 400.0, t.text).truncate())
+                            .child(label(&target.detail, 11.5, 400.0, t.dim(0.55)).truncate()),
+                    ),
+            );
+        }
+    }
+    if !sources.is_empty() {
+        menu = section(menu, "Paste from…");
+        for source in &sources {
+            let picked = source.clone();
+            menu = menu.child(
+                row()
+                    .key(format!("clipboard-paste-{}", source.id))
+                    .role("button")
+                    .label(format!("Paste from {}", source.name))
+                    .h(36.0)
+                    .items_center()
+                    .gap(10.0)
+                    .px(10.0)
+                    .radius(8.0)
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State| {
+                        s.add_menu_open = false;
+                        if !s
+                            .rest
+                            .queue_machine(machines_rpc::MachineAction::ClipboardPaste {
+                                machine_id: picked.id.clone(),
+                                name: picked.name.clone(),
+                            })
+                        {
+                            s.rest.notice = Some(
+                                "Another machine change is in flight — try again in a moment."
+                                    .into(),
+                            );
+                        }
+                    })
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(t.green))
+                    .child(label(&source.name, 14.0, 400.0, t.text).truncate()),
+            );
+        }
+    }
+    // Above the composer pill in a thread; below the
+    // centred new-chat composer (no room above).
+    let rows = 1 + targets.len() + sources.len();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "menu row count is a handful of machines; f32 paint precision is enough"
+    )]
+    let height = 48.0 + rows as f32 * 38.0;
+    menu.absolute(
+        432.0,
+        if s.new_chat {
+            452.0
+        } else {
+            (680.0 - height).max(56.0)
+        },
+    )
+}
+
 fn permission_menu(s: &State, t: Tokens) -> El {
     let mut menu = col()
         .key("permission-menu")
@@ -13036,6 +13242,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if s.interaction_open {
         root = root.child(interaction_menu(s, t));
     }
+    if s.add_menu_open {
+        root = root.child(add_menu(s, t));
+    }
     if let Some(overlay) = projects::overlay(s, t) {
         root = root.child(overlay);
     }
@@ -13194,11 +13403,37 @@ fn dock_context(s: &State) -> (String, String, String, String) {
     (String::new(), String::new(), "Global".into(), String::new())
 }
 
+/// Paste from… landed: insert at the draft selection
+/// (v1 `edit(selection.start, selection.end, clip)`),
+/// feedback on the notice pill. True when it landed.
+fn apply_clipboard_paste(s: &mut State) -> bool {
+    let Some(text) = s.rest.clipboard_paste_pending.take() else {
+        return false;
+    };
+    let start = s.draft.anchor.min(s.draft.focus).min(s.draft.text.len());
+    let end = s.draft.anchor.max(s.draft.focus).min(s.draft.text.len());
+    let start = (0..=start)
+        .rev()
+        .find(|i| s.draft.text.is_char_boundary(*i))
+        .unwrap_or(0);
+    let end = (end..=s.draft.text.len())
+        .find(|i| s.draft.text.is_char_boundary(*i))
+        .unwrap_or(s.draft.text.len());
+    s.draft.text.replace_range(start..end, &text);
+    s.draft.anchor = start + text.len();
+    s.draft.focus = s.draft.anchor;
+    s.rest.notice = Some("Pasted text".into());
+    true
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "spinner angle in [0, TAU); f32 paint precision is enough"
 )]
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if apply_clipboard_paste(s) {
+        return true;
+    }
     // OS-notification clicks (src/notify.rs): a followed
     // pull opens the dock PRs pane (v1 openFollowed).
     let mut clicks_changed = false;
@@ -16259,6 +16494,31 @@ mod tests {
         rt.frame(6.0 / 60.0);
         assert!(rt.state.sent.is_empty());
         assert_eq!(rt.state.draft.text, "ship it");
+    }
+
+    #[test]
+    #[test]
+    fn clipboard_paste_inserts_at_selection_and_targets_gate_on_live() {
+        let mut s = State::default();
+        // Seeded rows never raise the + menu.
+        s.rest.seed_scene();
+        assert!(clipboard_targets_of(&s).is_empty());
+        s.rest.machines_live = true;
+        let targets = clipboard_targets_of(&s);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "Studio Mac");
+        assert!(!targets[0].online, "offline still a send target");
+        assert!(machines_rpc::clipboard_sources(&targets).is_empty());
+        // Paste replaces the selection, caret after it.
+        s.draft = TextEdit::new("hello world");
+        s.draft.anchor = 6;
+        s.draft.focus = 11;
+        s.rest.clipboard_paste_pending = Some("Studio".into());
+        assert!(apply_clipboard_paste(&mut s));
+        assert_eq!(s.draft.text, "hello Studio");
+        assert_eq!(s.draft.focus, 12);
+        assert_eq!(s.rest.notice.as_deref(), Some("Pasted text"));
+        assert!(!apply_clipboard_paste(&mut s));
     }
 
     #[test]

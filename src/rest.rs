@@ -1269,6 +1269,10 @@ pub struct Rest {
     /// A `network.allow.set` clipboard toggle is in
     /// flight (v1 `busy` disables the switch).
     pub clipboard_auto_busy: bool,
+    /// Text Paste from… fetched, waiting for main to
+    /// insert it into the composer draft (v1 inserts at
+    /// the selection, feedback "Pasted text").
+    pub clipboard_paste_pending: Option<String>,
     /// URL queued for the OS opener (v1 `openUrl`, e.g.
     /// Get Tailscale); main drains it each poll.
     pub open_url_pending: Option<String>,
@@ -1504,6 +1508,7 @@ impl Default for Rest {
             outbox_busy: None,
             clipboard_auto: None,
             clipboard_auto_busy: false,
+            clipboard_paste_pending: None,
             open_url_pending: None,
             renaming_machine: None,
             machine_name: TextEdit::default(),
@@ -2532,6 +2537,26 @@ impl Rest {
                 }
                 self.machines_problem = None;
             }
+            Ok(MachineOutcome::ClipboardSent { stored, bytes }) => {
+                // v1 success toast, on the notice pill.
+                if let MachineAction::ClipboardSend { name, .. } = action {
+                    let (title, desc) =
+                        crate::machines_rpc::clipboard_sent_notice(name, &stored, bytes);
+                    self.notice = Some(format!("{title} · {desc}"));
+                }
+            }
+            Ok(MachineOutcome::ClipboardText(text)) => {
+                if text.is_empty() {
+                    // v1 info toast; nothing inserts.
+                    if let MachineAction::ClipboardPaste { name, .. } = action {
+                        self.notice = Some(format!(
+                            "{name} has nothing to paste · Its clipboard has no text."
+                        ));
+                    }
+                } else {
+                    self.clipboard_paste_pending = Some(text);
+                }
+            }
             Ok(MachineOutcome::OutboxSettled(_)) => {
                 self.machines_problem = None;
                 // v1 re-reads the list after retry/cancel.
@@ -2544,6 +2569,11 @@ impl Rest {
                     // v1 `readClipboardAuto` catch: a daemon
                     // without the clipboard reads as off.
                     self.clipboard_auto = Some(false);
+                } else if let MachineAction::ClipboardSend { name, .. } = action {
+                    // v1 error toast, not the pane problem.
+                    self.notice = Some(format!("Unable to send the clipboard to {name}: {reason}"));
+                } else if let MachineAction::ClipboardPaste { name, .. } = action {
+                    self.notice = Some(format!("Unable to paste from {name}: {reason}"));
                 } else if matches!(action, MachineAction::OutboxList) {
                     // v1 `loadOutbox` catch: a daemon without
                     // the outbox paints nothing waiting; the
@@ -14106,6 +14136,47 @@ mod tests {
         assert!(rest.queue_machine(off.clone()));
         rest.apply_machines(&off, Ok(MachineOutcome::ClipboardAutoSettled));
         assert_eq!(rest.clipboard_auto, Some(false));
+        assert!(rest.machines_problem.is_none());
+        // Explicit send/paste (v1 clipboard.ts): settle
+        // notices on the pill, paste text held for main,
+        // empty/refused named, pane problem untouched.
+        let send = MachineAction::ClipboardSend {
+            machine_id: "studio".into(),
+            name: "Studio".into(),
+            text: "hello".into(),
+        };
+        assert!(rest.queue_machine(send.clone()));
+        assert!(rest.machines_busy);
+        rest.machines_outbox.clear();
+        rest.apply_machines(
+            &send,
+            Ok(MachineOutcome::ClipboardSent {
+                stored: "system".into(),
+                bytes: 5,
+            }),
+        );
+        assert_eq!(
+            rest.notice.as_deref(),
+            Some("Sent clipboard to Studio · 5 B")
+        );
+        let paste = MachineAction::ClipboardPaste {
+            machine_id: "studio".into(),
+            name: "Studio".into(),
+        };
+        rest.apply_machines(&paste, Ok(MachineOutcome::ClipboardText("hi".into())));
+        assert_eq!(rest.clipboard_paste_pending.as_deref(), Some("hi"));
+        rest.clipboard_paste_pending = None;
+        rest.apply_machines(&paste, Ok(MachineOutcome::ClipboardText(String::new())));
+        assert!(rest.clipboard_paste_pending.is_none());
+        assert_eq!(
+            rest.notice.as_deref(),
+            Some("Studio has nothing to paste · Its clipboard has no text.")
+        );
+        rest.apply_machines(&paste, Err("peer refused".to_owned()));
+        assert_eq!(
+            rest.notice.as_deref(),
+            Some("Unable to paste from Studio: peer refused")
+        );
         assert!(rest.machines_problem.is_none());
         // Get Tailscale queues the v1 download URL.
         assert_eq!(TAILSCALE_DOWNLOAD, "https://tailscale.com/download");

@@ -7461,6 +7461,14 @@ mod tests {
                         assert_eq!(params, &json!({}));
                         json!({"backend": "native", "auto": true, "skipped": 0})
                     }
+                    "clipboard.set" => {
+                        assert_eq!(params, &json!({"machine": "m-studio", "text": "hello"}));
+                        json!({"stored": "system", "bytes": 5})
+                    }
+                    "clipboard.get" => {
+                        assert_eq!(params, &json!({"machine": "m-studio"}));
+                        json!({"text": "from studio", "source": "system"})
+                    }
                     "network.allow.set" => {
                         assert_eq!(
                             params,
@@ -7606,6 +7614,34 @@ mod tests {
             )
             .unwrap(),
             MachineOutcome::ClipboardAutoSettled
+        );
+        // Explicit clipboard send/paste ride the local
+        // daemon, which relays (v1 clipboard.ts).
+        assert_eq!(
+            run(
+                &handle,
+                MachineAction::ClipboardSend {
+                    machine_id: "m-studio".into(),
+                    name: "Studio Mac".into(),
+                    text: "hello".into(),
+                },
+            )
+            .unwrap(),
+            MachineOutcome::ClipboardSent {
+                stored: "system".into(),
+                bytes: 5
+            }
+        );
+        assert_eq!(
+            run(
+                &handle,
+                MachineAction::ClipboardPaste {
+                    machine_id: "m-studio".into(),
+                    name: "Studio Mac".into(),
+                },
+            )
+            .unwrap(),
+            MachineOutcome::ClipboardText("from studio".into())
         );
         drop(handle);
         server.join().unwrap();
