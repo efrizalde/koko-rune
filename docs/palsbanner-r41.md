@@ -88,6 +88,13 @@ and mobile…".
 
 ## Gate
 
-fmt + clippy `--all-targets -D warnings` + unit
-tests (decision cases, semver precedence, bundled
-history/eyebrow/date). `CARGO_BUILD_JOBS=2`.
+CI linux green at `195b646` (run 51953550876: fmt
+`--check`, clippy `--workspace --all-targets
+-D warnings`, full `cargo test --workspace` incl. 3
+new tests — decision cases, semver precedence,
+bundled history/eyebrow/date — and snap capture);
+local clippy `-D warnings` clean too. Seeded
+`whats-new{,-dark}` snaps eye-checked from the CI
+artifact: banner artwork + logo, eyebrow/title,
+Pals summary, link rows, footer, both themes.
+Windows job still in progress at record time.
