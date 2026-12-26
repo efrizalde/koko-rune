@@ -548,6 +548,9 @@ glyphs! {
     PAUSE_Q = r#"<path d="M9 5v14M15 5v14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#;
     PLAY_Q = r#"<path d="M8 5.5v13l11-6.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#;
     STEER_Q = r#"<path d="M5 19v-6a4 4 0 0 1 4-4h9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="m13.5 4.5 4.5 4.5-4.5 4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    // Interaction modes (#111): v1 list-todo / bug-01.
+    PLAN_MODE = r#"<path d="m3.5 6 1.8 1.8L9 4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 6.5H21M12.5 12H21M12.5 17.5H21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="m3.5 11.5 1.8 1.8L9 9.5M3.5 17l1.8 1.8L9 15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    DEBUG_MODE = r#"<path d="M8 8a4 4 0 0 1 8 0v7a4 4 0 0 1-8 0Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 8v11M8 12H4.5M20 12h-3.5M8.5 6 5.5 3.5M15.5 6l3-2.5M8 17.5l-3.5 2M16 17.5l3.5 2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -618,6 +621,9 @@ struct Thread {
     /// Harness kind (wire `provider.kind`); names the agent
     /// in waiting toasts. Empty for seed rows.
     provider_kind: String,
+    /// Interaction mode index (#111, wire
+    /// `interaction_mode`); seed rows are Default.
+    interaction: usize,
 }
 
 impl Thread {
@@ -687,6 +693,7 @@ impl From<&SeedThread> for Thread {
             worktree_branch: None,
             updated_at: String::new(),
             provider_kind: String::new(),
+            interaction: 0,
         }
     }
 }
@@ -806,6 +813,43 @@ const AGENT_KINDS: [&str; 8] = [
 /// Permission mode wire words behind PERMISSION_MODES
 /// (v1 `PermissionMode`).
 const PERMISSION_WIRE: [&str; 4] = ["supervised", "accept-edits", "auto", "full-access"];
+
+/// Interaction modes (#111): chip/menu label + menu
+/// description (v1 `InteractionPicker` INTERACTION_MODES).
+const INTERACTION_MODES: [(&str, &str); 3] = [
+    ("Default", "Work as usual, within the permission mode"),
+    (
+        "Plan",
+        "Inspect and propose a plan; edits and mutating commands are refused",
+    ),
+    (
+        "Debug",
+        "Reproduce first, fix the smallest root cause, verify the original symptom",
+    ),
+];
+
+/// Interaction mode wire words behind INTERACTION_MODES
+/// (v1 `InteractionMode`); absent reads as `default`.
+const INTERACTION_WIRE: [&str; 3] = ["default", "plan", "debug"];
+
+/// Index for a wire word; unknown/absent is Default, never
+/// a guessed Plan/Debug.
+fn interaction_index(wire: &str) -> usize {
+    INTERACTION_WIRE
+        .iter()
+        .position(|word| *word == wire.trim())
+        .unwrap_or(0)
+}
+
+/// Glyph for an interaction mode (v1 message / list-todo /
+/// bug-01).
+fn interaction_glyph(mode: usize) -> &'static Icon {
+    match mode {
+        1 => &PLAN_MODE,
+        2 => &DEBUG_MODE,
+        _ => &CHAT,
+    }
+}
 
 /// Rail length: live catalog when it answered, else seeded.
 pub(crate) fn agent_count(s: &State) -> usize {
@@ -1596,6 +1640,13 @@ fn send(s: &mut State) {
         model: s.model_id.clone(),
         effort: s.effort.clone(),
         permission_mode: Some(PERMISSION_WIRE[s.permission].to_owned()),
+        // #111: a new chat starts in the picked mode;
+        // Default omits the field (absent = default, and
+        // an older daemon sees no unknown field). Inside
+        // a thread the mode already persisted via
+        // `threads.update`, so no per-turn override rides.
+        interaction_mode: (thread_id.is_empty() && s.interaction > 0)
+            .then(|| INTERACTION_WIRE[s.interaction].to_owned()),
         // Quote chips serialize ahead of the user's
         // words (v1 `quoteParts`).
         text: {
@@ -3192,6 +3243,7 @@ struct Pick {
     model_id: Option<String>,
     effort: Option<String>,
     permission: usize,
+    interaction: usize,
 }
 
 fn snapshot(s: &State) -> Pick {
@@ -3202,6 +3254,7 @@ fn snapshot(s: &State) -> Pick {
         model_id: s.model_id.clone(),
         effort: s.effort.clone(),
         permission: s.permission,
+        interaction: s.interaction,
     }
 }
 
@@ -3212,6 +3265,7 @@ fn restore(s: &mut State, pick: Pick) {
     s.model_id = pick.model_id;
     s.effort = pick.effort;
     s.permission = pick.permission;
+    s.interaction = pick.interaction;
 }
 
 /// Commits an already-applied pick. New chat / seeded rows
@@ -3225,6 +3279,7 @@ fn restore(s: &mut State, pick: Pick) {
 enum PickKind {
     Target,
     Permission,
+    Interaction,
 }
 
 fn commit_pick(s: &mut State, prev: Pick, kind: PickKind) -> bool {
@@ -3236,6 +3291,11 @@ fn commit_pick(s: &mut State, prev: Pick, kind: PickKind) -> bool {
         daemon::Command::SetPermission {
             thread_id: thread_id.clone(),
             mode: PERMISSION_WIRE[s.permission].to_owned(),
+        }
+    } else if matches!(kind, PickKind::Interaction) {
+        daemon::Command::SetInteraction {
+            thread_id: thread_id.clone(),
+            mode: INTERACTION_WIRE[s.interaction].to_owned(),
         }
     } else {
         daemon::Command::SetTarget(Box::new(daemon::TargetRequest {
@@ -3317,6 +3377,44 @@ fn pick_permission(s: &mut State, permission: usize) -> bool {
     let prev = snapshot(s);
     s.permission = permission;
     commit_pick(s, prev, PickKind::Permission)
+}
+
+/// Interaction menu row (#111): on the new-chat surface
+/// the pick is the draft's (carried by `threads.create`);
+/// inside a live thread it persists via `threads.update`
+/// like permission. A seeded row (no daemon id, not new
+/// chat) refuses named through `commit_pick`'s no-client
+/// leg only when it has an id; seed rows carry none, so
+/// the pick stays local to the seeded scene and sends
+/// nothing — the same local leg as permission.
+fn pick_interaction(s: &mut State, interaction: usize) -> bool {
+    if s.target_busy {
+        return false;
+    }
+    if interaction == s.interaction {
+        return true;
+    }
+    let prev = snapshot(s);
+    s.interaction = interaction;
+    if s.new_chat {
+        s.draft_interaction = interaction;
+        return true;
+    }
+    let took = commit_pick(s, prev, PickKind::Interaction);
+    if took {
+        let tid = current_thread_id(s);
+        for th in s
+            .projects
+            .iter_mut()
+            .flat_map(|p| p.threads.iter_mut())
+            .chain(s.recents.iter_mut())
+        {
+            if th.id == tid && !tid.is_empty() {
+                th.interaction = interaction;
+            }
+        }
+    }
+    took
 }
 
 /// Adopts a resolved target (`threads.target.get` on open,
@@ -3478,6 +3576,16 @@ struct State {
     picker_agent: usize,
     picker_search: TextEdit,
     perm_open: bool,
+    /// Composer-facing interaction mode index (#111):
+    /// the open thread's mode, or the new-chat draft's
+    /// pick while `new_chat`.
+    interaction: usize,
+    /// New-chat draft's interaction pick (v1
+    /// `DraftChoices.interactionMode`), kept apart from
+    /// any thread's mode so visiting a Plan thread does
+    /// not leak into the next new chat.
+    draft_interaction: usize,
+    interaction_open: bool,
     /// New-chat surface (Free chat headline + centred composer).
     new_chat: bool,
     /// Sends the daemon settled ok (draft text, in order).
@@ -3607,6 +3715,9 @@ impl Default for State {
             picker_agent: 1,
             picker_search: TextEdit::default(),
             perm_open: false,
+            interaction: 0,
+            draft_interaction: 0,
+            interaction_open: false,
             new_chat: false,
             sent: Vec::new(),
             dock: Box::default(),
@@ -3818,7 +3929,11 @@ impl State {
         self.selected = idx;
         if let Some(th) = self.thread_at_mut(idx) {
             th.unread = false;
+            // The arriving thread's mode names the chip
+            // (#111); the draft pick stays separate.
+            self.interaction = th.interaction;
         }
+        self.interaction_open = false;
         // Looking at the thread clears its waiting toasts.
         let viewed_id = self
             .thread_at(idx)
@@ -4105,6 +4220,33 @@ impl State {
                 } else if mine {
                     // Picked mode stands (it may pend until
                     // the running turn settles, v1).
+                    self.send_error = None;
+                }
+            }
+            daemon::Event::InteractionSettled { thread_id, result } => {
+                self.target_busy = false;
+                let prev = self.target_prev.take();
+                let mine = thread_id == self.target_thread;
+                self.target_thread.clear();
+                if let Err(reason) = result {
+                    if mine
+                        && thread_id == current_thread_id(self)
+                        && let Some(prev) = prev
+                    {
+                        restore(self, prev);
+                        for th in self
+                            .projects
+                            .iter_mut()
+                            .flat_map(|p| p.threads.iter_mut())
+                            .chain(self.recents.iter_mut())
+                        {
+                            if th.id == thread_id {
+                                th.interaction = self.interaction;
+                            }
+                        }
+                    }
+                    self.send_error = Some(format!("Interaction mode switch failed: {reason}"));
+                } else if mine {
                     self.send_error = None;
                 }
             }
@@ -4497,6 +4639,7 @@ impl State {
                 worktree_branch: t.worktree_branch.clone(),
                 updated_at: t.updated_at.clone(),
                 provider_kind: t.provider_kind.clone(),
+                interaction: interaction_index(&t.interaction_mode),
             }
         };
         // Pal-owned threads stay out of the ordinary
@@ -4598,6 +4741,21 @@ impl State {
             self.selected = 0;
         } else if self.selected >= count {
             self.selected = count - 1;
+        }
+        // A daemon-side mode change (plan approved)
+        // renames the chip on the next list; an in-flight
+        // pick or the new-chat draft is never clobbered.
+        if !self.new_chat && !self.target_busy {
+            let tid = current_thread_id(self);
+            if let Some(th) = self
+                .projects
+                .iter()
+                .flat_map(|p| p.threads.iter())
+                .chain(self.recents.iter())
+                .find(|th| th.id == tid && !tid.is_empty())
+            {
+                self.interaction = th.interaction;
+            }
         }
         // Split panes naming threads the refresh dropped
         // close instead of pointing at another row.
@@ -5822,9 +5980,11 @@ fn action_row(key: &str, glyph: &'static Icon, name: &str, s: &State, t: Tokens,
         row_ = row_.on_press(|s: &mut State| {
             s.record_nav();
             s.new_chat = true;
+            s.interaction = s.draft_interaction;
             s.transcript.clear();
             s.picker_open = false;
             s.perm_open = false;
+            s.interaction_open = false;
         });
     }
     row_.child(
@@ -7408,6 +7568,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             |s: &mut State| {
                 s.perm_open = !s.perm_open;
                 s.picker_open = false;
+                s.interaction_open = false;
             },
         ));
     let model_label = s.model.as_deref().unwrap_or_else(|| agent_name(s, s.agent));
@@ -7426,6 +7587,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             s.picker_agent = s.agent;
             s.picker_open = !s.picker_open;
             s.perm_open = false;
+            s.interaction_open = false;
         })
         .child(agent_mark(s.agent, t))
         .child(if narrow {
@@ -7570,11 +7732,36 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .items_center()
             .gap(14.0)
             .pl(14.0)
-            .child(if s.new_chat {
-                el().size(0.0, 0.0)
-            } else {
-                icon(&CHAT, 15.0).color(t.dim(0.62))
-            })
+            .child(
+                // Interaction picker (#111): v1's bare
+                // icon-only chip (message / list-todo /
+                // bug), accent ink off Default. The
+                // resting glyph is the strip's chat icon
+                // in the refs, now pressable.
+                el().key("interaction-picker")
+                    .role("button")
+                    .label(format!(
+                        "Interaction mode: {}",
+                        INTERACTION_MODES[s.interaction].0
+                    ))
+                    .size(26.0, 26.0)
+                    .radius(7.0)
+                    .center()
+                    .hover(t.wash(0.05))
+                    .press_fill(t.wash(0.08))
+                    .on_press(|s: &mut State| {
+                        s.interaction_open = !s.interaction_open;
+                        s.perm_open = false;
+                        s.picker_open = false;
+                    })
+                    .child(icon(interaction_glyph(s.interaction), 15.0).color(
+                        if s.interaction == 0 {
+                            t.dim(0.62)
+                        } else {
+                            t.pack(0x006C_B4EE)
+                        },
+                    )),
+            )
             .child({
                 // Goal chip (v1): flag + goal text only
                 // while a goal is set on this thread; the
@@ -8192,6 +8379,63 @@ fn permission_menu(s: &State, t: Tokens) -> El {
         );
     }
     menu.absolute(742.0, 553.0)
+}
+
+/// Interaction menu (#111): v1 416px wide, 44px two-line
+/// rows, anchored start above the strip chip.
+fn interaction_menu(s: &State, t: Tokens) -> El {
+    let mut menu = col()
+        .key("interaction-menu")
+        .w(416.0)
+        .padding(6.0)
+        .gap(4.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (i, (name, desc)) in INTERACTION_MODES.iter().enumerate() {
+        menu = menu.child(
+            row()
+                .key(format!("interaction-{}", INTERACTION_WIRE[i]))
+                .role("button")
+                .label((*name).to_owned())
+                .h(44.0)
+                .items_center()
+                .gap(12.0)
+                .px(10.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    if pick_interaction(s, i) {
+                        s.interaction_open = false;
+                    }
+                })
+                .child(
+                    icon(interaction_glyph(i), 18.0).color(if i == s.interaction && i > 0 {
+                        t.pack(0x006C_B4EE)
+                    } else {
+                        t.dim(0.85)
+                    }),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(label(name, 14.0, 500.0, t.text).truncate())
+                        .child(label(desc, 12.5, 400.0, t.dim(0.6)).truncate()),
+                )
+                .child(if i == s.interaction {
+                    icon(&CHECK, 15.0).color(t.dim(0.85))
+                } else {
+                    el().size(15.0, 15.0)
+                }),
+        );
+    }
+    // Above the strip: centred on the new-chat surface,
+    // bottom-anchored in a thread (permission menu's
+    // fixed anchor is the thread scene's).
+    menu.absolute(432.0, if s.new_chat { 228.0 } else { 592.0 })
 }
 
 /// Content card border widths [top, right, bottom, left].
@@ -12651,6 +12895,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if s.perm_open {
         root = root.child(permission_menu(s, t));
     }
+    if s.interaction_open {
+        root = root.child(interaction_menu(s, t));
+    }
     if let Some(overlay) = projects::overlay(s, t) {
         root = root.child(overlay);
     }
@@ -13998,6 +14245,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             worktree_branch: None,
             updated_at: String::new(),
             provider_kind: String::new(),
+            interaction: 0,
         })
         .collect();
 }
@@ -16040,6 +16288,79 @@ mod tests {
     }
 
     #[test]
+    fn interaction_mode_pick_writes_and_create_carries_it() {
+        // Unknown/absent wire words read as Default.
+        assert_eq!(interaction_index(""), 0);
+        assert_eq!(interaction_index("plan"), 1);
+        assert_eq!(interaction_index("debug"), 2);
+        assert_eq!(interaction_index("yolo"), 0);
+        let mut s = State {
+            open_thread: "t1".to_owned(),
+            draft: TextEdit::new("hi"),
+            ..State::default()
+        };
+        // No client in a live thread: refused named,
+        // pick rolls back (seeded/offline honesty).
+        assert!(!pick_interaction(&mut s, 1));
+        assert_eq!(s.interaction, 0);
+        assert!(s.send_error.is_some());
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        // Live pick rides threads.update; error rolls back.
+        assert!(pick_interaction(&mut s, 1));
+        assert!(s.target_busy);
+        let daemon::Command::SetInteraction { thread_id, mode } = commands_rx.try_recv().unwrap()
+        else {
+            unreachable!("expected interaction command");
+        };
+        assert_eq!(thread_id, "t1");
+        assert_eq!(mode, "plan");
+        s.apply(daemon::Event::InteractionSettled {
+            thread_id: "t1".to_owned(),
+            result: Err("nope".to_owned()),
+        });
+        assert_eq!(s.interaction, 0, "interaction rolled back");
+        assert!(!s.target_busy);
+        assert!(
+            s.send_error
+                .as_deref()
+                .unwrap()
+                .contains("Interaction mode switch failed")
+        );
+        // Ok settle keeps the pick.
+        assert!(pick_interaction(&mut s, 2));
+        let _ = commands_rx.try_recv().unwrap();
+        s.apply(daemon::Event::InteractionSettled {
+            thread_id: "t1".to_owned(),
+            result: Ok(()),
+        });
+        assert_eq!(s.interaction, 2);
+        assert_eq!(s.send_error, None);
+        // New-chat pick is the draft's, local until create;
+        // the create send carries it, a thread send does not.
+        s.new_chat = true;
+        s.interaction = s.draft_interaction;
+        assert_eq!(s.interaction, 0, "thread mode does not leak into draft");
+        assert!(pick_interaction(&mut s, 1));
+        assert_eq!(s.draft_interaction, 1);
+        assert!(
+            commands_rx.try_recv().is_err(),
+            "draft pick sends nothing yet"
+        );
+        s.draft = TextEdit::new("plan this");
+        send(&mut s);
+        let daemon::Command::Send(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected create send");
+        };
+        assert_eq!(req.thread_id, None);
+        assert_eq!(req.interaction_mode.as_deref(), Some("plan"));
+    }
+
+    #[test]
     fn daemon_lists_replace_seed_and_clamp_selection() {
         let mut s = State::default();
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
@@ -16071,6 +16392,7 @@ mod tests {
                     worktree_branch: Some("koko/t1".to_owned()),
                     updated_at: "2026-11-02T09:00:00Z".to_owned(),
                     provider_kind: "claude-code".to_owned(),
+                    interaction_mode: "plan".to_owned(),
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -16091,6 +16413,7 @@ mod tests {
                     worktree_branch: None,
                     updated_at: String::new(),
                     provider_kind: String::new(),
+                    interaction_mode: String::new(),
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -16111,6 +16434,7 @@ mod tests {
                     worktree_branch: None,
                     updated_at: String::new(),
                     provider_kind: String::new(),
+                    interaction_mode: String::new(),
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -16139,6 +16463,12 @@ mod tests {
         assert_eq!(s.thread_count(), 2);
         assert_eq!(s.selected, 1, "seed selection clamped into live rows");
         assert_eq!(selected_title(&s), "Free chat");
+        assert_eq!(
+            s.projects[0].threads[0].interaction, 1,
+            "wire mode rides row"
+        );
+        s.select_thread(0);
+        assert_eq!(s.interaction, 1, "arriving thread names the chip");
         assert_eq!(s.last_seq, 41);
         assert!(s.projects[0].group, "wire kind=group rides the row");
         // A refresh keeps the fold and an in-flight
@@ -16213,6 +16543,7 @@ mod tests {
             worktree_branch: None,
             updated_at: String::new(),
             provider_kind: "claude-code".to_owned(),
+            interaction_mode: String::new(),
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: Vec::new(),

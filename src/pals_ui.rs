@@ -6067,6 +6067,7 @@ mod tests {
             worktree_branch: None,
             updated_at: String::new(),
             provider_kind: "claude-code".to_owned(),
+            interaction_mode: String::new(),
         }
     }
 
