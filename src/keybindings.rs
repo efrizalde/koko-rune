@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use rune::{Key, KeyEvent};
+use rune::{Key, KeyEvent, KeyPlatform};
 
 /// One bindable command (v1 `BindableCommand`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +133,12 @@ pub const BUILTINS: &[(&str, &str)] = &[
 
 /// Whether this build uses macOS key conventions.
 pub fn is_mac() -> bool {
-    cfg!(target_os = "macos")
+    KeyPlatform::current() == KeyPlatform::Mac
+}
+
+/// This build's key platform.
+fn platform() -> KeyPlatform {
+    KeyPlatform::current()
 }
 
 /// One chord: a key plus exact modifiers (v1
@@ -155,6 +160,10 @@ pub struct Chord {
 
 /// Shifted `<`/`>` name the comma/period key (v1
 /// `chordKeyName`, the effort-pair spelling rule).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the shift flag is the v1 chordKeyName input"
+)]
 fn chord_key_name(key: &str, shift: bool) -> String {
     let name = key.to_lowercase();
     if !shift {
@@ -224,14 +233,14 @@ impl Chord {
     /// Same press on this platform: off macOS `mod`
     /// and `ctrl` are both Control (v1 `sameChord`).
     pub fn same(&self, other: &Self) -> bool {
-        self.same_on(other, is_mac())
+        self.same_on(other, platform())
     }
 
-    fn same_on(&self, other: &Self, mac: bool) -> bool {
+    fn same_on(&self, other: &Self, platform: KeyPlatform) -> bool {
         if self.key != other.key || self.alt != other.alt || self.shift != other.shift {
             return false;
         }
-        if mac {
+        if platform == KeyPlatform::Mac {
             self.primary == other.primary && self.ctrl == other.ctrl
         } else {
             (self.primary || self.ctrl) == (other.primary || other.ctrl)
@@ -242,20 +251,24 @@ impl Chord {
     /// modifiers exact, AltGr text off macOS never
     /// matches (v1 `chordMatches`).
     pub fn matches(&self, ev: &KeyEvent) -> bool {
-        self.matches_on(ev, is_mac())
+        self.matches_on(ev, platform())
     }
 
-    fn matches_on(&self, ev: &KeyEvent, mac: bool) -> bool {
+    fn matches_on(&self, ev: &KeyEvent, platform: KeyPlatform) -> bool {
         // Windows AltGr arrives as Ctrl+Alt with the
         // composed character as Text; it types, and
         // never fires a binding (v1 `isAltGrText`).
-        if !mac && ev.mods.ctrl && ev.mods.alt && matches!(ev.key, Key::Text(_)) {
+        if platform != KeyPlatform::Mac
+            && ev.mods.ctrl
+            && ev.mods.alt
+            && matches!(ev.key, Key::Text(_))
+        {
             return false;
         }
         if ev.mods.alt != self.alt || ev.mods.shift != self.shift {
             return false;
         }
-        if mac {
+        if platform == KeyPlatform::Mac {
             // ⌘ reports as cmd+logo, Control as ctrl.
             if ev.mods.cmd != self.primary || ev.mods.ctrl != self.ctrl {
                 return false;
@@ -269,10 +282,10 @@ impl Chord {
     /// Row chip text: `Ctrl Shift Z` off macOS,
     /// `⌘⇧Z` on it (the pane's existing spelling).
     pub fn label(&self) -> String {
-        self.label_on(is_mac())
+        self.label_on(platform())
     }
 
-    fn label_on(&self, mac: bool) -> String {
+    fn label_on(&self, platform: KeyPlatform) -> String {
         let key = match self.key.as_str() {
             "enter" => "Enter".to_owned(),
             "escape" => "Esc".to_owned(),
@@ -286,7 +299,7 @@ impl Chord {
             other if other.chars().count() == 1 => other.to_uppercase(),
             other => other.to_uppercase(),
         };
-        if mac {
+        if platform == KeyPlatform::Mac {
             let mut out = String::new();
             if self.primary {
                 out.push('⌘');
@@ -361,10 +374,10 @@ pub fn is_modifier_press(ev: &KeyEvent) -> bool {
 /// recording never saves a dead binding (v1
 /// `chordFromEvent`).
 pub fn chord_from_event(ev: &KeyEvent) -> Option<Chord> {
-    chord_from_event_on(ev, is_mac())
+    chord_from_event_on(ev, platform())
 }
 
-fn chord_from_event_on(ev: &KeyEvent, mac: bool) -> Option<Chord> {
+fn chord_from_event_on(ev: &KeyEvent, platform: KeyPlatform) -> Option<Chord> {
     if is_modifier_press(ev) {
         return None;
     }
@@ -374,12 +387,16 @@ fn chord_from_event_on(ev: &KeyEvent, mac: bool) -> Option<Chord> {
     }
     let chord = Chord {
         key: chord_key_name(&name, ev.mods.shift),
-        primary: if mac { ev.mods.cmd } else { ev.mods.ctrl },
-        ctrl: mac && ev.mods.ctrl,
+        primary: if platform == KeyPlatform::Mac {
+            ev.mods.cmd
+        } else {
+            ev.mods.ctrl
+        },
+        ctrl: platform == KeyPlatform::Mac && ev.mods.ctrl,
         alt: ev.mods.alt,
         shift: ev.mods.shift,
     };
-    chord.matches_on(ev, mac).then_some(chord)
+    chord.matches_on(ev, platform).then_some(chord)
 }
 
 /// Recorder verdict (v1 `validateChord`): a modifier
@@ -630,7 +647,7 @@ mod tests {
                 ..Mods::NONE
             },
         );
-        assert!(!alt_q.matches_on(&altgr, false));
+        assert!(!alt_q.matches_on(&altgr, KeyPlatform::Windows));
     }
 
     #[test]
@@ -720,7 +737,7 @@ mod tests {
             },
         );
         assert_eq!(
-            chord_from_event_on(&press, false).map(|c| c.format()),
+            chord_from_event_on(&press, KeyPlatform::Windows).map(|c| c.format()),
             Some("mod+shift+t".to_owned())
         );
         // The logo key off macOS cannot be captured.
@@ -731,7 +748,7 @@ mod tests {
                 ..Mods::NONE
             },
         );
-        assert_eq!(chord_from_event_on(&logo, false), None);
+        assert_eq!(chord_from_event_on(&logo, KeyPlatform::Windows), None);
     }
 
     #[test]

@@ -3508,12 +3508,7 @@ struct PaletteItem {
 enum PaletteAction {
     ResumeSession,
     SplitRight,
-    SplitDown,
     GoBack,
-    GoForward,
-    ReopenTab,
-    ClosePane,
-    OpenParentThread,
     SettleThread,
     MarkUnread,
     NextAttention,
@@ -5025,12 +5020,22 @@ pub(crate) fn go_forward(s: &mut State) -> bool {
     false
 }
 
-/// Split the open thread into a second pane
-/// (right, or down when `down`); already split,
+/// Split orientation (v1 split-right/split-down).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitDir {
+    /// Second pane beside the first.
+    Right,
+    /// Second pane below the first.
+    Down,
+}
+
+/// Split the open thread into a second pane;
+/// already split,
 /// the press focuses the other pane / restacks
 /// it (v1 `splitActive` at the split limit still
 /// consumes). True when a pane exists after.
-pub(crate) fn split_pane(s: &mut State, down: bool) -> bool {
+pub(crate) fn split_pane(s: &mut State, dir: SplitDir) -> bool {
+    let down = dir == SplitDir::Down;
     if s.rest.panes.len() == 2 {
         if s.rest.split_down != down {
             s.rest.split_down = down;
@@ -5364,25 +5369,10 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             s.sessions.open(project_id);
         }
         PaletteAction::SplitRight => {
-            split_pane(s, false);
-        }
-        PaletteAction::SplitDown => {
-            split_pane(s, true);
+            split_pane(s, SplitDir::Right);
         }
         PaletteAction::GoBack => {
             go_back(s);
-        }
-        PaletteAction::GoForward => {
-            go_forward(s);
-        }
-        PaletteAction::ReopenTab => {
-            reopen_pane(s);
-        }
-        PaletteAction::ClosePane => {
-            close_pane(s);
-        }
-        PaletteAction::OpenParentThread => {
-            open_parent(s);
         }
         PaletteAction::SettleThread => {
             // v1 settle refusals the local model can see:
@@ -5969,8 +5959,8 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 "reopen-tab" => reopen_pane(s),
                 "close-pane" => close_pane(s),
                 "open-parent-thread" => open_parent(s),
-                "split-right" => split_pane(s, false),
-                "split-down" => split_pane(s, true),
+                "split-right" => split_pane(s, SplitDir::Right),
+                "split-down" => split_pane(s, SplitDir::Down),
                 _ => false,
             }
         }
