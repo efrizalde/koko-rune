@@ -100,8 +100,8 @@
 //! wired to live kokod PTY sessions (`crate::terminal`, R5) — no shell
 //! output is faked.
 //! Keyboard entry rides Rune `on_key_preview` at the root:
-//! ⌘K palette, ⌘F find, ⌘G/⇧⌘G step, palette
-//! ↑↓/Enter/Ctrl+Tab, Escape closes (F2 rename still owed).
+//! ⌘K palette, ⌘F find, ⌘G/⇧⌘G step, F2 rename, palette
+//! ↑↓/Enter/Ctrl+Tab, Escape closes.
 //! The focused terminal screen previews its own keys after
 //! the root (v1 `onKeyDown`): terminal commands claimed
 //! first (history/paste/copy/find/latest/select-all real
@@ -123,8 +123,8 @@
 //! (attention/org/spaces) + the audit in docs/.
 
 use rune::{
-    Color, El, Icon, Key, KeyEvent, ScrollSpec, Span, TextEdit, col, el, icon, rich, row,
-    text_input,
+    Color, El, Icon, Key, KeyEvent, LiveRegion, ScrollSpec, Span, TextEdit, col, el, icon, rich,
+    row, text_input,
 };
 
 use crate::dock::{Link, Load};
@@ -1658,6 +1658,18 @@ impl Rest {
             self.find_reveal = false;
         }
         self.find_open = true;
+        self.select_find_query();
+    }
+
+    /// Select the whole find query (v1 `focusGeneration`:
+    /// ⌘F focuses the field and selects what it holds, so
+    /// typing replaces the last query). Focus itself rides
+    /// `Tx::focus` at the entry points that have one; the
+    /// selection is the model's, so it is set here for
+    /// every open, jump seeding included.
+    fn select_find_query(&mut self) {
+        self.find_query.anchor = 0;
+        self.find_query.focus = self.find_query.text.len();
     }
 
     /// Close find; criteria stay for the next open (v1
@@ -1707,6 +1719,7 @@ impl Rest {
         self.find_target = None;
         self.find_reveal = false;
         self.find_open = true;
+        self.select_find_query();
         self.find_jump = Some(FindJump {
             thread_id: thread_id.to_owned(),
             query: query.clone(),
@@ -5258,13 +5271,20 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             s.rest.open_find(&thread_id);
         }
         PaletteAction::RenameThread => {
-            let title = crate::selected_title(s).to_owned();
-            s.rest.rename_thread = Some(s.selected);
-            s.rest.rename_id = s
-                .thread_at(s.selected)
-                .map(|th| th.id.clone())
-                .filter(|id| !id.is_empty());
-            s.rest.rename_input = TextEdit::new(&title);
+            // Beginning a rename already open keeps the
+            // in-progress text (v1 `InlineRename`); a fresh
+            // one seeds the title, selected whole.
+            if s.rest.rename_thread != Some(s.selected) {
+                let title = crate::selected_title(s).to_owned();
+                s.rest.rename_thread = Some(s.selected);
+                s.rest.rename_id = s
+                    .thread_at(s.selected)
+                    .map(|th| th.id.clone())
+                    .filter(|id| !id.is_empty());
+                s.rest.rename_input = TextEdit::new(&title);
+            }
+            s.rest.rename_input.anchor = 0;
+            s.rest.rename_input.focus = s.rest.rename_input.text.len();
         }
         PaletteAction::ArchiveThread => {
             let title = crate::selected_title(s).to_owned();
@@ -5399,7 +5419,13 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
 fn run_palette_tx(s: &mut State, action: PaletteAction, tx: &mut rune::Tx) {
     // Opening the terminal focuses its screen (v1 focuses
     // the host on attach), so typing lands in the shell.
+    // Find and rename likewise land typing in their field
+    // (v1 `focusGeneration` / inline rename mount), the
+    // query/title already selected whole by the action.
     let focus_terminal = matches!(action, PaletteAction::OpenTerminal);
+    let focus_find = matches!(action, PaletteAction::FindInThread)
+        || matches!(&action, PaletteAction::ArchivedThread(_, Some(_)));
+    let focus_rename = matches!(action, PaletteAction::RenameThread);
     if let Some(text) = run_palette(s, action) {
         let shown = text.clone();
         tx.copy_then(text, move |s: &mut State, result, _| {
@@ -5411,6 +5437,12 @@ fn run_palette_tx(s: &mut State, action: PaletteAction, tx: &mut rune::Tx) {
     }
     if focus_terminal {
         tx.focus("terminal-screen", false);
+    }
+    if focus_find && s.rest.find_open {
+        tx.focus("thread-find-field", false);
+    }
+    if focus_rename && s.rest.rename_thread.is_some() {
+        tx.focus("thread-rename-input", false);
     }
 }
 
@@ -5533,6 +5565,9 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         } else {
             s.rest.open_palette();
             s.dock.ensure_notes();
+            // v1 palette search field autoFocus: typing
+            // lands in the query, not the composer behind.
+            tx.focus("palette-input", false);
         }
         return true;
     }
@@ -5553,6 +5588,33 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         } else {
             return false;
         }
+        // v1 `focusGeneration`: the field takes focus with
+        // its query selected whole (open_find selects), so
+        // typing replaces the last query. Re-pressing ⌘F
+        // with the bar open re-focuses the same way.
+        tx.focus("thread-find-field", false);
+        return true;
+    }
+    if ev.key == Key::Function(2) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift
+    {
+        // F2 renames the open thread (v1 `renameShortcut`,
+        // nav/keys.ts): a focused terminal keeps F2 for its
+        // program, as do the find bar, settings, the
+        // palette, sessions, and any open dialog. The row
+        // edit itself (seed/keep draft, select whole,
+        // focus) is the palette Rename action's.
+        if s.rest.page != Page::Home
+            || s.settings.open
+            || s.rest.palette_open
+            || s.rest.dialog.is_some()
+            || s.rest.find_open
+            || s.rest.term_focused
+            || s.sessions.open
+            || s.thread_at(s.selected).is_none()
+        {
+            return false;
+        }
+        run_palette_tx(s, PaletteAction::RenameThread, tx);
         return true;
     }
     if ev.key == Key::Escape && (s.rest.term_cli_menu || s.rest.term_menu.is_some()) {
@@ -5709,6 +5771,11 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         }
     } else if s.rest.find_open && ev.key == Key::Escape {
         s.rest.close_find();
+        true
+    } else if s.rest.rename_thread.is_some() && ev.key == Key::Escape {
+        // Inline rename: Escape cancels (v1 InlineRename).
+        s.rest.rename_thread = None;
+        s.rest.rename_id = None;
         true
     } else {
         false
@@ -6167,6 +6234,38 @@ fn palette_label(item: &PaletteItem, t: Tokens) -> El {
     row_
 }
 
+/// Whether the palette's archived answer is still in
+/// flight (v1 `loadingArchived`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchivedLoad {
+    Loading,
+    Settled,
+}
+
+/// What a screen reader hears from the palette (v1
+/// `paletteSpoken.ts`): loading first, then the empty
+/// line word for word, then a query's result count;
+/// browsing with no query stays silent, since the rows
+/// themselves are the announcement then.
+fn palette_spoken(
+    query: &str,
+    results: usize,
+    loading_archived: ArchivedLoad,
+    empty_text: &str,
+) -> String {
+    if loading_archived == ArchivedLoad::Loading {
+        "Loading archived threads.".to_owned()
+    } else if results == 0 {
+        empty_text.to_owned()
+    } else if query.trim().is_empty() {
+        String::new()
+    } else if results == 1 {
+        "1 result.".to_owned()
+    } else {
+        format!("{results} results.")
+    }
+}
+
 fn palette(s: &State, t: Tokens) -> El {
     let items = palette_items(s);
     let tab = match s.rest.palette_tab {
@@ -6182,25 +6281,41 @@ fn palette(s: &State, t: Tokens) -> El {
     } else {
         hue(0x0052_6D28)
     };
+    // The empty line is spoken word for word through the
+    // live region below, so it is named once here (v1).
+    let empty_text = if s.rest.palette_tab == PaletteTab::Archived
+        && s.rest.palette_query.text.trim().is_empty()
+    {
+        "No archived threads."
+    } else {
+        "No matches. Try a thread title or a project name."
+    };
+    // Archived rows still loading for this query read as
+    // loading, never as empty (v1); a failed search
+    // settles to the empty copy and retries on the next
+    // keystroke/tab switch.
+    let archived_loading = items.is_empty()
+        && s.client.is_some()
+        && s.rest.palette_tab != PaletteTab::Active
+        && (s.rest.archived_key.as_deref() != Some(s.rest.palette_query.text.trim())
+            || s.rest.archived.loading());
+    let spoken = palette_spoken(
+        &s.rest.palette_query.text,
+        items.len(),
+        if archived_loading {
+            ArchivedLoad::Loading
+        } else {
+            ArchivedLoad::Settled
+        },
+        empty_text,
+    );
     let mut list = col().key("palette-list").px(8.0);
     if items.is_empty() {
-        // Archived rows still loading for this query read
-        // as loading, never as empty (v1); a failed search
-        // settles to the empty copy and retries on the
-        // next keystroke/tab switch.
-        let archived_loading = s.client.is_some()
-            && s.rest.palette_tab != PaletteTab::Active
-            && (s.rest.archived_key.as_deref() != Some(s.rest.palette_query.text.trim())
-                || s.rest.archived.loading());
         list = list.child(col().items_center().py(40.0).child(label(
             if archived_loading {
                 "Loading archived threads\u{2026}"
-            } else if s.rest.palette_tab == PaletteTab::Archived
-                && s.rest.palette_query.text.trim().is_empty()
-            {
-                "No archived threads."
             } else {
-                "No matches. Try a thread title or a project name."
+                empty_text
             },
             13.5,
             400.0,
@@ -6273,6 +6388,17 @@ fn palette(s: &State, t: Tokens) -> El {
         .fill(t.popover)
         .border(1.0, t.wash(0.055))
         .clip_rounded(16.0)
+        // Screen-reader announcer (v1 `palette-announcer`:
+        // role status, aria-live polite, 1x1 invisible);
+        // zero-size here so the panel geometry is the
+        // refs' exactly.
+        .child(
+            el().key("palette-announcer")
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .label(spoken)
+                .size(0.0, 0.0),
+        )
         .child(
             row()
                 .h(46.0)
@@ -13309,15 +13435,69 @@ mod tests {
         assert!(!s.rest.palette_open);
         // Cmd-F seeded (no client) opens the local fold;
         // Escape closes it. Plain typing is never consumed.
+        s.rest.find_query = TextEdit::new("swap");
         assert!(key(&mut s, &cmd('f'), &mut tx));
         assert!(s.rest.find_open);
+        assert_eq!(
+            (s.rest.find_query.anchor, s.rest.find_query.focus),
+            (0, 4),
+            "open selects the query whole (v1 focusGeneration)"
+        );
+        // F2 yields while the find bar is open (v1).
+        let f2 = KeyEvent {
+            key: Key::Function(2),
+            mods: Mods::default(),
+        };
+        assert!(!key(&mut s, &f2, &mut tx));
+        assert!(s.rest.rename_thread.is_none());
         assert!(key(&mut s, &esc, &mut tx));
         assert!(!s.rest.find_open);
+        // F2 renames the open thread: title seeded and
+        // selected whole; a second F2 keeps the draft;
+        // Escape cancels.
+        assert!(key(&mut s, &f2, &mut tx));
+        assert_eq!(s.rest.rename_thread, Some(s.selected));
+        assert_eq!(
+            (s.rest.rename_input.anchor, s.rest.rename_input.focus),
+            (0, s.rest.rename_input.text.len())
+        );
+        s.rest.rename_input = TextEdit::new("draft name");
+        assert!(key(&mut s, &f2, &mut tx));
+        assert_eq!(s.rest.rename_input.text, "draft name", "draft kept");
+        assert!(key(&mut s, &esc, &mut tx));
+        assert!(s.rest.rename_thread.is_none(), "Escape cancels");
+        // F2 yields to a focused terminal and off Home.
+        s.rest.term_focused = true;
+        assert!(!key(&mut s, &f2, &mut tx));
+        s.rest.term_focused = false;
+        s.rest.page = Page::Tasks;
+        assert!(!key(&mut s, &f2, &mut tx));
+        s.rest.page = Page::Home;
         let plain = KeyEvent {
             key: Key::Text("k".to_owned()),
             mods: Mods::default(),
         };
         assert!(!key(&mut s, &plain, &mut tx));
+    }
+
+    #[test]
+    fn palette_spoken_mirrors_v1_cases() {
+        // v1 paletteSpoken.test.ts, case for case.
+        let empty = "No matches. Try a thread title or a project name.";
+        let settled = ArchivedLoad::Settled;
+        assert_eq!(palette_spoken("fix", 1, settled, empty), "1 result.");
+        assert_eq!(palette_spoken("fix", 12, settled, empty), "12 results.");
+        assert_eq!(palette_spoken("zzz", 0, settled, empty), empty);
+        assert_eq!(
+            palette_spoken("", 0, settled, "No archived threads."),
+            "No archived threads."
+        );
+        assert_eq!(
+            palette_spoken("", 0, ArchivedLoad::Loading, empty),
+            "Loading archived threads."
+        );
+        assert_eq!(palette_spoken("", 40, settled, empty), "");
+        assert_eq!(palette_spoken("  ", 40, settled, empty), "");
     }
     #[test]
     fn tasks_keyboard_moves_opens_and_menus() {
