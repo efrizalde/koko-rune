@@ -14766,6 +14766,114 @@ fn schedule_form_row(label_text: &str, control: El, t: Tokens) -> El {
         .child(control)
 }
 
+/// One schedule model choice from the live
+/// `providers.list` catalog (v1 ScheduleEditor reuses the
+/// composer ModelPicker over `status.models`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScheduleModel {
+    id: String,
+    name: String,
+    efforts: Vec<String>,
+    default_effort: Option<String>,
+    is_default: bool,
+}
+
+/// Models the draft's agent offers; empty until the
+/// catalog answers (the row then shows the saved model
+/// by name and pressing it does nothing, never a fake
+/// list). Per-model efforts fall back to the provider's
+/// `supported_efforts`, as the composer picker does.
+fn schedule_models(s: &State, provider_kind: &str) -> Vec<ScheduleModel> {
+    let Some(row) = s.catalog.iter().find(|row| row.kind == provider_kind) else {
+        return Vec::new();
+    };
+    row.models
+        .iter()
+        .map(|model| ScheduleModel {
+            id: model.id.clone(),
+            name: model.display_name.clone(),
+            efforts: if model.efforts.is_empty() {
+                row.supported_efforts.clone()
+            } else {
+                model.efforts.clone()
+            },
+            default_effort: model.default_effort.clone(),
+            is_default: model.is_default,
+        })
+        .collect()
+}
+
+/// Next model on a cycle press: Default (`None`, v1
+/// `model: null`) then each catalog model in order,
+/// wrapping. A saved model the catalog no longer knows
+/// cycles to Default first (it stays visible until
+/// pressed). Picking a model carries its default effort
+/// (v1 `onModelChange` patches model+effort together);
+/// Default clears both.
+fn next_schedule_model(
+    models: &[ScheduleModel],
+    current: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    if models.is_empty() {
+        return None;
+    }
+    let next = if current.is_empty() {
+        Some(&models[0])
+    } else {
+        match models.iter().position(|model| model.id == current) {
+            Some(index) => models.get(index + 1),
+            None => None,
+        }
+    };
+    Some(match next {
+        Some(model) => (Some(model.id.clone()), model.default_effort.clone()),
+        None => (None, None),
+    })
+}
+
+/// Efforts for the draft's model: the picked model's, or
+/// the catalog default model's when the draft model is
+/// Default/unknown (v1 `current` in ScheduleEditor).
+fn schedule_efforts(models: &[ScheduleModel], current_model: &str) -> Vec<String> {
+    models
+        .iter()
+        .find(|model| model.id == current_model)
+        .or_else(|| models.iter().find(|model| model.is_default))
+        .map(|model| model.efforts.clone())
+        .unwrap_or_default()
+}
+
+/// Next effort on a cycle press: Default (`None`, v1
+/// `effort: null`) then each offered effort, wrapping;
+/// an unoffered saved effort cycles to Default.
+fn next_schedule_effort(efforts: &[String], current: &str) -> Option<Option<String>> {
+    if efforts.is_empty() {
+        return None;
+    }
+    Some(if current.is_empty() {
+        Some(efforts[0].clone())
+    } else {
+        match efforts.iter().position(|effort| effort == current) {
+            Some(index) => efforts.get(index + 1).cloned(),
+            None => None,
+        }
+    })
+}
+
+/// Effort display label for a wire value (`xhigh` = XHigh,
+/// as the composer picker paints it).
+fn schedule_effort_label(wire: &str) -> String {
+    match wire {
+        "xhigh" => "XHigh".to_owned(),
+        other => {
+            let mut chars = other.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().collect::<String>() + chars.as_str()
+            })
+        }
+    }
+}
+
 /// Sets one draft field from a picker press (locked repo
 /// schedules refuse, v1 `patch`).
 fn schedule_patch(s: &mut State, key: &str, value: serde_json::Value) {
@@ -15571,7 +15679,26 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
         .map(|project| (project.id.clone(), project.name.clone()))
         .collect();
     let machine_kind = text(&machine, "kind");
-    let runs_with = col()
+    // Model/effort picking (v1 agent-row ModelPicker;
+    // cycle selects here, popover owed repo-wide): the
+    // live catalog for the draft's agent, Default = null.
+    let sched_models = schedule_models(s, &provider_kind);
+    let model_label = if model_name.is_empty() {
+        "Default".to_owned()
+    } else {
+        sched_models
+            .iter()
+            .find(|model| model.id == model_name)
+            .map_or_else(|| model_name.clone(), |model| model.name.clone())
+    };
+    let effort_name = text(&draft, "effort");
+    let sched_efforts = schedule_efforts(&sched_models, &model_name);
+    let effort_label = if effort_name.is_empty() {
+        "Default".to_owned()
+    } else {
+        schedule_effort_label(&effort_name)
+    };
+    let mut runs_with = col()
         .key("schedule-runs-with")
         .px(14.0)
         .py(4.0)
@@ -15674,7 +15801,80 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
             ),
             On::Yes,
             t,
+        ))
+        .child(schedule_card_row(
+            "Model",
+            select("schedule-model", &model_label, t, move |s: &mut State| {
+                let kind = s
+                    .settings
+                    .schedule_editor
+                    .as_ref()
+                    .and_then(|editor| {
+                        editor
+                            .draft
+                            .pointer("/provider/kind")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
+                let current = s
+                    .settings
+                    .schedule_editor
+                    .as_ref()
+                    .map(|editor| text(&editor.draft, "model"))
+                    .unwrap_or_default();
+                let models = schedule_models(s, &kind);
+                if let Some((model, effort)) = next_schedule_model(&models, &current) {
+                    schedule_patch(
+                        s,
+                        "model",
+                        model.map_or(serde_json::Value::Null, serde_json::Value::String),
+                    );
+                    schedule_patch(
+                        s,
+                        "effort",
+                        effort.map_or(serde_json::Value::Null, serde_json::Value::String),
+                    );
+                }
+            }),
+            On::Yes,
+            t,
         ));
+    if !sched_efforts.is_empty() || !effort_name.is_empty() {
+        runs_with = runs_with.child(schedule_card_row(
+            "Effort",
+            select("schedule-effort", &effort_label, t, move |s: &mut State| {
+                let (kind, model, current) = s
+                    .settings
+                    .schedule_editor
+                    .as_ref()
+                    .map(|editor| {
+                        (
+                            editor
+                                .draft
+                                .pointer("/provider/kind")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            text(&editor.draft, "model"),
+                            text(&editor.draft, "effort"),
+                        )
+                    })
+                    .unwrap_or_default();
+                let models = schedule_models(s, &kind);
+                let efforts = schedule_efforts(&models, &model);
+                if let Some(effort) = next_schedule_effort(&efforts, &current) {
+                    schedule_patch(
+                        s,
+                        "effort",
+                        effort.map_or(serde_json::Value::Null, serde_json::Value::String),
+                    );
+                }
+            }),
+            On::Yes,
+            t,
+        ));
+    }
     page = page.child(runs_with);
     // More options.
     let more_shown = editor.more_open || editor.preset == "cron";
@@ -17361,6 +17561,58 @@ mod tests {
         let mut needy = entry("needy", "not_running", stdio("needy"));
         needy.missing_secrets = vec!["TOKEN".to_owned()];
         assert_eq!(filter_tools(&[needy], &[], "zzz").2, 1);
+    }
+
+    #[test]
+    fn schedule_model_effort_cycles() {
+        let model =
+            |id: &str, efforts: &[&str], default: Option<&str>, is_default: bool| ScheduleModel {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                efforts: efforts.iter().map(|e| (*e).to_owned()).collect(),
+                default_effort: default.map(str::to_owned),
+                is_default,
+            };
+        let models = vec![
+            model("opus", &["low", "high"], Some("high"), true),
+            model("haiku", &["low"], None, false),
+        ];
+        // Default -> first model with its default effort,
+        // -> next model (no default effort), -> Default.
+        assert_eq!(
+            next_schedule_model(&models, ""),
+            Some((Some("opus".to_owned()), Some("high".to_owned())))
+        );
+        assert_eq!(
+            next_schedule_model(&models, "opus"),
+            Some((Some("haiku".to_owned()), None))
+        );
+        assert_eq!(next_schedule_model(&models, "haiku"), Some((None, None)));
+        // Unknown saved model cycles to Default; no catalog
+        // = no press effect.
+        assert_eq!(next_schedule_model(&models, "gone"), Some((None, None)));
+        assert_eq!(next_schedule_model(&[], ""), None);
+        // Efforts follow the picked model, else the
+        // catalog default model's.
+        assert_eq!(schedule_efforts(&models, "haiku"), vec!["low".to_owned()]);
+        assert_eq!(
+            schedule_efforts(&models, ""),
+            vec!["low".to_owned(), "high".to_owned()]
+        );
+        let efforts = schedule_efforts(&models, "opus");
+        assert_eq!(
+            next_schedule_effort(&efforts, ""),
+            Some(Some("low".to_owned()))
+        );
+        assert_eq!(
+            next_schedule_effort(&efforts, "low"),
+            Some(Some("high".to_owned()))
+        );
+        assert_eq!(next_schedule_effort(&efforts, "high"), Some(None));
+        assert_eq!(next_schedule_effort(&efforts, "max"), Some(None));
+        assert_eq!(next_schedule_effort(&[], ""), None);
+        assert_eq!(schedule_effort_label("xhigh"), "XHigh");
+        assert_eq!(schedule_effort_label("low"), "Low");
     }
 
     #[test]

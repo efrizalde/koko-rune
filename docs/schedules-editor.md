@@ -82,11 +82,21 @@ names itself in the editor.
 ## Residuals (honest)
 
 - Picker menus cycle on press (Computer home/any,
-  Project, Agent, Each run, If busy, If it can't run,
-  Permissions) — the popover seam is owed repo-wide;
-  values/wire shapes are v1's. No model/effort/account
-  picking (saved model shows, agent change clears it,
-  v1 rule), no fixed-machine picking (a fixed schedule
+  Project, Agent, Model, Effort, Each run, If busy, If
+  it can't run, Permissions) — the popover seam is owed
+  repo-wide; values/wire shapes are v1's. Model/effort
+  picking landed r37 (feat/behav-r37, vs v1 6b5042c
+  ScheduleEditor ModelPicker): Model/Effort cycle rows
+  in the runs-with card over the live `providers.list`
+  catalog for the draft's agent, Default = `model: null`
+  / `effort: null`, picking a model carries its default
+  effort (v1 `onModelChange` patches both), efforts
+  follow the picked (else catalog-default) model with
+  `supported_efforts` fallback, an unknown saved model
+  shows by name and cycles to Default, no catalog = row
+  shows saved/Default and press is a no-op (never a fake
+  list), agent change still clears model+effort. No
+  account picking, no fixed-machine picking (a fixed schedule
   shows its machine; cycling moves it home/any), no
   cross-machine holder/project translation (home daemon
   only), no move offer / always-on, no duplicate/share.
