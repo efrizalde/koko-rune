@@ -4190,8 +4190,7 @@ impl State {
                 parent_thread_id,
                 result,
             } => {
-                self.pals_ui
-                    .apply_desk(&parent_thread_id, result, daemon::now_unix());
+                self.pals_ui.apply_desk(&parent_thread_id, result);
             }
             daemon::Event::PalMemoryChanged(changed) => {
                 for call in self.settings.memory.changed(changed.scope.as_ref()) {

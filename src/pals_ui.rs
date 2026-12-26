@@ -625,6 +625,7 @@ impl PalsUi {
             return false;
         }
         self.desk_attempt = parent.to_owned();
+        self.desk_fetched_at = now;
         self.desk_in_flight = true;
         true
     }
@@ -635,10 +636,8 @@ impl PalsUi {
         &mut self,
         parent: &str,
         result: Result<Vec<crate::daemon::ThreadRow>, String>,
-        now: f64,
     ) {
         self.desk_in_flight = false;
-        self.desk_fetched_at = now;
         if let Ok(rows) = result {
             self.desk_parent = parent.to_owned();
             self.desk_fetched = rows.iter().map(DeskTask::from_row).collect();
@@ -1494,7 +1493,7 @@ impl PalsUi {
                 "desk-1",
                 "Audit the release checklist",
                 "claude-code",
-                false,
+                "running",
             ),
             task(
                 "desk-2",
@@ -3969,7 +3968,7 @@ mod tests {
         );
         // Everything settles: list collapses (v1).
         ui.fold_desk_live(&[desk_row("both", Some("pal-thread"), "both", "idle")]);
-        ui.apply_desk("pal-thread", Ok(Vec::new()), 101.0);
+        ui.apply_desk("pal-thread", Ok(Vec::new()));
         assert!(ui.desk_active("pal-thread").is_empty());
         assert!(!ui.desk_expanded);
     }
@@ -3980,12 +3979,12 @@ mod tests {
         assert!(ui.desk_want("pal-thread", 100.0));
         assert!(!ui.desk_want("pal-thread", 100.0), "one in flight");
         // Failure is silent and keeps the last rows.
-        ui.apply_desk("pal-thread", Err("boom".into()), 100.0);
+        ui.apply_desk("pal-thread", Err("boom".into()));
         assert!(!ui.desk_in_flight);
-        ui.apply_desk("pal-thread", Ok(Vec::new()), 100.0);
+        ui.apply_desk("pal-thread", Ok(Vec::new()));
         assert!(!ui.desk_want("pal-thread", 104.9), "fresh copy");
         assert!(ui.desk_want("pal-thread", 105.0), "5s stale (v1)");
-        ui.apply_desk("pal-thread", Ok(Vec::new()), 105.0);
+        ui.apply_desk("pal-thread", Ok(Vec::new()));
         assert!(ui.desk_want("other-thread", 105.1), "new parent reads");
         // Row press: offline refuses named, online opens.
         ui.intent = Some(Intent::OpenDeskThread("a".into()));
