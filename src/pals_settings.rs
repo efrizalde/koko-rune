@@ -1179,6 +1179,7 @@ fn avatar_upload(drawer: &Drawer, t: Tokens) -> El {
         .label(text.to_owned())
         .h(30.0)
         .items_center()
+        .shrink()
         .px(12.0)
         .radius(8.0)
         .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
