@@ -136,8 +136,9 @@ use crate::search_rpc::{
     step_index, target_of,
 };
 use crate::{
-    ARCHIVE, CALENDAR, CHECK, CHEV_D, CHEV_R, EDIT, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP, MARK,
-    PANEL_R, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue, label, reconnect,
+    ARCHIVE, CALENDAR, CHAT_PLUS, CHECK, CHEV_D, CHEV_R, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP,
+    MARK, PANEL_R, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue, label,
+    reconnect,
 };
 
 static TERM: Icon = glyph(
@@ -3704,7 +3705,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         (
             "New thread",
             &["Ctrl", "N"],
-            &EDIT,
+            &CHAT_PLUS,
             0x00FC_A3C2,
             PaletteAction::NewChat,
         ),

@@ -33,9 +33,12 @@ pub(crate) fn palette(t: Tokens) -> [Color; 4] {
         ]
     } else {
         [
-            hue(0x00BD_BCB4),
-            hue(0x0074_7E66),
-            hue(0x0052_6D28),
+            // Light tiers fitted -2G/+3B against the
+            // 6b5042c onboarding-light ref ink mean
+            // (ours ran greener and less blue).
+            hue(0x00BD_BAB7),
+            hue(0x0074_7C69),
+            hue(0x0052_6B2B),
             hue(0x0014_1414),
         ]
     }
