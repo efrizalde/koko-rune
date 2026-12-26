@@ -3563,6 +3563,7 @@ pub(crate) fn seeded_pal() -> crate::pals_rpc::Pal {
                 },
             },
         },
+        heartbeat: None,
         version: 3,
         status: PalStatus::Active,
         built_in: true,

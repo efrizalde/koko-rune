@@ -15952,6 +15952,14 @@ fn main() {
                 drawer.page = pals_settings::Page::Model;
                 s.pals_settings = Some(Box::new(drawer));
             }),
+            ("pal-settings-heartbeat", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                let mut drawer = pals_settings::Drawer::seeded();
+                drawer.page = pals_settings::Page::Heartbeat;
+                s.pals_settings = Some(Box::new(drawer));
+            }),
             ("pals-empty", |s: &mut State| {
                 s.mode = Mode::Light;
                 s.conn = daemon::Conn::Connected;

@@ -6,6 +6,18 @@
 //! each jumping to its page), a 196 rail (Profile,
 //! Personality, About you, Memory, Model, Capabilities,
 //! Chat apps, Advanced, Lifecycle) and one focused page.
+//! The Heartbeat page (v1 9f61367 `pals/Heartbeat.tsx`
+//! + client `palHeartbeat.ts`) sits between Capabilities
+//! and Chat apps: opt-in switch with the consent copy
+//! verbatim, interval presets (Quiet 4h / Balanced 1h /
+//! Curious 30m) + custom minutes, quiet-hour selects,
+//! ideas to revisit (forget / save), preview + Check
+//! now, month tokens with the shared-budget copy, and
+//! run history — every write one `pals.heartbeat`
+//! naming the held revision. Quiet-hour selects cycle
+//! on press (house Select first slice); the picker
+//! popover is owed. History stamps paint ISO date+time
+//! where v1 uses the locale string.
 //! It saves on its own: 700ms after the last edit only
 //! the changed fields go in `pals.update` with
 //! `expected_version`; a version conflict re-reads
@@ -40,12 +52,14 @@ use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input
 use serde_json::Value;
 
 use crate::pals_rpc::{
+    HEARTBEAT_BUDGET, HEARTBEAT_CONSENT, HEARTBEAT_IDEA_MAX_CHARS, HEARTBEAT_INTERVAL_MAX,
+    HEARTBEAT_INTERVAL_MIN, HEARTBEAT_PRESETS, HeartbeatAction, HeartbeatRun,
     PAL_DESCRIPTION_MAX_CHARS, PAL_NAME_MAX_CHARS, PAL_SOUL_MAX_CHARS, PAL_SYSTEM_PROMPT_MAX_CHARS,
-    PAL_USER_CONTEXT_MAX_CHARS, Pal, PalAction, PalAvatar, PalCapabilities, PalLearningOutcome,
-    PalLearningRun, PalLearningState, PalLifecycleAction, PalModel, PalOutcome, PalStatus,
-    ProviderInstance, UpdatePal,
+    PAL_USER_CONTEXT_MAX_CHARS, Pal, PalAction, PalAvatar, PalCapabilities, PalHeartbeat,
+    PalIntention, PalLearningOutcome, PalLearningRun, PalLearningState, PalLifecycleAction,
+    PalModel, PalOutcome, PalStatus, ProviderInstance, UpdatePal, heartbeat_hour,
 };
-use crate::settings::{On, button, switch};
+use crate::settings::{On, button, select, switch};
 use crate::{State, Tokens, font, glyph, label};
 
 static CLOSE: Icon = glyph(
@@ -68,6 +82,7 @@ pub enum Page {
     Memory,
     Model,
     Capabilities,
+    Heartbeat,
     ChatApps,
     Advanced,
     Lifecycle,
@@ -82,6 +97,7 @@ impl Page {
             Self::Memory => "memory",
             Self::Model => "model",
             Self::Capabilities => "capabilities",
+            Self::Heartbeat => "heartbeat",
             Self::ChatApps => "chat-apps",
             Self::Advanced => "advanced",
             Self::Lifecycle => "lifecycle",
@@ -96,6 +112,7 @@ impl Page {
             Self::Memory => "Memory",
             Self::Model => "Model",
             Self::Capabilities => "Capabilities",
+            Self::Heartbeat => "Heartbeat",
             Self::ChatApps => "Chat apps",
             Self::Advanced => "Advanced",
             Self::Lifecycle => "Lifecycle",
@@ -103,13 +120,14 @@ impl Page {
     }
 }
 
-const CORE_PAGES: [Page; 7] = [
+const CORE_PAGES: [Page; 8] = [
     Page::Profile,
     Page::Personality,
     Page::AboutYou,
     Page::Memory,
     Page::Model,
     Page::Capabilities,
+    Page::Heartbeat,
     Page::ChatApps,
 ];
 const SYSTEM_PAGES: [Page; 2] = [Page::Advanced, Page::Lifecycle];
@@ -349,6 +367,18 @@ pub struct Drawer {
     avatar_busy: bool,
     /// Last picture refusal, painted by the button.
     avatar_error: String,
+    /// Heartbeat state as last read (the Pal copy);
+    /// `None` until the daemon reports one — the page
+    /// still paints the opt-in default (v1).
+    heartbeat: Option<PalHeartbeat>,
+    /// "New idea" box (v1 local text state).
+    hb_idea: TextEdit,
+    /// "Custom minutes" box.
+    hb_custom: TextEdit,
+    /// Custom interval row opened by hand (v1
+    /// `customOpen`); a non-preset interval opens it
+    /// on its own.
+    hb_custom_open: bool,
 }
 
 impl Drawer {
@@ -391,6 +421,10 @@ impl Drawer {
             learning_starting: false,
             avatar_busy: false,
             avatar_error: String::new(),
+            heartbeat: pal.heartbeat.clone(),
+            hb_idea: TextEdit::default(),
+            hb_custom: TextEdit::default(),
+            hb_custom_open: false,
         }
     }
 
@@ -512,7 +546,14 @@ impl Drawer {
     /// Take a newer copy of the Pal (v1 `adopt`): the
     /// user's changes since `base` stay on top.
     pub fn adopt(&mut self, pal: &Pal) {
-        if pal.id != self.pal_id || pal.version <= self.version {
+        if pal.id != self.pal_id {
+            return;
+        }
+        // Heartbeat moves on its own revision, not the
+        // profile version: sync it even when the
+        // profile is unchanged.
+        self.heartbeat.clone_from(&pal.heartbeat);
+        if pal.version <= self.version {
             return;
         }
         self.version = pal.version;
@@ -537,6 +578,7 @@ impl Drawer {
             | PalAction::LearningGet { pal_id }
             | PalAction::LearningSet { pal_id, .. }
             | PalAction::LearningRun { pal_id }
+            | PalAction::Heartbeat { pal_id, .. }
             | PalAction::AvatarSet { pal_id, .. } => pal_id == &self.pal_id,
             _ => false,
         }
@@ -698,6 +740,21 @@ impl Drawer {
                     )),
                 )
             }
+            (PalAction::Heartbeat { action: act, .. }, Ok(value)) => {
+                if let Ok(PalOutcome::Pal(pal)) = action.parse_outcome(&value) {
+                    self.heartbeat.clone_from(&pal.heartbeat);
+                    self.status.clone_from(&pal.status);
+                }
+                // v1 clears the idea box only on success.
+                if matches!(act, HeartbeatAction::Remember { .. }) {
+                    self.hb_idea = TextEdit::default();
+                }
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::Heartbeat { .. }, Err(reason)) => (
+                Vec::new(),
+                Settled::Notice(format!("Couldn't update heartbeat. {reason}")),
+            ),
             (PalAction::AvatarSet { .. }, Ok(value)) => {
                 self.avatar_busy = false;
                 self.avatar_error.clear();
@@ -743,6 +800,17 @@ impl Drawer {
     fn learning_name(&self) -> &str {
         let name = self.base.name.trim();
         if name.is_empty() { "this Pal" } else { name }
+    }
+
+    /// One `pals.heartbeat` write at the held
+    /// revision (v1 `changeHeartbeat`: revision 0
+    /// when the Pal has no heartbeat yet).
+    fn heartbeat_action(&self, action: HeartbeatAction) -> PalAction {
+        PalAction::Heartbeat {
+            pal_id: self.pal_id.clone(),
+            revision: self.heartbeat.as_ref().map_or(0, |h| h.revision),
+            action,
+        }
     }
 
     /// `pals.learning.get` for this Pal (v1
@@ -792,6 +860,28 @@ impl Drawer {
                 summary: Some("Kept 2 memories and updated 1 skill.".to_owned()),
             }),
             last_tidy: None,
+        });
+        drawer.heartbeat = Some(PalHeartbeat {
+            revision: 3,
+            enabled: true,
+            interval_minutes: 60,
+            quiet_start: 0,
+            quiet_end: 8,
+            next_at: Some("2026-12-26T10:00:00Z".to_owned()),
+            intentions: vec![PalIntention {
+                id: "seed-idea".to_owned(),
+                text: "Ask about the balcony plants".to_owned(),
+                due: "2026-12-27T09:00:00Z".to_owned(),
+                expires: "2027-01-03T09:00:00Z".to_owned(),
+            }],
+            history: vec![HeartbeatRun {
+                at: "2026-12-26T09:00:00Z".to_owned(),
+                outcome: "suggested".to_owned(),
+                tokens: 812,
+            }],
+            message: None,
+            month_tokens: 12_345,
+            preview: "Next check in about an hour".to_owned(),
         });
         drawer
     }
@@ -2009,6 +2099,389 @@ fn learning_section(drawer: &Drawer, t: Tokens) -> El {
     out
 }
 
+/// Custom interval the UI accepts (v1: integer
+/// 15..=1440, else Set interval stays disabled).
+fn custom_interval(text: &str) -> Option<u32> {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (HEARTBEAT_INTERVAL_MIN..=HEARTBEAT_INTERVAL_MAX).contains(n))
+}
+
+/// Save-idea gate (v1: non-blank, at most 240).
+fn idea_ready(text: &str) -> bool {
+    !text.trim().is_empty() && char_count(text) <= HEARTBEAT_IDEA_MAX_CHARS
+}
+
+/// Configure action with one field patched (v1
+/// `update(patch)` over `heartbeatConfig`).
+fn heartbeat_patch(drawer: &Drawer, patch: impl Fn(&mut HeartbeatAction)) -> PalAction {
+    let mut config = PalHeartbeat::config(drawer.heartbeat.as_ref());
+    patch(&mut config);
+    drawer.heartbeat_action(config)
+}
+
+/// Small secondary button (v1 Button sm secondary:
+/// h24, padX 8, 12/500); disabled paints dim and
+/// swallows the press.
+fn hb_button(
+    key: String,
+    text: &str,
+    disabled: bool,
+    t: Tokens,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(text.to_owned())
+        .h(24.0)
+        .items_center()
+        .shrink()
+        .px(8.0)
+        .radius(8.0)
+        .fill(t.wash(if disabled {
+            0.035
+        } else if t.dark {
+            0.075
+        } else {
+            0.05
+        }))
+        .hover(t.wash(if disabled { 0.035 } else { 0.09 }))
+        .on_press(move |s: &mut State| {
+            if !disabled {
+                press(s);
+            }
+        })
+        .child(label(
+            text,
+            12.0,
+            500.0,
+            if disabled { t.dim(0.55) } else { t.text },
+        ))
+}
+
+fn hb_row(title: &str, control: El, t: Tokens) -> El {
+    row()
+        .items_center()
+        .gap(8.0)
+        .child(label(title, 13.0, 500.0, t.text))
+        .child(el().grow(1.0))
+        .child(control)
+}
+
+/// History line (v1 locale stamp + outcome + tokens;
+/// ISO date+time here, locale formatting owed).
+fn history_line(run: &HeartbeatRun) -> String {
+    let stamp = match (run.at.get(..10), run.at.get(11..16)) {
+        (Some(date), Some(time)) => format!("{date} {time}"),
+        _ => run.at.clone(),
+    };
+    format!(
+        "{stamp} \u{b7} {} \u{b7} {} tokens",
+        run.outcome, run.tokens
+    )
+}
+
+/// Heartbeat page (v1 `HeartbeatSettings`).
+fn heartbeat_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
+    let heartbeat = drawer.heartbeat.as_ref();
+    let config = PalHeartbeat::config(heartbeat);
+    let (enabled, interval, quiet_start, quiet_end) = match config {
+        HeartbeatAction::Configure {
+            enabled,
+            interval_minutes,
+            quiet_start,
+            quiet_end,
+        } => (enabled, interval_minutes, quiet_start, quiet_end),
+        _ => (false, 60, 0, 8),
+    };
+    let dim = t.dim(0.78);
+    let mut out = col()
+        .gap(16.0)
+        .child(section(
+            "Heartbeat",
+            "Revisit open ideas and share a suggestion when it helps.",
+            t,
+        ))
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(label(
+                    &format!("Let {} start conversations", form.name),
+                    14.0,
+                    500.0,
+                    t.text,
+                ))
+                .child(el().grow(1.0))
+                .child(switch(
+                    "pal-heartbeat-enable",
+                    enabled.into(),
+                    t,
+                    move |s: &mut State| {
+                        if let Some(drawer) = &s.pals_settings {
+                            let action = heartbeat_patch(drawer, |config| {
+                                if let HeartbeatAction::Configure { enabled, .. } = config {
+                                    *enabled = !*enabled;
+                                }
+                            });
+                            s.pals_ui.queue(action);
+                        }
+                    },
+                )),
+        )
+        .child(
+            label(HEARTBEAT_CONSENT, 13.0, 400.0, dim)
+                .font(font(13.0, 400.0).lh(18.0))
+                .wrap(),
+        );
+    if heartbeat.is_some_and(|h| h.enabled) {
+        let custom =
+            drawer.hb_custom_open || !HEARTBEAT_PRESETS.iter().any(|(m, _)| *m == interval);
+        let active = if custom {
+            HEARTBEAT_PRESETS.len()
+        } else {
+            HEARTBEAT_PRESETS
+                .iter()
+                .position(|(m, _)| *m == interval)
+                .unwrap_or(1)
+        };
+        let options: Vec<String> = HEARTBEAT_PRESETS
+            .iter()
+            .map(|(minutes, name)| {
+                let count = if *minutes >= 60 {
+                    format!("{}h", minutes / 60)
+                } else {
+                    format!("{minutes}m")
+                };
+                format!("{name} {count}")
+            })
+            .chain(["Custom".to_owned()])
+            .collect();
+        out = out.child(hb_row(
+            "Check interval",
+            crate::rest::segmented(
+                "pal-heartbeat-interval",
+                &options,
+                active,
+                t,
+                |s: &mut State, pick| {
+                    let Some(drawer) = &mut s.pals_settings else {
+                        return;
+                    };
+                    if pick >= HEARTBEAT_PRESETS.len() {
+                        drawer.hb_custom_open = true;
+                        return;
+                    }
+                    drawer.hb_custom_open = false;
+                    let minutes = HEARTBEAT_PRESETS[pick].0;
+                    let action = heartbeat_patch(drawer, |config| {
+                        if let HeartbeatAction::Configure {
+                            interval_minutes, ..
+                        } = config
+                        {
+                            *interval_minutes = minutes;
+                        }
+                    });
+                    s.pals_ui.queue(action);
+                },
+            ),
+            t,
+        ));
+        if custom {
+            let ready = custom_interval(&drawer.hb_custom.text);
+            out = out.child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(col().grow(1.0).shrink().child(field(
+                        "Custom minutes",
+                        None,
+                        None,
+                        None,
+                        text_box(
+                            "pal-heartbeat-custom-input",
+                            &drawer.hb_custom,
+                            "Custom minutes",
+                            (36.0, On::Yes, On::No),
+                            |d| &mut d.hb_custom,
+                            t,
+                        ),
+                        t,
+                    )))
+                    .child(hb_button(
+                        "pal-heartbeat-custom-set".to_owned(),
+                        "Set interval",
+                        ready.is_none(),
+                        t,
+                        move |s: &mut State| {
+                            if let Some(drawer) = &s.pals_settings
+                                && let Some(minutes) = custom_interval(&drawer.hb_custom.text)
+                            {
+                                let action = heartbeat_patch(drawer, |config| {
+                                    if let HeartbeatAction::Configure {
+                                        interval_minutes, ..
+                                    } = config
+                                    {
+                                        *interval_minutes = minutes;
+                                    }
+                                });
+                                s.pals_ui.queue(action);
+                            }
+                        },
+                    )),
+            );
+        }
+        out = out
+            .child(hb_row(
+                "Quiet hours",
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(select(
+                        "pal-heartbeat-quiet-from",
+                        &heartbeat_hour(quiet_start),
+                        t,
+                        |s: &mut State| {
+                            if let Some(drawer) = &s.pals_settings {
+                                let action = heartbeat_patch(drawer, |config| {
+                                    if let HeartbeatAction::Configure { quiet_start, .. } = config {
+                                        *quiet_start = (*quiet_start + 1) % 24;
+                                    }
+                                });
+                                s.pals_ui.queue(action);
+                            }
+                        },
+                    ))
+                    .child(label("to", 13.0, 400.0, dim))
+                    .child(select(
+                        "pal-heartbeat-quiet-until",
+                        &heartbeat_hour(quiet_end),
+                        t,
+                        |s: &mut State| {
+                            if let Some(drawer) = &s.pals_settings {
+                                let action = heartbeat_patch(drawer, |config| {
+                                    if let HeartbeatAction::Configure { quiet_end, .. } = config {
+                                        *quiet_end = (*quiet_end + 1) % 24;
+                                    }
+                                });
+                                s.pals_ui.queue(action);
+                            }
+                        },
+                    )),
+                t,
+            ))
+            .child(label("Equal hours turn quiet time off.", 12.0, 400.0, dim));
+    }
+    if let Some(heartbeat) = heartbeat
+        && (heartbeat.enabled || !heartbeat.intentions.is_empty())
+    {
+        out = out.child(label("Ideas to revisit", 13.0, 500.0, t.text));
+        for intention in &heartbeat.intentions {
+            let id = intention.id.clone();
+            out = out.child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .child(label(&intention.text, 13.0, 400.0, t.text).wrap()),
+                    )
+                    .child(hb_button(
+                        format!("pal-heartbeat-forget-{id}"),
+                        "Forget",
+                        false,
+                        t,
+                        move |s: &mut State| {
+                            if let Some(drawer) = &s.pals_settings {
+                                let action = drawer
+                                    .heartbeat_action(HeartbeatAction::Forget { id: id.clone() });
+                                s.pals_ui.queue(action);
+                            }
+                        },
+                    )),
+            );
+        }
+    }
+    if let Some(heartbeat) = heartbeat.filter(|h| h.enabled) {
+        let ready = idea_ready(&drawer.hb_idea.text);
+        let check_disabled = drawer.status != PalStatus::Active || heartbeat.message.is_some();
+        out = out
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(col().grow(1.0).shrink().child(field(
+                        "New idea",
+                        None,
+                        None,
+                        None,
+                        text_box(
+                            "pal-heartbeat-idea-input",
+                            &drawer.hb_idea,
+                            "New idea",
+                            (36.0, On::Yes, On::No),
+                            |d| &mut d.hb_idea,
+                            t,
+                        ),
+                        t,
+                    )))
+                    .child(hb_button(
+                        "pal-heartbeat-idea-save".to_owned(),
+                        "Save idea",
+                        !ready,
+                        t,
+                        |s: &mut State| {
+                            if let Some(drawer) = &s.pals_settings
+                                && idea_ready(&drawer.hb_idea.text)
+                            {
+                                let action = drawer.heartbeat_action(HeartbeatAction::Remember {
+                                    text: drawer.hb_idea.text.clone(),
+                                });
+                                s.pals_ui.queue(action);
+                            }
+                        },
+                    )),
+            )
+            .child(hb_row(
+                &heartbeat.preview,
+                hb_button(
+                    "pal-heartbeat-check-now".to_owned(),
+                    "Check now",
+                    check_disabled,
+                    t,
+                    |s: &mut State| {
+                        if let Some(drawer) = &s.pals_settings {
+                            let action = drawer.heartbeat_action(HeartbeatAction::Run);
+                            s.pals_ui.queue(action);
+                        }
+                    },
+                ),
+                t,
+            ))
+            .child(
+                label(
+                    &format!(
+                        "{} tokens this month. {HEARTBEAT_BUDGET}",
+                        grouped(usize::try_from(heartbeat.month_tokens).unwrap_or(usize::MAX))
+                    ),
+                    13.0,
+                    400.0,
+                    dim,
+                )
+                .font(font(13.0, 400.0).lh(18.0))
+                .wrap(),
+            );
+        for run in &heartbeat.history {
+            out = out.child(label(&history_line(run), 12.0, 400.0, dim));
+        }
+    }
+    out
+}
+
 fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
     let form = drawer.form();
     let problems = problems(&form);
@@ -2123,6 +2596,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                     t,
                 ))
         }
+        Page::Heartbeat => heartbeat_page(drawer, &form, t),
         Page::ChatApps => col()
             .gap(16.0)
             .child(section(
@@ -2711,5 +3185,95 @@ mod tests {
             "Couldn't set the Pal's picture: too large"
         );
         assert!(drawer.avatar.is_image());
+    }
+
+    #[test]
+    fn heartbeat_page_gates_and_settle() {
+        assert_eq!(custom_interval("15"), Some(15));
+        assert_eq!(custom_interval("1440"), Some(1440));
+        assert_eq!(custom_interval("14"), None);
+        assert_eq!(custom_interval("1441"), None);
+        assert_eq!(custom_interval(""), None);
+        assert_eq!(custom_interval("1.5"), None);
+        assert!(idea_ready("  a thought "));
+        assert!(!idea_ready("   "));
+        assert!(!idea_ready(&"x".repeat(HEARTBEAT_IDEA_MAX_CHARS + 1)));
+        assert_eq!(Page::Heartbeat.id(), "heartbeat");
+        assert_eq!(CORE_PAGES[6], Page::Heartbeat);
+
+        // No heartbeat yet: configure names revision 0
+        // with the opt-in defaults patched on.
+        let mut drawer = Drawer::open(&pal(3, "Riri", "be kind"));
+        assert!(drawer.heartbeat.is_none());
+        let action = heartbeat_patch(&drawer, |config| {
+            if let HeartbeatAction::Configure { enabled, .. } = config {
+                *enabled = true;
+            }
+        });
+        assert_eq!(
+            action.params(),
+            json!({ "pal_id": "riri", "revision": 0,
+                "action": "configure", "enabled": true,
+                "interval_minutes": 60, "quiet_start": 0,
+                "quiet_end": 8 })
+        );
+        assert!(drawer.wants(&action));
+
+        // Settle adopts the returned heartbeat whole and
+        // clears the idea box after a remember.
+        drawer.hb_idea = TextEdit::new("the plants");
+        let remember = drawer.heartbeat_action(HeartbeatAction::Remember {
+            text: "the plants".to_owned(),
+        });
+        let mut answer = pal(3, "Riri", "be kind");
+        answer.heartbeat = Some(PalHeartbeat {
+            revision: 1,
+            enabled: true,
+            interval_minutes: 60,
+            quiet_end: 8,
+            intentions: vec![PalIntention {
+                id: "i1".to_owned(),
+                text: "the plants".to_owned(),
+                ..PalIntention::default()
+            }],
+            ..PalHeartbeat::default()
+        });
+        let value = json!({
+            "id": "riri", "version": 3, "status": "active",
+            "profile": { "name": "Riri" },
+            "heartbeat": answer.heartbeat.as_ref().unwrap().to_json(),
+        });
+        let (_, settled) = drawer.apply(&remember, Ok(value));
+        assert_eq!(settled, Settled::None);
+        assert_eq!(drawer.heartbeat.as_ref().unwrap().revision, 1);
+        assert_eq!(drawer.hb_idea.text, "");
+
+        // A refusal names the surface, keeps the state.
+        let (_, settled) = drawer.apply(
+            &drawer.heartbeat_action(HeartbeatAction::Run),
+            Err("revision moved".to_owned()),
+        );
+        assert_eq!(
+            settled,
+            Settled::Notice("Couldn't update heartbeat. revision moved".to_owned())
+        );
+        assert_eq!(drawer.heartbeat.as_ref().unwrap().revision, 1);
+
+        // Adopt syncs heartbeat without a profile bump.
+        let mut newer = pal(3, "Riri", "be kind");
+        newer.heartbeat = Some(PalHeartbeat {
+            revision: 2,
+            ..PalHeartbeat::default()
+        });
+        drawer.adopt(&newer);
+        assert_eq!(drawer.heartbeat.as_ref().unwrap().revision, 2);
+        assert_eq!(
+            history_line(&HeartbeatRun {
+                at: "2026-12-26T09:00:00Z".to_owned(),
+                outcome: "suggested".to_owned(),
+                tokens: 812,
+            }),
+            "2026-12-26 09:00 \u{b7} suggested \u{b7} 812 tokens"
+        );
     }
 }
