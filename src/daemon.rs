@@ -566,6 +566,21 @@ pub enum Event {
         /// Raw daemon result, or its error line.
         result: Result<Value, String>,
     },
+    /// A Pals/memory call settled (`crate::pals_rpc`);
+    /// `action` echoes the request.
+    Pals {
+        /// The action that settled.
+        action: Box<crate::pals_rpc::PalAction>,
+        /// Raw daemon result, or its error line.
+        result: Result<Value, String>,
+    },
+    /// `pals.changed`: re-read `pals.list` (plus groups
+    /// when a Pal was deleted).
+    PalsChanged(crate::pals_rpc::PalsChanged),
+    /// `pals.groups.changed`: re-read `pals.groups.list`.
+    PalGroupsChanged,
+    /// `memory.changed`: re-read the named scope.
+    PalMemoryChanged(crate::pals_rpc::MemoryChanged),
     /// A lane-C feature call settled (`crate::features`:
     /// aside/goal/usage/migrate); `call` echoes the request.
     Feature {
@@ -660,6 +675,8 @@ pub enum Command {
     Feature(Box<crate::features::Call>),
     /// Run one sessions picker call (`crate::sessions::Call`).
     Sessions(Box<crate::sessions::Call>),
+    /// Run one Pals/memory call (`crate::pals_rpc::PalAction`).
+    Pals(Box<crate::pals_rpc::PalAction>),
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -2085,6 +2102,19 @@ impl Client<'_> {
             "notes.changed" => {
                 self.post(Event::NotesChanged)?;
             }
+            crate::pals_rpc::PALS_CHANGED => {
+                self.post(Event::PalsChanged(crate::pals_rpc::PalsChanged::parse(
+                    params,
+                )))?;
+            }
+            crate::pals_rpc::PAL_GROUPS_CHANGED => {
+                self.post(Event::PalGroupsChanged)?;
+            }
+            crate::pals_rpc::MEMORY_CHANGED => {
+                self.post(Event::PalMemoryChanged(
+                    crate::pals_rpc::MemoryChanged::parse(params),
+                ))?;
+            }
             "usage.limits.changed" => {
                 self.post(Event::LimitsChanged)?;
             }
@@ -2935,6 +2965,10 @@ impl Client<'_> {
                 self.post(Event::SettingsCall { call, result })
             }
             Command::Feature(call) => self.run_feature(*call),
+            Command::Pals(action) => {
+                let result = self.call_rpc(action.method(), action.params())?;
+                self.post(Event::Pals { action, result })
+            }
             Command::Sessions(call) => {
                 let (method, params) = call.rpc();
                 self.sessions_in_flight = Some((*call).clone());

@@ -17,9 +17,9 @@
 //! and paint; wiring is one settings tab, one
 //! `Call::Memory` variant, and `pal_memory_section`
 //! for the drawer lane to mount. `memory.changed`
-//! re-reads and toast paint are owed (docs/
-//! pals-memory-r36.md); delete/update settle
-//! re-reads the list + scopes instead.
+//! re-reads the named scope's loaded lists + scopes
+//! (r37); toast paint is owed (docs/
+//! pals-memory-r36.md).
 
 use rune::{Color, El, Icon, TextEdit, col, el, icon, row, text_input};
 use serde_json::{Value, json};
@@ -627,6 +627,33 @@ impl MemoryState {
             scope: saved.scope.clone(),
             name: name.to_owned(),
         }]
+    }
+
+    /// `memory.changed` (v1 `pals/memory.ts`): re-read
+    /// every loaded list on the named scope (all loaded
+    /// lists when the scope is absent) plus the scope
+    /// counts once scopes are known. Lists never
+    /// opened stay unread; their first open reads.
+    pub fn changed(&mut self, scope: Option<&crate::pals_rpc::MemoryScope>) -> Vec<MemCall> {
+        let wanted = scope.map(|scope| match scope {
+            crate::pals_rpc::MemoryScope::User => Scope::User,
+            crate::pals_rpc::MemoryScope::Pal { pal_id } => Scope::Pal(pal_id.clone()),
+        });
+        let mut calls = Vec::new();
+        if self.scopes_loaded && !self.scopes_unsupported {
+            calls.push(MemCall::Scopes);
+        }
+        for slot in [Slot::Settings, Slot::Pal, Slot::User] {
+            let saved = self.slot(slot);
+            let matches = wanted.as_ref().is_none_or(|scope| &saved.scope == scope);
+            if matches && (saved.loaded || saved.requested) {
+                calls.push(MemCall::List {
+                    slot,
+                    scope: saved.scope.clone(),
+                });
+            }
+        }
+        calls
     }
 
     /// Debounced search + autosave (v1 timers),
@@ -1737,6 +1764,29 @@ mod tests {
         state.settings.query = TextEdit::new("");
         state.tick(1.0);
         assert!(state.settings.hits.is_none());
+    }
+
+    #[test]
+    fn changed_rereads_loaded_scope_only() {
+        let mut state = MemoryState::default();
+        // Nothing loaded: no reads queued.
+        assert!(state.changed(None).is_empty());
+        state.seed();
+        state.scopes_loaded = true;
+        let calls = state.changed(Some(&crate::pals_rpc::MemoryScope::User));
+        assert!(matches!(calls[0], MemCall::Scopes));
+        assert!(calls.iter().any(|call| matches!(
+            call,
+            MemCall::List {
+                slot: Slot::Settings,
+                scope: Scope::User
+            }
+        )));
+        // A Pal scope no loaded list shows queues no list.
+        let calls = state.changed(Some(&crate::pals_rpc::MemoryScope::Pal {
+            pal_id: "riri".into(),
+        }));
+        assert_eq!(calls, [MemCall::Scopes]);
     }
 
     #[test]

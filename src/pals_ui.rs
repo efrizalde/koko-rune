@@ -8,19 +8,33 @@
 //! behind the section options, Groups area under the grid
 //! (stacked member avatars, talking dot, empty line).
 //!
-//! Shell only: the daemon `pals.*` feed, create/settings/
-//! detail/chat surfaces, drag reorder, card context menu
-//! and multi-computer filter land in their own lanes; this
-//! module records the intents they consume (`Intent`) and
-//! paints nothing until `supported` is true, exactly like
-//! v1 (`supported !== true` renders null), so pre-Pals
+//! Feed + intents wired (r37): on connect/reconnect the
+//! shell queues `pals.list` + `pals.groups.list` (v1
+//! re-reads on reconnect), `pals.changed` /
+//! `pals.groups.changed` re-read their lists (queued
+//! reads coalesce, v1's 60ms window approximated), and a
+//! method-not-found answer hides the section with no
+//! error shown (`supported = false`), exactly like v1
+//! (`supported !== true` renders null), so pre-Pals
 //! scenes and an older daemon keep the old sidebar.
+//! Card press runs `pals.open {pal_id}` and opens the
+//! canonical thread it answers; presses whose surface
+//! is not built yet (create/set-up/import/group chat/
+//! new group) and any press with no daemon behind it
+//! (seeded scenes) settle as a named refusal notice,
+//! never a faked surface. Create/settings/detail
+//! surfaces, drag reorder, card context menu, working/
+//! unread marks from thread state, and the
+//! multi-computer filter land in their own lanes.
 //! Preset portraits (`assets/pals/*.jpg`, `riri.webp`) are
 //! not bundled yet: a preset avatar paints v1's own
 //! fallback, the hue initial disc (`oklch(0.62 0.12 hue)`).
 
 use rune::{Color, El, Icon, col, el, icon, row};
+use serde_json::Value;
 
+use crate::dock::Link;
+use crate::pals_rpc::{PalAction, PalAvatar, PalOutcome, PalStatus};
 use crate::{State, Tokens, glyph, label};
 
 static PLUS: Icon = glyph(
@@ -46,7 +60,6 @@ const ICON_GAP: f32 = 4.0;
 /// threads' live state by the feed lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mark {
-    #[expect(dead_code, reason = "constructed by the pals feed lane")]
     Waiting,
     Error,
     Working,
@@ -78,7 +91,8 @@ impl Mark {
 pub enum Avatar {
     Emoji(String),
     Preset(String),
-    #[expect(dead_code, reason = "constructed by the pals feed lane")]
+    /// Uploaded/unknown avatar kind: hue initial disc
+    /// until avatar bytes bundle (owed).
     Initial,
 }
 
@@ -133,9 +147,197 @@ pub struct PalsUi {
     pub selected_pal: Option<String>,
     pub selected_group: Option<String>,
     pub intent: Option<Intent>,
+    /// Daemon calls queued for `poll` to drain.
+    pub outbox: Vec<PalAction>,
+    /// Pal whose `pals.open` is in flight (busy guard;
+    /// a refusal rolls its selection back).
+    opening: Option<String>,
+}
+
+/// What a settled intent/call asks the shell owner to
+/// do (notice paint / thread open live in `main`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Named refusal/failure line (v1 toast text).
+    Notice(String),
+    /// `pals.open` answered: open this canonical
+    /// thread as the Pal's conversation.
+    OpenThread {
+        /// Pal that was opened.
+        pal_id: String,
+        /// Its canonical thread id.
+        thread_id: String,
+    },
+}
+
+/// The daemon error code is lost on the call path
+/// (message string only), so v1's `isMethodNotFound`
+/// matches on the message text (pals_memory pattern).
+fn is_unsupported(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    lower.contains("method not found") || lower.contains("-32601")
 }
 
 impl PalsUi {
+    /// Queue one daemon call; list re-reads coalesce
+    /// while one is already queued (v1 60ms window).
+    pub fn queue(&mut self, action: PalAction) {
+        let coalesces = matches!(action, PalAction::List | PalAction::GroupsList);
+        if coalesces && self.outbox.contains(&action) {
+            return;
+        }
+        self.outbox.push(action);
+    }
+
+    /// Connected (or reconnected): v1 re-reads the
+    /// Pals + groups lists; an older daemon answers
+    /// method-not-found and the section stays hidden.
+    pub fn connected(&mut self) {
+        self.queue(PalAction::List);
+        self.queue(PalAction::GroupsList);
+    }
+
+    /// Connection lost: an in-flight `pals.open` will
+    /// never settle, so its busy guard clears (the
+    /// reconnect feed re-reads the lists).
+    pub fn disconnected(&mut self) {
+        self.opening = None;
+    }
+
+    /// `pals.changed`: re-read the list; a deletion
+    /// also re-reads groups (v1 store rule).
+    pub fn pals_changed(&mut self, changed: &crate::pals_rpc::PalsChanged) {
+        self.queue(PalAction::List);
+        if changed.deleted {
+            self.queue(PalAction::GroupsList);
+        }
+    }
+
+    /// `pals.groups.changed`: re-read the groups list
+    /// (an open group's messages re-read lands with
+    /// the group-chat surface, owed).
+    pub fn groups_changed(&mut self) {
+        self.queue(PalAction::GroupsList);
+    }
+
+    /// Consume the recorded press intent. `live` is a
+    /// connected daemon behind the shell; without one
+    /// (seeded scene / offline) every press refuses
+    /// named instead of faking its surface.
+    pub fn take_intent(&mut self, live: Link) -> Option<Effect> {
+        let intent = self.intent.take()?;
+        let refusal = |words: &str| Some(Effect::Notice(words.to_owned()));
+        match intent {
+            Intent::OpenPal(pal_id) => {
+                if live == Link::Offline {
+                    return refusal("Not connected to kokod — this Pal was not opened.");
+                }
+                if self.opening.is_some() {
+                    return None;
+                }
+                self.opening = Some(pal_id.clone());
+                self.queue(PalAction::Open { pal_id });
+                None
+            }
+            Intent::OpenGroup(_) => {
+                refusal("Group chat isn't in this build yet — nothing was opened.")
+            }
+            Intent::NewPal => refusal("Creating a Pal isn't in this build yet."),
+            Intent::SetUpPals => refusal("Setting up Pals isn't in this build yet."),
+            Intent::ImportPal => refusal("Importing a Pal isn't in this build yet."),
+            Intent::NewGroup => refusal("Creating a group isn't in this build yet."),
+        }
+    }
+
+    /// Settle one queued call. List answers fold into
+    /// the shell; method-not-found hides it silently
+    /// (v1), any other list failure keeps the last
+    /// rows. `pals.open` hands its thread to the
+    /// owner; a refusal names the daemon's line and
+    /// rolls the card selection back.
+    pub fn apply(&mut self, action: &PalAction, result: Result<Value, String>) -> Option<Effect> {
+        match (action, result) {
+            (PalAction::List, Ok(value)) => {
+                if let Ok(PalOutcome::List(list)) = action.parse_outcome(&value) {
+                    self.supported = Some(true);
+                    self.pals = list.pals.iter().map(fold_pal).collect();
+                    if let Some(selected) = &self.selected_pal
+                        && !self.pals.iter().any(|pal| &pal.id == selected)
+                    {
+                        self.selected_pal = None;
+                    }
+                }
+                None
+            }
+            (PalAction::List, Err(reason)) => {
+                if is_unsupported(&reason) {
+                    self.supported = Some(false);
+                    self.pals.clear();
+                    self.selected_pal = None;
+                }
+                None
+            }
+            (PalAction::GroupsList, Ok(value)) => {
+                if let Ok(PalOutcome::Groups(groups)) = action.parse_outcome(&value) {
+                    self.groups_supported = Some(true);
+                    self.groups = groups
+                        .iter()
+                        .map(|group| Group {
+                            id: group.id.clone(),
+                            name: group.name.clone(),
+                            members: group
+                                .members
+                                .iter()
+                                .map(|member| member.pal_id.clone())
+                                .collect(),
+                            talking: group.round.is_some(),
+                        })
+                        .collect();
+                    if let Some(selected) = &self.selected_group
+                        && !self.groups.iter().any(|group| &group.id == selected)
+                    {
+                        self.selected_group = None;
+                    }
+                }
+                None
+            }
+            (PalAction::GroupsList, Err(reason)) => {
+                if is_unsupported(&reason) {
+                    self.groups_supported = Some(false);
+                    self.groups.clear();
+                    self.selected_group = None;
+                }
+                None
+            }
+            (PalAction::Open { .. }, Ok(value)) => {
+                self.opening = None;
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::Open(opened)) => {
+                        self.selected_pal = Some(opened.pal.id.clone());
+                        self.selected_group = None;
+                        Some(Effect::OpenThread {
+                            pal_id: opened.pal.id,
+                            thread_id: opened.thread_id,
+                        })
+                    }
+                    Err(reason) => Some(Effect::Notice(reason)),
+                    _ => Some(Effect::Notice(
+                        "The daemon did not open the Pal.".to_owned(),
+                    )),
+                }
+            }
+            (PalAction::Open { pal_id }, Err(reason)) => {
+                self.opening = None;
+                if self.selected_pal.as_deref() == Some(pal_id.as_str()) {
+                    self.selected_pal = None;
+                }
+                Some(Effect::Notice(reason))
+            }
+            (other, Err(reason)) if other.is_mutation() => Some(Effect::Notice(reason)),
+            _ => None,
+        }
+    }
+
     /// v1 `palSections`: pinned by creation, the rest by
     /// last activity newest first, hidden by name.
     fn ordered(&self) -> Vec<&Pal> {
@@ -283,6 +485,36 @@ impl PalsUi {
             selected_pal: Some("riri".to_owned()),
             ..Self::default()
         }
+    }
+}
+
+/// One daemon Pal as a sidebar card. Mark precedence
+/// is v1 `palMark`'s head (waiting, error, paused);
+/// working/unread read thread live state and land
+/// with that feed (owed), never guessed here.
+fn fold_pal(pal: &crate::pals_rpc::Pal) -> Pal {
+    Pal {
+        id: pal.id.clone(),
+        name: pal.profile.name.clone(),
+        avatar: match &pal.profile.avatar {
+            PalAvatar::Emoji { emoji } => Avatar::Emoji(emoji.clone()),
+            PalAvatar::Preset { id } => Avatar::Preset(id.clone()),
+            PalAvatar::Image { .. } | PalAvatar::Unknown { .. } => Avatar::Initial,
+        },
+        hue: pal.profile.hue.and_then(|hue| i32::try_from(hue).ok()),
+        pinned: pal.pinned,
+        hidden: pal.hidden,
+        mark: if pal.attention.is_some() {
+            Mark::Waiting
+        } else if pal.status == PalStatus::Error {
+            Mark::Error
+        } else if pal.status == PalStatus::Paused {
+            Mark::Paused
+        } else {
+            Mark::None
+        },
+        created_at: pal.created_at.clone(),
+        last_activity_at: pal.activity_at().to_owned(),
     }
 }
 
@@ -785,6 +1017,114 @@ mod tests {
         assert_eq!(pal_hue("ivy", Some(-8)), 352);
         // v1 palHue("ivy"): fold (h*31 + unit) mod 360.
         assert_eq!(pal_hue("ivy", None), 284);
+    }
+
+    fn pal_answer(id: &str, status: &str) -> Value {
+        serde_json::json!({
+            "id": id,
+            "profile": { "name": "Riri",
+                "avatar": { "kind": "preset", "id": "riri" }, "hue": 352 },
+            "version": 1, "status": status, "pinned": true,
+            "created_at": "2026-11-01T09:00:00Z",
+            "updated_at": "2026-12-01T09:00:00Z",
+            "last_activity_at": "2026-12-19T09:00:00Z"
+        })
+    }
+
+    #[test]
+    fn feed_folds_list_and_hides_on_method_not_found() {
+        let mut ui = PalsUi::default();
+        ui.connected();
+        ui.connected();
+        // Re-reads coalesce while queued.
+        assert_eq!(ui.outbox, [PalAction::List, PalAction::GroupsList]);
+        let list = PalAction::List;
+        ui.apply(
+            &list,
+            Ok(serde_json::json!({ "pals": [pal_answer("riri", "paused")] })),
+        );
+        assert_eq!(ui.supported, Some(true));
+        assert_eq!(ui.pals[0].mark, Mark::Paused);
+        assert_eq!(ui.pals[0].avatar, Avatar::Preset("riri".into()));
+        // Other failures keep the last rows (v1).
+        ui.apply(&list, Err("daemon busy".into()));
+        assert_eq!(ui.pals.len(), 1);
+        // Method-not-found hides silently.
+        ui.apply(&list, Err("method not found".into()));
+        assert_eq!(ui.supported, Some(false));
+        assert!(ui.pals.is_empty());
+    }
+
+    #[test]
+    fn open_pal_queues_rpc_and_settles_thread() {
+        let mut ui = PalsUi::seeded();
+        ui.intent = Some(Intent::OpenPal("riri".into()));
+        // Seeded/offline press refuses named, queues nothing.
+        assert!(matches!(
+            ui.take_intent(Link::Offline),
+            Some(Effect::Notice(_))
+        ));
+        assert!(ui.outbox.is_empty());
+        ui.intent = Some(Intent::OpenPal("riri".into()));
+        assert_eq!(ui.take_intent(Link::Online), None);
+        assert_eq!(
+            ui.outbox,
+            [PalAction::Open {
+                pal_id: "riri".into()
+            }]
+        );
+        assert_eq!(ui.outbox[0].method(), "pals.open");
+        assert_eq!(
+            ui.outbox[0].params(),
+            serde_json::json!({ "pal_id": "riri" })
+        );
+        let action = ui.outbox[0].clone();
+        let effect = ui.apply(
+            &action,
+            Ok(serde_json::json!({
+                "pal": pal_answer("riri", "active"),
+                "thread_id": "thread-1"
+            })),
+        );
+        assert_eq!(
+            effect,
+            Some(Effect::OpenThread {
+                pal_id: "riri".into(),
+                thread_id: "thread-1".into()
+            })
+        );
+    }
+
+    #[test]
+    fn open_refusal_rolls_selection_back_and_surfaces_refuse() {
+        let mut ui = PalsUi::seeded();
+        ui.intent = Some(Intent::OpenPal("riri".into()));
+        ui.take_intent(Link::Online);
+        let action = ui.outbox[0].clone();
+        let effect = ui.apply(&action, Err("Pal is paused".into()));
+        assert_eq!(effect, Some(Effect::Notice("Pal is paused".into())));
+        assert_eq!(ui.selected_pal, None);
+        for intent in [
+            Intent::NewPal,
+            Intent::SetUpPals,
+            Intent::ImportPal,
+            Intent::NewGroup,
+            Intent::OpenGroup("group-release".into()),
+        ] {
+            ui.intent = Some(intent);
+            assert!(matches!(
+                ui.take_intent(Link::Online),
+                Some(Effect::Notice(_))
+            ));
+        }
+        // Changed feeds re-read; deletion also groups.
+        ui.outbox.clear();
+        ui.pals_changed(&crate::pals_rpc::PalsChanged {
+            pal_id: None,
+            deleted: true,
+        });
+        ui.groups_changed();
+        assert_eq!(ui.outbox, [PalAction::List, PalAction::GroupsList]);
     }
 
     #[test]
