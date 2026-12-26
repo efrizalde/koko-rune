@@ -86,6 +86,8 @@ pub const PAL_GROUP_MAX_MEMBERS: usize = 6;
 pub const PAL_GROUP_NAME_MAX_CHARS: usize = 40;
 /// Longest group user message, in characters.
 pub const PAL_GROUP_MESSAGE_MAX_CHARS: usize = 8_000;
+/// Longest group instructions, in characters.
+pub const PAL_GROUP_PROMPT_MAX_CHARS: usize = 8_000;
 /// Default and largest page of `pals.groups.messages`.
 pub const PAL_GROUP_PAGE_SIZE: u32 = 100;
 /// A Pal reply that is exactly this (or empty) means it

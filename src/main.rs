@@ -2011,15 +2011,13 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect, tx: Option<&mut Tx>) {
         }
         pals_ui::Effect::OpenGroupSettings { .. } => {
             // v1 `openGroup(id, 'settings')`: home page,
-            // settings closed, group settings sheet up.
-            // The sheet is owed; open the group and name
-            // it, never paint a fake sheet.
+            // settings closed, group settings sheet up
+            // (seeded in pals_ui).
             s.record_nav();
             s.rest.page = rest::Page::Home;
             s.settings.open = false;
             s.settings.schedules_open = false;
             s.new_chat = false;
-            s.rest.notice = Some("Group settings aren't in this build yet.".to_owned());
         }
         pals_ui::Effect::OpenSettings(pal_id) => {
             if let Some(pal) = s
@@ -14997,6 +14995,18 @@ fn main() {
                 s.mode = Mode::Dark;
                 s.conn = daemon::Conn::Connected;
                 s.pals_ui = pals_ui::PalsUi::seeded_group_chat();
+            }),
+            ("pals-group-settings", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_group_chat();
+                s.pals_ui.open_group_settings("group-release");
+            }),
+            ("pals-group-settings-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_group_chat();
+                s.pals_ui.open_group_settings("group-release");
             }),
             ("pals-group-empty", |s: &mut State| {
                 s.mode = Mode::Light;
