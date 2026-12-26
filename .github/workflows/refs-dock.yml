@@ -2,12 +2,12 @@ name: refs-dock
 # Capture v1 R3 dock reference snaps (changes, history, files,
 # editor, pulls, previews, notes) at efrizalde/koko 7d6028d
 # (docs/refs-7d6028d.md). Manual + on harness
-# changes on the pin-r45 branch only; PNGs land in
+# changes on main only; PNGs land in
 # the repo from a reviewed artifact download, not CI.
 on:
   workflow_dispatch:
   push:
-    branches: [feat/pin-r45]
+    branches: [main]
     paths:
       - tools/refs/**
       - xtask/**

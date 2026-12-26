@@ -2,12 +2,12 @@ name: refs-r4
 # Capture v1 R4 reference snaps (settings general/appearance/
 # agents/accounts, requests, schedules) at efrizalde/koko
 # 7d6028d (docs/refs-7d6028d.md). Manual + on harness
-# changes on the pin-r45 branch only; PNGs land in the repo
+# changes on main only; PNGs land in the repo
 # from a reviewed artifact download, not straight from CI.
 on:
   workflow_dispatch:
   push:
-    branches: [feat/pin-r45]
+    branches: [main]
     paths:
       - tools/refs/**
       - xtask/**

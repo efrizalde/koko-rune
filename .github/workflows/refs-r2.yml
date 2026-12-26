@@ -1,12 +1,12 @@
 name: refs-r2
 # Capture v1 R2 reference snaps (transcript, composer draft,
 # model picker) at efrizalde/koko 7d6028d
-# (docs/refs-7d6028d.md). Manual + on harness changes on the pin-r45 branch only; PNGs land in the repo from a reviewed
+# (docs/refs-7d6028d.md). Manual + on harness changes on main only; PNGs land in the repo from a reviewed
 # artifact download, not straight from CI.
 on:
   workflow_dispatch:
   push:
-    branches: [feat/pin-r45]
+    branches: [main]
     paths:
       - tools/refs/**
       - xtask/**
