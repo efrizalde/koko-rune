@@ -492,7 +492,7 @@ pub(crate) fn connect_scene(s: &State, t: Tokens) -> El {
         t,
         |s: &mut State| {
             s.settings.open = true;
-            s.settings.tab = 13;
+            s.settings.tab = crate::settings::DEVICES_TAB;
             s.rest.onboard = None;
         },
     ));

@@ -227,6 +227,14 @@ const TABS: &[Tab] = &[
         keywords: "shortcuts keybindings hotkeys",
     },
     Tab {
+        id: "memory",
+        label: "Memory",
+        desc: "What your Pals saved about you and your work. Edits apply to new conversations.",
+        group: "Personal",
+        glyph: &crate::pals_memory::BRAIN,
+        keywords: "pals remember forget saved memories about you",
+    },
+    Tab {
         id: "agents",
         label: "Agent providers",
         desc: "Manage the coding agents on your connected machine.",
@@ -335,8 +343,11 @@ const TABS: &[Tab] = &[
 /// Index of the Accounts tab in `TABS` (v1 order); the
 /// usage sign-in action lands here (v1 `openSettingsTab
 /// ('accounts')` fallback when no account sheet runs).
-pub const AGENTS_TAB: usize = 4;
-pub const ACCOUNTS_TAB: usize = 5;
+pub const MEMORY_TAB: usize = 4;
+pub const AGENTS_TAB: usize = 5;
+pub const ACCOUNTS_TAB: usize = 6;
+pub const TOOLS_TAB: usize = 8;
+pub const DEVICES_TAB: usize = 14;
 
 /// Index of the Appearance tab in `TABS` (v1 order); the
 /// theme search entries below land here.
@@ -537,12 +548,12 @@ fn search_entries(query: &str) -> Vec<&'static SearchEntry> {
 
 /// Index of the Machines tab in `TABS` (v1 order); the
 /// machines surface is this settings pane, not a page.
-pub const MACHINES_TAB: usize = 12;
+pub const MACHINES_TAB: usize = 13;
 
 /// Index of the Storage tab in `TABS` (v1 order); entering
 /// it re-asks the terminal-history total (v1 Storage.tsx
 /// `useResource('terminals.history.list', { limit: 1 })`).
-pub const STORAGE_TAB: usize = 15;
+pub const STORAGE_TAB: usize = 16;
 
 /// One queued request card (v1 approval/question shapes).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1443,6 +1454,9 @@ pub enum Call {
     /// `storage.reclaim {}`: start compacting (v1
     /// Reclaim space / Try again press).
     StorageReclaim,
+    /// Pals saved memories (v1 `pals/memory.ts`):
+    /// scopes/list/search/read/update/delete.
+    Memory(crate::pals_memory::MemCall),
 }
 
 impl Call {
@@ -1539,12 +1553,16 @@ impl Call {
             Self::ScheduleMarkSeen(id) => ("schedules.mark_seen", json!({ "id": id })),
             Self::StorageStats => ("storage.stats", json!({})),
             Self::StorageReclaim => ("storage.reclaim", json!({})),
+            Self::Memory(call) => call.rpc(),
         }
     }
 
     /// Reads may drop silently offline (next open re-reads);
     /// mutations must settle named.
     pub fn is_mutation(&self) -> bool {
+        if let Self::Memory(call) = self {
+            return call.is_mutation();
+        }
         !matches!(
             self,
             Self::Registry
@@ -2591,6 +2609,9 @@ pub struct Settings {
     /// A `storage.reclaim` press is awaiting its settle
     /// (v1 `starting` busy guard).
     pub storage_starting: bool,
+    /// Pals saved memories + Settings > Memory
+    /// (v1 6b5042c; src/pals_memory.rs).
+    pub memory: crate::pals_memory::MemoryState,
     /// `daemon.info` facts for About (v1 About.tsx
     /// Daemon/Protocol/Host/Data rows); empty/0 until
     /// info lands, painted "…" meanwhile.
@@ -2792,6 +2813,7 @@ impl Default for Settings {
             history_confirming: false,
             history_clearing: false,
             storage: None,
+            memory: crate::pals_memory::MemoryState::default(),
             storage_error: false,
             storage_starting: false,
             daemon_version: String::new(),
@@ -4088,6 +4110,12 @@ impl Settings {
             // Best effort (v1): the count stays until the
             // next open.
             (Call::ScheduleMarkSeen(_), Err(_)) => {}
+            (Call::Memory(call), result) => {
+                let follow = self.memory.apply(call, result);
+                for next in follow {
+                    self.queue_call(Call::Memory(next));
+                }
+            }
             (Call::StorageStats, Ok(value)) => {
                 self.storage = Some(crate::storage_rpc::StorageStats::parse(&value));
                 self.storage_error = false;
@@ -4401,6 +4429,13 @@ impl Settings {
                 }
             }
         }
+        if connected == On::Yes {
+            // Memory search/autosave timers run for the
+            // Pal drawer too, not only the settings page.
+            for call in self.memory.tick(now) {
+                self.queue_call(Call::Memory(call));
+            }
+        }
         if !self.open || connected == On::No {
             return;
         }
@@ -4412,6 +4447,11 @@ impl Settings {
                 {
                     self.registry_requested = true;
                     self.queue_call(Call::Registry);
+                }
+            }
+            "memory" => {
+                for call in self.memory.enter_settings() {
+                    self.queue_call(Call::Memory(call));
                 }
             }
             "tools" => {
@@ -5163,7 +5203,12 @@ pub(crate) fn switch(key: &str, on: On, t: Tokens, on_press: impl Fn(&mut State)
 /// Select trigger (v1 SelectTrigger): control fill, 14 label,
 /// 12 chevron at 50%. First slice cycles on press; the picker
 /// menu popover is owed.
-fn select(key: &str, value: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
+pub(crate) fn select(
+    key: &str,
+    value: &str,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
     select_mark(key, value, None, t, on_press)
 }
 
@@ -5332,7 +5377,12 @@ fn disabled_button(key: &str, text: &str, t: Tokens) -> El {
 }
 
 /// Small secondary button (v1 kit Button sm, secondary fill).
-fn button(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
+pub(crate) fn button(
+    key: &str,
+    text: &str,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
     row()
         .key(key.to_owned())
         .role("button")
@@ -5349,7 +5399,7 @@ fn button(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'sta
 
 /// One settings row: title 14/500 + description 14 secondary
 /// (max 451, wraps), control trailing. Pad 18/16, gap 20.
-fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
+pub(crate) fn setting_row(title: &str, desc: &str, control: El, t: Tokens) -> El {
     let mut text_col = col().grow(1.0).shrink().gap(4.0);
     if !title.is_empty() {
         text_col = text_col.child(
@@ -5407,7 +5457,7 @@ fn compact_row(title: &str, control: El, t: Tokens) -> El {
 
 /// Titled card of rows; divider between rows (v1 draws the
 /// card per row, same paint).
-fn section(title: &str, rows: Vec<El>, t: Tokens) -> El {
+pub(crate) fn section(title: &str, rows: Vec<El>, t: Tokens) -> El {
     section_trailing(title, None, rows, t)
 }
 
@@ -9918,6 +9968,7 @@ fn pane(s: &State, t: Tokens) -> Vec<El> {
         "appearance" => appearance_pane(s, t),
         "notifications" => notifications_pane(s, t),
         "keyboard" => keyboard_pane(s, t),
+        "memory" => crate::pals_memory::pane(s, t),
         "agents" => agents_pane(s, t),
         "devices" => devices_pane(s, t),
         "accounts" => accounts_pane(s, t),
