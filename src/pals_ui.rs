@@ -1237,9 +1237,7 @@ impl PalsUi {
         };
         match (action, result) {
             (PalAction::PackagesInspect { .. }, Ok(value)) => {
-                let Some((text, target)) = self.transfer.inspecting.take() else {
-                    return None;
-                };
+                let (text, target) = self.transfer.inspecting.take()?;
                 match action.parse_outcome(&value) {
                     Ok(PalOutcome::PackageSummary(summary)) => {
                         self.transfer.dialog = Some(TransferDialog::Inspect {
@@ -2940,10 +2938,10 @@ fn remote_pals_list(ui: &PalsUi, remote: &ComputerPals, t: Tokens) -> El {
     for pal in &rows {
         out = out.child(remote_pal_row(ui, &remote.machine_id, pal, t));
     }
-    if rows.is_empty() || rows.iter().all(|pal| pal.built_in) {
-        if let Some(line) = pals_empty_line(pals, &remote.name, t) {
-            out = out.child(line);
-        }
+    if (rows.is_empty() || rows.iter().all(|pal| pal.built_in))
+        && let Some(line) = pals_empty_line(pals, &remote.name, t)
+    {
+        out = out.child(line);
     }
     out
 }

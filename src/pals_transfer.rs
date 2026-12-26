@@ -22,6 +22,7 @@ use crate::pals_rpc::{
     PalTransferGap, PalsMoveResult,
 };
 use crate::pals_ui::{Avatar, Mark, Pal};
+use crate::settings::On;
 use crate::{State, Tokens, glyph, label};
 
 static CLOSE: Icon = glyph(
@@ -543,11 +544,13 @@ pub struct TransferUi {
 fn button(
     key: &str,
     text: String,
-    primary: bool,
-    disabled: bool,
+    primary: On,
+    disabled: On,
     t: Tokens,
     act: impl Fn(&mut State) + 'static,
 ) -> El {
+    let primary = primary == On::Yes;
+    let disabled = disabled == On::Yes;
     row()
         .key(key.to_owned())
         .role("button")
@@ -651,15 +654,8 @@ fn footer(buttons: Vec<El>) -> El {
     footer
 }
 
-fn choice(
-    key: &str,
-    checked: bool,
-    title: &str,
-    detail: &str,
-    t: Tokens,
-    act: fn(&mut State),
-) -> El {
-    let box_el = if checked {
+fn choice(key: &str, checked: On, title: &str, detail: &str, t: Tokens, act: fn(&mut State)) -> El {
+    let box_el = if checked == On::Yes {
         el().size(16.0, 16.0)
             .radius(5.0)
             .fill(t.accent())
@@ -687,12 +683,13 @@ fn choice(
 
 fn export_dialog(
     pal: &TransferPal,
-    memory: bool,
-    about_you: bool,
-    busy: bool,
+    memory: On,
+    about_you: On,
+    busy: On,
     error: &Option<String>,
     t: Tokens,
 ) -> El {
+    let busy = busy == On::Yes;
     let name = pal.display_name();
     let mut body = col()
         .child(header(
@@ -741,14 +738,21 @@ fn export_dialog(
         body = body.child(col().px(16.0).pb(12.0).child(line));
     }
     body = body.child(footer(vec![
-        button("export-pal-cancel", "Cancel".into(), false, busy, t, |s| {
-            s.pals_ui.close_transfer();
-        }),
+        button(
+            "export-pal-cancel",
+            "Cancel".into(),
+            false.into(),
+            busy.into(),
+            t,
+            |s| {
+                s.pals_ui.close_transfer();
+            },
+        ),
         button(
             "export-pal-save",
             if busy { "Saving\u{2026}" } else { "Save file" }.into(),
-            true,
-            busy,
+            true.into(),
+            busy.into(),
             t,
             |s| s.pals_ui.submit_export(),
         ),
@@ -889,8 +893,8 @@ fn inspect_dialog(
     let mut buttons = vec![button(
         "inspect-pal-package-cancel",
         "Cancel".into(),
-        false,
-        busy.is_some(),
+        false.into(),
+        busy.is_some().into(),
         t,
         |s| s.pals_ui.close_transfer(),
     )];
@@ -898,8 +902,8 @@ fn inspect_dialog(
         buttons.push(button(
             "inspect-pal-package-update",
             format!("Update {}", installed.map_or("", |i| i.name.as_str())),
-            false,
-            busy.is_some(),
+            false.into(),
+            busy.is_some().into(),
             t,
             |s| s.pals_ui.submit_update(),
         ));
@@ -912,8 +916,8 @@ fn inspect_dialog(
             "Install"
         }
         .into(),
-        !newer,
-        busy.is_some(),
+        (!newer).into(),
+        busy.is_some().into(),
         t,
         |s| s.pals_ui.submit_install(),
     ));
@@ -939,6 +943,7 @@ fn move_dialog(
     error: &Option<String>,
     t: Tokens,
 ) -> El {
+    let busy = busy == On::Yes;
     let name = pal.display_name();
     let mut inner = col().gap(8.0).px(16.0).pt(8.0).pb(12.0);
     if targets.is_empty() {
@@ -978,8 +983,8 @@ fn move_dialog(
                     } else {
                         "Move here".into()
                     },
-                    false,
-                    !target.ready || busy.is_some(),
+                    false.into(),
+                    (!target.ready || busy.is_some()).into(),
                     t,
                     move |s: &mut State| {
                         s.pals_ui.submit_move(&machine_id, &target_name);
@@ -1003,8 +1008,8 @@ fn move_dialog(
         .child(footer(vec![button(
             "move-pal-close",
             "Close".into(),
-            false,
-            busy.is_some(),
+            false.into(),
+            busy.is_some().into(),
             t,
             |s| s.pals_ui.close_transfer(),
         )]));
@@ -1023,7 +1028,14 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
             busy,
             error,
             ..
-        }) => Some(export_dialog(pal, *memory, *about_you, *busy, error, t)),
+        }) => Some(export_dialog(
+            pal,
+            (*memory).into(),
+            (*about_you).into(),
+            (*busy).into(),
+            error,
+            t,
+        )),
         Some(Dialog::Inspect {
             summary,
             busy,

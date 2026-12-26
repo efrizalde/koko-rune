@@ -1853,7 +1853,7 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect, tx: Option<&mut Tx>) {
                         Ok(Some(files)) => {
                             if let Some(path) = files.first()
                                 && let Some(effect) =
-                                    s.pals_ui.inspect_package_file(path, machine_id.clone())
+                                    s.pals_ui.inspect_package_file(path, machine_id)
                             {
                                 pals_effect(s, effect, None);
                             }
