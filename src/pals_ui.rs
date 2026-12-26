@@ -49,6 +49,7 @@ pub enum Mark {
     Waiting,
     Error,
     Working,
+    #[expect(dead_code, reason = "constructed by the pals feed lane")]
     Unread,
     Paused,
     #[default]
@@ -76,6 +77,7 @@ impl Mark {
 pub enum Avatar {
     Emoji(String),
     Preset(String),
+    #[expect(dead_code, reason = "constructed by the pals feed lane")]
     Initial,
 }
 
