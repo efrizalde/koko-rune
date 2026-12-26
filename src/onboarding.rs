@@ -365,6 +365,10 @@ pub(crate) fn should_onboard(
 /// A window with data and no completion mark is a
 /// returning user (v1 `isReturningUser`): record it so
 /// deleting everything later does not bring the flow back.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 GateInput fields; a struct would only rename them"
+)]
 pub(crate) fn is_returning_user(projects: usize, threads: usize, completed: bool) -> bool {
     !completed && (projects > 0 || threads > 0)
 }

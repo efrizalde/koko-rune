@@ -8090,9 +8090,9 @@ fn agent_tile(name: &str, kind: &str, size: f32, t: Tokens) -> El {
 /// entry only where it is still needed (Cursor working
 /// and no Grok Build yet); ACP agents list under
 /// "More agents", never here.
-pub(crate) fn listed_providers<'a>(
-    catalog: &'a [crate::daemon::ProviderRow],
-) -> Vec<&'a crate::daemon::ProviderRow> {
+pub(crate) fn listed_providers(
+    catalog: &[crate::daemon::ProviderRow],
+) -> Vec<&crate::daemon::ProviderRow> {
     let grok = catalog.iter().find(|p| p.kind == "grok-build");
     catalog
         .iter()
