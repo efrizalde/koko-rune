@@ -3665,8 +3665,20 @@ impl State {
                 if connected {
                     // v1 re-reads Pals/groups on reconnect.
                     self.pals_ui.connected();
+                    // Learning rows mounted on the Memory
+                    // page re-read too (v1 effect on
+                    // status open).
+                    if let Some(drawer) = &self.pals_settings
+                        && drawer.page == pals_settings::Page::Memory
+                    {
+                        let read = drawer.learning_read();
+                        self.pals_ui.queue(read);
+                    }
                 } else {
                     self.pals_ui.disconnected();
+                    if let Some(drawer) = &mut self.pals_settings {
+                        drawer.disconnected();
+                    }
                 }
                 sync_terminal_votes(self);
             }
@@ -4141,6 +4153,14 @@ impl State {
             }
             daemon::Event::PalsChanged(changed) => {
                 self.pals_ui.pals_changed(&changed);
+                // v1 `usePalLearning` listener: re-read
+                // when the change names this Pal or none.
+                if let Some(drawer) = &self.pals_settings
+                    && drawer.learning_changed(&changed)
+                {
+                    let read = drawer.learning_read();
+                    self.pals_ui.queue(read);
+                }
             }
             daemon::Event::PalGroupsChanged(changed) => {
                 self.pals_ui.groups_changed(&changed);

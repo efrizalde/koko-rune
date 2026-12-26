@@ -1075,9 +1075,10 @@ pub fn pane(s: &State, t: Tokens) -> Vec<El> {
 }
 
 /// Pal settings drawer Memory page body (v1
-/// `PalSettings` memory section, minus Learning &
-/// routines which is the learning lane's): memory-off
-/// card, the Pal's list, the shared About-you list.
+/// `PalSettings` memory section; Learning & routines
+/// rows mount below it from `pals_settings`): the
+/// memory-off card, the Pal's list, the shared
+/// About-you list.
 /// Mounted by the Pal settings drawer (r38).
 pub fn pal_memory_section(
     s: &State,

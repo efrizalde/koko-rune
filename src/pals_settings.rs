@@ -20,10 +20,17 @@
 //! the live `providers.list` catalog — never a default
 //! fallback (v1 `PalModelControl`); account-instance
 //! picking and the picker popover are owed, the rows
-//! here are the same choices inline. Avatar image
-//! upload, Chat apps and Learning & routines are their
-//! own lanes: those pages/rows say so named instead of
-//! faking a surface. Opened by secondary-pressing a
+//! here are the same choices inline. The Memory page
+//! also mounts the Learning & routines rows (v1
+//! `learning/LearningSettings.tsx` + `learning.ts`):
+//! `pals.learning.get` on entry and on `pals.changed`
+//! for this Pal, nightly/weekly switches through
+//! `pals.learning.set`, last review + Run review now
+//! (`pals.learning.run`); a method-not-found daemon
+//! hides the rows, heading stays (v1). Avatar image
+//! upload and Chat apps are their own lanes: those
+//! pages say so named instead of faking a surface.
+//! Opened by secondary-pressing a
 //! Pal card (v1 card menu's Settings item; the menu
 //! itself is owed).
 
@@ -32,8 +39,9 @@ use serde_json::Value;
 
 use crate::pals_rpc::{
     PAL_DESCRIPTION_MAX_CHARS, PAL_NAME_MAX_CHARS, PAL_SOUL_MAX_CHARS, PAL_SYSTEM_PROMPT_MAX_CHARS,
-    PAL_USER_CONTEXT_MAX_CHARS, Pal, PalAction, PalAvatar, PalCapabilities, PalLifecycleAction,
-    PalModel, PalOutcome, PalStatus, ProviderInstance, UpdatePal,
+    PAL_USER_CONTEXT_MAX_CHARS, Pal, PalAction, PalAvatar, PalCapabilities, PalLearningOutcome,
+    PalLearningRun, PalLearningState, PalLifecycleAction, PalModel, PalOutcome, PalStatus,
+    ProviderInstance, UpdatePal,
 };
 use crate::settings::{On, button, switch};
 use crate::{State, Tokens, font, glyph, label};
@@ -326,6 +334,15 @@ pub struct Drawer {
     keep_threads: bool,
     /// Agent row the Model page shows.
     model_agent: usize,
+    /// Learning switches/last runs, once
+    /// `pals.learning.get` answers (v1 rows paint
+    /// nothing until then).
+    learning: Option<PalLearningState>,
+    /// Daemon has no learning methods: rows hide.
+    learning_unsupported: bool,
+    /// Run review now pressed, awaiting its settle
+    /// (v1 `starting` busy button).
+    learning_starting: bool,
 }
 
 impl Drawer {
@@ -363,6 +380,9 @@ impl Drawer {
             confirm_delete: false,
             keep_threads: true,
             model_agent: 0,
+            learning: None,
+            learning_unsupported: false,
+            learning_starting: false,
         }
     }
 
@@ -505,7 +525,10 @@ impl Drawer {
             PalAction::Update(params) => params.pal_id == self.pal_id,
             PalAction::Get { pal_id }
             | PalAction::Lifecycle { pal_id, .. }
-            | PalAction::Delete { pal_id, .. } => pal_id == &self.pal_id,
+            | PalAction::Delete { pal_id, .. }
+            | PalAction::LearningGet { pal_id }
+            | PalAction::LearningSet { pal_id, .. }
+            | PalAction::LearningRun { pal_id } => pal_id == &self.pal_id,
             _ => false,
         }
     }
@@ -627,14 +650,104 @@ impl Drawer {
                 self.confirm_delete = false;
                 (Vec::new(), Settled::Notice(reason))
             }
+            (
+                PalAction::LearningGet { .. }
+                | PalAction::LearningSet { .. }
+                | PalAction::LearningRun { .. },
+                Ok(value),
+            ) => {
+                self.learning_starting = false;
+                if let Ok(PalOutcome::Learning(state)) = action.parse_outcome(&value)
+                    && state.pal_id == self.pal_id
+                {
+                    // v1 `adopt`: the answer replaces the
+                    // held state whole.
+                    self.learning = Some(*state);
+                    self.learning_unsupported = false;
+                }
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::LearningGet { .. }, Err(reason)) => {
+                // v1 keeps the held state; only a
+                // method-not-found daemon hides the rows.
+                if is_unsupported(&reason) {
+                    self.learning_unsupported = true;
+                }
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::LearningSet { .. }, Err(reason)) => (
+                Vec::new(),
+                Settled::Notice(format!("Couldn't change the learning settings. {reason}")),
+            ),
+            (PalAction::LearningRun { .. }, Err(reason)) => {
+                self.learning_starting = false;
+                (
+                    Vec::new(),
+                    Settled::Notice(format!(
+                        "Couldn't review {}. {reason}",
+                        self.learning_name()
+                    )),
+                )
+            }
             _ => (Vec::new(), Settled::None),
         }
+    }
+
+    /// The Pal's saved name for learning copy (v1
+    /// `pal.profile.name.trim() || 'this Pal'`).
+    fn learning_name(&self) -> &str {
+        let name = self.base.name.trim();
+        if name.is_empty() { "this Pal" } else { name }
+    }
+
+    /// `pals.learning.get` for this Pal (v1
+    /// `usePalLearning` read on mount / reconnect /
+    /// `pals.changed`).
+    pub fn learning_read(&self) -> PalAction {
+        PalAction::LearningGet {
+            pal_id: self.pal_id.clone(),
+        }
+    }
+
+    /// Connection lost: an in-flight Run review now
+    /// will never settle, so its busy guard clears
+    /// (v1 `finally` on the rejected call).
+    pub fn disconnected(&mut self) {
+        self.learning_starting = false;
+    }
+
+    /// Whether a `pals.changed` re-reads learning: the
+    /// rows are mounted (Memory page) and the change
+    /// names this Pal or none (v1 listener).
+    pub fn learning_changed(&self, changed: &crate::pals_rpc::PalsChanged) -> bool {
+        self.page == Page::Memory
+            && changed
+                .pal_id
+                .as_deref()
+                .is_none_or(|pal_id| pal_id == self.pal_id)
     }
 
     /// Seeded scene drawer (pal-settings snaps): Riri
     /// with a persona, a model and memory on.
     pub fn seeded() -> Self {
-        Self::open(&crate::pals_ui::seeded_pal())
+        let mut drawer = Self::open(&crate::pals_ui::seeded_pal());
+        drawer.learning = Some(PalLearningState {
+            pal_id: drawer.pal_id.clone(),
+            nightly_review: true,
+            memory_enabled: true,
+            weekly_tidy: true,
+            running: false,
+            last_review: Some(PalLearningRun {
+                job: crate::pals_rpc::PalLearningJob::Review,
+                started_at: "2026-12-25T03:00:00Z".to_owned(),
+                finished_at: Some("2026-12-25T03:04:00Z".to_owned()),
+                outcome: PalLearningOutcome::Updated,
+                manual: false,
+                summary: Some("Kept 2 memories and updated 1 skill.".to_owned()),
+            }),
+            last_tidy: None,
+        });
+        drawer
     }
 }
 
@@ -644,6 +757,124 @@ impl Drawer {
 fn is_conflict(reason: &str) -> bool {
     let lower = reason.to_lowercase();
     lower.contains("conflict") || lower.contains("-32004") || lower.contains("version")
+}
+
+/// v1 `isMethodNotFound`, message-text match (the RPC
+/// code is lost on the call path, house pattern).
+fn is_unsupported(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    lower.contains("method not found") || lower.contains("-32601")
+}
+
+/// v1 `learningRunOutcome` (client `palLearning.ts`).
+fn learning_outcome(run: &PalLearningRun) -> &'static str {
+    match run.outcome {
+        PalLearningOutcome::Running => "Running now",
+        PalLearningOutcome::Updated => "Updated memories or skills",
+        PalLearningOutcome::NoChanges => "Nothing to change",
+        PalLearningOutcome::Failed => "Did not finish",
+        PalLearningOutcome::Unknown(_) => "Did not finish",
+    }
+}
+
+/// Epoch seconds for an ISO stamp (`Z` or `±hh:mm`
+/// offset), or `None` when it does not parse.
+fn iso_epoch(iso: &str) -> Option<i64> {
+    let bytes = iso.as_bytes();
+    if bytes.len() < 19 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let num = |from: usize, len: usize| iso.get(from..from + len)?.parse::<i64>().ok();
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hour, minute, second) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let mut epoch = days * 86_400 + hour * 3600 + minute * 60 + second;
+    // Trailing offset shifts back to UTC; `Z`/absent is
+    // already UTC (daemon stamps).
+    if let Some(tail) = iso.get(19..)
+        && let Some(at) = tail.find(['+', '-'])
+        && let Some(offset) = tail.get(at..)
+        && offset.len() >= 6
+    {
+        let sign = if offset.starts_with('-') { -1 } else { 1 };
+        let oh = offset.get(1..3)?.parse::<i64>().ok()?;
+        let om = offset.get(4..6)?.parse::<i64>().ok()?;
+        epoch -= sign * (oh * 3600 + om * 60);
+    }
+    Some(epoch)
+}
+
+/// v1 `when` over `relativeTime`: "just now", "5m
+/// ago", or "on Dec 3" once five weeks out.
+fn learning_when(iso: &str, now: i64) -> String {
+    let Some(at) = iso_epoch(iso) else {
+        return String::new();
+    };
+    let secs = (now - at).max(0);
+    if secs < 45 {
+        return "just now".to_owned();
+    }
+    let round = |value: i64, unit: i64| (value + unit / 2) / unit;
+    let minutes = round(secs, 60);
+    if minutes < 60 {
+        return format!("{minutes}m ago");
+    }
+    let hours = round(minutes, 60);
+    if hours < 24 {
+        return format!("{hours}h ago");
+    }
+    let days = round(hours, 24);
+    if days < 7 {
+        return format!("{days}d ago");
+    }
+    let weeks = round(days, 7);
+    if weeks < 5 {
+        return format!("{weeks}w ago");
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = iso
+        .get(5..7)
+        .and_then(|m| m.parse::<usize>().ok())
+        .filter(|m| (1..=12).contains(m));
+    let day = iso.get(8..10).and_then(|d| d.parse::<u32>().ok());
+    match (month, day) {
+        (Some(month), Some(day)) => format!("on {} {day}", MONTHS[month - 1]),
+        _ => String::new(),
+    }
+}
+
+/// v1 last-review line: running wins, then the last
+/// run, else no review yet.
+fn learning_last_line(state: &PalLearningState, now: i64) -> String {
+    if state.running {
+        return "Reviewing now".to_owned();
+    }
+    match &state.last_review {
+        Some(last) => format!(
+            "Last review {}: {}",
+            learning_when(last.finished_at.as_deref().unwrap_or(&last.started_at), now),
+            learning_outcome(last)
+        ),
+        None => "No review yet".to_owned(),
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 fn save_words(drawer: &Drawer, t: Tokens) -> El {
@@ -709,6 +940,10 @@ fn set_page(s: &mut State, page: Page) {
     drawer.page = page;
     if page == Page::Memory {
         let pal_id = drawer.pal_id.clone();
+        // v1 mounts `PalLearningRows` here: read the
+        // learning state on entry.
+        let read = drawer.learning_read();
+        s.pals_ui.queue(read);
         for call in s.settings.memory.open_pal(&pal_id) {
             s.settings.queue_call(crate::settings::Call::Memory(call));
         }
@@ -1486,6 +1721,177 @@ fn lifecycle_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
     body
 }
 
+/// One learning switch row (v1 `Row`): title 14/500,
+/// description 13 muted, switch trailing. A disabled
+/// switch paints dimmed and presses do nothing (v1
+/// kit Switch disabled).
+fn learning_row(
+    key: &'static str,
+    title: &str,
+    description: String,
+    checked: On,
+    disabled: On,
+    press: fn(&mut State),
+    t: Tokens,
+) -> El {
+    row()
+        .items_center()
+        .gap(16.0)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(2.0)
+                .child(label(title, 14.0, 500.0, t.text).font(font(14.0, 500.0).lh(20.0)))
+                .child(
+                    label(&description, 13.0, 400.0, t.dim(0.75))
+                        .font(font(13.0, 400.0).lh(18.0))
+                        .wrap(),
+                ),
+        )
+        .child(
+            switch(key, checked, t, move |s: &mut State| {
+                if disabled == On::No {
+                    press(s);
+                }
+            })
+            .opacity(if disabled == On::Yes { 0.4 } else { 1.0 }),
+        )
+}
+
+/// Learning & routines (v1 `PalLearningRows` under its
+/// heading): nothing but the heading until the state
+/// answers or while the daemon lacks the methods.
+fn learning_section(drawer: &Drawer, t: Tokens) -> El {
+    let mut out = col()
+        .gap(8.0)
+        .child(label("Learning & routines", 13.0, 600.0, t.text));
+    let Some(state) = drawer
+        .learning
+        .as_ref()
+        .filter(|_| !drawer.learning_unsupported)
+    else {
+        return out;
+    };
+    let memory_on = drawer.capabilities.memory;
+    let name = drawer.learning_name().to_owned();
+    let nightly_desc = if memory_on {
+        format!(
+            "Overnight, {name} goes over recent conversations and keeps what lasts in memory and skills."
+        )
+    } else {
+        "Turn on memory to let it review overnight.".to_owned()
+    };
+    let run_disabled = !memory_on
+        || state.running
+        || drawer.learning_starting
+        || drawer.status != PalStatus::Active;
+    let mut last = col().grow(1.0).shrink().gap(2.0).child(
+        label(
+            &learning_last_line(state, now_secs()),
+            13.0,
+            400.0,
+            t.dim(0.8),
+        )
+        .font(font(13.0, 400.0).lh(18.0))
+        .truncate(),
+    );
+    if !state.running
+        && let Some(summary) = state
+            .last_review
+            .as_ref()
+            .and_then(|run| run.summary.as_deref())
+            .filter(|summary| !summary.is_empty())
+    {
+        last = last.child(
+            label(summary, 12.0, 400.0, t.dim(0.65))
+                .font(font(12.0, 400.0).lh(17.0))
+                .wrap(),
+        );
+    }
+    // v1 Button sm secondary: h24, padX 8, font 12/500;
+    // busy/disabled paint the disabled fill + label.
+    let run_button = row()
+        .key("pal-learning-run")
+        .role("button")
+        .label("Run review now".to_owned())
+        .h(24.0)
+        .items_center()
+        .px(8.0)
+        .radius(8.0)
+        .fill(t.wash(if run_disabled {
+            0.035
+        } else if t.dark {
+            0.075
+        } else {
+            0.05
+        }))
+        .hover(t.wash(if run_disabled { 0.035 } else { 0.09 }))
+        .on_press(|s: &mut State| {
+            if let Some(drawer) = &mut s.pals_settings
+                && !drawer.learning_starting
+                && drawer.capabilities.memory
+                && drawer.status == PalStatus::Active
+                && drawer.learning.as_ref().is_some_and(|state| !state.running)
+            {
+                drawer.learning_starting = true;
+                let pal_id = drawer.pal_id.clone();
+                s.pals_ui.queue(PalAction::LearningRun { pal_id });
+            }
+        })
+        .child(label(
+            "Run review now",
+            12.0,
+            500.0,
+            if run_disabled { t.dim(0.55) } else { t.text },
+        ));
+    out = out.child(
+        col()
+            .gap(14.0)
+            .child(learning_row(
+                "pal-learning-nightly",
+                "Nightly review",
+                nightly_desc,
+                (memory_on && state.nightly_review).into(),
+                (!memory_on).into(),
+                |s: &mut State| {
+                    if let Some(drawer) = &s.pals_settings
+                        && let Some(state) = &drawer.learning
+                    {
+                        s.pals_ui.queue(PalAction::LearningSet {
+                            pal_id: drawer.pal_id.clone(),
+                            nightly_review: Some(!state.nightly_review),
+                            weekly_tidy: None,
+                        });
+                    }
+                },
+                t,
+            ))
+            .child(learning_row(
+                "pal-learning-tidy",
+                "Weekly tidy",
+                "Once a week, merges repeated memories and removes outdated ones. Applies to every Pal."
+                    .to_owned(),
+                state.weekly_tidy.into(),
+                On::No,
+                |s: &mut State| {
+                    if let Some(drawer) = &s.pals_settings
+                        && let Some(state) = &drawer.learning
+                    {
+                        s.pals_ui.queue(PalAction::LearningSet {
+                            pal_id: drawer.pal_id.clone(),
+                            nightly_review: None,
+                            weekly_tidy: Some(!state.weekly_tidy),
+                        });
+                    }
+                },
+                t,
+            ))
+            .child(row().items_center().gap(12.0).child(last).child(run_button)),
+    );
+    out
+}
+
 fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
     let form = drawer.form();
     let problems = problems(&form);
@@ -1548,20 +1954,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                 &form.name,
                 drawer.capabilities.memory.into(),
             ))
-            .child(
-                col()
-                    .gap(8.0)
-                    .child(label("Learning & routines", 13.0, 600.0, t.text))
-                    .child(
-                        label(
-                            "Learning & routines aren't in this build yet — nightly review and tidy switches land with that lane.",
-                            13.0,
-                            400.0,
-                            t.dim(0.68),
-                        )
-                        .wrap(),
-                    ),
-            ),
+            .child(learning_section(drawer, t)),
         Page::Model => model_page(s, drawer, t),
         Page::Capabilities => {
             let caps = &drawer.capabilities;
@@ -2011,6 +2404,134 @@ mod tests {
             ..model
         };
         assert!(!has_model(&half));
+    }
+
+    fn learning_state() -> PalLearningState {
+        PalLearningState {
+            pal_id: "riri".into(),
+            nightly_review: true,
+            memory_enabled: true,
+            weekly_tidy: false,
+            running: false,
+            last_review: Some(PalLearningRun {
+                job: crate::pals_rpc::PalLearningJob::Review,
+                started_at: "2026-12-25T03:00:00Z".into(),
+                finished_at: Some("2026-12-25T03:04:00Z".into()),
+                outcome: PalLearningOutcome::Updated,
+                manual: false,
+                summary: Some("Kept 2 memories.".into()),
+            }),
+            last_tidy: None,
+        }
+    }
+
+    #[test]
+    fn learning_read_set_run_settle_and_hide_unsupported() {
+        let mut drawer = Drawer::open(&pal(3, "Riri", "be kind"));
+        drawer.page = Page::Memory;
+        let read = drawer.learning_read();
+        assert_eq!(read.method(), "pals.learning.get");
+        assert_eq!(read.params(), json!({ "pal_id": "riri" }));
+        assert!(drawer.wants(&read));
+        // Nothing paints from state until it answers.
+        assert!(drawer.learning.is_none());
+        let answer = json!({
+            "pal_id": "riri", "nightly_review": true,
+            "memory_enabled": true, "weekly_tidy": false,
+            "running": false,
+            "last_review": { "job": "review",
+                "started_at": "2026-12-25T03:00:00Z",
+                "finished_at": "2026-12-25T03:04:00Z",
+                "outcome": "updated", "manual": false,
+                "summary": "Kept 2 memories." },
+            "last_tidy": null
+        });
+        drawer.apply(&read, Ok(answer.clone()));
+        assert_eq!(drawer.learning, Some(learning_state()));
+        // A later read failure keeps the held state; a
+        // method-not-found daemon hides the rows.
+        drawer.apply(&read, Err("boom".into()));
+        assert!(!drawer.learning_unsupported);
+        assert!(drawer.learning.is_some());
+        drawer.apply(&read, Err("method not found".into()));
+        assert!(drawer.learning_unsupported);
+        // Set/run answers adopt whole and clear busy.
+        let set = PalAction::LearningSet {
+            pal_id: "riri".into(),
+            nightly_review: Some(false),
+            weekly_tidy: None,
+        };
+        assert_eq!(
+            set.params(),
+            json!({ "pal_id": "riri", "nightly_review": false })
+        );
+        drawer.apply(&set, Ok(answer));
+        assert!(!drawer.learning_unsupported);
+        drawer.learning_starting = true;
+        let run = PalAction::LearningRun {
+            pal_id: "riri".into(),
+        };
+        let (_, settled) = drawer.apply(&run, Err("no model".into()));
+        assert!(!drawer.learning_starting);
+        assert_eq!(
+            settled,
+            Settled::Notice("Couldn't review Riri. no model".into())
+        );
+        let (_, settled) = drawer.apply(&set, Err("nope".into()));
+        assert_eq!(
+            settled,
+            Settled::Notice("Couldn't change the learning settings. nope".into())
+        );
+        // Another Pal's state never adopts.
+        let other = PalAction::LearningGet {
+            pal_id: "riri".into(),
+        };
+        drawer.apply(
+            &other,
+            Ok(json!({ "pal_id": "rhea", "nightly_review": false })),
+        );
+        assert_eq!(drawer.learning, Some(learning_state()));
+    }
+
+    #[test]
+    fn learning_changed_only_while_mounted_for_this_pal() {
+        let mut drawer = Drawer::open(&pal(3, "Riri", "be kind"));
+        let changed = |pal_id: Option<&str>| crate::pals_rpc::PalsChanged {
+            pal_id: pal_id.map(str::to_owned),
+            deleted: false,
+        };
+        // Profile page: rows unmounted, no re-read.
+        assert!(!drawer.learning_changed(&changed(Some("riri"))));
+        drawer.page = Page::Memory;
+        assert!(drawer.learning_changed(&changed(Some("riri"))));
+        assert!(drawer.learning_changed(&changed(None)));
+        assert!(!drawer.learning_changed(&changed(Some("rhea"))));
+    }
+
+    #[test]
+    fn learning_last_line_matches_v1_words() {
+        let now = iso_epoch("2026-12-25T03:09:00Z").unwrap();
+        assert_eq!(
+            learning_last_line(&learning_state(), now),
+            "Last review 5m ago: Updated memories or skills"
+        );
+        assert_eq!(learning_when("2026-12-25T03:08:30Z", now), "just now");
+        assert_eq!(learning_when("2026-12-24T03:09:00Z", now), "1d ago");
+        assert_eq!(learning_when("2026-12-11T03:09:00Z", now), "2w ago");
+        assert_eq!(learning_when("2026-11-03T03:09:00Z", now), "on Nov 3");
+        // Offset stamps read as the same instant.
+        assert_eq!(iso_epoch("2026-12-25T10:09:00+07:00"), Some(now));
+        let mut state = learning_state();
+        state.running = true;
+        assert_eq!(learning_last_line(&state, now), "Reviewing now");
+        state.running = false;
+        state.last_review = None;
+        assert_eq!(learning_last_line(&state, now), "No review yet");
+        let failed = PalLearningRun {
+            outcome: PalLearningOutcome::Failed,
+            ..learning_state().last_review.unwrap()
+        };
+        assert_eq!(learning_outcome(&failed), "Did not finish");
     }
 
     #[test]
