@@ -90,7 +90,16 @@ feed wiring.
 
 ## Gate
 
+CI run 51923636841 (head 1d73e87): linux green —
 fmt + clippy `--all-targets -D warnings` + unit tests
-(transfer logic ported from v1 `logic.test.ts`,
-export/inspect/install/move settle, remote feed
-sync/choices/list fold) + seeded snaps eye-checked.
+480 + 12 passed (transfer logic ported from v1
+`logic.test.ts`, export/inspect/install/move settle,
+remote feed sync/choices/list fold) + seeded snaps;
+`pals-remote{,-dark}`, `pal-export`, `pal-inspect`,
+`pal-move` downloaded and eye-checked (filter beside
+Pals, waiting dot, age, overflow; dialogs match v1
+copy/layout, Install a copy non-primary when newer,
+offline move target disabled). ohmyrust audit: no
+errors in lane files (1 pre-existing error in
+`pals_create.rs` waiver reason; lane file warnings
+only: size/clone density).
