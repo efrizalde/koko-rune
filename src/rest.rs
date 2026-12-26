@@ -15189,13 +15189,15 @@ mod tests {
             local,
             paused: false,
         };
-        let mut rest = Rest::default();
-        rest.machines = vec![
-            machine("m-self", "Desk", true),
-            machine("m-studio", "Studio", false),
-            machine("m-vps", "VPS", false),
-        ];
-        rest.machines_live = true;
+        let mut rest = Rest {
+            machines: vec![
+                machine("m-self", "Desk", true),
+                machine("m-studio", "Studio", false),
+                machine("m-vps", "VPS", false),
+            ],
+            machines_live: true,
+            ..Rest::default()
+        };
         // Ticked out of member order, plus a stale id and
         // the target itself: the wire list is the other
         // members in member order (v1 filters `others`).
