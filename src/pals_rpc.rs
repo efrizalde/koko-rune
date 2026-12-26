@@ -1,5 +1,5 @@
-//! Koko Pals + saved-memory daemon RPC (v1 `6b5042c`,
-//! v0.5.0): request/response shapes for every `pals.*`,
+//! Koko Pals + saved-memory daemon RPC (v1 `9f61367`,
+//! v0.5.1; heartbeat is the 9f61367 addition): request/response shapes for every `pals.*`,
 //! `memory.*` and `peer.pals.adopt` method, recorded from
 //! v1 `crates/koko-protocol/src/{pals,pal_channels,
 //! pal_group_conversations,pal_learning,pal_packages,
@@ -82,6 +82,20 @@ pub const PALS_TRANSFER_HEARTBEAT_V1: &str = "pals.transfer.heartbeat.v1";
 pub fn transfer_heartbeat_supported(features: Option<&[String]>) -> bool {
     features.is_some_and(|features| features.iter().any(|f| f == PALS_TRANSFER_HEARTBEAT_V1))
 }
+
+/// v1 `heartbeatConsent` (client `palHeartbeat.ts`):
+/// what turning heartbeat on sends, word for word.
+pub const HEARTBEAT_CONSENT: &str = "Uses Claude Code Haiku on this computer. Sends up to three recent chat prompts, a saved idea and short excerpts from the Pal\u{2019}s personality and HEARTBEAT.md.";
+/// v1 `heartbeatBudget`: the shared token limits copy.
+pub const HEARTBEAT_BUDGET: &str = "All Pals share a 100,000-token monthly target. Checks pause after about 3,225 tokens per day. A call can exceed the estimate.";
+/// v1 `heartbeatPresets`: (minutes, name), in order.
+pub const HEARTBEAT_PRESETS: [(u32, &str); 3] = [(240, "Quiet"), (60, "Balanced"), (30, "Curious")];
+/// Custom interval bounds the settings UI accepts.
+pub const HEARTBEAT_INTERVAL_MIN: u32 = 15;
+/// See [`HEARTBEAT_INTERVAL_MIN`].
+pub const HEARTBEAT_INTERVAL_MAX: u32 = 1440;
+/// Longest saved idea the settings UI accepts.
+pub const HEARTBEAT_IDEA_MAX_CHARS: usize = 240;
 
 /// Longest Pal display name, in characters.
 pub const PAL_NAME_MAX_CHARS: usize = 200;
@@ -563,6 +577,9 @@ pub struct PalAttention {
 pub struct Pal {
     /// Pal id (uuid spelling).
     pub id: String,
+    /// Opt-in heartbeat state; absent on a daemon
+    /// without it (v1 9f61367, machine-local).
+    pub heartbeat: Option<PalHeartbeat>,
     /// Versioned profile.
     pub profile: PalProfile,
     /// Current profile version; name it as
@@ -603,6 +620,10 @@ impl Pal {
     pub fn parse(value: &Value) -> Option<Self> {
         Some(Self {
             id: id_field(value, "id")?,
+            heartbeat: value
+                .get("heartbeat")
+                .filter(|h| !h.is_null())
+                .map(PalHeartbeat::parse),
             profile: PalProfile::parse(value.get("profile")),
             version: u32_field(value, "version"),
             status: value
@@ -659,6 +680,317 @@ pub fn pal_thread_ids(pals: &[Pal]) -> HashSet<String> {
         ids.extend(pal.thread_ids.iter().cloned());
     }
     ids
+}
+
+/// One saved idea a heartbeat may revisit
+/// (`intentions[]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PalIntention {
+    /// Idea id (uuid spelling).
+    pub id: String,
+    /// The idea.
+    pub text: String,
+    /// When it comes due (ISO).
+    pub due: String,
+    /// When it lapses (ISO).
+    pub expires: String,
+}
+
+impl PalIntention {
+    fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            id: id_field(value, "id")?,
+            text: str_field(value, "text").to_owned(),
+            due: str_field(value, "due").to_owned(),
+            expires: str_field(value, "expires").to_owned(),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id, "text": self.text,
+            "due": self.due, "expires": self.expires,
+        })
+    }
+}
+
+/// One past heartbeat check (`history[]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeartbeatRun {
+    /// When it ran (ISO).
+    pub at: String,
+    /// What came of it, daemon words.
+    pub outcome: String,
+    /// Tokens it spent.
+    pub tokens: u64,
+}
+
+impl HeartbeatRun {
+    fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            at: str_field(value, "at").to_owned(),
+            outcome: str_field(value, "outcome").to_owned(),
+            tokens: u64_field(value, "tokens"),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "at": self.at, "outcome": self.outcome,
+            "tokens": self.tokens,
+        })
+    }
+}
+
+/// The suggestion a heartbeat left in the Pal's chat.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeartbeatMessage {
+    /// Message id (uuid spelling).
+    pub id: String,
+    /// Chat it was left in.
+    pub thread_id: String,
+    /// When it was left (ISO).
+    pub at: String,
+    /// The suggestion.
+    pub text: String,
+    /// Why this, for "Why this?".
+    pub reason: String,
+}
+
+impl HeartbeatMessage {
+    fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            id: id_field(value, "id")?,
+            thread_id: str_field(value, "thread_id").to_owned(),
+            at: str_field(value, "at").to_owned(),
+            text: str_field(value, "text").to_owned(),
+            reason: str_field(value, "reason").to_owned(),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id, "thread_id": self.thread_id,
+            "at": self.at, "text": self.text,
+            "reason": self.reason,
+        })
+    }
+}
+
+/// Private, machine-local initiative (v1
+/// `PalHeartbeat`): opt-in, hourly by default, quiet
+/// 00:00-08:00 local. `revision` is the optimistic-
+/// concurrency stamp `pals.heartbeat` names back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PalHeartbeat {
+    /// Revision to name on the next write.
+    pub revision: u64,
+    /// Turned on (opt-in; default off).
+    pub enabled: bool,
+    /// Minutes between checks.
+    pub interval_minutes: u32,
+    /// Quiet from this local hour (0..=23).
+    pub quiet_start: u32,
+    /// Quiet until this local hour; equal hours turn
+    /// quiet time off.
+    pub quiet_end: u32,
+    /// Next check (ISO), when scheduled.
+    pub next_at: Option<String>,
+    /// Ideas to revisit.
+    pub intentions: Vec<PalIntention>,
+    /// Past checks, daemon order.
+    pub history: Vec<HeartbeatRun>,
+    /// The suggestion waiting in chat, when any.
+    pub message: Option<HeartbeatMessage>,
+    /// Tokens spent this month (all Pals share the
+    /// budget; this is this Pal's share).
+    pub month_tokens: u64,
+    /// Plain-words next-check line ("Next check ...").
+    pub preview: String,
+}
+
+impl PalHeartbeat {
+    /// Parse one heartbeat object; absent fields take
+    /// the protocol defaults (a bare object is the
+    /// opt-in default shape).
+    pub fn parse(value: &Value) -> Self {
+        Self {
+            revision: u64_field(value, "revision"),
+            enabled: bool_field(value, "enabled"),
+            interval_minutes: u32_field(value, "interval_minutes"),
+            quiet_start: u32_field(value, "quiet_start"),
+            quiet_end: u32_field(value, "quiet_end"),
+            next_at: opt_str(value, "next_at"),
+            intentions: parse_rows(value, "intentions", PalIntention::parse),
+            history: parse_rows(value, "history", HeartbeatRun::parse),
+            message: value
+                .get("message")
+                .filter(|m| !m.is_null())
+                .and_then(HeartbeatMessage::parse),
+            month_tokens: u64_field(value, "month_tokens"),
+            preview: str_field(value, "preview").to_owned(),
+        }
+    }
+
+    /// Wire shape, for `peer.pals.adopt` (preferences
+    /// and open ideas travel; the new home needs its
+    /// own consent, so the daemon re-gates `enabled`).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "revision": self.revision,
+            "enabled": self.enabled,
+            "interval_minutes": self.interval_minutes,
+            "quiet_start": self.quiet_start,
+            "quiet_end": self.quiet_end,
+            "next_at": self.next_at,
+            "intentions": self.intentions.iter()
+                .map(PalIntention::to_json).collect::<Vec<_>>(),
+            "history": self.history.iter()
+                .map(HeartbeatRun::to_json).collect::<Vec<_>>(),
+            "message": self.message.as_ref().map(HeartbeatMessage::to_json),
+            "month_tokens": self.month_tokens,
+            "preview": self.preview,
+        })
+    }
+
+    /// v1 `heartbeatConfig`: the configure action this
+    /// state (or its absence) starts from — opt-in,
+    /// hourly, quiet 00:00-08:00.
+    pub fn config(heartbeat: Option<&Self>) -> HeartbeatAction {
+        HeartbeatAction::Configure {
+            enabled: heartbeat.is_some_and(|h| h.enabled),
+            interval_minutes: heartbeat.map_or(60, |h| h.interval_minutes),
+            quiet_start: heartbeat.map_or(0, |h| h.quiet_start),
+            quiet_end: heartbeat.map_or(8, |h| h.quiet_end),
+        }
+    }
+}
+
+/// One `pals.heartbeat` action (v1 `HeartbeatAction`,
+/// flattened beside `pal_id` + `revision` on the wire).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeartbeatAction {
+    /// Turn on/off + interval + quiet hours, whole.
+    Configure {
+        /// Turned on.
+        enabled: bool,
+        /// Minutes between checks (15..=1440 in the UI).
+        interval_minutes: u32,
+        /// Quiet from this local hour.
+        quiet_start: u32,
+        /// Quiet until this local hour.
+        quiet_end: u32,
+    },
+    /// Save an idea to revisit ("Save idea").
+    Remember {
+        /// The idea (at most 240 chars in the UI).
+        text: String,
+    },
+    /// Forget a saved idea.
+    Forget {
+        /// Idea id.
+        id: String,
+    },
+    /// Dismiss the waiting suggestion.
+    Dismiss {
+        /// Message id.
+        id: String,
+    },
+    /// Put the waiting suggestion off ("Later").
+    Later {
+        /// Message id.
+        id: String,
+    },
+    /// Check now.
+    Run,
+}
+
+impl HeartbeatAction {
+    fn params(&self, pal_id: &str, revision: u64) -> Value {
+        let mut map = Map::new();
+        map.insert("pal_id".to_owned(), json!(pal_id));
+        map.insert("revision".to_owned(), json!(revision));
+        match self {
+            Self::Configure {
+                enabled,
+                interval_minutes,
+                quiet_start,
+                quiet_end,
+            } => {
+                map.insert("action".to_owned(), json!("configure"));
+                map.insert("enabled".to_owned(), json!(enabled));
+                map.insert("interval_minutes".to_owned(), json!(interval_minutes));
+                map.insert("quiet_start".to_owned(), json!(quiet_start));
+                map.insert("quiet_end".to_owned(), json!(quiet_end));
+            }
+            Self::Remember { text } => {
+                map.insert("action".to_owned(), json!("remember"));
+                map.insert("text".to_owned(), json!(text));
+            }
+            Self::Forget { id } => {
+                map.insert("action".to_owned(), json!("forget"));
+                map.insert("id".to_owned(), json!(id));
+            }
+            Self::Dismiss { id } => {
+                map.insert("action".to_owned(), json!("dismiss"));
+                map.insert("id".to_owned(), json!(id));
+            }
+            Self::Later { id } => {
+                map.insert("action".to_owned(), json!("later"));
+                map.insert("id".to_owned(), json!(id));
+            }
+            Self::Run => {
+                map.insert("action".to_owned(), json!("run"));
+            }
+        }
+        Value::Object(map)
+    }
+
+    /// v1 `lessOften`: double the interval, capped at
+    /// a day; other config fields ride unchanged.
+    pub fn less_often(heartbeat: Option<&PalHeartbeat>) -> Self {
+        match PalHeartbeat::config(heartbeat) {
+            Self::Configure {
+                enabled,
+                interval_minutes,
+                quiet_start,
+                quiet_end,
+            } => Self::Configure {
+                enabled,
+                interval_minutes: interval_minutes
+                    .saturating_mul(2)
+                    .min(HEARTBEAT_INTERVAL_MAX),
+                quiet_start,
+                quiet_end,
+            },
+            other => other,
+        }
+    }
+}
+
+/// v1 `heartbeatCard`: the waiting suggestion, only
+/// for an active Pal in its canonical chat with
+/// heartbeat on and the message left in that chat.
+pub fn heartbeat_card<'a>(pal: Option<&'a Pal>, thread_id: &str) -> Option<&'a HeartbeatMessage> {
+    let pal = pal?;
+    let heartbeat = pal.heartbeat.as_ref()?;
+    let message = heartbeat.message.as_ref()?;
+    (pal.status == PalStatus::Active
+        && pal.canonical_thread_id.as_deref() == Some(thread_id)
+        && heartbeat.enabled
+        && message.thread_id == thread_id)
+        .then_some(message)
+}
+
+/// v1 `exploreHeartbeat`: the follow-up a card's
+/// "Explore this" sends through the normal chat.
+pub fn explore_heartbeat(text: &str) -> String {
+    format!("Explore this idea and suggest a next step. Ask before taking any action.\n\n{text}")
+}
+
+/// v1 `heartbeatHour`: "08:00".
+pub fn heartbeat_hour(hour: u32) -> String {
+    format!("{hour:02}:00")
 }
 
 /// A starting point offered when creating a Pal.
@@ -2401,6 +2733,9 @@ impl PalPackageOrigin {
 pub struct PeerPalsAdoptResult {
     /// The Pal on this computer.
     pub pal_id: String,
+    /// Heartbeat preferences were taken in (older
+    /// peers ignore them; absent reads false).
+    pub heartbeat_imported: bool,
     /// Its new conversation here.
     pub thread_id: Option<String>,
     /// What stayed behind.
@@ -2925,6 +3260,11 @@ pub struct AdoptPal {
     pub transfer_id: String,
     /// Pal id on the sending computer.
     pub source_pal_id: String,
+    /// Heartbeat preferences + open ideas; the new
+    /// home needs its own consent before checks run.
+    pub heartbeat: Option<PalHeartbeat>,
+    /// The Pal's HEARTBEAT.md guide, when it has one.
+    pub heartbeat_guide: Option<String>,
     /// Version that was packaged; older than one
     /// already taken is refused.
     pub source_version: u32,
@@ -2949,6 +3289,12 @@ impl AdoptPal {
         let mut map = Map::new();
         map.insert("transfer_id".to_owned(), json!(self.transfer_id));
         map.insert("source_pal_id".to_owned(), json!(self.source_pal_id));
+        put(
+            &mut map,
+            "heartbeat",
+            self.heartbeat.as_ref().map(PalHeartbeat::to_json),
+        );
+        put_str(&mut map, "heartbeat_guide", &self.heartbeat_guide);
         map.insert("source_version".to_owned(), json!(self.source_version));
         map.insert(
             "versions".to_owned(),
@@ -3258,6 +3604,19 @@ pub enum PalAction {
     /// `pals.channels.set_secrets` (write-only
     /// tokens).
     ChannelsSetSecrets(Box<SetChannelSecrets>),
+    /// `pals.heartbeat` (configure / remember /
+    /// forget / dismiss / later / run); `revision`
+    /// is the heartbeat revision the edit started
+    /// from (0 when the Pal has none yet), refused
+    /// when it has moved.
+    Heartbeat {
+        /// Pal id.
+        pal_id: String,
+        /// Heartbeat revision named back.
+        revision: u64,
+        /// The action.
+        action: HeartbeatAction,
+    },
 }
 
 impl PalAction {
@@ -3309,6 +3668,7 @@ impl PalAction {
             Self::ChannelsDelete { .. } => "pals.channels.delete",
             Self::ChannelsTest { .. } => "pals.channels.test",
             Self::ChannelsSetSecrets(_) => "pals.channels.set_secrets",
+            Self::Heartbeat { .. } => "pals.heartbeat",
         }
     }
 
@@ -3531,6 +3891,11 @@ impl PalAction {
                 json!({ "channel_id": channel_id })
             }
             Self::ChannelsSetSecrets(params) => params.params(),
+            Self::Heartbeat {
+                pal_id,
+                revision,
+                action,
+            } => action.params(pal_id, *revision),
         }
     }
 
@@ -3563,6 +3928,7 @@ impl PalAction {
             | Self::SetFlags { .. }
             | Self::Lifecycle { .. }
             | Self::Duplicate { .. }
+            | Self::Heartbeat { .. }
             | Self::AvatarSet { .. } => pal(result),
             Self::Delete { .. }
             | Self::MemoryDelete { .. }
@@ -3690,6 +4056,7 @@ impl PalAction {
             })),
             Self::PeerAdopt(_) => Ok(PalOutcome::Adopt(PeerPalsAdoptResult {
                 pal_id: str_field(result, "pal_id").to_owned(),
+                heartbeat_imported: bool_field(result, "heartbeat_imported"),
                 thread_id: opt_str(result, "thread_id"),
                 gaps: parse_gaps(result),
             })),
@@ -4267,6 +4634,21 @@ mod tests {
         let adopt = PalAction::PeerAdopt(Box::new(AdoptPal {
             transfer_id: "move-1".to_owned(),
             source_pal_id: "pal-1".to_owned(),
+            heartbeat: Some(PalHeartbeat {
+                revision: 2,
+                enabled: true,
+                interval_minutes: 60,
+                quiet_start: 0,
+                quiet_end: 8,
+                intentions: vec![PalIntention {
+                    id: "idea-1".to_owned(),
+                    text: "the garden".to_owned(),
+                    due: "2026-12-27T00:00:00Z".to_owned(),
+                    expires: "2027-01-03T00:00:00Z".to_owned(),
+                }],
+                ..PalHeartbeat::default()
+            }),
+            heartbeat_guide: Some("check the garden".to_owned()),
             source_version: 3,
             versions: vec![PalVersionSummary {
                 version: 3,
@@ -4287,6 +4669,14 @@ mod tests {
         assert_eq!(params["package"]["files"][0]["encoding"], json!("utf8"));
         assert_eq!(params["versions"][0]["source"], json!("edit"));
         assert!(params.get("package_origin").is_none());
+        // Heartbeat preferences + guide travel on the
+        // move (v1 9f61367); absent ones stay absent.
+        assert_eq!(params["heartbeat"]["interval_minutes"], json!(60));
+        assert_eq!(
+            params["heartbeat"]["intentions"][0]["text"],
+            json!("the garden")
+        );
+        assert_eq!(params["heartbeat_guide"], json!("check the garden"));
     }
 
     #[test]
@@ -4329,7 +4719,7 @@ mod tests {
     }
 
     #[test]
-    fn method_table_covers_the_45_wire_methods() {
+    fn method_table_covers_the_46_wire_methods() {
         let scope = MemoryScope::User;
         let actions = [
             PalAction::List,
@@ -4454,6 +4844,8 @@ mod tests {
             PalAction::PeerAdopt(Box::new(AdoptPal {
                 transfer_id: "t".into(),
                 source_pal_id: "p".into(),
+                heartbeat: None,
+                heartbeat_guide: None,
                 source_version: 1,
                 versions: Vec::new(),
                 package: PalPackage::parse(&json!({ "package_id": "x" })).unwrap(),
@@ -4462,6 +4854,11 @@ mod tests {
                 carried_messages: 0,
                 from_name: String::new(),
             })),
+            PalAction::Heartbeat {
+                pal_id: "p".into(),
+                revision: 0,
+                action: HeartbeatAction::Run,
+            },
             PalAction::ChannelsList { pal_id: None },
             PalAction::ChannelsCreate(Box::new(CreateChannel {
                 pal_id: "p".into(),
@@ -4482,9 +4879,9 @@ mod tests {
                 app_token: None,
             })),
         ];
-        assert_eq!(actions.len(), 45);
+        assert_eq!(actions.len(), 46);
         let methods: HashSet<&str> = actions.iter().map(PalAction::method).collect();
-        assert_eq!(methods.len(), 45, "duplicate method spellings");
+        assert_eq!(methods.len(), 46, "duplicate method spellings");
         for expected in [
             "pals.list",
             "pals.avatar.set",
@@ -4496,14 +4893,153 @@ mod tests {
             "pals.move",
             "peer.pals.adopt",
             "pals.channels.set_secrets",
+            "pals.heartbeat",
         ] {
             assert!(methods.contains(expected), "missing {expected}");
         }
-        // 13 reads (orchestration:read), 32 writes.
+        // 13 reads (orchestration:read), 33 writes.
         assert_eq!(actions.iter().filter(|a| !a.is_mutation()).count(), 13);
         // Every action builds params without panicking.
         for action in &actions {
             assert!(action.params().is_object(), "{}", action.method());
         }
+    }
+
+    #[test]
+    fn heartbeat_parses_and_defaults_opt_in() {
+        let mut value = pal_json();
+        value["heartbeat"] = json!({
+            "revision": 4, "enabled": true,
+            "interval_minutes": 30, "quiet_start": 22,
+            "quiet_end": 7, "next_at": "2026-12-27T01:00:00Z",
+            "intentions": [{ "id": "i1", "text": "idea",
+                "due": "2026-12-27T00:00:00Z",
+                "expires": "2027-01-03T00:00:00Z" },
+                { "text": "no id, skipped" }],
+            "history": [{ "at": "2026-12-26T23:00:00Z",
+                "outcome": "suggested", "tokens": 812 }],
+            "message": { "id": "m1", "thread_id": "thread-1",
+                "at": "2026-12-26T23:00:00Z", "text": "try this",
+                "reason": "you mentioned it" },
+            "month_tokens": 12_345,
+            "preview": "Next check in 30 minutes"
+        });
+        let pal = Pal::parse(&value).unwrap();
+        let heartbeat = pal.heartbeat.as_ref().unwrap();
+        assert_eq!(heartbeat.revision, 4);
+        assert_eq!(heartbeat.intentions.len(), 1);
+        assert_eq!(heartbeat.history[0].tokens, 812);
+        assert_eq!(heartbeat.month_tokens, 12_345);
+        // Round-trips for peer.pals.adopt.
+        assert_eq!(PalHeartbeat::parse(&heartbeat.to_json()), *heartbeat);
+        // Absent heartbeat: opt-in hourly, quiet 0-8
+        // (v1 palHeartbeat.test).
+        assert!(Pal::parse(&pal_json()).unwrap().heartbeat.is_none());
+        assert_eq!(
+            PalHeartbeat::config(None),
+            HeartbeatAction::Configure {
+                enabled: false,
+                interval_minutes: 60,
+                quiet_start: 0,
+                quiet_end: 8,
+            }
+        );
+        let interval = |action: HeartbeatAction| match action {
+            HeartbeatAction::Configure {
+                interval_minutes, ..
+            } => interval_minutes,
+            _ => 0,
+        };
+        assert_eq!(interval(HeartbeatAction::less_often(None)), 120);
+        assert_eq!(
+            interval(HeartbeatAction::less_often(Some(&PalHeartbeat {
+                interval_minutes: 960,
+                ..PalHeartbeat::default()
+            }))),
+            1440
+        );
+        assert_eq!(heartbeat_hour(8), "08:00");
+    }
+
+    #[test]
+    fn heartbeat_action_params_and_card_gate() {
+        let configure = PalAction::Heartbeat {
+            pal_id: "pal-1".into(),
+            revision: 4,
+            action: HeartbeatAction::Configure {
+                enabled: true,
+                interval_minutes: 60,
+                quiet_start: 0,
+                quiet_end: 8,
+            },
+        };
+        assert_eq!(configure.method(), "pals.heartbeat");
+        assert!(configure.is_mutation());
+        assert_eq!(
+            configure.params(),
+            json!({ "pal_id": "pal-1", "revision": 4,
+                "action": "configure", "enabled": true,
+                "interval_minutes": 60, "quiet_start": 0,
+                "quiet_end": 8 })
+        );
+        for (action, expected) in [
+            (
+                HeartbeatAction::Remember { text: "x".into() },
+                json!({ "pal_id": "p", "revision": 0,
+                    "action": "remember", "text": "x" }),
+            ),
+            (
+                HeartbeatAction::Forget { id: "i".into() },
+                json!({ "pal_id": "p", "revision": 0,
+                    "action": "forget", "id": "i" }),
+            ),
+            (
+                HeartbeatAction::Dismiss { id: "m".into() },
+                json!({ "pal_id": "p", "revision": 0,
+                    "action": "dismiss", "id": "m" }),
+            ),
+            (
+                HeartbeatAction::Later { id: "m".into() },
+                json!({ "pal_id": "p", "revision": 0,
+                    "action": "later", "id": "m" }),
+            ),
+            (
+                HeartbeatAction::Run,
+                json!({ "pal_id": "p", "revision": 0,
+                    "action": "run" }),
+            ),
+        ] {
+            assert_eq!(
+                PalAction::Heartbeat {
+                    pal_id: "p".into(),
+                    revision: 0,
+                    action,
+                }
+                .params(),
+                expected
+            );
+        }
+        // Card gate (v1 palHeartbeat.test): active Pal,
+        // canonical chat, enabled, message in that chat.
+        let mut value = pal_json();
+        value["status"] = json!("active");
+        value["heartbeat"] = json!({ "enabled": true,
+            "message": { "id": "m1", "thread_id": "thread-1",
+                "at": "2026-12-26T23:00:00Z", "text": "hi",
+                "reason": "why" } });
+        let pal = Pal::parse(&value).unwrap();
+        assert_eq!(
+            heartbeat_card(Some(&pal), "thread-1").map(|m| m.id.as_str()),
+            Some("m1")
+        );
+        assert!(heartbeat_card(Some(&pal), "other").is_none());
+        assert!(heartbeat_card(None, "thread-1").is_none());
+        let mut paused = pal.clone();
+        paused.status = PalStatus::Paused;
+        assert!(heartbeat_card(Some(&paused), "thread-1").is_none());
+        let mut off = pal;
+        off.heartbeat.as_mut().unwrap().enabled = false;
+        assert!(heartbeat_card(Some(&off), "thread-1").is_none());
+        assert!(explore_heartbeat("idea").ends_with("\n\nidea"));
     }
 }
