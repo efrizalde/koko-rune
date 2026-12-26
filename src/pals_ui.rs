@@ -18,11 +18,12 @@
 //! (`supported !== true` renders null), so pre-Pals
 //! scenes and an older daemon keep the old sidebar.
 //! Card press runs `pals.open {pal_id}` and opens the
-//! canonical thread it answers; presses whose surface
-//! is not built yet (create/set-up/import/group chat/
-//! new group) and any press with no daemon behind it
-//! (seeded scenes) settle as a named refusal notice,
-//! never a faked surface. Create/settings/detail
+//! canonical thread it answers; New Pal opens the
+//! create dialog (`src/pals_create.rs`, r38); presses
+//! whose surface is not built yet (set-up/import/group
+//! chat/new group) and any press with no daemon behind
+//! it (seeded scenes) settle as a named refusal
+//! notice, never a faked surface. Settings/detail
 //! surfaces, drag reorder, card context menu, working/
 //! unread marks from thread state, and the
 //! multi-computer filter land in their own lanes.
@@ -34,7 +35,8 @@ use rune::{Color, El, Icon, col, el, icon, row};
 use serde_json::Value;
 
 use crate::dock::Link;
-use crate::pals_rpc::{PalAction, PalAvatar, PalOutcome, PalStatus};
+use crate::pals_create::CreateForm;
+use crate::pals_rpc::{PalAction, PalAvatar, PalOutcome, PalPreset, PalStatus};
 use crate::{State, Tokens, glyph, label};
 
 static PLUS: Icon = glyph(
@@ -139,7 +141,13 @@ pub struct PalsUi {
     pub supported: Option<bool>,
     pub groups_supported: Option<bool>,
     pub pals: Vec<Pal>,
+    /// Create presets from `pals.list` (v1 store).
+    pub presets: Vec<PalPreset>,
     pub groups: Vec<Group>,
+    /// New Pal dialog open (`src/pals_create.rs`).
+    pub create_open: bool,
+    /// Create form state, reset on each open.
+    pub create: Box<CreateForm>,
     pub expanded: bool,
     pub show_hidden: bool,
     pub options_open: bool,
@@ -202,6 +210,29 @@ impl PalsUi {
     /// reconnect feed re-reads the lists).
     pub fn disconnected(&mut self) {
         self.opening = None;
+        // In-flight create/draft calls never settle.
+        self.create.busy = false;
+        self.create.describe_busy = false;
+    }
+
+    /// Create press (v1 `create`): attempted shows all
+    /// problems; valid + explicit model queues
+    /// `pals.create`, busy until it settles.
+    pub fn submit_create(&mut self) {
+        let form = &mut self.create;
+        form.attempted = true;
+        if form.busy
+            || crate::pals_create::problems(form)
+                .iter()
+                .any(Option::is_some)
+            || !crate::pals_create::has_explicit_model(&form.model)
+        {
+            return;
+        }
+        form.busy = true;
+        form.error.clear();
+        let params = crate::pals_create::create_params(form);
+        self.queue(PalAction::Create(Box::new(params)));
     }
 
     /// `pals.changed`: re-read the list; a deletion
@@ -242,7 +273,14 @@ impl PalsUi {
             Intent::OpenGroup(_) => {
                 refusal("Group chat isn't in this build yet — nothing was opened.")
             }
-            Intent::NewPal => refusal("Creating a Pal isn't in this build yet."),
+            Intent::NewPal => {
+                if live == Link::Offline {
+                    return refusal("Not connected to kokod \u{2014} a Pal was not created.");
+                }
+                self.create = Box::default();
+                self.create_open = true;
+                None
+            }
             Intent::SetUpPals => refusal("Setting up Pals isn't in this build yet."),
             Intent::ImportPal => refusal("Importing a Pal isn't in this build yet."),
             Intent::NewGroup => refusal("Creating a group isn't in this build yet."),
@@ -260,6 +298,7 @@ impl PalsUi {
             (PalAction::List, Ok(value)) => {
                 if let Ok(PalOutcome::List(list)) = action.parse_outcome(&value) {
                     self.supported = Some(true);
+                    self.presets = list.presets.clone();
                     self.pals = list.pals.iter().map(fold_pal).collect();
                     if let Some(selected) = &self.selected_pal
                         && !self.pals.iter().any(|pal| &pal.id == selected)
@@ -332,6 +371,89 @@ impl PalsUi {
                     self.selected_pal = None;
                 }
                 Some(Effect::Notice(reason))
+            }
+            (PalAction::Create(_), Ok(value)) => {
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::Pal(pal)) => {
+                        // v1 createPal: put, set the picked
+                        // image, then open the Pal.
+                        let folded = fold_pal(&pal);
+                        match self.pals.iter_mut().find(|row| row.id == folded.id) {
+                            Some(row) => *row = folded,
+                            None => self.pals.push(folded),
+                        }
+                        self.selected_pal = Some(pal.id.clone());
+                        self.selected_group = None;
+                        if let Some(image) = self.create.image.take() {
+                            self.create.pending_open = Some(pal.id.clone());
+                            self.queue(PalAction::AvatarSet {
+                                pal_id: pal.id.clone(),
+                                expected_version: pal.version,
+                                mime: image.mime,
+                                data_base64: image.data_base64,
+                            });
+                        } else {
+                            self.create.busy = false;
+                            self.create_open = false;
+                            self.queue(PalAction::Open {
+                                pal_id: pal.id.clone(),
+                            });
+                        }
+                        None
+                    }
+                    _ => {
+                        self.create.busy = false;
+                        self.create.error = "The daemon did not create the Pal.".to_owned();
+                        None
+                    }
+                }
+            }
+            (PalAction::Create(_), Err(reason)) => {
+                // Fields kept for another press (v1).
+                self.create.busy = false;
+                self.create.error = reason;
+                None
+            }
+            (PalAction::AvatarSet { pal_id, .. }, result) => {
+                // The create flow's picture set: failure
+                // is named, the Pal still opens (v1).
+                if self.create.pending_open.as_deref() == Some(pal_id.as_str()) {
+                    self.create.pending_open = None;
+                    self.create.busy = false;
+                    self.create_open = false;
+                    self.queue(PalAction::Open {
+                        pal_id: pal_id.clone(),
+                    });
+                    match result {
+                        Ok(_) => None,
+                        Err(reason) => Some(Effect::Notice(format!(
+                            "Couldn't set the Pal's picture: {reason}"
+                        ))),
+                    }
+                } else {
+                    match result {
+                        Ok(_) => None,
+                        Err(reason) => Some(Effect::Notice(reason)),
+                    }
+                }
+            }
+            (PalAction::DraftsCreate { .. }, Ok(value)) => {
+                self.create.describe_busy = false;
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::Draft(draft)) => {
+                        self.create.draft_preview = Some(*draft);
+                        None
+                    }
+                    _ => {
+                        self.create.describe_error = "Koko did not write a draft.".to_owned();
+                        None
+                    }
+                }
+            }
+            (PalAction::DraftsCreate { .. }, Err(reason)) => {
+                self.create.describe_busy = false;
+                self.create.describe_error = reason;
+                None
             }
             (other, Err(reason)) if other.is_mutation() => Some(Effect::Notice(reason)),
             _ => None,
@@ -476,6 +598,59 @@ impl PalsUi {
                     "",
                 ),
             ],
+            // v1 fixture PRESETS, verbatim.
+            presets: [
+                (
+                    "riri",
+                    "Riri",
+                    "Your first Pal: fresh, helpful, bright and a bit cheeky.",
+                    None,
+                    352,
+                ),
+                (
+                    "reviewer",
+                    "Reviewer",
+                    "Reads changes closely and says what is wrong, what is risky and what is fine.",
+                    Some("\u{1f50e}"),
+                    210,
+                ),
+                (
+                    "researcher",
+                    "Researcher",
+                    "Digs into a question across sources and comes back with a checked answer.",
+                    Some("\u{1f4da}"),
+                    160,
+                ),
+                (
+                    "writer",
+                    "Writing partner",
+                    "Drafts, edits and tightens writing in your own voice.",
+                    Some("\u{270d}\u{fe0f}"),
+                    300,
+                ),
+                (
+                    "planner",
+                    "Planner",
+                    "Turns goals into plans, keeps track of what is due and checks in.",
+                    Some("\u{1f5d3}\u{fe0f}"),
+                    45,
+                ),
+            ]
+            .into_iter()
+            .map(|(id, name, description, emoji, hue)| PalPreset {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                description: description.to_owned(),
+                avatar: emoji.map_or_else(
+                    || PalAvatar::Preset { id: id.to_owned() },
+                    |emoji| PalAvatar::Emoji {
+                        emoji: emoji.to_owned(),
+                    },
+                ),
+                hue: Some(hue),
+                soul: String::new(),
+            })
+            .collect(),
             groups: vec![Group {
                 id: "group-release".to_owned(),
                 name: "Release crew".to_owned(),
@@ -520,7 +695,7 @@ fn fold_pal(pal: &crate::pals_rpc::Pal) -> Pal {
 
 /// v1 `palHue`: the Pal's own hue, else one hashed from
 /// its id so it stays put.
-fn pal_hue(seed: &str, hue: Option<i32>) -> i32 {
+pub(crate) fn pal_hue(seed: &str, hue: Option<i32>) -> i32 {
     if let Some(h) = hue {
         return ((h % 360) + 360) % 360;
     }
@@ -537,7 +712,7 @@ fn pal_hue(seed: &str, hue: Option<i32>) -> i32 {
     clippy::cast_sign_loss,
     reason = "channels are clamped to 0..=1 before scaling"
 )]
-fn oklch_disc(hue_deg: i32) -> Color {
+pub(crate) fn oklch_disc(hue_deg: i32) -> Color {
     let (l, c) = (0.62_f64, 0.12_f64);
     let h = f64::from(hue_deg).to_radians();
     let (a, b) = (c * h.cos(), c * h.sin());
@@ -1105,7 +1280,6 @@ mod tests {
         assert_eq!(effect, Some(Effect::Notice("Pal is paused".into())));
         assert_eq!(ui.selected_pal, None);
         for intent in [
-            Intent::NewPal,
             Intent::SetUpPals,
             Intent::ImportPal,
             Intent::NewGroup,
@@ -1125,6 +1299,102 @@ mod tests {
         });
         ui.groups_changed();
         assert_eq!(ui.outbox, [PalAction::List, PalAction::GroupsList]);
+    }
+
+    #[test]
+    fn create_flow_opens_validates_and_settles_open() {
+        let mut ui = PalsUi::seeded();
+        // Offline New Pal refuses named, opens nothing.
+        ui.intent = Some(Intent::NewPal);
+        assert!(matches!(
+            ui.take_intent(Link::Offline),
+            Some(Effect::Notice(_))
+        ));
+        assert!(!ui.create_open);
+        // Online opens a fresh form with seeded presets.
+        ui.intent = Some(Intent::NewPal);
+        assert_eq!(ui.take_intent(Link::Online), None);
+        assert!(ui.create_open);
+        assert_eq!(ui.presets.len(), 5);
+        // Create with no name/model: attempted, no call.
+        ui.submit_create();
+        assert!(ui.create.attempted);
+        assert!(ui.outbox.is_empty());
+        // Name + explicit model queues pals.create.
+        ui.create.name = rune::TextEdit::new("Nova");
+        ui.create.model = crate::pals_rpc::PalModel {
+            provider: Some(crate::pals_rpc::ProviderInstance {
+                kind: "claude-code".into(),
+                instance: "default".into(),
+            }),
+            model: Some("claude-sonnet-4-5".into()),
+            effort: None,
+        };
+        ui.submit_create();
+        assert!(ui.create.busy);
+        assert_eq!(ui.outbox.len(), 1);
+        assert_eq!(ui.outbox[0].method(), "pals.create");
+        let params = ui.outbox[0].params();
+        assert_eq!(params["name"], "Nova");
+        assert_eq!(
+            params["capabilities"]["model"]["model"],
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(params["capabilities"]["memory"], true);
+        // Refusal keeps the dialog + fields, names error.
+        let action = ui.outbox.remove(0);
+        assert_eq!(ui.apply(&action, Err("name taken".into())), None);
+        assert!(ui.create_open);
+        assert_eq!(ui.create.error, "name taken");
+        assert_eq!(ui.create.name.text, "Nova");
+        // Success folds the Pal, closes, queues open.
+        ui.submit_create();
+        let action = ui.outbox.remove(0);
+        assert_eq!(ui.apply(&action, Ok(pal_answer("nova", "active"))), None);
+        assert!(!ui.create_open);
+        assert!(ui.pals.iter().any(|pal| pal.id == "nova"));
+        assert_eq!(
+            ui.outbox,
+            [PalAction::Open {
+                pal_id: "nova".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn create_with_image_sets_avatar_then_opens() {
+        let mut ui = PalsUi::seeded();
+        ui.intent = Some(Intent::NewPal);
+        ui.take_intent(Link::Online);
+        ui.create.name = rune::TextEdit::new("Nova");
+        ui.create.model.model = Some("m".into());
+        ui.create.model.provider = Some(crate::pals_rpc::ProviderInstance {
+            kind: "codex".into(),
+            instance: "default".into(),
+        });
+        ui.create.image = Some(crate::pals_create::PickedImage {
+            mime: "image/png".into(),
+            data_base64: "aGk=".into(),
+        });
+        ui.submit_create();
+        let action = ui.outbox.remove(0);
+        ui.apply(&action, Ok(pal_answer("nova", "active")));
+        // Avatar set first (expected_version from create),
+        // dialog stays until it settles.
+        assert!(ui.create_open);
+        assert_eq!(ui.outbox[0].method(), "pals.avatar.set");
+        assert_eq!(ui.outbox[0].params()["expected_version"], 1);
+        let action = ui.outbox.remove(0);
+        // Failure named, Pal still opens.
+        let effect = ui.apply(&action, Err("too big".into()));
+        assert!(matches!(effect, Some(Effect::Notice(_))));
+        assert!(!ui.create_open);
+        assert_eq!(
+            ui.outbox,
+            [PalAction::Open {
+                pal_id: "nova".into()
+            }]
+        );
     }
 
     #[test]

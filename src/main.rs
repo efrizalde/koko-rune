@@ -59,6 +59,7 @@ mod onboarding;
 mod onboarding_hero;
 mod onboarding_style;
 mod orbital;
+mod pals_create;
 mod pals_memory;
 // Pals/memory RPC data layer; pub keeps the not-yet-
 // surfaced actions (create/settings/channels/…) out
@@ -10994,7 +10995,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(t.frame)
-        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| rest::key(s, ev, tx))
+        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+            // New Pal dialog: Escape closes it (v1 Dialog).
+            if ev.key == Key::Escape && s.pals_ui.create_open && !s.pals_ui.create.busy {
+                s.pals_ui.create_open = false;
+                return true;
+            }
+            rest::key(s, ev, tx)
+        })
         .on_window_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
             s.window_focused = focused;
             s.window_visible = tx.window_visible();
@@ -11058,6 +11066,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = account_sheet_overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = pals_create::overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(notice) = notice_pill(s, t) {
@@ -12629,6 +12640,18 @@ fn main() {
                 s.mode = Mode::Dark;
                 s.conn = daemon::Conn::Connected;
                 s.pals_ui = pals_ui::PalsUi::seeded();
+            }),
+            ("pals-create", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.create_open = true;
+            }),
+            ("pals-create-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.create_open = true;
             }),
             ("pals-empty", |s: &mut State| {
                 s.mode = Mode::Light;
