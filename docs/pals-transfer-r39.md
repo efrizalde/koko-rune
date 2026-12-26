@@ -74,9 +74,11 @@ feed wiring.
   local thread is faked. Same for a move/install
   landing on another computer.
 - Card context menu / corner overflow / Shift+F10
-  (settings lane owed): local Export/Move entry is
-  the title-bar actions menu only; remote rows have
-  their overflow menu. Drag-drop of a `.kokopal`
+  landed in the palsmenu r39 lane (merged same
+  round; its Export opens this lane's export
+  dialog — one dialog, reconciled at merge).
+  Move to computer… entry is still the title-bar
+  actions menu / remote overflow only. Drag-drop of a `.kokopal`
   onto the window (v1 store comment) not wired —
   picker only.
 - Preset portrait / uploaded avatar bytes in the

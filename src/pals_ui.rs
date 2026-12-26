@@ -24,9 +24,17 @@
 //! chat/new group) and any press with no daemon behind
 //! it (seeded scenes) settle as a named refusal
 //! notice, never a faked surface. Settings/detail
-//! surfaces, drag reorder, card context menu, working/
-//! unread marks from thread state, and the
-//! multi-computer filter land in their own lanes.
+//! surfaces, drag reorder, working/unread marks from
+//! thread state, and the multi-computer filter land
+//! in their own lanes. Card menu (r39): right-click,
+//! Shift+F10 / Menu key, or the hover corner overflow
+//! open v1 `PalMenu` (200 wide) — Open, Move up/down
+//! (local `pals-order.json`, v1 `palOrder.ts`), Pin,
+//! Hide, Duplicate (never built-in), Settings,
+//! Export\u{2026}, separator, Delete\u{2026} with the
+//! v1 confirm dialog; the title-bar actions Delete
+//! asks the same dialog. Move-to-computer stays with
+//! the multi-computer lane (no member facts here).
 //! canonical thread it answers. Groups (r38): the New
 //! group dialog (`pals/CreateGroup.tsx`: name, member
 //! picker one-to-six in pick order, who-answers radio)
@@ -51,11 +59,14 @@
 //! Opening a remote Pal runs `pals.open` there; its
 //! conversation paint is the multi-machine chat lane
 //! (named in the notice, never faked locally).
+//! Card menu (r39): move/pin/hide/duplicate/
+//! settings/export/delete; Export opens the
+//! transfer export dialog above (one dialog).
 //! Preset portraits (`assets/pals/*.jpg`, `riri.webp`) are
 //! not bundled yet: a preset avatar paints v1's own
 //! fallback, the hue initial disc (`oklch(0.62 0.12 hue)`).
 
-use rune::{Color, El, Icon, TextEdit, col, el, icon, row, text_input};
+use rune::{Color, El, Icon, Key, TextEdit, col, el, icon, row, text_input};
 use serde_json::Value;
 
 use crate::dock::Link;
@@ -69,6 +80,7 @@ use crate::pals_transfer::{
     ComputerChoice, ComputerPals, Dialog as TransferDialog, InspectBusy, MachineFacts, PendingSave,
     TransferPal, TransferUi,
 };
+use crate::settings::On;
 use crate::{State, Tokens, font, glyph, label};
 
 static PLUS: Icon = glyph(
@@ -86,6 +98,43 @@ static CLOSE: Icon = glyph(
 static DOTS: Icon = glyph(
     "pals-dots",
     r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#,
+);
+
+static ARROW_UP: Icon = glyph(
+    "pals-arrow-up",
+    r#"<path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static ARROW_DOWN: Icon = glyph(
+    "pals-arrow-down",
+    r#"<path d="M12 5v14M6 13l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static PIN: Icon = glyph(
+    "pals-pin",
+    r#"<path d="M15.5 2.5 21.5 8.5l-2.8 1.2-4.6 4.6-3.4.4-.4-3.4 4.6-4.6Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m10.3 14.7-5.8 5.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+static PIN_FILLED: Icon = glyph(
+    "pals-pin-filled",
+    r#"<path d="M15.5 2.5 21.5 8.5l-2.8 1.2-4.6 4.6-3.4.4-.4-3.4 4.6-4.6Z" fill="currentColor" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m10.3 14.7-5.8 5.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+static EYE: Icon = glyph(
+    "pals-eye",
+    r#"<path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.9"/>"#,
+);
+static EYE_OFF: Icon = glyph(
+    "pals-eye-off",
+    r#"<path d="M4 4l16 16M9.9 5.2A9.4 9.4 0 0 1 12 5c6 0 9.5 7 9.5 7a17.6 17.6 0 0 1-2.7 3.4M6 7.5A16.9 16.9 0 0 0 2.5 12S6 19 12 19c1.2 0 2.3-.3 3.3-.7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+static COPY: Icon = glyph(
+    "pals-copy",
+    r#"<rect x="8.5" y="8.5" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+static EXPORT: Icon = glyph(
+    "pals-export",
+    r#"<path d="M12 15V4m0 0L8 8m4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13A1.5 1.5 0 0 0 20 18.5V15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+static TRASH: Icon = glyph(
+    "pals-trash",
+    r#"<path d="M4 7h16M9.5 7V4.8A.8.8 0 0 1 10.3 4h3.4a.8.8 0 0 1 .8.8V7m3 0-.8 12.2a1.8 1.8 0 0 1-1.8 1.8H9.1a1.8 1.8 0 0 1-1.8-1.8L6.5 7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 
 const COLS: usize = 4;
@@ -416,15 +465,15 @@ impl DeskTask {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
     OpenPal(String),
-    /// Card menu Settings (secondary press until the
-    /// menu lands): open the Pal settings drawer.
+    /// Card menu Settings: open the settings drawer.
     OpenSettings(String),
     NewPal,
     SetUpPals,
     ImportPal,
     OpenGroup(String),
     NewGroup,
-    /// Actions menu Delete (settings lane dialog).
+    /// Card/actions menu Delete\u{2026}: ask the v1
+    /// confirm dialog (`askDeletePal`).
     DeletePal(String),
     /// Desk row press: open that background thread
     /// (v1 `openThread`).
@@ -437,6 +486,64 @@ pub enum Intent {
         /// Pal id there.
         pal_id: String,
     },
+    /// Card menu Export\u{2026} (`askExportPal`).
+    ExportPal(String),
+}
+
+/// Open card menu (v1 `PalMenu`): the Pal plus the
+/// anchor in section coordinates (right-click point,
+/// or below the card for overflow / Shift+F10).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardMenu {
+    pub pal_id: String,
+    pub x: f32,
+    pub y: f32,
+    /// Keyboard-active item index (v1 menu active row).
+    pub active: Option<usize>,
+}
+
+/// One card-menu row (v1 `PalMenuItems` order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuItem {
+    Open,
+    MoveUp,
+    MoveDown,
+    Pin,
+    Hide,
+    Duplicate,
+    Settings,
+    Export,
+    Delete,
+}
+
+impl MenuItem {
+    /// v1 testId suffix (`pal-menu-{id}`).
+    fn key(self) -> &'static str {
+        match self {
+            Self::Open => "pal-menu-open",
+            Self::MoveUp => "pal-menu-move-up",
+            Self::MoveDown => "pal-menu-move-down",
+            Self::Pin => "pal-menu-pin",
+            Self::Hide => "pal-menu-hide",
+            Self::Duplicate => "pal-menu-duplicate",
+            Self::Settings => "pal-menu-settings",
+            Self::Export => "pal-menu-export",
+            Self::Delete => "pal-menu-delete",
+        }
+    }
+}
+
+/// Delete confirm state (v1 `DeletePalDialog`): keep
+/// defaults on, Cancel is the safe press, a refusal
+/// keeps the dialog up with the daemon's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteForm {
+    pub pal_id: String,
+    pub name: String,
+    pub built_in: bool,
+    pub keep_threads: bool,
+    pub busy: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -459,6 +566,24 @@ pub struct PalsUi {
     pub expanded: bool,
     pub show_hidden: bool,
     pub options_open: bool,
+    /// Open card menu, if any.
+    pub card_menu: Option<CardMenu>,
+    /// Section origin in window coordinates (layout),
+    /// so the menu panel can paint at root over the
+    /// sections below instead of under them.
+    pub section_origin: (f32, f32),
+    /// Card under the pointer (corner overflow shows).
+    pub hover_pal: Option<String>,
+    /// Card with keyboard focus (overflow shows, v1).
+    pub focused_pal: Option<String>,
+    /// Saved local card order (v1 `palOrder.ts`,
+    /// `pals-order.json` in our app root).
+    pub order: Vec<String>,
+    /// Order file read (live only; seeded scenes
+    /// never read or write the real file).
+    pub order_loaded: bool,
+    /// Delete confirm dialog, if asking.
+    pub deleting: Option<DeleteForm>,
     /// Pal whose canonical thread is open (selected card).
     pub selected_pal: Option<String>,
     pub selected_group: Option<String>,
@@ -933,6 +1058,10 @@ impl PalsUi {
     /// Pals + groups lists; an older daemon answers
     /// method-not-found and the section stays hidden.
     pub fn connected(&mut self) {
+        if !self.order_loaded {
+            self.order_loaded = true;
+            self.order = load_order(&order_path());
+        }
         self.queue(PalAction::List);
         self.queue(PalAction::GroupsList);
         // v1 re-reads every held timeline on reconnect.
@@ -1014,6 +1143,9 @@ impl PalsUi {
             Some(TransferDialog::Inspect { busy, .. }) => *busy = None,
             Some(TransferDialog::Move { busy, .. }) => *busy = None,
             None => {}
+        }
+        if let Some(form) = &mut self.deleting {
+            form.busy = false;
         }
     }
 
@@ -1279,6 +1411,123 @@ impl PalsUi {
         }
     }
 
+    /// Card-menu rows for one Pal (v1 `PalMenuItems`):
+    /// Duplicate only for a non-built-in Pal;
+    /// Move-to-computer waits on member facts
+    /// (multi-computer lane), so it never paints here.
+    pub fn menu_items(&self, pal: &Pal) -> Vec<MenuItem> {
+        let mut items = vec![
+            MenuItem::Open,
+            MenuItem::MoveUp,
+            MenuItem::MoveDown,
+            MenuItem::Pin,
+            MenuItem::Hide,
+        ];
+        if !pal.built_in {
+            items.push(MenuItem::Duplicate);
+        }
+        items.extend([MenuItem::Settings, MenuItem::Export, MenuItem::Delete]);
+        items
+    }
+
+    /// Whether a menu row can be picked (v1 disabled
+    /// Move up/down at the grid ends).
+    pub fn menu_enabled(&self, pal_id: &str, item: MenuItem) -> bool {
+        let ids: Vec<&str> = self.ordered().iter().map(|pal| pal.id.as_str()).collect();
+        let at = ids.iter().position(|id| *id == pal_id);
+        match item {
+            MenuItem::MoveUp => at.is_some_and(|at| at > 0),
+            MenuItem::MoveDown => at.is_some_and(|at| at + 1 < ids.len()),
+            _ => true,
+        }
+    }
+
+    /// Open the card menu at a section point.
+    pub fn open_card_menu(&mut self, pal_id: String, x: f32, y: f32) {
+        self.options_open = false;
+        self.card_menu = Some(CardMenu {
+            pal_id,
+            x,
+            y,
+            active: None,
+        });
+    }
+
+    /// Pick one card-menu row (v1 `onSelect`s): the
+    /// menu closes first, then the action runs —
+    /// flags/duplicate queue `pals.*` (an offline
+    /// mutation settles named), Open/Settings/Delete/
+    /// Export ride the intent path, Move steps the
+    /// saved local order.
+    pub fn pick_menu_item(&mut self, pal_id: &str, item: MenuItem) {
+        self.card_menu = None;
+        let Some(pal) = self.pals.iter().find(|pal| pal.id == pal_id).cloned() else {
+            return;
+        };
+        match item {
+            MenuItem::Open => {
+                self.selected_pal = Some(pal.id.clone());
+                self.selected_group = None;
+                self.intent = Some(Intent::OpenPal(pal.id));
+            }
+            MenuItem::MoveUp => self.step_order(&pal.id, -1),
+            MenuItem::MoveDown => self.step_order(&pal.id, 1),
+            MenuItem::Pin => self.queue(PalAction::SetFlags {
+                pal_id: pal.id,
+                hidden: None,
+                pinned: Some(!pal.pinned),
+            }),
+            MenuItem::Hide => self.queue(PalAction::SetFlags {
+                pal_id: pal.id,
+                hidden: Some(!pal.hidden),
+                pinned: None,
+            }),
+            MenuItem::Duplicate => self.queue(PalAction::Duplicate { pal_id: pal.id }),
+            MenuItem::Settings => self.intent = Some(Intent::OpenSettings(pal.id)),
+            MenuItem::Export => self.intent = Some(Intent::ExportPal(pal.id)),
+            MenuItem::Delete => self.intent = Some(Intent::DeletePal(pal.id)),
+        }
+    }
+
+    /// v1 `commitStepPal`: step one Pal in the shown
+    /// grid order, keep offscreen saved ids as a tail,
+    /// persist (live only).
+    fn step_order(&mut self, pal_id: &str, delta: i32) {
+        let ids: Vec<String> = self.ordered().iter().map(|pal| pal.id.clone()).collect();
+        let next = step_in_order(&ids, pal_id, delta);
+        if next == ids {
+            return;
+        }
+        let tail: Vec<String> = self
+            .order
+            .iter()
+            .filter(|id| !next.contains(id))
+            .cloned()
+            .collect();
+        self.order = [next, tail].concat();
+        if self.order_loaded {
+            save_order(&order_path(), &self.order);
+        }
+    }
+
+    /// Confirm the delete dialog (v1 `confirm`):
+    /// busy-guarded `pals.delete` with the keep choice.
+    pub fn submit_delete(&mut self) {
+        let Some(form) = &mut self.deleting else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        form.busy = true;
+        form.error = None;
+        let action = PalAction::Delete {
+            pal_id: form.pal_id.clone(),
+            keep_threads: form.keep_threads,
+        };
+        self.queue(action);
+    }
+
     /// Consume the recorded press intent. `live` is a
     /// connected daemon behind the shell; without one
     /// (seeded scene / offline) every press refuses
@@ -1353,7 +1602,6 @@ impl PalsUi {
                 self.creating_group = true;
                 None
             }
-            Intent::DeletePal(_) => refusal("Deleting a Pal isn't in this build yet."),
             Intent::OpenDeskThread(thread_id) => {
                 if live == Link::Offline {
                     return refusal(
@@ -1361,6 +1609,29 @@ impl PalsUi {
                     );
                 }
                 Some(Effect::OpenDeskThread { thread_id })
+            }
+            Intent::DeletePal(pal_id) => {
+                // v1 `askDeletePal`: the dialog asks
+                // regardless; only the delete call
+                // needs the daemon.
+                if let Some(pal) = self.pals.iter().find(|pal| pal.id == pal_id) {
+                    self.deleting = Some(DeleteForm {
+                        pal_id: pal.id.clone(),
+                        name: pal.display_name().to_owned(),
+                        built_in: pal.built_in,
+                        keep_threads: true,
+                        busy: false,
+                        error: None,
+                    });
+                }
+                None
+            }
+            Intent::ExportPal(pal_id) => {
+                // One export dialog: the transfer lane's
+                // (save panel after the answer, v1
+                // `exportPalPackage`), not a second form.
+                self.ask_export(&pal_id, None);
+                None
             }
         }
     }
@@ -1756,11 +2027,33 @@ impl PalsUi {
         {
             self.fold_detail(*pal);
         }
+        let deleted_name = match (action, &result) {
+            (PalAction::Delete { pal_id, .. }, Ok(_)) => self
+                .pals
+                .iter()
+                .find(|pal| &pal.id == pal_id)
+                .map(|pal| pal.display_name().to_owned()),
+            _ => None,
+        };
         if let (PalAction::Delete { pal_id, .. }, Ok(_)) = (action, &result) {
             self.details.retain(|pal| &pal.id != pal_id);
             self.pals.retain(|pal| &pal.id != pal_id);
             if self.selected_pal.as_deref() == Some(pal_id.as_str()) {
                 self.selected_pal = None;
+            }
+            if self
+                .card_menu
+                .as_ref()
+                .is_some_and(|menu| &menu.pal_id == pal_id)
+            {
+                self.card_menu = None;
+            }
+            if self
+                .deleting
+                .as_ref()
+                .is_some_and(|form| &form.pal_id == pal_id)
+            {
+                self.deleting = None;
             }
         }
         match (action, result) {
@@ -2049,6 +2342,35 @@ impl PalsUi {
                     _ => None,
                 }
             }
+            (PalAction::Duplicate { .. }, Ok(value)) => {
+                // v1 `duplicatePal`: put the copy, toast
+                // "Made {name}".
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::Pal(pal)) => {
+                        let name = pal.profile.name.clone();
+                        self.put(fold_pal(&pal));
+                        Some(Effect::Notice(format!("Made {name}")))
+                    }
+                    _ => None,
+                }
+            }
+            (PalAction::Delete { .. }, Ok(_)) => {
+                // v1 `deletePal` toast; the drop above
+                // already closed the dialog.
+                deleted_name.map(|name| Effect::Notice(format!("Deleted {name}")))
+            }
+            (PalAction::Delete { pal_id, .. }, Err(reason)) => {
+                // v1 keeps the dialog up on refusal.
+                if let Some(form) = &mut self.deleting
+                    && &form.pal_id == pal_id
+                {
+                    form.busy = false;
+                    form.error = Some(reason);
+                    None
+                } else {
+                    Some(Effect::Notice(reason))
+                }
+            }
             (other, Err(reason)) if other.is_mutation() => Some(Effect::Notice(reason)),
             _ => None,
         }
@@ -2107,6 +2429,20 @@ impl PalsUi {
             let mut hidden: Vec<&Pal> = self.pals.iter().filter(|p| p.hidden).collect();
             hidden.sort_by(|a, b| a.name.cmp(&b.name));
             out.extend(hidden);
+        }
+        // v1 `orderPals`: saved ids keep their exact
+        // relative order over the default list; new
+        // Pals append in default order.
+        if !self.order.is_empty() {
+            let rank = |id: &str| self.order.iter().position(|saved| saved == id);
+            let mut indexed: Vec<(usize, &Pal)> = out.into_iter().enumerate().collect();
+            indexed.sort_by(|(ai, a), (bi, b)| match (rank(&a.id), rank(&b.id)) {
+                (Some(ra), Some(rb)) => ra.cmp(&rb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => ai.cmp(bi),
+            });
+            out = indexed.into_iter().map(|(_, pal)| pal).collect();
         }
         out
     }
@@ -2420,6 +2756,69 @@ impl PalsUi {
     }
 }
 
+/// v1 `stepPalInOrder` + `movePalInOrder`: move one
+/// id a step inside the shown order, clamped.
+fn step_in_order(ids: &[String], pal_id: &str, delta: i32) -> Vec<String> {
+    let Some(from) = ids.iter().position(|id| id == pal_id) else {
+        return ids.to_vec();
+    };
+    if ids.len() < 2 {
+        return ids.to_vec();
+    }
+    let to = if delta < 0 {
+        from.saturating_sub(1)
+    } else {
+        (from + 1).min(ids.len() - 1)
+    };
+    if to == from {
+        return ids.to_vec();
+    }
+    let mut next = ids.to_vec();
+    let id = next.remove(from);
+    next.insert(to, id);
+    next
+}
+
+/// Saved-order file (v1 `pals-order.json` in the
+/// config dir; ours in the KokoRune app root).
+fn order_path() -> std::path::PathBuf {
+    crate::bundle::app_root().join("pals-order.json")
+}
+
+/// v1 `loadOrder`: `{order: [ids]}`, anything else
+/// (missing, torn, wrong shape) reads as no order.
+fn load_order(path: &std::path::Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    value
+        .get("order")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// v1 `saveOrder`: tmp file + rename, best effort.
+fn save_order(path: &std::path::Path, order: &[String]) {
+    if let Some(parent) = path.parent() {
+        drop(std::fs::create_dir_all(parent));
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::json!({ "order": order }).to_string();
+    if std::fs::write(&tmp, body).is_ok() {
+        drop(std::fs::rename(&tmp, path));
+    }
+}
+
 /// Seeded Riri detail (settings drawer scene + card
 /// secondary-press in seeded scenes).
 pub(crate) fn seeded_pal() -> crate::pals_rpc::Pal {
@@ -2714,15 +3113,22 @@ fn icon_btn(key: &str, glyph: &'static Icon, name: &str, t: Tokens) -> El {
         .child(icon(glyph, 15.0).color(t.dim(0.72)))
 }
 
+/// Card slot in section coordinates (grid inset
+/// INSET+4, 4 columns of 54.5 in the 256 sidebar,
+/// rows 68 + 6 gap under the 6+28+2 header stack).
+fn card_slot(index: usize) -> (f32, f32) {
+    #[expect(clippy::cast_precision_loss, reason = "grid index is tiny")]
+    let (col, row) = ((index % COLS) as f32, (index / COLS) as f32);
+    (10.0 + col * 60.5, 36.0 + row * 74.0)
+}
+
 /// One grid card: 68 tall, radius 11, ringed 28 avatar
-/// over an 11px name (v1 `PalCard`).
-fn card(pal: &Pal, selected_pal: Option<&str>, t: Tokens) -> El {
-    let selected = selected_pal == Some(pal.id.as_str());
-    let name = if pal.name.is_empty() {
-        "Untitled Pal"
-    } else {
-        &pal.name
-    };
+/// over an 11px name (v1 `PalCard`), with the quiet
+/// corner overflow on hover/focus/menu-open and the
+/// shared card menu from right-click or Shift+F10.
+fn card(ui: &PalsUi, pal: &Pal, index: usize, t: Tokens) -> El {
+    let selected = ui.selected_pal.as_deref() == Some(pal.id.as_str());
+    let name = pal.display_name();
     let mut words = vec![name.to_owned()];
     if !pal.mark.words().is_empty() {
         words.push(pal.mark.words().to_owned());
@@ -2733,8 +3139,19 @@ fn card(pal: &Pal, selected_pal: Option<&str>, t: Tokens) -> El {
     if pal.hidden {
         words.push("hidden".to_owned());
     }
+    let (slot_x, slot_y) = card_slot(index);
+    let menu_open = ui
+        .card_menu
+        .as_ref()
+        .is_some_and(|menu| menu.pal_id == pal.id);
+    let show_overflow = ui.hover_pal.as_deref() == Some(pal.id.as_str())
+        || ui.focused_pal.as_deref() == Some(pal.id.as_str())
+        || menu_open;
     let id = pal.id.clone();
-    let settings_id = pal.id.clone();
+    let hover_id = pal.id.clone();
+    let focus_id = pal.id.clone();
+    let menu_id = pal.id.clone();
+    let key_id = pal.id.clone();
     let fill = if selected {
         t.wash(0.07)
     } else {
@@ -2745,10 +3162,11 @@ fn card(pal: &Pal, selected_pal: Option<&str>, t: Tokens) -> El {
     } else {
         t.wash(0.06)
     };
-    col()
+    let mut card = col()
         .key(format!("pal-card-{}", pal.id))
         .role("button")
         .label(words.join(", "))
+        .focusable(true)
         .grow(1.0)
         .min_w(0.0)
         .h(68.0)
@@ -2764,14 +3182,49 @@ fn card(pal: &Pal, selected_pal: Option<&str>, t: Tokens) -> El {
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
         .opacity(if pal.hidden { 0.55 } else { 1.0 })
+        .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+            if hovered {
+                s.pals_ui.hover_pal = Some(hover_id.clone());
+            } else if s.pals_ui.hover_pal.as_deref() == Some(hover_id.as_str()) {
+                s.pals_ui.hover_pal = None;
+            }
+        })
+        .on_focus_change(move |s: &mut State, focused: bool, _tx: &mut rune::Tx| {
+            if focused {
+                s.pals_ui.focused_pal = Some(focus_id.clone());
+            } else if s.pals_ui.focused_pal.as_deref() == Some(focus_id.as_str()) {
+                s.pals_ui.focused_pal = None;
+            }
+        })
         .on_press(move |s: &mut State| {
+            s.pals_ui.card_menu = None;
             s.pals_ui.selected_pal = Some(id.clone());
             s.pals_ui.selected_group = None;
             s.pals_ui.intent = Some(Intent::OpenPal(id.clone()));
         })
         .on_secondary_press_local(
-            move |s: &mut State, _e: rune::PointerEvent, _tx: &mut rune::Tx| {
-                s.pals_ui.intent = Some(Intent::OpenSettings(settings_id.clone()));
+            move |s: &mut State, e: rune::PointerEvent, tx: &mut rune::Tx| {
+                s.pals_ui
+                    .open_card_menu(menu_id.clone(), slot_x + e.x, slot_y + e.y);
+                tx.focus("pal-menu", true);
+            },
+        )
+        .on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+                // v1 `onMenuKey` + Enter/Space opens.
+                if (ev.key == Key::Function(10) && ev.mods.shift) || ev.key == Key::ContextMenu {
+                    s.pals_ui
+                        .open_card_menu(key_id.clone(), slot_x, slot_y + 68.0);
+                    tx.focus("pal-menu", true);
+                    return true;
+                }
+                if ev.key == Key::Enter || ev.key == Key::Text(" ".into()) {
+                    s.pals_ui.selected_pal = Some(key_id.clone());
+                    s.pals_ui.selected_group = None;
+                    s.pals_ui.intent = Some(Intent::OpenPal(key_id.clone()));
+                    return true;
+                }
+                false
             },
         )
         .child(avatar(pal, 28.0, Some(pal.mark), t))
@@ -2784,7 +3237,174 @@ fn card(pal: &Pal, selected_pal: Option<&str>, t: Tokens) -> El {
             )
             .truncate()
             .min_w(0.0),
-        )
+        );
+    if show_overflow {
+        let overflow_id = pal.id.clone();
+        card = card.child(
+            el().key(format!("pal-card-more-{}", pal.id))
+                .role("button")
+                .label(format!("{name} actions"))
+                .size(18.0, 18.0)
+                .radius(6.0)
+                .center()
+                .fill(if t.dark {
+                    Color::BLACK.alpha(0.72)
+                } else {
+                    Color::WHITE.alpha(0.85)
+                })
+                .hover(if t.dark { t.wash(0.16) } else { t.wash(0.06) })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.pals_ui
+                        .open_card_menu(overflow_id.clone(), slot_x, slot_y + 68.0);
+                    tx.focus("pal-menu", true);
+                })
+                .child(icon(&DOTS, 11.0).color(t.dim(0.72)))
+                .absolute(33.5, 3.0),
+        );
+    }
+    card
+}
+
+/// The card menu panel (v1 `PalMenu`, 200 wide) over
+/// a full-window scrim: outside press or Escape
+/// closes, arrows move the active row, Enter picks.
+fn card_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
+    let menu = ui.card_menu.as_ref()?;
+    let pal = ui.pals.iter().find(|pal| pal.id == menu.pal_id)?;
+    let items = ui.menu_items(pal);
+    let mut panel = col()
+        .key("pal-menu")
+        .role("menu")
+        .label(format!("{} actions", pal.display_name()))
+        .focusable(true)
+        .w(200.0)
+        .padding(4.0)
+        .radius(10.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.08))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+            let Some(menu) = &s.pals_ui.card_menu else {
+                return false;
+            };
+            let pal_id = menu.pal_id.clone();
+            let Some(pal) = s.pals_ui.pals.iter().find(|pal| pal.id == pal_id).cloned() else {
+                s.pals_ui.card_menu = None;
+                return true;
+            };
+            let items = s.pals_ui.menu_items(&pal);
+            let enabled: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| s.pals_ui.menu_enabled(&pal_id, **item))
+                .map(|(at, _)| at)
+                .collect();
+            match ev.key {
+                Key::Escape => {
+                    s.pals_ui.card_menu = None;
+                    true
+                }
+                Key::Down | Key::Up => {
+                    let down = ev.key == Key::Down;
+                    let current = menu
+                        .active
+                        .and_then(|active| enabled.iter().position(|at| *at == active));
+                    let next = match (current, down) {
+                        (None, true) => enabled.first().copied(),
+                        (None, false) => enabled.last().copied(),
+                        (Some(at), true) => enabled.get((at + 1) % enabled.len()).copied(),
+                        (Some(at), false) => enabled
+                            .get((at + enabled.len() - 1) % enabled.len())
+                            .copied(),
+                    };
+                    if let Some(menu) = &mut s.pals_ui.card_menu {
+                        menu.active = next;
+                    }
+                    true
+                }
+                Key::Enter => {
+                    if let Some(item) = menu.active.and_then(|at| items.get(at).copied()) {
+                        s.pals_ui.pick_menu_item(&pal_id, item);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        });
+    for (at, item) in items.iter().enumerate() {
+        if *item == MenuItem::Delete {
+            panel = panel.child(el().h(1.0).mx(4.0).my(4.0).fill(t.wash(0.08)));
+        }
+        let (text, glyph): (String, &'static Icon) = match item {
+            MenuItem::Open => ("Open".into(), &ARROW_R),
+            MenuItem::MoveUp => ("Move up".into(), &ARROW_UP),
+            MenuItem::MoveDown => ("Move down".into(), &ARROW_DOWN),
+            MenuItem::Pin => (
+                if pal.pinned { "Unpin" } else { "Pin" }.into(),
+                if pal.pinned { &PIN_FILLED } else { &PIN },
+            ),
+            MenuItem::Hide => (
+                if pal.hidden { "Show" } else { "Hide" }.into(),
+                if pal.hidden { &EYE } else { &EYE_OFF },
+            ),
+            MenuItem::Duplicate => ("Duplicate".into(), &COPY),
+            MenuItem::Settings => ("Settings".into(), &GEAR),
+            MenuItem::Export => ("Export\u{2026}".into(), &EXPORT),
+            MenuItem::Delete => ("Delete\u{2026}".into(), &TRASH),
+        };
+        let enabled = ui.menu_enabled(&pal.id, *item);
+        let danger = *item == MenuItem::Delete;
+        let ink = if !enabled {
+            t.dim(0.45)
+        } else if danger {
+            t.red
+        } else {
+            t.text
+        };
+        let pal_id = pal.id.clone();
+        let item = *item;
+        let mut row_el = row()
+            .key(item.key())
+            .role("menuitem")
+            .label(text.clone())
+            .min_h(26.0)
+            .items_center()
+            .gap(8.0)
+            .px(8.0)
+            .py(1.0)
+            .radius(8.0)
+            .opacity(if enabled { 1.0 } else { 0.64 })
+            .fill(if menu.active == Some(at) && enabled {
+                t.wash(0.05)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(icon(glyph, 16.0).color(if danger && enabled { t.red } else { t.dim(0.8) }))
+            .child(label(&text, 13.5, 400.0, ink).grow(1.0).truncate());
+        if enabled {
+            row_el = row_el.hover(t.wash(0.05)).on_press(move |s: &mut State| {
+                s.pals_ui.pick_menu_item(&pal_id, item);
+            });
+        }
+        panel = panel.child(row_el);
+    }
+    // Section point -> window point via the recorded
+    // section origin; clamp inside the sidebar column.
+    // The scrim covers the window so any outside
+    // press closes (v1 `onMouseDownOutside`).
+    let (origin_x, origin_y) = ui.section_origin;
+    let x = origin_x + menu.x.clamp(4.0, 256.0 - 200.0 - 4.0);
+    let y = origin_y + menu.y.max(0.0);
+    Some(
+        el().key("pal-menu-scrim")
+            .w_full()
+            .h_full()
+            .on_press(|s: &mut State| {
+                s.pals_ui.card_menu = None;
+            })
+            .child(panel.absolute(x, y))
+            .absolute(0.0, 0.0),
+    )
 }
 
 /// Up to three member avatars stacked (v1 `GroupAvatars`,
@@ -3187,7 +3807,7 @@ fn options_menu(ui: &PalsUi, t: Tokens) -> El {
     } else {
         "Show hidden Pals".to_owned()
     };
-    col()
+    let mut panel = col()
         .key("pals-options-menu")
         .w(200.0)
         .padding(4.0)
@@ -3230,8 +3850,50 @@ fn options_menu(ui: &PalsUi, t: Tokens) -> El {
                 s.pals_ui.show_hidden = !s.pals_ui.show_hidden;
                 s.pals_ui.options_open = false;
             },
-        ))
-        .absolute(256.0 - INSET - 200.0, 36.0)
+        ));
+    // v1: hidden Pals listed under a separator, each
+    // with a Show detail that unhides it.
+    let hidden_pals: Vec<&Pal> = ui.pals.iter().filter(|pal| pal.hidden).collect();
+    if !hidden_pals.is_empty() {
+        panel = panel
+            .child(el().h(1.0).mx(4.0).my(4.0).fill(t.wash(0.08)))
+            .child(
+                label("Hidden", 12.0, 500.0, t.dim(0.58))
+                    .key("pals-opt-hidden-label")
+                    .px(8.0)
+                    .py(2.0),
+            );
+        for pal in hidden_pals {
+            let pal_id = pal.id.clone();
+            panel = panel.child(
+                row()
+                    .key(format!("pals-opt-hidden-{}", pal.id))
+                    .role("button")
+                    .label(pal.display_name().to_owned())
+                    .h(28.0)
+                    .items_center()
+                    .gap(8.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .hover(t.wash(0.037))
+                    .on_press(move |s: &mut State| {
+                        s.pals_ui.options_open = false;
+                        s.pals_ui.queue(PalAction::SetFlags {
+                            pal_id: pal_id.clone(),
+                            hidden: Some(false),
+                            pinned: None,
+                        });
+                    })
+                    .child(
+                        label(pal.display_name(), 13.0, 400.0, t.text)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(label("Show", 12.0, 500.0, t.dim(0.58))),
+            );
+        }
+    }
+    panel.absolute(256.0 - INSET - 200.0, 36.0)
 }
 
 /// Painted height of [`section`], for root-anchored
@@ -3398,10 +4060,195 @@ fn member_picker(ui: &PalsUi, t: Tokens) -> El {
     rows
 }
 
+/// Checkbox square (v1 kit `Checkbox` paint, member
+/// picker precedent).
+fn checkbox(checked: On, t: Tokens) -> El {
+    if checked == On::Yes {
+        el().size(16.0, 16.0)
+            .radius(5.0)
+            .fill(t.accent())
+            .center()
+            .child(icon(&CHECK, 11.0).color(Color::WHITE))
+    } else {
+        el().size(16.0, 16.0).radius(5.0).border(1.5, t.dim(0.45))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogKind {
+    Ghost,
+    Primary,
+    Destructive,
+}
+
+fn dialog_button(
+    key: &str,
+    text: &str,
+    kind: DialogKind,
+    busy: On,
+    t: Tokens,
+    act: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    let (fill, ink) = match kind {
+        DialogKind::Primary => (t.text, t.composer),
+        DialogKind::Destructive => (t.red, Color::WHITE),
+        DialogKind::Ghost => (t.wash(if t.dark { 0.075 } else { 0.05 }), t.text),
+    };
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(32.0)
+        .items_center()
+        .px(14.0)
+        .radius(9.0)
+        .fill(fill)
+        .hover(t.wash(0.10))
+        .opacity(if busy == On::Yes { 0.6 } else { 1.0 })
+        .on_press(act)
+        .child(label(text, 13.0, 500.0, ink))
+}
+
+fn dialog_scrim(key: &str, panel: El, t: Tokens) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.6))
+        .child(
+            panel
+                .radius(24.0)
+                .fill(t.popover)
+                .border(1.0, t.border_light())
+                .shadow(
+                    16.0,
+                    50.0,
+                    Color::BLACK.alpha(if t.dark { 0.7 } else { 0.34 }),
+                )
+                .clip_rounded(24.0),
+        )
+        .absolute(0.0, 0.0)
+}
+
+/// Delete confirm (v1 `DeletePalDialog`, 448 wide):
+/// keep-conversations choice, Cancel the safe press.
+fn delete_dialog(form: &DeleteForm, t: Tokens) -> El {
+    let name = if form.name.is_empty() {
+        "this Pal"
+    } else {
+        &form.name
+    };
+    let panel = col()
+        .key("delete-pal")
+        .w(448.0)
+        .child(
+            col()
+                .gap(6.0)
+                .px(16.0)
+                .pt(16.0)
+                .pb(8.0)
+                .child(label(
+                    &format!("Delete \u{201c}{name}\u{201d}?"),
+                    18.0,
+                    600.0,
+                    t.text,
+                ))
+                .child(
+                    label(
+                        if form.built_in {
+                            "Its settings and memory are removed. A fresh built-in Pal returns the next time you use Pals."
+                        } else {
+                            "Its settings and memory are removed. This can\u{2019}t be undone."
+                        },
+                        14.0,
+                        400.0,
+                        t.dim(0.68),
+                    )
+                    .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .key("delete-pal-keep")
+                .role("checkbox")
+                .label("Keep conversations as chats")
+                .items_center()
+                .gap(10.0)
+                .px(16.0)
+                .pt(4.0)
+                .pb(8.0)
+                .on_press(|s: &mut State| {
+                    if let Some(form) = &mut s.pals_ui.deleting
+                        && !form.busy
+                    {
+                        form.keep_threads = !form.keep_threads;
+                    }
+                })
+                .child(checkbox(form.keep_threads.into(), t))
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(label("Keep conversations as chats", 14.0, 400.0, t.text))
+                        .child(label(
+                            "They move to your chats instead of being deleted.",
+                            13.0,
+                            400.0,
+                            t.dim(0.68),
+                        )),
+                ),
+        )
+        .child({
+            let mut footer = row()
+                .items_center()
+                .justify_end()
+                .gap(8.0)
+                .px(16.0)
+                .pt(8.0)
+                .pb(16.0);
+            if let Some(error) = &form.error {
+                footer = footer.child(
+                    label(error, 12.0, 400.0, t.red)
+                        .key("delete-pal-error")
+                        .grow(1.0)
+                        .truncate(),
+                );
+            }
+            footer
+                .child(dialog_button(
+                    "delete-pal-cancel",
+                    "Cancel",
+                    DialogKind::Ghost,
+                    On::No,
+                    t,
+                    |s: &mut State, _tx: &mut rune::Tx| {
+                        if s.pals_ui.deleting.as_ref().is_some_and(|form| !form.busy) {
+                            s.pals_ui.deleting = None;
+                        }
+                    },
+                ))
+                .child(dialog_button(
+                    "delete-pal-confirm",
+                    "Delete Pal",
+                    DialogKind::Destructive,
+                    form.busy.into(),
+                    t,
+                    |s: &mut State, _tx: &mut rune::Tx| s.pals_ui.submit_delete(),
+                ))
+        });
+    dialog_scrim("delete-pal-scrim", panel, t)
+}
+
 /// New group dialog (v1 `CreateGroupDialog`, 520 wide):
 /// name, member picker, who-answers radios, footer
 /// error + Cancel / Create group.
 pub fn overlay(ui: &PalsUi, t: Tokens) -> Option<El> {
+    if let Some(form) = &ui.deleting {
+        return Some(delete_dialog(form, t));
+    }
+    if let Some(menu) = card_menu(ui, t) {
+        return Some(menu);
+    }
     if !ui.creating_group {
         return None;
     }
@@ -3665,7 +4512,19 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
             }),
         );
 
-    let mut out = col().key("pals-section").pt(6.0).pb(2.0).child(header);
+    let mut out = col()
+        .key("pals-section")
+        .pt(6.0)
+        .pb(2.0)
+        .on_layout(|s: &mut State, rect: [f32; 4]| {
+            let origin = (rect[0], rect[1]);
+            if (s.pals_ui.section_origin.0 - origin.0).abs() > 0.5
+                || (s.pals_ui.section_origin.1 - origin.1).abs() > 0.5
+            {
+                s.pals_ui.section_origin = origin;
+            }
+        })
+        .child(header);
 
     if let Some(remote) = remote {
         out = out.child(remote_pals_list(ui, remote, t));
@@ -3678,10 +4537,10 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
             .px(INSET + 4.0)
             .pt(2.0)
             .pb(4.0);
-        for chunk in cards[..shown].chunks(COLS) {
+        for (row_at, chunk) in cards[..shown].chunks(COLS).enumerate() {
             let mut grid_row = row().gap(6.0).w_full();
-            for pal in chunk {
-                grid_row = grid_row.child(card(pal, ui.selected_pal.as_deref(), t));
+            for (col_at, pal) in chunk.iter().enumerate() {
+                grid_row = grid_row.child(card(ui, pal, row_at * COLS + col_at, t));
             }
             for _ in chunk.len()..COLS {
                 grid_row = grid_row.child(el().grow(1.0).min_w(0.0));
@@ -5467,5 +6326,189 @@ mod tests {
         ui.sync_computers(&machines);
         assert!(ui.remotes.is_empty());
         assert_eq!(ui.selected_computer, None);
+    }
+
+    #[test]
+    fn card_menu_items_match_v1_and_pick_queues() {
+        let mut ui = PalsUi::seeded();
+        let scout = ui
+            .pals
+            .iter()
+            .find(|pal| pal.id == "scout")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            ui.menu_items(&scout),
+            [
+                MenuItem::Open,
+                MenuItem::MoveUp,
+                MenuItem::MoveDown,
+                MenuItem::Pin,
+                MenuItem::Hide,
+                MenuItem::Duplicate,
+                MenuItem::Settings,
+                MenuItem::Export,
+                MenuItem::Delete,
+            ]
+        );
+        // Built-in Pals never duplicate (v1).
+        let mut built_in = scout;
+        built_in.built_in = true;
+        assert!(!ui.menu_items(&built_in).contains(&MenuItem::Duplicate));
+        // Move ends disable (v1 reorder actions).
+        assert!(!ui.menu_enabled("riri", MenuItem::MoveUp));
+        assert!(ui.menu_enabled("riri", MenuItem::MoveDown));
+        assert!(!ui.menu_enabled("ivy", MenuItem::MoveDown));
+        // Pin pick queues set_flags with the flipped
+        // value and closes the menu.
+        ui.open_card_menu("scout".into(), 10.0, 20.0);
+        ui.pick_menu_item("scout", MenuItem::Pin);
+        assert!(ui.card_menu.is_none());
+        assert_eq!(
+            ui.outbox,
+            [PalAction::SetFlags {
+                pal_id: "scout".into(),
+                hidden: None,
+                pinned: Some(false),
+            }]
+        );
+        ui.outbox.clear();
+        ui.pick_menu_item("scout", MenuItem::Hide);
+        assert_eq!(
+            ui.outbox,
+            [PalAction::SetFlags {
+                pal_id: "scout".into(),
+                hidden: Some(true),
+                pinned: None,
+            }]
+        );
+        ui.outbox.clear();
+        ui.pick_menu_item("scout", MenuItem::Duplicate);
+        assert_eq!(
+            ui.outbox,
+            [PalAction::Duplicate {
+                pal_id: "scout".into()
+            }]
+        );
+        // Duplicate settle puts the copy and toasts.
+        let action = ui.outbox[0].clone();
+        let effect = ui.apply(&action, Ok(pal_answer("scout-copy", "active")));
+        assert_eq!(effect, Some(Effect::Notice("Made Riri".into())));
+        assert!(ui.pals.iter().any(|pal| pal.id == "scout-copy"));
+    }
+
+    #[test]
+    fn move_step_reorders_and_order_file_round_trips() {
+        let mut ui = PalsUi::seeded();
+        ui.pick_menu_item("scout", MenuItem::MoveUp);
+        let ids: Vec<&str> = ui.ordered().iter().map(|pal| pal.id.as_str()).collect();
+        assert_eq!(ids, ["scout", "riri", "rhea", "milo", "juno", "ivy"]);
+        // Stepping past the end is a no-op (v1 clamp).
+        ui.pick_menu_item("scout", MenuItem::MoveUp);
+        let ids: Vec<&str> = ui.ordered().iter().map(|pal| pal.id.as_str()).collect();
+        assert_eq!(ids[0], "scout");
+        // New Pals append after saved ids (orderPals).
+        ui.order = vec!["ivy".into(), "gone".into()];
+        let ids: Vec<&str> = ui.ordered().iter().map(|pal| pal.id.as_str()).collect();
+        assert_eq!(ids, ["ivy", "riri", "scout", "rhea", "milo", "juno"]);
+        // File shape round-trips; torn reads empty.
+        let dir = std::env::temp_dir().join(format!("pals-order-test-{}", std::process::id()));
+        let path = dir.join("pals-order.json");
+        save_order(&path, &ui.order);
+        assert_eq!(load_order(&path), ui.order);
+        std::fs::write(&path, "not json").unwrap();
+        assert!(load_order(&path).is_empty());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn delete_dialog_asks_confirms_and_refusal_stays() {
+        let mut ui = PalsUi::seeded();
+        ui.intent = Some(Intent::DeletePal("scout".into()));
+        assert_eq!(ui.take_intent(Link::Offline), None);
+        let form = ui.deleting.as_ref().unwrap();
+        assert_eq!(form.name, "Scout");
+        assert!(form.keep_threads);
+        ui.submit_delete();
+        ui.submit_delete();
+        assert_eq!(
+            ui.outbox,
+            [PalAction::Delete {
+                pal_id: "scout".into(),
+                keep_threads: true,
+            }]
+        );
+        // Refusal keeps the dialog with the line.
+        let action = ui.outbox[0].clone();
+        assert_eq!(ui.apply(&action, Err("daemon busy".into())), None);
+        let form = ui.deleting.as_ref().unwrap();
+        assert!(!form.busy);
+        assert_eq!(form.error.as_deref(), Some("daemon busy"));
+        // Success drops the Pal, closes, toasts.
+        ui.submit_delete();
+        let action = ui.outbox[1].clone();
+        let effect = ui.apply(&action, Ok(serde_json::json!({})));
+        assert_eq!(effect, Some(Effect::Notice("Deleted Scout".into())));
+        assert!(ui.deleting.is_none());
+        assert!(!ui.pals.iter().any(|pal| pal.id == "scout"));
+    }
+
+    #[test]
+    fn card_menu_export_opens_the_transfer_dialog() {
+        // Reconciled r39: card-menu Export and the
+        // transfer lane share one ExportPalDialog
+        // (save panel after the answer), not two forms.
+        let mut ui = PalsUi::seeded();
+        ui.intent = Some(Intent::ExportPal("scout".into()));
+        assert_eq!(ui.take_intent(Link::Offline), None);
+        let Some(TransferDialog::Export {
+            pal,
+            machine_id,
+            memory,
+            about_you,
+            busy,
+            error,
+        }) = &mut ui.transfer.dialog
+        else {
+            panic!("card-menu Export opens the transfer dialog");
+        };
+        assert_eq!(pal.id, "scout");
+        assert_eq!(*machine_id, None);
+        assert!(!*memory && !*about_you && !*busy && error.is_none());
+        *memory = true;
+        ui.submit_export();
+        let action = ui.outbox.pop().unwrap();
+        assert_eq!(
+            action,
+            PalAction::PackagesExport {
+                pal_id: "scout".into(),
+                include_memory: true,
+                include_user_context: false,
+            }
+        );
+        // Refusal keeps the dialog with the line.
+        assert_eq!(ui.apply(&action, Err("nope".into())), None);
+        assert!(matches!(
+            &ui.transfer.dialog,
+            Some(TransferDialog::Export { busy: false, error: Some(words), .. }) if words == "nope"
+        ));
+        // Answer waits for the save panel in poll,
+        // gap line riding the toast (v1).
+        ui.submit_export();
+        let action = ui.outbox.pop().unwrap();
+        let answer = serde_json::json!({
+            "file_name": "Scout.kokopal",
+            "package": "{\"pal\":true}",
+            "summary": {
+                "package_id": "pkg-1", "name": "Scout",
+                "package_version": "1", "content_bytes": 12
+            },
+            "gaps": [{ "kind": "skill", "item": "deploy", "reason": "Missing." }]
+        });
+        assert_eq!(ui.apply(&action, Ok(answer)), None);
+        let save = ui.transfer.pending_save.take().unwrap();
+        assert_eq!(save.file_name, "Scout.kokopal");
+        assert_eq!(save.pal_name, "Scout");
+        assert_eq!(save.gap_line.as_deref(), Some("Left out deploy. Missing."));
     }
 }
