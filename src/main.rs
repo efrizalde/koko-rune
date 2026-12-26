@@ -12629,7 +12629,7 @@ fn usage_chart(s: &State, t: Tokens, summary: &features::UsageSummary) -> El {
         .filter(|p| provider.is_empty() || p.key == provider)
         .collect();
     #[expect(clippy::cast_precision_loss, reason = "layout height")]
-    let frame: f32 = (if visible.len() == 2 { 300.0 } else { 278.0 })
+    let frame: f32 = (if visible.len() == 2 { 300.0_f32 } else { 278.0_f32 })
         .max(66.0 + 58.0 * visible.len() as f32)
         + if total.unmeasured_turns > 0 {
             18.0
