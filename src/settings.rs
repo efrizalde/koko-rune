@@ -15065,7 +15065,9 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     // plain centred stack paints them; the well and
     // option pitches below give the pixel back so
     // every later row stays on its ref row.
-    let mut body = col().px(16.0).pt(15.0).pb(13.0);
+    // px17: ref content x439-1140 inside the 422-1157
+    // card (border counts toward the 16 inset in v1).
+    let mut body = col().px(17.0).pt(15.0).pb(13.0);
     // Header: glyph tile, title, queue badge, folder chip.
     let mut header = row()
         .mt(-1.0)
