@@ -25,6 +25,9 @@ rune-notify = { git = "https://github.com/efrizalde/rune", rev = "447f8e0a8416d3
 rune-unicode = { git = "https://github.com/efrizalde/rune", rev = "447f8e0a8416d3bc7b411694e6cb11c3688824eb" }
 serde_json = "1"
 qrcodegen = "1.8"
+# PNG avatar square-crop zlib (v1 squarePng node:zlib);
+# already in the tree through rune, named directly.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 # Same TLS stack tungstenite already carries for wss://, named
 # directly for the one HTTP surface (POST /assets upload) so a

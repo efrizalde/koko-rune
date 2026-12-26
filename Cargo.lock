@@ -319,6 +319,7 @@ dependencies = [
 name = "koko-rune"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "qrcodegen",
  "rune",
  "rune-notify",
