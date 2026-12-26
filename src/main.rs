@@ -63,6 +63,7 @@ mod onboarding_style;
 mod orbital;
 mod pals_create;
 mod pals_detail;
+mod pals_group_chat;
 mod pals_memory;
 mod pals_receipts;
 mod pals_settings;
@@ -1328,7 +1329,7 @@ fn selected_thread_id(s: &State) -> String {
 /// The Pal whose conversation is open (v1
 /// `usePalForThread`): canonical or side thread.
 fn current_pal(s: &State) -> Option<&pals_ui::Pal> {
-    if s.new_chat {
+    if s.new_chat || s.pals_ui.open_group.is_some() {
         return None;
     }
     s.pals_ui.pal_for_thread(&current_thread_id(s))
@@ -1984,6 +1985,7 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect, tx: Option<&mut Tx>) {
             s.settings.open = false;
             s.settings.schedules_open = false;
             s.new_chat = false;
+            s.pals_ui.close_group();
             s.pals_ui.selected_pal = None;
             s.pals_ui.actions_open = false;
             if thread_id != s.open_thread {
@@ -2034,6 +2036,7 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect, tx: Option<&mut Tx>) {
             s.settings.open = false;
             s.settings.schedules_open = false;
             s.new_chat = false;
+            s.pals_ui.close_group();
             s.pals_ui.actions_open = false;
             if thread_id != s.open_thread {
                 s.open_thread = thread_id.clone();
@@ -3750,6 +3753,7 @@ impl State {
         }
         if idx == self.selected
             && current_pal(self).is_none()
+            && self.pals_ui.open_group.is_none()
             && !self.new_chat
             && self.rest.page == rest::Page::Home
             && !self.settings.open
@@ -3803,6 +3807,7 @@ impl State {
         self.settings.open = false;
         self.settings.schedules_open = false;
         self.new_chat = false;
+        self.pals_ui.close_group();
         // Split: picking the inactive pane's thread focuses
         // that pane (cached transcript swaps in); picking any
         // other thread loads it into the active pane.
@@ -4796,24 +4801,53 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .key("titlebar-divider")
         .size(1.0, 20.0)
         .fill(t.dim(0.10));
-    let title = match current_pal(s) {
-        // A Pal conversation shows the Pal, not the
-        // thread title (v1 TitleBar + PalHeader).
-        Some(pal) => pals_ui::chat_header(pal, pal_mark_live(s, pal), t),
-        None => row()
-            .key("titlebar-title")
-            .items_center()
-            .gap(6.0)
-            .pl(25.0)
-            .child(icon(&MARK, 16.0).color(CLAUDE))
-            // Weight 500 measured worse (+79/+98 bad px in
-            // the title band vs 04b022b); 400 stays.
-            .child(label(selected_title(s), 14.0, 400.0, t.text)),
+    let title = if s.pals_ui.open_group_record().is_some() {
+        // v1 group title bar: no thread title (the
+        // floating chip carries the name).
+        row().key("titlebar-title").items_center().pl(25.0)
+    } else {
+        match current_pal(s) {
+            // A Pal conversation shows the Pal, not the
+            // thread title (v1 TitleBar + PalHeader).
+            Some(pal) => pals_ui::chat_header(pal, pal_mark_live(s, pal), t),
+            None => row()
+                .key("titlebar-title")
+                .items_center()
+                .gap(6.0)
+                .pl(25.0)
+                .child(icon(&MARK, 16.0).color(CLAUDE))
+                // Weight 500 measured worse (+79/+98 bad px in
+                // the title band vs 04b022b); 400 stays.
+                .child(label(selected_title(s), 14.0, 400.0, t.text)),
+        }
     };
     // Pal chat title actions replace Hand off / the
     // coding-thread menu (v1 PalTitleActions): actions
     // menu + Pal details dock toggle.
-    let right = if current_pal(s).is_some() {
+    let right = if s.pals_ui.open_group_record().is_some() {
+        // v1 `GroupTitleActions`: actions menu + group
+        // details dock toggle.
+        row()
+            .key("titlebar-right")
+            .items_center()
+            .gap(8.0)
+            .pr(20.0)
+            .child(
+                chrome_button("group-actions-button", &DOTS, t, t.chrome())
+                    .role("button")
+                    .label("Group actions")
+                    .on_press(|s: &mut State| {
+                        s.pals_ui.group_actions_open = !s.pals_ui.group_actions_open;
+                    }),
+            )
+            .child(
+                chrome_button("tb-dock", &PANEL_R, t, t.chrome())
+                    .role("button")
+                    .label("Toggle Group details")
+                    .on_press(|s: &mut State| s.dock.toggle()),
+            )
+            .child(chrome_button("tb-window", &WINDOW, t, t.chrome()))
+    } else if current_pal(s).is_some() {
         row()
             .key("titlebar-right")
             .items_center()
@@ -5822,6 +5856,7 @@ fn action_row(key: &str, glyph: &'static Icon, name: &str, s: &State, t: Tokens,
         row_ = row_.on_press(|s: &mut State| {
             s.record_nav();
             s.new_chat = true;
+            s.pals_ui.close_group();
             s.transcript.clear();
             s.picker_open = false;
             s.perm_open = false;
@@ -6039,6 +6074,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
             |s: &mut State| {
                 s.record_nav();
                 s.new_chat = true;
+                s.pals_ui.close_group();
                 s.transcript.clear();
             },
         ));
@@ -8293,6 +8329,19 @@ fn content(s: &State, t: Tokens) -> El {
             .child(settings::requests_view(s, t))
             .child(composer(s, t));
         return body;
+    }
+    if s.pals_ui.open_group_record().is_some() {
+        // Group chat stage (v1 `GroupChatPage`) replaces
+        // the thread canvas while a group is open.
+        return col()
+            .key("content")
+            .grow(1.0)
+            .h_full()
+            .min_h(0.0)
+            .fill(t.content)
+            .corners([0.0, 12.0, 12.0, 0.0])
+            .border_sides(content_border(s), t.card_edge)
+            .child(pals_group_chat::stage(s, t));
     }
     if !s.transcript.is_empty() {
         let mut body = col()
@@ -14583,6 +14632,26 @@ fn main() {
                 s.pals_ui = pals_ui::PalsUi::seeded();
                 s.pals_ui.creating_group = true;
                 s.pals_ui.create_group.picked = vec!["riri".to_owned(), "rhea".to_owned()];
+            }),
+            ("pals-group-chat", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_group_chat();
+            }),
+            ("pals-group-chat-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_group_chat();
+            }),
+            ("pals-group-empty", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_group_chat();
+                s.pals_ui.timeline.clear();
+                if let Some(group) = s.pals_ui.groups.first_mut() {
+                    group.talking = false;
+                    group.speaking.clear();
+                }
             }),
             ("pals-remote", |s: &mut State| {
                 s.mode = Mode::Light;

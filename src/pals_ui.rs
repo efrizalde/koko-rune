@@ -73,8 +73,9 @@ use crate::dock::Link;
 use crate::pals_create::CreateForm;
 use crate::pals_rpc::{
     CreateGroup, PAL_GROUP_MAX_MEMBERS, PAL_GROUP_MIN_MEMBERS, PAL_GROUP_NAME_MAX_CHARS, PalAction,
-    PalAttentionReason, PalAvatar, PalGroup, PalGroupMemberStatus, PalGroupMessage,
-    PalGroupReplyMode, PalGroupsChanged, PalLifecycleAction, PalOutcome, PalPreset, PalStatus,
+    PalAttentionReason, PalAvatar, PalGroup, PalGroupAuthor, PalGroupMemberStatus, PalGroupMessage,
+    PalGroupMessageKind, PalGroupPlan, PalGroupReplyMode, PalGroupsChanged, PalLifecycleAction,
+    PalOutcome, PalPreset, PalStatus,
 };
 use crate::pals_transfer::{
     ComputerChoice, ComputerPals, Dialog as TransferDialog, InspectBusy, MachineFacts, PendingSave,
@@ -363,6 +364,16 @@ pub struct Group {
     pub reply_mode: PalGroupReplyMode,
     /// A round is running (the talking dot).
     pub talking: bool,
+    /// Pals whose turn is running now (status line).
+    pub speaking: Vec<String>,
+    /// Organizer deciding whether to split work.
+    pub planning: Option<String>,
+    /// Keep-talking round number (0 = user-started).
+    pub auto_round: u32,
+    /// The proposed/running/waiting plan, when one is.
+    pub plan: Option<PalGroupPlan>,
+    /// Newest message (continue gate before a page).
+    pub last_message: Option<Box<PalGroupMessage>>,
 }
 
 /// The New group form (v1 `CreateGroupForm` state).
@@ -597,6 +608,18 @@ pub struct PalsUi {
     pub timeline_has_more: bool,
     /// A newest/older page read is in flight.
     pub timeline_loading: bool,
+    /// Group composer draft (v1 `GroupComposer` text).
+    pub group_draft: TextEdit,
+    /// Mentions picked in the composer (id, name).
+    pub group_picked: Vec<(String, String)>,
+    /// `pals.groups.send` in flight.
+    pub group_send_busy: bool,
+    /// Composer error line (send refusal).
+    pub group_error: Option<String>,
+    /// Send idempotency counter (fresh after success).
+    pub group_client_seq: u64,
+    /// Title-bar group actions menu open.
+    pub group_actions_open: bool,
     /// New group dialog open (v1 `GroupsUi.creating`).
     pub creating_group: bool,
     /// New group form; reset on each open.
@@ -1072,7 +1095,12 @@ impl PalsUi {
 
     /// Queue one `pals.groups.messages` page for the
     /// open group (newest when both cursors are absent).
-    fn load_timeline(&mut self, group_id: String, before_seq: Option<u64>, after_seq: Option<u64>) {
+    pub(crate) fn load_timeline(
+        &mut self,
+        group_id: String,
+        before_seq: Option<u64>,
+        after_seq: Option<u64>,
+    ) {
         if after_seq.is_none() {
             self.timeline_loading = true;
         }
@@ -1133,6 +1161,7 @@ impl PalsUi {
         self.create.describe_busy = false;
         self.timeline_loading = false;
         self.create_group.busy = false;
+        self.group_send_busy = false;
         self.desk_in_flight = false;
         // Transfer calls in flight never settle; the
         // dialog unbusies so it can close/retry.
@@ -2206,6 +2235,53 @@ impl PalsUi {
                     Some(Effect::Notice(reason))
                 }
             }
+            (PalAction::GroupsSend(_), Ok(value)) => {
+                self.group_send_busy = false;
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::GroupMessage(message)) => {
+                        // v1 merges the posted message and
+                        // clears text/picks; a fresh client
+                        // id for the next send.
+                        if self.open_group.as_deref() == Some(message.group_id.as_str()) {
+                            merge_messages(&mut self.timeline, vec![*message]);
+                        }
+                        self.group_draft = TextEdit::default();
+                        self.group_picked.clear();
+                        self.group_error = None;
+                        self.group_client_seq += 1;
+                        None
+                    }
+                    _ => {
+                        self.group_error = Some("The daemon did not post the message.".to_owned());
+                        None
+                    }
+                }
+            }
+            (PalAction::GroupsSend(_), Err(reason)) => {
+                // Draft + picks kept for another press.
+                self.group_send_busy = false;
+                self.group_error = Some(reason);
+                None
+            }
+            (
+                PalAction::GroupsContinue { .. }
+                | PalAction::GroupsStop { .. }
+                | PalAction::GroupsPlanAct { .. },
+                Ok(value),
+            ) => match action.parse_outcome(&value) {
+                // v1 `putGroup` on the answered group.
+                Ok(PalOutcome::Group(group)) => {
+                    self.put_group(&group);
+                    None
+                }
+                _ => None,
+            },
+            (
+                PalAction::GroupsContinue { .. }
+                | PalAction::GroupsStop { .. }
+                | PalAction::GroupsPlanAct { .. },
+                Err(reason),
+            ) => Some(Effect::Notice(reason)),
             (PalAction::Open { .. }, Ok(value)) => {
                 self.opening = None;
                 match action.parse_outcome(&value) {
@@ -2636,6 +2712,11 @@ impl PalsUi {
                     .collect(),
                 reply_mode: PalGroupReplyMode::All,
                 talking: true,
+                speaking: vec!["rhea".to_owned()],
+                planning: None,
+                auto_round: 0,
+                plan: None,
+                last_message: None,
             }],
             selected_pal: Some("riri".to_owned()),
             details: vec![seeded_pal()],
@@ -2653,6 +2734,68 @@ impl PalsUi {
             riri.built_in = true;
             riri.description = "Your first Pal.".into();
             riri.model_label = "claude-sonnet".into();
+        }
+        ui
+    }
+
+    /// Seeded group chat scene: Release crew open
+    /// mid-round, user + Pal + notice + round-end in
+    /// the timeline, Rhea writing.
+    pub fn seeded_group_chat() -> Self {
+        let mut ui = Self::seeded();
+        ui.selected_pal = None;
+        ui.selected_group = Some("group-release".into());
+        ui.open_group = Some("group-release".into());
+        let msg = |seq: u64, author: PalGroupAuthor, text: &str, kind: PalGroupMessageKind| {
+            PalGroupMessage {
+                id: format!("seed-msg-{seq}"),
+                group_id: "group-release".into(),
+                seq,
+                author,
+                text: text.into(),
+                mentions: Vec::new(),
+                mention_all: false,
+                kind,
+                notice: None,
+                created_at: "2026-12-26T09:00:00Z".into(),
+                attachments: Vec::new(),
+                plan_id: None,
+                files: Vec::new(),
+            }
+        };
+        ui.timeline = vec![
+            msg(
+                1,
+                PalGroupAuthor::User,
+                "@everyone release notes are ready for a last look",
+                PalGroupMessageKind::Message,
+            ),
+            msg(
+                2,
+                PalGroupAuthor::Pal {
+                    pal_id: "riri".into(),
+                },
+                "Read them through. The upgrade note needs the new pin spelled out, everything else is clear.",
+                PalGroupMessageKind::Message,
+            ),
+            msg(
+                3,
+                PalGroupAuthor::Pal {
+                    pal_id: "milo".into(),
+                },
+                "",
+                PalGroupMessageKind::Notice,
+            ),
+            msg(4, PalGroupAuthor::System, "", PalGroupMessageKind::RoundEnd),
+            msg(
+                5,
+                PalGroupAuthor::User,
+                "@Rhea can you check the installer line?",
+                PalGroupMessageKind::Message,
+            ),
+        ];
+        if let Some(notice) = ui.timeline.get_mut(2) {
+            notice.notice = Some(crate::pals_rpc::PalGroupNotice::MemberUnavailable);
         }
         ui
     }
@@ -2935,12 +3078,20 @@ fn fold_group(group: &PalGroup) -> Group {
             .collect(),
         reply_mode: group.reply_mode.clone(),
         talking: group.round.is_some(),
+        speaking: group
+            .round
+            .as_ref()
+            .map_or_else(Vec::new, |round| round.speaking.clone()),
+        planning: group.planning.clone(),
+        auto_round: group.round.as_ref().map_or(0, |round| round.auto_round),
+        plan: group.plan.clone(),
+        last_message: group.last_message.clone(),
     }
 }
 
 /// v1 `mergeMessages`: merge a page by `seq`, oldest
 /// first; a re-read message replaces the held copy.
-fn merge_messages(held: &mut Vec<PalGroupMessage>, page: Vec<PalGroupMessage>) {
+pub(crate) fn merge_messages(held: &mut Vec<PalGroupMessage>, page: Vec<PalGroupMessage>) {
     for message in page {
         if let Some(at) = held.iter().position(|m| m.seq == message.seq) {
             held[at] = message;
@@ -3407,16 +3558,20 @@ fn card_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
     )
 }
 
-/// Up to three member avatars stacked (v1 `GroupAvatars`,
-/// 18px discs, 1.5 separation ring, 0.62 step).
 fn group_avatars(ui: &PalsUi, group: &Group, t: Tokens) -> El {
+    group_avatars_sized(ui, group, 18.0, t)
+}
+
+/// Up to three member avatars stacked (v1
+/// `GroupAvatars`: discs at `size`, 1.5 separation
+/// ring, 0.62 step; sidebar 18, header 42, hero 56).
+pub fn group_avatars_sized(ui: &PalsUi, group: &Group, size: f32, t: Tokens) -> El {
     let members: Vec<&Pal> = group
         .members
         .iter()
         .filter_map(|member| ui.pals.iter().find(|p| p.id == member.pal_id))
         .take(3)
         .collect();
-    let size = 18.0_f32;
     let outer = size + 3.0;
     let step = (outer * 0.62).round();
     let width = if members.is_empty() {
@@ -5776,6 +5931,91 @@ mod tests {
         assert!(ui.groups.is_empty());
         assert_eq!(ui.open_group, None);
         assert!(ui.timeline.is_empty());
+    }
+
+    #[test]
+    fn group_chat_send_mentions_stop_continue_settle() {
+        let mut ui = PalsUi::seeded_group_chat();
+        // Mention pick replaces the query, send queues
+        // the kept mention only.
+        ui.group_draft = TextEdit::new("hey @rh");
+        ui.pick_mention(Some(("rhea".into(), "Rhea".into())));
+        assert_eq!(ui.group_draft.text, "hey @Rhea ");
+        ui.group_draft = TextEdit::new("hey @Rhea and @Milo");
+        ui.send_group(crate::pals_group_chat::SendKind::Message);
+        ui.send_group(crate::pals_group_chat::SendKind::Message);
+        assert_eq!(ui.outbox.len(), 1);
+        assert_eq!(ui.outbox[0].method(), "pals.groups.send");
+        assert_eq!(
+            ui.outbox[0].params(),
+            serde_json::json!({
+                "group_id": "group-release",
+                "text": "hey @Rhea and @Milo",
+                "mentions": ["rhea"],
+                "mention_all": false,
+                "client_id": "group-group-release-0"
+            })
+        );
+        // Refusal keeps draft + error, busy clears.
+        let action = ui.outbox[0].clone();
+        ui.apply(&action, Err("round is full".into()));
+        assert!(!ui.group_send_busy);
+        assert_eq!(ui.group_error.as_deref(), Some("round is full"));
+        assert_eq!(ui.group_draft.text, "hey @Rhea and @Milo");
+        // Retry posts once (same client id), success
+        // merges the message and clears the composer.
+        ui.outbox.clear();
+        ui.send_group(crate::pals_group_chat::SendKind::Message);
+        assert_eq!(ui.outbox[0].params()["client_id"], "group-group-release-0");
+        let action = ui.outbox[0].clone();
+        ui.apply(&action, Ok(message(6, "hey @Rhea and @Milo")));
+        assert_eq!(ui.timeline.len(), 6);
+        assert!(ui.group_draft.text.is_empty());
+        assert!(ui.group_picked.is_empty());
+        assert_eq!(ui.group_error, None);
+        // @everyone addresses every member, split work
+        // rides the same send.
+        ui.outbox.clear();
+        ui.group_draft = TextEdit::new("@everyone split this");
+        ui.send_group(crate::pals_group_chat::SendKind::SplitWork);
+        let params = ui.outbox[0].params();
+        assert_eq!(
+            params["mentions"],
+            serde_json::json!(["riri", "rhea", "milo"])
+        );
+        assert_eq!(params["mention_all"], true);
+        assert_eq!(params["split_work"], true);
+        assert_eq!(params["client_id"], "group-group-release-1");
+        // Stop/continue queue and fold the answered
+        // group; a refusal notices.
+        ui.outbox.clear();
+        ui.stop_group();
+        assert_eq!(ui.outbox[0].method(), "pals.groups.stop");
+        let action = ui.outbox[0].clone();
+        let mut answer = group_answer("group-release");
+        answer["name"] = serde_json::json!("Release crew");
+        ui.apply(&action, Ok(answer));
+        assert!(!ui.groups[0].talking);
+        ui.outbox.clear();
+        ui.continue_group();
+        assert_eq!(ui.outbox[0].method(), "pals.groups.continue");
+        let action = ui.outbox[0].clone();
+        assert_eq!(
+            ui.apply(&action, Err("nothing to continue".into())),
+            Some(Effect::Notice("nothing to continue".into()))
+        );
+        // Older page reads before the first held seq.
+        ui.timeline_has_more = true;
+        ui.outbox.clear();
+        ui.load_older_group();
+        assert_eq!(
+            ui.outbox[0].params(),
+            serde_json::json!({ "group_id": "group-release", "before_seq": 1 })
+        );
+        // Leaving closes the stage, timeline held.
+        ui.close_group();
+        assert_eq!(ui.open_group, None);
+        assert_eq!(ui.timeline.len(), 6);
     }
 
     #[test]
