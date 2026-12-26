@@ -37,8 +37,8 @@ use crate::dock_rpc::{
 };
 use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
 use crate::rest::{
-    PaletteCall, PaletteOutcome, SecretTarget, Space, Task, TaskCall, TaskRun, TaskStatus,
-    relative_when, split_criteria,
+    PaletteCall, PaletteOutcome, SecretTarget, Space, Task, TaskBatchSettle, TaskCall, TaskRun,
+    TaskStatus, relative_when, split_criteria,
 };
 use crate::search_rpc::{SearchData, SearchFetch, parse_archived, parse_find};
 use tungstenite::client::IntoClientRequest;
@@ -523,6 +523,9 @@ pub enum Event {
         call: Box<TaskCall>,
         /// Daemon task / deleted, or the failure line.
         result: Result<Option<Task>, String>,
+        /// `send_batch` started/skipped payload; `None`
+        /// for every other call.
+        batch: Option<TaskBatchSettle>,
     },
     /// `tasks.items.changed`: upsert and/or delete fold.
     TasksChanged {
@@ -2869,8 +2872,29 @@ impl Client<'_> {
         self.tasks_in_flight = Some(call.clone());
         let answered = self.call_rpc(method, params);
         self.tasks_in_flight = None;
+        let mut batch = None;
         let result = answered?.and_then(|value| {
             if matches!(call, TaskCall::Delete { .. }) {
+                return Ok(None);
+            }
+            if matches!(call, TaskCall::SendBatch { .. }) {
+                // v1 result {started: [{task, thread_id}],
+                // skipped: [{id, reason}]}; none started is
+                // the send failure v1 throws, composer kept.
+                let settle = parse_task_batch(&value, now_secs());
+                if settle.started.is_empty() {
+                    let lines: Vec<String> = settle
+                        .skipped
+                        .iter()
+                        .map(|(id, reason)| format!("{id}: {reason}"))
+                        .collect();
+                    return Err(if lines.is_empty() {
+                        "No tasks started.".to_owned()
+                    } else {
+                        lines.join("\n")
+                    });
+                }
+                batch = Some(settle);
                 return Ok(None);
             }
             // create/update/restore answer the TaskItem;
@@ -2889,6 +2913,7 @@ impl Client<'_> {
         self.post(Event::TaskSettled {
             call: Box::new(call),
             result,
+            batch,
         })
     }
     /// `network.status` on connect (v1 shell fetch): the
@@ -4121,37 +4146,123 @@ fn task_call_rpc(call: &TaskCall) -> (&'static str, Value) {
             note_ids,
             ..
         } => {
-            // v1 `RunComposer.send` common params; unset
-            // model/effort omitted, never null. `message`
-            // (not `prompt`) so the daemon adds the task
-            // mention + saved follow-up, as for v1 desktop.
-            // use_worktree/base_branch omitted: no tray
-            // picker yet, daemon default applies (owed).
-            let mut params = json!({
-                "id": id,
-                "provider": {
-                    "kind": provider_kind,
-                    "instance": provider_instance,
-                },
-                "permission_mode": permission_mode,
-                "project_id": project_id,
-                "message": { "parts": [{ "type": "text", "text": prompt }] },
-                "note_ids": note_ids,
+            let mut params = task_send_common(&TaskSendCommon {
+                provider_kind,
+                provider_instance,
+                model,
+                effort,
+                permission_mode,
+                project_id,
+                prompt,
+                note_ids,
             });
             if let Some(object) = params.as_object_mut() {
-                if let Some(model) = model {
-                    object.insert("model".into(), json!(model));
-                }
-                if let Some(effort) = effort {
-                    object.insert("effort".into(), json!(effort));
-                }
+                object.insert("id".into(), json!(id));
             }
             ("tasks.items.send", params)
+        }
+        TaskCall::SendBatch {
+            ids,
+            combined,
+            provider_kind,
+            provider_instance,
+            model,
+            effort,
+            permission_mode,
+            project_id,
+            prompt,
+            note_ids,
+        } => {
+            let mut params = task_send_common(&TaskSendCommon {
+                provider_kind,
+                provider_instance,
+                model,
+                effort,
+                permission_mode,
+                project_id,
+                prompt,
+                note_ids,
+            });
+            if let Some(object) = params.as_object_mut() {
+                object.insert("ids".into(), json!(ids));
+                object.insert(
+                    "mode".into(),
+                    json!(if *combined { "combined" } else { "separate" }),
+                );
+            }
+            ("tasks.items.send_batch", params)
         }
         TaskCall::Followup { id, text, .. } => {
             ("tasks.items.followup", json!({ "id": id, "text": text }))
         }
     }
+}
+
+/// v1 `RunComposer.send` common params, shared by the
+/// single and batch sends; unset model/effort omitted,
+/// never null. `message` (not `prompt`) so the daemon
+/// adds the task mention + saved follow-up, as for v1
+/// desktop. use_worktree/base_branch omitted: no tray
+/// picker yet, daemon default applies (owed).
+struct TaskSendCommon<'a> {
+    provider_kind: &'a str,
+    provider_instance: &'a str,
+    model: &'a Option<String>,
+    effort: &'a Option<String>,
+    permission_mode: &'a str,
+    project_id: &'a Option<String>,
+    prompt: &'a str,
+    note_ids: &'a [String],
+}
+
+fn task_send_common(common: &TaskSendCommon<'_>) -> Value {
+    let mut params = json!({
+        "provider": {
+            "kind": common.provider_kind,
+            "instance": common.provider_instance,
+        },
+        "permission_mode": common.permission_mode,
+        "project_id": common.project_id,
+        "message": { "parts": [{ "type": "text", "text": common.prompt }] },
+        "note_ids": common.note_ids,
+    });
+    if let Some(object) = params.as_object_mut() {
+        if let Some(model) = common.model {
+            object.insert("model".into(), json!(model));
+        }
+        if let Some(effort) = common.effort {
+            object.insert("effort".into(), json!(effort));
+        }
+    }
+    params
+}
+
+/// `tasks.items.send_batch` result (v1 types): started
+/// rows (unparseable rows dropped, never painted wrong)
+/// and skipped `(id, reason)` pairs.
+fn parse_task_batch(value: &Value, now: i64) -> TaskBatchSettle {
+    let started = value
+        .get("started")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| parse_task(row.get("task").unwrap_or(&Value::Null), now))
+                .collect()
+        })
+        .unwrap_or_default();
+    let skipped = value
+        .get("skipped")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let id = str_field(row, "id").trim().to_owned();
+                    (!id.is_empty()).then(|| (id, str_field(row, "reason").to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    TaskBatchSettle { started, skipped }
 }
 
 /// One `TaskItem` row. A row without an id, or with a
@@ -4462,6 +4573,7 @@ fn session(
             call => Event::TaskSettled {
                 call: Box::new(call),
                 result: Err("connection lost \u{2014} the change may not have applied".to_owned()),
+                batch: None,
             },
         };
         let _ = emit(events, waker, event);
@@ -6733,7 +6845,7 @@ mod tests {
                 .unwrap();
             loop {
                 match next(handle) {
-                    Event::TaskSettled { call, result } => return (*call, result),
+                    Event::TaskSettled { call, result, .. } => return (*call, result),
                     Event::TasksList(result) => return (TaskCall::List, result.map(|_| None)),
                     _ => {}
                 }
@@ -6878,6 +6990,55 @@ mod tests {
         assert_eq!(method, "tasks.items.create");
         assert_eq!(params["scope"], "global");
         assert_eq!(params["project_id"], Value::Null);
+        // Batch send wire: ids + mode ride the single-send
+        // common params (v1 RunComposer batch arm).
+        let (method, params) = task_call_rpc(&TaskCall::SendBatch {
+            ids: vec!["k1".to_owned(), "k2".to_owned()],
+            combined: true,
+            provider_kind: "codex".to_owned(),
+            provider_instance: "default".to_owned(),
+            model: None,
+            effort: Some("high".to_owned()),
+            permission_mode: "supervised".to_owned(),
+            project_id: Some("p1".to_owned()),
+            prompt: "do both".to_owned(),
+            note_ids: vec!["n1".to_owned()],
+        });
+        assert_eq!(method, "tasks.items.send_batch");
+        assert_eq!(
+            params,
+            json!({
+                "ids": ["k1", "k2"],
+                "mode": "combined",
+                "provider": {"kind": "codex", "instance": "default"},
+                "permission_mode": "supervised",
+                "project_id": "p1",
+                "message": {"parts": [{"type": "text", "text": "do both"}]},
+                "note_ids": ["n1"],
+                "effort": "high",
+            }),
+            "model omitted, never null"
+        );
+        // Batch result parse: started rows upsert-ready,
+        // skipped pairs kept, junk rows dropped.
+        let settle = parse_task_batch(
+            &json!({
+                "started": [
+                    {"task": {"id": "k1", "key": "TSK-1", "title": "A",
+                              "status": "running", "priority": 0},
+                     "thread_id": "t1"},
+                    {"task": {"id": "", "status": "running"}, "thread_id": "t2"},
+                ],
+                "skipped": [{"id": "k2", "reason": "already running"}, {"id": ""}],
+            }),
+            0,
+        );
+        assert_eq!(settle.started.len(), 1);
+        assert_eq!(settle.started[0].id, "k1");
+        assert_eq!(
+            settle.skipped,
+            vec![("k2".to_owned(), "already running".to_owned())]
+        );
     }
 
     /// Search fetches against the fake daemon: v1 params

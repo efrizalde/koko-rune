@@ -80,7 +80,12 @@
 //! latest run is live / needs review, v1's default kind)
 //! with the composer's current provider/model/effort/
 //! permission picks, and the settle upserts + notices
-//! "{key} started". Hide hints is v1 `prefs({showHints:
+//! "{key} started". A selection's Send to agent opens the
+//! batch composer over the list (docs/behavB-r40.md):
+//! separate/combined mode, per-task remove, sending
+//! queues `tasks.items.send_batch`; the settle upserts
+//! started rows, keeps skipped selected, notices
+//! "{n} tasks started". Hide hints is v1 `prefs({showHints:
 //! false})`: a device-local preference (`task-prefs.json`
 //! in the app root, v1 `koko.tasks.prefs:local`), never a
 //! daemon call; Display re-enables it. Search is
@@ -496,6 +501,32 @@ pub enum TaskCall {
         pending_before: Option<String>,
         text: String,
     },
+    /// `tasks.items.send_batch` (v1 `RunComposer.send`,
+    /// batch arm): `ids` in selection order, `combined`
+    /// picks v1's `mode` (`combined` one run, else
+    /// `separate` one run per task); the rest is the
+    /// single-send common params.
+    SendBatch {
+        ids: Vec<String>,
+        combined: bool,
+        provider_kind: String,
+        provider_instance: String,
+        model: Option<String>,
+        effort: Option<String>,
+        permission_mode: String,
+        project_id: Option<String>,
+        prompt: String,
+        note_ids: Vec<String>,
+    },
+}
+
+/// A settled `tasks.items.send_batch` (v1 result):
+/// started rows to upsert, skipped `(id, reason)` pairs
+/// that stay selected (v1 `setTasks({selected: skipped})`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskBatchSettle {
+    pub started: Vec<Task>,
+    pub skipped: Vec<(String, String)>,
 }
 
 impl TaskCall {
@@ -511,6 +542,7 @@ impl TaskCall {
             Self::Delete { .. } => "delete the task",
             Self::Restore { .. } => "restore the task",
             Self::Send { .. } => "send the task to an agent",
+            Self::SendBatch { .. } => "send the tasks to an agent",
             Self::Followup { .. } => "send the follow-up",
         }
     }
@@ -1314,6 +1346,14 @@ pub struct Rest {
     /// survives close/reopen for the same task (v1 draft
     /// key), a different task starts fresh.
     pub task_run_open: Option<String>,
+    /// Batch run composer open on these task ids (v1
+    /// `composer: ids`, length > 1 at open; removals may
+    /// leave one and it stays a batch, never a follow-up).
+    /// Empty = closed. Shares the draft/busy below.
+    pub task_run_batch: Vec<String>,
+    /// Batch mode (v1 `batchMode`, default `separate`):
+    /// true = `combined`, one run for all tasks.
+    pub task_run_combined: bool,
     /// Run composer prompt draft.
     pub task_run_draft: TextEdit,
     /// A send/followup is out (composer busy; draft kept
@@ -1485,6 +1525,8 @@ impl Default for Rest {
             task_show_hints: true,
             task_hints_loaded: false,
             task_run_open: None,
+            task_run_batch: Vec::new(),
+            task_run_combined: false,
             task_run_draft: TextEdit::default(),
             task_run_busy: false,
             dialog: None,
@@ -2800,7 +2842,12 @@ impl Rest {
     /// A queued call settled ok. Create clears+closes
     /// quick-add (v1 submit); delete drops the row and
     /// offers Undo; restore upserts via `apply_task` first.
-    pub fn apply_task_settled(&mut self, call: &TaskCall, task: Option<Task>) {
+    pub fn apply_task_settled(
+        &mut self,
+        call: &TaskCall,
+        task: Option<Task>,
+        batch: Option<TaskBatchSettle>,
+    ) {
         match call {
             TaskCall::List => {
                 // Rows arrive via apply_task_list; a bare
@@ -2855,6 +2902,44 @@ impl Rest {
                 self.task_problem = None;
                 self.notice = Some(format!("{key} started"));
             }
+            TaskCall::SendBatch { .. } => {
+                // v1: upsert each started row, toast
+                // "{n} tasks started" with the skipped
+                // reasons as its description, selection
+                // becomes the skipped ids, composer closes.
+                // (Toast Open action owed, as single send.)
+                let settle = batch.unwrap_or(TaskBatchSettle {
+                    started: Vec::new(),
+                    skipped: Vec::new(),
+                });
+                let skipped: Vec<String> = settle
+                    .skipped
+                    .iter()
+                    .map(|(id, reason)| {
+                        let key = self
+                            .tasks
+                            .iter()
+                            .find(|row| &row.id == id)
+                            .map_or(id.as_str(), |row| row.key.as_str());
+                        format!("{key}: {reason}")
+                    })
+                    .collect();
+                let started = settle.started.len();
+                for task in settle.started {
+                    self.apply_task(task);
+                }
+                self.task_selected = settle.skipped.iter().map(|(id, _)| id.clone()).collect();
+                self.task_run_busy = false;
+                self.task_run_batch.clear();
+                self.task_run_combined = false;
+                self.task_run_draft = TextEdit::default();
+                self.task_problem = None;
+                self.notice = Some(if skipped.is_empty() {
+                    format!("{started} tasks started")
+                } else {
+                    format!("{started} tasks started · {}", skipped.join("; "))
+                });
+            }
             TaskCall::Followup {
                 run_number,
                 live,
@@ -2907,7 +2992,7 @@ impl Rest {
                 self.task_creating = false;
                 self.task_problem = Some(format!("Couldn’t {}: {reason}", call.action()));
             }
-            TaskCall::Send { .. } | TaskCall::Followup { .. } => {
+            TaskCall::Send { .. } | TaskCall::SendBatch { .. } | TaskCall::Followup { .. } => {
                 // Composer stays open with its draft (v1 send
                 // failure keeps the typed prompt).
                 self.task_run_busy = false;
@@ -5678,19 +5763,31 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
         .filter(|i| *i < s.rest.tasks.len())
         .or_else(|| s.rest.task_focused.filter(|i| *i < s.rest.tasks.len()));
     if cmd && ev.key == Key::Enter {
-        if s.rest.task_run_open.is_some() || s.rest.task_typing {
+        if s.rest.task_run_open.is_some() || !s.rest.task_run_batch.is_empty() || s.rest.task_typing
+        {
             return false;
         }
+        // A selection opens the batch composer (v1);
+        // otherwise the single composer in its detail.
+        let selected = selected_task_indices(s);
+        if s.rest.task_open.is_none() && selected.len() > 1 {
+            let ids = selected
+                .iter()
+                .map(|i| task_ident(&s.rest.tasks[*i]))
+                .collect();
+            open_task_composer(s, ids);
+            return true;
+        }
         let Some(i) = current else { return false };
-        // v1 floats the batch composer over the list; here
-        // the composer lives in the detail, so ⌘↵ opens it.
         s.rest.task_open = Some(i);
         s.rest.task_focused = Some(i);
         open_task_run(s, i);
         return true;
     }
     if ev.key == Key::Escape {
-        if s.rest.task_run_open.is_some() && s.rest.task_open.is_none() {
+        if !s.rest.task_run_batch.is_empty() {
+            s.rest.task_run_batch.clear();
+        } else if s.rest.task_run_open.is_some() && s.rest.task_open.is_none() {
             s.rest.task_run_open = None;
         } else if s.rest.task_open.is_some() {
             // v1 openTask(null) also puts the composer away.
@@ -5703,7 +5800,11 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
         }
         return true;
     }
-    if s.rest.task_typing || s.rest.task_quick_open || s.rest.task_run_open.is_some() {
+    if s.rest.task_typing
+        || s.rest.task_quick_open
+        || s.rest.task_run_open.is_some()
+        || !s.rest.task_run_batch.is_empty()
+    {
         return false;
     }
     if cmd && ev.is_command('a') && !ev.mods.shift && s.rest.task_open.is_none() {
@@ -9662,38 +9763,7 @@ fn submit_task_run(s: &mut State, i: usize) {
         s.rest.task_outbox.push(call);
         return;
     }
-    // Provider: the composer's pick when usable, else the
-    // first available catalog row (v1 fallback), else v1's
-    // install-an-agent error. An empty catalog (not loaded
-    // yet) sends the seeded-rail pick, as the main composer
-    // send does.
-    let (provider_kind, provider_instance, picked) = if s.catalog.is_empty() {
-        (
-            crate::agent_kind(s, s.agent).to_owned(),
-            s.instance
-                .clone()
-                .unwrap_or_else(|| crate::agent_instance(s, s.agent)),
-            true,
-        )
-    } else if let Some(row) = s.catalog.get(s.agent).filter(|row| row.available) {
-        (
-            row.kind.clone(),
-            s.instance
-                .clone()
-                .or_else(|| row.instances.first().cloned())
-                .unwrap_or_else(|| "default".to_owned()),
-            true,
-        )
-    } else if let Some(row) = s.catalog.iter().find(|row| row.available) {
-        (
-            row.kind.clone(),
-            row.instances
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "default".to_owned()),
-            false,
-        )
-    } else {
+    let Some((provider_kind, provider_instance, picked)) = task_provider_pick(s) else {
         s.rest.task_problem = Some("Install a coding agent, then try again.".to_owned());
         return;
     };
@@ -9722,6 +9792,194 @@ fn submit_task_run(s: &mut State, i: usize) {
         project_id,
         prompt,
         note_ids: task.run_note_ids(),
+    };
+    s.rest.task_run_busy = true;
+    s.rest.task_problem = None;
+    s.rest.task_outbox.push(call);
+}
+
+/// Provider for a task run: the composer's pick when
+/// usable, else the first available catalog row (v1
+/// fallback), else `None` (v1's install-an-agent error).
+/// An empty catalog (not loaded yet) sends the
+/// seeded-rail pick, as the main composer send does.
+/// The flag says the pick was the composer's own, so its
+/// model/effort ride along.
+fn task_provider_pick(s: &State) -> Option<(String, String, bool)> {
+    if s.catalog.is_empty() {
+        Some((
+            crate::agent_kind(s, s.agent).to_owned(),
+            s.instance
+                .clone()
+                .unwrap_or_else(|| crate::agent_instance(s, s.agent)),
+            true,
+        ))
+    } else if let Some(row) = s.catalog.get(s.agent).filter(|row| row.available) {
+        Some((
+            row.kind.clone(),
+            s.instance
+                .clone()
+                .or_else(|| row.instances.first().cloned())
+                .unwrap_or_else(|| "default".to_owned()),
+            true,
+        ))
+    } else {
+        s.catalog.iter().find(|row| row.available).map(|row| {
+            (
+                row.kind.clone(),
+                row.instances
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "default".to_owned()),
+                false,
+            )
+        })
+    }
+}
+
+/// Opens the run composer on `ids` (v1 `setTasks({composer:
+/// ids})` from the selection bar / status menu): one id is
+/// the single composer in its detail, several open the
+/// batch composer over the list. The draft belongs to the
+/// set the composer opened on (v1 draft key), so reopening
+/// the same set keeps it and a different set starts fresh;
+/// batch mode resets to separate on a fresh open (v1
+/// `useState('separate')` per mount).
+fn open_task_composer(s: &mut State, ids: Vec<String>) {
+    if ids.len() == 1 {
+        if let Some(i) = s
+            .rest
+            .tasks
+            .iter()
+            .position(|task| task_ident(task) == ids[0])
+        {
+            s.rest.task_run_batch.clear();
+            s.rest.task_open = Some(i);
+            s.rest.task_focused = Some(i);
+            open_task_run(s, i);
+        }
+        return;
+    }
+    if ids.is_empty() {
+        return;
+    }
+    if s.rest.task_run_batch != ids {
+        s.rest.task_run_draft = TextEdit::default();
+        s.rest.task_run_combined = false;
+    }
+    s.rest.task_run_batch = ids;
+    s.rest.task_run_open = None;
+    s.rest.task_menu = None;
+    s.rest.task_problem = None;
+}
+
+/// A task leaves the batch run (v1 `removeFromRun`): the
+/// selection loses it too, and removing the last one
+/// closes the composer. The draft stays for a reopen of
+/// the same set.
+fn remove_from_task_batch(s: &mut State, id: &str) {
+    s.rest.task_run_batch.retain(|other| other != id);
+    s.rest.task_selected.retain(|other| other != id);
+}
+
+/// Batch tasks still in the list, batch order kept (v1
+/// `picked`).
+fn task_batch_picked(s: &State) -> Vec<Task> {
+    s.rest
+        .task_run_batch
+        .iter()
+        .filter_map(|id| {
+            s.rest
+                .tasks
+                .iter()
+                .find(|task| &task_ident(task) == id)
+                .cloned()
+        })
+        .collect()
+}
+
+/// v1 `incompatible`: combined mode over tasks whose
+/// effective projects (own, else the composer project)
+/// differ. The composer project here is the first
+/// project, as the single send's default (its picker is
+/// owed).
+fn task_batch_incompatible(s: &State, picked: &[Task]) -> bool {
+    if !s.rest.task_run_combined {
+        return false;
+    }
+    let fallback = s
+        .projects
+        .iter()
+        .find(|project| !project.id.is_empty())
+        .map_or("", |project| project.id.as_str());
+    let mut seen: Vec<&str> = Vec::new();
+    for task in picked {
+        let project = if task.project_id.is_empty() {
+            fallback
+        } else {
+            task.project_id.as_str()
+        };
+        if !seen.contains(&project) {
+            seen.push(project);
+        }
+    }
+    seen.len() > 1
+}
+
+/// Batch composer submit (v1 `RunComposer.send`, batch
+/// arm): `tasks.items.send_batch` with the app composer's
+/// picks, the union of linked notes, and v1's guards in
+/// v1's order (provider, project, combined-projects).
+/// Nothing paints as sent before the settle; failure
+/// keeps the draft in the open composer.
+fn submit_task_batch(s: &mut State) {
+    let picked = task_batch_picked(s);
+    let prompt = s.rest.task_run_draft.text.trim().to_owned();
+    if prompt.is_empty() || s.rest.task_run_busy || picked.is_empty() {
+        return;
+    }
+    if s.rest.tasks_seeded || picked.iter().any(|task| task.id.is_empty()) {
+        s.rest.task_problem = Some("Seeded scene tasks can’t be sent to an agent.".to_owned());
+        return;
+    }
+    let Some((provider_kind, provider_instance, picked_provider)) = task_provider_pick(s) else {
+        s.rest.task_problem = Some("Install a coding agent, then try again.".to_owned());
+        return;
+    };
+    let project_id = s
+        .projects
+        .iter()
+        .find(|project| !project.id.is_empty())
+        .map(|project| project.id.clone());
+    if picked.iter().any(|task| task.project_id.is_empty()) && project_id.is_none() {
+        s.rest.task_problem = Some("Choose a project to run these tasks in.".to_owned());
+        return;
+    }
+    if task_batch_incompatible(s, &picked) {
+        s.rest.task_problem = Some(
+            "Combined tasks must belong to the same project. Choose separate runs.".to_owned(),
+        );
+        return;
+    }
+    let mut note_ids: Vec<String> = Vec::new();
+    for task in &picked {
+        for id in task.run_note_ids() {
+            if !note_ids.contains(&id) {
+                note_ids.push(id);
+            }
+        }
+    }
+    let call = TaskCall::SendBatch {
+        ids: picked.iter().map(|task| task.id.clone()).collect(),
+        combined: s.rest.task_run_combined,
+        provider_kind,
+        provider_instance,
+        model: picked_provider.then(|| s.model_id.clone()).flatten(),
+        effort: picked_provider.then(|| s.effort.clone()).flatten(),
+        permission_mode: crate::PERMISSION_WIRE[s.permission.min(3)].to_owned(),
+        project_id,
+        prompt,
+        note_ids,
     };
     s.rest.task_run_busy = true;
     s.rest.task_problem = None;
@@ -9906,13 +10164,13 @@ pub fn tasks_header_controls(s: &State, t: Tokens) -> El {
 }
 
 /// Selection bar (v1 `SelectionBar.tsx`): raised 44 pill
-/// centred over the page foot, "{n} selected" + Status /
-/// Priority menus + Delete + Clear. v1's primary Send to
-/// agent opens the batch composer (`send_batch`), still
-/// owed, so no send button paints here.
+/// centred over the page foot, "{n} selected" + primary
+/// Send to agent (opens the batch composer) + Status /
+/// Priority menus + Delete + Clear. The bar gives way to
+/// the open batch composer (v1 `footVisible`).
 fn task_selection_bar(s: &State, t: Tokens) -> El {
     let selected = selected_task_indices(s);
-    if selected.is_empty() || s.rest.task_open.is_some() {
+    if selected.is_empty() || s.rest.task_open.is_some() || !s.rest.task_run_batch.is_empty() {
         return el().size(0.0, 0.0);
     }
     let n = selected.len();
@@ -9936,6 +10194,18 @@ fn task_selection_bar(s: &State, t: Tokens) -> El {
                         .pl(10.0)
                         .pr(12.0),
                 )
+                .child(primary(
+                    "task-batch-open",
+                    "Send to agent",
+                    t,
+                    |s: &mut State| {
+                        let ids = selected_task_indices(s)
+                            .iter()
+                            .map(|i| task_ident(&s.rest.tasks[*i]))
+                            .collect();
+                        open_task_composer(s, ids);
+                    },
+                ))
                 .child(button("task-batch-status", "Status", t, |s: &mut State| {
                     s.rest.task_menu = Some(TaskMenu::Status);
                 }))
@@ -10024,6 +10294,21 @@ fn task_menu_view(s: &State, t: Tokens) -> Option<El> {
                     }),
                 ));
             }
+            // v1 status menu tail: separator + Send to
+            // agent… opening the composer on the targets.
+            panel = panel.child(el().h(1.0).fill(t.wash(0.10))).child(item(
+                "task-status-send".to_owned(),
+                "Send to agent…",
+                false,
+                Box::new(|s: &mut State| {
+                    let ids = task_targets(s)
+                        .iter()
+                        .map(|i| task_ident(&s.rest.tasks[*i]))
+                        .collect();
+                    s.rest.task_menu = None;
+                    open_task_composer(s, ids);
+                }),
+            ));
         }
         TaskMenu::Priority => {
             for (priority, name) in PRIORITY_LABELS.iter().enumerate() {
@@ -10043,7 +10328,7 @@ fn task_menu_view(s: &State, t: Tokens) -> Option<El> {
         }
     }
     let rows = match menu {
-        TaskMenu::Status => 4.0,
+        TaskMenu::Status => 5.0,
         TaskMenu::Priority => 5.0,
     };
     let (x, y) = if s.rest.task_open.is_some() {
@@ -10286,8 +10571,11 @@ fn tasks_content(s: &State, t: Tokens) -> El {
             .child(kbd(keys, t))
             .child(label(text, 12.0, 400.0, t.dim(0.5)))
     };
+    if !s.rest.task_run_batch.is_empty() {
+        body = body.child(task_batch_composer(s, t));
+    }
     body = body.child(task_selection_bar(s, t));
-    if !s.rest.task_show_hints {
+    if !s.rest.task_show_hints || !s.rest.task_run_batch.is_empty() {
         // v1 `footVisible`: hints off paints no hints bar;
         // the selection bar above still shows.
         return body;
@@ -10646,6 +10934,148 @@ fn task_run_composer(s: &State, i: usize, t: Tokens) -> El {
                 t,
                 move |s: &mut State| submit_task_run(s, i),
             )),
+    )
+}
+
+/// Batch run composer (v1 `RunComposer` batch arm +
+/// `BatchChips`): tray line with the tasks count and the
+/// mode chip (Separate runs / One run; press cycles, the
+/// repo-wide select substitute — v1's chip menus are
+/// owed), one row per task with its remove control
+/// (v1's TasksChip menu, inline here), incompatible /
+/// linked-notes lines, prompt field, Send. Provider /
+/// model / permission tray pickers owed as single send.
+fn task_batch_composer(s: &State, t: Tokens) -> El {
+    let picked = task_batch_picked(s);
+    let n = picked.len();
+    let mut panel = col()
+        .key("task-batch-composer")
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(t.card)
+        .border(0.5, t.wash(0.10))
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(label(
+                    &format!("{n} {}", if n == 1 { "task" } else { "tasks" }),
+                    12.5,
+                    600.0,
+                    t.text,
+                ))
+                .child(button(
+                    "task-batch-mode",
+                    if s.rest.task_run_combined {
+                        "One run"
+                    } else {
+                        "Separate runs"
+                    },
+                    t,
+                    |s: &mut State| {
+                        s.rest.task_run_combined = !s.rest.task_run_combined;
+                    },
+                ))
+                .child(el().grow(1.0))
+                .child(ghost("task-batch-close", "Hide", t, |s: &mut State| {
+                    s.rest.task_run_batch.clear();
+                })),
+        );
+    for task in &picked {
+        let id = task_ident(task);
+        panel = panel.child(
+            row()
+                .key(format!("task-batch-task-{id}"))
+                .items_center()
+                .gap(8.0)
+                .child(
+                    label(&task.key, 12.0, 400.0, t.dim(0.55))
+                        .w(52.0)
+                        .truncate(),
+                )
+                .child(
+                    label(
+                        if task.title.is_empty() {
+                            "Untitled task"
+                        } else {
+                            &task.title
+                        },
+                        13.0,
+                        400.0,
+                        t.text,
+                    )
+                    .grow(1.0)
+                    .truncate(),
+                )
+                .child(ghost(
+                    &format!("task-batch-remove-{id}"),
+                    "Remove",
+                    t,
+                    move |s: &mut State| remove_from_task_batch(s, &id),
+                )),
+        );
+    }
+    if task_batch_incompatible(s, &picked) {
+        panel = panel.child(label(
+            "Choose separate runs for tasks in different projects.",
+            12.0,
+            400.0,
+            t.red,
+        ));
+    }
+    let mut notes: Vec<String> = Vec::new();
+    for task in &picked {
+        for id in task.run_note_ids() {
+            if !notes.contains(&id) {
+                notes.push(id);
+            }
+        }
+    }
+    if !notes.is_empty() {
+        panel = panel.child(label(
+            &format!(
+                "{} linked {} included",
+                notes.len(),
+                if notes.len() == 1 { "note" } else { "notes" }
+            ),
+            12.0,
+            400.0,
+            t.dim(0.55),
+        ));
+    }
+    col().px(12.0).pb(12.0).child(
+        panel.child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text_input(&s.rest.task_run_draft, font(13.5, 400.0))
+                        .key("task-batch-input")
+                        .label("Task prompt")
+                        .color(t.text)
+                        .placeholder(
+                            "Tell an agent what to do with these tasks…".to_owned(),
+                            t.dim(0.4),
+                        )
+                        .on_edit(|s: &mut State| &mut s.rest.task_run_draft)
+                        .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                            s.rest.task_typing = focused;
+                        })
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(primary(
+                    "task-batch-send",
+                    if s.rest.task_run_busy {
+                        "Sending…"
+                    } else {
+                        "Send"
+                    },
+                    t,
+                    submit_task_batch,
+                )),
+        ),
     )
 }
 
@@ -12279,6 +12709,7 @@ mod tests {
                 project_id: None,
             },
             Some(live_task("k1", 1, "2026-12-09T10:00:00Z")),
+            None,
         );
         assert_eq!(rest.tasks.len(), 1);
         assert!(!rest.task_quick_open && rest.task_problem.is_none());
@@ -12288,6 +12719,7 @@ mod tests {
                 id: "k1".to_owned(),
             },
             None,
+            None,
         );
         assert!(rest.tasks.is_empty());
         assert_eq!(rest.task_deleted, vec!["k1".to_owned()]);
@@ -12296,6 +12728,7 @@ mod tests {
                 id: "k1".to_owned(),
             },
             Some(live_task("k1", 2, "2026-12-09T11:00:00Z")),
+            None,
         );
         assert_eq!(rest.tasks.len(), 1);
         assert!(rest.task_deleted.is_empty());
@@ -12340,6 +12773,7 @@ mod tests {
                 note_ids: vec!["n1".to_owned()],
             },
             Some(started),
+            None,
         );
         assert_eq!(rest.notice.as_deref(), Some("TSK-1 started"));
         assert!(rest.task_run_open.is_none() && !rest.task_run_busy);
@@ -12358,12 +12792,13 @@ mod tests {
         rest.apply_task_settled(
             &followup(None),
             Some(live_task("k1", 3, "2026-12-09T12:00:00Z")),
+            None,
         );
         assert_eq!(rest.notice.as_deref(), Some("Queued for Run 1"));
         // Saved for the next run: pending grew past the call's.
         let mut saved = live_task("k1", 4, "2026-12-09T13:00:00Z");
         saved.pending_followup = Some("also this".to_owned());
-        rest.apply_task_settled(&followup(None), Some(saved));
+        rest.apply_task_settled(&followup(None), Some(saved), None);
         assert_eq!(rest.notice.as_deref(), Some("Saved for the next run"));
         // Send failure keeps composer + draft, names the action.
         rest.task_run_open = Some("k1".to_owned());
@@ -13041,12 +13476,133 @@ mod tests {
         // Both delete settles land under one Undo list.
         for id in ["k1", "k2"] {
             live.rest
-                .apply_task_settled(&TaskCall::Delete { id: id.to_owned() }, None);
+                .apply_task_settled(&TaskCall::Delete { id: id.to_owned() }, None, None);
         }
         assert!(live.rest.tasks.is_empty());
         assert_eq!(
             live.rest.task_deleted,
             vec!["k1".to_owned(), "k2".to_owned()]
+        );
+    }
+
+    #[test]
+    fn task_batch_composer_opens_submits_and_settles() {
+        let mut s = State::default();
+        s.rest.page = Page::Tasks;
+        let mut k1 = live_task("k1", 1, "2026-12-09T10:00:00Z");
+        k1.key = "TSK-1".to_owned();
+        k1.project_id = "p1".to_owned();
+        k1.note_ids = vec!["n1".to_owned()];
+        let mut k2 = live_task("k2", 1, "2026-12-09T10:00:00Z");
+        k2.key = "TSK-2".to_owned();
+        k2.project_id = "p2".to_owned();
+        k2.note_ids = vec!["n1".to_owned(), "n2".to_owned()];
+        s.rest.apply_task_list(vec![k1, k2]);
+        s.rest.task_selected = vec!["k1".to_owned(), "k2".to_owned()];
+        // Open on the selection: batch composer, separate
+        // mode, fresh draft. Reopen of the same set keeps
+        // the draft (v1 draft key).
+        open_task_composer(&mut s, vec!["k1".to_owned(), "k2".to_owned()]);
+        assert_eq!(s.rest.task_run_batch, ["k1", "k2"]);
+        assert!(!s.rest.task_run_combined);
+        s.rest.task_run_draft = TextEdit::new("do both");
+        open_task_composer(&mut s, vec!["k1".to_owned(), "k2".to_owned()]);
+        assert_eq!(s.rest.task_run_draft.text, "do both");
+        // Combined across projects refuses in v1's words,
+        // nothing queued, composer + draft kept.
+        s.rest.task_run_combined = true;
+        submit_task_batch(&mut s);
+        assert!(s.rest.task_outbox.is_empty());
+        assert!(
+            s.rest
+                .task_problem
+                .as_deref()
+                .unwrap()
+                .contains("same project")
+        );
+        assert_eq!(s.rest.task_run_draft.text, "do both");
+        // Separate submits one send_batch: ids in order,
+        // notes unioned deduped.
+        s.rest.task_run_combined = false;
+        submit_task_batch(&mut s);
+        assert!(s.rest.task_run_busy);
+        let [
+            TaskCall::SendBatch {
+                ids,
+                combined,
+                prompt,
+                note_ids,
+                ..
+            },
+        ] = s.rest.task_outbox.as_slice()
+        else {
+            panic!("one send_batch queued: {:?}", s.rest.task_outbox);
+        };
+        assert_eq!(ids, &["k1".to_owned(), "k2".to_owned()]);
+        assert!(!combined);
+        assert_eq!(prompt, "do both");
+        assert_eq!(note_ids, &["n1".to_owned(), "n2".to_owned()]);
+        // Settle: started upserts, skipped stays selected,
+        // composer closes, v1 toast copy as the notice.
+        let call = s.rest.task_outbox.remove(0);
+        let mut started = live_task("k1", 2, "2026-12-09T11:00:00Z");
+        started.key = "TSK-1".to_owned();
+        started.status = TaskStatus::Running;
+        s.rest.apply_task_settled(
+            &call,
+            None,
+            Some(TaskBatchSettle {
+                started: vec![started],
+                skipped: vec![("k2".to_owned(), "already running".to_owned())],
+            }),
+        );
+        assert_eq!(s.rest.tasks[0].status, TaskStatus::Running);
+        assert_eq!(s.rest.task_selected, ["k2"]);
+        assert!(s.rest.task_run_batch.is_empty() && !s.rest.task_run_busy);
+        assert_eq!(s.rest.task_run_draft.text, "");
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("1 tasks started · TSK-2: already running")
+        );
+        // Removing a task drops it from batch + selection;
+        // removing the last closes the composer (v1
+        // removeFromRun).
+        s.rest.task_selected = vec!["k1".to_owned(), "k2".to_owned()];
+        open_task_composer(&mut s, vec!["k1".to_owned(), "k2".to_owned()]);
+        remove_from_task_batch(&mut s, "k1");
+        assert_eq!(s.rest.task_run_batch, ["k2"]);
+        assert_eq!(s.rest.task_selected, ["k2"]);
+        remove_from_task_batch(&mut s, "k2");
+        assert!(s.rest.task_run_batch.is_empty());
+        assert!(s.rest.task_selected.is_empty());
+        // Failure keeps composer + draft, names the action.
+        open_task_composer(&mut s, vec!["k1".to_owned(), "k2".to_owned()]);
+        s.rest.task_run_draft = TextEdit::new("retry");
+        s.rest.task_run_busy = true;
+        s.rest.apply_task_failed(
+            &TaskCall::SendBatch {
+                ids: vec!["k1".to_owned(), "k2".to_owned()],
+                combined: false,
+                provider_kind: "codex".to_owned(),
+                provider_instance: "default".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: "supervised".to_owned(),
+                project_id: None,
+                prompt: "retry".to_owned(),
+                note_ids: Vec::new(),
+            },
+            "No tasks started.".to_owned(),
+        );
+        assert!(!s.rest.task_run_busy);
+        assert_eq!(s.rest.task_run_batch, ["k1", "k2"]);
+        assert_eq!(s.rest.task_run_draft.text, "retry");
+        assert!(
+            s.rest
+                .task_problem
+                .as_deref()
+                .unwrap()
+                .contains("send the tasks to an agent")
         );
     }
 

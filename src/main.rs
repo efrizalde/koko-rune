@@ -4174,12 +4174,21 @@ impl State {
                     self.rest.apply_task_failed(&rest::TaskCall::List, reason);
                 }
             },
-            daemon::Event::TaskSettled { call, result } => match result {
+            daemon::Event::TaskSettled {
+                call,
+                result,
+                mut batch,
+            } => match result {
                 Ok(mut task) => {
                     if let Some(task) = &mut task {
                         self.name_task(task);
                     }
-                    self.rest.apply_task_settled(&call, task);
+                    if let Some(batch) = &mut batch {
+                        for task in &mut batch.started {
+                            self.name_task(task);
+                        }
+                    }
+                    self.rest.apply_task_settled(&call, task, batch);
                 }
                 Err(reason) => self.rest.apply_task_failed(&call, reason),
             },
