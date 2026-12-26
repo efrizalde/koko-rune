@@ -2669,7 +2669,8 @@ impl PalsUi {
             (
                 PalAction::GroupsContinue { .. }
                 | PalAction::GroupsStop { .. }
-                | PalAction::GroupsPlanAct { .. },
+                | PalAction::GroupsPlanAct { .. }
+                | PalAction::GroupsPlanEdit { .. },
                 Ok(value),
             ) => match action.parse_outcome(&value) {
                 // v1 `putGroup` on the answered group.
@@ -2682,7 +2683,8 @@ impl PalsUi {
             (
                 PalAction::GroupsContinue { .. }
                 | PalAction::GroupsStop { .. }
-                | PalAction::GroupsPlanAct { .. },
+                | PalAction::GroupsPlanAct { .. }
+                | PalAction::GroupsPlanEdit { .. },
                 Err(reason),
             ) => Some(Effect::Notice(reason)),
             (PalAction::Open { .. }, Ok(value)) => {
@@ -3259,6 +3261,62 @@ impl PalsUi {
         if let Some(notice) = ui.timeline.get_mut(2) {
             notice.notice = Some(crate::pals_rpc::PalGroupNotice::MemberUnavailable);
         }
+        ui
+    }
+
+    /// Seeded group plan scene: Release crew with a
+    /// proposed three-step plan in the timeline (step
+    /// who-selects + remove buttons paint).
+    pub fn seeded_group_plan() -> Self {
+        use crate::pals_rpc::{
+            PalGroupPlan, PalGroupPlanStatus, PalGroupPlanStep, PalGroupPlanStepStatus,
+        };
+        let mut ui = Self::seeded_group_chat();
+        if let Some(group) = ui.groups.first_mut() {
+            group.talking = false;
+            group.speaking.clear();
+            group.plan = Some(PalGroupPlan {
+                id: "plan-release".into(),
+                group_id: "group-release".into(),
+                organizer_pal_id: "riri".into(),
+                request_seq: 5,
+                status: PalGroupPlanStatus::Proposed,
+                current_step: None,
+                steps: [
+                    ("rhea", "Check the installer line"),
+                    ("milo", "Draft the upgrade note"),
+                    ("riri", "Post the release summary"),
+                ]
+                .into_iter()
+                .map(|(pal_id, task)| PalGroupPlanStep {
+                    pal_id: pal_id.into(),
+                    task: task.into(),
+                    status: PalGroupPlanStepStatus::Pending,
+                    pending_notes: 0,
+                })
+                .collect(),
+                work_dir: None,
+                created_at: "2026-12-26T09:01:00Z".into(),
+                updated_at: "2026-12-26T09:01:00Z".into(),
+            });
+        }
+        ui.timeline.push(PalGroupMessage {
+            id: "seed-msg-6".into(),
+            group_id: "group-release".into(),
+            seq: 6,
+            author: PalGroupAuthor::Pal {
+                pal_id: "riri".into(),
+            },
+            text: String::new(),
+            mentions: Vec::new(),
+            mention_all: false,
+            kind: PalGroupMessageKind::Plan,
+            notice: None,
+            created_at: "2026-12-26T09:01:00Z".into(),
+            attachments: Vec::new(),
+            plan_id: Some("plan-release".into()),
+            files: Vec::new(),
+        });
         ui
     }
 
@@ -7170,6 +7228,70 @@ mod tests {
             ui.outbox.last().map(PalAction::method),
             Some("pals.groups.messages")
         );
+    }
+
+    #[test]
+    fn plan_step_edit_cycles_removes_and_guards() {
+        use crate::pals_rpc::{PalGroupPlanStatus, PalGroupPlanStepEdit};
+        let mut ui = PalsUi::seeded_group_plan();
+        // Who-select cycles rhea -> milo (member order).
+        ui.cycle_plan_step(0);
+        assert_eq!(ui.outbox[0].method(), "pals.groups.plan.edit");
+        assert_eq!(
+            ui.outbox[0].params(),
+            serde_json::json!({
+                "group_id": "group-release",
+                "plan_id": "plan-release",
+                "position": 0,
+                "edit": { "kind": "reassign", "pal_id": "milo" }
+            })
+        );
+        // Answered group folds (v1 putGroup); a refusal
+        // notices and changes nothing.
+        let action = ui.outbox[0].clone();
+        ui.apply(&action, Ok(group_answer("group-release")));
+        assert_eq!(ui.groups[0].name, "Launch");
+        // The answer carried no plan; restore the
+        // seeded one for the remove/guard checks.
+        ui.groups[0] = PalsUi::seeded_group_plan().groups[0].clone();
+        ui.outbox.clear();
+        ui.plan_edit_step(1, PalGroupPlanStepEdit::Remove);
+        assert_eq!(
+            ui.outbox[0].params()["edit"],
+            serde_json::json!({ "kind": "remove" })
+        );
+        let action = ui.outbox[0].clone();
+        assert_eq!(
+            ui.apply(&action, Err("plan already started".into())),
+            Some(Effect::Notice("plan already started".into()))
+        );
+        // Guards: same Pal, non-member, last step, and a
+        // running plan's finished step queue nothing.
+        ui.outbox.clear();
+        ui.plan_edit_step(
+            0,
+            PalGroupPlanStepEdit::Reassign {
+                pal_id: "rhea".into(),
+            },
+        );
+        ui.plan_edit_step(
+            0,
+            PalGroupPlanStepEdit::Reassign {
+                pal_id: "scout".into(),
+            },
+        );
+        assert!(ui.outbox.is_empty());
+        if let Some(plan) = &mut ui.groups[0].plan {
+            plan.steps.truncate(1);
+        }
+        ui.plan_edit_step(0, PalGroupPlanStepEdit::Remove);
+        assert!(ui.outbox.is_empty());
+        if let Some(plan) = &mut ui.groups[0].plan {
+            plan.status = PalGroupPlanStatus::Running;
+            plan.steps[0].status = crate::pals_rpc::PalGroupPlanStepStatus::Done;
+        }
+        ui.cycle_plan_step(0);
+        assert!(ui.outbox.is_empty());
     }
 
     #[test]

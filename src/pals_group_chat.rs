@@ -9,9 +9,13 @@
 //! @mention picker, Split work, send/stop. State
 //! lives on `PalsUi` (held timeline from r38); this
 //! module paints it and queues the group send,
-//! continue, stop, and plan-act calls. Attachments
-//! upload, group detail pane, and plan step editing
-//! stay owed (named refusals). Group settings/delete
+//! continue, stop, plan-act, and plan step edit calls
+//! (r42: a proposed/pending step's who-select cycles
+//! the active members, kit Select precedent, and a
+//! proposed multi-step plan removes a step, both via
+//! `pals.groups.plan.edit`). Attachments upload and
+//! the group detail pane stay owed (named refusals).
+//! Group settings/delete
 //! ride the sheet + confirm in `crate::pals_ui`.
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, auto_grow, col, el, icon, row, text_input};
@@ -19,7 +23,7 @@ use rune::{Color, El, Icon, ScrollSpec, TextEdit, auto_grow, col, el, icon, row,
 use crate::pals_rpc::{
     PAL_GROUP_KEEP_TALKING_MAX_ROUNDS, PAL_GROUP_MESSAGE_MAX_CHARS, PalAction, PalGroupAuthor,
     PalGroupMessage, PalGroupMessageKind, PalGroupNotice, PalGroupPlan, PalGroupPlanAction,
-    PalGroupPlanStatus, PalGroupPlanStepStatus, SendGroupMessage,
+    PalGroupPlanStatus, PalGroupPlanStepEdit, PalGroupPlanStepStatus, SendGroupMessage,
 };
 use crate::pals_ui::{Group, Intent, PalsUi, avatar, group_avatars_sized};
 use crate::{State, Tokens, font, glyph, label};
@@ -43,6 +47,15 @@ static CLIP: Icon = glyph(
 static USERS: Icon = glyph(
     "group-users",
     r#"<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="9" cy="7" r="4" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+
+static CHEVRON: Icon = glyph(
+    "group-chevron",
+    r#"<path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static CLOSE: Icon = glyph(
+    "group-close",
+    r#"<path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
 );
 
 /// The label that addresses everyone (v1 `EVERYONE_LABEL`).
@@ -422,6 +435,84 @@ impl PalsUi {
             plan_id,
             action,
         });
+    }
+
+    /// Active members loaded as Pals, member order
+    /// (v1 `LiveSteps` options).
+    fn plan_step_options(&self, group: &Group) -> Vec<String> {
+        group
+            .members
+            .iter()
+            .filter(|member| member.active && self.pals.iter().any(|pal| pal.id == member.pal_id))
+            .map(|member| member.pal_id.clone())
+            .collect()
+    }
+
+    /// Plan step edit (v1 `editPlanStep`): remove only
+    /// from a proposed plan keeping one step; reassign
+    /// only an editable step to another active member.
+    pub fn plan_edit_step(&mut self, position: usize, edit: PalGroupPlanStepEdit) {
+        let Some(group) = self.open_group_record().cloned() else {
+            return;
+        };
+        let Some(plan) = &group.plan else {
+            return;
+        };
+        let Some(step) = plan.steps.get(position) else {
+            return;
+        };
+        let proposed = plan.status == PalGroupPlanStatus::Proposed;
+        let allowed = match &edit {
+            PalGroupPlanStepEdit::Remove => proposed && plan.steps.len() > 1,
+            PalGroupPlanStepEdit::Reassign { pal_id } => {
+                let editable = proposed
+                    || (step.status == PalGroupPlanStepStatus::Pending
+                        && plan.status != PalGroupPlanStatus::Done
+                        && plan.status != PalGroupPlanStatus::Cancelled);
+                editable
+                    && pal_id != &step.pal_id
+                    && self.plan_step_options(&group).contains(pal_id)
+            }
+        };
+        if !allowed {
+            return;
+        }
+        let Ok(position) = u32::try_from(position) else {
+            return;
+        };
+        let (group_id, plan_id) = (group.id.clone(), plan.id.clone());
+        self.queue(PalAction::GroupsPlanEdit {
+            group_id,
+            plan_id,
+            position,
+            edit,
+        });
+    }
+
+    /// Who-select press: cycle to the next active
+    /// member (kit Select precedent, organizer select).
+    pub fn cycle_plan_step(&mut self, position: usize) {
+        let Some(group) = self.open_group_record().cloned() else {
+            return;
+        };
+        let Some(current) = group
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.steps.get(position))
+            .map(|step| step.pal_id.clone())
+        else {
+            return;
+        };
+        let options = self.plan_step_options(&group);
+        if options.len() < 2 {
+            return;
+        }
+        let at = options.iter().position(|id| id == &current);
+        let next = match at {
+            Some(at) => options[(at + 1) % options.len()].clone(),
+            None => options[0].clone(),
+        };
+        self.plan_edit_step(position, PalGroupPlanStepEdit::Reassign { pal_id: next });
     }
 }
 
@@ -1005,10 +1096,40 @@ fn plan_card(ui: &PalsUi, group: &Group, message: &PalGroupMessage, t: Tokens) -
     match live {
         Some(plan) => {
             let proposed = plan.status == PalGroupPlanStatus::Proposed;
+            // v1 `LiveSteps` options: active members
+            // loaded as Pals.
+            let options = ui.plan_step_options(group);
             let mut steps = col().key("group-plan-steps").gap(6.0);
             for (index, step) in plan.steps.iter().enumerate() {
                 let pal = ui.pals.iter().find(|pal| pal.id == step.pal_id);
                 let current = plan.current_step.is_some_and(|at| at as usize == index) && !proposed;
+                let editable = proposed
+                    || (step.status == PalGroupPlanStepStatus::Pending
+                        && plan.status != PalGroupPlanStatus::Done
+                        && plan.status != PalGroupPlanStatus::Cancelled);
+                let who = if editable && options.len() > 1 {
+                    // Who-select (v1 Select sm); press
+                    // cycles, kit Select precedent here.
+                    row()
+                        .key(format!("group-plan-step-{index}-pal"))
+                        .role("button")
+                        .label(format!("Who does step {}", index + 1))
+                        .h(24.0)
+                        .items_center()
+                        .gap(4.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .fill(t.wash(0.04))
+                        .border(1.0, t.wash(0.1))
+                        .hover(t.wash(0.07))
+                        .on_press(move |s: &mut State| {
+                            s.pals_ui.cycle_plan_step(index);
+                        })
+                        .child(label(&name_of(&step.pal_id), 13.0, 600.0, t.text))
+                        .child(icon(&CHEVRON, 12.0).color(t.dim(0.6)))
+                } else {
+                    row().child(label(&name_of(&step.pal_id), 13.0, 600.0, t.text))
+                };
                 let mut row_el = row()
                     .key(format!("group-plan-step-{index}"))
                     .items_center()
@@ -1019,7 +1140,7 @@ fn plan_card(ui: &PalsUi, group: &Group, message: &PalGroupMessage, t: Tokens) -
                         Some(pal) => avatar(pal, 18.0, None, t),
                         None => el().size(18.0, 18.0),
                     })
-                    .child(label(&name_of(&step.pal_id), 13.0, 600.0, t.text))
+                    .child(who)
                     .child(
                         label(&step.task, 13.0, 400.0, t.text)
                             .truncate()
@@ -1041,6 +1162,24 @@ fn plan_card(ui: &PalsUi, group: &Group, message: &PalGroupMessage, t: Tokens) -
                         if current { 600.0 } else { 400.0 },
                         if current { t.text } else { t.dim(0.6) },
                     ));
+                }
+                if proposed && plan.steps.len() > 1 {
+                    row_el = row_el.child(
+                        row()
+                            .key(format!("group-plan-step-{index}-remove"))
+                            .role("button")
+                            .label(format!("Remove step {}", index + 1))
+                            .size(24.0, 24.0)
+                            .items_center()
+                            .justify_center()
+                            .radius(6.0)
+                            .hover(t.wash(0.07))
+                            .on_press(move |s: &mut State| {
+                                s.pals_ui
+                                    .plan_edit_step(index, PalGroupPlanStepEdit::Remove);
+                            })
+                            .child(icon(&CLOSE, 12.0).color(t.dim(0.65))),
+                    );
                 }
                 steps = steps.child(row_el);
             }
