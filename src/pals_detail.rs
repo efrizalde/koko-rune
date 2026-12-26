@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::pals_rpc::{PalChannel, PalChannelStatus, PalLifecycleAction, PalStatus};
 use crate::pals_settings::Page;
-use crate::pals_ui::{Avatar, Mark, Pal};
+use crate::pals_ui::{Mark, Pal};
 use crate::settings::On;
 use crate::{State, Tokens, font, glyph, label};
 
@@ -978,46 +978,10 @@ fn icon_button(
 }
 
 /// Rounded-square portrait (v1 `PalAvatar size=54
-/// radius=13 ring`): preset portraits are not bundled,
-/// so the hue initial paints (house fallback).
+/// radius=13 ring`): the shared avatar paint, preset
+/// portrait included, ring geometry per v1 tiers.
 fn portrait(pal: &Pal, size: f32, radius: f32, ring: Mark, t: Tokens) -> El {
-    let core = match &pal.avatar {
-        Avatar::Emoji(emoji) => el()
-            .size(size, size)
-            .radius(radius)
-            .fill(t.wash(0.065))
-            .border(1.0, t.wash(0.06))
-            .center()
-            .child(label(emoji, (size * 0.58).round().max(9.0), 400.0, t.text)),
-        Avatar::Preset(_) | Avatar::Initial => {
-            let initial = pal
-                .name
-                .trim()
-                .chars()
-                .next()
-                .map_or_else(|| "P".to_owned(), |c| c.to_uppercase().to_string());
-            el().size(size, size)
-                .radius(radius)
-                .fill(crate::pals_ui::oklch_disc(crate::pals_ui::pal_hue(
-                    &pal.id, pal.hue,
-                )))
-                .center()
-                .child(label(
-                    &initial,
-                    (size * 0.48).round().max(8.0),
-                    600.0,
-                    Color::WHITE,
-                ))
-        }
-    };
-    let active = ring != Mark::None;
-    let stroke = if active { 2.0 } else { 1.0 };
-    let outer = size + (2.0 + stroke) * 2.0;
-    el().size(outer, outer)
-        .radius(radius + 4.0)
-        .border(stroke, crate::pals_ui::ring_color(t, ring))
-        .center()
-        .child(core)
+    crate::pals_ui::avatar_sized(pal, size, radius, Some(ring), t)
 }
 
 /// The pane (v1 `PalDetailPane`): header + tabs +
@@ -2615,7 +2579,7 @@ mod tests {
         let pal = Pal {
             id: "riri".into(),
             name: "Riri".into(),
-            avatar: Avatar::Initial,
+            avatar: crate::pals_ui::Avatar::Initial,
             hue: None,
             pinned: false,
             hidden: false,
