@@ -8,7 +8,12 @@
 //! selection cannot pass as a fresh instruction.
 //! A selection that looks like it holds a secret is
 //! held back until the person says so
-//! (`crate::secret`).
+//! (`crate::secret`). Staged chips persist with
+//! their thread's draft across restarts (v1
+//! `composer/drafts.ts`: citation chips ride the
+//! stored draft), in own-KokoRune
+//! `composer-quotes.json`; seeded scenes never
+//! read or write it.
 
 /// The longest selection a chip keeps (v1
 /// `MAX_QUOTE_CHARS`, counted in UTF-16 units as
@@ -255,6 +260,120 @@ pub fn serialize_all(quotes: &[&TerminalQuote]) -> String {
         .join("\n\n")
 }
 
+/// Chips read back at live startup, with the
+/// corrupt-file outcome named like the stash
+/// file's (v1 `shell/persist.ts` `readStateFile`).
+#[derive(Debug, Default)]
+pub struct PersistedQuotes {
+    /// Staged chips, draft order per thread.
+    pub quotes: Vec<TerminalQuote>,
+    /// One startup notice for an unreadable file.
+    pub notice: Option<String>,
+    /// The file could not be moved aside: saves
+    /// refuse rather than write over it.
+    pub blocked: bool,
+}
+
+/// The persisted document: every staged chip,
+/// same row shape the stash file uses.
+pub fn quotes_json(quotes: &[TerminalQuote]) -> serde_json::Value {
+    serde_json::Value::Array(quotes.iter().map(crate::stash::quote_json).collect())
+}
+
+/// Chips from a persisted document: malformed
+/// rows, blank thread/text and duplicate ids
+/// are skipped, and one thread keeps at most
+/// `MAX_QUOTES` (v1 `mergeQuote` bound).
+pub fn parse_quotes(value: &serde_json::Value) -> Vec<TerminalQuote> {
+    let mut quotes: Vec<TerminalQuote> = Vec::new();
+    for row in value.as_array().into_iter().flatten() {
+        let Some(quote) = crate::stash::parse_quote(row) else {
+            continue;
+        };
+        if quote.thread_id.is_empty()
+            || quote.text.trim().is_empty()
+            || quotes.iter().any(|held| held.id == quote.id)
+            || quotes
+                .iter()
+                .filter(|held| held.thread_id == quote.thread_id)
+                .count()
+                >= MAX_QUOTES
+        {
+            continue;
+        }
+        quotes.push(quote);
+    }
+    quotes
+}
+
+fn quotes_path() -> std::path::PathBuf {
+    crate::bundle::app_root().join("composer-quotes.json")
+}
+
+/// Load staged chips live-only. A missing file
+/// is a first launch; an unreadable one is
+/// preserved under a dated name and reads as
+/// empty, or blocks saves when it cannot move.
+pub fn load_persisted() -> PersistedQuotes {
+    load_from_at(&quotes_path(), crate::daemon::now_unix())
+}
+
+fn load_from_at(path: &std::path::Path, at_unix: i64) -> PersistedQuotes {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return PersistedQuotes::default();
+        }
+        Err(_) => return preserve_unreadable(path, at_unix),
+    };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(value) if value.is_array() => PersistedQuotes {
+            quotes: parse_quotes(&value),
+            ..PersistedQuotes::default()
+        },
+        _ => preserve_unreadable(path, at_unix),
+    }
+}
+
+fn preserve_unreadable(path: &std::path::Path, at_unix: i64) -> PersistedQuotes {
+    let preserved = crate::stash::preserved_path(path, at_unix);
+    if std::fs::rename(path, &preserved).is_err() {
+        return PersistedQuotes {
+            blocked: true,
+            notice: Some(
+                "Saved quote chips could not be read \u{2014} the saved quotes file was \
+                 unreadable and could not be moved aside, so it was left untouched. \
+                 Chips staged now are kept for this session only."
+                    .to_owned(),
+            ),
+            ..PersistedQuotes::default()
+        };
+    }
+    crate::stash::prune_preserved(path);
+    PersistedQuotes {
+        notice: Some(format!(
+            "Saved quote chips could not be read \u{2014} the saved quotes file was \
+             unreadable, so it was kept as {}. New chips will save normally.",
+            preserved.display()
+        )),
+        ..PersistedQuotes::default()
+    }
+}
+
+/// Persist staged chips; temp file + rename so
+/// a crash mid-write keeps the old file.
+pub fn save_persisted(quotes: &[TerminalQuote]) -> Result<(), String> {
+    save_to(&quotes_path(), quotes)
+}
+
+fn save_to(path: &std::path::Path, quotes: &[TerminalQuote]) -> Result<(), String> {
+    let root = path.parent().ok_or("no app data directory")?;
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, quotes_json(quotes).to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +475,53 @@ mod tests {
         assert!(quote.truncated);
         assert_eq!(utf16_len(&quote.text), MAX_QUOTE_CHARS - 1);
         assert_eq!(quote.omitted, 6);
+    }
+
+    #[test]
+    fn persisted_quotes_round_trip_and_bound() {
+        let mut quote = make_terminal_quote(
+            7,
+            "thread-1".into(),
+            Intent::Fix,
+            "/w".into(),
+            Some("make".into()),
+            Some(2),
+            "boom",
+        )
+        .expect("chip");
+        quote.comment = "why?".into();
+        let back = parse_quotes(&quotes_json(std::slice::from_ref(&quote)));
+        assert_eq!(back, vec![quote]);
+        // Duplicate ids, blank rows and a ninth chip
+        // on one thread never read back.
+        let mut rows = quotes_json(&back).as_array().expect("rows").clone();
+        rows.push(rows[0].clone());
+        rows.push(serde_json::json!({"id": 99, "thread_id": "", "text": "x"}));
+        for id in 10..19 {
+            rows.push(serde_json::json!({"id": id, "thread_id": "thread-1", "text": "x"}));
+        }
+        let bounded = parse_quotes(&serde_json::Value::Array(rows));
+        assert_eq!(bounded.len(), MAX_QUOTES);
+        assert_eq!(bounded[0].comment, "why?");
+    }
+
+    #[test]
+    fn corrupt_quotes_file_is_preserved_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("koko-rune-quotes-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("composer-quotes.json");
+        std::fs::write(&path, "not json").expect("write");
+        let loaded = load_from_at(&path, 1_700_000_000);
+        assert!(loaded.quotes.is_empty() && !loaded.blocked);
+        assert!(loaded.notice.is_some_and(|n| n.contains("kept as")));
+        assert!(!path.exists(), "moved aside, not overwritten");
+        // A fresh save then loads back.
+        let quote =
+            make_terminal_quote(1, "t".into(), Intent::Explain, "/w".into(), None, None, "x")
+                .expect("chip");
+        save_to(&path, std::slice::from_ref(&quote)).expect("save");
+        assert_eq!(load_from_at(&path, 1_700_000_000).quotes, vec![quote]);
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
