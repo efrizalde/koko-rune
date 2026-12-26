@@ -48,12 +48,27 @@ same gap; their lanes own them).
 
 ## Measured
 
-After-numbers from CI linux `snaps` on this branch,
-filled in below once the run lands. Expected: sidebar
-region recovers to the projects-scene level, pane and
-centre unchanged (delta 0.00 there), whole-frame up
-by the sidebar share only. No gain is claimed until
-measured.
+After-snaps: CI 51918415357 linux `snaps` artifact at
+`04f751a`, eye-checked light + dark against the refs
+(Pals section, project rows and cut-off Recents row
+land on the ref geometry; pane untouched).
+
+| frame | whole before → after | sidebar | centre | pane |
+| --- | --- | --- | --- | --- |
+| terminal light | 93.13 → 95.46 (+2.33) | 83.65 → 93.31 | 93.46 → 93.46 | 98.12 → 98.12 |
+| terminal dark | 90.32 → 95.15 (+4.83) | 72.65 → 92.73 | 93.18 → 93.18 | 97.95 → 97.95 |
+
+Surface mean 91.73 → 95.31 (+3.58), entirely the
+sidebar share; centre and pane delta 0.00, as
+predicted. Remaining whole-frame residual is the
+centre transcript (93.46/93.18, text AA + action-row
+glyphs, transcript lane) and sidebar text AA.
+
+Gate: CI 51918415357 linux fmt + clippy
+`-D warnings` + test green; ohmyrust audit errors
+1 before and after (pre-existing
+`TRIVIAL_WAIVER_REASON` in the r38 Pals code, not
+this slice).
 
 ## Left (named, not hidden)
 
