@@ -1792,6 +1792,13 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
         body = body.child(block_el(block, t, find));
     }
     col_el = col_el.child(body);
+    // Pal reply receipts under the answer (v1
+    // TurnFooterPre: receipts first, then Stopped /
+    // edited-files / footer); nothing outside Pal
+    // threads or before the turn ends.
+    if let Some(receipts) = crate::pals_receipts::view(s, t, turn, idx) {
+        col_el = col_el.child(receipts);
+    }
     if turn.stopped && !live {
         // v1 TurnFooterPre: an interrupted turn says so
         // under its answer, above the edited-files card.

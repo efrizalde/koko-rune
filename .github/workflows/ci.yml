@@ -103,6 +103,9 @@ jobs:
           cargo run -- --snap pals-group-create.png --scene pals-group-create --scale 1
           cargo run -- --snap pal-desk.png --scene pal-desk --scale 1
           cargo run -- --snap pal-desk-dark.png --scene pal-desk-dark --scale 1
+          cargo run -- --snap pal-receipts.png --scene pal-receipts --scale 1
+          cargo run -- --snap pal-receipts-dark.png --scene pal-receipts-dark --scale 1
+          cargo run -- --snap pal-receipt-entry.png --scene pal-receipt-entry --scale 1
           ls -la *.png
       - uses: actions/upload-artifact@v4
         with: { name: snaps, path: "*.png" }
