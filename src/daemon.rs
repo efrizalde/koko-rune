@@ -2652,7 +2652,7 @@ impl Client<'_> {
                 match remote.ws.read() {
                     Ok(Message::Text(text)) => {
                         if let Frame::Notification { method, params } = parse_frame(&text) {
-                            self.on_remote_notification(machine, &method, &params)?;
+                            self.on_remote_notification(&machine, &method, &params)?;
                         }
                     }
                     Ok(Message::Close(_)) => {
