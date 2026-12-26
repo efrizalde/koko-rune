@@ -285,7 +285,7 @@ const PRESERVED_KEEP: usize = 3;
 /// preserved under (v1
 /// `preservedStateFileName`):
 /// `composer-stashes.json.corrupt-2026-12-10T21-45-30`.
-fn preserved_path(path: &std::path::Path, at_unix: i64) -> std::path::PathBuf {
+pub(crate) fn preserved_path(path: &std::path::Path, at_unix: i64) -> std::path::PathBuf {
     let stamp = crate::daemon::rfc3339_utc(at_unix)
         .trim_end_matches('Z')
         .replace(':', "-");
@@ -298,7 +298,7 @@ fn preserved_path(path: &std::path::Path, at_unix: i64) -> std::path::PathBuf {
 /// beside `path`. Best effort: pruning is
 /// housekeeping, the preserved file matters
 /// more (v1 `prunePreservedStateFiles`).
-fn prune_preserved(path: &std::path::Path) {
+pub(crate) fn prune_preserved(path: &std::path::Path) {
     let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else {
         return;
     };
@@ -341,7 +341,7 @@ fn entry_json(entry: &StashEntry) -> Value {
     })
 }
 
-fn quote_json(quote: &TerminalQuote) -> Value {
+pub(crate) fn quote_json(quote: &TerminalQuote) -> Value {
     json!({
         "id": quote.id,
         "thread_id": quote.thread_id,
@@ -392,7 +392,7 @@ fn parse_attachment(row: &Value) -> Option<StashedAttachment> {
     })
 }
 
-fn parse_quote(row: &Value) -> Option<TerminalQuote> {
+pub(crate) fn parse_quote(row: &Value) -> Option<TerminalQuote> {
     Some(TerminalQuote {
         id: row.get("id")?.as_u64()?,
         thread_id: text_of(row, "thread_id")?.to_owned(),

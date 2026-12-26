@@ -3537,6 +3537,12 @@ struct State {
     /// open thread's paint and send.
     quotes: Vec<quote::TerminalQuote>,
     next_quote_key: u64,
+    /// Serialized chips as last persisted (or
+    /// loaded), so a frame saves only on change.
+    quotes_saved: String,
+    /// Unreadable quotes file left untouched:
+    /// chips stay session-only (v1 persist).
+    quotes_blocked: bool,
     /// Pasted keys held by the secret catcher (v1
     /// `secretQueue`): head resolves first.
     secret_queue: Vec<HeldSecret>,
@@ -3724,6 +3730,8 @@ impl Default for State {
             next_attach_key: 1,
             quotes: Vec::new(),
             next_quote_key: 1,
+            quotes_saved: "[]".to_owned(),
+            quotes_blocked: false,
             secret_queue: Vec::new(),
             secret_form: None,
             secret_kept: Vec::new(),
@@ -13146,6 +13154,24 @@ fn setup(s: &mut State, waker: rune::Waker) {
     }
     s.next_stash_key = s.stashes.next_key();
     s.next_quote_key = s.next_quote_key.max(s.stashes.max_quote_key() + 1);
+    // Staged quote chips ride their thread's
+    // draft across restarts (v1 drafts.ts);
+    // ids continue past the restored chips.
+    let persisted = quote::load_persisted();
+    s.quotes_blocked = persisted.blocked;
+    if let Some(notice) = persisted.notice {
+        s.rest.notice = Some(notice);
+    }
+    s.next_quote_key = s.next_quote_key.max(
+        persisted
+            .quotes
+            .iter()
+            .map(|quote| quote.id + 1)
+            .max()
+            .unwrap_or(1),
+    );
+    s.quotes_saved = quote::quotes_json(&persisted.quotes).to_string();
+    s.quotes = persisted.quotes;
     s.features.follow.load();
     // What's new: first-install marker before
     // connecting, launch decision armed (v1
@@ -13198,7 +13224,27 @@ fn dock_context(s: &State) -> (String, String, String, String) {
     clippy::cast_possible_truncation,
     reason = "spinner angle in [0, TAU); f32 paint precision is enough"
 )]
+/// Persist staged chips when they changed since
+/// the last write (stage/remove/comment/send/
+/// stash all land here, v1 draft `keep`): live
+/// only, blocked files stay untouched, and a
+/// failed write is named once per change.
+fn persist_quotes(s: &mut State) {
+    if s.client.is_none() || s.quotes_blocked {
+        return;
+    }
+    let json = quote::quotes_json(&s.quotes).to_string();
+    if json == s.quotes_saved {
+        return;
+    }
+    s.quotes_saved = json;
+    if let Err(reason) = quote::save_persisted(&s.quotes) {
+        s.rest.notice = Some(format!("Quote chips could not be saved: {reason}"));
+    }
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    persist_quotes(s);
     // OS-notification clicks (src/notify.rs): a followed
     // pull opens the dock PRs pane (v1 openFollowed).
     let mut clicks_changed = false;
