@@ -47,7 +47,19 @@ snaps, not assumed.
 
 ## Measured
 
-CI_PLACEHOLDER
+CI `51964687289` linux green at `4882e55`
+(fmt + clippy `-D warnings` + test + snaps, 105
+scenes; windows still in progress at report).
+Local ohmyrust audit 0 errors / 94 warnings
+(same as r41 merged baseline). Snaps from that
+run, Δ8 vs `reference-6b5042c`, eye-checked
+terminal light (menus closed, pane on ref
+geometry): terminal light 95.49, dark 95.19 —
+exactly the r41 merged baseline, delta 0.00 on
+both frames, as predicted for a behavior-only
+slice. No parity gain claimed; the claim is the
+keyboard behavior, with no regression. Surface
+mean stays 95.3400, 4.6600 behind.
 
 ## Left (named, not hidden)
 
