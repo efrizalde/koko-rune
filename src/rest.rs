@@ -12014,7 +12014,9 @@ fn menu_move(active: Option<usize>, enabled: &[bool], step: i32) -> Option<usize
     let next = match at {
         None if step > 0 => 0,
         None => rows.len() - 1,
-        Some(at) => (at as i32 + step).rem_euclid(rows.len() as i32) as usize,
+        Some(at) if step > 0 => (at + 1) % rows.len(),
+        Some(0) => rows.len() - 1,
+        Some(at) => at - 1,
     };
     Some(rows[next])
 }
