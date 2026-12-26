@@ -177,6 +177,9 @@ pub struct ThreadRow {
     /// Harness kind (wire `provider.kind`); names the agent
     /// in waiting toasts (v1 `agentName(thread.provider.kind)`).
     pub provider_kind: String,
+    /// Interaction mode wire word (#111, `interaction_mode`);
+    /// empty when absent, which v1 reads as `default`.
+    pub interaction_mode: String,
 }
 
 /// Initial/refresh lists, replace semantics.
@@ -269,6 +272,13 @@ pub struct SendRequest {
     pub effort: Option<String>,
     /// Permission mode wire word for a created thread.
     pub permission_mode: Option<String>,
+    /// Interaction mode wire word (#111): on a create it is
+    /// the mode the thread starts in; on an idle send it
+    /// overrides for that turn only (v1
+    /// `ThreadsSendParams`). `None` omits the field, so an
+    /// older daemon and a default thread see no change.
+    /// Queue/steer carry no such field in v1 and omit it.
+    pub interaction_mode: Option<String>,
     /// Draft text (trimmed by the caller; may be empty when
     /// attachments carry the message).
     pub text: String,
@@ -475,6 +485,13 @@ pub enum Event {
         thread_id: String,
         /// Applied (or pending the running turn), or the
         /// failure line.
+        result: Result<(), String>,
+    },
+    /// An interaction-mode switch (`threads.update`) settled.
+    InteractionSettled {
+        /// Thread whose mode was set.
+        thread_id: String,
+        /// Applied, or the failure line.
         result: Result<(), String>,
     },
     /// A dock fetch/write settled; `fetch` echoes the request
@@ -693,6 +710,15 @@ pub enum Command {
         /// Thread whose mode changes.
         thread_id: String,
         /// Permission mode wire word.
+        mode: String,
+    },
+    /// Switch interaction mode inside an existing thread
+    /// (#111, `threads.update` `interaction_mode`; the
+    /// thread row carries it back on the next list).
+    SetInteraction {
+        /// Thread whose mode changes.
+        thread_id: String,
+        /// Interaction mode wire word.
         mode: String,
     },
     /// Run one dock fetch/write (`crate::dock_rpc`).
@@ -1651,6 +1677,7 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned(),
+                    interaction_mode: str_field(row, "interaction_mode").to_owned(),
                 })
                 .collect()
         })
@@ -1828,14 +1855,19 @@ fn send_call(req: &SendRequest) -> (&'static str, Value) {
             }
             // message_id idempotency: a repeat send is
             // answered from the first delivery (v1).
-            Delivery::Send => (
-                "threads.send",
-                json!({
+            Delivery::Send => {
+                let mut params = json!({
                     "thread_id": thread_id,
                     "message": message,
                     "message_id": req.message_id,
-                }),
-            ),
+                });
+                if let Some(mode) = &req.interaction_mode
+                    && let Some(object) = params.as_object_mut()
+                {
+                    object.insert("interaction_mode".into(), json!(mode));
+                }
+                ("threads.send", params)
+            }
         };
     }
     let mut params = json!({
@@ -1858,6 +1890,9 @@ fn send_call(req: &SendRequest) -> (&'static str, Value) {
         }
         if let Some(mode) = &req.permission_mode {
             object.insert("permission_mode".into(), json!(mode));
+        }
+        if let Some(mode) = &req.interaction_mode {
+            object.insert("interaction_mode".into(), json!(mode));
         }
     }
     ("threads.create", params)
@@ -2030,6 +2065,7 @@ enum InFlight {
     Send,
     Target(String),
     Permission(String),
+    Interaction(String),
     Interrupt(String),
 }
 
@@ -3047,6 +3083,18 @@ impl Client<'_> {
                 )?;
                 self.in_flight = None;
                 self.post(Event::PermissionSettled {
+                    thread_id,
+                    result: answered.map(|_| ()),
+                })
+            }
+            Command::SetInteraction { thread_id, mode } => {
+                self.in_flight = Some(InFlight::Interaction(thread_id.clone()));
+                let answered = self.call_rpc(
+                    "threads.update",
+                    json!({ "thread_id": thread_id, "interaction_mode": mode }),
+                )?;
+                self.in_flight = None;
+                self.post(Event::InteractionSettled {
                     thread_id,
                     result: answered.map(|_| ()),
                 })
@@ -4443,6 +4491,13 @@ fn session(
                     .to_owned(),
             ),
         }),
+        Some(InFlight::Interaction(thread_id)) => Some(Event::InteractionSettled {
+            thread_id,
+            result: Err(
+                "connection lost while switching interaction mode \u{2014} switch may not have applied"
+                    .to_owned(),
+            ),
+        }),
         Some(InFlight::Interrupt(thread_id)) => Some(Event::InterruptSettled {
             thread_id,
             result: Err(
@@ -4934,6 +4989,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            interaction_mode: None,
             text: String::new(),
             attachments: vec![AttachmentPart {
                 asset_id: "a1".to_owned(),
@@ -4974,11 +5030,32 @@ mod tests {
         assert_eq!(params["expected_turn_id"], "turn-9");
         let create = SendRequest {
             thread_id: None,
-            ..req
+            interaction_mode: Some("plan".to_owned()),
+            ..req.clone()
         };
         let (method, params) = send_call(&create);
         assert_eq!(method, "threads.create");
         assert_eq!(params["message_id"], "m-1");
+        assert_eq!(
+            params["interaction_mode"], "plan",
+            "new chat starts in the picked mode (#111)"
+        );
+        // Default omits the field; queue/steer have no
+        // such field in v1 and omit it even when set.
+        let plain = SendRequest {
+            thread_id: None,
+            ..req.clone()
+        };
+        let (_, params) = send_call(&plain);
+        assert!(params.get("interaction_mode").is_none());
+        let queued_mode = SendRequest {
+            delivery: Delivery::Queue,
+            interaction_mode: Some("debug".to_owned()),
+            ..req
+        };
+        let (method, params) = send_call(&queued_mode);
+        assert_eq!(method, "queue.add");
+        assert!(params.get("interaction_mode").is_none());
     }
 
     #[test]
@@ -6041,9 +6118,15 @@ mod tests {
                         })
                     }
                     "threads.update" => {
-                        assert_eq!(
-                            req["params"],
-                            json!({"thread_id": "t1", "permission_mode": "full-access"})
+                        // Permission switch, then interaction
+                        // switch (#111): both exact shapes.
+                        assert!(
+                            req["params"]
+                                == json!({"thread_id": "t1", "permission_mode": "full-access"})
+                                || req["params"]
+                                    == json!({"thread_id": "t1", "interaction_mode": "plan"}),
+                            "unexpected threads.update params: {}",
+                            req["params"]
                         );
                         json!({"id": "t1", "title": "Hi",
                                "permission_mode": "full-access"})
@@ -6229,6 +6312,7 @@ mod tests {
                 model: Some("gpt-x".to_owned()),
                 effort: Some("high".to_owned()),
                 permission_mode: Some("supervised".to_owned()),
+                interaction_mode: Some("plan".to_owned()),
                 text: "hi there".to_owned(),
                 attachments: vec![AttachmentPart {
                     asset_id: "a1".to_owned(),
@@ -6260,6 +6344,7 @@ mod tests {
                 model: None,
                 effort: None,
                 permission_mode: None,
+                interaction_mode: None,
                 text: "again".to_owned(),
                 attachments: Vec::new(),
                 delivery: Delivery::Send,
@@ -6284,6 +6369,7 @@ mod tests {
                 model: None,
                 effort: None,
                 permission_mode: None,
+                interaction_mode: None,
                 text: text.to_owned(),
                 attachments: Vec::new(),
                 delivery,
@@ -6418,6 +6504,18 @@ mod tests {
         };
         assert_eq!(thread_id, "t1");
         assert!(result.is_ok());
+        handle
+            .commands
+            .send(Command::SetInteraction {
+                thread_id: "t1".to_owned(),
+                mode: "plan".to_owned(),
+            })
+            .unwrap();
+        let Event::InteractionSettled { thread_id, result } = next(&handle) else {
+            unreachable!("expected interaction settle");
+        };
+        assert_eq!(thread_id, "t1");
+        assert!(result.is_ok());
         // Silence-notice Stop: threads.interrupt settles,
         // then the dirty transcript refetches.
         handle
@@ -6451,6 +6549,7 @@ mod tests {
                 model: None,
                 effort: None,
                 permission_mode: None,
+                interaction_mode: None,
                 text: "drop me".to_owned(),
                 attachments: Vec::new(),
                 delivery: Delivery::Send,
