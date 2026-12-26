@@ -357,6 +357,52 @@ impl GroupCreateForm {
     }
 }
 
+/// One delegated background task on a Pal's desk (v1
+/// `PalDeskStrip` row): a child thread of the Pal's
+/// canonical thread, running or awaiting approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskTask {
+    /// Child thread id (press opens it, v1 `openThread`).
+    pub id: String,
+    /// Thread title; empty paints "Background task".
+    pub title: String,
+    /// Harness kind for the provider mark.
+    pub provider_kind: String,
+    /// Parent thread (wire `parent_thread_id`).
+    pub parent_thread_id: Option<String>,
+    /// Delegated task: desk-visible even as a subagent.
+    pub delegation: bool,
+    /// Native subagent: desk-hidden unless delegated.
+    pub subagent: bool,
+    /// A turn is running.
+    pub running: bool,
+    /// Waiting on approval (`awaiting-approval`).
+    pub waiting: bool,
+}
+
+impl DeskTask {
+    /// Fold one `threads.list` row (live feed or the
+    /// desk children read).
+    pub fn from_row(row: &crate::daemon::ThreadRow) -> Self {
+        Self {
+            id: row.id.clone(),
+            title: row.title.clone(),
+            provider_kind: row.provider_kind.clone(),
+            parent_thread_id: row.parent_thread_id.clone(),
+            delegation: row.delegation,
+            subagent: row.subagent,
+            running: row.running,
+            waiting: row.pending,
+        }
+    }
+
+    /// v1 desk filter: delegated (or not a native
+    /// subagent) and running / awaiting approval.
+    fn active(&self) -> bool {
+        (self.delegation || !self.subagent) && (self.running || self.waiting)
+    }
+}
+
 /// What a shell press asks the owning lane to do; the
 /// shell never fakes the surface behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,6 +418,9 @@ pub enum Intent {
     NewGroup,
     /// Actions menu Delete (settings lane dialog).
     DeletePal(String),
+    /// Desk row press: open that background thread
+    /// (v1 `openThread`).
+    OpenDeskThread(String),
 }
 
 #[derive(Debug, Default)]
@@ -432,6 +481,29 @@ pub struct PalsUi {
     /// Starter prompt pressed on the empty hero; the
     /// owner sends it into the canonical thread.
     pub starter: Option<String>,
+    /// Desk children from `threads.list
+    /// {parent_thread_id}` (v1 `useChildThreads` cache).
+    pub desk_fetched: Vec<DeskTask>,
+    /// Canonical thread `desk_fetched` belongs to.
+    pub desk_parent: String,
+    /// Child rows from the live thread list feed
+    /// (v1 `threads` / nav children merge source).
+    pub desk_live: Vec<DeskTask>,
+    /// Desk list expanded (v1 pill toggle; resets when
+    /// nothing is active).
+    pub desk_expanded: bool,
+    /// A desk children read is in flight.
+    pub desk_in_flight: bool,
+    /// Poll clock of the last settled desk read; v1
+    /// refetches a copy older than 5s on mount.
+    pub desk_fetched_at: f64,
+    /// Parent of the last desk read attempt; a failed
+    /// read waits out the same 5s before retrying.
+    pub desk_attempt: String,
+    /// Pill dot pulse phase (v1 1.4s interval).
+    pub desk_pulse_on: bool,
+    /// Poll clock of the last pulse flip.
+    pub desk_pulse_at: f64,
 }
 
 /// What a settled intent/call asks the shell owner to
@@ -457,6 +529,12 @@ pub enum Effect {
     },
     /// Open the Pal settings drawer for this Pal.
     OpenSettings(String),
+    /// Desk row press: open the background thread as
+    /// an ordinary conversation (v1 `openThread`).
+    OpenDeskThread {
+        /// Background thread id.
+        thread_id: String,
+    },
 }
 
 /// The daemon error code is lost on the call path
@@ -505,6 +583,85 @@ impl PalsUi {
         let marks: Vec<Mark> = self.pals.iter().map(|pal| self.mark_of(pal)).collect();
         for (pal, mark) in self.pals.iter_mut().zip(marks) {
             pal.mark = mark;
+        }
+    }
+
+    /// Active desk tasks for `parent` (v1 merge: the
+    /// fetched children in read order, live list rows
+    /// replacing their fetched copy in place and
+    /// live-only children appended; then the delegated
+    /// running/waiting filter).
+    pub fn desk_active(&self, parent: &str) -> Vec<DeskTask> {
+        if parent.is_empty() {
+            return Vec::new();
+        }
+        let mut merged: Vec<DeskTask> = Vec::new();
+        if self.desk_parent == parent {
+            merged.extend(self.desk_fetched.iter().cloned());
+        }
+        for task in &self.desk_live {
+            if task.parent_thread_id.as_deref() != Some(parent) {
+                continue;
+            }
+            if let Some(at) = merged.iter().position(|held| held.id == task.id) {
+                merged[at] = task.clone();
+            } else {
+                merged.push(task.clone());
+            }
+        }
+        merged.retain(DeskTask::active);
+        merged
+    }
+
+    /// Whether the desk children read is owed for
+    /// `parent` at poll clock `now` (v1: on mount when
+    /// the cached copy is older than 5s; one in flight).
+    /// Marks the read in flight when owed.
+    pub fn desk_want(&mut self, parent: &str, now: f64) -> bool {
+        if parent.is_empty() || self.desk_in_flight {
+            return false;
+        }
+        if self.desk_attempt == parent && now - self.desk_fetched_at < 5.0 {
+            return false;
+        }
+        self.desk_attempt = parent.to_owned();
+        self.desk_fetched_at = now;
+        self.desk_in_flight = true;
+        true
+    }
+
+    /// Settle the desk children read; a failure keeps
+    /// the last rows silently (v1 `catch(() => {})`).
+    pub fn apply_desk(
+        &mut self,
+        parent: &str,
+        result: Result<Vec<crate::daemon::ThreadRow>, String>,
+    ) {
+        self.desk_in_flight = false;
+        if let Ok(rows) = result {
+            self.desk_parent = parent.to_owned();
+            self.desk_fetched = rows.iter().map(DeskTask::from_row).collect();
+        }
+        self.desk_collapse_if_idle();
+    }
+
+    /// Fold the live thread list's child rows (the
+    /// desk's second source; a status change lands
+    /// here without waiting for the children read).
+    pub fn fold_desk_live(&mut self, rows: &[crate::daemon::ThreadRow]) {
+        self.desk_live = rows
+            .iter()
+            .filter(|row| row.parent_thread_id.is_some())
+            .map(DeskTask::from_row)
+            .collect();
+        self.desk_collapse_if_idle();
+    }
+
+    /// v1: the list collapses when nothing is active.
+    fn desk_collapse_if_idle(&mut self) {
+        let idle = !self.desk_parent.is_empty() && self.desk_active(&self.desk_parent).is_empty();
+        if idle {
+            self.desk_expanded = false;
         }
     }
 
@@ -610,6 +767,7 @@ impl PalsUi {
         self.create.describe_busy = false;
         self.timeline_loading = false;
         self.create_group.busy = false;
+        self.desk_in_flight = false;
     }
 
     /// Create press (v1 `create`): attempted shows all
@@ -724,6 +882,14 @@ impl PalsUi {
                 None
             }
             Intent::DeletePal(_) => refusal("Deleting a Pal isn't in this build yet."),
+            Intent::OpenDeskThread(thread_id) => {
+                if live == Link::Offline {
+                    return refusal(
+                        "Not connected to kokod \u{2014} this background task was not opened.",
+                    );
+                }
+                Some(Effect::OpenDeskThread { thread_id })
+            }
         }
     }
 
@@ -1303,6 +1469,54 @@ impl PalsUi {
             riri.description = "Your first Pal.".into();
             riri.model_label = "claude-sonnet".into();
         }
+        ui
+    }
+
+    /// Seeded Pal desk scene: five delegated tasks
+    /// active (one waiting), list expanded, plus a
+    /// native subagent the strip must hide.
+    pub fn seeded_desk() -> Self {
+        let mut ui = Self::seeded_chat();
+        let task = |id: &str, title: &str, kind: &str, status: &str| DeskTask {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            provider_kind: kind.to_owned(),
+            parent_thread_id: Some("seed-thread".to_owned()),
+            delegation: true,
+            subagent: false,
+            running: status == "running",
+            waiting: status == "awaiting-approval",
+        };
+        ui.desk_parent = "seed-thread".to_owned();
+        ui.desk_fetched = vec![
+            task(
+                "desk-1",
+                "Audit the release checklist",
+                "claude-code",
+                "running",
+            ),
+            task(
+                "desk-2",
+                "Draft the changelog entry",
+                "codex",
+                "awaiting-approval",
+            ),
+            task(
+                "desk-3",
+                "Compare provider pricing",
+                "claude-code",
+                "running",
+            ),
+            task("desk-4", "Summarize yesterday's notes", "codex", "running"),
+            task("desk-5", "Watch the deploy queue", "claude-code", "running"),
+            DeskTask {
+                delegation: false,
+                subagent: true,
+                ..task("desk-sub", "Native subagent", "claude-code", "running")
+            },
+        ];
+        ui.desk_expanded = true;
+        ui.desk_pulse_on = true;
         ui
     }
 }
@@ -2932,6 +3146,185 @@ pub fn actions_menu(ui: &PalsUi, pal: &Pal, thread_id: &str, t: Tokens) -> El {
         .absolute(1040.0, 40.0)
 }
 
+/// v1 desk pill summary, verbatim.
+fn desk_summary(active: &[DeskTask]) -> String {
+    let approvals = active.iter().filter(|task| task.waiting).count();
+    match (active.len(), approvals) {
+        (1, 0) => "1 background task running".to_owned(),
+        (1, _) => "1 background task \u{b7} needs approval".to_owned(),
+        (n, 0) => format!("{n} background tasks running"),
+        (n, a) => format!("{n} background tasks \u{b7} {a} needs approval"),
+    }
+}
+
+/// Pal's Desk strip (v1 `PalDeskStrip`): invisible
+/// with no delegated background task running; a
+/// frosted pill above the composer expands inline to
+/// up to four tasks, each opening its thread. The
+/// caller hides it behind a blocking request, as v1
+/// ThreadPage does. The dot pulses on the 1.4s
+/// `desk_pulse_on` phase.
+pub fn desk_strip(ui: &PalsUi, pal: &Pal, t: Tokens) -> Option<El> {
+    let pulse_on = ui.desk_pulse_on;
+    let parent = pal.canonical_thread_id.as_deref()?;
+    let active = ui.desk_active(parent);
+    if active.is_empty() {
+        return None;
+    }
+    let summary = desk_summary(&active);
+    let has_approval = active.iter().any(|task| task.waiting);
+    let accent = if has_approval {
+        ring_color(t, Mark::Waiting)
+    } else {
+        t.accent_fg()
+    };
+    let expanded = ui.desk_expanded;
+    let mut strip = col()
+        .key("pal-desk-strip")
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .mb(8.0);
+    if expanded {
+        let mut list = col()
+            .key("pal-desk-list")
+            .w_full()
+            .max_w(420.0)
+            .padding(6.0)
+            .gap(2.0)
+            .radius(14.0)
+            .fill(t.composer.alpha(if t.dark { 0.94 } else { 0.96 }))
+            .border(1.0, t.wash(if t.dark { 0.12 } else { 0.1 }))
+            .shadow(
+                8.0,
+                24.0,
+                Color::BLACK.alpha(if t.dark { 0.42 } else { 0.12 }),
+            );
+        for task in active.iter().take(4) {
+            let waiting = task.waiting;
+            let row_accent = if waiting {
+                ring_color(t, Mark::Waiting)
+            } else {
+                t.accent_fg()
+            };
+            let title = if task.title.is_empty() {
+                "Background task".to_owned()
+            } else {
+                task.title.clone()
+            };
+            let id = task.id.clone();
+            list = list.child(
+                row()
+                    .key(format!("pal-desk-item-{}", task.id))
+                    .role("button")
+                    .label(format!(
+                        "{title} \u{2014} {}",
+                        if waiting { "Needs approval" } else { "Running" }
+                    ))
+                    .min_h(32.0)
+                    .items_center()
+                    .gap(8.0)
+                    .pl(8.0)
+                    .pr(10.0)
+                    .py(5.0)
+                    .radius(9.0)
+                    .hover(t.wash(if t.dark { 0.07 } else { 0.045 }))
+                    .on_press(move |s: &mut State| {
+                        s.pals_ui.intent = Some(Intent::OpenDeskThread(id.clone()));
+                    })
+                    .child(crate::settings::provider_mark(&task.provider_kind, 14.0, t))
+                    .child(
+                        label(&title, 12.5, 500.0, t.text)
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(5.0)
+                            .px(7.0)
+                            .py(2.0)
+                            .radius(999.0)
+                            .fill(row_accent.alpha(if t.dark { 0.16 } else { 0.12 }))
+                            .child(el().size(5.0, 5.0).radius(3.0).fill(row_accent))
+                            .child(label(
+                                if waiting { "Needs approval" } else { "Running" },
+                                11.0,
+                                500.0,
+                                row_accent,
+                            )),
+                    ),
+            );
+        }
+        if active.len() > 4 {
+            list = list.child(row().justify_center().py(2.0).child(label(
+                &format!("+{} more running", active.len() - 4),
+                11.0,
+                400.0,
+                t.dim(0.55),
+            )));
+        }
+        strip = strip.child(list);
+    }
+    let dot = el()
+        .size(12.0, 12.0)
+        .radius(6.0)
+        .fill(accent.alpha(if pulse_on { 0.24 } else { 0.1 }))
+        .center()
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(accent.alpha(if pulse_on { 1.0 } else { 0.65 })),
+        );
+    Some(
+        strip.child(
+            row()
+                .key("pal-desk-pill")
+                .role("button")
+                .label(format!(
+                    "{summary} \u{2014} {}",
+                    if expanded { "hide list" } else { "view tasks" }
+                ))
+                .h(28.0)
+                .items_center()
+                .gap(7.0)
+                .px(10.0)
+                .radius(999.0)
+                .fill(t.composer.alpha(if t.dark { 0.88 } else { 0.9 }))
+                .border(1.0, t.wash(if t.dark { 0.12 } else { 0.1 }))
+                .hover(t.accent().alpha(if t.dark { 0.14 } else { 0.08 }))
+                .shadow(
+                    4.0,
+                    14.0,
+                    Color::BLACK.alpha(if t.dark { 0.34 } else { 0.08 }),
+                )
+                .on_press(|s: &mut State| {
+                    s.pals_ui.desk_expanded = !s.pals_ui.desk_expanded;
+                })
+                .child(dot)
+                .child(label(&summary, 12.0, 500.0, t.text))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(3.0)
+                        .pl(2.0)
+                        .child(label(
+                            if expanded { "Hide" } else { "View" },
+                            11.5,
+                            500.0,
+                            t.dim(0.72),
+                        ))
+                        .child(
+                            icon(&crate::CHEV_D, 11.0)
+                                .color(t.dim(0.72))
+                                .rotate(if expanded { std::f32::consts::PI } else { 0.0 }),
+                        ),
+                ),
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3497,5 +3890,113 @@ mod tests {
             Some("Paused")
         );
         assert_eq!(smart_status(pal, Mark::None, "", 0), None);
+    }
+
+    fn desk_row(
+        id: &str,
+        parent: Option<&str>,
+        kind: &str,
+        status: &str,
+    ) -> crate::daemon::ThreadRow {
+        let delegation = matches!(kind, "delegated" | "both");
+        let subagent = matches!(kind, "subagent" | "both");
+        crate::daemon::ThreadRow {
+            id: id.to_owned(),
+            project_id: crate::daemon::FREE_CHAT_PROJECT_ID.to_owned(),
+            title: id.to_owned(),
+            pinned: false,
+            failed: false,
+            pending: status == "awaiting-approval",
+            running: status == "running",
+            settled: false,
+            snoozed: false,
+            archived: status == "archived",
+            child: delegation || subagent,
+            parent_thread_id: parent.map(str::to_owned),
+            delegation,
+            subagent,
+            machine_id: None,
+            worktree_branch: None,
+            updated_at: String::new(),
+            provider_kind: "claude-code".to_owned(),
+        }
+    }
+
+    #[test]
+    fn desk_merges_fetched_and_live_with_v1_filter() {
+        let mut ui = PalsUi::default();
+        // Fetched children: delegated running, native
+        // subagent running (hidden), delegated idle.
+        ui.apply_desk(
+            "pal-thread",
+            Ok(vec![
+                desk_row("a", Some("pal-thread"), "delegated", "running"),
+                desk_row("sub", Some("pal-thread"), "subagent", "running"),
+                desk_row("idle", Some("pal-thread"), "delegated", "idle"),
+                desk_row("both", Some("pal-thread"), "both", "running"),
+            ]),
+        );
+        let ids: Vec<String> = ui
+            .desk_active("pal-thread")
+            .iter()
+            .map(|task| task.id.clone())
+            .collect();
+        assert_eq!(ids, ["a", "both"], "delegated subagent still shows");
+        // Live feed replaces a fetched copy in place
+        // (a finished, both now waiting) and appends a
+        // live-only child; other parents never leak in.
+        ui.desk_expanded = true;
+        ui.fold_desk_live(&[
+            desk_row("a", Some("pal-thread"), "delegated", "idle"),
+            desk_row("both", Some("pal-thread"), "both", "awaiting-approval"),
+            desk_row("live", Some("pal-thread"), "delegated", "running"),
+            desk_row("other", Some("elsewhere"), "delegated", "running"),
+        ]);
+        let active = ui.desk_active("pal-thread");
+        let ids: Vec<&str> = active.iter().map(|task| task.id.as_str()).collect();
+        assert_eq!(ids, ["both", "live"]);
+        assert!(active[0].waiting);
+        assert_eq!(
+            desk_summary(&active),
+            "2 background tasks \u{b7} 1 needs approval"
+        );
+        assert_eq!(desk_summary(&active[1..]), "1 background task running");
+        assert_eq!(
+            desk_summary(&active[..1]),
+            "1 background task \u{b7} needs approval"
+        );
+        // Everything settles: list collapses (v1).
+        ui.fold_desk_live(&[desk_row("both", Some("pal-thread"), "both", "idle")]);
+        ui.apply_desk("pal-thread", Ok(Vec::new()));
+        assert!(ui.desk_active("pal-thread").is_empty());
+        assert!(!ui.desk_expanded);
+    }
+
+    #[test]
+    fn desk_read_staleness_and_row_press() {
+        let mut ui = PalsUi::default();
+        assert!(ui.desk_want("pal-thread", 100.0));
+        assert!(!ui.desk_want("pal-thread", 100.0), "one in flight");
+        // Failure is silent and keeps the last rows.
+        ui.apply_desk("pal-thread", Err("boom".into()));
+        assert!(!ui.desk_in_flight);
+        ui.apply_desk("pal-thread", Ok(Vec::new()));
+        assert!(!ui.desk_want("pal-thread", 104.9), "fresh copy");
+        assert!(ui.desk_want("pal-thread", 105.0), "5s stale (v1)");
+        ui.apply_desk("pal-thread", Ok(Vec::new()));
+        assert!(ui.desk_want("other-thread", 105.1), "new parent reads");
+        // Row press: offline refuses named, online opens.
+        ui.intent = Some(Intent::OpenDeskThread("a".into()));
+        assert!(matches!(
+            ui.take_intent(Link::Offline),
+            Some(Effect::Notice(_))
+        ));
+        ui.intent = Some(Intent::OpenDeskThread("a".into()));
+        assert_eq!(
+            ui.take_intent(Link::Online),
+            Some(Effect::OpenDeskThread {
+                thread_id: "a".into()
+            })
+        );
     }
 }

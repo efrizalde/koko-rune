@@ -2236,6 +2236,9 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
                     if let Some(strip) = checklist_strip(s, t) {
                         stack = stack.child(strip);
                     }
+                    if let Some(desk) = crate::pal_desk(s, t) {
+                        stack = stack.child(desk);
+                    }
                     stack.child(crate::composer(s, t))
                 }),
         )
