@@ -62,8 +62,12 @@ checked in code at `09a1116`):
 - `rest`: `FindJump` carries `matched_item_id`
   from the search jump target into resolution;
   seeded/test `FindHit` literals gain `item_id`.
-  Active find row wash light 0.035 -> 0.033 (exact
-  ref ink above), dark unchanged.
+- Dropped negative: active-row wash light
+  0.035 -> 0.033 painted the exact ref ink
+  (234,233,229 vs ref 234,233,228) but Δ8 fell
+  (below) — glyph AA over the row crosses more
+  thresholds than the 1/255 fill error cost.
+  Reverted; wash stays 0.035 both themes.
 - `transcript`: test `FindTarget` literal only.
   No palette files touched.
 
@@ -75,8 +79,13 @@ find light 95.6509, dark 95.3465, mean 95.4987
 (95.65/95.35 at 2dp). Panel 816,54-1256,220:
 96.1323 light / 95.6654 dark.
 
-After: pending CI snaps on this lane (filled in
-before merge; a negative reverts the wash step).
+Wash-step attempt (CI 52027175080 linux snaps at
+`de9f64c`, linux fmt/clippy/test/snaps green):
+find light 95.6420 (-0.0089), panel 96.0036
+(-0.1287), dark unchanged 95.3465 / 95.6654.
+Negative, reverted as above; the shipped lane is
+behaviour-only, seeded find frames back at the
+before numbers (re-measured on the revert CI).
 
 ## Left (named, not hidden)
 

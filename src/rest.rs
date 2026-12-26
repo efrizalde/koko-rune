@@ -7370,12 +7370,8 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     .py(5.0)
                     .px(8.0)
                     .radius(8.0)
-                    // Active row: ref light 234,233,228 over
-                    // panel 242,241,236 is wash 0.033 (0.035
-                    // painted 233,232,228); dark 53 over 46
-                    // is 0.035.
                     .fill(if active {
-                        t.wash(if t.dark { 0.035 } else { 0.033 })
+                        t.wash(0.035)
                     } else {
                         Color::TRANSPARENT
                     })
