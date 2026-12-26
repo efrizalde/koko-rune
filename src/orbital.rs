@@ -151,7 +151,7 @@ impl AgentState {
 fn has_sign_in(kind: &str) -> bool {
     matches!(
         kind,
-        "claude-code" | "codex" | "cursor" | "antigravity" | "grok-build"
+        "claude-code" | "codex" | "cursor" | "antigravity" | "grok-build" | "muse"
     )
 }
 

@@ -916,6 +916,7 @@ pub fn provider_color(key: &str, light: usize) -> u32 {
         "pi" => (0xDF_71AC, 0xBE_4081),
         "cursor" => (0x4A_BBD9, 0x16_89A6),
         "grok-build" => (0x99_C750, 0x65_8E24),
+        "muse" => (0x4C_93FF, 0x0B_5FD9),
         "acp" => (0xE9_BC5C, 0xAD_7817),
         _ => return 0x81_92AC,
     };
@@ -1948,7 +1949,7 @@ pub fn limit_card_title(card: LimitCard<'_>) -> String {
 
 /// Tracked-providers menu rows (v1 `TRACKABLE` =
 /// `PROVIDER_DISPLAY_NAME` keys, display order).
-pub const TRACKABLE: [&str; 9] = [
+pub const TRACKABLE: [&str; 10] = [
     "claude-code",
     "codex",
     "opencode",
@@ -1957,12 +1958,13 @@ pub const TRACKABLE: [&str; 9] = [
     "cursor",
     "antigravity",
     "grok-build",
+    "muse",
     "acp",
 ];
 
 /// Quota-source provider picker (v1 `PROVIDER_OPTIONS`
 /// = `PROVIDER_NAMES` entries; no ACP).
-pub const QUOTA_PROVIDERS: [&str; 8] = [
+pub const QUOTA_PROVIDERS: [&str; 9] = [
     "claude-code",
     "codex",
     "cursor",
@@ -1971,6 +1973,7 @@ pub const QUOTA_PROVIDERS: [&str; 8] = [
     "omp",
     "antigravity",
     "grok-build",
+    "muse",
 ];
 
 /// Provider display name (v1 `PROVIDER_NAMES`).
@@ -1984,6 +1987,7 @@ pub fn provider_name(kind: &str) -> &str {
         "omp" => "Oh My Pi",
         "antigravity" => "Antigravity",
         "grok-build" => "Grok Build",
+        "muse" => "Muse Code",
         "acp" => "ACP agent",
         other => other,
     }
@@ -2737,7 +2741,7 @@ pub fn stale_fix(entry: &ProviderLimits) -> Option<(String, Option<String>)> {
 /// Agents with an account to sign in to (v1
 /// `SIGN_IN_KINDS`): omp/OpenCode/pi use whatever keys
 /// the machine has, Grok Build signs in as itself.
-pub const SIGN_IN_KINDS: [&str; 4] = ["claude-code", "codex", "cursor", "antigravity"];
+pub const SIGN_IN_KINDS: [&str; 5] = ["claude-code", "codex", "cursor", "antigravity", "muse"];
 
 /// Whether `kind` has a Koko sign-in (v1 `hasSignIn`).
 pub fn has_sign_in(kind: &str) -> bool {
@@ -2746,7 +2750,7 @@ pub fn has_sign_in(kind: &str) -> bool {
 
 /// Browser sign-in kinds (v1 `supportsBrowserLogin`).
 pub fn supports_browser_login(kind: &str) -> bool {
-    matches!(kind, "claude-code" | "codex" | "cursor")
+    matches!(kind, "claude-code" | "codex" | "cursor" | "muse")
 }
 
 /// Paste-code kinds (v1 `supportsPasteCode`).
@@ -3571,11 +3575,11 @@ pub struct QueueHold {
 }
 
 /// Agents whose running turn accepts steering (v1
-/// 9f61367 `STEERABLE`); others only queue.
+/// 7d6028d `STEERABLE`); others only queue.
 pub fn can_steer(kind: &str) -> bool {
     matches!(
         kind,
-        "claude-code" | "codex" | "cursor" | "pi" | "omp" | "antigravity" | "grok-build"
+        "claude-code" | "codex" | "cursor" | "pi" | "omp" | "antigravity" | "grok-build" | "muse"
     )
 }
 
@@ -8256,6 +8260,8 @@ mod tests {
         assert!(!can_steer("opencode"));
         // 9f61367 STEERABLE gains grok-build.
         assert!(can_steer("grok-build"));
+        // 7d6028d STEERABLE gains muse.
+        assert!(can_steer("muse"));
         // Queue-join gating + palQueueNote (v1 steering.ts).
         assert!(supports_pal_join(&[PAL_QUEUE_JOIN_FEATURE.into()]));
         assert!(!supports_pal_join(&["queue.pause.v1".into()]));
@@ -8993,6 +8999,8 @@ mod tests {
         assert!(matches!(f.outbox.last(), Some(Call::LoginStart { .. })));
         // Provider marks helpers.
         assert!(has_sign_in("cursor") && !has_sign_in("omp"));
+        assert!(has_sign_in("muse") && supports_browser_login("muse"));
+        assert_eq!(provider_name("muse"), "Muse Code");
         assert_eq!(initial_login_mode("antigravity"), "terminal");
         assert_eq!(initial_login_mode("codex"), "browser");
         assert_eq!(account_color_rgb(Some("blue"), false), Some(0x0001_69CC));

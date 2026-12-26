@@ -13269,12 +13269,13 @@ pub struct ToolSheet {
     pub operations: Option<Vec<(String, String)>>,
 }
 
-const GATEWAY_HARNESSES: [&str; 7] = [
+const GATEWAY_HARNESSES: [&str; 8] = [
     "claude-code",
     "codex",
     "opencode",
     "cursor",
     "grok-build",
+    "muse",
     "omp",
     "acp",
 ];
@@ -13289,6 +13290,7 @@ fn provider_display_name(kind: &str) -> &str {
         "cursor" => "Cursor",
         "antigravity" => "Antigravity",
         "grok-build" => "Grok Build",
+        "muse" => "Muse Code",
         "acp" => "Added agents",
         other => other,
     }

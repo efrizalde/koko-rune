@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::{REFRESH, SEARCH, State, Tokens, font, label};
 
 /// Providers the picker asks (v1 `SESSION_PROVIDERS`).
-pub const SESSION_PROVIDERS: [&str; 8] = [
+pub const SESSION_PROVIDERS: [&str; 9] = [
     "claude-code",
     "codex",
     "opencode",
@@ -25,6 +25,7 @@ pub const SESSION_PROVIDERS: [&str; 8] = [
     "omp",
     "cursor",
     "antigravity",
+    "muse",
     "acp",
 ];
 
@@ -42,6 +43,7 @@ pub fn provider_display_name(kind: &str) -> &str {
         "cursor" => "Cursor",
         "antigravity" => "Antigravity",
         "grok-build" => "Grok Build",
+        "muse" => "Muse Code",
         "acp" => "ACP agent",
         other => other,
     }

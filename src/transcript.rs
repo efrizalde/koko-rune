@@ -5545,6 +5545,7 @@ pub fn agent_name(kind: &str) -> &'static str {
         "pi" | "omp" => "Pi",
         "cursor" => "Cursor",
         "grok-build" => "Grok",
+        "muse" => "Muse",
         _ => "the agent",
     }
 }
