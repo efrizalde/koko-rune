@@ -46,6 +46,7 @@ mod daemon;
 mod diff_comments;
 mod dock;
 mod dock_rpc;
+mod drafts;
 mod edit_menu;
 mod editors;
 mod features;
@@ -2395,7 +2396,7 @@ fn open_prompt_link(s: &mut State, link: features::PromptLink) {
     s.settings.open = false;
     s.settings.schedules_open = false;
     s.rest.page = rest::Page::Home;
-    s.new_chat = true;
+    enter_new_chat(s);
     let text = match &link.pull_request {
         Some(pr) => format!("{}\n\nPull request: {pr}", link.text),
         None => link.text.clone(),
@@ -3637,6 +3638,25 @@ struct State {
     /// Unreadable quotes file left untouched:
     /// chips stay session-only (v1 persist).
     quotes_blocked: bool,
+    /// New-chat unsent text while another
+    /// surface holds the composer (v1 free
+    /// draft); the live draft while `new_chat`.
+    free_draft: String,
+    /// Stored composer drafts by key (v1
+    /// `composer/drafts.ts`): thread + free
+    /// text across restarts, synced from the
+    /// live/per-thread drafts each poll.
+    stored_drafts: Vec<drafts::StoredDraft>,
+    /// Serialized drafts as last persisted (or
+    /// loaded), so a frame saves only on change.
+    drafts_saved: String,
+    /// Unreadable drafts file left untouched:
+    /// drafts stay session-only (v1 persist).
+    drafts_blocked: bool,
+    /// Pal ids whose stored draft was already
+    /// offered back, so a cleared Pal draft is
+    /// never resurrected by the restore.
+    draft_pals_seen: Vec<String>,
     /// Pasted keys held by the secret catcher (v1
     /// `secretQueue`): head resolves first.
     secret_queue: Vec<HeldSecret>,
@@ -3830,6 +3850,11 @@ impl Default for State {
             next_quote_key: 1,
             quotes_saved: "[]".to_owned(),
             quotes_blocked: false,
+            free_draft: String::new(),
+            stored_drafts: Vec::new(),
+            drafts_saved: "[]".to_owned(),
+            drafts_blocked: false,
+            draft_pals_seen: Vec::new(),
             secret_queue: Vec::new(),
             secret_form: None,
             secret_kept: Vec::new(),
@@ -4042,8 +4067,23 @@ impl State {
         }
         // Per-thread composer drafts (v1 composerDrafts):
         // stash the leaving thread's unsent text, restore
-        // the arriving thread's. New-chat drafts stay put.
-        if !self.new_chat && idx != self.selected {
+        // the arriving thread's. Leaving new chat stashes
+        // the free draft the same way, so its text never
+        // leaks into the arriving thread's composer.
+        if self.new_chat {
+            // A held key is never saved as a draft (v1).
+            let held = !self.secret_queue.is_empty();
+            if held {
+                self.secret_queue.clear();
+                self.secret_form = None;
+            }
+            let text = std::mem::take(&mut self.draft.text);
+            self.free_draft = if held { String::new() } else { text };
+            if let Some(th) = self.thread_at_mut(idx) {
+                self.draft = TextEdit::new(std::mem::take(&mut th.draft));
+            }
+            self.secret_seen_draft = self.draft.text.clone();
+        } else if idx != self.selected {
             let leaving = self.selected;
             // A held key is never saved as a draft
             // (v1): leaving drops the queue and the
@@ -4817,6 +4857,17 @@ impl State {
         // (archived/inbound excluded inside, #1888), so a
         // run hidden by a filter still counts in the set.
         let compare_labels = daemon::comparison_labels(&lists.threads);
+        // Stored drafts (v1 drafts.ts) restore onto
+        // rows with no in-session draft; the live
+        // thread is excluded, its composer text is
+        // the source and a cleared draft must not
+        // resurrect from the store.
+        let stored_drafts = self.stored_drafts.clone();
+        let live_id = if self.new_chat {
+            String::new()
+        } else {
+            current_thread_id(self)
+        };
         let row = |t: &daemon::ThreadRow| {
             let kept = prior.iter().find(|(id, _, _, _)| id == &t.id);
             Thread {
@@ -4837,7 +4888,16 @@ impl State {
                 settled: t.settled || kept.is_some_and(|(_, _, settled, _)| *settled),
                 snoozed: t.snoozed,
                 machine_id: t.machine_id.clone(),
-                draft: kept.map_or_else(String::new, |(_, _, _, draft)| draft.clone()),
+                draft: {
+                    let held = kept.map_or_else(String::new, |(_, _, _, draft)| draft.clone());
+                    if held.is_empty() && t.id != live_id {
+                        drafts::text_for(&stored_drafts, &drafts::thread_key(&t.id))
+                            .unwrap_or_default()
+                            .to_owned()
+                    } else {
+                        held
+                    }
+                },
                 worktree_branch: t.worktree_branch.clone(),
                 updated_at: t.updated_at.clone(),
                 provider_kind: t.provider_kind.clone(),
@@ -4986,6 +5046,20 @@ impl State {
             self.selected = 0;
         } else if self.selected >= count {
             self.selected = count - 1;
+        }
+        // First lists after a restart: the selected
+        // thread's restored draft enters the
+        // composer (later refreshes exclude the
+        // live thread above, so this cannot
+        // resurrect a cleared draft).
+        if !self.new_chat && self.draft.text.is_empty() && self.open_thread.is_empty() {
+            let selected = self.selected;
+            if let Some(th) = self.thread_at_mut(selected)
+                && !th.draft.is_empty()
+            {
+                self.draft = TextEdit::new(std::mem::take(&mut th.draft));
+                self.secret_seen_draft = self.draft.text.clone();
+            }
         }
         // A daemon-side mode change (plan approved)
         // renames the chip on the next list; an in-flight
@@ -6307,7 +6381,7 @@ fn action_row(key: &str, glyph: &'static Icon, name: &str, s: &State, t: Tokens,
     if key == "new-chat" {
         row_ = row_.on_press(|s: &mut State| {
             s.record_nav();
-            s.new_chat = true;
+            enter_new_chat(s);
             s.pals_ui.close_group();
             s.interaction = s.draft_interaction;
             s.transcript.clear();
@@ -6530,7 +6604,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
             t.pack(0x006C_B4EE),
             |s: &mut State| {
                 s.record_nav();
-                s.new_chat = true;
+                enter_new_chat(s);
                 s.pals_ui.close_group();
                 s.transcript.clear();
             },
@@ -14485,6 +14559,19 @@ fn setup(s: &mut State, waker: rune::Waker) {
     );
     s.quotes_saved = quote::quotes_json(&persisted.quotes).to_string();
     s.quotes = persisted.quotes;
+    // Stored composer drafts (v1 drafts.ts)
+    // load live only; thread rows and the free
+    // draft pick them up as lists land.
+    let stored = drafts::load_persisted();
+    s.drafts_blocked = stored.blocked;
+    if let Some(notice) = stored.notice {
+        s.rest.notice = Some(notice);
+    }
+    s.free_draft = drafts::text_for(&stored.drafts, drafts::FREE_KEY)
+        .unwrap_or_default()
+        .to_owned();
+    s.drafts_saved = drafts::drafts_json(&stored.drafts).to_string();
+    s.stored_drafts = stored.drafts;
     s.features.follow.load();
     // What's new: first-install marker before
     // connecting, launch decision armed (v1
@@ -14531,6 +14618,151 @@ fn dock_context(s: &State) -> (String, String, String, String) {
         index += 1;
     }
     (String::new(), String::new(), "Global".into(), String::new())
+}
+
+/// Enter the new-chat surface, swapping drafts
+/// (v1 free draft): the leaving thread/Pal keeps
+/// its unsent text, the free draft returns to
+/// the composer. A held secret is dropped, never
+/// saved as a draft (v1).
+pub(crate) fn enter_new_chat(s: &mut State) {
+    if s.new_chat {
+        return;
+    }
+    let held = !s.secret_queue.is_empty();
+    if held {
+        s.secret_queue.clear();
+        s.secret_form = None;
+    }
+    let text = std::mem::take(&mut s.draft.text);
+    let text = if held { String::new() } else { text };
+    if let Some(pal_id) = current_pal(s).map(|pal| pal.id.clone()) {
+        if let Some(pal) = s.pals_ui.pals.iter_mut().find(|pal| pal.id == pal_id) {
+            pal.draft = text;
+        }
+    } else if let Some(th) = s.thread_at_mut(s.selected) {
+        th.draft = text;
+    }
+    s.draft = TextEdit::new(std::mem::take(&mut s.free_draft));
+    s.secret_seen_draft = s.draft.text.clone();
+    s.new_chat = true;
+}
+
+/// Leave new chat for the selected thread,
+/// swapping drafts back (nav restore): the
+/// free draft stashes, the thread's returns.
+pub(crate) fn leave_new_chat(s: &mut State) {
+    if !s.new_chat {
+        return;
+    }
+    let held = !s.secret_queue.is_empty();
+    if held {
+        s.secret_queue.clear();
+        s.secret_form = None;
+    }
+    let text = std::mem::take(&mut s.draft.text);
+    s.free_draft = if held { String::new() } else { text };
+    if let Some(th) = s.thread_at_mut(s.selected) {
+        s.draft = TextEdit::new(std::mem::take(&mut th.draft));
+    }
+    s.secret_seen_draft = s.draft.text.clone();
+    s.new_chat = false;
+}
+
+/// Sync the stored draft store from the live,
+/// per-thread, Pal and free drafts (v1 `keep`
+/// per key): visited keys update or forget,
+/// unvisited keys (thread not listed yet)
+/// survive. A Pal seen first gets its stored
+/// draft offered back once.
+fn sync_stored_drafts(s: &mut State) {
+    let free = if s.new_chat {
+        s.draft.text.clone()
+    } else {
+        s.free_draft.clone()
+    };
+    drafts::keep(&mut s.stored_drafts, drafts::FREE_KEY, &free);
+    let pal_open = current_pal(s).map(|pal| pal.id.clone());
+    let mut index = 0;
+    let mut visited: Vec<(String, String)> = Vec::new();
+    for th in s
+        .projects
+        .iter()
+        .flat_map(|p| p.threads.iter())
+        .chain(s.recents.iter())
+    {
+        if !th.id.is_empty() {
+            let live = index == s.selected && !s.new_chat && pal_open.is_none();
+            let text = if live {
+                s.draft.text.clone()
+            } else {
+                th.draft.clone()
+            };
+            visited.push((drafts::thread_key(&th.id), text));
+        }
+        index += 1;
+    }
+    for (key, text) in visited {
+        drafts::keep(&mut s.stored_drafts, &key, &text);
+    }
+    let pals: Vec<(String, Option<String>, String)> = s
+        .pals_ui
+        .pals
+        .iter()
+        .map(|pal| {
+            (
+                pal.id.clone(),
+                pal.canonical_thread_id.clone(),
+                pal.draft.clone(),
+            )
+        })
+        .collect();
+    for (pal_id, thread_id, held) in pals {
+        let Some(thread_id) = thread_id.filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let key = drafts::thread_key(&thread_id);
+        if pal_open.as_deref() == Some(pal_id.as_str()) {
+            let text = s.draft.text.clone();
+            drafts::keep(&mut s.stored_drafts, &key, &text);
+            if !s.draft_pals_seen.contains(&pal_id) {
+                s.draft_pals_seen.push(pal_id);
+            }
+        } else if !s.draft_pals_seen.contains(&pal_id) {
+            s.draft_pals_seen.push(pal_id.clone());
+            if held.is_empty()
+                && let Some(text) = drafts::text_for(&s.stored_drafts, &key).map(str::to_owned)
+                && let Some(pal) = s.pals_ui.pals.iter_mut().find(|pal| pal.id == pal_id)
+            {
+                pal.draft = text;
+            }
+        } else {
+            drafts::keep(&mut s.stored_drafts, &key, &held);
+        }
+    }
+}
+
+/// Persist stored drafts when they changed
+/// since the last write: live only, blocked
+/// files stay untouched, a held secret never
+/// reaches disk, and a failed write is named
+/// once per change.
+fn persist_drafts(s: &mut State) {
+    if s.client.is_none() || s.drafts_blocked {
+        return;
+    }
+    sync_stored_drafts(s);
+    if !s.secret_queue.is_empty() {
+        return;
+    }
+    let json = drafts::drafts_json(&s.stored_drafts).to_string();
+    if json == s.drafts_saved {
+        return;
+    }
+    s.drafts_saved = json;
+    if let Err(reason) = drafts::save_persisted(&s.stored_drafts) {
+        s.rest.notice = Some(format!("Drafts could not be saved: {reason}"));
+    }
 }
 
 /// Persist staged chips when they changed since
@@ -14581,6 +14813,7 @@ fn apply_clipboard_paste(s: &mut State) -> bool {
 )]
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     persist_quotes(s);
+    persist_drafts(s);
     if apply_clipboard_paste(s) {
         return true;
     }
@@ -18630,6 +18863,53 @@ mod tests {
         assert!(rt.find("draft-marker").is_some(), "draft pencil paints");
         assert!(rt.find("worktree-marker").is_some(), "worktree fork paints");
         assert!(rt.find("activity-list").is_some());
+    }
+
+    #[test]
+    fn free_and_thread_drafts_swap_and_sync_to_store() {
+        let mut s = State {
+            selected: 0,
+            draft: TextEdit::new("thread words"),
+            free_draft: "free words".into(),
+            ..State::default()
+        };
+        if let Some(th) = s.thread_at_mut(0) {
+            th.id = "t1".into();
+        }
+        // Entering new chat stashes the thread draft
+        // and restores the free draft (v1 free draft);
+        // leaving restores the thread's, no leak.
+        enter_new_chat(&mut s);
+        assert!(s.new_chat);
+        assert_eq!(s.draft.text, "free words");
+        assert_eq!(
+            s.thread_at(0).map(|th| th.draft.as_str()),
+            Some("thread words")
+        );
+        s.draft = TextEdit::new("free words, more");
+        s.select_thread(0);
+        assert!(!s.new_chat);
+        assert_eq!(s.draft.text, "thread words");
+        assert_eq!(s.free_draft, "free words, more");
+        // Sync keeps both keys; clearing the live
+        // draft forgets its key (v1 keep).
+        sync_stored_drafts(&mut s);
+        assert_eq!(
+            drafts::text_for(&s.stored_drafts, "thread:t1"),
+            Some("thread words")
+        );
+        assert_eq!(
+            drafts::text_for(&s.stored_drafts, drafts::FREE_KEY),
+            Some("free words, more")
+        );
+        s.draft = TextEdit::default();
+        sync_stored_drafts(&mut s);
+        assert_eq!(drafts::text_for(&s.stored_drafts, "thread:t1"), None);
+        assert_eq!(
+            drafts::text_for(&s.stored_drafts, drafts::FREE_KEY),
+            Some("free words, more"),
+            "unvisited-by-clear free draft survives"
+        );
     }
 
     #[test]

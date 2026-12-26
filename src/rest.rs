@@ -4979,7 +4979,17 @@ pub(crate) fn move_project_to_space(s: &mut State, project_id: &str, space_id: &
 /// Apply one history entry (back/forward share
 /// the surface restore).
 fn apply_nav(s: &mut State, entry: NavEntry) {
+    // Drafts swap with the surface (v1 free
+    // draft): entering stashes the leaving
+    // thread's text before selection moves,
+    // leaving restores the arriving thread's.
+    if entry.new_chat && !s.new_chat {
+        crate::enter_new_chat(s);
+    }
     s.selected = entry.selected.min(s.thread_count().saturating_sub(1));
+    if !entry.new_chat && s.new_chat {
+        crate::leave_new_chat(s);
+    }
     s.rest.page = entry.page;
     s.new_chat = entry.new_chat;
     s.settings.open = entry.settings_open;
@@ -5501,7 +5511,7 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             s.rest.page = Page::Home;
             s.settings.open = false;
             s.settings.schedules_open = false;
-            s.new_chat = true;
+            crate::enter_new_chat(s);
             s.transcript.clear();
         }
         PaletteAction::OpenTasks => {
