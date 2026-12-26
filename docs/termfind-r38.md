@@ -46,7 +46,10 @@ read at latest main `6b5042c`
 - ⌘G/⇧⌘G yield when the terminal is focused, a
   non-home page is up, or Settings is open (v1
   `findPane`); Escape closes the terminal menus.
-- Cursor blink: DECSCUSR odd/even blink, DECSET 12
+- Cursor blink: DECSCUSR odd/even blink (its
+  intermediate-space parse was dead — `CSI Ps SP q`
+  never matched, so shape never changed either),
+  DECSET 12
   pane option (default on, DECRQM 12 answers it),
   600 ms toggle only while focused + window visible
   (hidden window skips, v1 interval check), typing

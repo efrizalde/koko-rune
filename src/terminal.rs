@@ -3211,9 +3211,14 @@ impl Session {
             return;
         };
         let body = &rest[..rest.len() - final_byte.len_utf8()];
-        let (prefix, raw) = match body.strip_prefix(['?', '>', '!', ' ', '$']) {
-            Some(stripped) => (body.chars().next().unwrap_or('\0'), stripped),
-            None => ('\0', body),
+        // Intermediate space trails the params
+        // (DECSCUSR `CSI Ps SP q`); the rest lead.
+        let (prefix, raw) = match body.strip_suffix(' ') {
+            Some(stripped) => (' ', stripped),
+            None => match body.strip_prefix(['?', '>', '!', '$']) {
+                Some(stripped) => (body.chars().next().unwrap_or('\0'), stripped),
+                None => ('\0', body),
+            },
         };
         let (raw, decrqm) = match raw.strip_suffix('$') {
             Some(stripped) if final_byte == 'p' && prefix == '?' => (stripped, true),
