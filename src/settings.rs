@@ -2582,6 +2582,14 @@ pub struct Settings {
     /// Window-material variant being edited; `None` follows
     /// the current mode.
     pub window_variant: Option<crate::theme::Variant>,
+    /// Window material per variant, `[dark, light]` (v1
+    /// `appearance.window`); loaded live from
+    /// `appearance.json`, seeded scenes keep the solid
+    /// reference state.
+    pub window_material: [VariantMaterial; 2],
+    /// Advanced disclosure per variant, `[dark, light]`
+    /// (v1 `advancedOpen`, session-only).
+    pub material_advanced_open: [bool; 2],
     pub icon_pack: usize,
     pub mask_sensitive: bool,
     pub typeset_math: bool,
@@ -2853,6 +2861,8 @@ impl Default for Settings {
             theme_target: None,
             theme_sheet: None,
             window_variant: None,
+            window_material: [VariantMaterial::SEEDED; 2],
+            material_advanced_open: [false; 2],
             icon_pack: 0,
             mask_sensitive: false,
             typeset_math: true,
@@ -3097,8 +3107,35 @@ impl Settings {
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
         self.theme = appearance_theme(doc.as_ref());
+        self.window_material = migrate_window(doc.as_ref());
         self.appearance_path = Some(path);
         resolved_mode(self.theme, launch_mode())
+    }
+
+    /// One variant's window material, edited and saved
+    /// (v1 `setWindowMaterial`): the edit normalizes
+    /// through the v3 shape and the whole appearance
+    /// file rewrites (`{version: 3, theme, window}`),
+    /// siblings preserved. Seeded scenes (no path) edit
+    /// in memory only. A failed write keeps the shown
+    /// value and names itself on stderr, like the theme
+    /// pick; v1 reverts and toasts, owed with the toast
+    /// seam here.
+    pub fn set_window_material(
+        &mut self,
+        variant: crate::theme::Variant,
+        edit: impl Fn(&mut VariantMaterial),
+    ) {
+        let at = usize::from(!variant.is_dark());
+        edit(&mut self.window_material[at]);
+        self.window_material[at] =
+            VariantMaterial::normalize(Some(&self.window_material[at].to_json()), None);
+        let Some(path) = self.appearance_path.clone() else {
+            return;
+        };
+        if let Err(reason) = save_window_material(&path, self.theme, self.window_material) {
+            eprintln!("window material not saved: {reason}");
+        }
     }
 
     /// Adopts a daemon settings document: known fields land
@@ -5092,12 +5129,281 @@ impl Settings {
     }
 }
 
-/// Device-local switch keys and their v1 preference names
-/// (04b022b): `platform/prefs.ts` app.json keys, plus the
-/// two shell-persist keys (`koko.askBeforeClose`,
-/// `koko.files.wrap`). These never enter daemon settings;
-/// `patch` writes them to `device-prefs.json` instead.
-/// `None` = not a device-local switch.
+/// One variant's window material (v1
+/// `platform/translucency.ts` `VariantMaterial` at
+/// `6b5042c`): persisted in `appearance.json` under
+/// `window.dark` / `window.light`, never the daemon doc.
+/// The native backdrop itself (macOS vibrancy / Windows
+/// DWM mica-acrylic / blur radius) has no Rune substrate
+/// yet, so the choice is stored and painted honestly
+/// while the window stays solid on this system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VariantMaterial {
+    pub translucent: bool,
+    pub contrast_boost: u8,
+    pub clear_backdrop: bool,
+    pub sidebar_opacity: u8,
+    pub content_opacity: u8,
+    pub last_content_opacity: u8,
+    pub blur: Option<u8>,
+    pub surface_opacity: Option<u8>,
+}
+
+impl VariantMaterial {
+    /// Seeded-scene state: the reference captures pin a
+    /// solid window (`Contrast 0%` summary only).
+    pub const SEEDED: Self = Self {
+        translucent: false,
+        contrast_boost: 0,
+        clear_backdrop: false,
+        sidebar_opacity: 80,
+        content_opacity: 100,
+        last_content_opacity: 90,
+        blur: None,
+        surface_opacity: None,
+    };
+
+    /// v1 `defaultVariantMaterial`: translucent
+    /// sidebar-only on macOS/Windows (blur 64 on macOS,
+    /// Auto/Mica on Windows), solid on Linux without a
+    /// blur-capable compositor (the sharp defaults).
+    fn platform_default() -> Self {
+        if cfg!(target_os = "linux") {
+            Self {
+                translucent: false,
+                sidebar_opacity: 97,
+                last_content_opacity: 97,
+                surface_opacity: Some(95),
+                ..Self::SEEDED
+            }
+        } else {
+            Self {
+                translucent: true,
+                blur: if cfg!(target_os = "macos") {
+                    Some(64)
+                } else {
+                    None
+                },
+                ..Self::SEEDED
+            }
+        }
+    }
+
+    /// Content opacity 100 is the "Sidebar only" preset
+    /// (v1 `isSidebarOnly`).
+    pub fn sidebar_only(self) -> bool {
+        self.content_opacity >= 100
+    }
+
+    /// v1 `normalizeVariantMaterial`: anything unusable
+    /// falls back to the platform default, numbers clamp
+    /// then round (`integerInRange`).
+    fn normalize(
+        value: Option<&serde_json::Value>,
+        legacy_boost: Option<&serde_json::Value>,
+    ) -> Self {
+        let fallback = Self::platform_default();
+        let get = |key: &str| value.and_then(|v| v.get(key));
+        let ranged = |raw: Option<&serde_json::Value>, min: u8, max: u8, or: u8| {
+            raw.and_then(serde_json::Value::as_f64)
+                .filter(|n| n.is_finite())
+                .map_or(or, |n| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "clamped to the u8 range first"
+                    )]
+                    let clamped = n.round().clamp(f64::from(min), f64::from(max)) as u8;
+                    clamped
+                })
+        };
+        Self {
+            translucent: match get("material").and_then(serde_json::Value::as_str) {
+                Some("solid") => false,
+                Some("translucent") => true,
+                _ => fallback.translucent,
+            },
+            contrast_boost: ranged(get("contrastBoost").or(legacy_boost), 0, 200, 0),
+            clear_backdrop: get("clearBackdrop") == Some(&serde_json::json!(true)),
+            sidebar_opacity: ranged(get("sidebarOpacity"), 0, 100, fallback.sidebar_opacity),
+            content_opacity: ranged(get("contentOpacity"), 0, 100, fallback.content_opacity),
+            // 100 would make the preset restore itself.
+            last_content_opacity: match get("lastContentOpacity")
+                .and_then(serde_json::Value::as_f64)
+            {
+                Some(n) if n.is_finite() && n < 99.5 => ranged(
+                    get("lastContentOpacity"),
+                    0,
+                    99,
+                    fallback.last_content_opacity,
+                ),
+                _ => fallback.last_content_opacity,
+            },
+            blur: match get("blur") {
+                Some(serde_json::Value::Null) => None,
+                Some(raw) if raw.as_f64().is_some_and(f64::is_finite) => {
+                    Some(ranged(Some(raw), 1, 64, 1))
+                }
+                _ => fallback.blur,
+            },
+            surface_opacity: match get("surfaceOpacity") {
+                Some(serde_json::Value::Null) => None,
+                Some(raw) if raw.as_f64().is_some_and(f64::is_finite) => {
+                    Some(ranged(Some(raw), 0, 100, 0))
+                }
+                _ => fallback.surface_opacity,
+            },
+        }
+    }
+
+    /// A saved v2 variant (`opacity`, `sidebarOnly`) as
+    /// the v3 fields (v1 `migrateV2`).
+    fn migrate_v2(value: Option<&serde_json::Value>) -> Self {
+        let fallback = Self::platform_default();
+        let opacity = value
+            .and_then(|v| v.get("opacity"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|n| n.is_finite())
+            .map_or(fallback.sidebar_opacity, |n| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to the u8 range first"
+                )]
+                let clamped = n.round().clamp(15.0, 100.0) as u8;
+                clamped
+            });
+        let sidebar_only = value
+            .and_then(|v| v.get("sidebarOnly"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let saved_opacity = value
+            .and_then(|v| v.get("opacity"))
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(f64::is_finite);
+        let mut doc = serde_json::json!({
+            "sidebarOpacity": opacity,
+            "contentOpacity": if sidebar_only { 100 } else { opacity },
+            "lastContentOpacity": if !saved_opacity {
+                fallback.last_content_opacity
+            } else if opacity < 100 {
+                opacity
+            } else {
+                90
+            },
+        });
+        if let (Some(obj), Some(src)) = (doc.as_object_mut(), value) {
+            for key in ["material", "blur"] {
+                if let Some(raw) = src.get(key) {
+                    obj.insert(key.to_owned(), raw.clone());
+                }
+            }
+        }
+        Self::normalize(Some(&doc), None)
+    }
+
+    fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "material": if self.translucent { "translucent" } else { "solid" },
+            "contrastBoost": self.contrast_boost,
+            "clearBackdrop": self.clear_backdrop,
+            "sidebarOpacity": self.sidebar_opacity,
+            "contentOpacity": self.content_opacity,
+            "lastContentOpacity": self.last_content_opacity,
+            "blur": self.blur,
+            "surfaceOpacity": self.surface_opacity,
+        })
+    }
+
+    /// The collapsed Advanced summary (v1
+    /// `WindowMaterialSection`): contrast always, the
+    /// opacity trio while translucent; the backdrop word
+    /// only paints on vibrancy/DWM, which Rune lacks.
+    fn summary(self, variant: crate::theme::Variant) -> String {
+        let mut parts = vec![format!("Contrast {}%", self.contrast_boost)];
+        if self.translucent {
+            parts.push(format!("Sidebar {}%", self.sidebar_opacity));
+            parts.push(format!("Content {}%", self.content_opacity));
+            if !self.sidebar_only() {
+                parts.push(format!(
+                    "Surface {}%",
+                    self.surface_opacity
+                        .unwrap_or(if variant.is_dark() { 55 } else { 70 })
+                ));
+            }
+        }
+        parts.join(" · ")
+    }
+
+    /// v1 `advancedDefaults` + `isAdvancedDefault` (the
+    /// Sidebar only preset aside): Reset is disabled at
+    /// the defaults.
+    fn advanced_default(self, variant: crate::theme::Variant) -> bool {
+        let d = Self::platform_default();
+        self.contrast_boost == 0
+            && !self.clear_backdrop
+            && self.sidebar_opacity == d.sidebar_opacity
+            && self.blur == d.blur
+            && (self.sidebar_only() || self.content_opacity == d.last_content_opacity)
+            && (self.surface_opacity == d.surface_opacity
+                || (d.surface_opacity.is_none()
+                    && self.surface_opacity == Some(if variant.is_dark() { 55 } else { 70 })))
+    }
+
+    fn reset_advanced(&mut self) {
+        let d = Self::platform_default();
+        self.contrast_boost = 0;
+        self.clear_backdrop = false;
+        self.sidebar_opacity = d.sidebar_opacity;
+        self.content_opacity = if self.sidebar_only() {
+            100
+        } else {
+            d.last_content_opacity
+        };
+        self.last_content_opacity = d.last_content_opacity;
+        self.blur = d.blur;
+        self.surface_opacity = d.surface_opacity;
+    }
+}
+
+/// v1 `migrateWindow`: the saved `window` map as
+/// `[dark, light]`. v3 normalizes (an early shared
+/// `contrastBoost` folds in), v2 migrates its single
+/// opacity, the unversioned glass switch keeps
+/// whole-window glass, anything else is the defaults.
+fn migrate_window(doc: Option<&serde_json::Value>) -> [VariantMaterial; 2] {
+    let window = doc.and_then(|d| d.get("window"));
+    let variant = |name: &str| window.and_then(|w| w.get(name));
+    match doc
+        .and_then(|d| d.get("version"))
+        .and_then(serde_json::Value::as_i64)
+    {
+        Some(3) => {
+            let legacy = doc.and_then(|d| d.get("contrastBoost"));
+            [
+                VariantMaterial::normalize(variant("dark"), legacy),
+                VariantMaterial::normalize(variant("light"), legacy),
+            ]
+        }
+        Some(2) => [
+            VariantMaterial::migrate_v2(variant("dark")),
+            VariantMaterial::migrate_v2(variant("light")),
+        ],
+        None if doc.and_then(|d| d.get("translucent")) == Some(&serde_json::json!(true)) => {
+            let glass = VariantMaterial {
+                translucent: true,
+                sidebar_opacity: 90,
+                content_opacity: 90,
+                last_content_opacity: 90,
+                blur: Some(64),
+                ..VariantMaterial::platform_default()
+            };
+            [glass; 2]
+        }
+        _ => [VariantMaterial::platform_default(); 2],
+    }
+}
+
 /// v1 settings/appearance.ts `migrate`: only an explicit
 /// light/dark survives; missing, corrupt, or unknown reads
 /// as system (2), the fresh-install default.
@@ -5190,6 +5496,47 @@ fn save_appearance(path: &std::path::Path, theme: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+/// Writes the window material into the appearance file
+/// (v1 `apply` with persist): version 3, the held theme
+/// choice, both variants; sibling keys survive. Temp
+/// file + rename like `save_appearance`.
+fn save_window_material(
+    path: &std::path::Path,
+    theme: usize,
+    window: [VariantMaterial; 2],
+) -> Result<(), String> {
+    let mut doc = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("version".to_owned(), serde_json::json!(3));
+        obj.insert(
+            "theme".to_owned(),
+            serde_json::Value::String(["light", "dark", "system"][theme.min(2)].to_owned()),
+        );
+        obj.insert(
+            "window".to_owned(),
+            serde_json::json!({
+                "dark": window[0].to_json(),
+                "light": window[1].to_json(),
+            }),
+        );
+    }
+    let root = path.parent().ok_or("no app data directory")?;
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Device-local switch keys and their v1 preference names
+/// (04b022b): `platform/prefs.ts` app.json keys, plus the
+/// two shell-persist keys (`koko.askBeforeClose`,
+/// `koko.files.wrap`). These never enter daemon settings;
+/// `patch` writes them to `device-prefs.json` instead.
+/// `None` = not a device-local switch.
 fn device_pref(key: &str, value: &str) -> Option<(&'static str, serde_json::Value)> {
     let boolean = serde_json::Value::Bool(value == "true");
     Some(match key {
@@ -7645,38 +7992,216 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
         Variant::Light
     });
     let window_active = window_variant.is_dark() == t.dark;
-    let window_rows = vec![
+    let mat_dark = window_variant.is_dark();
+    let mat = st.window_material[usize::from(!mat_dark)];
+    let advanced_open = st.material_advanced_open[usize::from(!mat_dark)];
+    let mut window_rows = vec![
         setting_row(
             "Window",
             "Translucent turns the sidebar, menus and composer to glass. On this system the window itself stays solid.",
             segmented(
                 "settings-window-material",
                 &["Solid", "Translucent"],
-                0,
+                usize::from(mat.translucent),
                 t,
                 |s, i| {
+                    let variant = s.settings.window_variant.unwrap_or(
+                        if s.mode == Mode::Dark {
+                            Variant::Dark
+                        } else {
+                            Variant::Light
+                        },
+                    );
                     s.settings
-                        .patch("window_material", ["solid", "translucent"][i]);
+                        .set_window_material(variant, |m| m.translucent = i == 1);
                 },
             ),
             t,
         )
         .mb(-1.0),
-        row()
-            .items_center()
-            .gap(8.0)
-            .px(18.0)
-            .py(14.0)
-            .mb(1.0)
-            .child(icon(&CHEV_R, 12.0).color(t.dim(0.62)))
-            .child(label("Advanced", 14.0, 500.0, t.text).grow(1.0))
-            .child(label(
-                "Contrast 0%",
-                13.0,
-                400.0,
-                t.dim(0.62),
-            )),
     ];
+    if mat.translucent {
+        // v1 Sidebar only switch: content opacity 100,
+        // the remembered content opacity restored on off
+        // (`resolveMaterialPatch`).
+        window_rows.push(setting_row(
+            "Sidebar only",
+            "Keep the conversation, settings and controls solid.",
+            switch(
+                "settings-sidebar-only",
+                mat.sidebar_only().into(),
+                t,
+                move |s: &mut State| {
+                    s.settings.set_window_material(window_variant, |m| {
+                        if m.sidebar_only() {
+                            m.content_opacity = m.last_content_opacity.min(99);
+                        } else {
+                            m.last_content_opacity = m.content_opacity;
+                            m.content_opacity = 100;
+                        }
+                    });
+                },
+            ),
+            t,
+        ));
+    }
+    let mut advanced_row = row()
+        .key("settings-advanced")
+        .role("button")
+        .label("Advanced")
+        .a11y_selected(advanced_open)
+        .items_center()
+        .gap(8.0)
+        .px(18.0)
+        .py(14.0)
+        .mb(1.0)
+        .hover(t.wash(0.04))
+        .on_press(move |s: &mut State| {
+            let at = usize::from(!mat_dark);
+            s.settings.material_advanced_open[at] = !s.settings.material_advanced_open[at];
+        })
+        .child(icon(if advanced_open { &CHEV_D } else { &CHEV_R }, 12.0).color(t.dim(0.62)))
+        .child(label("Advanced", 14.0, 500.0, t.text).grow(1.0));
+    if !advanced_open {
+        advanced_row = advanced_row.child(label(
+            &mat.summary(window_variant),
+            13.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    window_rows.push(advanced_row);
+    if advanced_open {
+        // v1 Advanced rows: Contrast always, the opacity
+        // sliders while translucent. Sliders save on drag
+        // (v1 previews, commits on release; same end
+        // state). Backdrop/Blur rows are platform-gated
+        // in v1 (DWM/vibrancy) and owed with the native
+        // material substrate.
+        let contrast_reset = if mat.contrast_boost == 0 {
+            disabled_button("settings-contrast-reset", "Reset", t)
+        } else {
+            ghost_button(
+                "settings-contrast-reset",
+                "Reset",
+                t,
+                move |s: &mut State| {
+                    s.settings
+                        .set_window_material(window_variant, |m| m.contrast_boost = 0);
+                },
+            )
+        };
+        window_rows.push(setting_row(
+            "Contrast",
+            "Above 100%, hints, icons and dividers get stronger.",
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(contrast_reset)
+                .child(theme_slider(
+                    "settings-contrast",
+                    "Contrast",
+                    f32::from(mat.contrast_boost),
+                    200.0,
+                    format!("{}%", mat.contrast_boost),
+                    t,
+                    move |s: &mut State, value: f32| {
+                        s.settings.set_window_material(window_variant, |m| {
+                            m.contrast_boost = slider_u8(value);
+                        });
+                    },
+                )),
+            t,
+        ));
+        if mat.translucent {
+            window_rows.push(setting_row(
+                "Sidebar opacity",
+                "At 0%, the sidebar and window frame have no tint.",
+                theme_slider(
+                    "settings-sidebar-opacity",
+                    "Sidebar opacity",
+                    f32::from(mat.sidebar_opacity),
+                    100.0,
+                    format!("{}%", mat.sidebar_opacity),
+                    t,
+                    move |s: &mut State, value: f32| {
+                        s.settings.set_window_material(window_variant, |m| {
+                            m.sidebar_opacity = slider_u8(value);
+                        });
+                    },
+                ),
+                t,
+            ));
+            window_rows.push(setting_row(
+                "Content opacity",
+                "At 100%, the conversation and settings are solid.",
+                theme_slider(
+                    "settings-content-opacity",
+                    "Content opacity",
+                    f32::from(mat.content_opacity),
+                    100.0,
+                    format!("{}%", mat.content_opacity),
+                    t,
+                    move |s: &mut State, value: f32| {
+                        s.settings.set_window_material(window_variant, |m| {
+                            m.content_opacity = slider_u8(value);
+                            // A content opacity below 100 is
+                            // the one Sidebar only restores.
+                            if m.content_opacity < 100 {
+                                m.last_content_opacity = m.content_opacity;
+                            }
+                        });
+                    },
+                ),
+                t,
+            ));
+            let surface = mat
+                .surface_opacity
+                .unwrap_or(if mat_dark { 55 } else { 70 });
+            window_rows.push(setting_row(
+                "Surface opacity",
+                if mat.sidebar_only() {
+                    "Set Content opacity below 100% to enable this."
+                } else {
+                    "Adjust the tint on the composer, menus and cards."
+                },
+                theme_slider(
+                    "settings-surface-opacity",
+                    "Surface opacity",
+                    f32::from(surface),
+                    100.0,
+                    format!("{surface}%"),
+                    t,
+                    move |s: &mut State, value: f32| {
+                        // Disabled while Sidebar only (v1):
+                        // the thumb holds, nothing saves.
+                        if s.settings.window_material[usize::from(!mat_dark)].sidebar_only() {
+                            return;
+                        }
+                        s.settings.set_window_material(window_variant, |m| {
+                            m.surface_opacity = Some(slider_u8(value));
+                        });
+                    },
+                ),
+                t,
+            ));
+            window_rows.push(row().justify_end().px(18.0).py(12.0).child(
+                if mat.advanced_default(window_variant) {
+                    disabled_button("settings-material-reset", "Reset to defaults", t)
+                } else {
+                    ghost_button(
+                        "settings-material-reset",
+                        "Reset to defaults",
+                        t,
+                        move |s: &mut State| {
+                            s.settings
+                                .set_window_material(window_variant, |m| m.reset_advanced());
+                        },
+                    )
+                },
+            ));
+        }
+    }
     let use_name = if window_variant.is_dark() {
         "dark"
     } else {
@@ -11477,6 +12002,18 @@ fn theme_text(
                 .grow(1.0)
                 .shrink(),
         )
+}
+
+/// A slider drag value as a stored percent/boost: the
+/// drag fraction already clamps it to the slider range.
+fn slider_u8(value: f32) -> u8 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "slider drag clamps to 0..=max first"
+    )]
+    let clamped = value.round().clamp(0.0, 200.0) as u8;
+    clamped
 }
 
 /// Slider (v1 kit Slider): 220 track, accent fill, thumb,
@@ -17745,6 +18282,104 @@ mod tests {
         let mut seeded = Settings::default();
         seeded.patch("appearance", "dark");
         assert_eq!(seeded.patches, vec!["appearance=dark".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_material_migrates_and_persists_like_v1() {
+        // Seeded state is the solid reference capture.
+        let seeded = Settings::default();
+        assert!(!seeded.window_material[0].translucent);
+        assert_eq!(
+            seeded.window_material[0].summary(crate::theme::Variant::Dark),
+            "Contrast 0%"
+        );
+        // v3 normalize: clamps, legacy shared boost,
+        // lastContentOpacity 100 falls back, blur/surface
+        // null survive.
+        let doc = serde_json::json!({
+            "version": 3, "theme": "dark", "contrastBoost": 40,
+            "window": {
+                "dark": {"material": "translucent", "sidebarOpacity": 140,
+                         "contentOpacity": 90, "lastContentOpacity": 100,
+                         "blur": null, "surfaceOpacity": 62},
+                "light": {"material": "solid", "contrastBoost": 250}
+            }
+        });
+        let [dark, light] = migrate_window(Some(&doc));
+        assert!(dark.translucent && !dark.sidebar_only());
+        assert_eq!(dark.contrast_boost, 40);
+        assert_eq!(dark.sidebar_opacity, 100);
+        assert_eq!(
+            dark.last_content_opacity,
+            VariantMaterial::platform_default().last_content_opacity
+        );
+        assert_eq!(dark.blur, None);
+        assert_eq!(dark.surface_opacity, Some(62));
+        assert_eq!(
+            dark.summary(crate::theme::Variant::Dark),
+            "Contrast 40% · Sidebar 100% · Content 90% · Surface 62%"
+        );
+        assert!(!light.translucent);
+        assert_eq!(light.contrast_boost, 200);
+        // v2 single opacity + sidebarOnly; unversioned
+        // glass switch keeps whole-window glass.
+        let v2 = serde_json::json!({"version": 2, "window": {
+            "dark": {"material": "translucent", "opacity": 70, "sidebarOnly": true},
+            "light": {"opacity": 10, "sidebarOnly": false}}});
+        let [dark, light] = migrate_window(Some(&v2));
+        assert_eq!(
+            (
+                dark.sidebar_opacity,
+                dark.content_opacity,
+                dark.last_content_opacity
+            ),
+            (70, 100, 70)
+        );
+        assert_eq!((light.sidebar_opacity, light.content_opacity), (15, 15));
+        let glass = migrate_window(Some(&serde_json::json!({"translucent": true})));
+        assert!(
+            glass
+                .iter()
+                .all(|m| m.translucent && m.content_opacity == 90 && m.blur == Some(64))
+        );
+        // Edit persists both variants + held theme, and a
+        // relaunch reads the pick back per variant.
+        let dir = std::env::temp_dir().join(format!("koko-rune-material-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("appearance.json");
+        let mut st = Settings::default();
+        st.load_appearance_from(path.clone());
+        st.set_window_material(crate::theme::Variant::Dark, |m| {
+            m.translucent = true;
+            m.content_opacity = 88;
+            m.last_content_opacity = 88;
+        });
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], serde_json::json!(3));
+        assert_eq!(
+            saved["window"]["dark"]["material"],
+            serde_json::json!("translucent")
+        );
+        assert_eq!(
+            saved["window"]["dark"]["contentOpacity"],
+            serde_json::json!(88)
+        );
+        assert!(saved["window"]["light"].is_object());
+        let mut again = Settings::default();
+        again.load_appearance_from(path);
+        assert!(again.window_material[0].translucent);
+        assert_eq!(again.window_material[0].content_opacity, 88);
+        // Reset to defaults keeps material + Sidebar only.
+        let mut m = again.window_material[0];
+        m.content_opacity = 100;
+        m.contrast_boost = 90;
+        assert!(!m.advanced_default(crate::theme::Variant::Dark));
+        m.reset_advanced();
+        assert!(m.translucent && m.sidebar_only() && m.contrast_boost == 0);
+        assert!(m.advanced_default(crate::theme::Variant::Dark));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
