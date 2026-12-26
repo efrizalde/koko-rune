@@ -83,7 +83,15 @@ backLabel), `pals/store.ts`
 
 ## Gate
 
-fmt clean; clippy `--all-targets -D warnings` and
-unit tests (v1 receipt cases ported) + seeded snaps
-eye-checked; exact results in the lane report.
-ohmyrust audit 0 errors target.
+fmt clean; clippy `--workspace --all-targets
+-D warnings` clean local + CI; targeted unit tests
+16 pass (`pals_receipts` 6 incl. v1 pals/palLearning
+cases, `pals_memory` 10 incl. receipt sheet
+open/delete); CI linux green 51921858814 (full test
+suite + snaps), seeded `pal-receipts{,-dark}` +
+`pal-receipt-entry` snaps eye-checked (pills under
+the answer, 520 sheet with Close/Delete/Title/
+Memory). ohmyrust audit: 0 errors in this lane's
+files (2 warnings: new module 983 lines incl. tests,
+clone density; repo-wide pre-existing 1 error/84
+warnings unchanged in kind).
