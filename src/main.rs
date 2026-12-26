@@ -40,6 +40,7 @@
 mod agent_toasts;
 mod background;
 mod bundle;
+mod computer_rpc;
 mod copy_file;
 mod daemon;
 mod diff_comments;
