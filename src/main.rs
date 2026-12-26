@@ -1766,6 +1766,16 @@ fn open_thread_by_id(s: &mut State, thread_id: &str) {
 fn pals_effect(s: &mut State, effect: pals_ui::Effect) {
     match effect {
         pals_ui::Effect::Notice(words) => s.rest.notice = Some(words),
+        pals_ui::Effect::OpenGroup { .. } => {
+            // v1 `openGroup`: home page, settings closed;
+            // the group chat stage paints from
+            // `pals_ui.open_group` + its held timeline.
+            s.record_nav();
+            s.rest.page = rest::Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.new_chat = false;
+        }
         pals_ui::Effect::OpenThread { thread_id, .. } => {
             // A canonical thread already in the lists
             // selects its row, so a list refresh cannot
@@ -3899,8 +3909,8 @@ impl State {
             daemon::Event::PalsChanged(changed) => {
                 self.pals_ui.pals_changed(&changed);
             }
-            daemon::Event::PalGroupsChanged => {
-                self.pals_ui.groups_changed();
+            daemon::Event::PalGroupsChanged(changed) => {
+                self.pals_ui.groups_changed(&changed);
             }
             daemon::Event::PalMemoryChanged(changed) => {
                 for call in self.settings.memory.changed(changed.scope.as_ref()) {
@@ -11914,6 +11924,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(overlay) = settings::overlay(s, t) {
         root = root.child(overlay);
     }
+    if let Some(overlay) = pals_ui::overlay(&s.pals_ui, t) {
+        root = root.child(overlay);
+    }
     if let Some(overlay) = goal_overlay(s, t) {
         root = root.child(overlay);
     }
@@ -13576,6 +13589,13 @@ fn main() {
                 s.conn = daemon::Conn::Connected;
                 s.pals_ui = pals_ui::PalsUi::seeded();
                 s.pals_ui.create_open = true;
+            }),
+            ("pals-group-create", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.creating_group = true;
+                s.pals_ui.create_group.picked = vec!["riri".to_owned(), "rhea".to_owned()];
             }),
             ("pals-empty", |s: &mut State| {
                 s.mode = Mode::Light;
