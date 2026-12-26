@@ -405,7 +405,7 @@ impl Drawer {
                 *edit = TextEdit::new(text);
             }
         }
-        self.last_form = form;
+        self.last_form = form.clone();
     }
 
     fn blocked(&self, form: &Form) -> bool {
