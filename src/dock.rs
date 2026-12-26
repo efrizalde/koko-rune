@@ -4186,7 +4186,10 @@ struct Note {
 const PINNED_NOTES: [Note; 1] = [Note {
     title: "Rollout order",
     preview: "Nullable column first, then the compare-and-swap, then the backfill.",
-    when: "2w",
+    // 7d6028d refs read 3w on all four rows (r45
+    // fixed the two Recent rows; Pinned + Webhook
+    // still read 2w, r46).
+    when: "3w",
     checklist: None,
 }];
 
@@ -4194,7 +4197,7 @@ const RECENT_NOTES: [Note; 3] = [
     Note {
         title: "Webhook retry budget",
         preview: "Five attempts over two minutes; a lost CAS is a 200, not a retry.",
-        when: "2w",
+        when: "3w",
         checklist: Some((2, 3)),
     },
     Note {
