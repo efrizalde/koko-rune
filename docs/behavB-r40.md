@@ -121,6 +121,13 @@ submit ids/mode/notes-union, settle upsert + skipped
 selection + notice, removeFromRun, failure keeps
 composer) and daemon wire/parse assertions in
 `parse_task_skips_unpaintable_rows` (send_batch params exact,
-started/skipped parse, junk dropped). fmt + clippy
-`--all-targets -D warnings` + workspace tests +
-ohmyrust audit, `CARGO_BUILD_JOBS=1`.
+started/skipped parse, junk dropped). CI run
+51940367440 linux green (fmt + clippy `--workspace
+--all-targets -D warnings` + workspace tests); first CI
+run caught a `clippy::panic` in the new test, fixed in
+`b774f43`. Local `cargo check`/targeted test starved
+under parallel-lane load (link unfinished at 50min,
+killed once CI linux went green). ohmyrust audit: 1
+error, pre-existing in untouched `src/pals_create.rs`
+(TRIVIAL_WAIVER_REASON), 88 warnings; no new findings
+in touched files. `CARGO_BUILD_JOBS=1` throughout.
