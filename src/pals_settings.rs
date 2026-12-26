@@ -1218,7 +1218,9 @@ fn avatar_upload(drawer: &Drawer, t: Tokens) -> El {
                 });
             });
     }
-    upload
+    // Row wrapper: the field stretches its control,
+    // the button itself stays content-sized.
+    row().child(upload)
 }
 
 fn profile_page(
