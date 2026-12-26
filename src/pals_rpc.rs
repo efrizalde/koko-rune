@@ -3014,6 +3014,10 @@ pub enum PalAction {
     AvatarGet {
         /// Pal id.
         pal_id: String,
+        /// Revision asked for (cache key only; the
+        /// wire call carries just `pal_id`, v1
+        /// `avatarFile`).
+        revision: u32,
     },
     /// `pals.avatar.set` (client crops square first).
     AvatarSet {
@@ -3326,7 +3330,7 @@ impl PalAction {
             | Self::Duplicate { pal_id }
             | Self::Open { pal_id }
             | Self::Versions { pal_id }
-            | Self::AvatarGet { pal_id }
+            | Self::AvatarGet { pal_id, .. }
             | Self::LearningGet { pal_id }
             | Self::LearningRun { pal_id } => json!({ "pal_id": pal_id }),
             Self::Create(params) => params.params(),
@@ -4331,7 +4335,10 @@ mod tests {
             },
             PalAction::Open { pal_id: "p".into() },
             PalAction::Versions { pal_id: "p".into() },
-            PalAction::AvatarGet { pal_id: "p".into() },
+            PalAction::AvatarGet {
+                pal_id: "p".into(),
+                revision: 1,
+            },
             PalAction::AvatarSet {
                 pal_id: "p".into(),
                 expected_version: 1,
