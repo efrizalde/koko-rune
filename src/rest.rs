@@ -1261,6 +1261,16 @@ pub struct Rest {
     /// Outbox item with a retry/cancel in flight (v1
     /// `busy === outbox:{id}`).
     pub outbox_busy: Option<String>,
+    /// Automatic clipboard sharing as the daemon last
+    /// reported it (`clipboard.status`); `None` until the
+    /// first answer, switch disabled (v1 `on === null`).
+    pub clipboard_auto: Option<bool>,
+    /// A `network.allow.set` clipboard toggle is in
+    /// flight (v1 `busy` disables the switch).
+    pub clipboard_auto_busy: bool,
+    /// URL queued for the OS opener (v1 `openUrl`, e.g.
+    /// Get Tailscale); main drains it each poll.
+    pub open_url_pending: Option<String>,
     pub renaming_machine: Option<usize>,
     pub machine_name: TextEdit,
     pub terminal_open: bool,
@@ -1491,6 +1501,9 @@ impl Default for Rest {
             doctor_busy: false,
             outbox_items: Vec::new(),
             outbox_busy: None,
+            clipboard_auto: None,
+            clipboard_auto_busy: false,
+            open_url_pending: None,
             renaming_machine: None,
             machine_name: TextEdit::default(),
             terminal_open: false,
@@ -2424,6 +2437,7 @@ impl Rest {
             self.machines_busy = true;
             self.join_busy = matches!(action, MachineAction::Join { .. });
             self.doctor_busy = matches!(action, MachineAction::Doctor);
+            self.clipboard_auto_busy = matches!(action, MachineAction::SetClipboardAuto { .. });
             self.outbox_busy = match &action {
                 MachineAction::OutboxRetry { id } | MachineAction::OutboxCancel { id } => {
                     Some(id.clone())
@@ -2454,6 +2468,9 @@ impl Rest {
         }
         if matches!(action, MachineAction::Doctor) {
             self.doctor_busy = false;
+        }
+        if matches!(action, MachineAction::SetClipboardAuto { .. }) {
+            self.clipboard_auto_busy = false;
         }
         if matches!(
             action,
@@ -2504,6 +2521,16 @@ impl Rest {
             Ok(MachineOutcome::Outbox(items)) => {
                 self.outbox_items = items;
             }
+            Ok(MachineOutcome::ClipboardAuto(on)) => {
+                self.clipboard_auto = Some(on);
+            }
+            Ok(MachineOutcome::ClipboardAutoSettled) => {
+                // v1 flips the switch only on success.
+                if let MachineAction::SetClipboardAuto { allowed, .. } = action {
+                    self.clipboard_auto = Some(*allowed);
+                }
+                self.machines_problem = None;
+            }
             Ok(MachineOutcome::OutboxSettled(_)) => {
                 self.machines_problem = None;
                 // v1 re-reads the list after retry/cancel.
@@ -2512,6 +2539,10 @@ impl Rest {
             Err(reason) => {
                 if matches!(action, MachineAction::Join { .. }) {
                     self.dialog_error = Some(reason);
+                } else if matches!(action, MachineAction::ClipboardStatus) {
+                    // v1 `readClipboardAuto` catch: a daemon
+                    // without the clipboard reads as off.
+                    self.clipboard_auto = Some(false);
                 } else if matches!(action, MachineAction::OutboxList) {
                     // v1 `loadOutbox` catch: a daemon without
                     // the outbox paints nothing waiting; the
@@ -6735,6 +6766,10 @@ fn find_bar(s: &State, t: Tokens) -> El {
     panel.absolute(815.0, 55.0)
 }
 
+/// v1 `TAILSCALE_DOWNLOAD` (machines/NetworkIntro.tsx):
+/// Get Tailscale opens this in the browser (`openUrl`).
+pub const TAILSCALE_DOWNLOAD: &str = "https://tailscale.com/download";
+
 /// Opens Settings on the Machines tab and re-reads
 /// `network.status` (v1 machines-tab fetch; connect already
 /// fetched once). The machines surface is the settings pane
@@ -6746,6 +6781,7 @@ pub fn open_machines(s: &mut State) {
     s.settings.tab = crate::settings::MACHINES_TAB;
     s.rest.queue_machine(MachineAction::Refresh);
     s.rest.queue_machine(MachineAction::OutboxList);
+    s.rest.queue_machine(MachineAction::ClipboardStatus);
 }
 
 /// Opens the add-machine dialog with a clean error line.
@@ -6853,7 +6889,8 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
                         Some(&EXT_LINK),
                         t,
                         |s: &mut State| {
-                            s.rest.intent("tailscale.download".to_owned());
+                            s.rest.open_url_pending =
+                                Some(TAILSCALE_DOWNLOAD.to_owned());
                         },
                     ))
                     .child(icon(&WIFI, 16.0).color(t.dim(0.55))),
@@ -14032,6 +14069,42 @@ mod tests {
         );
         assert!(rest.outbox_busy.is_none());
         assert_eq!(rest.machines_outbox, vec![MachineAction::OutboxList]);
+        // Clipboard auto: unknown until status answers; a
+        // failed read is off with no problem (v1 catch);
+        // the toggle flips only on its settle (v1 then),
+        // a refusal keeps the reported state + problem.
+        rest.machines_outbox.clear();
+        assert_eq!(rest.clipboard_auto, None);
+        assert!(rest.queue_machine(MachineAction::ClipboardStatus));
+        assert!(!rest.machines_busy, "status never busy-guards");
+        rest.apply_machines(
+            &MachineAction::ClipboardStatus,
+            Err("no clipboard".to_owned()),
+        );
+        assert_eq!(rest.clipboard_auto, Some(false));
+        assert!(rest.machines_problem.is_none());
+        rest.apply_machines(
+            &MachineAction::ClipboardStatus,
+            Ok(MachineOutcome::ClipboardAuto(true)),
+        );
+        assert_eq!(rest.clipboard_auto, Some(true));
+        let off = MachineAction::SetClipboardAuto {
+            machine_id: "mac".into(),
+            allowed: false,
+        };
+        assert!(rest.queue_machine(off.clone()));
+        assert!(rest.clipboard_auto_busy && rest.machines_busy);
+        assert_eq!(rest.clipboard_auto, Some(true), "no optimistic flip");
+        rest.apply_machines(&off, Err("allow refused".to_owned()));
+        assert!(!rest.clipboard_auto_busy);
+        assert_eq!(rest.clipboard_auto, Some(true), "refusal keeps state");
+        assert_eq!(rest.machines_problem.as_deref(), Some("allow refused"));
+        assert!(rest.queue_machine(off.clone()));
+        rest.apply_machines(&off, Ok(MachineOutcome::ClipboardAutoSettled));
+        assert_eq!(rest.clipboard_auto, Some(false));
+        assert!(rest.machines_problem.is_none());
+        // Get Tailscale queues the v1 download URL.
+        assert_eq!(TAILSCALE_DOWNLOAD, "https://tailscale.com/download");
     }
 
     #[test]

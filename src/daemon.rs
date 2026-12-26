@@ -7457,6 +7457,19 @@ mod tests {
                         ws.send(Message::Text(frame.into())).unwrap();
                         continue;
                     }
+                    "clipboard.status" => {
+                        assert_eq!(params, &json!({}));
+                        json!({"backend": "native", "auto": true, "skipped": 0})
+                    }
+                    "network.allow.set" => {
+                        assert_eq!(
+                            params,
+                            &json!({"machine_id": "m-self",
+                                    "capability": "clipboard_auto",
+                                    "allowed": false})
+                        );
+                        json!({"machine_id": "m-self"})
+                    }
                     "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
@@ -7577,6 +7590,23 @@ mod tests {
             run(&handle, MachineAction::OutboxRetry { id: "o1".into() },).unwrap(),
             MachineOutcome::OutboxSettled(_)
         ));
+        // Clipboard auto: status read + allow.set toggle
+        // settle in their own arms (v1 clipboard.ts).
+        assert_eq!(
+            run(&handle, MachineAction::ClipboardStatus).unwrap(),
+            MachineOutcome::ClipboardAuto(true)
+        );
+        assert_eq!(
+            run(
+                &handle,
+                MachineAction::SetClipboardAuto {
+                    machine_id: "m-self".into(),
+                    allowed: false,
+                },
+            )
+            .unwrap(),
+            MachineOutcome::ClipboardAutoSettled
+        );
         drop(handle);
         server.join().unwrap();
     }

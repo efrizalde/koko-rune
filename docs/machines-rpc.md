@@ -235,4 +235,16 @@ Doctor (`network.doctor {machine_id: null}`) and outbox
 `MachineOutcome` arms, v1 row models from
 `networkSettings.ts` read at latest koko main `6b5042c`,
 live-only pane sections; record in docs/mach-r36.md.
-Update-all/clipboard-auto/SSH-add remain owed as above.
+Update-all/SSH-add remain owed as above.
+
+## Clipboard-auto + Get Tailscale (feat/behavB-r41)
+
+`clipboard.status {}` read on pane entry (failure =
+off, v1 catch) + `network.allow.set {machine_id:
+local, capability: "clipboard_auto", allowed}`
+toggle (answers MachineCard; switch flips only on
+settle) behind v1's "This machine" section, gated
+live + more than one machine. Get Tailscale opens
+`https://tailscale.com/download` via the OS opener
+(was intent-only). Record: docs/behavB-r41.md.
+What is this? (NetworkIntro dialog) still intent.

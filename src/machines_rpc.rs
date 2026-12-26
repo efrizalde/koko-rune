@@ -155,6 +155,21 @@ pub enum MachineAction {
         /// Outbox item id.
         id: String,
     },
+    /// `clipboard.status {}`: whether this machine shares
+    /// its clipboard automatically (v1 `readClipboardAuto`
+    /// on Machines pane entry); answers `ClipboardStatus`.
+    /// A silent read: failure reads as off (v1 catch).
+    ClipboardStatus,
+    /// `network.allow.set` capability `clipboard_auto`:
+    /// turn automatic clipboard sharing on/off for this
+    /// machine (v1 `setClipboardAuto`); answers a
+    /// `MachineCard`, not a status.
+    SetClipboardAuto {
+        /// This machine's id (v1 passes the local member).
+        machine_id: String,
+        /// New allowed state.
+        allowed: bool,
+    },
 }
 
 impl MachineAction {
@@ -176,6 +191,8 @@ impl MachineAction {
             Self::OutboxList => "outbox.list",
             Self::OutboxRetry { .. } => "outbox.retry",
             Self::OutboxCancel { .. } => "outbox.cancel",
+            Self::ClipboardStatus => "clipboard.status",
+            Self::SetClipboardAuto { .. } => "network.allow.set",
         }
     }
 
@@ -203,15 +220,26 @@ impl MachineAction {
                 json!({ "enabled": enabled })
             }
             Self::Doctor => json!({ "machine_id": null }),
-            Self::OutboxList => json!({}),
+            Self::OutboxList | Self::ClipboardStatus => json!({}),
             Self::OutboxRetry { id } | Self::OutboxCancel { id } => json!({ "id": id }),
+            Self::SetClipboardAuto {
+                machine_id,
+                allowed,
+            } => json!({
+                "machine_id": machine_id,
+                "capability": "clipboard_auto",
+                "allowed": allowed,
+            }),
         }
     }
 
     /// A write the UI busy-guards until its settle; a refresh
     /// never blocks (or is blocked by) the page.
     pub fn is_mutation(&self) -> bool {
-        !matches!(self, Self::Refresh | Self::OutboxList)
+        !matches!(
+            self,
+            Self::Refresh | Self::OutboxList | Self::ClipboardStatus
+        )
     }
 }
 
@@ -283,6 +311,13 @@ pub enum MachineOutcome {
     /// The item `outbox.retry`/`outbox.cancel` answered;
     /// the fold re-reads the list (v1 `loadOutbox`).
     OutboxSettled(Box<OutboxItem>),
+    /// `clipboard.status`'s `auto`: this machine shares
+    /// its clipboard automatically (v1 switch state).
+    ClipboardAuto(bool),
+    /// `network.allow.set` answered (a `MachineCard` the
+    /// pane does not paint); the switch flips to the
+    /// action's `allowed` only now (v1 `then(setOn)`).
+    ClipboardAutoSettled,
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -753,6 +788,10 @@ pub fn parse_outcome(action: &MachineAction, result: &Value) -> Result<MachineOu
         MachineAction::OutboxRetry { .. } | MachineAction::OutboxCancel { .. } => {
             parse_outbox_settled(result)
         }
+        MachineAction::ClipboardStatus => {
+            Ok(MachineOutcome::ClipboardAuto(bool_field(result, "auto")))
+        }
+        MachineAction::SetClipboardAuto { .. } => Ok(MachineOutcome::ClipboardAutoSettled),
         _ => parse_status(result).map(|status| MachineOutcome::Status(Box::new(status))),
     }
 }
@@ -1144,5 +1183,41 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(settled, MachineOutcome::OutboxSettled(_)));
+    }
+
+    #[test]
+    fn clipboard_auto_wire_matches_v1() {
+        // v1 clipboard.ts: status read, allow.set toggle.
+        assert_eq!(MachineAction::ClipboardStatus.method(), "clipboard.status");
+        assert_eq!(MachineAction::ClipboardStatus.params(), json!({}));
+        assert!(!MachineAction::ClipboardStatus.is_mutation());
+        let set = MachineAction::SetClipboardAuto {
+            machine_id: "mac".into(),
+            allowed: true,
+        };
+        assert_eq!(set.method(), "network.allow.set");
+        assert_eq!(
+            set.params(),
+            json!({"machine_id": "mac", "capability": "clipboard_auto", "allowed": true})
+        );
+        assert!(set.is_mutation());
+        assert_eq!(
+            parse_outcome(
+                &MachineAction::ClipboardStatus,
+                &json!({"backend": "native", "auto": true, "skipped": 2}),
+            )
+            .unwrap(),
+            MachineOutcome::ClipboardAuto(true)
+        );
+        // Missing/non-bool auto reads off, never guessed on.
+        assert_eq!(
+            parse_outcome(&MachineAction::ClipboardStatus, &json!({})).unwrap(),
+            MachineOutcome::ClipboardAuto(false)
+        );
+        // allow.set answers a MachineCard: settled, unpainted.
+        assert_eq!(
+            parse_outcome(&set, &json!({"machine_id": "mac"})).unwrap(),
+            MachineOutcome::ClipboardAutoSettled
+        );
     }
 }

@@ -13433,6 +13433,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         });
     }
+    // Machines Get Tailscale (v1 `openUrl(TAILSCALE_DOWNLOAD)`).
+    if let Some(url) = s.rest.open_url_pending.take() {
+        let _ = tx.open_url_then(&url, |s: &mut State, result, _| {
+            if result.is_err() {
+                s.rest.notice = Some("Could not open the Tailscale download page.".to_owned());
+            }
+        });
+    }
     // Artifact Open in Claude / Share (v1 `openUrl`).
     if let Some(url) = s.dock.open_url_pending.take() {
         let _ = tx.open_url_then(&url, |s: &mut State, result, _| {
