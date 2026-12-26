@@ -8259,7 +8259,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
     // light, 119 dark (v0.5.0 iconSecondary); the
     // shared glyphs rendered 1px cores + fringe, so
     // they use the local bold-stroke pair above at
-    // dim 0.38 light / 0.44 dark (fuller coverage,
+    // dim 0.35 light / 0.425 dark (fuller coverage,
     // same core).
     let header = row()
         .key("terminal-header")
@@ -8319,10 +8319,13 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 .on_press(|s: &mut State, _: &mut rune::Tx| {
                     s.rest.term_cli_menu = !s.rest.term_cli_menu;
                 })
-                .child(icon(&PLUS_BOLD, 13.0).color(t.dim(if t.dark { 0.44 } else { 0.38 }))),
+                .child(icon(&PLUS_BOLD, 12.5).color(t.dim(if t.dark { 0.425 } else { 0.35 }))),
         )
         .child(
             el().key("terminal-close-pane")
+                // Bold panel bars land 1px left of the
+                // ref bars (1243-44 vs 1244-45); nudge.
+                .ml(1.0)
                 .role("button")
                 .label("Close terminal")
                 .size(24.0, 24.0)
@@ -8335,19 +8338,17 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                         s.rest.terminal_open = false;
                     }
                 })
-                .child(icon(&PANEL_BOLD, 15.5).color(t.dim(if t.dark { 0.44 } else { 0.38 }))),
+                .child(icon(&PANEL_BOLD, 15.5).color(t.dim(if t.dark { 0.425 } else { 0.35 }))),
         );
     // v1 screen (Terminal.tsx): JetBrains Mono sized
     // 12 * CELL / 7.2 = 11.667 so a glyph advances one
-    // 7px cell, weight 250 (bold 500; ref glyphs are
-    // thinner/darker-cored than weight 300 at the
-    // 6b5042c refs: ink px +7% light / +18% dark,
-    // max ink distance 548/641 vs ref 613/662), text
-    // 24px from
+    // 7px cell, weight 300 (bold 500; weight 250 +
+    // fuller alpha measured worse at 6b5042c, r41),
+    // text 24px from
     // the dock edge (PAD_X), first line cap y113 on the
     // 8b581ff refs, pitch 21. Foreground is the palette
     // colour at full opacity, not an alpha wash.
-    let mono = font(12.0 * 7.0 / 7.2, 250.0).mono().lh(21.0);
+    let mono = font(12.0 * 7.0 / 7.2, 300.0).mono().lh(21.0);
     // v1 screen is the keyboard host (`tabIndex={0}`,
     // role textbox): click focuses it, keys preview here
     // before the line field edits, raw bytes go to the
@@ -8602,19 +8603,16 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     }
                     spans.push(span);
                 }
-                // Ink strength vs 6b5042c screen, with
-                // the weight-250 mono: light 0.96, dark
-                // full (was 0.90/0.97 at weight 300,
-                // calibrated on 04b022b; alpha-only
-                // simulation at 6b5042c was already at
-                // its optimum, the residual was glyph
-                // weight).
+                // Ink strength vs 04b022b screen: light
+                // 0.90, dark 0.97 (alpha-only simulation
+                // at 6b5042c confirms the optimum; the
+                // residual is glyph rasterisation).
                 let mut line_el = rich(text, spans)
                     .font(mono)
                     .color(if t.dark {
-                        Color::srgb(0x00ED_F1F7).alpha(1.0)
+                        Color::srgb(0x00ED_F1F7).alpha(0.97)
                     } else {
-                        Color::srgb(0x001C_2129).alpha(0.96)
+                        Color::srgb(0x001C_2129).alpha(0.90)
                     })
                     .grow(1.0)
                     .shrink()
