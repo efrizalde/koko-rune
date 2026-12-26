@@ -122,13 +122,16 @@ glyphs! {
     // Lucide list-tree (49fe014 tab icon: tree branches
     // left of three bars, no list dots).
     LIST_TREE = r#"<path d="M21 12h-8M21 6H8M21 18h-8M3 6v4c0 1.1.9 2 2 2h3M3 10v6c0 1.1.9 2 2 2h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    // Header dots stroke step (r45 vs 9f61367 editor
+    // Header dots stroke split (r45 vs 9f61367 editor
     // refs): ref dots 16px ink vs ours 12px in both
-    // themes; 3.5 measured dark -6 / light +1 box
-    // fails, 3.25 dark +2 / light -3, close-x 2.5
-    // netted zero dock-wide and was reverted.
+    // themes at stroke 3; measured box fails dark
+    // 20 -> 14 at 3.5 (3.25: 22, 3.75: 22), light
+    // 16 -> 13 at 3.25 (3.5: 17, 3.75: 26), so the
+    // stroke splits by theme like the dim tokens.
+    // Close-x 2.5 netted zero dock-wide, reverted.
     X = r#"<path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
-    MORE = r#"<path d="M5 12h.01M12 12h.01M19 12h.01" fill="none" stroke="currentColor" stroke-width="3.75" stroke-linecap="round"/>"#;
+    MORE_DARK = r#"<path d="M5 12h.01M12 12h.01M19 12h.01" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/>"#;
+    MORE_LIGHT = r#"<path d="M5 12h.01M12 12h.01M19 12h.01" fill="none" stroke="currentColor" stroke-width="3.25" stroke-linecap="round"/>"#;
     CHEV_D = r#"<path d="m6 9.5 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHEV_U = r#"<path d="m6 14.5 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     FEATHER = r#"<path d="M20 4c-6 0-12 6-13.5 13.5L4 20l2.5-2.5C14 16 20 10 20 4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M20 4C14 10 9 15 4 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
@@ -7884,7 +7887,7 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
             header.child(
                 icon_btn(
                     "dock-file-actions",
-                    &MORE,
+                    if t.dark { &MORE_DARK } else { &MORE_LIGHT },
                     t,
                     t.dim(0.68),
                     |s: &mut State| s.dock.file_menu = !s.dock.file_menu,
