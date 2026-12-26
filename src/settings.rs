@@ -365,6 +365,8 @@ struct SearchEntry {
     section: &'static str,
     title: &'static str,
     keywords: &'static str,
+    /// Tab the entry lands on (v1 sections.ts `tab`).
+    tab: usize,
 }
 
 const fn search_entry(
@@ -378,6 +380,7 @@ const fn search_entry(
         section,
         title,
         keywords,
+        tab: APPEARANCE_TAB,
     }
 }
 
@@ -499,6 +502,14 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         "Readability tint",
         "scrim overlay dim contrast readability background",
     ),
+    // Agent providers (v1 sections.ts at 7d6028d).
+    SearchEntry {
+        id: "muse",
+        section: "muse",
+        title: "Muse Code",
+        keywords: "muse meta api key billing",
+        tab: AGENTS_TAB,
+    },
 ];
 
 /// Appearance sub-page for a section id (v1
@@ -2719,6 +2730,9 @@ pub struct Settings {
     pub registry_requested: bool,
     pub registry_query: TextEdit,
     pub registry_all: bool,
+    /// Muse Code API-key draft (v1 ApiKeyRow local state;
+    /// cleared on save, never painted unmasked).
+    pub muse_key: TextEdit,
     /// Registry id awaiting install confirmation / in flight.
     pub install_confirm: Option<String>,
     pub installing: Option<String>,
@@ -2945,6 +2959,7 @@ impl Default for Settings {
             registry_requested: false,
             registry_query: TextEdit::default(),
             registry_all: false,
+            muse_key: TextEdit::default(),
             install_confirm: None,
             installing: None,
             added_agents: Vec::new(),
@@ -3111,6 +3126,56 @@ impl Settings {
                 provider.insert("default_account".to_owned(), serde_json::Value::Null);
             },
         );
+    }
+
+    /// Save/remove a provider API key (v1 `ApiKeyRow`
+    /// write via `updateProviderSettings`): the key is a
+    /// variable of the provider's environment in the
+    /// daemon document, which the daemon keeps in its
+    /// secret store. Siblings survive; the patch record
+    /// names only the variable, never the value. A blank
+    /// save is v1's disabled button: nothing writes.
+    pub(crate) fn set_provider_api_key(
+        &mut self,
+        kind: &str,
+        variable: &str,
+        value: Option<&str>,
+    ) -> bool {
+        // A blank save never reads as a remove.
+        if value.is_some_and(|v| v.trim().is_empty()) {
+            return false;
+        }
+        let value = value.map(str::trim).filter(|v| !v.is_empty());
+        if value.is_none() && !provider_has_api_key(self.doc.as_ref(), kind, variable) {
+            // Removing nothing (or saving blank) is no write;
+            // seeded scenes have no document to judge, so a
+            // remove there still records the intent below.
+            if self.doc.is_some() {
+                return false;
+            }
+        }
+        let patch = format!(
+            "provider_key:{kind}.{variable}={}",
+            if value.is_some() { "saved" } else { "removed" }
+        );
+        let owned = value.map(str::to_owned);
+        let variable = variable.to_owned();
+        self.edit_provider(kind, &patch, move |provider| {
+            let env = provider
+                .entry("env".to_owned())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(env) = env.as_object_mut() {
+                match owned {
+                    Some(key) => {
+                        env.insert(variable, serde_json::Value::String(key));
+                    }
+                    None => {
+                        env.remove(&variable);
+                    }
+                }
+            }
+        });
+        true
     }
 
     /// Cycle the account's idle-compaction choice (v1
@@ -5278,7 +5343,7 @@ impl Settings {
     /// section/control result list is still owed).
     pub fn visible_tabs(&self) -> Vec<usize> {
         let q = self.query.text.trim().to_lowercase();
-        let entry_hit = !search_entries(&q).is_empty();
+        let hits = search_entries(&q);
         TABS.iter()
             .enumerate()
             .filter(|(i, tab)| {
@@ -5286,7 +5351,7 @@ impl Settings {
                     || tab.label.to_lowercase().contains(&q)
                     || tab.keywords.contains(&q)
                     || tab.desc.to_lowercase().contains(&q)
-                    || (*i == APPEARANCE_TAB && entry_hit)
+                    || hits.iter().any(|entry| entry.tab == *i)
             })
             .map(|(i, _)| i)
             .collect()
@@ -5294,8 +5359,8 @@ impl Settings {
 
     /// Deep-link to a search entry/section id (v1
     /// `openSettings({ tab, section })`): opens Settings on
-    /// Appearance at the sub-page holding the target.
-    /// Returns false for an id this index does not know.
+    /// the entry's tab (Appearance at the sub-page holding
+    /// the target). Returns false for an unknown id.
     pub fn open_section(&mut self, id: &str) -> bool {
         let Some(entry) = SEARCH_ENTRIES
             .iter()
@@ -5304,8 +5369,12 @@ impl Settings {
             return false;
         };
         self.open = true;
-        self.tab = APPEARANCE_TAB;
-        self.appearance_page = appearance_page_for(Some(entry.section));
+        self.tab = entry.tab;
+        if entry.tab == APPEARANCE_TAB {
+            self.appearance_page = appearance_page_for(Some(entry.section));
+        } else if entry.tab == AGENTS_TAB {
+            self.agent_page = 0;
+        }
         self.query = TextEdit::default();
         true
     }
@@ -6633,11 +6702,12 @@ fn nav(s: &State, t: Tokens) -> El {
         // Picking Appearance from a search lands on the
         // sub-page holding the best-matching entry (v1
         // search result -> appearancePageFor).
-        let deep_id = if i == APPEARANCE_TAB {
+        let deep_id = {
             let q = st.query.text.trim().to_lowercase();
-            search_entries(&q).first().map(|entry| entry.id)
-        } else {
-            None
+            search_entries(&q)
+                .into_iter()
+                .find(|entry| entry.tab == i)
+                .map(|entry| entry.id)
         };
         list = list.child(
             row()
@@ -9058,6 +9128,14 @@ static MARK_ANTIGRAVITY: Icon = Icon {
     body: "<path d=\"M3.5 19.5A9.5 9.5 0 0 1 20.5 19.5\" fill=\"none\" stroke=\"#4285f4\" stroke-width=\"2.7\" stroke-linecap=\"round\"/><path d=\"M7.2 13.2A6.4 6.4 0 0 1 16.8 13.2\" fill=\"none\" stroke=\"#34a853\" stroke-width=\"2.4\" stroke-linecap=\"round\"/><path d=\"M9.3 11.2A3.9 3.9 0 0 1 14.7 11.2\" fill=\"none\" stroke=\"#f29900\" stroke-width=\"2.3\" stroke-linecap=\"round\"/>",
 };
 
+/// Muse approximation of the v1 colour raster
+/// (7d6028d muse.svg): Meta blue loop, no gradient.
+static MARK_MUSE: Icon = Icon {
+    name: "muse",
+    view: 24.0,
+    body: "<path d=\"M3.2 15.6c-1.5-2.4-.6-6.4 2-8.4 3.4-2.6 6.8.6 9.6 4.6 1.9 2.7 3.6 4.4 5.4 3.4 1.6-.9 1.6-4.4.4-6.8M3.4 8.2c2-2.6 5.2-2.8 8-.4 2.4 2 4.4 5.4 6.8 7 1.5 1 3.2.8 4.2-.8\" fill=\"none\" stroke=\"#0082fb\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>",
+};
+
 /// Bot fallback mark (v1 ProviderMark unknown kind).
 static MARK_BOT: Icon = Icon {
     name: "bot",
@@ -9083,7 +9161,7 @@ fn mark_inner(kind: &str, glyph: f32, t: Tokens) -> Option<El> {
         "pi" => Some((&MARK_PI, t.text)),
         _ => None,
     };
-    let drawn = matches!(kind, "opencode" | "omp" | "antigravity");
+    let drawn = matches!(kind, "opencode" | "omp" | "antigravity" | "muse");
     if mark.is_none() && !drawn {
         return None;
     }
@@ -9139,6 +9217,8 @@ fn mark_inner(kind: &str, glyph: f32, t: Tokens) -> Option<El> {
                     .fill(hue(0x0066_6CF0))
                     .absolute(8.2 * u, 5.1 * u),
             )
+    } else if kind == "muse" {
+        icon(&MARK_MUSE, glyph).color(hue(0x0000_82FB))
     } else {
         // Antigravity: blue rainbow arc (see glyph).
         icon(&MARK_ANTIGRAVITY, glyph).color(hue(0x0042_85F4))
@@ -9952,6 +10032,102 @@ fn compaction_section(s: &State, t: Tokens) -> El {
     section("Compaction", rows, t)
 }
 
+/// Muse Code (v1 Muse.tsx at 7d6028d): shown only
+/// while the catalog reports Muse available; the row is
+/// v1 `ApiKeyRow` for `META_API_KEY` — secure field +
+/// Save key while none is saved, Remove key while one
+/// is, copy verbatim. Save trims, clears the draft, and
+/// writes `providers.muse.env.META_API_KEY` through the
+/// held document (daemon secret store); Enter saves too.
+fn muse_section(s: &State, t: Tokens) -> Option<El> {
+    let st = &s.settings;
+    if !s.catalog.iter().any(|p| p.kind == "muse" && p.available) {
+        return None;
+    }
+    let has_key = provider_has_api_key(st.doc.as_ref(), "muse", "META_API_KEY");
+    let control = if has_key {
+        button("muse-key-remove", "Remove key", t, |s: &mut State| {
+            s.settings
+                .set_provider_api_key("muse", "META_API_KEY", None);
+        })
+    } else {
+        let can_save = !st.muse_key.text.trim().is_empty();
+        let save = row()
+            .key("muse-key-save")
+            .role("button")
+            .label("Save key")
+            .h(28.0)
+            .items_center()
+            .px(12.0)
+            .radius(8.0)
+            .fill(if can_save { t.text } else { t.wash(0.12) })
+            .hover(t.dim(0.85))
+            .on_press(|s: &mut State| {
+                let key = s.settings.muse_key.text.clone();
+                if s.settings
+                    .set_provider_api_key("muse", "META_API_KEY", Some(&key))
+                {
+                    s.settings.muse_key = TextEdit::default();
+                }
+            })
+            .child(label(
+                "Save key",
+                13.0,
+                500.0,
+                if can_save { t.content } else { t.dim(0.45) },
+            ));
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(
+                row()
+                    .w(200.0)
+                    .h(32.0)
+                    .items_center()
+                    .px(10.0)
+                    .radius(8.0)
+                    .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                    .border(1.0, t.wash(0.09))
+                    .child(
+                        text_input(&st.muse_key, font(13.0, 400.0))
+                            .secure()
+                            .single_line()
+                            .key("muse-key")
+                            .label("Meta API key")
+                            .color(t.text)
+                            .on_edit(|s: &mut State| &mut s.settings.muse_key)
+                            .on_submit(|s: &mut State, _: &mut rune::Tx| {
+                                let key = s.settings.muse_key.text.clone();
+                                if s.settings.set_provider_api_key(
+                                    "muse",
+                                    "META_API_KEY",
+                                    Some(&key),
+                                ) {
+                                    s.settings.muse_key = TextEdit::default();
+                                }
+                            })
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            )
+            .child(save)
+    };
+    Some(section(
+        "Muse Code",
+        vec![setting_row(
+            "Use a Meta API key",
+            if has_key {
+                "A key is saved on this machine. Muse Code uses it instead of your Meta sign-in, and Meta bills the key."
+            } else {
+                "Bills the key instead of your Meta plan. It stays on this machine."
+            },
+            control,
+            t,
+        )],
+        t,
+    ))
+}
+
 fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     match st.agent_page {
@@ -10074,6 +10250,9 @@ fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
         _ => {
             let mut out = vec![installed_section(s, t)];
             out.extend(registry_section(s, t));
+            if let Some(muse) = muse_section(s, t) {
+                out.push(muse);
+            }
             out
         }
     }
@@ -10378,6 +10557,15 @@ fn provider_doc<'a>(
     kind: &str,
 ) -> Option<&'a serde_json::Value> {
     doc.and_then(|doc| doc.pointer(&format!("/providers/{kind}")))
+}
+
+/// Whether a provider API key is saved (v1 ApiKeyRow
+/// `hasKey`: `settings.providers[kind].env[variable]`).
+fn provider_has_api_key(doc: Option<&serde_json::Value>, kind: &str, variable: &str) -> bool {
+    provider_doc(doc, kind)
+        .and_then(|p| p.get("env"))
+        .and_then(|env| env.get(variable))
+        .is_some_and(|v| v.as_str().is_some_and(|key| !key.is_empty()))
 }
 
 /// The terminal login is the provider default when
@@ -13269,12 +13457,13 @@ pub struct ToolSheet {
     pub operations: Option<Vec<(String, String)>>,
 }
 
-const GATEWAY_HARNESSES: [&str; 7] = [
+const GATEWAY_HARNESSES: [&str; 8] = [
     "claude-code",
     "codex",
     "opencode",
     "cursor",
     "grok-build",
+    "muse",
     "omp",
     "acp",
 ];
@@ -13289,6 +13478,7 @@ fn provider_display_name(kind: &str) -> &str {
         "cursor" => "Cursor",
         "antigravity" => "Antigravity",
         "grok-build" => "Grok Build",
+        "muse" => "Muse Code",
         "acp" => "Added agents",
         other => other,
     }
@@ -18657,6 +18847,64 @@ mod tests {
             st.doc.as_ref().unwrap()["providers"]["codex"]["project_accounts"],
             serde_json::json!({"/a": "default", "/b": "work", "/d": "default"})
         );
+    }
+
+    #[test]
+    fn muse_api_key_saves_and_removes_like_v1() {
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({
+            "providers": {"muse": {"env": {"OTHER": "1"}, "binary": "/bin/muse"}},
+            "unknown_future_key": {"keep": true},
+        }));
+        assert!(!provider_has_api_key(
+            st.doc.as_ref(),
+            "muse",
+            "META_API_KEY"
+        ));
+        // Blank save is v1's disabled button: no write,
+        // and never a remove in disguise.
+        assert!(!st.set_provider_api_key("muse", "META_API_KEY", Some("  ")));
+        assert!(st.outbox.is_empty());
+        // Save trims, keeps env/binary siblings and unknown
+        // keys, queues the whole-document update, and the
+        // patch record never carries the value.
+        assert!(st.set_provider_api_key("muse", "META_API_KEY", Some(" key-1 ")));
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(doc["providers"]["muse"]["env"]["META_API_KEY"], "key-1");
+        assert_eq!(doc["providers"]["muse"]["env"]["OTHER"], "1");
+        assert_eq!(doc["providers"]["muse"]["binary"], "/bin/muse");
+        assert_eq!(doc["unknown_future_key"], serde_json::json!({"keep": true}));
+        assert!(provider_has_api_key(
+            st.doc.as_ref(),
+            "muse",
+            "META_API_KEY"
+        ));
+        assert_eq!(st.outbox, vec![Out::SettingsDoc]);
+        assert_eq!(st.patches, vec!["provider_key:muse.META_API_KEY=saved"]);
+        // Remove deletes only the variable; removing again
+        // writes nothing.
+        assert!(st.set_provider_api_key("muse", "META_API_KEY", None));
+        let doc = st.doc.as_ref().unwrap();
+        assert!(
+            doc["providers"]["muse"]["env"]
+                .get("META_API_KEY")
+                .is_none()
+        );
+        assert_eq!(doc["providers"]["muse"]["env"]["OTHER"], "1");
+        assert_eq!(st.outbox.len(), 2);
+        assert!(!st.set_provider_api_key("muse", "META_API_KEY", None));
+        assert_eq!(st.outbox.len(), 2);
+        // Display name + gateway harness (v1 7d6028d).
+        assert_eq!(provider_display_name("muse"), "Muse Code");
+        assert!(GATEWAY_HARNESSES.contains(&"muse"));
+        // Search entry lands on Agent providers, not
+        // Appearance (v1 sections.ts muse/agents).
+        let mut st = Settings::default();
+        st.query = TextEdit::new("meta api key");
+        assert!(st.visible_tabs().contains(&AGENTS_TAB));
+        assert!(st.open_section("muse"));
+        assert_eq!(st.tab, AGENTS_TAB);
+        assert_eq!(st.agent_page, 0);
     }
 
     #[test]
