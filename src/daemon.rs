@@ -409,6 +409,9 @@ pub enum Event {
         turns: Vec<crate::transcript::Turn>,
         /// Pending approvals, daemon order (front paints).
         requests: Vec<crate::settings::Request>,
+        /// Approvals ledger (pending + historical, v1
+        /// `extractPalApprovals`) for the Pal detail pane.
+        approvals: Vec<crate::pals_detail::ApprovalItem>,
     },
     /// `settings.get`/`settings.update` document.
     SettingsDoc(Value),
@@ -614,6 +617,17 @@ pub enum Event {
         /// Child rows, or the daemon's error line.
         result: Result<Vec<ThreadRow>, String>,
     },
+    /// `pals.channels.changed`: re-read
+    /// `pals.channels.list` (Pal detail Mind tab).
+    PalChannelsChanged,
+    /// `threads.list {parent_thread_id}` settled (Pal
+    /// detail Work tab delegated children).
+    PalChildren {
+        /// Canonical thread the children belong to.
+        parent_id: String,
+        /// Folded children, or the daemon's error line.
+        result: Result<Vec<crate::pals_detail::ChildThread>, String>,
+    },
     /// A lane-C feature call settled (`crate::features`:
     /// aside/goal/usage/migrate); `call` echoes the request.
     Feature {
@@ -723,6 +737,13 @@ pub enum Command {
     PalDesk {
         /// Canonical thread whose children to read.
         parent_thread_id: String,
+    },
+    /// Read a Pal canonical thread's delegated children
+    /// (`threads.list {parent_thread_id}`, v1
+    /// `useChildThreads`).
+    PalChildren {
+        /// Canonical thread id.
+        parent_id: String,
     },
 }
 
@@ -2215,6 +2236,9 @@ impl Client<'_> {
                     crate::pals_rpc::MemoryChanged::parse(params),
                 ))?;
             }
+            crate::pals_rpc::PAL_CHANNELS_CHANGED => {
+                self.post(Event::PalChannelsChanged)?;
+            }
             "usage.limits.changed" => {
                 self.post(Event::LimitsChanged)?;
             }
@@ -2670,19 +2694,21 @@ impl Client<'_> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let requests = result
+        let pending = result
             .get("pending_approvals")
             .and_then(Value::as_array)
-            .map(|rows| {
-                rows.iter()
-                    .map(|row| crate::settings::request_from_approval(row, &chip))
-                    .collect()
-            })
+            .cloned()
             .unwrap_or_default();
+        let requests = pending
+            .iter()
+            .map(|row| crate::settings::request_from_approval(row, &chip))
+            .collect();
+        let approvals = crate::pals_detail::approvals_from(&pending, &entries);
         self.post(Event::Transcript {
             thread_id,
             turns: crate::transcript::fold_entries(&entries),
             requests,
+            approvals,
         })
     }
 
@@ -3104,6 +3130,12 @@ impl Client<'_> {
                     parent_thread_id,
                     result,
                 })
+            }
+            Command::PalChildren { parent_id } => {
+                let answered =
+                    self.call_rpc("threads.list", json!({ "parent_thread_id": parent_id }))?;
+                let result = answered.map(|value| crate::pals_detail::parse_children(&value));
+                self.post(Event::PalChildren { parent_id, result })
             }
             Command::Sessions(call) => {
                 let (method, params) = call.rpc();
@@ -6258,6 +6290,7 @@ mod tests {
             thread_id,
             turns,
             requests,
+            approvals,
         } = next(&handle)
         else {
             assert!(
@@ -6269,6 +6302,9 @@ mod tests {
         assert_eq!(thread_id, "t1");
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].assistant, "hello");
+        assert_eq!(approvals.len(), 1, "pending approval folds to the ledger");
+        assert!(approvals[0].pending);
+        assert_eq!(approvals[0].title, "Run command");
         // Model/effort switch inside the thread settles with
         // the resolved target; a busy error settles named
         // without dropping the session; permission rides

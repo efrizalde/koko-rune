@@ -38,6 +38,9 @@ pub struct ComputerStatus {
     /// `cua_driver` / `agent_desktop`; absent on older
     /// daemons.
     pub driver: Option<String>,
+    /// Drivers this machine offers, default first;
+    /// absent on older daemons (v1 `offeredDrivers`).
+    pub drivers: Vec<String>,
 }
 
 impl ComputerStatus {
@@ -86,6 +89,17 @@ impl ComputerStatus {
                 .unwrap_or_default(),
             platform: text("platform"),
             driver: text("driver"),
+            drivers: v
+                .get("drivers")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|driver| !driver.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -109,6 +123,34 @@ pub fn driver_name(driver: Option<&str>) -> Option<&'static str> {
         Some("agent_desktop") => Some("agent-desktop"),
         _ => None,
     }
+}
+
+/// v1 `computerOs` + `offeredDrivers` + `activeDriver`,
+/// as the display name the Pal detail Device tab paints:
+/// the status driver wins, else the setting when this
+/// machine offers it, else the OS default (CuaDriver on
+/// macOS, agent-desktop elsewhere). The client's own OS
+/// stands in when the daemon names no platform.
+pub fn active_driver_name(status: Option<&ComputerStatus>, setting: Option<&str>) -> &'static str {
+    if let Some(name) = status.and_then(|status| driver_name(status.driver.as_deref())) {
+        return name;
+    }
+    let macos = match status.and_then(|status| status.platform.as_deref()) {
+        Some("macos") => true,
+        Some("windows" | "linux") => false,
+        _ => cfg!(target_os = "macos"),
+    };
+    let offered: Vec<&str> = match status {
+        Some(status) if !status.drivers.is_empty() => {
+            status.drivers.iter().map(String::as_str).collect()
+        }
+        _ if macos => vec!["cua_driver"],
+        _ => vec!["agent_desktop"],
+    };
+    let chosen = setting
+        .filter(|setting| offered.contains(setting))
+        .unwrap_or(offered[0]);
+    driver_name(Some(chosen)).unwrap_or("agent-desktop")
 }
 
 /// v1 `checkTitle` (known names in words, else the
