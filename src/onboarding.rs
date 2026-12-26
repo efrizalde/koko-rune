@@ -341,6 +341,10 @@ pub(crate) fn reopen(s: &mut State) {
 /// The gate (v1 `model.ts` `shouldOnboard`): brand-new
 /// installs only — lists loaded, connected, nothing to
 /// open, never finished. `KOKO_ONBOARDING=1` forces it.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "v1 GateInput fields; a struct would only rename them"
+)]
 pub(crate) fn should_onboard(
     connected: bool,
     projects: usize,
