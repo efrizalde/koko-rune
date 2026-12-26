@@ -145,7 +145,7 @@ static CHEV_U: Icon = glyph(
 );
 /// Key (v1 `key-01` Current artwork): palette
 /// `secret-add` glyph.
-static KEY: Icon = glyph(
+pub(crate) static KEY: Icon = glyph(
     "key",
     r#"<path d="M15.5 14.5C18.8137 14.5 21.5 11.8137 21.5 8.5C21.5 5.18629 18.8137 2.5 15.5 2.5C12.1863 2.5 9.5 5.18629 9.5 8.5C9.5 9.38041 9.68962 10.2165 10.0303 10.9697L2.5 18.5V21.5H5.5V19.5H7.5V17.5H9.5L13.0303 13.9697C13.7835 14.3104 14.6196 14.5 15.5 14.5Z" fill="currentColor" fill-opacity="0.34"/><path d="M15.5 14.5C18.8137 14.5 21.5 11.8137 21.5 8.5C21.5 5.18629 18.8137 2.5 15.5 2.5C12.1863 2.5 9.5 5.18629 9.5 8.5C9.5 9.38041 9.68962 10.2165 10.0303 10.9697L2.5 18.5V21.5H5.5V19.5H7.5V17.5H9.5L13.0303 13.9697C13.7835 14.3104 14.6196 14.5 15.5 14.5Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M17.5 6.5L16.5 7.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
@@ -984,6 +984,41 @@ pub enum PaletteCall {
         /// Env file (trimmed).
         file: String,
     },
+    /// `secrets.target` for the composer paste
+    /// catcher (v1 `SecretNameForm` checks): same
+    /// wire as `SecretTarget`, settled by the
+    /// catcher's form in `crate` (main), never the
+    /// add-secret sheet.
+    SecretCatchTarget {
+        /// Thread workspace, when opened on a thread.
+        thread_id: Option<String>,
+        /// Project workspace, when opened on a project.
+        project_id: Option<String>,
+        /// Variable name being checked.
+        env_key: String,
+        /// Env file (`.env.local` / `.env`).
+        file: String,
+    },
+    /// `secrets.store` (v1 paste-catcher save): like
+    /// `secrets.add` plus the `.gitignore` offer;
+    /// the value is written by the daemon and never
+    /// returned.
+    SecretStore {
+        /// Thread workspace, when opened on a thread.
+        thread_id: Option<String>,
+        /// Project workspace, when opened on a project.
+        project_id: Option<String>,
+        /// Variable name.
+        env_key: String,
+        /// The secret (redacted in Debug).
+        value: SecretValue,
+        /// Env file (`.env.local` / `.env`).
+        file: String,
+        /// Add the file to `.gitignore` first (v1
+        /// `addIgnore`: settled check not ignored and
+        /// not tracked).
+        add_to_gitignore: bool,
+    },
     /// `secrets.add` (v1 masked-prompt save; the value is
     /// written by the daemon and never returned).
     SecretAdd {
@@ -1013,6 +1048,9 @@ pub struct PaletteOutcome {
     pub secret_target: Option<SecretTarget>,
     /// `secrets.add` answer: (env_key, file, replaced).
     pub secret_saved: Option<(String, String, bool)>,
+    /// `secrets.store` answer: (env_key, file,
+    /// replaced, gitignore_updated).
+    pub secret_stored: Option<(String, String, bool, bool)>,
 }
 
 impl From<Vec<Space>> for PaletteOutcome {
@@ -1022,6 +1060,7 @@ impl From<Vec<Space>> for PaletteOutcome {
             moved_to: None,
             secret_target: None,
             secret_saved: None,
+            secret_stored: None,
         }
     }
 }
@@ -4309,6 +4348,11 @@ impl Rest {
                     self.secret.check = Some(Err(reason));
                 }
             }
+            // Paste-catcher calls settle in main
+            // (`apply_secret_catch_palette`), which
+            // owns the draft the store rewrites; the
+            // sheet fold never sees them.
+            (PaletteCall::SecretCatchTarget { .. } | PaletteCall::SecretStore { .. }, _) => {}
             (PaletteCall::SecretAdd { .. }, Ok(outcome)) => {
                 self.secret = SecretForm::default();
                 if matches!(self.dialog, Some(Dialog::AddSecret { .. })) {
@@ -4375,6 +4419,22 @@ pub(crate) fn secret_workspace(s: &State) -> Option<Dialog> {
     // draft-project state yet, so no row paints there —
     // the same null v1 gives a free-chat draft.
     None
+}
+
+/// The paste catcher's workspace (v1
+/// `SecretWorkspace`): the open thread, else the
+/// draft's project — the same resolution as the
+/// add-secret sheet, ids only. `None` paints
+/// "Open a project to store it privately".
+pub(crate) fn secret_workspace_ids(s: &State) -> Option<(Option<String>, Option<String>)> {
+    match secret_workspace(s)? {
+        Dialog::AddSecret {
+            thread_id,
+            project_id,
+            ..
+        } => Some((thread_id, project_id)),
+        _ => None,
+    }
 }
 
 /// Open the sheet with a fresh form (v1 mount state).
@@ -5263,6 +5323,41 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         s.edit_menu = None;
         tx.resolve_field_menu(None);
         return true;
+    }
+    // Pasted-secret catcher (v1 composer keys):
+    // Enter opens the name form (never sends),
+    // primary+Enter keeps as text and sends, Escape
+    // keeps as text / cancels the form. Only on the
+    // home composer surface, no dialog/palette/
+    // settings/terminal claiming the keys.
+    if !s.secret_queue.is_empty()
+        && s.rest.page == Page::Home
+        && s.rest.dialog.is_none()
+        && !s.rest.palette_open
+        && !s.settings.open
+        && !s.rest.term_focused
+    {
+        let naming = s.secret_queue.first().is_some_and(|head| head.naming);
+        if ev.key == Key::Enter && (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.shift && !ev.mods.alt {
+            crate::secret_keep(s, crate::SecretKeep::Send);
+            return true;
+        }
+        if ev.key == Key::Enter && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd {
+            if naming {
+                crate::secret_commit_store(s);
+            } else {
+                crate::secret_open_form(s);
+            }
+            return true;
+        }
+        if ev.key == Key::Escape {
+            if naming {
+                crate::secret_cancel_form(s);
+            } else {
+                crate::secret_keep(s, crate::SecretKeep::Text);
+            }
+            return true;
+        }
     }
     if ev.is_command('n') && ev.mods.shift && !ev.mods.alt {
         // v1 Cmd/Ctrl+Shift+N: quick capture anywhere.

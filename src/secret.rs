@@ -9,23 +9,82 @@
 //! in memory until the person chooses. Not
 //! flagged on purpose: git SHAs, UUIDs, paths,
 //! plain URLs, test keys and documentation
-//! placeholders. The terminal explain/fix hold
-//! (`crate::rest`) is the current caller; the
-//! composer paste catcher is not ported yet.
+//! placeholders. Callers: the terminal explain/fix
+//! hold (`crate::rest`) and the composer paste
+//! catcher (docs/secret-catch-r38.md).
 
-/// One secret-looking run: byte range + provider
-/// label for the hold bar. The value itself is
-/// never kept or logged beyond the caller's text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One secret-looking run (v1 `SecretMatch`): byte
+/// range to replace, the value itself (without a
+/// `NAME=` prefix or quotes), provider label, and
+/// the variable name to store it under. The value
+/// is held in memory only and never Debug-printed
+/// or logged.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SecretMatch {
     /// Byte start of the run (assignment included).
     pub start: usize,
     /// Byte end of the run.
     pub end: usize,
+    /// The secret itself.
+    pub value: String,
     /// "Anthropic", "GitHub", …; "a key" when only
     /// entropy decided, "a private key" / "a JWT" /
     /// "a service URL" for those shapes.
     pub provider: &'static str,
+    /// Valid env name (`^[A-Z_][A-Z0-9_]*$`).
+    pub name: String,
+}
+
+impl std::fmt::Debug for SecretMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretMatch")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("value", &"<redacted>")
+            .field("provider", &self.provider)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+/// Fewer inserted characters than this are never a
+/// pasted secret (v1 `MIN_INSERT`).
+pub const MIN_INSERT: usize = 16;
+
+/// A valid variable name from anything name-like
+/// (v1 `toEnvName`): `apiKey` → `API_KEY`,
+/// `my-token` → `MY_TOKEN`. `None` when nothing is
+/// left or it runs past 128 chars.
+#[must_use]
+pub fn to_env_name(raw: &str) -> Option<String> {
+    let mut spaced = String::new();
+    let mut prev: Option<char> = None;
+    for c in raw.chars() {
+        if prev.is_some_and(|p| {
+            (p.is_ascii_lowercase() || p.is_ascii_digit()) && c.is_ascii_uppercase()
+        }) {
+            spaced.push('_');
+        }
+        spaced.push(c);
+        prev = Some(c);
+    }
+    let mut name = String::new();
+    for c in spaced.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            name.push(c.to_ascii_uppercase());
+        } else if !name.ends_with('_') {
+            name.push('_');
+        }
+    }
+    let name = name.trim_matches('_').to_owned();
+    if name.is_empty() || name.len() > 128 {
+        return None;
+    }
+    Some(if name.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{name}")
+    } else {
+        name
+    })
 }
 
 fn is_key_char(byte: u8) -> bool {
@@ -48,6 +107,8 @@ fn run_len(bytes: &[u8], at: usize, allowed: impl Fn(u8) -> bool) -> usize {
 /// pieces, then a charset run of at least `min`.
 struct Rule {
     provider: &'static str,
+    /// Default env name (v1 `RULES[].name`).
+    name: &'static str,
     /// Alternative literal prefixes, longest first
     /// where one contains another.
     prefixes: &'static [&'static str],
@@ -83,6 +144,7 @@ impl Charset {
 const RULES: &[Rule] = &[
     Rule {
         provider: "Anthropic",
+        name: "ANTHROPIC_API_KEY",
         prefixes: &["sk-ant-"],
         charset: Charset::Key,
         min: 80,
@@ -90,6 +152,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         provider: "OpenAI",
+        name: "OPENAI_API_KEY",
         prefixes: &["sk-proj-", "sk-svcacct-", "sk-admin-", "sk-"],
         charset: Charset::Key,
         min: 40,
@@ -97,6 +160,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         provider: "GitHub",
+        name: "GITHUB_TOKEN",
         prefixes: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_"],
         charset: Charset::Alnum,
         min: 36,
@@ -104,6 +168,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         provider: "GitHub",
+        name: "GITHUB_TOKEN",
         prefixes: &["github_pat_"],
         charset: Charset::Key,
         min: 60,
@@ -111,6 +176,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         provider: "AWS",
+        name: "AWS_ACCESS_KEY_ID",
         prefixes: &["AKIA", "ASIA"],
         charset: Charset::UpperDigit,
         min: 16,
@@ -118,6 +184,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         provider: "Slack",
+        name: "SLACK_BOT_TOKEN",
         prefixes: &["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"],
         charset: Charset::Slack,
         min: 10,
@@ -125,6 +192,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         provider: "GitLab",
+        name: "GITLAB_TOKEN",
         prefixes: &["glpat-"],
         charset: Charset::Key,
         min: 20,
@@ -132,6 +200,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         provider: "Stripe",
+        name: "STRIPE_SECRET_KEY",
         prefixes: &["sk_live_"],
         charset: Charset::Alnum,
         min: 24,
@@ -139,6 +208,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         provider: "Stripe",
+        name: "STRIPE_RESTRICTED_KEY",
         prefixes: &["rk_live_"],
         charset: Charset::Alnum,
         min: 24,
@@ -146,6 +216,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         provider: "Google",
+        name: "GOOGLE_API_KEY",
         prefixes: &["AIza"],
         charset: Charset::Key,
         min: 35,
@@ -277,10 +348,13 @@ fn is_placeholder_password(password: &str) -> bool {
 }
 
 /// The `NAME=` right before `at`, where it starts
-/// (v1 `assignmentBefore`): the left side has to
-/// look like a variable name, so prose ("here it
-/// is: …") is not an assignment.
-fn assignment_before(text: &str, at: usize) -> Option<usize> {
+/// and the name it suggests (v1
+/// `assignmentBefore`): the left side has to look
+/// like a variable name, so prose ("here it is:
+/// …") is not an assignment. A generic left side
+/// (`key=…`) suggests nothing, so the prefix's own
+/// name wins.
+fn assignment_before(text: &str, at: usize) -> Option<(usize, Option<String>)> {
     let lead_start = text[..at]
         .char_indices()
         .rev()
@@ -336,7 +410,21 @@ fn assignment_before(text: &str, at: usize) -> Option<usize> {
     if start > 0 && !body[..start].ends_with(|c: char| c.is_whitespace() || c == ';' || c == ',') {
         return None;
     }
-    Some(lead_start + start)
+    let suggested = to_env_name(name).filter(|n| {
+        !matches!(
+            n.as_str(),
+            "KEY"
+                | "API_KEY"
+                | "APIKEY"
+                | "TOKEN"
+                | "SECRET"
+                | "PASSWORD"
+                | "PASSWD"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+        )
+    });
+    Some((lead_start + start, suggested))
 }
 
 /// Every secret-looking run in `text`, in text
@@ -349,26 +437,32 @@ pub fn find_secrets(text: &str) -> Vec<SecretMatch> {
                index: usize,
                len: usize,
                provider: &'static str,
-               assignment: Option<Option<usize>>| {
+               name: &str,
+               assignment: Option<Option<(usize, Option<String>)>>| {
         // assignment: None = look it up, Some(None) =
-        // never (PEM), Some(Some(at)) = known start.
-        let start_at = match assignment {
+        // never (PEM), Some(Some(..)) = known.
+        let found_assignment = match assignment {
             None => assignment_before(text, index),
             Some(known) => known,
         };
-        let start = start_at.unwrap_or(index);
+        let start = found_assignment.as_ref().map_or(index, |(at, _)| *at);
         let mut end = index + len;
-        if start_at.is_some()
+        if found_assignment.is_some()
             && index > 0
             && matches!(bytes[index - 1], b'"' | b'\'')
             && bytes.get(end) == Some(&bytes[index - 1])
         {
             end += 1;
         }
+        let name = found_assignment
+            .and_then(|(_, suggested)| suggested)
+            .unwrap_or_else(|| name.to_owned());
         found.push(SecretMatch {
             start,
             end,
+            value: text[index..index + len].to_owned(),
             provider,
+            name,
         });
     };
 
@@ -401,7 +495,7 @@ pub fn find_secrets(text: &str) -> Vec<SecretMatch> {
                 if is_test_key(&text[at..at + len]) {
                     continue;
                 }
-                add(&mut found, at, len, rule.provider, None);
+                add(&mut found, at, len, rule.provider, rule.name, None);
             }
         }
     }
@@ -431,7 +525,14 @@ pub fn find_secrets(text: &str) -> Vec<SecretMatch> {
             None => text.len(),
         };
         let len = text[at..end].trim_end().len();
-        add(&mut found, at, len, "a private key", Some(None));
+        add(
+            &mut found,
+            at,
+            len,
+            "a private key",
+            "PRIVATE_KEY",
+            Some(None),
+        );
     }
 
     // Long JWTs only (v1: at least 100 chars).
@@ -459,7 +560,7 @@ pub fn find_secrets(text: &str) -> Vec<SecretMatch> {
             cursor += 1;
         }
         if parts == 3 && cursor - at >= 100 {
-            add(&mut found, at, cursor - at, "a JWT", None);
+            add(&mut found, at, cursor - at, "a JWT", "JWT", None);
         }
     }
 
@@ -509,7 +610,22 @@ pub fn find_secrets(text: &str) -> Vec<SecretMatch> {
             continue;
         }
         let len = scheme_end + 3 - scheme_start + colon + 1 + at_sign + 1 + tail_len;
-        add(&mut found, scheme_start, len, "a service URL", None);
+        let lower = scheme.to_ascii_lowercase();
+        let name = if [
+            "postgres",
+            "postgresql",
+            "mysql",
+            "mongodb",
+            "redis",
+            "amqp",
+        ]
+        .contains(&lower.as_str())
+        {
+            "DATABASE_URL"
+        } else {
+            "SERVICE_URL"
+        };
+        add(&mut found, scheme_start, len, "a service URL", name, None);
     }
 
     // NAME_KEY=value with a random-looking value:
@@ -557,12 +673,14 @@ pub fn find_secrets(text: &str) -> Vec<SecretMatch> {
             continue;
         }
         let value_start = value_at + usize::from(quote.is_some());
+        let name = to_env_name(name).unwrap_or_else(|| "API_KEY".to_owned());
         add(
             &mut found,
             value_start,
             value_len,
             "a key",
-            Some(Some(start)),
+            &name.clone(),
+            Some(Some((start, Some(name)))),
         );
     }
 
@@ -581,6 +699,133 @@ pub fn find_secrets(text: &str) -> Vec<SecretMatch> {
 /// `findSecret`).
 pub fn find_secret(text: &str) -> Option<SecretMatch> {
     find_secrets(text).into_iter().next()
+}
+
+/// What `next` inserted compared to `previous`
+/// (v1 `insertedRange`): common prefix/suffix are
+/// kept, the rest is the insert. A replacement
+/// counts; `None` when nothing new is there (a
+/// deletion, or no change). Byte range in `next`,
+/// widened to char boundaries.
+#[must_use]
+pub fn inserted_range(previous: &str, next: &str) -> Option<(usize, usize)> {
+    if next.starts_with(previous) {
+        return (next.len() > previous.len()).then_some((previous.len(), next.len()));
+    }
+    if previous.starts_with(next) {
+        return None;
+    }
+    let (prev, nxt) = (previous.as_bytes(), next.as_bytes());
+    let max = prev.len().min(nxt.len());
+    let mut start = 0;
+    while start < max && prev[start] == nxt[start] {
+        start += 1;
+    }
+    let mut tail = 0;
+    while tail < max - start && prev[prev.len() - 1 - tail] == nxt[nxt.len() - 1 - tail] {
+        tail += 1;
+    }
+    let mut end = next.len() - tail;
+    if end <= start {
+        return None;
+    }
+    while start > 0 && !next.is_char_boundary(start) {
+        start -= 1;
+    }
+    while end < next.len() && !next.is_char_boundary(end) {
+        end += 1;
+    }
+    Some((start, end))
+}
+
+/// Every recognized key in one insert (v1
+/// `scanInsertedSecrets`): a paste of two keys
+/// holds both. Inserts under `MIN_INSERT`
+/// characters are never scanned.
+#[must_use]
+pub fn scan_inserted(text: &str, range: Option<(usize, usize)>) -> Vec<SecretMatch> {
+    let Some((from, to)) = range else {
+        return Vec::new();
+    };
+    if text[from..to].chars().count() < MIN_INSERT {
+        return Vec::new();
+    }
+    find_secrets(text)
+        .into_iter()
+        .filter(|hit| {
+            // The value (not just the assignment)
+            // overlaps the inserted run (v1).
+            let value_at = hit.start + hit.end.saturating_sub(hit.value.len());
+            value_at < to && hit.end > from
+        })
+        .collect()
+}
+
+/// The hits newly held next to the keys already
+/// waiting (v1 `newHeldSecrets`): a value kept as
+/// text is not flagged again, a run already held
+/// is not held twice, and a suggested name another
+/// held key carries gets a `_2`, `_3`… suffix.
+#[must_use]
+pub fn new_held(held: &[SecretMatch], hits: Vec<SecretMatch>, kept: &[String]) -> Vec<SecretMatch> {
+    let mut names: Vec<String> = held.iter().map(|hit| hit.name.clone()).collect();
+    let mut fresh: Vec<SecretMatch> = Vec::new();
+    for mut hit in hits {
+        if kept.iter().any(|value| value == &hit.value) {
+            continue;
+        }
+        if held.iter().chain(&fresh).any(|other| {
+            other.value == hit.value && other.start == hit.start && other.end == hit.end
+        }) {
+            continue;
+        }
+        if names.contains(&hit.name) {
+            let base: String = hit.name.chars().take(124).collect();
+            let mut n = 2;
+            while names.contains(&format!("{base}_{n}")) {
+                n += 1;
+            }
+            hit.name = format!("{base}_{n}");
+        }
+        names.push(hit.name.clone());
+        fresh.push(hit);
+    }
+    fresh
+}
+
+/// Where each held key sits in `text` now, aligned
+/// with `held` (v1 `relocateHeldSecrets`): `None`
+/// for a key deleted or edited into something
+/// else, so resolving one never releases another.
+/// Identical values pair with the nearest
+/// occurrence.
+#[must_use]
+pub fn relocate(held: &[SecretMatch], text: &str) -> Vec<Option<SecretMatch>> {
+    let occurrences = find_secrets(text);
+    let mut used = vec![false; occurrences.len()];
+    held.iter()
+        .map(|hit| {
+            let mut best: Option<usize> = None;
+            for (i, occ) in occurrences.iter().enumerate() {
+                if used[i] || occ.value != hit.value {
+                    continue;
+                }
+                if best.is_none_or(|b| {
+                    occ.start.abs_diff(hit.start) < occurrences[b].start.abs_diff(hit.start)
+                }) {
+                    best = Some(i);
+                }
+            }
+            let at = best?;
+            used[at] = true;
+            let found = &occurrences[at];
+            Some(SecretMatch {
+                start: found.start,
+                end: found.end,
+                ..hit.clone()
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -669,5 +914,53 @@ mod tests {
         assert!(find_secret(&test_key).is_none());
         let github = format!("ghp_{}", rand(36, 5));
         assert!(find_secret(&format!("x{github}")).is_none());
+    }
+    #[test]
+    fn names_values_and_insert_scan() {
+        // v1 secretCatcher.test.ts: provider default
+        // names, assignment name wins, generic LHS
+        // falls back, value excludes NAME=/quotes.
+        let key = format!("sk-proj-{}", rand(48, 3));
+        let hit = find_secret(&key).expect("bare");
+        assert_eq!(hit.name, "OPENAI_API_KEY");
+        assert_eq!(hit.value, key);
+        let hit = find_secret(&format!("MY_TOKEN=\"{key}\"")).expect("assigned");
+        assert_eq!(hit.name, "MY_TOKEN");
+        assert_eq!(hit.value, key);
+        assert_eq!(hit.start, 0);
+        let hit = find_secret(&format!("api_key={key}")).expect("generic");
+        assert_eq!(hit.name, "OPENAI_API_KEY");
+        assert_eq!(to_env_name("apiKey").as_deref(), Some("API_KEY"));
+        assert_eq!(to_env_name("my-token").as_deref(), Some("MY_TOKEN"));
+        assert_eq!(to_env_name("9lives").as_deref(), Some("_9LIVES"));
+        assert_eq!(to_env_name("---"), None);
+        // Insert scan: only the inserted run, both
+        // keys, short inserts never scanned.
+        let other = format!("ghp_{}", rand(36, 5));
+        let next = format!("hi {key} and {other} bye");
+        let range = inserted_range("hi  bye", &next);
+        let hits = scan_inserted(&next, range);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[1].name, "GITHUB_TOKEN");
+        assert!(scan_inserted(&next, Some((0, 4))).is_empty());
+        assert_eq!(inserted_range("abc", "abc"), None);
+        assert_eq!(inserted_range("abcdef", "abc"), None);
+        assert_eq!(inserted_range("abc", "abXc"), Some((2, 3)));
+        // Kept values and already-held runs are not
+        // re-held; name collisions suffix.
+        let kept = vec![key.clone()];
+        assert_eq!(new_held(&[], hits.clone(), &kept).len(), 1);
+        assert!(new_held(&hits, hits.clone(), &[]).is_empty());
+        let dupe = scan_inserted(&format!("{key} {key}"), Some((0, key.len() * 2 + 1)));
+        let fresh = new_held(&[], dupe, &[]);
+        assert_eq!(fresh.len(), 2);
+        assert_eq!(fresh[1].name, "OPENAI_API_KEY_2");
+        // Relocate: edited-away drops, shifted stays.
+        let moved = relocate(&hits, &format!("xx {next}"));
+        assert_eq!(moved[0].as_ref().map(|h| h.start), Some(hits[0].start + 3));
+        let gone = relocate(&hits, "nothing here");
+        assert!(gone.iter().all(Option::is_none));
+        // The value never Debug-prints.
+        assert!(!format!("{:?}", hits[0]).contains(&key));
     }
 }
