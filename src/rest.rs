@@ -1663,6 +1663,7 @@ struct FindJump {
     thread_id: String,
     query: String,
     matched_seq: i64,
+    matched_item_id: String,
     probes: usize,
     first: Option<FindPage>,
     binary: Option<(u64, u64)>,
@@ -1783,6 +1784,7 @@ impl Rest {
             thread_id: thread_id.to_owned(),
             query: query.clone(),
             matched_seq: jump.matched_seq,
+            matched_item_id: jump.matched_item_id,
             probes: 0,
             first: None,
             binary: None,
@@ -2263,7 +2265,8 @@ impl Rest {
         if offset == 0 && jump.first.is_none() {
             jump.first = Some(page.clone());
         }
-        if let Some(index) = resolve_search_hit(&page.hits, jump.matched_seq) {
+        if let Some(index) = resolve_search_hit(&page.hits, jump.matched_seq, &jump.matched_item_id)
+        {
             self.find_hits_offset = offset;
             self.find_index = index;
             self.find_searched.clone_from(&jump.query);
@@ -2834,6 +2837,7 @@ impl Rest {
     pub fn seed_find(&mut self) {
         let hit = |seq: i64, snippet: &str, at: &str| FindHit {
             seq,
+            item_id: None,
             part: "message".to_owned(),
             snippet: snippet.to_owned(),
             role: Some("assistant".to_owned()),
@@ -7366,8 +7370,12 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     .py(5.0)
                     .px(8.0)
                     .radius(8.0)
+                    // Active row: ref light 234,233,228 over
+                    // panel 242,241,236 is wash 0.033 (0.035
+                    // painted 233,232,228); dark 53 over 46
+                    // is 0.035.
                     .fill(if active {
-                        t.wash(0.035)
+                        t.wash(if t.dark { 0.035 } else { 0.033 })
                     } else {
                         Color::TRANSPARENT
                     })
@@ -14093,6 +14101,7 @@ mod tests {
         );
         let hit = |seq: i64| FindHit {
             seq,
+            item_id: None,
             part: "message".to_owned(),
             snippet: "swap".to_owned(),
             role: Some("user".to_owned()),
@@ -14176,6 +14185,7 @@ mod tests {
     fn archived_hit_jump_probes_and_resolves() {
         let hit = |seq: i64, part: &str| FindHit {
             seq,
+            item_id: None,
             part: part.to_owned(),
             snippet: "swap".to_owned(),
             role: Some("assistant".to_owned()),

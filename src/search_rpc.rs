@@ -138,6 +138,11 @@ pub struct ArchivedRow {
 pub struct FindHit {
     /// Transcript row seq.
     pub seq: i64,
+    /// Message/item the match sits in (`item_id`), when
+    /// the daemon reports it; same-part grouping and
+    /// search-hit resolution key on it (v1), with `seq`
+    /// the fallback for an older daemon.
+    pub item_id: Option<String>,
     /// Part the match sits in (`message`/`reasoning`/
     /// `tool_input`/`tool_output`).
     pub part: String,
@@ -246,6 +251,11 @@ pub fn parse_find(result: &Value) -> FindPage {
             rows.iter()
                 .map(|row| FindHit {
                     seq: row.get("seq").and_then(Value::as_i64).unwrap_or(0),
+                    item_id: row
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned),
                     part: str_field(row, "part").to_owned(),
                     snippet: str_field(row, "snippet").to_owned(),
                     role: row
@@ -373,14 +383,14 @@ pub const FIND_BAR_CLEARANCE: f32 = 56.0;
 
 /// The match the bar points at (v1 `FindTarget` in
 /// `find/model.ts`): a block's part and which of that
-/// part's matches it is. v1 also carries `item_id`; this
-/// app's [`FindHit`] does not parse it (its literals live
-/// in `rest.rs`), so same-part grouping is by `seq`+`part`
-/// — one transcript row's part is one item in practice.
+/// part's matches it is, keyed by `item_id` when the
+/// daemon reports it (`seq` fallback, older daemon).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FindTarget {
     /// Transcript row seq holding the match.
     pub seq: i64,
+    /// Item holding the match, when reported.
+    pub item_id: Option<String>,
     /// Part the match sits in.
     pub part: String,
     /// The nth match of the query in that part's text.
@@ -395,13 +405,24 @@ pub struct FindTarget {
 /// it give its occurrence.
 pub fn target_of(hits: &[FindHit], index: usize, generation: u64) -> Option<FindTarget> {
     let hit = hits.get(index)?;
+    // Same item+part, not just same row: one seq can hold
+    // several items (tool calls), and counting another
+    // item's matches would point at the wrong occurrence.
+    let same = |prior: &FindHit| {
+        prior.part == hit.part
+            && match (&prior.item_id, &hit.item_id) {
+                (Some(prior_id), Some(id)) => prior_id == id,
+                _ => prior.seq == hit.seq,
+            }
+    };
     let occurrence = hits[..index]
         .iter()
         .rev()
-        .take_while(|prior| prior.seq == hit.seq && prior.part == hit.part)
+        .take_while(|prior| same(prior))
         .count();
     Some(FindTarget {
         seq: hit.seq,
+        item_id: hit.item_id.clone(),
         part: hit.part.clone(),
         occurrence,
         generation,
@@ -647,12 +668,23 @@ impl ArchivedRow {
 /// the search hit's message, or `None` when this page
 /// holds none (v1 `resolveSearchHit`). Only the message
 /// part counts: reasoning or tool text in the same turn
-/// is not the message the snippet promised. v1 matches by
-/// `item_id`; [`FindHit`] does not parse it here, so the
-/// matched row's `seq` stands in (docs/search-r5.md).
-pub fn resolve_search_hit(hits: &[FindHit], matched_seq: i64) -> Option<usize> {
-    hits.iter()
-        .position(|hit| hit.part == "message" && hit.seq == matched_seq)
+/// is not the message the snippet promised. The message
+/// is the one `matched_item_id` names; a hit carrying a
+/// different `item_id` at the same `seq` is another
+/// message, not this one. Hits with no `item_id` (older
+/// daemon) fall back to the matched `seq`.
+pub fn resolve_search_hit(
+    hits: &[FindHit],
+    matched_seq: i64,
+    matched_item_id: &str,
+) -> Option<usize> {
+    hits.iter().position(|hit| {
+        hit.part == "message"
+            && match &hit.item_id {
+                Some(id) => id == matched_item_id,
+                None => hit.seq == matched_seq,
+            }
+    })
 }
 
 /// Where the matched message sits relative to one find
@@ -775,6 +807,7 @@ mod tests {
         assert_eq!(page.hits.len(), 3);
         assert!(page.truncated);
         assert_eq!(page.total, Some(41));
+        assert_eq!(page.hits[0].item_id.as_deref(), Some("m1"));
         assert_eq!(page.hits[0].role_label(), "You");
         assert_eq!(page.hits[0].when_label(), "Dec 9, 2026");
         assert_eq!(page.hits[1].role_label(), "Assistant \u{b7} reasoning");
@@ -786,6 +819,7 @@ mod tests {
     fn hit(seq: i64, part: &str) -> FindHit {
         FindHit {
             seq,
+            item_id: None,
             part: part.to_owned(),
             snippet: String::new(),
             role: None,
@@ -811,6 +845,19 @@ mod tests {
             (5, 1, 9)
         );
         assert!(target_of(&hits, 5, 1).is_none());
+        // Same seq+part, different items: occurrence counts
+        // only the target item's own prior matches.
+        let item = |id: &str| FindHit {
+            item_id: Some(id.into()),
+            ..hit(9, "tool_output")
+        };
+        let items = [item("a"), item("a"), item("b"), item("b")];
+        assert_eq!(target_of(&items, 2, 1).unwrap().occurrence, 0);
+        assert_eq!(target_of(&items, 3, 1).unwrap().occurrence, 1);
+        assert_eq!(
+            target_of(&items, 3, 1).unwrap().item_id.as_deref(),
+            Some("b")
+        );
     }
 
     #[test]
@@ -903,8 +950,30 @@ mod tests {
         };
         assert!(browse.jump_target("swap").is_none(), "title/browse hit");
         let hits = [hit(40, "reasoning"), hit(41, "message"), hit(41, "message")];
-        assert_eq!(resolve_search_hit(&hits, 41), Some(1), "message part only");
-        assert_eq!(resolve_search_hit(&hits, 40), None);
+        assert_eq!(
+            resolve_search_hit(&hits, 41, "m1"),
+            Some(1),
+            "message part only, seq fallback"
+        );
+        assert_eq!(resolve_search_hit(&hits, 40, "m1"), None);
+        // item_id names the message: another item at the
+        // matched seq does not resolve, the named one does
+        // even at a different seq spelling.
+        let named = [
+            FindHit {
+                item_id: Some("other".into()),
+                ..hit(41, "message")
+            },
+            FindHit {
+                item_id: Some("m1".into()),
+                ..hit(41, "reasoning")
+            },
+            FindHit {
+                item_id: Some("m1".into()),
+                ..hit(41, "message")
+            },
+        ];
+        assert_eq!(resolve_search_hit(&named, 41, "m1"), Some(2));
         assert_eq!(search_hit_page_direction(&hits, 99), SearchHitPage::Later);
         assert_eq!(search_hit_page_direction(&hits, 1), SearchHitPage::Earlier);
         assert_eq!(search_hit_page_direction(&hits, 41), SearchHitPage::Here);
