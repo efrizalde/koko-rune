@@ -13,10 +13,13 @@
 //! own-KokoRune `composer-stashes.json` beside
 //! the other device-local prefs (never v1's
 //! `~/.koko`); seeded scenes never read or write
-//! it. A corrupt file loads as an empty stash
-//! and is only replaced on the next real change
-//! (v1 persist moves it aside instead; named in
-//! docs/composer-r32.md).
+//! it. A corrupt file is moved aside under a
+//! dated `.corrupt-` suffix before any fresh
+//! write can replace it, and the person is told
+//! once where it went; if it cannot be moved
+//! aside, nothing is written over it this
+//! session (v1 `shell/persist.ts`
+//! `readStateFile`, docs/stash-corrupt-r35.md).
 
 use serde_json::{Value, json};
 
@@ -79,6 +82,14 @@ impl StashEntry {
 #[derive(Debug, Default)]
 pub struct StashStore {
     entries: Vec<StashEntry>,
+    /// The stash file existed but could not be
+    /// moved aside: never write over it this
+    /// session (v1 persist `blocked`).
+    blocked: bool,
+    /// One startup notice for an unreadable
+    /// stash file, taken once (v1
+    /// `takeStateFileNotice`).
+    notice: Option<String>,
 }
 
 impl StashStore {
@@ -175,22 +186,74 @@ impl StashStore {
         if entries.len() > STASH_LIMIT {
             entries.drain(..entries.len() - STASH_LIMIT);
         }
-        Self { entries }
+        Self {
+            entries,
+            ..Self::default()
+        }
     }
 
     /// Load from own-KokoRune
-    /// `composer-stashes.json`; missing or
-    /// unreadable is an empty stash, never an
-    /// error surface (v1 persist load).
+    /// `composer-stashes.json`. A missing file is
+    /// a first launch and reads as empty; a file
+    /// that exists but does not parse as the
+    /// entry array is preserved under a dated
+    /// name and reads as empty (v1 persist
+    /// `readStateFile`).
     pub fn load() -> Self {
-        Self::load_from(&stash_path())
+        Self::load_from_at(&stash_path(), crate::daemon::now_unix())
     }
 
-    fn load_from(path: &std::path::Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .map_or_else(Self::default, |value| Self::parse(&value))
+    fn load_from_at(path: &std::path::Path, at_unix: i64) -> Self {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Self::default();
+            }
+            Err(_) => return Self::preserve_unreadable(path, at_unix),
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(value) if value.is_array() => Self::parse(&value),
+            _ => Self::preserve_unreadable(path, at_unix),
+        }
+    }
+
+    /// Move an unreadable stash file aside under
+    /// its dated name (never overwritten), keep
+    /// only the newest preserved copies, and
+    /// hold the one notice naming where it went.
+    /// When it cannot be moved, the store is
+    /// blocked: saves refuse instead of writing
+    /// over it (v1 `preserveUnreadable`).
+    fn preserve_unreadable(path: &std::path::Path, at_unix: i64) -> Self {
+        let preserved = preserved_path(path, at_unix);
+        if std::fs::rename(path, &preserved).is_err() {
+            return Self {
+                blocked: true,
+                notice: Some(
+                    "Saved drafts could not be read \u{2014} the saved stash file was \
+                     unreadable and could not be moved aside, so it was left untouched. \
+                     Drafts typed now are kept for this session only."
+                        .to_owned(),
+                ),
+                ..Self::default()
+            };
+        }
+        prune_preserved(path);
+        Self {
+            notice: Some(format!(
+                "Saved drafts could not be read \u{2014} the saved stash file was \
+                 unreadable, so it was kept as {}. New drafts will save normally.",
+                preserved.display()
+            )),
+            ..Self::default()
+        }
+    }
+
+    /// The one startup notice for an unreadable
+    /// stash file, or none. Taken once (v1
+    /// `takeStateFileNotice`).
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     /// Persist every change (v1 `publish` saves on
@@ -203,11 +266,55 @@ impl StashStore {
     }
 
     fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
+        if self.blocked {
+            return Err("the unreadable stash file was left untouched this session".to_owned());
+        }
         let root = path.parent().ok_or("no app data directory")?;
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, self.to_json().to_string()).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+}
+
+/// How many dated copies of an unreadable
+/// stash file are kept (v1 `PRESERVED_KEEP`).
+const PRESERVED_KEEP: usize = 3;
+
+/// The dated name an unreadable stash file is
+/// preserved under (v1
+/// `preservedStateFileName`):
+/// `composer-stashes.json.corrupt-2026-12-10T21-45-30`.
+fn preserved_path(path: &std::path::Path, at_unix: i64) -> std::path::PathBuf {
+    let stamp = crate::daemon::rfc3339_utc(at_unix)
+        .trim_end_matches('Z')
+        .replace(':', "-");
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".corrupt-{stamp}"));
+    std::path::PathBuf::from(name)
+}
+
+/// Drop all but the newest preserved copies
+/// beside `path`. Best effort: pruning is
+/// housekeeping, the preserved file matters
+/// more (v1 `prunePreservedStateFiles`).
+fn prune_preserved(path: &std::path::Path) {
+    let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.corrupt-", file.to_string_lossy());
+    let Ok(rows) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut copies: Vec<String> = rows
+        .filter_map(Result::ok)
+        .map(|row| row.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(&prefix))
+        .collect();
+    copies.sort();
+    let excess = copies.len().saturating_sub(PRESERVED_KEEP);
+    for name in copies.into_iter().take(excess) {
+        drop(std::fs::remove_file(dir.join(name)));
     }
 }
 
@@ -460,7 +567,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("koko-rune-stash-{}", std::process::id()));
         let path = dir.join("composer-stashes.json");
         stashes.save_to(&path).expect("save");
-        let loaded = StashStore::load_from(&path);
+        let loaded = StashStore::load_from_at(&path, 0);
         assert_eq!(loaded.to_json(), stashes.to_json());
         assert_eq!(loaded.next_key(), 8, "ids never reissued");
         assert_eq!(loaded.max_quote_key(), 1);
@@ -501,5 +608,121 @@ mod tests {
         assert!(stashes.insert_at(at, gone));
         let ids: Vec<u64> = stashes.list().iter().map(|entry| entry.id).collect();
         assert_eq!(ids, [3, 2, 1]);
+    }
+    // v1 persist.test.ts preservation cases,
+    // ported to the stash file (an entry array
+    // where v1's state file holds an object).
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("koko-rune-stash-{tag}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir.join("composer-stashes.json")
+    }
+
+    #[test]
+    fn a_missing_stash_file_reads_as_a_first_launch() {
+        let path = scratch("missing");
+        let mut loaded = StashStore::load_from_at(&path, 0);
+        assert!(loaded.is_empty());
+        assert!(loaded.take_notice().is_none());
+        assert!(!path.exists(), "nothing created");
+        drop(std::fs::remove_dir_all(path.parent().expect("dir")));
+    }
+
+    #[test]
+    fn a_corrupt_stash_file_is_moved_aside_not_overwritten() {
+        let path = scratch("corrupt");
+        let torn = "[{\"id\":1,\"text\":\"do not lose me\"";
+        std::fs::write(&path, torn).expect("write torn");
+        // 2026-12-10T21:45:30Z, the v1 test date.
+        let mut loaded = StashStore::load_from_at(&path, 1_796_939_130);
+        assert!(loaded.is_empty());
+        assert!(!path.exists(), "moved aside");
+        let preserved = path.with_file_name("composer-stashes.json.corrupt-2026-12-10T21-45-30");
+        assert_eq!(
+            std::fs::read_to_string(&preserved).expect("preserved"),
+            torn
+        );
+        let notice = loaded.take_notice().expect("one notice");
+        assert!(notice.contains("Saved drafts could not be read"));
+        assert!(notice.contains(&preserved.display().to_string()));
+        assert!(loaded.take_notice().is_none(), "taken once");
+        // Fresh saves after preservation leave the
+        // preserved copy alone (v1 case).
+        assert!(loaded.add(entry(2, "new")));
+        loaded.save_to(&path).expect("save fresh");
+        assert_eq!(
+            std::fs::read_to_string(&preserved).expect("preserved"),
+            torn
+        );
+        assert_eq!(StashStore::load_from_at(&path, 0).len(), 1);
+        drop(std::fs::remove_dir_all(path.parent().expect("dir")));
+    }
+
+    #[test]
+    fn stash_state_that_is_not_an_array_is_preserved_the_same_way() {
+        let path = scratch("not-array");
+        std::fs::write(&path, "{\"not\":\"state\"}").expect("write");
+        let mut loaded = StashStore::load_from_at(&path, 1_796_939_130);
+        assert!(loaded.is_empty());
+        assert!(!path.exists());
+        assert!(loaded.take_notice().is_some());
+        drop(std::fs::remove_dir_all(path.parent().expect("dir")));
+    }
+
+    #[test]
+    fn preservation_keeps_only_the_newest_copies() {
+        let path = scratch("prune");
+        let dir = path.parent().expect("dir").to_path_buf();
+        for stamp in [
+            "2026-12-01T00-00-00",
+            "2026-12-02T00-00-00",
+            "2026-12-03T00-00-00",
+            "2026-12-04T00-00-00",
+            "2026-12-05T00-00-00",
+        ] {
+            std::fs::write(
+                dir.join(format!("composer-stashes.json.corrupt-{stamp}")),
+                "x",
+            )
+            .expect("write copy");
+        }
+        prune_preserved(&path);
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|row| row.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "composer-stashes.json.corrupt-2026-12-03T00-00-00",
+                "composer-stashes.json.corrupt-2026-12-04T00-00-00",
+                "composer-stashes.json.corrupt-2026-12-05T00-00-00",
+            ]
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn an_unmovable_corrupt_file_blocks_saves_this_session() {
+        // A directory where the file belongs can be
+        // neither read nor renamed onto the dated
+        // name when that name is taken by a
+        // non-empty directory: preservation fails.
+        let path = scratch("blocked");
+        std::fs::create_dir_all(&path).expect("dir as file");
+        let preserved = preserved_path(&path, 1_796_939_130);
+        std::fs::create_dir_all(&preserved).expect("preserved dir");
+        std::fs::write(preserved.join("held"), "x").expect("held");
+        let mut loaded = StashStore::load_from_at(&path, 1_796_939_130);
+        assert!(loaded.is_empty());
+        let notice = loaded.take_notice().expect("one notice");
+        assert!(notice.contains("left untouched"), "{notice}");
+        assert!(loaded.add(entry(1, "session only")));
+        assert!(loaded.save_to(&path).is_err(), "never written over");
+        drop(std::fs::remove_dir_all(path.parent().expect("dir")));
     }
 }

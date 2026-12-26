@@ -11051,6 +11051,12 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // live only; seeded scenes keep an empty stash.
     // Ids continue past the loaded entries/chips.
     s.stashes = stash::StashStore::load();
+    // An unreadable stash file was moved aside
+    // (or left untouched); tell the person once
+    // where it went (v1 takeStateFileNotice).
+    if let Some(notice) = s.stashes.take_notice() {
+        s.rest.notice = Some(notice);
+    }
     s.next_stash_key = s.stashes.next_key();
     s.next_quote_key = s.next_quote_key.max(s.stashes.max_quote_key() + 1);
     s.features.follow.load();
