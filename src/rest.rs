@@ -144,6 +144,22 @@ static TERM: Icon = glyph(
     "terminal",
     r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
+/// Terminal header trailing glyphs at the 6b5042c ref
+/// stroke: +/panel paint 2px solid arms (panel bars
+/// x1244-45/1252-53/1256-57, core 160 light / 119
+/// dark, no fringe), where the shared PLUS/PANEL_R
+/// (stroke 2.6/2 at 14.5/17px) render 1px cores with
+/// fringe. Same paths, stroke stepped up and size
+/// down so the ink bbox holds (plus 10x10, panel
+/// 14x14); ink dim steps down for the fuller coverage.
+static PLUS_BOLD: Icon = glyph(
+    "plus-bold",
+    r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>"#,
+);
+static PANEL_BOLD: Icon = glyph(
+    "panel-bold",
+    r##"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="3.2"/><path d="M15 3v18" fill="none" stroke="currentColor" stroke-width="3.2"/>"##,
+);
 static CHEV_U: Icon = glyph(
     "chevron-up",
     r#"<path d="m5.5 14.5 6.5-6.5 6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -8238,15 +8254,13 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
     let alive = term.active_session().is_some_and(|s| s.info.alive);
     // Header ink (04b022b ref): glyph x749-760 y63-74,
     // label x768-819 y64-74 at 13/500 (dock tab size),
-    // close x830-836 y66-72. Trailing +/panel cores
-    // darkened at 6b5042c (v0.5.0 iconSecondary):
-    // ref 128/118 light, 138/143 dark vs the old
-    // dim 0.36-0.52 calibration's 159/138, 118/141,
-    // so the + paints dim 0.52 and the panel dim
-    // 0.47 (r40 term core, stepped down for the dock
-    // lane's panel stroke 2 coverage). The + glyph is
-    // 9x9 ink vs ref 10x10 at size 13, so it sizes
-    // 14.5 (r25, docs/term-find-r25.md).
+    // close x830-836 y66-72. Trailing +/panel at
+    // 6b5042c paint 2px solid arms, core 160/161
+    // light, 119 dark (v0.5.0 iconSecondary); the
+    // shared glyphs rendered 1px cores + fringe, so
+    // they use the local bold-stroke pair above at
+    // dim 0.38 light / 0.44 dark (fuller coverage,
+    // same core).
     let header = row()
         .key("terminal-header")
         .h(44.0)
@@ -8305,7 +8319,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 .on_press(|s: &mut State, _: &mut rune::Tx| {
                     s.rest.term_cli_menu = !s.rest.term_cli_menu;
                 })
-                .child(icon(&PLUS, 14.5).color(t.dim(0.52))),
+                .child(icon(&PLUS_BOLD, 13.0).color(t.dim(if t.dark { 0.44 } else { 0.38 }))),
         )
         .child(
             el().key("terminal-close-pane")
@@ -8321,15 +8335,19 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                         s.rest.terminal_open = false;
                     }
                 })
-                .child(icon(&PANEL_R, 17.0).color(t.dim(0.47))),
+                .child(icon(&PANEL_BOLD, 15.5).color(t.dim(if t.dark { 0.44 } else { 0.38 }))),
         );
     // v1 screen (Terminal.tsx): JetBrains Mono sized
     // 12 * CELL / 7.2 = 11.667 so a glyph advances one
-    // 7px cell, weight 300 (bold 500), text 24px from
+    // 7px cell, weight 250 (bold 500; ref glyphs are
+    // thinner/darker-cored than weight 300 at the
+    // 6b5042c refs: ink px +7% light / +18% dark,
+    // max ink distance 548/641 vs ref 613/662), text
+    // 24px from
     // the dock edge (PAD_X), first line cap y113 on the
     // 8b581ff refs, pitch 21. Foreground is the palette
     // colour at full opacity, not an alpha wash.
-    let mono = font(12.0 * 7.0 / 7.2, 300.0).mono().lh(21.0);
+    let mono = font(12.0 * 7.0 / 7.2, 250.0).mono().lh(21.0);
     // v1 screen is the keyboard host (`tabIndex={0}`,
     // role textbox): click focuses it, keys preview here
     // before the line field edits, raw bytes go to the
@@ -8584,17 +8602,19 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                     }
                     spans.push(span);
                 }
-                // Ink strength vs 04b022b screen: light
-                // 0.90 (ink distance median 273 vs our
-                // solid 310, LCD fringe cores sit
-                // lighter), dark 0.97 (simulated optimum
-                // on the captured frame).
+                // Ink strength vs 6b5042c screen, with
+                // the weight-250 mono: light 0.96, dark
+                // full (was 0.90/0.97 at weight 300,
+                // calibrated on 04b022b; alpha-only
+                // simulation at 6b5042c was already at
+                // its optimum, the residual was glyph
+                // weight).
                 let mut line_el = rich(text, spans)
                     .font(mono)
                     .color(if t.dark {
-                        Color::srgb(0x00ED_F1F7).alpha(0.97)
+                        Color::srgb(0x00ED_F1F7).alpha(1.0)
                     } else {
-                        Color::srgb(0x001C_2129).alpha(0.90)
+                        Color::srgb(0x001C_2129).alpha(0.96)
                     })
                     .grow(1.0)
                     .shrink()
