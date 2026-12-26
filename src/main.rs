@@ -16685,6 +16685,14 @@ fn main() {
             ("transcript-work-dark", |s: &mut State| {
                 seed_transcript_ref(s, Mode::Dark, transcript::Slice::Work);
             }),
+            ("transcript-rtl", |s: &mut State| {
+                seed_transcript_ref(s, Mode::Light, transcript::Slice::Top);
+                s.transcript = transcript::seed_rtl();
+            }),
+            ("transcript-rtl-dark", |s: &mut State| {
+                seed_transcript_ref(s, Mode::Dark, transcript::Slice::Top);
+                s.transcript = transcript::seed_rtl();
+            }),
             ("sidebar-unavailable", |s: &mut State| {
                 seed_pals_empty(s);
                 s.mode = Mode::Light;
@@ -18589,6 +18597,15 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.transcript[0].work_open, "fold toggles open");
         assert!(rt.find("diff").is_some(), "tool diff paints when open");
+        // Seeded RTL scene (v1 #1875): Arabic/Hebrew prose
+        // paints in the transcript column.
+        let mut state = State::default();
+        seed_transcript(&mut state, Mode::Light, transcript::Slice::Top);
+        state.transcript = transcript::seed_rtl();
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("transcript-column").is_some());
+        assert!(rt.find("composer").is_some());
     }
 
     #[test]

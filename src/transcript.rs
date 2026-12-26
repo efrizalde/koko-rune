@@ -13,7 +13,9 @@
 //! link runs) into Rune rich-text spans; no kit Markdown, so
 //! metrics stay v1's.
 
-use rune::{Color, El, Icon, ScrollSpec, Span, TextHighlight, col, el, icon, rich, row, text};
+use rune::{
+    Align, Color, El, Icon, ScrollSpec, Span, TextHighlight, col, el, icon, rich, row, text,
+};
 
 use crate::search_rpc::{FIND_BAR_CLEARANCE, FindTarget, find_ranges};
 use crate::{State, Tokens, font, glyph, hue, label};
@@ -281,6 +283,22 @@ pub fn seed_top() -> Vec<Turn> {
     t.work_summary = "Edited 1 file · ran 1 command".to_owned();
     t.tools = seed_tools();
     vec![t]
+}
+
+/// Seeded RTL prose scene (v1 9f61367 #1875): a Latin-led
+/// mostly-Arabic paragraph and a Hebrew paragraph lay out
+/// right-to-left, the mostly-English paragraph naming an
+/// Arabic term stays left-to-right, and inline code inside
+/// Arabic prose does not flip it. No v1 ref exists for this
+/// scene yet; it is the regression snap, not a parity claim.
+#[must_use]
+pub fn seed_rtl() -> Vec<Turn> {
+    vec![turn(
+        "Explain React in Arabic and Hebrew.",
+        "React هو مكتبة لبناء واجهات المستخدم التفاعلية، وتساعد على تقسيم الواجهة إلى مكوّنات صغيرة يمكن إعادة استخدامها في أكثر من مكان.\n\nהאם כדאי להשתמש ב React כאן? כן, כאשר הממשק משתנה לעיתים קרובות והמצב משותף לכמה חלקים של המסך.\n\nThe word مرحبا means hello in Arabic, and this paragraph stays left to right because most of its words are English.\n\nهل تريد تشغيل `npm run build --workspace=desktop` الآن أم ننتظر حتى تنتهي المراجعة؟",
+        "9:58 AM",
+        "10:00 AM",
+    )]
 }
 
 fn seed_tools() -> Vec<ToolCall> {
@@ -768,6 +786,184 @@ fn paint_find(el: El, text: &str, find: &mut Option<FindPaint>) -> El {
     }
 }
 
+// ------------------------------------------------------------ RTL prose
+
+/// v1 `majorityDirection` (packages/koko-client
+/// textDirection.ts at 9f61367, #1875): a prose block takes
+/// the direction of most of its strong letters, so mostly
+/// Arabic/Hebrew prose aligns right even when it opens with
+/// an English term, and one English sentence inside it does
+/// not flip the rest. Fenced/inline code, display math,
+/// link targets, and URLs do not count; they stay
+/// left-to-right either way. No letters, or an even split,
+/// decides nothing (false: the surrounding LTR stands).
+fn majority_rtl(text: &str) -> bool {
+    let prose = strip_fenced_code(text);
+    let prose = strip_span(&prose, "$$", "$$");
+    let prose = strip_span(&prose, "`", "`");
+    let prose = strip_link_targets(&prose);
+    let prose = strip_urls(&prose);
+    let (mut rtl, mut ltr) = (0u32, 0u32);
+    for ch in prose.chars() {
+        match strong_direction(ch as u32) {
+            Some(true) => rtl += 1,
+            Some(false) => ltr += 1,
+            None => {}
+        }
+    }
+    rtl > ltr
+}
+
+/// v1 `stripFencedCode`: a fence opens with 3+ backticks or
+/// tildes (backtick fences carry no backtick in the info
+/// string) and closes with at least as many of the same
+/// marker alone on a line; unclosed runs to the end.
+fn strip_fenced_code(text: &str) -> String {
+    let mut kept = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    for line in text.lines() {
+        // Up to three leading spaces, as v1's fence regex.
+        let indent = line.bytes().take_while(|b| *b == b' ').count().min(3);
+        let trimmed = &line[indent..];
+        let marker = trimmed.as_bytes().first().copied();
+        let run = marker.map_or(0, |m| trimmed.bytes().take_while(|b| *b == m).count());
+        let is_fence = matches!(marker, Some(b'`' | b'~')) && run >= 3;
+        if let Some((open, len)) = fence {
+            if is_fence && marker == Some(open) && run >= len && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if is_fence && !(marker == Some(b'`') && trimmed[run..].contains('`')) {
+            fence = marker.map(|m| (m, run));
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
+/// Remove `open`…`close` spans (v1's `$$…$$` and `` `…` ``
+/// regexes); an unclosed opener is left as prose.
+fn strip_span(text: &str, open: &str, close: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(open) {
+        let after = &rest[at + open.len()..];
+        let Some(end) = after.find(close) else { break };
+        out.push_str(&rest[..at]);
+        out.push(' ');
+        rest = &after[end + close.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// v1 `](url)` -> `]`: link targets do not count, labels do.
+fn strip_link_targets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("](") {
+        let after = &rest[at + 2..];
+        let Some(end) = after.find(')') else { break };
+        out.push_str(&rest[..at + 1]);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// v1 `https?://\S+` removal.
+fn strip_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let at = [rest.find("http://"), rest.find("https://")]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(at) = at else { break };
+        out.push_str(&rest[..at]);
+        out.push(' ');
+        let tail = &rest[at..];
+        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strong-letter direction by v1's script ranges: `Some(true)`
+/// right-to-left (Hebrew, Arabic + supplements/presentation
+/// forms, Syriac, Thaana, NKo, Samaritan, Mandaic, Adlam,
+/// Old South/North Arabian), `Some(false)` left-to-right,
+/// `None` weak/neutral (digits incl. Arabic-Indic, marks,
+/// punctuation, emoji). Explicit LRM/RLM are not counted by
+/// v1's majority rule either.
+fn strong_direction(code: u32) -> Option<bool> {
+    const RTL: &[(u32, u32)] = &[
+        (0x05d0, 0x05ea),
+        (0x05f0, 0x05f2),
+        (0x0620, 0x064a),
+        (0x066e, 0x06d3),
+        (0x06d5, 0x06dc),
+        (0x06e5, 0x06e6),
+        (0x06ee, 0x06fc),
+        (0x06ff, 0x06ff),
+        (0x0700, 0x074a),
+        (0x0750, 0x077f),
+        (0x0780, 0x07b1),
+        (0x07ca, 0x07ea),
+        (0x0800, 0x083e),
+        (0x0840, 0x085b),
+        (0x0860, 0x086a),
+        (0x0870, 0x088e),
+        (0x08a0, 0x08ff),
+        (0x10a60, 0x10a9f),
+        (0x10ac0, 0x10aff),
+        (0xfb1d, 0xfb4f),
+        (0xfb50, 0xfdff),
+        (0xfe70, 0xfeff),
+        (0x1e900, 0x1e95f),
+        (0x1ee00, 0x1eeff),
+    ];
+    const LTR: &[(u32, u32)] = &[
+        (0x0041, 0x005a),
+        (0x0061, 0x007a),
+        (0x00c0, 0x024f),
+        (0x0250, 0x02af),
+        (0x0370, 0x052f),
+        (0x0531, 0x058f),
+        (0x0900, 0x167f),
+        (0x1681, 0x180d),
+        (0x1810, 0x1fff),
+        (0x3040, 0x30ff),
+        (0x3100, 0x31ff),
+        (0x3400, 0x9fff),
+        (0xa000, 0xafff),
+        (0xac00, 0xd7af),
+        (0xf900, 0xfaff),
+        (0xff21, 0xff3a),
+        (0xff41, 0xff5a),
+        (0x10400, 0x104ff),
+        (0x11000, 0x11fff),
+        (0x16a00, 0x16fff),
+        (0x20000, 0x2fa1f),
+    ];
+    // Weak digits inside/near the RTL blocks never decide.
+    if matches!(code, 0x30..=0x39 | 0x660..=0x669 | 0x6f0..=0x6f9
+        | 0x7c0..=0x7c9 | 0x8e0..=0x8e1 | 0xff10..=0xff19)
+    {
+        return None;
+    }
+    if RTL.iter().any(|(lo, hi)| (lo..=hi).contains(&&code)) {
+        return Some(true);
+    }
+    LTR.iter()
+        .any(|(lo, hi)| (lo..=hi).contains(&&code))
+        .then_some(false)
+}
+
 /// Rich prose element at v1 metrics (14/23, selectable).
 fn prose(src: &str, t: Tokens, size: f32, color: Color, find: &mut Option<FindPaint>) -> El {
     let (plain, spans, strikes) = parse_inline(src, t);
@@ -776,6 +972,13 @@ fn prose(src: &str, t: Tokens, size: f32, color: Color, find: &mut Option<FindPa
         .color(color)
         .wrap()
         .selectable(true);
+    // v1 #1875: unclamped prose follows most of its words —
+    // mostly Arabic/Hebrew aligns to the right edge of its
+    // own box; LTR/undecided gets no added style, and the
+    // column around it never flips.
+    if majority_rtl(src) {
+        el = el.align(Align::End);
+    }
     for (start, end) in strikes {
         el = el.strike(start, end, None);
     }
@@ -5808,6 +6011,55 @@ mod tests {
         assert!(spans[2].italic);
         assert!(spans[3].underline.is_some());
         assert_eq!(strikes.len(), 1);
+    }
+
+    #[test]
+    fn majority_rtl_follows_most_words_like_v1() {
+        // v1 textDirection.test.ts at 9f61367, verbatim cases:
+        // opens with an English term, mostly Arabic/Hebrew.
+        assert!(majority_rtl(
+            "React هو مكتبة لبناء واجهات المستخدم التفاعلية"
+        ));
+        assert!(majority_rtl("האם כדאי להשתמש ב React כאן"));
+        assert!(majority_rtl("مرحبا بالعالم\n\n"));
+        assert!(majority_rtl("שלום עולם\n"));
+        // Mostly English with an Arabic term: LTR, as today.
+        assert!(!majority_rtl("The word مرحبا means hello in Arabic"));
+        assert!(!majority_rtl("Ship it on Friday"));
+        // Code, URLs, link targets, display math do not count.
+        assert!(majority_rtl(
+            "هل تريد تشغيل `npm run build --workspace=desktop` الآن"
+        ));
+        assert!(majority_rtl(
+            "ראה https://example.com/some/long/english/path בבקשה"
+        ));
+        assert!(majority_rtl("[הקישור](https://example.com/english) כאן"));
+        assert!(majority_rtl("مرحبا بالعالم $$\\frac{english}{words}$$ الآن"));
+        // Fenced code does not count, either direction; a
+        // tilde fence and an unclosed fence still fence.
+        let code = "const message = buildTheWholeEnglishSentence();\nreturn message;";
+        assert!(majority_rtl(&format!(
+            "مرحبا بالعالم\n\n```ts\n{code}\n```"
+        )));
+        assert!(majority_rtl(&format!(
+            "שלום עולם\n\n~~~text some english words here\n{code}\n~~~"
+        )));
+        assert!(majority_rtl(&format!("مرحبا بالعالم\n\n```\n{code}")));
+        assert!(!majority_rtl(
+            "Ship it on Friday\n\n```\nمرحبا بالعالم مرحبا بالعالم\n```"
+        ));
+        // No letters, or an even split, decides nothing.
+        assert!(!majority_rtl(""));
+        assert!(!majority_rtl("123 · 2026-12-21"));
+        assert!(!majority_rtl("ab אב"));
+        assert!(!majority_rtl(&format!("```\n{code}\n```")));
+    }
+
+    #[test]
+    fn seed_rtl_paragraphs_classify_arabic_hebrew_latin() {
+        let turns = seed_rtl();
+        let paras: Vec<bool> = turns[0].assistant.split("\n\n").map(majority_rtl).collect();
+        assert_eq!(paras, [true, true, false, true]);
     }
 
     #[test]
