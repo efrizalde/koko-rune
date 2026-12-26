@@ -779,6 +779,8 @@ pub struct Dock {
     artifacts_error: Option<String>,
     publish_busy: bool,
     notes: Load<Vec<NoteRow>>,
+    /// `notes.list` `history_since` (Undated snippets).
+    notes_history_since: Option<String>,
     note_editor: Option<NoteEditor>,
     quick_note: Option<QuickNote>,
     note_notice: Option<String>,
@@ -939,6 +941,7 @@ impl Default for Dock {
             artifacts_error: None,
             publish_busy: false,
             notes: Load::Idle,
+            notes_history_since: None,
             note_editor: None,
             quick_note: None,
             note_notice: None,
@@ -2546,7 +2549,14 @@ impl Dock {
                     self.artifacts_error = Some(reason);
                 }
             }
-            (DockFetch::Notes, Ok(DockData::Notes(rows))) => {
+            (
+                DockFetch::Notes,
+                Ok(DockData::Notes {
+                    rows,
+                    history_since,
+                }),
+            ) => {
+                self.notes_history_since = history_since;
                 if let Some(own) = rows
                     .iter()
                     .find(|note| note.thread_id.as_deref() == Some(self.thread_id.as_str()))
@@ -10218,7 +10228,106 @@ fn artifacts_pane(dock: &Dock, t: Tokens) -> El {
 
 // --- Notes ---------------------------------------------------------
 
-fn note_row(id: &str, title: &str, preview: &str, when: &str, checklist: On, t: Tokens) -> El {
+/// A note row's second line (v1 `noteSnippet`): stale and
+/// undated notes say why instead of previewing.
+enum NoteSnippet {
+    /// Plain preview text.
+    Preview(String),
+    /// "May be outdated · {file} changed", warning dot.
+    Stale(String),
+    /// "Undated, before {Mon D}" (dimmer ink).
+    Undated(String),
+}
+
+/// Who wrote a note (v1 `noteAuthor`): no writing thread =
+/// the user. The dock holds no thread list, so a writing
+/// thread reads "An agent" (v1's unknown-thread word);
+/// Coordinator/thread-title naming is owed with a thread
+/// feed into the dock.
+fn note_author(note: &NoteRow) -> &'static str {
+    if note.created_by_thread.is_none() {
+        "You"
+    } else {
+        "An agent"
+    }
+}
+
+/// "Oct 26" from a `YYYY-MM-DD` prefix (v1 `monthDay`;
+/// read as written, no timezone shift).
+fn month_day(value: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = value.splitn(3, '-');
+    let (Some(_year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
+        return String::new();
+    };
+    let month: usize = month.parse().unwrap_or(0);
+    let day: u32 = day.get(..2).unwrap_or("").parse().unwrap_or(0);
+    match MONTHS.get(month.wrapping_sub(1)) {
+        Some(name) if day > 0 => format!("{name} {day}"),
+        _ => String::new(),
+    }
+}
+
+fn note_snippet(note: &NoteRow, history_since: Option<&str>) -> NoteSnippet {
+    if let Some(path) = &note.stale_path {
+        let file = path
+            .rsplit('/')
+            .find(|part| !part.is_empty())
+            .unwrap_or(path);
+        return NoteSnippet::Stale(format!("May be outdated \u{b7} {file} changed"));
+    }
+    if note.category.is_none() && note.undated {
+        let day = history_since.map(month_day).unwrap_or_default();
+        return NoteSnippet::Undated(if day.is_empty() {
+            "Undated".to_owned()
+        } else {
+            format!("Undated, before {day}")
+        });
+    }
+    NoteSnippet::Preview(
+        note.preview
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// Note sections in v1 `NOTE_GROUPS` order: (wire category
+/// or group key, section label).
+const NOTE_GROUPS: [(&str, &str); 6] = [
+    ("preference", "Preferences"),
+    ("decision", "Decisions"),
+    ("convention", "Conventions"),
+    ("gotcha", "Gotchas"),
+    ("other", "Other"),
+    ("undated", "Undated"),
+];
+
+fn note_group_key(note: &NoteRow) -> &str {
+    match note.category.as_deref() {
+        Some(category) if NOTE_GROUPS[..4].iter().any(|(key, _)| *key == category) => {
+            // Leak-free: return the matched const key.
+            NOTE_GROUPS
+                .iter()
+                .find(|(key, _)| *key == category)
+                .map_or("other", |(key, _)| key)
+        }
+        _ if note.undated && note.category.is_none() => "undated",
+        _ => "other",
+    }
+}
+
+fn note_row(
+    id: &str,
+    title: &str,
+    author: &str,
+    snippet: NoteSnippet,
+    when: &str,
+    checklist: On,
+    t: Tokens,
+) -> El {
     let checklist = checklist == On::Yes;
     let mut title_row = row().items_center().gap(8.0).child(
         label(title, 14.0, 400.0, t.text)
@@ -10241,6 +10350,41 @@ fn note_row(id: &str, title: &str, preview: &str, when: &str, checklist: On, t: 
     title_row = title_row.child(label(when, 13.0, 400.0, t.dim(0.34)));
     let open_id = id.to_owned();
     let open_title = title.to_owned();
+    // Author + snippet (v1 NoteRow second line): author
+    // caps so a long name never hides the snippet.
+    let (snippet_text, snippet_dim, stale) = match &snippet {
+        NoteSnippet::Preview(text) => (text.clone(), 0.36, false),
+        NoteSnippet::Stale(text) => (text.clone(), 0.36, true),
+        NoteSnippet::Undated(text) => (text.clone(), 0.30, false),
+    };
+    let mut second = row().gap(6.0).h(19.5);
+    if stale {
+        second = second.child(el().size(6.0, 6.0).mt(6.0).radius(3.0).fill(hue(if t.dark {
+            0x00E9_CC20
+        } else {
+            0x00F0_B100
+        })));
+    }
+    second = second.child(
+        label(author, 13.0, 400.0, t.dim(snippet_dim))
+            .h(19.5)
+            .shrink()
+            .truncate(),
+    );
+    if !snippet_text.is_empty() {
+        second = second.child(
+            label(
+                &format!("\u{b7} {snippet_text}"),
+                13.0,
+                400.0,
+                t.dim(snippet_dim),
+            )
+            .h(19.5)
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+        );
+    }
     col()
         .key(format!("dock-note-{id}"))
         .role("button")
@@ -10254,17 +10398,24 @@ fn note_row(id: &str, title: &str, preview: &str, when: &str, checklist: On, t: 
         .radius(6.0)
         .hover(t.wash(0.05))
         .child(title_row)
-        .child(label(preview, 13.0, 400.0, t.dim(0.36)).h(19.5).truncate())
+        .child(second)
 }
 
-fn notes_section(text: &str, top_pad: f32, t: Tokens) -> El {
-    row()
+fn notes_section(text: &str, count: Option<usize>, top_pad: f32, t: Tokens) -> El {
+    let mut section = row()
         .h(28.0 + top_pad)
         .items_center()
+        .gap(6.0)
         .pl(14.0)
         .pr(6.0)
         .pt(top_pad)
-        .child(label(text, 13.0, 400.0, t.dim(0.34)))
+        .child(label(text, 13.0, 400.0, t.dim(0.34)));
+    // Section count names every note in the section, not
+    // only the rows shown (v1 DockSection count, dimmer).
+    if let Some(count) = count {
+        section = section.child(label(&count.to_string(), 13.0, 400.0, t.dim(0.26)));
+    }
+    section
 }
 
 fn now_secs() -> i64 {
@@ -10352,23 +10503,25 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
     let project = &dock.project_name;
     let mut list = col().key("dock-notes-list").w_full();
     if dock.seeded {
-        list = list.child(notes_section("Pinned", 0.0, t));
+        list = list.child(notes_section("Pinned", Some(PINNED_NOTES.len()), 0.0, t));
         for note in &PINNED_NOTES {
             list = list.child(note_row(
                 note.title,
                 note.title,
-                note.preview,
+                "You",
+                NoteSnippet::Preview(note.preview.to_owned()),
                 note.when,
                 note.checklist.is_some().into(),
                 t,
             ));
         }
-        list = list.child(notes_section("Recent", 8.0, t));
+        list = list.child(notes_section("Recent", Some(RECENT_NOTES.len()), 8.0, t));
         for note in &RECENT_NOTES {
             list = list.child(note_row(
                 note.title,
                 note.title,
-                note.preview,
+                "You",
+                NoteSnippet::Preview(note.preview.to_owned()),
                 note.when,
                 note.checklist.is_some().into(),
                 t,
@@ -10407,8 +10560,21 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                     .collect();
                 pinned.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                 recent.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                // Section counts name every note in the
+                // section, not only the rows shown (v1).
+                let pinned_count = pinned.len();
+                let group_counts: Vec<(&str, usize)> = NOTE_GROUPS
+                    .iter()
+                    .map(|(key, _)| {
+                        (
+                            *key,
+                            recent.iter().filter(|n| note_group_key(n) == *key).count(),
+                        )
+                    })
+                    .collect();
                 pinned.truncate(8);
                 recent.truncate(50usize.saturating_sub(pinned.len()));
+                let history_since = dock.notes_history_since.as_deref();
                 let row_el = |note: &NoteRow| {
                     let title = if note.title.trim().is_empty() {
                         "Untitled note"
@@ -10418,21 +10584,48 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                     note_row(
                         &note.id,
                         title,
-                        &note.preview,
+                        note_author(note),
+                        note_snippet(note, history_since),
                         &relative_time(&note.updated_at, now),
                         (note.checklist.1 > 0).into(),
                         t,
                     )
                 };
+                let mut lead = true;
                 if !pinned.is_empty() {
-                    list = list.child(notes_section("Pinned", 0.0, t));
+                    list = list.child(notes_section("Pinned", Some(pinned_count), 0.0, t));
+                    lead = false;
                     for note in pinned {
                         list = list.child(row_el(note));
                     }
                 }
-                if !recent.is_empty() {
-                    list = list.child(notes_section("Recent", 8.0, t));
-                    for note in recent {
+                // Coordinator history sits under its
+                // category; a project with none keeps the
+                // single "Recent" run (v1 groupNotes).
+                let only_other = recent.iter().all(|n| note_group_key(n) == "other");
+                for (key, label_text) in NOTE_GROUPS {
+                    let group: Vec<_> =
+                        recent.iter().filter(|n| note_group_key(n) == key).collect();
+                    if group.is_empty() {
+                        continue;
+                    }
+                    let count = group_counts
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map_or(group.len(), |(_, count)| *count);
+                    let label_text = if key == "other" && only_other {
+                        "Recent"
+                    } else {
+                        label_text
+                    };
+                    list = list.child(notes_section(
+                        label_text,
+                        Some(count),
+                        if lead { 0.0 } else { 8.0 },
+                        t,
+                    ));
+                    lead = false;
+                    for note in group {
                         list = list.child(row_el(note));
                     }
                 }
@@ -10500,7 +10693,7 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                     s.dock.note_new();
                 })),
         )
-        .child(notes_section("This thread", 0.0, t));
+        .child(notes_section("This thread", None, 0.0, t));
     // A saved thread note paints its preview (v1 swaps in the
     // note editor); otherwise the autosaving field.
     let own = if dock.seeded {
@@ -10544,7 +10737,8 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
             } else {
                 &note.title
             },
-            &note.preview,
+            note_author(note),
+            note_snippet(note, dock.notes_history_since.as_deref()),
             &relative_time(&note.updated_at, now_secs()),
             (note.checklist.1 > 0).into(),
             t,
@@ -11364,6 +11558,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn note_author_snippet_and_groups_match_v1() {
+        let mut note = note_row("n1", "project", None);
+        assert_eq!(note_author(&note), "You");
+        assert_eq!(note_group_key(&note), "other");
+        assert!(matches!(
+            note_snippet(&note, None),
+            NoteSnippet::Preview(text) if text == "First"
+        ));
+        note.created_by_thread = Some("t9".into());
+        assert_eq!(note_author(&note), "An agent");
+        note.category = Some("gotcha".into());
+        assert_eq!(note_group_key(&note), "gotcha");
+        note.stale_path = Some("src/auth/session.ts".into());
+        assert!(matches!(
+            note_snippet(&note, None),
+            NoteSnippet::Stale(text)
+                if text == "May be outdated \u{b7} session.ts changed"
+        ));
+        note.stale_path = None;
+        note.category = None;
+        note.undated = true;
+        assert_eq!(note_group_key(&note), "undated");
+        assert!(matches!(
+            note_snippet(&note, Some("2026-10-25")),
+            NoteSnippet::Undated(text) if text == "Undated, before Oct 25"
+        ));
+        assert_eq!(month_day("2026-01-03T00:00:00Z"), "Jan 3");
+        assert_eq!(month_day("junk"), "");
+    }
+
     fn note_row(id: &str, scope: &str, thread_id: Option<&str>) -> NoteRow {
         NoteRow {
             id: id.into(),
@@ -11377,6 +11602,10 @@ mod tests {
             revision: 3,
             updated_at: "2026-12-09T09:20:00Z".into(),
             deleted: false,
+            created_by_thread: None,
+            category: None,
+            stale_path: None,
+            undated: false,
         }
     }
 
@@ -11529,7 +11758,10 @@ mod tests {
         dock.take_pending();
         dock.apply(
             &DockFetch::Notes,
-            Ok(DockData::Notes(vec![note_row("n1", "thread", Some("t1"))])),
+            Ok(DockData::Notes {
+                rows: vec![note_row("n1", "thread", Some("t1"))],
+                history_since: None,
+            }),
         );
         // Compact editor loads instead of painting preview.
         assert_eq!(
