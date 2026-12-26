@@ -301,7 +301,7 @@ fn write_manifest(dir: &Path, manifest: &Value) -> Result<(), Error> {
 /// Reference dir for a v1 rev: `reference-<short7>`, matching
 /// what the capture harness writes. Hardcoding the previous
 /// pin here broke every manifest step after the 3a8730e
-/// retarget (capture wrote reference-3a8730e/, manifest
+/// retarget (capture wrote reference-6b5042c/, manifest
 /// looked in reference-04b022b/).
 fn reference_dir(rev: &str) -> Result<String, Error> {
     let short = rev.get(..7).ok_or("v1 rev too short")?;
@@ -522,8 +522,8 @@ mod tests {
     #[test]
     fn reference_dir_from_rev() {
         assert_eq!(
-            reference_dir("3a8730e9bbb70a4644c31d86534159748ba04df5").unwrap(),
-            "reference-3a8730e"
+            reference_dir("6b5042ce0c87edec6bdc500f44cbbdac98d2bc85").unwrap(),
+            "reference-6b5042c"
         );
         assert!(reference_dir("xyz").is_err());
         assert!(reference_dir("not-hex!").is_err());

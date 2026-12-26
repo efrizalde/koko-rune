@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Capture the v1 R2 reference snaps at efrizalde/koko 3a8730e
+# Capture the v1 R2 reference snaps at efrizalde/koko 6b5042c
 # (v0.4.5): transcript tail, composer draft, model picker,
 # light + dark at 1280x820. Same harness as the sidebar refs
-# (capture-v1-sidebar.sh, docs/refs-3a8730e.md); scene/seed
-# definitions: docs/refs-3a8730e.md.
+# (capture-v1-sidebar.sh, docs/refs-6b5042c.md); scene/seed
+# definitions: docs/refs-6b5042c.md.
 #
 #   tools/refs/capture-v1-r2.sh [out-root]
 #
 # Out root gets the repo parity layout (transcript/ + composer/
-# reference-3a8730e/ with PNGs + manifest.json) plus fakedaemon
+# reference-6b5042c/ with PNGs + manifest.json) plus fakedaemon
 # logs. Default out root is the repo parity/ dir.
 #
 # Env: REFS_WORK, V1_REPO, SKIP_ADDON_BUILD as in the sidebar
@@ -16,7 +16,7 @@
 # the exact apt line instead of hanging in the app.
 set -euo pipefail
 
-V1_REV=3a8730e9bbb70a4644c31d86534159748ba04df5
+V1_REV=6b5042ce0c87edec6bdc500f44cbbdac98d2bc85
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$here/../../parity"}
 mkdir -p "$out"
