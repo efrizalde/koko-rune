@@ -35,9 +35,13 @@ use crate::dock_rpc::{
     save_convert_encoding, selected_batch_paths, selection_blocker_line, staging_blocker,
     title_from_text,
 };
+use crate::file_preview::{
+    CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
+    parse_rtf_preview, parse_table, preview_kind, selected_cells_tsv, sort_table_rows,
+};
 use crate::front_matter::{self, EntryKind as FmKind};
 use crate::markdown_preview::{self, Expected, MoveKey, Segment};
-use crate::{CHECK, State, Tokens, font, glyph, hue, label};
+use crate::{ALERT, CHECK, State, Tokens, font, glyph, hue, label};
 
 /// Dock width at the 1280x820 parity size (v1 default 538,
 /// geometry clamp in `dockGeometry`).
@@ -428,8 +432,7 @@ impl FmDraft {
 
 /// Markdown files open in preview (v1 `previewKind`).
 fn is_markdown(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".md") || lower.ends_with(".mdx") || lower.ends_with(".markdown")
+    preview_kind(path) == Some(PreviewKind::Markdown)
 }
 
 /// Archive extensions held from outside opens (v1
@@ -772,7 +775,7 @@ pub struct Dock {
     artifacts: Load<Vec<ArtifactRow>>,
     artifacts_next: Option<i64>,
     artifacts_busy: bool,
-    artifacts_notice: Option<String>,
+    pub artifacts_notice: Option<String>,
     artifacts_error: Option<String>,
     publish_busy: bool,
     notes: Load<Vec<NoteRow>>,
@@ -797,8 +800,19 @@ pub struct Dock {
     /// PR just opened from a thread, for auto-follow:
     /// (project_id, number, title, url).
     created_pr: Option<(String, u64, String, String)>,
-    /// Markdown file shows Preview (vs Source).
+    /// Previewable file shows Preview (vs Source/Raw).
     file_preview: bool,
+    /// Table preview sort: (column, direction).
+    table_sort: Option<(usize, SortDir)>,
+    /// Table preview page (100 rows a page).
+    table_page: usize,
+    /// Table cell selection (display-row indices).
+    table_sel: Option<CellSelection>,
+    /// Table copy failure line (v1 retry problem).
+    table_copy_error: Option<String>,
+    /// Artifact URL to open externally (v1 `openUrl`),
+    /// drained by the frame tick like the account sheet's.
+    pub open_url_pending: Option<String>,
     /// File the Properties fold state belongs to (v1 keys
     /// the panel by file).
     fm_file: String,
@@ -939,6 +953,11 @@ impl Default for Dock {
             file_busy: None,
             created_pr: None,
             file_preview: false,
+            table_sort: None,
+            table_page: 0,
+            table_sel: None,
+            table_copy_error: None,
+            open_url_pending: None,
             fm_file: String::new(),
             fm_open: true,
             fm_open_set: false,
@@ -3246,7 +3265,11 @@ impl Dock {
     fn open_file(&mut self, path: String) {
         if path != self.file_path {
             self.stash_buffer();
-            self.file_preview = is_markdown(&path);
+            self.file_preview = preview_kind(&path).is_some();
+            self.table_sort = None;
+            self.table_page = 0;
+            self.table_sel = None;
+            self.table_copy_error = None;
             self.file_path = path;
             self.file = Load::Idle;
             self.conflict_read = false;
@@ -7362,11 +7385,17 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                 .shrink()
                 .truncate(),
         );
-    if !dock.seeded && is_markdown(&dock.file_path) {
+    if !dock.seeded
+        && let Some(kind) = preview_kind(&dock.file_path)
+    {
         header = header.child(button(
             "dock-file-preview-toggle",
             if dock.file_preview {
-                "Source"
+                if kind == PreviewKind::Table {
+                    "Raw"
+                } else {
+                    "Source"
+                }
             } else {
                 "Preview"
             },
@@ -7631,6 +7660,15 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         ));
     }
     if dock.file_preview
+        && let Some(kind) = preview_kind(&dock.file_path)
+        && kind != PreviewKind::Markdown
+        && let Some(data) = dock.file.data()
+        && !data.binary
+    {
+        let source = buffer.map_or_else(|| data.content.clone(), |b| b.edit.text.clone());
+        return pane.child(file_preview_pane(dock, kind, &source, t));
+    }
+    if dock.file_preview
         && is_markdown(&dock.file_path)
         && let Some(data) = dock.file.data()
         && !data.binary
@@ -7788,6 +7826,501 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
             }
         }
     }
+}
+
+// --- file previews beyond Markdown (v1 FilePreview.tsx) -----
+
+/// Table/SVG/HTML/RTF preview dispatch. Markdown keeps its
+/// own pane above; SVG paint is owed (no whitelist
+/// rasterizer in Rune yet) and names why, pointing at
+/// Source like v1's undrawable arm.
+fn file_preview_pane(dock: &Dock, kind: PreviewKind, source: &str, t: Tokens) -> El {
+    match kind {
+        PreviewKind::Table => table_preview(dock, source, t),
+        PreviewKind::Html => html_preview(source, t),
+        PreviewKind::Rtf => rtf_preview(source, t),
+        PreviewKind::Svg => dock_empty(
+            "dock-file-svg-preview",
+            &ALERT,
+            "Couldn't preview this SVG",
+            "This SVG couldn't be drawn safely yet. Switch to Source to read it.",
+            t,
+        ),
+        PreviewKind::Markdown => el(),
+    }
+}
+
+fn preview_footer(key: &str, text: String, t: Tokens) -> El {
+    row()
+        .key(key.to_owned())
+        .items_center()
+        .min_h(36.0)
+        .pl(12.0)
+        .pr(12.0)
+        .border_sides([0.6, 0.0, 0.0, 0.0], t.border_light())
+        .child(label(&text, 12.0, 400.0, t.dim(0.62)).truncate())
+}
+
+/// CSV/TSV grid (v1 `TablePreview`): header sort toggle,
+/// 100-row pages, click/Shift+click rectangle selection,
+/// footer notes; copy rides the selection footer button
+/// (v1 Ctrl/Cmd+C chord has no dock key seam yet).
+fn table_preview(dock: &Dock, source: &str, t: Tokens) -> El {
+    let table = match parse_table(source, &dock.file_path) {
+        Ok(table) => table,
+        Err(error) => {
+            return dock_empty(
+                "dock-file-table-preview",
+                &ALERT,
+                "Couldn't preview this table",
+                &error,
+                t,
+            );
+        }
+    };
+    let order: Vec<usize> = match dock.table_sort {
+        Some((column, dir)) => sort_table_rows(&table.rows, column, dir),
+        None => (0..table.rows.len()).collect(),
+    };
+    let rows: Vec<&Vec<String>> = order.iter().map(|&i| &table.rows[i]).collect();
+    let pages = rows.len().div_ceil(TABLE_PAGE_ROWS).max(1);
+    let page = dock.table_page.min(pages - 1);
+    let first = page * TABLE_PAGE_ROWS;
+    let shown = &rows[first..rows.len().min(first + TABLE_PAGE_ROWS)];
+    let widths: Vec<f32> = table
+        .header
+        .iter()
+        .enumerate()
+        .map(|(column, name)| {
+            let longest = rows
+                .iter()
+                .take(200)
+                .map(|cells| cells.get(column).map_or(0, |c| c.chars().count()))
+                .max()
+                .unwrap_or(0)
+                .max(name.chars().count());
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "cell lengths are small; v1 width formula"
+            )]
+            let width = (longest as f32 * 7.0 + 24.0).clamp(88.0, 300.0);
+            width
+        })
+        .collect();
+    let bounds = dock.table_sel.map(CellSelection::bounds);
+
+    let mut header = row()
+        .key("dock-file-table-header")
+        .h(32.0)
+        .fill(t.wash(0.04))
+        .border_sides([0.0, 0.0, 0.6, 0.0], t.border_light());
+    for (column, name) in table.header.iter().enumerate() {
+        let active = dock.table_sort.filter(|(c, _)| *c == column);
+        let text = match active {
+            Some((_, SortDir::Asc)) => format!("{name} \u{2191}"),
+            Some((_, SortDir::Desc)) => format!("{name} \u{2193}"),
+            None => name.clone(),
+        };
+        header = header.child(
+            row()
+                .key(format!("dock-file-table-header-{column}"))
+                .role("button")
+                .label(format!("Sort by {name}"))
+                .w(widths[column])
+                .h_full()
+                .items_center()
+                .px(10.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.dock.table_sort = Some(match s.dock.table_sort {
+                        Some((c, SortDir::Asc)) if c == column => (column, SortDir::Desc),
+                        _ => (column, SortDir::Asc),
+                    });
+                    s.dock.table_page = 0;
+                    s.dock.table_sel = None;
+                })
+                .child(
+                    label(
+                        &text,
+                        12.0,
+                        600.0,
+                        if active.is_some() {
+                            t.text
+                        } else {
+                            t.dim(0.62)
+                        },
+                    )
+                    .truncate(),
+                ),
+        );
+    }
+    let mut grid = col().key("dock-file-table-grid").child(header);
+    for (shown_row, cells) in shown.iter().enumerate() {
+        let row_index = first + shown_row;
+        let mut row_el = row()
+            .key(format!("dock-file-table-row-{row_index}"))
+            .h(28.0)
+            .border_sides([0.0, 0.0, 0.6, 0.0], t.border_light());
+        if shown_row % 2 == 1 {
+            row_el = row_el.fill(t.wash(0.03));
+        }
+        for (column, cell) in cells.iter().enumerate() {
+            let selected = bounds.is_some_and(|(fr, lr, fc, lc)| {
+                row_index >= fr && row_index <= lr && column >= fc && column <= lc
+            });
+            let mut cell_el = row()
+                .key(format!("dock-file-table-cell-{row_index}-{column}"))
+                .role("button")
+                .label(format!(
+                    "{}, row {}: {cell}",
+                    table.header[column],
+                    row_index + 1
+                ))
+                .w(widths[column])
+                .h_full()
+                .items_center()
+                .px(10.0)
+                .on_press(move |s: &mut State| {
+                    s.dock.table_sel = Some(CellSelection {
+                        anchor_row: row_index,
+                        anchor_col: column,
+                        focus_row: row_index,
+                        focus_col: column,
+                    });
+                    s.dock.table_copy_error = None;
+                })
+                .on_press_with(Mods::SHIFT, move |s: &mut State| {
+                    s.dock.table_sel = Some(match s.dock.table_sel {
+                        Some(sel) => CellSelection {
+                            focus_row: row_index,
+                            focus_col: column,
+                            ..sel
+                        },
+                        None => CellSelection {
+                            anchor_row: row_index,
+                            anchor_col: column,
+                            focus_row: row_index,
+                            focus_col: column,
+                        },
+                    });
+                })
+                .child(label(cell, 12.0, 400.0, t.text).truncate());
+            if selected {
+                cell_el = cell_el.fill(t.accent().alpha(0.16));
+            }
+            row_el = row_el.child(cell_el);
+        }
+        grid = grid.child(row_el);
+    }
+    if rows.is_empty() {
+        grid = grid.child(
+            label("No data rows.", 12.0, 400.0, t.dim(0.62))
+                .key("dock-file-table-empty")
+                .padding(12.0),
+        );
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    if table.columns > table.header.len() {
+        notes.push(format!(
+            "Showing {} of {} columns; the rest are in Raw.",
+            table.header.len(),
+            table.columns
+        ));
+    }
+    if table.dropped_rows > 0 {
+        notes.push(format!(
+            "{} rows past the preview limit are in Raw.",
+            table.dropped_rows
+        ));
+    }
+    if let Some((fr, lr, fc, lc)) = bounds {
+        notes.push(format!("{} \u{d7} {} selected", lr - fr + 1, lc - fc + 1));
+    }
+    let range = if rows.is_empty() {
+        "0 rows".to_owned()
+    } else {
+        format!(
+            "Rows {}\u{2013}{} of {}",
+            first + 1,
+            first + shown.len(),
+            rows.len()
+        )
+    };
+    let footer_text = std::iter::once(range)
+        .chain(notes)
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ");
+
+    let mut pane = col()
+        .key("dock-file-table-preview")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(grid.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+    if let Some(error) = &dock.table_copy_error {
+        pane = pane.child(
+            label(
+                &format!("Couldn't copy the selected cells: {error}"),
+                12.0,
+                400.0,
+                t.red,
+            )
+            .key("dock-file-table-copy-problem")
+            .px(12.0)
+            .pt(8.0)
+            .wrap(),
+        );
+    }
+    let mut footer = row()
+        .key("dock-file-table-footer")
+        .items_center()
+        .gap(8.0)
+        .min_h(36.0)
+        .pl(12.0)
+        .pr(4.0)
+        .border_sides([0.6, 0.0, 0.0, 0.0], t.border_light())
+        .child(
+            label(&footer_text, 12.0, 400.0, t.dim(0.62))
+                .grow(1.0)
+                .truncate(),
+        );
+    if let Some(selection) = dock.table_sel {
+        let copy_rows: Vec<Vec<String>> = rows.iter().map(|cells| (*cells).clone()).collect();
+        footer = footer.child(button(
+            "dock-file-table-copy",
+            "Copy",
+            t,
+            ButtonKind::Ghost,
+            move |s: &mut State| {
+                let text = selected_cells_tsv(&copy_rows, selection);
+                s.dock.table_copy_error = crate::copy_file::write_clipboard_text(&text).err();
+            },
+        ));
+    }
+    if pages > 1 {
+        footer = footer
+            .child(button(
+                "dock-file-table-previous",
+                "Previous",
+                t,
+                if page == 0 {
+                    ButtonKind::Disabled
+                } else {
+                    ButtonKind::Ghost
+                },
+                move |s: &mut State| {
+                    s.dock.table_page = page.saturating_sub(1);
+                    s.dock.table_sel = None;
+                },
+            ))
+            .child(label(
+                &format!("{} of {pages}", page + 1),
+                12.0,
+                400.0,
+                t.dim(0.45),
+            ))
+            .child(button(
+                "dock-file-table-next",
+                "Next",
+                t,
+                if page + 1 >= pages {
+                    ButtonKind::Disabled
+                } else {
+                    ButtonKind::Ghost
+                },
+                move |s: &mut State| {
+                    s.dock.table_page = (page + 1).min(pages - 1);
+                    s.dock.table_sel = None;
+                },
+            ));
+    }
+    pane.child(footer)
+}
+
+/// HTML report as inert blocks (v1 `HtmlPreview`).
+fn html_preview(source: &str, t: Tokens) -> El {
+    let parsed = match parse_html_preview(source) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return dock_empty(
+                "dock-file-html-preview",
+                &ALERT,
+                "Couldn't preview this HTML",
+                &error,
+                t,
+            );
+        }
+    };
+    const HEADING_SIZES: [f32; 6] = [24.0, 20.0, 17.0, 15.0, 14.0, 13.0];
+    let mut doc = col()
+        .key("dock-file-html-doc")
+        .w_full()
+        .px(24.0)
+        .pt(20.0)
+        .pb(24.0)
+        .gap(12.0);
+    for (at, block) in parsed.blocks.iter().enumerate() {
+        let key = format!("dock-file-html-block-{at}");
+        doc = doc.child(match block {
+            HtmlBlock::Heading { level, text } => {
+                let size = HEADING_SIZES[usize::from(level.saturating_sub(1).min(5))];
+                label(text, size, 600.0, t.text).key(key).wrap()
+            }
+            HtmlBlock::Paragraph(text) => label(text, 14.0, 400.0, t.text).key(key).wrap(),
+            HtmlBlock::Quote(text) => row()
+                .key(key)
+                .border_sides([0.0, 0.0, 0.0, 3.0], t.border_light())
+                .pl(12.0)
+                .child(label(text, 14.0, 400.0, t.dim(0.72)).wrap()),
+            HtmlBlock::Item {
+                text,
+                marker,
+                depth,
+            } => row()
+                .key(key)
+                .gap(8.0)
+                .pl(
+                    #[allow(clippy::cast_precision_loss, reason = "list depth is tiny")]
+                    {
+                        *depth as f32 * 18.0
+                    },
+                )
+                .child(label(marker, 14.0, 400.0, t.dim(0.72)).w(24.0).items_end())
+                .child(label(text, 14.0, 400.0, t.text).wrap().grow(1.0)),
+            HtmlBlock::Pre(text) => col()
+                .key(key)
+                .fill(t.wash(0.04))
+                .radius(8.0)
+                .padding(12.0)
+                .child(
+                    label(text, 12.0, 400.0, t.text)
+                        .font(font(12.0, 400.0).mono())
+                        .wrap(),
+                ),
+            HtmlBlock::Table(rows) => {
+                let mut table_el = col()
+                    .key(key)
+                    .radius(8.0)
+                    .border_sides([0.6, 0.6, 0.6, 0.6], t.border_light());
+                for (row_at, (cells, header)) in rows.iter().enumerate() {
+                    let mut row_el = row().key(format!("dock-file-html-table-row-{at}-{row_at}"));
+                    if *header {
+                        row_el = row_el.fill(t.wash(0.04));
+                    }
+                    if row_at + 1 < rows.len() {
+                        row_el = row_el.border_sides([0.0, 0.0, 0.6, 0.0], t.border_light());
+                    }
+                    for cell in cells {
+                        row_el = row_el.child(
+                            col().grow(1.0).min_w(88.0).px(10.0).py(6.0).child(
+                                label(
+                                    cell,
+                                    12.0,
+                                    if *header { 600.0 } else { 400.0 },
+                                    if *header { t.text } else { t.dim(0.72) },
+                                )
+                                .wrap(),
+                            ),
+                        );
+                    }
+                    table_el = table_el.child(row_el);
+                }
+                table_el
+            }
+            HtmlBlock::Rule => el().key(key).h(1.0).w_full().fill(t.border_light()),
+        });
+    }
+    let footer = if parsed.truncated {
+        format!(
+            "Showing the first {} blocks. Scripts, links and images are off. \
+             Switch to Source for the rest.",
+            parsed.blocks.len()
+        )
+    } else {
+        "Read-only preview. Scripts, links and images are off.".to_owned()
+    };
+    col()
+        .key("dock-file-html-preview")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(doc.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(preview_footer("dock-file-html-footer", footer, t))
+}
+
+/// RTF as inert styled paragraphs (v1 `RtfPreview`); runs
+/// paint as rich spans (bold/italic/underline/strike).
+fn rtf_preview(source: &str, t: Tokens) -> El {
+    let parsed = match parse_rtf_preview(source) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return dock_empty(
+                "dock-file-rtf-preview",
+                &ALERT,
+                "Couldn't preview this RTF",
+                &error,
+                t,
+            );
+        }
+    };
+    let mut doc = col()
+        .key("dock-file-rtf-doc")
+        .w_full()
+        .px(24.0)
+        .pt(20.0)
+        .pb(24.0)
+        .gap(12.0);
+    for (at, runs) in parsed.paragraphs.iter().enumerate() {
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        for run in runs {
+            let start = text.len();
+            text.push_str(&run.text);
+            let mut span = Span::new(start, text.len());
+            if run.bold {
+                span = span.weight(700.0);
+            }
+            if run.italic {
+                span = span.italic();
+            }
+            if run.underline {
+                span = span.underline(t.text);
+            }
+            if run.small {
+                span = span.size(11.0);
+            }
+            spans.push(span);
+        }
+        let mut para = rich(text, spans)
+            .key(format!("dock-file-rtf-para-{at}"))
+            .font(font(14.0, 400.0))
+            .color(t.text)
+            .wrap();
+        // Strike has no Span arm; El::strike ranges ride on
+        // top (same seam the terminal pen uses).
+        let mut offset = 0usize;
+        for run in runs {
+            if run.strike {
+                para = para.strike(offset, offset + run.text.len(), None);
+            }
+            offset += run.text.len();
+        }
+        doc = doc.child(para);
+    }
+    let footer = if parsed.truncated {
+        format!(
+            "Showing the first {} paragraphs. Pictures and embedded objects \
+             are off. Switch to Source for the rest.",
+            parsed.paragraphs.len()
+        )
+    } else {
+        "Read-only preview. Pictures and embedded objects are off.".to_owned()
+    };
+    col()
+        .key("dock-file-rtf-preview")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(doc.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(preview_footer("dock-file-rtf-footer", footer, t))
 }
 
 /// Markdown file preview (v1 `MarkdownPreview`): the
@@ -9389,7 +9922,7 @@ fn artifact_card(
                     if !s.dock.seeded
                         && let Some(url) = &open_url
                     {
-                        s.dock.artifacts_notice = Some(url.clone());
+                        s.dock.open_url_pending = Some(url.clone());
                     }
                 },
             ))
@@ -9403,7 +9936,7 @@ fn artifact_card(
                         if !s.dock.seeded
                             && let Some(url) = &share_url
                         {
-                            s.dock.artifacts_notice = Some(url.clone());
+                            s.dock.open_url_pending = Some(url.clone());
                         }
                     },
                 )

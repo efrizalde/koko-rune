@@ -48,6 +48,7 @@ mod dock_rpc;
 mod edit_menu;
 mod features;
 mod file_icons;
+mod file_preview;
 mod front_matter;
 mod gargantua;
 mod gargantua_paint;
@@ -11330,6 +11331,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if result.is_err() {
                 s.rest.notice =
                     Some("Could not open the sign-in page. Use Open browser again.".to_owned());
+            }
+        });
+    }
+    // Artifact Open in Claude / Share (v1 `openUrl`).
+    if let Some(url) = s.dock.open_url_pending.take() {
+        let _ = tx.open_url_then(&url, |s: &mut State, result, _| {
+            if result.is_err() {
+                s.dock.artifacts_notice = Some("Could not open the artifact page.".to_owned());
             }
         });
     }
