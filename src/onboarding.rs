@@ -253,7 +253,9 @@ fn save_completed_to(path: &std::path::Path) -> Result<(), String> {
     if let Some(obj) = doc.as_object_mut() {
         obj.insert(COMPLETED_KEY.to_owned(), serde_json::Value::Bool(true));
     }
-    let root = path.parent().ok_or("no app data directory")?;
+    let root = path
+        .parent()
+        .ok_or_else(|| "no app data directory".to_owned())?;
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
@@ -287,7 +289,7 @@ fn save_editor_pref(id: &str) {
     }
     let saved = path
         .parent()
-        .ok_or("no app data directory")
+        .ok_or_else(|| "no app data directory".to_owned())
         .and_then(|root| {
             std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
             let tmp = path.with_extension("json.tmp");

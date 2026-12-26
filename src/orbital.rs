@@ -218,7 +218,7 @@ pub(crate) fn agent_states(s: &State) -> Vec<AgentState> {
         .features
         .limits
         .as_ref()
-        .map_or(&[], |limits| &limits.summaries);
+        .map_or(&[][..], |limits| &limits.summaries[..]);
     AGENT_KINDS
         .iter()
         .map(|kind| {
@@ -606,12 +606,16 @@ fn agent_card(s: &State, t: Tokens, agent: usize, hud_bg: Color) -> El {
         t.dim(0.55)
     };
     let kind = AGENT_KINDS[agent];
-    let row = s.catalog.iter().find(|row| row.kind == kind);
-    let version = clean_version(row.and_then(|row| row.version.as_deref()), AGENTS[agent]);
+    let provider_row = s.catalog.iter().find(|row| row.kind == kind);
+    let version = clean_version(
+        provider_row.and_then(|row| row.version.as_deref()),
+        AGENTS[agent],
+    );
     // v1 card status note under the header.
     let note: Option<String> = match state {
         AgentState::Update => Some(
-            row.and_then(|row| row.unavailable_reason.clone())
+            provider_row
+                .and_then(|row| row.unavailable_reason.clone())
                 .map(|reason| reason.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|reason| !reason.is_empty())
                 .unwrap_or_else(|| "Update available for this CLI.".to_owned()),
@@ -633,7 +637,7 @@ fn agent_card(s: &State, t: Tokens, agent: usize, hud_bg: Color) -> El {
         .features
         .limits
         .as_ref()
-        .map_or(&[], |limits| &limits.summaries)
+        .map_or(&[][..], |limits| &limits.summaries[..])
         .iter()
         .filter(|a| a.kind == kind)
         .collect();
