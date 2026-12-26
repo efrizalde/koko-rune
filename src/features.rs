@@ -8062,7 +8062,9 @@ mod tests {
             ),
             "confirm carries the previewed heads"
         );
-        // Refusal names the error and queues a fresh preview.
+        // Refusal queues a fresh preview; the refetch
+        // clears the problem line as v1's effect does
+        // (setError(null) on reload), fresh state paints.
         f.apply(
             &merge_call,
             Err("main moved since the preview".into()),
@@ -8070,10 +8072,7 @@ mod tests {
         );
         let dialog = f.wt_merge.as_ref().unwrap();
         assert!(!dialog.busy);
-        assert_eq!(
-            dialog.error.as_deref(),
-            Some("main moved since the preview")
-        );
+        assert_eq!(dialog.error, None);
         assert_eq!(f.outbox.len(), 1, "preview refetch queued");
         assert_eq!(f.outbox[0].rpc().0, "threads.worktree.merge_preview");
         // A settle for another thread never folds in.
@@ -8084,10 +8083,7 @@ mod tests {
             request: 99,
         };
         f.apply(&other, Err("nope".into()), &NotifyPrefs::default());
-        assert_eq!(
-            f.wt_merge.as_ref().unwrap().error.as_deref(),
-            Some("main moved since the preview")
-        );
+        assert_eq!(f.wt_merge.as_ref().unwrap().error, None);
         f.close_wt_merge();
         assert!(f.wt_merge.is_none());
     }

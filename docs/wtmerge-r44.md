@@ -23,7 +23,8 @@ Landed:
   target pick clearing the preview, confirm gated on
   `fast_forward` + both heads present, busy refusing
   close/second confirm, refused confirm owing a
-  preview refetch (fresh state beside the refusal).
+  preview refetch (v1 reload; its effect clears
+  the problem line, fresh state paints).
 - Wire (`features::Call::WtMergePreview/WtMerge`,
   machine-routed like the account calls): preview
   `{thread_id, target_branch?}` (default omitted),
