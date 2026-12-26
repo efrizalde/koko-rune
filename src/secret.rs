@@ -755,7 +755,7 @@ pub fn scan_inserted(text: &str, range: Option<(usize, usize)>) -> Vec<SecretMat
         .filter(|hit| {
             // The value (not just the assignment)
             // overlaps the inserted run (v1).
-            let value_at = hit.start + hit.end.saturating_sub(hit.value.len());
+            let value_at = hit.end.saturating_sub(hit.value.len());
             value_at < to && hit.end > from
         })
         .collect()
