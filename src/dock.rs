@@ -3905,9 +3905,11 @@ fn segmented(
                     if active {
                         if neutral { t.text } else { accent_fg(t) }
                     } else {
-                        // Inactive segment ink: ref core
-                        // ~113 light at dim 0.62's ~98.
-                        t.dim(if t.dark { 0.54 } else { 0.52 })
+                        // Inactive segment ink core ~160
+                        // dark / ~110 light in the 6b5042c
+                        // history refs; dim 0.54/0.52
+                        // painted ~148 / ~124 (r38).
+                        t.dim(0.58)
                     },
                 )),
         );
