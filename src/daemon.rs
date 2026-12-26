@@ -123,6 +123,16 @@ pub struct ProjectRow {
     pub group: bool,
 }
 
+/// Whether a thread is archived, for wording that
+/// differs by it (two-variant enum, house bool rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Archived {
+    /// Archived.
+    Yes,
+    /// Not archived.
+    No,
+}
+
 /// Durable problem keeping a thread from being read
 /// (v1 9f61367 `ThreadProblem`, `threadProblem.ts`):
 /// startup recovery marks it, status stays Failed (or
@@ -157,8 +167,8 @@ impl ThreadProblem {
 
     /// Problem-row explanation (v1 `threadProblemBody`):
     /// an archived thread is told to delete, not archive.
-    pub fn body(self, archived: bool) -> &'static str {
-        if archived {
+    pub fn body(self, archived: Archived) -> &'static str {
+        if archived == Archived::Yes {
             "A stored event is damaged, so Koko cannot open this conversation. Its data is untouched. Delete it, or update Koko and restart."
         } else {
             "A stored event is damaged, so Koko cannot open this conversation. Its data is untouched. Archive or delete it, or update Koko and restart."
@@ -5187,8 +5197,8 @@ mod tests {
         let problem = ThreadProblem::StoredEventUnreadable;
         assert_eq!(problem.label(), "Damaged");
         assert_eq!(problem.title(), "This thread cannot be read");
-        assert!(problem.body(false).contains("Archive or delete it"));
-        assert!(problem.body(true).contains("Delete it, or update"));
+        assert!(problem.body(Archived::No).contains("Archive or delete it"));
+        assert!(problem.body(Archived::Yes).contains("Delete it, or update"));
         // Malformed heads clamp/saturate, never replay blindly.
         assert_eq!(head_seq_of(&json!({"head_seq": -3})), 0);
         assert_eq!(head_seq_of(&json!({"head_seq": "41"})), 0);

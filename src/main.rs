@@ -7611,7 +7611,19 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .fill(t.composer)
             .border(1.0, t.wash(0.08))
             .child(label(problem.title(), 13.0, 600.0, t.text))
-            .child(label(problem.body(archived), 13.0, 400.0, t.dim(0.75)).wrap());
+            .child(
+                label(
+                    problem.body(if archived {
+                        daemon::Archived::Yes
+                    } else {
+                        daemon::Archived::No
+                    }),
+                    13.0,
+                    400.0,
+                    t.dim(0.75),
+                )
+                .wrap(),
+            );
     }
     // Pal chat is chat-only (v1 `chatOnly`): attach +
     // text + send, no coding footer, queue never steer.
