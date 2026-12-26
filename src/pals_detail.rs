@@ -1,4 +1,4 @@
-//! Pal detail pane (v1 `6b5042c` `pals/PalDetailPane.tsx`
+//! Pal detail pane (v1 `9f61367` `pals/PalDetailPane.tsx`
 //! and `pals/palDetailHelpers.ts`): the dock content for a
 //! Pal thread (v1 `dock/Dock.tsx`: a Pal thread's dock is
 //! this pane, never the thread dock). Editorial header
@@ -74,6 +74,11 @@ static CHECK_CIRCLE: Icon = glyph(
     r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="m8.5 12.5 2.5 2.5 4.5-5.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 
+static PIN_FILLED: Icon = glyph(
+    "pal-detail-pin-filled",
+    r#"<path d="M12 17v5M9 3h6l1 7 3 3H5l3-3 1-7Z" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>"#,
+);
+
 /// v1 `PalDetailTab`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
@@ -112,7 +117,101 @@ pub enum Action {
     OpenSchedule(String),
     AllSchedules,
     ComputerSettings,
-    Settings { pal_id: String, page: Page },
+    Settings {
+        pal_id: String,
+        page: Page,
+    },
+    /// Jump to a pinned message (v1 `requestPinJump`).
+    JumpPin {
+        thread_id: String,
+        seq: i64,
+    },
+    /// Unpin one message (v1 `useUnpin`).
+    UnpinPin {
+        thread_id: String,
+        message_id: String,
+    },
+}
+
+/// One pinned message (v1 `MessagePin`): preview captured
+/// at pin time; `reverted` marks a pin whose turn was
+/// rewound away (kept, never dropped).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessagePin {
+    pub message_id: String,
+    pub turn_id: String,
+    pub seq: i64,
+    /// `user` or `assistant`.
+    pub role: String,
+    pub preview: String,
+    pub pinned_at: String,
+    pub reverted: bool,
+}
+
+/// Parse one wire pin; a row without a message id drops.
+pub fn parse_pin(row: &Value) -> Option<MessagePin> {
+    let text = |key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let message_id = text("message_id");
+    if message_id.is_empty() {
+        return None;
+    }
+    Some(MessagePin {
+        message_id,
+        turn_id: text("turn_id"),
+        seq: row.get("seq").and_then(Value::as_i64).unwrap_or(0),
+        role: text("role"),
+        preview: text("preview"),
+        pinned_at: text("pinned_at"),
+        reverted: row
+            .get("reverted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// v1 `sortMessagePins`: transcript order, pin time
+/// breaks ties.
+pub fn sort_pins(pins: &mut [MessagePin]) {
+    pins.sort_by(|a, b| {
+        a.seq
+            .cmp(&b.seq)
+            .then_with(|| a.pinned_at.cmp(&b.pinned_at))
+    });
+}
+
+/// `threads.get` pins fold (absent on older daemons and
+/// transcript-only pages = empty).
+pub fn parse_pins(result: &Value) -> Vec<MessagePin> {
+    let mut pins: Vec<MessagePin> = result
+        .get("pins")
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().filter_map(parse_pin).collect())
+        .unwrap_or_default();
+    sort_pins(&mut pins);
+    pins
+}
+
+/// v1 `applyMessagePinEvent`: fold one
+/// `message_pin_updated` event into the held list.
+pub fn apply_pin_event(
+    pins: &mut Vec<MessagePin>,
+    message_id: &str,
+    pinned: On,
+    pin: Option<MessagePin>,
+) {
+    if pinned == On::No {
+        pins.retain(|held| held.message_id != message_id);
+        return;
+    }
+    let Some(pin) = pin else { return };
+    pins.retain(|held| held.message_id != message_id);
+    pins.push(pin);
+    sort_pins(pins);
 }
 
 /// One delegated/background child thread (v1 `Thread`
@@ -687,6 +786,19 @@ pub struct Detail {
     /// Approvals ledger for the open thread.
     pub approvals: Vec<ApprovalItem>,
     approvals_thread: String,
+    /// Pinned messages of the open thread (v1
+    /// `useThreadPins`, Work tab `PinnedSection`).
+    pub pins: Vec<MessagePin>,
+    pins_thread: String,
+    pins_collapsed: bool,
+    pins_all: bool,
+    /// Message ids with an unpin in flight (v1 `busy`:
+    /// clears only when the call fails; the daemon
+    /// event removes the row on success).
+    pub unpin_busy: Vec<String>,
+    /// A pin jump waiting for its transcript (v1
+    /// `requestPinJump`): `(thread_id, seq)`.
+    pub pin_jump: Option<(String, i64)>,
     computer_asked_for: Option<bool>,
     pub action: Option<Action>,
 }
@@ -712,6 +824,9 @@ impl Detail {
                 channels_loaded: self.channels_loaded,
                 approvals: std::mem::take(&mut self.approvals),
                 approvals_thread: std::mem::take(&mut self.approvals_thread),
+                pins: std::mem::take(&mut self.pins),
+                pins_thread: std::mem::take(&mut self.pins_thread),
+                unpin_busy: std::mem::take(&mut self.unpin_busy),
                 ..Self::default()
             };
         }
@@ -776,6 +891,56 @@ impl Detail {
     pub fn apply_approvals(&mut self, thread_id: &str, approvals: Vec<ApprovalItem>) {
         self.approvals_thread = thread_id.to_owned();
         self.approvals = approvals;
+    }
+
+    /// `threads.get` pins fold for the open thread.
+    pub fn apply_pins(&mut self, thread_id: &str, pins: Vec<MessagePin>) {
+        self.pins_thread = thread_id.to_owned();
+        self.pins = pins;
+        // Rows the daemon no longer lists are settled.
+        let held: Vec<&str> = self
+            .pins
+            .iter()
+            .map(|pin| pin.message_id.as_str())
+            .collect();
+        self.unpin_busy.retain(|id| held.contains(&id.as_str()));
+    }
+
+    /// One `message_pin_updated` event fold; events for
+    /// another thread drop (the next `threads.get`
+    /// re-seeds when it opens).
+    pub fn apply_pin_event(
+        &mut self,
+        thread_id: &str,
+        message_id: &str,
+        pinned: On,
+        pin: Option<MessagePin>,
+    ) {
+        if self.pins_thread != thread_id {
+            return;
+        }
+        apply_pin_event(&mut self.pins, message_id, pinned, pin);
+        if pinned == On::No {
+            self.unpin_busy.retain(|id| id != message_id);
+        }
+    }
+
+    fn pins_for(&self, thread_id: &str) -> &[MessagePin] {
+        if self.pins_thread == thread_id {
+            &self.pins
+        } else {
+            &[]
+        }
+    }
+
+    /// An unpin settled: success removes the row (the
+    /// daemon event would too); failure clears busy so
+    /// the press can retry (v1 `useUnpin`).
+    pub fn unpin_settled(&mut self, message_id: &str, ok: On) {
+        self.unpin_busy.retain(|id| id != message_id);
+        if ok == On::Yes {
+            self.pins.retain(|pin| pin.message_id != message_id);
+        }
     }
 
     fn approvals_for(&self, thread_id: &str) -> &[ApprovalItem] {
@@ -846,6 +1011,7 @@ impl Detail {
                 })],
             ),
             approvals_thread: "seed-thread".into(),
+            pins_thread: "seed-thread".into(),
             computer_asked_for: Some(true),
             ..Self::default()
         }
@@ -910,6 +1076,8 @@ fn section_header(
             .on_press(move |s: &mut State| {
                 if key == "routines" {
                     s.pals_detail.routines_collapsed = !s.pals_detail.routines_collapsed;
+                } else if key == "pins" {
+                    s.pals_detail.pins_collapsed = !s.pals_detail.pins_collapsed;
                 } else if let Some(at) = s.pals_detail.collapsed.iter().position(|id| *id == key) {
                     s.pals_detail.collapsed.remove(at);
                 } else {
@@ -1161,7 +1329,7 @@ pub fn view(s: &State, pal: &Pal, mark: Mark, thread_id: &str, t: Tokens) -> El 
         ));
     let _ = pal_id;
     let body = match detail.tab {
-        Tab::Work => work_tab(s, pal, t),
+        Tab::Work => work_tab(s, pal, thread_id, t),
         Tab::Safety => safety_tab(s, pal, approvals, t),
         Tab::Mind => mind_tab(s, pal, full, t),
         Tab::Device => device_tab(s, t),
@@ -1306,7 +1474,160 @@ fn tabs(active: Tab, running: usize, pending: usize, computer_ready: On, t: Toke
     strip
 }
 
-fn work_tab(s: &State, pal: &Pal, t: Tokens) -> El {
+/// v1 `PINS_SHOWN`.
+const PINS_SHOWN: usize = 4;
+
+/// Pinned messages in the Work tab (v1 `PinnedSection`,
+/// #1911 — replaces the old message rail): newest
+/// first, four shown, the rest on demand; a row jumps
+/// to its message, the filled pin unpins.
+fn pinned_section(s: &State, pal: &Pal, thread_id: &str, t: Tokens) -> El {
+    let detail = &s.pals_detail;
+    let pins = detail.pins_for(thread_id);
+    let now = crate::daemon::now_unix();
+    let newest: Vec<&MessagePin> = pins.iter().rev().collect();
+    let extra = newest.len().saturating_sub(PINS_SHOWN);
+    let action = (extra > 0 && !detail.pins_collapsed).then(|| {
+        quiet_action(
+            "pal-detail-pins-all",
+            &if detail.pins_all {
+                "Show less".to_owned()
+            } else {
+                format!("Show {extra} more")
+            },
+            None,
+            t,
+            |s: &mut State| {
+                s.pals_detail.pins_all = !s.pals_detail.pins_all;
+            },
+        )
+    });
+    let mut section = col()
+        .key("pal-detail-pins")
+        .px(16.0)
+        .gap(6.0)
+        .child(section_header(
+            "Pinned",
+            Some(pins.len()),
+            (!pins.is_empty()).then_some(("pins", detail.pins_collapsed)),
+            action,
+            t,
+        ));
+    if pins.is_empty() {
+        section = section.child(
+            label(
+                "Pin a message to find it here later.",
+                12.0,
+                400.0,
+                secondary(t),
+            )
+            .font(font(12.0, 400.0).lh(17.0))
+            .wrap()
+            .py(2.0),
+        );
+    } else if !detail.pins_collapsed {
+        let shown = if detail.pins_all {
+            newest.len()
+        } else {
+            PINS_SHOWN.min(newest.len())
+        };
+        let mut rows = col();
+        for (index, pin) in newest.iter().take(shown).enumerate() {
+            let author = if pin.role == "user" {
+                "You".to_owned()
+            } else if pal.name.is_empty() {
+                "Untitled Pal".to_owned()
+            } else {
+                pal.name.clone()
+            };
+            let author = if pin.reverted {
+                format!("{author} \u{b7} Reverted")
+            } else {
+                author
+            };
+            let ago = format_relative_ago(&pin.pinned_at, now);
+            let busy = detail.unpin_busy.contains(&pin.message_id);
+            let jump_thread = thread_id.to_owned();
+            let seq = pin.seq;
+            let unpin_thread = thread_id.to_owned();
+            let unpin_id = pin.message_id.clone();
+            let mut row_el = row()
+                .items_start()
+                .gap(4.0)
+                .opacity(if pin.reverted { 0.7 } else { 1.0 })
+                .child(
+                    col()
+                        .key(format!("pal-detail-pin-{}", pin.message_id))
+                        .role("button")
+                        .label(format!("Go to pinned message: {}", pin.preview))
+                        .gap(2.0)
+                        .grow(1.0)
+                        .shrink()
+                        .py(9.0)
+                        .px(4.0)
+                        .radius(6.0)
+                        .hover(t.wash(0.037))
+                        .on_press(move |s: &mut State| {
+                            s.pals_detail.action = Some(Action::JumpPin {
+                                thread_id: jump_thread.clone(),
+                                seq,
+                            });
+                        })
+                        .child(
+                            label(&pin.preview, 13.0, 400.0, t.text)
+                                .font(font(13.0, 400.0).lh(18.0))
+                                .wrap()
+                                .max_h(36.0),
+                        )
+                        .child(
+                            row()
+                                .items_center()
+                                .justify_between()
+                                .gap(8.0)
+                                .child(
+                                    label(&author, 11.5, 400.0, secondary(t))
+                                        .truncate()
+                                        .grow(1.0)
+                                        .shrink(),
+                                )
+                                .child(mono(&ago, 11.0, 400.0, tertiary(t))),
+                        ),
+                )
+                .child(
+                    el().pt(7.0).shrink().child(
+                        icon_button(
+                            &format!("pal-detail-unpin-{}", pin.message_id),
+                            &PIN_FILLED,
+                            "Unpin message",
+                            t,
+                            move |s: &mut State| {
+                                if s.pals_detail.unpin_busy.contains(&unpin_id) {
+                                    return;
+                                }
+                                s.pals_detail.unpin_busy.push(unpin_id.clone());
+                                s.pals_detail.action = Some(Action::UnpinPin {
+                                    thread_id: unpin_thread.clone(),
+                                    message_id: unpin_id.clone(),
+                                });
+                            },
+                        )
+                        .opacity(if busy { 0.5 } else { 1.0 }),
+                    ),
+                );
+            if index > 0 {
+                row_el = row_el.border_sides(
+                    [1.0, 0.0, 0.0, 0.0],
+                    t.wash(if t.dark { 0.065 } else { 0.06 }),
+                );
+            }
+            rows = rows.child(row_el);
+        }
+        section = section.child(rows);
+    }
+    section
+}
+
+fn work_tab(s: &State, pal: &Pal, thread_id: &str, t: Tokens) -> El {
     let detail = &s.pals_detail;
     let now = crate::daemon::now_unix();
     let schedules = match_schedules(&s.settings.schedules, pal);
@@ -1607,6 +1928,8 @@ fn work_tab(s: &State, pal: &Pal, t: Tokens) -> El {
         .key("pal-detail-tab-panel-activity")
         .gap(16.0)
         .child(metrics)
+        .child(pinned_section(s, pal, thread_id, t))
+        .child(hairline(t, On::Yes))
         .child(routines)
         .child(hairline(t, On::Yes))
         .child(activity)
@@ -2618,5 +2941,54 @@ mod tests {
             .map(|row| row.id.as_str())
             .collect();
         assert_eq!(matched, ["s1", "s3"]);
+    }
+    #[test]
+    fn pins_fold_sort_event_and_unpin() {
+        // v1 messagePins + PinnedSection: transcript
+        // order held, newest first painted (rev), four
+        // shown before "Show N more".
+        let pin = |n: i64| {
+            json!({"message_id": format!("m{n}"), "turn_id": format!("t{n}"),
+                   "seq": n, "role": "assistant", "preview": format!("Pin {n}"),
+                   "pinned_at": "2026-12-20T09:00:00Z"})
+        };
+        let result = json!({"pins": [pin(3), pin(1), pin(6), pin(2), pin(5), pin(4),
+                                     {"preview": "no id drops"}]});
+        let pins = parse_pins(&result);
+        let ids: Vec<&str> = pins.iter().map(|pin| pin.message_id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m2", "m3", "m4", "m5", "m6"]);
+        let newest: Vec<&str> = pins
+            .iter()
+            .rev()
+            .take(PINS_SHOWN)
+            .map(|pin| pin.message_id.as_str())
+            .collect();
+        assert_eq!(newest, ["m6", "m5", "m4", "m3"]);
+        assert!(parse_pins(&json!({})).is_empty(), "older daemon: no pins");
+
+        let mut detail = Detail::default();
+        detail.apply_pins("thread", pins);
+        assert_eq!(detail.pins_for("thread").len(), 6);
+        assert!(detail.pins_for("other").is_empty());
+        // Event for another thread drops; unpin event
+        // removes + clears busy; re-pin folds in order.
+        detail.unpin_busy.push("m6".into());
+        detail.apply_pin_event("other", "m6", On::No, None);
+        assert_eq!(detail.pins.len(), 6);
+        detail.apply_pin_event("thread", "m6", On::No, None);
+        assert_eq!(detail.pins.len(), 5);
+        assert!(detail.unpin_busy.is_empty());
+        detail.apply_pin_event("thread", "m6", On::Yes, parse_pin(&pin(6)));
+        assert_eq!(
+            detail.pins.last().map(|pin| pin.message_id.as_str()),
+            Some("m6")
+        );
+        // Failed unpin keeps the row and clears busy.
+        detail.unpin_busy.push("m1".into());
+        detail.unpin_settled("m1", On::No);
+        assert_eq!(detail.pins.len(), 6);
+        assert!(detail.unpin_busy.is_empty());
+        detail.unpin_settled("m1", On::Yes);
+        assert_eq!(detail.pins.len(), 5);
     }
 }
