@@ -522,8 +522,9 @@ glyphs! {
     TARGET = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/>"#;
     MAIL = r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     BELL = r#"<path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 3h-15Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M10 21a2.2 2.2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
-    LAPTOP = r##"<rect x="5" y="5" width="14" height="10" rx="1.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="1.6"/><path d="M3 19h18l-1.5-3h-15Z" fill="currentColor" fill-opacity="0.5" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"##;
-    EDIT = r#"<rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 8.5v7M8.5 12h7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
+    // v1 machine icon is a monitor on a stand (6b5042c
+    // sidebar refs), not a laptop wedge.
+    LAPTOP = r##"<rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M12 16v4M8.5 20.5h7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"##;
     HISTORY = r#"<path d="M5 5v14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M19 5.5v13L9.5 12Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>"#;
     // v1 Line set artwork (62b5248 icons/artwork/line.ts,
     // stroke 1.75): check-check, filter-add, folder-01.
@@ -6164,7 +6165,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                             }
                             daemon::Conn::Unavailable { .. } | daemon::Conn::NeedsPairing => t.red,
                         })
-                        .absolute(1.0, 10.0),
+                        .absolute(10.0, 10.0),
                 ),
         )
         .child(
@@ -6208,7 +6209,14 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .pt(6.0)
         .pb(5.0)
         .gap(3.0)
-        .child(action_row("new-chat", &EDIT, "New chat", s, t, 0x004B_A8F5))
+        .child(action_row(
+            "new-chat",
+            &CHAT_PLUS,
+            "New chat",
+            s,
+            t,
+            0x004B_A8F5,
+        ))
         .child(action_row(
             "resume",
             &HISTORY,
@@ -6288,7 +6296,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
     if ui.view == projects::View::Activity {
         trailing = trailing.child(press_button(
             "activity-new-thread",
-            &EDIT,
+            &CHAT_PLUS,
             t,
             t.pack(0x006C_B4EE),
             |s: &mut State| {
