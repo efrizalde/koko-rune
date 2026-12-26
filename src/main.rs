@@ -13818,7 +13818,12 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
         }
         5 => {
             // Terminal ref background: dock framing with
-            // the edited-files card on the last turn.
+            // the edited-files card on the last turn. The
+            // 6b5042c ref sidebar carries the empty Pals
+            // section above Projects (like the projects
+            // scenes seed); without it every project row
+            // sits ~54px high against the ref.
+            seed_pals_empty(s);
             seed_transcript(s, mode, transcript::Slice::Tail);
             s.rest.seed_scene();
             s.slice = transcript::Slice::Dock;
