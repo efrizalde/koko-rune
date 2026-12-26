@@ -10,8 +10,9 @@
 //! lives on `PalsUi` (held timeline from r38); this
 //! module paints it and queues the group send,
 //! continue, stop, and plan-act calls. Attachments
-//! upload, group settings/delete/detail pane, and
-//! plan step editing stay owed (named refusals).
+//! upload, group detail pane, and plan step editing
+//! stay owed (named refusals). Group settings/delete
+//! ride the sheet + confirm in `crate::pals_ui`.
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, auto_grow, col, el, icon, row, text_input};
 
@@ -484,11 +485,13 @@ pub fn stage(s: &State, t: Tokens) -> El {
 }
 
 /// Title-bar actions menu (v1 `GroupTitleActions`
-/// menu): settings / stop / delete. Settings and
-/// delete surfaces are the settings lane's; their
-/// presses refuse named, never fake a sheet.
+/// menu): settings / stop / delete. Settings opens
+/// the sheet, delete asks the confirm (both in
+/// `crate::pals_ui`).
 fn actions_menu(group: &Group, t: Tokens) -> El {
     let talking = group.talking || group.planning.is_some();
+    let settings_id = group.id.clone();
+    let delete_id = group.id.clone();
     let mut menu = col()
         .key("group-actions")
         .w(204.0)
@@ -502,9 +505,9 @@ fn actions_menu(group: &Group, t: Tokens) -> El {
             "Group settings\u{2026}",
             t.text,
             t,
-            |s: &mut State| {
+            move |s: &mut State| {
                 s.pals_ui.group_actions_open = false;
-                s.rest.notice = Some("Group settings aren't in this build yet.".to_owned());
+                s.pals_ui.open_group_settings(&settings_id);
             },
         ));
     if talking {
@@ -523,9 +526,9 @@ fn actions_menu(group: &Group, t: Tokens) -> El {
             "Delete group\u{2026}",
             t.red,
             t,
-            |s: &mut State| {
+            move |s: &mut State| {
                 s.pals_ui.group_actions_open = false;
-                s.rest.notice = Some("Deleting a group isn't in this build yet.".to_owned());
+                s.pals_ui.ask_delete_group(&delete_id);
             },
         ));
     row()

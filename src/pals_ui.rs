@@ -62,26 +62,38 @@
 //! Card menu (r39): move/pin/hide/duplicate/
 //! settings/export/delete; Export opens the
 //! transfer export dialog above (one dialog).
+//! Group settings (r41): the inset 600 sheet (v1
+//! `GroupSettings` + `ConversationSettings`) — name,
+//! member picker (standing/model kept), answering
+//! switches, who-answers + first-answers radios,
+//! organizer select, Keep talking / Run plan steps
+//! toggles, group instructions with counter, delete
+//! confirm, Save footer (Saved / refusal line) —
+//! saves whole via `pals.groups.update`; opened from
+//! the group row menu, the chat title actions, or
+//! `openGroup(id, 'settings')`. The organizer select
+//! cycles on press (kit Select precedent here).
 //! Preset portraits (`assets/pals/*.jpg`, `riri.webp`) are
 //! not bundled yet: a preset avatar paints v1's own
 //! fallback, the hue initial disc (`oklch(0.62 0.12 hue)`).
 
-use rune::{Color, El, Icon, Key, TextEdit, col, el, icon, row, text_input};
+use rune::{Color, El, Icon, Key, ScrollSpec, TextEdit, auto_grow, col, el, icon, row, text_input};
 use serde_json::Value;
 
 use crate::dock::Link;
 use crate::pals_create::CreateForm;
 use crate::pals_rpc::{
-    CreateGroup, PAL_GROUP_MAX_MEMBERS, PAL_GROUP_MIN_MEMBERS, PAL_GROUP_NAME_MAX_CHARS, PalAction,
-    PalAttentionReason, PalAvatar, PalGroup, PalGroupAuthor, PalGroupMemberStatus, PalGroupMessage,
-    PalGroupMessageKind, PalGroupPlan, PalGroupReplyMode, PalGroupsChanged, PalLifecycleAction,
-    PalOutcome, PalPreset, PalStatus,
+    CreateGroup, PAL_GROUP_KEEP_TALKING_MAX_ROUNDS, PAL_GROUP_MAX_MEMBERS, PAL_GROUP_MIN_MEMBERS,
+    PAL_GROUP_NAME_MAX_CHARS, PAL_GROUP_PROMPT_MAX_CHARS, PalAction, PalAttentionReason, PalAvatar,
+    PalGroup, PalGroupAuthor, PalGroupMember, PalGroupMemberStatus, PalGroupMessage,
+    PalGroupMessageKind, PalGroupPlan, PalGroupReplyMode, PalGroupSpeakingMode, PalGroupsChanged,
+    PalLifecycleAction, PalModel, PalOutcome, PalPreset, PalStatus, UpdateGroup,
 };
 use crate::pals_transfer::{
     ComputerChoice, ComputerPals, Dialog as TransferDialog, InspectBusy, MachineFacts, PendingSave,
     TransferPal, TransferUi,
 };
-use crate::settings::On;
+use crate::settings::{On, select, switch};
 use crate::{State, Tokens, font, glyph, label};
 
 static PLUS: Icon = glyph(
@@ -352,6 +364,9 @@ pub struct Member {
     pub pal_id: String,
     /// Active members answer; inactive stay listed.
     pub active: bool,
+    /// Per-group model override, carried through a
+    /// settings save untouched (v1 members pass whole).
+    pub model: Option<PalModel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,6 +377,16 @@ pub struct Group {
     pub members: Vec<Member>,
     /// Who answers an unmentioned message.
     pub reply_mode: PalGroupReplyMode,
+    /// How a broadcast round's first circle runs.
+    pub speaking_mode: PalGroupSpeakingMode,
+    /// Rules every Pal follows in this group.
+    pub group_prompt: String,
+    /// Pal who splits work into a plan, when set.
+    pub organizer_pal_id: Option<String>,
+    /// Pals go on by themselves after a round.
+    pub keep_talking: bool,
+    /// A plan's next step starts by itself.
+    pub auto_continue_plan: bool,
     /// A round is running (the talking dot).
     pub talking: bool,
     /// Pals whose turn is running now (status line).
@@ -394,24 +419,7 @@ pub struct GroupCreateForm {
 impl GroupCreateForm {
     /// v1 `groupDraftProblems`, verbatim words.
     pub fn problems(&self) -> (Option<String>, Option<String>) {
-        let name = self.name.text.trim();
-        let name_problem = if name.is_empty() {
-            Some("Add a name".to_owned())
-        } else if name.chars().count() > PAL_GROUP_NAME_MAX_CHARS {
-            Some(format!(
-                "Keep it under {PAL_GROUP_NAME_MAX_CHARS} characters"
-            ))
-        } else {
-            None
-        };
-        let members_problem = if self.picked.len() < PAL_GROUP_MIN_MEMBERS {
-            Some("Pick at least one Pal".to_owned())
-        } else if self.picked.len() > PAL_GROUP_MAX_MEMBERS {
-            Some(format!("Pick up to {PAL_GROUP_MAX_MEMBERS} Pals"))
-        } else {
-            None
-        };
-        (name_problem, members_problem)
+        draft_problems(&self.name.text, self.picked.len())
     }
 
     /// v1 `MemberPicker.toggle`: unpick, or pick while
@@ -423,6 +431,148 @@ impl GroupCreateForm {
             self.picked.push(pal_id.to_owned());
         }
     }
+}
+
+/// The Group settings sheet form (v1 `GroupSettings`
+/// and `ConversationSettings` state): seeded from the
+/// group on open, saved whole via `pals.groups.update`
+/// (v1 Save sends every field; the sheet stays up with
+/// a Saved line, edits clear it).
+#[derive(Debug)]
+pub struct GroupSettingsForm {
+    pub group_id: String,
+    pub name: TextEdit,
+    /// Members in answering order, standing kept.
+    pub members: Vec<Member>,
+    pub reply_mode: PalGroupReplyMode,
+    pub speaking_mode: PalGroupSpeakingMode,
+    pub prompt: TextEdit,
+    /// Organizer Pal id; `None` = No organizer.
+    pub organizer: Option<String>,
+    pub keep_talking: bool,
+    pub auto_continue_plan: bool,
+    /// `pals.groups.update` in flight.
+    pub busy: bool,
+    /// The daemon's refusal line, in the footer.
+    pub error: Option<String>,
+    /// Last save landed (v1 "Saved" footer line).
+    pub saved: bool,
+}
+
+impl GroupSettingsForm {
+    /// Scratch for an edit landing after close; the
+    /// sheet paints nothing for an unknown group and
+    /// the next open replaces it (drawer precedent).
+    fn scratch() -> Self {
+        Self {
+            group_id: String::new(),
+            name: TextEdit::default(),
+            members: Vec::new(),
+            reply_mode: PalGroupReplyMode::All,
+            speaking_mode: PalGroupSpeakingMode::Auto,
+            prompt: TextEdit::default(),
+            organizer: None,
+            keep_talking: false,
+            auto_continue_plan: false,
+            busy: false,
+            error: None,
+            saved: false,
+        }
+    }
+
+    fn open(group: &Group) -> Self {
+        Self {
+            group_id: group.id.clone(),
+            name: TextEdit::new(&group.name),
+            members: group.members.clone(),
+            reply_mode: group.reply_mode.clone(),
+            speaking_mode: group.speaking_mode.clone(),
+            prompt: TextEdit::new(&group.group_prompt),
+            organizer: group.organizer_pal_id.clone(),
+            keep_talking: group.keep_talking,
+            auto_continue_plan: group.auto_continue_plan,
+            busy: false,
+            error: None,
+            saved: false,
+        }
+    }
+
+    /// v1 `groupDraftProblems`, verbatim words (the
+    /// settings sheet paints them without an attempt).
+    pub fn problems(&self) -> (Option<String>, Option<String>) {
+        draft_problems(&self.name.text, self.members.len())
+    }
+
+    /// v1 `promptOver`.
+    pub fn prompt_over(&self) -> bool {
+        self.prompt.text.chars().count() > PAL_GROUP_PROMPT_MAX_CHARS
+    }
+
+    /// v1 `pickMembers`: picked ids in pick order,
+    /// standing/model kept for members already in.
+    pub fn toggle_member(&mut self, pal_id: &str) {
+        self.saved = false;
+        if let Some(at) = self.members.iter().position(|m| m.pal_id == pal_id) {
+            self.members.remove(at);
+        } else if self.members.len() < PAL_GROUP_MAX_MEMBERS {
+            self.members.push(Member {
+                pal_id: pal_id.to_owned(),
+                active: true,
+                model: None,
+            });
+        }
+    }
+
+    /// v1 `setActive`.
+    pub fn set_active(&mut self, pal_id: &str, active: On) {
+        self.saved = false;
+        for member in &mut self.members {
+            if member.pal_id == pal_id {
+                member.active = active == On::Yes;
+            }
+        }
+    }
+
+    /// Organizer select press: cycle No organizer ->
+    /// each listed member (kit Select precedent here;
+    /// a non-member organizer reads No organizer, v1).
+    pub fn cycle_organizer(&mut self, listed: &[String]) {
+        self.saved = false;
+        let current = self
+            .organizer
+            .as_ref()
+            .filter(|id| listed.contains(id))
+            .cloned();
+        self.organizer = match current {
+            None => listed.first().cloned(),
+            Some(id) => {
+                let at = listed.iter().position(|next| next == &id).unwrap_or(0);
+                listed.get(at + 1).cloned()
+            }
+        };
+    }
+}
+
+/// v1 `groupDraftProblems` shared by create + settings.
+fn draft_problems(name: &str, members: usize) -> (Option<String>, Option<String>) {
+    let name = name.trim();
+    let name_problem = if name.is_empty() {
+        Some("Add a name".to_owned())
+    } else if name.chars().count() > PAL_GROUP_NAME_MAX_CHARS {
+        Some(format!(
+            "Keep it under {PAL_GROUP_NAME_MAX_CHARS} characters"
+        ))
+    } else {
+        None
+    };
+    let members_problem = if members < PAL_GROUP_MIN_MEMBERS {
+        Some("Pick at least one Pal".to_owned())
+    } else if members > PAL_GROUP_MAX_MEMBERS {
+        Some(format!("Pick up to {PAL_GROUP_MAX_MEMBERS} Pals"))
+    } else {
+        None
+    };
+    (name_problem, members_problem)
 }
 
 /// One delegated background task on a Pal's desk (v1
@@ -680,6 +830,9 @@ pub struct PalsUi {
     pub creating_group: bool,
     /// New group form; reset on each open.
     pub create_group: GroupCreateForm,
+    /// Group settings sheet (v1 `GroupsUi.settings`),
+    /// seeded on open; `None` while closed.
+    pub group_settings: Option<Box<GroupSettingsForm>>,
     pub intent: Option<Intent>,
     /// Daemon calls queued for `poll` to drain.
     pub outbox: Vec<PalAction>,
@@ -789,9 +942,8 @@ pub enum Effect {
     /// Open the Pal settings drawer for this Pal.
     OpenSettings(String),
     /// Group row menu Settings (v1
-    /// `openGroup(id, 'settings')`): show the group;
-    /// its settings sheet is not built yet, so the
-    /// owner names that instead of faking it.
+    /// `openGroup(id, 'settings')`): show the group
+    /// with its settings sheet up (seeded here).
     OpenGroupSettings {
         /// Group that was opened.
         group_id: String,
@@ -1215,6 +1367,74 @@ impl PalsUi {
         self.queue(PalAction::GroupsCreate(Box::new(params)));
     }
 
+    /// v1 `openGroupSettings`: seed the sheet form
+    /// from the held group. False when it is not held.
+    pub fn open_group_settings(&mut self, group_id: &str) -> bool {
+        let Some(group) = self.groups.iter().find(|group| group.id == group_id) else {
+            return false;
+        };
+        self.group_settings = Some(Box::new(GroupSettingsForm::open(group)));
+        true
+    }
+
+    /// v1 `askDeleteGroup`: the confirm dialog asks
+    /// regardless; only the delete call needs the
+    /// daemon. The settings sheet stays under it.
+    pub fn ask_delete_group(&mut self, group_id: &str) {
+        if let Some(group) = self.groups.iter().find(|group| group.id == group_id) {
+            self.deleting_group = Some(GroupDeleteForm {
+                group_id: group.id.clone(),
+                name: group.name.clone(),
+                busy: false,
+            });
+        }
+    }
+
+    /// Save the sheet (v1 `save`): problems or an
+    /// over-long prompt send nothing; a clean form
+    /// queues `pals.groups.update` with every field,
+    /// the organizer dropped when no longer a member.
+    pub fn submit_group_settings(&mut self) {
+        let Some(form) = &mut self.group_settings else {
+            return;
+        };
+        if form.busy || form.problems() != (None, None) || form.prompt_over() {
+            return;
+        }
+        form.busy = true;
+        form.error = None;
+        form.saved = false;
+        let organizer = form
+            .organizer
+            .clone()
+            .filter(|id| form.members.iter().any(|member| &member.pal_id == id));
+        let params = UpdateGroup {
+            group_id: form.group_id.clone(),
+            name: Some(form.name.text.trim().to_owned()),
+            reply_mode: Some(form.reply_mode.clone()),
+            speaking_mode: Some(form.speaking_mode.clone()),
+            group_prompt: Some(form.prompt.text.clone()),
+            members: Some(
+                form.members
+                    .iter()
+                    .map(|member| PalGroupMember {
+                        pal_id: member.pal_id.clone(),
+                        status: if member.active {
+                            PalGroupMemberStatus::Active
+                        } else {
+                            PalGroupMemberStatus::Inactive
+                        },
+                        model: member.model.clone(),
+                    })
+                    .collect(),
+            ),
+            organizer_pal_id: Some(organizer),
+            keep_talking: Some(form.keep_talking),
+            auto_continue_plan: Some(form.auto_continue_plan),
+        };
+        self.queue(PalAction::GroupsUpdate(Box::new(params)));
+    }
+
     /// Connection lost: an in-flight `pals.open` will
     /// never settle, so its busy guard clears (the
     /// reconnect feed re-reads the lists).
@@ -1241,6 +1461,9 @@ impl PalsUi {
             form.busy = false;
         }
         if let Some(form) = &mut self.deleting_group {
+            form.busy = false;
+        }
+        if let Some(form) = &mut self.group_settings {
             form.busy = false;
         }
     }
@@ -1493,6 +1716,13 @@ impl PalsUi {
                 }
                 if self.selected_group.as_deref() == Some(group_id.as_str()) {
                     self.selected_group = None;
+                }
+                if self
+                    .group_settings
+                    .as_ref()
+                    .is_some_and(|form| &form.group_id == group_id)
+                {
+                    self.group_settings = None;
                 }
             }
             return;
@@ -1781,22 +2011,13 @@ impl PalsUi {
                     return refusal("Not connected to kokod \u{2014} this group was not opened.");
                 }
                 // v1 opens the group with its settings
-                // sheet up; the sheet is owed, named by
-                // the owner, never faked.
+                // sheet up.
                 let _ = self.open_group(group_id.clone());
+                self.open_group_settings(&group_id);
                 Some(Effect::OpenGroupSettings { group_id })
             }
             Intent::DeleteGroup(group_id) => {
-                // v1 `askDeleteGroup`: the dialog asks
-                // regardless; only the delete call
-                // needs the daemon.
-                if let Some(group) = self.groups.iter().find(|group| group.id == group_id) {
-                    self.deleting_group = Some(GroupDeleteForm {
-                        group_id: group.id.clone(),
-                        name: group.name.clone(),
-                        busy: false,
-                    });
-                }
+                self.ask_delete_group(&group_id);
                 None
             }
             Intent::ExportPal(pal_id) => {
@@ -2331,6 +2552,38 @@ impl PalsUi {
                 self.create_failed(&reason);
                 None
             }
+            (PalAction::GroupsUpdate(_), Ok(value)) => {
+                match action.parse_outcome(&value) {
+                    Ok(PalOutcome::Group(group)) => {
+                        // v1 `putGroup` + Saved line; the
+                        // sheet stays up.
+                        self.put_group(&group);
+                        if let Some(form) = &mut self.group_settings
+                            && form.group_id == group.id
+                        {
+                            form.busy = false;
+                            form.saved = true;
+                        }
+                    }
+                    _ => {
+                        if let Some(form) = &mut self.group_settings {
+                            form.busy = false;
+                            form.error = Some("The daemon did not save the group.".to_owned());
+                        }
+                    }
+                }
+                None
+            }
+            (PalAction::GroupsUpdate(_), Err(reason)) => {
+                // v1 keeps the sheet, error in its footer.
+                if let Some(form) = &mut self.group_settings {
+                    form.busy = false;
+                    form.error = Some(reason);
+                    None
+                } else {
+                    Some(Effect::Notice(reason))
+                }
+            }
             (
                 PalAction::GroupsMessages {
                     group_id,
@@ -2623,6 +2876,13 @@ impl PalsUi {
                 {
                     self.deleting_group = None;
                 }
+                if self
+                    .group_settings
+                    .as_ref()
+                    .is_some_and(|form| &form.group_id == group_id)
+                {
+                    self.group_settings = None;
+                }
                 name.map(|name| Effect::Notice(format!("Deleted {name}")))
             }
             (PalAction::GroupsDelete { group_id }, Err(reason)) => {
@@ -2896,9 +3156,15 @@ impl PalsUi {
                     .map(|pal_id| Member {
                         pal_id: pal_id.to_owned(),
                         active: true,
+                        model: None,
                     })
                     .collect(),
                 reply_mode: PalGroupReplyMode::All,
+                speaking_mode: PalGroupSpeakingMode::Auto,
+                group_prompt: "Keep replies short.".to_owned(),
+                organizer_pal_id: Some("riri".to_owned()),
+                keep_talking: true,
+                auto_continue_plan: false,
                 talking: true,
                 speaking: vec!["rhea".to_owned()],
                 planning: None,
@@ -3262,9 +3528,15 @@ fn fold_group(group: &PalGroup) -> Group {
             .map(|member| Member {
                 pal_id: member.pal_id.clone(),
                 active: member.status == PalGroupMemberStatus::Active,
+                model: member.model.clone(),
             })
             .collect(),
         reply_mode: group.reply_mode.clone(),
+        speaking_mode: group.speaking_mode.clone(),
+        group_prompt: group.group_prompt.clone(),
+        organizer_pal_id: group.organizer_pal_id.clone(),
+        keep_talking: group.keep_talking,
+        auto_continue_plan: group.auto_continue_plan,
         talking: group.round.is_some(),
         speaking: group
             .round
@@ -4590,12 +4862,37 @@ fn pal_field(
     control: El,
     t: Tokens,
 ) -> El {
+    pal_field_counter(key, name, problem, hint, None, control, t)
+}
+
+/// `pal_field` plus v1's character counter beside the
+/// label (red while over).
+fn pal_field_counter(
+    key: &str,
+    name: &str,
+    problem: Option<&str>,
+    hint: Option<&str>,
+    counter: Option<(String, On)>,
+    control: El,
+    t: Tokens,
+) -> El {
     let mut head = row()
         .h(18.0)
         .items_center()
         .gap(8.0)
         .child(label(name, 13.0, 500.0, t.text))
         .child(el().grow(1.0));
+    if let Some((words, over)) = counter {
+        head = head.child(
+            label(
+                &words,
+                12.0,
+                400.0,
+                if over == On::Yes { t.red } else { t.dim(0.6) },
+            )
+            .key(format!("{key}-counter")),
+        );
+    }
     if let Some(problem) = problem {
         head = head.child(
             label(problem, 12.0, 400.0, t.red)
@@ -4617,7 +4914,7 @@ fn pal_field(
 /// v1 `MemberPicker`: a checkbox row per listed Pal
 /// (deleting/archived excluded), pick order kept, the
 /// unpicked rows dim once six are picked.
-fn member_picker(ui: &PalsUi, t: Tokens) -> El {
+fn member_picker(ui: &PalsUi, picked: &[String], prefix: &str, settings: On, t: Tokens) -> El {
     let listed: Vec<&Pal> = ui
         .pals
         .iter()
@@ -4626,8 +4923,7 @@ fn member_picker(ui: &PalsUi, t: Tokens) -> El {
     if listed.is_empty() {
         return label("Create a Pal first.", 13.0, 400.0, t.dim(0.7));
     }
-    let picked = &ui.create_group.picked;
-    let mut rows = col().key("create-group-pal").gap(2.0);
+    let mut rows = col().key(prefix.to_owned()).gap(2.0);
     for pal in listed {
         let checked = picked.iter().any(|id| id == &pal.id);
         let full = !checked && picked.len() >= PAL_GROUP_MAX_MEMBERS;
@@ -4642,7 +4938,7 @@ fn member_picker(ui: &PalsUi, t: Tokens) -> El {
             el().size(16.0, 16.0).radius(5.0).border(1.5, t.dim(0.45))
         };
         let mut row_el = row()
-            .key(format!("create-group-pal-{}", pal.id))
+            .key(format!("{prefix}-{}", pal.id))
             .role("checkbox")
             .label(pal.name.clone())
             .h(32.0)
@@ -4653,7 +4949,14 @@ fn member_picker(ui: &PalsUi, t: Tokens) -> El {
             .hover(t.wash(0.037))
             .opacity(if full { 0.5 } else { 1.0 })
             .on_press(move |s: &mut State| {
-                if !full {
+                if full {
+                    return;
+                }
+                if settings == On::Yes {
+                    if let Some(form) = &mut s.pals_ui.group_settings {
+                        form.toggle_member(&id);
+                    }
+                } else {
                     s.pals_ui.create_group.toggle(&id);
                 }
             })
@@ -4845,6 +5148,516 @@ fn delete_dialog(form: &DeleteForm, t: Tokens) -> El {
     dialog_scrim("delete-pal-scrim", panel, t)
 }
 
+/// One radio row (v1 kit `RadioRow` paint, create
+/// dialog precedent).
+fn settings_radio(
+    key: String,
+    title: &str,
+    desc: &str,
+    checked: On,
+    t: Tokens,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    let checked = checked == On::Yes;
+    let dot = if checked {
+        el().size(16.0, 16.0)
+            .radius(8.0)
+            .fill(t.accent())
+            .center()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(Color::WHITE))
+    } else {
+        el().size(16.0, 16.0).radius(8.0).border(1.5, t.dim(0.45))
+    };
+    row()
+        .key(key)
+        .role("radio")
+        .label(title.to_owned())
+        .items_start()
+        .gap(10.0)
+        .padding(8.0)
+        .radius(12.0)
+        .fill(if checked {
+            t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.wash(0.04))
+        .on_press(press)
+        .child(col().pt(2.0).child(dot))
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .child(label(title, 14.0, 500.0, t.text))
+                .child(label(desc, 13.0, 400.0, t.dim(0.68)).wrap()),
+        )
+}
+
+/// One conversation toggle row (v1 `ToggleRow`).
+fn settings_toggle(
+    key: &str,
+    title: &str,
+    desc: String,
+    on: On,
+    t: Tokens,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .items_center()
+        .gap(12.0)
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .shrink()
+                .child(label(title, 13.0, 400.0, t.text))
+                .child(label(&desc, 12.0, 400.0, t.dim(0.65)).wrap()),
+        )
+        .child(switch(key, on, t, press))
+}
+
+/// v1 `charCounter`: "1,204 / 8,000".
+fn char_counter(text: &str, max: usize) -> String {
+    let grouped = |n: usize| {
+        let digits = n.to_string();
+        let mut out = String::new();
+        for (i, ch) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+        out
+    };
+    format!("{} / {}", grouped(text.chars().count()), grouped(max))
+}
+
+/// Group settings sheet (v1 `GroupSettingsSheet`,
+/// inset 600): name, Pals, answering switches, who
+/// answers, first answers, organizer + conversation
+/// toggles, group instructions, delete, Save footer.
+/// Nothing paints once the group is gone (v1 Sheet
+/// `open` gate).
+fn group_settings_sheet(ui: &PalsUi, form: &GroupSettingsForm, t: Tokens) -> Option<El> {
+    let group = ui.groups.iter().find(|group| group.id == form.group_id)?;
+    let (name_problem, members_problem) = form.problems();
+    let prompt_over = form.prompt_over();
+    let save_off = name_problem.is_some() || members_problem.is_some() || prompt_over;
+    let title = {
+        let trimmed = form.name.text.trim();
+        if trimmed.is_empty() {
+            group.name.clone()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    let header = row()
+        .items_center()
+        .gap(12.0)
+        .pl(20.0)
+        .pr(16.0)
+        .py(14.0)
+        .child(group_avatars_sized(ui, group, 32.0, t))
+        .child(
+            col()
+                .gap(1.0)
+                .grow(1.0)
+                .shrink()
+                .child(label(&title, 15.5, 600.0, t.text).truncate())
+                .child(label("Group settings", 11.5, 400.0, t.dim(0.68))),
+        )
+        .child(
+            el().key("group-settings-close")
+                .role("button")
+                .label("Close")
+                .size(32.0, 32.0)
+                .radius(10.0)
+                .center()
+                .hover(t.wash(0.06))
+                .on_press(|s: &mut State| {
+                    if s.pals_ui
+                        .group_settings
+                        .as_ref()
+                        .is_some_and(|form| !form.busy)
+                    {
+                        s.pals_ui.group_settings = None;
+                    }
+                })
+                .child(icon(&CLOSE, 16.0).color(t.dim(0.72))),
+        );
+
+    let mut name_field = row()
+        .h(28.0)
+        .items_center()
+        .px(10.0)
+        .radius(9.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.04 }))
+        .child(
+            text_input(&form.name, font(13.0, 400.0))
+                .single_line()
+                .key("group-settings-name-input")
+                .label("Name")
+                .color(t.text)
+                .on_edit(|s: &mut State| {
+                    &mut s
+                        .pals_ui
+                        .group_settings
+                        .get_or_insert_with(|| Box::new(GroupSettingsForm::scratch()))
+                        .name
+                })
+                .grow(1.0)
+                .shrink(),
+        );
+    if name_problem.is_some() {
+        name_field = name_field.border(1.0, t.red);
+    }
+
+    let picked: Vec<String> = form
+        .members
+        .iter()
+        .map(|member| member.pal_id.clone())
+        .collect();
+    let mut body = col()
+        .key("group-settings")
+        .gap(20.0)
+        .px(20.0)
+        .pt(16.0)
+        .pb(24.0)
+        .child(pal_field(
+            "group-settings-name",
+            "Name",
+            name_problem.as_deref(),
+            None,
+            name_field,
+            t,
+        ))
+        .child(pal_field(
+            "group-settings-members",
+            "Pals",
+            members_problem.as_deref(),
+            Some("Changing the Pals stops a discussion in progress."),
+            member_picker(ui, &picked, "group-settings-pal", On::Yes, t),
+            t,
+        ));
+    if !form.members.is_empty() {
+        let mut rows = col().gap(0.0);
+        for member in &form.members {
+            let pal = ui.pals.iter().find(|pal| pal.id == member.pal_id);
+            let name = pal.map_or_else(|| "A Pal who left".to_owned(), |pal| pal.name.clone());
+            let id = member.pal_id.clone();
+            let active = member.active;
+            let mut row_el = row()
+                .key(format!("group-settings-answering-{}", member.pal_id))
+                .items_center()
+                .gap(10.0)
+                .h(34.0);
+            if let Some(pal) = pal {
+                row_el = row_el.child(avatar(pal, 22.0, None, t));
+            }
+            rows = rows.child(
+                row_el
+                    .child(label(&name, 13.0, 400.0, t.text).grow(1.0).truncate())
+                    .child(switch(
+                        &format!("group-settings-active-{}", member.pal_id),
+                        active.into(),
+                        t,
+                        move |s: &mut State| {
+                            if let Some(form) = &mut s.pals_ui.group_settings {
+                                form.set_active(&id, (!active).into());
+                            }
+                        },
+                    )),
+            );
+        }
+        body = body.child(pal_field(
+            "group-settings-active",
+            "Answering",
+            None,
+            Some("An inactive Pal stays in the group but does not answer."),
+            rows,
+            t,
+        ));
+    }
+    let reply = |mode: PalGroupReplyMode, title: &str, desc: &str| {
+        let checked = form.reply_mode == mode;
+        settings_radio(
+            format!("group-settings-reply-{}", mode.as_str()),
+            title,
+            desc,
+            checked.into(),
+            t,
+            move |s: &mut State| {
+                if let Some(form) = &mut s.pals_ui.group_settings {
+                    form.saved = false;
+                    form.reply_mode = mode.clone();
+                }
+            },
+        )
+    };
+    body = body.child(pal_field(
+        "group-settings-reply-mode",
+        "Who answers",
+        None,
+        None,
+        col()
+            .gap(2.0)
+            .child(reply(
+                PalGroupReplyMode::All,
+                "Every Pal answers",
+                "A message that mentions nobody goes to every active Pal.",
+            ))
+            .child(reply(
+                PalGroupReplyMode::Mentioned,
+                "Only mentioned Pals answer",
+                "Pals answer when you @mention them.",
+            )),
+        t,
+    ));
+    let speaking = |mode: PalGroupSpeakingMode, title: &str, desc: &str| {
+        let checked = form.speaking_mode == mode;
+        settings_radio(
+            format!("group-settings-speaking-{}", mode.as_str()),
+            title,
+            desc,
+            checked.into(),
+            t,
+            move |s: &mut State| {
+                if let Some(form) = &mut s.pals_ui.group_settings {
+                    form.saved = false;
+                    form.speaking_mode = mode.clone();
+                }
+            },
+        )
+    };
+    body = body.child(pal_field(
+        "group-settings-speaking-mode",
+        "First answers",
+        None,
+        None,
+        col()
+            .gap(2.0)
+            .child(speaking(
+                PalGroupSpeakingMode::Auto,
+                "All at once, then in turns",
+                "A message to everyone gets the first answers together.",
+            ))
+            .child(speaking(
+                PalGroupSpeakingMode::Sequential,
+                "One at a time",
+                "Pals always answer one after another.",
+            )),
+        t,
+    ));
+    // Organizer options are the members still listed
+    // as Pals (v1 filters to known Pals); a non-member
+    // organizer reads "No organizer".
+    let listed: Vec<String> = form
+        .members
+        .iter()
+        .filter(|member| ui.pals.iter().any(|pal| pal.id == member.pal_id))
+        .map(|member| member.pal_id.clone())
+        .collect();
+    let organizer_label = form
+        .organizer
+        .as_ref()
+        .filter(|id| listed.contains(id))
+        .and_then(|id| ui.pals.iter().find(|pal| &pal.id == id))
+        .map_or_else(|| "No organizer".to_owned(), |pal| pal.name.clone());
+    body = body
+        .child(pal_field(
+            "group-settings-organizer",
+            "Organizer",
+            None,
+            Some(
+                "The organizer splits work that needs several Pals into steps, and you start the plan. Without one, use Split the work in the composer.",
+            ),
+            select(
+                "group-settings-organizer-select",
+                &organizer_label,
+                t,
+                move |s: &mut State| {
+                    if let Some(form) = &mut s.pals_ui.group_settings {
+                        form.cycle_organizer(&listed);
+                    }
+                },
+            ),
+            t,
+        ))
+        .child(pal_field(
+            "group-settings-conversation",
+            "Conversation",
+            None,
+            None,
+            col()
+                .gap(14.0)
+                .child(settings_toggle(
+                    "group-settings-keep-talking",
+                    "Keep talking",
+                    format!(
+                        "After a round, the Pals go on by themselves for up to {PAL_GROUP_KEEP_TALKING_MAX_ROUNDS} more rounds."
+                    ),
+                    form.keep_talking.into(),
+                    t,
+                    |s: &mut State| {
+                        if let Some(form) = &mut s.pals_ui.group_settings {
+                            form.saved = false;
+                            form.keep_talking = !form.keep_talking;
+                        }
+                    },
+                ))
+                .child(settings_toggle(
+                    "group-settings-auto-continue",
+                    "Run plan steps in a row",
+                    "The next step starts by itself when one is done.".to_owned(),
+                    form.auto_continue_plan.into(),
+                    t,
+                    |s: &mut State| {
+                        if let Some(form) = &mut s.pals_ui.group_settings {
+                            form.saved = false;
+                            form.auto_continue_plan = !form.auto_continue_plan;
+                        }
+                    },
+                )),
+            t,
+        ));
+    let prompt_area = auto_grow(
+        text_input(&form.prompt, font(13.5, 400.0).lh(19.0))
+            .key("group-settings-prompt-input")
+            .label("Group instructions")
+            .color(t.text)
+            .placeholder(
+                "Answer in English. Keep replies under five lines.",
+                t.dim(0.36),
+            )
+            .on_edit(|s: &mut State| {
+                &mut s
+                    .pals_ui
+                    .group_settings
+                    .get_or_insert_with(|| Box::new(GroupSettingsForm::scratch()))
+                    .prompt
+            }),
+        3,
+        12,
+    )
+    .padding(9.0)
+    .radius(9.0)
+    .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+    .border(1.0, if prompt_over { t.red } else { t.wash(0.10) });
+    let counter = (!form.prompt.text.is_empty()).then(|| {
+        (
+            char_counter(&form.prompt.text, PAL_GROUP_PROMPT_MAX_CHARS),
+            prompt_over.into(),
+        )
+    });
+    body = body
+        .child(pal_field_counter(
+            "group-settings-prompt",
+            "Group instructions",
+            None,
+            Some(
+                "Rules every Pal follows in this group, before anything else. They apply to each Pal's next conversation for the group.",
+            ),
+            counter,
+            prompt_area,
+            t,
+        ))
+        .child(
+            row().pt(8.0).child(
+                row()
+                    .key("group-settings-delete")
+                    .role("button")
+                    .label("Delete group\u{2026}")
+                    .items_center()
+                    .gap(6.0)
+                    .px(10.0)
+                    .h(30.0)
+                    .radius(8.0)
+                    .hover(t.wash(0.05))
+                    .on_press(|s: &mut State| {
+                        if let Some(form) = &s.pals_ui.group_settings {
+                            let group_id = form.group_id.clone();
+                            s.pals_ui.ask_delete_group(&group_id);
+                        }
+                    })
+                    .child(icon(&TRASH, 14.0).color(t.red))
+                    .child(label("Delete group\u{2026}", 13.0, 500.0, t.red)),
+            ),
+        );
+
+    // Typing after a save clears the Saved line in
+    // effect: it shows only while name + prompt still
+    // match the saved group (presses clear it outright).
+    let saved_shown =
+        form.saved && form.name.text.trim() == group.name && form.prompt.text == group.group_prompt;
+    let mut footer = row().items_center().gap(8.0).px(20.0).pt(12.0).pb(16.0);
+    if let Some(error) = &form.error {
+        footer = footer.child(
+            label(error, 12.0, 400.0, t.red)
+                .key("group-settings-error")
+                .grow(1.0)
+                .truncate(),
+        );
+    } else if saved_shown {
+        footer = footer.child(
+            label("Saved", 12.0, 400.0, t.dim(0.7))
+                .key("group-settings-saved")
+                .grow(1.0),
+        );
+    } else {
+        footer = footer.child(el().grow(1.0));
+    }
+    let mut save = row()
+        .key("group-settings-save")
+        .role("button")
+        .label("Save")
+        .h(32.0)
+        .items_center()
+        .px(14.0)
+        .radius(9.0)
+        .fill(if save_off { t.wash(0.035) } else { t.text })
+        .opacity(if form.busy { 0.6 } else { 1.0 })
+        .child(label(
+            "Save",
+            13.0,
+            600.0,
+            if save_off { t.dim(0.45) } else { t.composer },
+        ));
+    if !save_off {
+        save = save
+            .hover(t.wash(0.10))
+            .on_press(|s: &mut State| s.pals_ui.submit_group_settings());
+    }
+    footer = footer.child(save);
+
+    let panel = col()
+        .key("group-settings-sheet")
+        .w(600.0)
+        .h_full()
+        .fill(t.popover)
+        .border(1.0, t.wash(0.1))
+        .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
+        .child(header)
+        .child(el().h(1.0).fill(t.wash(0.08)))
+        .child(
+            body.scroll(ScrollSpec::default())
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0),
+        )
+        .child(el().h(1.0).fill(t.wash(0.08)))
+        .child(footer);
+    Some(
+        row()
+            .key("group-settings-scrim")
+            .w_full()
+            .h_full()
+            .justify_end()
+            .fill(Color::BLACK.alpha(0.6))
+            .child(panel)
+            .absolute(0.0, 0.0),
+    )
+}
+
 /// New group dialog (v1 `CreateGroupDialog`, 520 wide):
 /// name, member picker, who-answers radios, footer
 /// error + Cancel / Create group.
@@ -4854,6 +5667,9 @@ pub fn overlay(ui: &PalsUi, t: Tokens) -> Option<El> {
     }
     if let Some(form) = &ui.deleting_group {
         return Some(delete_group_dialog(form, t));
+    }
+    if let Some(form) = &ui.group_settings {
+        return group_settings_sheet(ui, form, t);
     }
     if let Some(menu) = card_menu(ui, t) {
         return Some(menu);
@@ -5040,7 +5856,7 @@ pub fn overlay(ui: &PalsUi, t: Tokens) -> Option<El> {
                     "Pals",
                     attempted.then_some(members_problem.as_deref()).flatten(),
                     Some("Up to 6. They answer in the order you pick them."),
-                    member_picker(ui, t),
+                    member_picker(ui, &ui.create_group.picked, "create-group-pal", On::No, t),
                     t,
                 ))
                 .child(pal_field(
@@ -7154,8 +7970,8 @@ mod tests {
     #[test]
     fn group_menu_picks_and_delete_settles() {
         let mut ui = PalsUi::seeded();
-        // Settings pick opens the group (sheet owed,
-        // named by the owner effect).
+        // Settings pick opens the group with its
+        // settings sheet seeded from the held group.
         ui.open_group_menu("group-release".into(), 6.0, 100.0);
         ui.pick_group_menu_item("group-release", GroupMenuItem::Settings);
         assert!(ui.group_menu.is_none());
@@ -7166,6 +7982,11 @@ mod tests {
             })
         );
         assert_eq!(ui.open_group.as_deref(), Some("group-release"));
+        let form = ui.group_settings.as_ref().unwrap();
+        assert_eq!(form.name.text, "Release crew");
+        assert_eq!(form.members.len(), 3);
+        assert_eq!(form.organizer.as_deref(), Some("riri"));
+        assert!(form.keep_talking);
         ui.outbox.clear();
         // Delete pick asks; confirm queues once.
         ui.pick_group_menu_item("group-release", GroupMenuItem::Delete);
@@ -7197,6 +8018,94 @@ mod tests {
         assert!(ui.groups.is_empty());
         assert_eq!(ui.open_group, None);
         assert_eq!(ui.selected_group, None);
+        // The sheet closes with its group.
+        assert!(ui.group_settings.is_none());
+    }
+
+    #[test]
+    fn group_settings_save_sends_whole_form_and_settles() {
+        let mut ui = PalsUi::seeded();
+        assert!(ui.open_group_settings("group-release"));
+        assert!(!ui.open_group_settings("nope"));
+        // Problems / over-long prompt send nothing.
+        {
+            let form = ui.group_settings.as_mut().unwrap();
+            form.name = TextEdit::new("  ");
+        }
+        ui.submit_group_settings();
+        assert!(ui.outbox.is_empty());
+        {
+            let form = ui.group_settings.as_mut().unwrap();
+            form.name = TextEdit::new(" Release crew 2 ");
+            form.prompt = TextEdit::new("x".repeat(PAL_GROUP_PROMPT_MAX_CHARS + 1));
+            assert!(form.prompt_over());
+        }
+        ui.submit_group_settings();
+        assert!(ui.outbox.is_empty());
+        // Edit every field; removing the organizer
+        // member drops the organizer on save (v1).
+        {
+            let form = ui.group_settings.as_mut().unwrap();
+            form.prompt = TextEdit::new("Answer in English.");
+            form.toggle_member("riri");
+            form.toggle_member("scout");
+            form.set_active("rhea", On::No);
+            form.reply_mode = PalGroupReplyMode::Mentioned;
+            form.speaking_mode = PalGroupSpeakingMode::Sequential;
+            form.auto_continue_plan = true;
+        }
+        ui.submit_group_settings();
+        ui.submit_group_settings();
+        assert_eq!(ui.outbox.len(), 1);
+        assert_eq!(ui.outbox[0].method(), "pals.groups.update");
+        assert_eq!(
+            ui.outbox[0].params(),
+            serde_json::json!({
+                "group_id": "group-release",
+                "name": "Release crew 2",
+                "reply_mode": "mentioned",
+                "speaking_mode": "sequential",
+                "group_prompt": "Answer in English.",
+                "members": [
+                    { "pal_id": "rhea", "status": "inactive", "settings": {} },
+                    { "pal_id": "milo", "status": "active", "settings": {} },
+                    { "pal_id": "scout", "status": "active", "settings": {} }
+                ],
+                "organizer_pal_id": null,
+                "keep_talking": true,
+                "auto_continue_plan": true
+            })
+        );
+        // A refusal keeps the sheet with its error.
+        let action = ui.outbox[0].clone();
+        assert_eq!(ui.apply(&action, Err("name taken".into())), None);
+        let form = ui.group_settings.as_ref().unwrap();
+        assert!(!form.busy && !form.saved);
+        assert_eq!(form.error.as_deref(), Some("name taken"));
+        // Success folds the group and shows Saved; the
+        // sheet stays up, an edit clears the line.
+        ui.outbox.clear();
+        ui.submit_group_settings();
+        let action = ui.outbox[0].clone();
+        let mut answer = group_answer("group-release");
+        answer["name"] = serde_json::json!("Release crew 2");
+        answer["group_prompt"] = serde_json::json!("Answer in English.");
+        assert_eq!(ui.apply(&action, Ok(answer)), None);
+        assert_eq!(ui.groups[0].name, "Release crew 2");
+        let form = ui.group_settings.as_mut().unwrap();
+        assert!(form.saved && !form.busy && form.error.is_none());
+        form.set_active("milo", On::No);
+        assert!(!form.saved);
+        // Organizer cycle: none -> members -> none; a
+        // non-member organizer reads as none (v1).
+        form.organizer = Some("ghost".into());
+        let listed = vec!["rhea".to_owned(), "milo".to_owned()];
+        form.cycle_organizer(&listed);
+        assert_eq!(form.organizer.as_deref(), Some("rhea"));
+        form.cycle_organizer(&listed);
+        assert_eq!(form.organizer.as_deref(), Some("milo"));
+        form.cycle_organizer(&listed);
+        assert_eq!(form.organizer, None);
     }
 
     #[test]

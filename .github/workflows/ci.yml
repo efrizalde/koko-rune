@@ -104,6 +104,8 @@ jobs:
           cargo run -- --snap pals-group-chat.png --scene pals-group-chat --scale 1
           cargo run -- --snap pals-group-chat-dark.png --scene pals-group-chat-dark --scale 1
           cargo run -- --snap pals-group-empty.png --scene pals-group-empty --scale 1
+          cargo run -- --snap pals-group-settings.png --scene pals-group-settings --scale 1
+          cargo run -- --snap pals-group-settings-dark.png --scene pals-group-settings-dark --scale 1
           cargo run -- --snap pal-desk.png --scene pal-desk --scale 1
           cargo run -- --snap pal-desk-dark.png --scene pal-desk-dark --scale 1
           cargo run -- --snap pal-receipts.png --scene pal-receipts --scale 1
