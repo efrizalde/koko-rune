@@ -3352,7 +3352,14 @@ fn dock_toggle(t: Tokens) -> El {
         .fill(hue(if t.dark { 0x0046_4B3B } else { 0x00C6_D1D5 }))
         .hover(t.wash(0.08))
         .on_press(|s: &mut State| s.dock.toggle())
-        .child(icon(&PANEL_R, 16.0).color(hue(if t.dark { 0x00E7_FF9E } else { 0x0000_5FBC })))
+        // Glyph alpha 0.85: full-strength cores painted
+        // 222/245/152 dark and 11/102/189 light vs ref
+        // 193/220/135 and 40/118/194 (6b5042c dock refs,
+        // x1239-1252 y16-29, 128 failing px per frame).
+        .child(
+            icon(&PANEL_R, 16.0)
+                .color(hue(if t.dark { 0x00E7_FF9E } else { 0x0000_5FBC }).alpha(0.85)),
+        )
 }
 
 fn titlebar(s: &State, t: Tokens) -> El {

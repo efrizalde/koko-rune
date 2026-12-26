@@ -6835,7 +6835,11 @@ fn tree_row(
         .pr(8.0)
         .radius(6.0)
         .fill(if selected {
-            t.wash(0.035)
+            // Selected fill: ref row #1b1b1a dark (wash
+            // 0.027 over #151515) / #e9e8e2 light (0.035)
+            // in the 6b5042c files refs; 0.035 both
+            // painted #1d1d1d dark.
+            t.wash(if t.dark { 0.027 } else { 0.035 })
         } else {
             Color::TRANSPARENT
         })
@@ -6857,7 +6861,10 @@ fn tree_row(
                 12.0,
                 400.0,
                 if selected {
-                    t.text
+                    // Selected ink core ~198 dark / ~76
+                    // light in the 6b5042c files refs;
+                    // full text painted ~226 / ~49.
+                    t.dim(0.87)
                 } else {
                     // Tree ink core ~186 dark / ~93
                     // light in the 04b022b refs: dim
@@ -7082,9 +7089,9 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
     // entity #7f4cdb, comment #6a737c) — hinted solid
     // stems vs v1 LCD spread, measured +0.08 editor
     // light vs the 8b581ff refs (r19); a further step
-    // measured worse. Dark keeps the newer GitHub hues
-    // (#ff7b72/#f0883e/#58a6ff/#bc8cff/#8b949e):
-    // dark-dimmed and lightened variants both worse.
+    // measured worse. Dark: Primer dark slots below
+    // (r38 vs 6b5042c; the earlier dark-dimmed mix
+    // measured under the ref cores).
     let (keyword, orange, blue, func, comment, string) = if let Some(syn) = t.syntax {
         // Non-default color theme: v1 curated/derived slots
         // (theme/syntax.ts), contrast-floored on the surface.
@@ -7104,11 +7111,16 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
             floor(syn.string),
         )
     } else if t.dark {
+        // Primer dark slots (entity #d2a8ff, variable
+        // #ffa657, constant #79c0ff): the dark-dimmed
+        // mixes (#bc8cff/#f0883e/#58a6ff) painted every
+        // saturated family ~7-13% under the 6b5042c
+        // editor-dark ref cores.
         (
             hue(0x00FF_7B72),
-            hue(0x00F0_883E),
-            hue(0x0058_A6FF),
-            hue(0x00BC_8CFF),
+            hue(0x00FF_A657),
+            hue(0x0079_C0FF),
+            hue(0x00D2_A8FF),
             hue(0x008B_949E),
             hue(0x00A5_D6FF),
         )
