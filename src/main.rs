@@ -483,7 +483,12 @@ glyphs! {
     CHART = r##"<path d="M3.5 20.5h17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><rect x="6" y="13" width="3.4" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="10.8" y="8" width="3.4" height="12" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="15.6" y="10.5" width="3.4" height="9.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
     PLUS = r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#;
     GEAR = r##"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/>"##;
-    PANEL = r#"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 4v16" stroke="currentColor" stroke-width="1.8"/>"#;
+    // Lucide panel-left/right are square (rect 3,3,18,18,
+    // divider at 9/15): the 6b5042c refs paint the
+    // titlebar panel glyphs 14x14 (toggle x1240-1253
+    // y16-29, divider x1248), where the old 18x16 rect
+    // painted 13x12 with half-pixel strokes.
+    PANEL = r#"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 3v18" stroke="currentColor" stroke-width="1.8"/>"#;
     CHEV_D = r#"<path d="m5.5 9.5 6.5 6.5 6.5-6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#;
     SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
     TARGET = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/>"#;
@@ -518,8 +523,8 @@ glyphs! {
     SHIELD = r#"<path d="M12 3l7 2.5V11c0 4.6-3 8.1-7 10-4-1.9-7-5.4-7-10V5.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="m9 11.5 2.2 2.2L15.5 9.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_L = r#"<path d="M19.5 12h-15M10 5.5 4.5 12l5.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     ARROW_R = r#"<path d="M4 12h15.5M14 5.5l6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    PANEL_R = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4v16" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
-    WINDOW = r##"<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.5 4v16" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
+    PANEL_R = r##"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 3v18" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
+    WINDOW = r##"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 3v18" fill="none" stroke="currentColor" stroke-width="1.8"/>"##;
     MARK = r#"<path d="M12 2.5v19M2.5 12h19M4.8 7.2l14.4 9.6M19.2 7.2 4.8 16.8M7.2 4.8l9.6 14.4M16.8 4.8 7.2 19.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     STAR_O = r#"<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     BOLT = r#"<path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
