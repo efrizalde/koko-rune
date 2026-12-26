@@ -14472,6 +14472,9 @@ fn seed_draft(s: &mut State, mode: Mode) {
 /// Seeded picker scene: draft state, popover open on Codex
 /// (b482d8f model-picker refs).
 fn seed_picker(s: &mut State, mode: Mode) {
+    // 6b5042c model-picker refs carry the empty Pals
+    // section above Projects, like find/palette.
+    seed_pals_empty(s);
     seed_draft(s, mode);
     // 04b022b model-picker refs carry the composer-draft
     // sidebar order (Streaming second), like the draft
@@ -14496,8 +14499,9 @@ fn seed_dock(s: &mut State, mode: Mode, scene: &'static str) {
 /// bottom-anchored tail, previous card rows 1..4).
 /// v1 6b5042c sidebar always carries the Pals section
 /// ("No Pals yet" in the refs); sidebar-bearing scenes
-/// (projects, find, terminal, transcript, composer) seed
-/// it so their rows sit on the ref geometry.
+/// (projects, find, terminal, transcript, composer,
+/// palette, picker) seed it so their rows sit on the
+/// ref geometry.
 fn seed_pals_empty(s: &mut State) {
     s.pals_ui.supported = Some(true);
     s.pals_ui.groups_supported = Some(true);
@@ -14638,7 +14642,10 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
             // Palette ref background: Transcript parity
             // fixture selected, bottom-anchored tail with
             // the edited-files card (Palette slice framing;
-            // the dock itself stays shut).
+            // the dock itself stays shut). The 6b5042c ref
+            // sidebar carries the empty Pals section above
+            // Projects (same fixture gap find had in r39).
+            seed_pals_empty(s);
             seed_transcript(s, mode, transcript::Slice::Tail);
             s.rest.seed_scene();
             s.slice = transcript::Slice::Palette;
@@ -17308,11 +17315,11 @@ mod tests {
     }
 
     #[test]
-    fn seeded_transcript_composer_scenes_carry_empty_pals_section() {
-        // 6b5042c rich-bottom + draft/model-picker refs show
-        // "Pals / No Pals yet" above Projects; the transcript
-        // and composer seeded scenes omitted it, shifting
-        // every sidebar row a section-height above the ref.
+    fn seeded_scenes_carry_empty_pals_section() {
+        // 6b5042c rich-bottom, draft/model-picker and
+        // palette refs show "Pals / No Pals yet" above
+        // Projects; without it every sidebar row sits a
+        // section-height above the ref.
         let env = Env {
             system_dark: false,
             scale: 1.0,
@@ -17324,6 +17331,7 @@ mod tests {
             |s: &mut State| seed_draft(s, Mode::Dark),
             |s: &mut State| seed_picker(s, Mode::Light),
             |s: &mut State| seed_composer(s, Mode::Light),
+            |s: &mut State| seed_rest(s, Mode::Light, 0),
         ] {
             let mut state = State::default();
             seed(&mut state);
