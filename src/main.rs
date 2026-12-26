@@ -999,8 +999,9 @@ fn current_quotes(s: &State) -> Vec<&quote::TerminalQuote> {
 /// every attachment uploaded, and a non-empty draft, a
 /// ready attachment, or a staged quote chip.
 fn can_send(s: &State) -> bool {
+    // A Pal with no chosen model runs on the computer
+    // default (9f61367): no model gate on send.
     s.secret_queue.is_empty()
-        && current_pal(s).is_none_or(|pal| pal.model_ready)
         && !s.send_busy
         && !s.target_busy
         && s.attachments
@@ -1620,19 +1621,6 @@ fn send(s: &mut State) {
         s.features.queued_editing = None;
         s.draft = TextEdit::default();
         s.send_error = None;
-        return;
-    }
-    if let Some(pal) = current_pal(s)
-        && !pal.model_ready
-    {
-        s.send_error = Some(format!(
-            "Select a model above to wake {} up\u{2026}",
-            if pal.name.is_empty() {
-                "your Pal"
-            } else {
-                &pal.name
-            }
-        ));
         return;
     }
     if !can_send(s) {
@@ -4065,6 +4053,8 @@ impl State {
                 self.settings.acp_supported = Some(features.iter().any(|f| f == "acp.agents.v1"));
                 self.features.queue_pause_supported =
                     features.iter().any(|f| f == "queue.pause.v1");
+                self.features.pal_queue_join_supported =
+                    features.iter().any(|f| f == "pals.queue.join.v1");
                 self.settings.environment_id = environment_id;
                 self.settings.access_writes = scopes.iter().any(|scope| scope == "access_write");
                 sync_terminal_votes(self);
@@ -7094,6 +7084,47 @@ fn queued_tray(s: &State, t: Tokens) -> El {
         .is_some_and(|th| th.status == Status::Running);
     let steerable =
         running && current_pal(s).is_none() && features::can_steer(agent_kind(s, s.agent));
+    // Pal always-send: rows join the running turn on
+    // their own; a line only when one has to wait (v1
+    // ComposerTray `note`, gated on pals.queue.join.v1).
+    let pal_note = current_pal(s)
+        .filter(|_| s.features.pal_queue_join_supported)
+        .and_then(|pal| {
+            let status = if s.pals_ui.waiting_threads.contains(&thread_id) {
+                "awaiting-approval"
+            } else if s.pals_ui.running_threads.contains(&thread_id)
+                || s.transcript
+                    .last()
+                    .is_some_and(|turn| turn.running && !turn.end)
+            {
+                "running"
+            } else {
+                "idle"
+            };
+            let kind = s
+                .pals_ui
+                .details
+                .iter()
+                .find(|detail| detail.id == pal.id)
+                .and_then(|detail| {
+                    detail
+                        .profile
+                        .capabilities
+                        .model
+                        .provider
+                        .as_ref()
+                        .map(|provider| provider.kind.clone())
+                })
+                .filter(|kind| !kind.is_empty())
+                .unwrap_or_else(|| agent_kind(s, s.agent).to_owned());
+            let version = s
+                .catalog
+                .iter()
+                .find(|row| row.kind == kind)
+                .and_then(|row| row.version.clone());
+            features::pal_queue_note(&pal.name, status, &kind, version.as_deref())
+        });
+    let pal_joins = current_pal(s).is_some() && s.features.pal_queue_join_supported;
     let mut card = col()
         .key("composer-tray")
         .w_full()
@@ -7176,7 +7207,9 @@ fn queued_tray(s: &State, t: Tokens) -> El {
                         .child(label("Resume", 13.0, 500.0, t.text)),
                 ),
         );
-    } else if f.queued.len() > 1 {
+    } else if f.queued.len() > 1 && !pal_joins {
+        // A joining Pal's rows carry their own reason:
+        // no "Queued" heading (v1 unlabelled section).
         body = body.child(
             label("Queued", 12.0, 600.0, t.dim(0.45))
                 .key("composer-tray-label-queued")
@@ -7194,6 +7227,7 @@ fn queued_tray(s: &State, t: Tokens) -> El {
             at,
             count,
             if steerable { Steer::Yes } else { Steer::No },
+            pal_note.as_deref(),
         ));
     }
     card.child(body)
@@ -7214,6 +7248,7 @@ fn queued_row(
     at: usize,
     count: usize,
     steerable: Steer,
+    pal_note: Option<&str>,
 ) -> El {
     let steerable = steerable == Steer::Yes;
     let f = &s.features;
@@ -7482,6 +7517,9 @@ fn queued_row(
                 .shrink()
                 .truncate(),
         );
+    } else if let Some(note) = pal_note {
+        // Why this Pal message waits instead of joining.
+        row_ = row_.child(label(note, 13.0, 400.0, t.dim(0.55)).shrink().truncate());
     } else if image_count > 0 {
         row_ = row_.child(label(&format!("+{image_count}"), 12.0, 400.0, t.dim(0.45)));
     }
@@ -7519,10 +7557,14 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     // Pal chat is chat-only (v1 `chatOnly`): attach +
     // text + send, no coding footer, queue never steer.
     let pal = current_pal(s);
-    let pal_needs_model = pal.is_some_and(|pal| !pal.model_ready);
-    let placeholder = if pal_needs_model {
+    // Always-send (9f61367): with queue-join the Pal
+    // composer always reads Message <Pal>, even while a
+    // turn runs or an approval waits; the queued row
+    // names any wait. Older daemon: follow-up wording.
+    let pal_joins = pal.is_some() && s.features.pal_queue_join_supported;
+    let placeholder = if pal_joins {
         format!(
-            "Select a model above to wake {} up\u{2026}",
+            "Message {}\u{2026}",
             pal.map_or("your Pal", |pal| {
                 if pal.name.is_empty() {
                     "your Pal"
@@ -7617,7 +7659,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         } else {
             [14.0, 14.0, 0.0, 14.0]
         })
-        .opacity(if pal_needs_model { 0.5 } else { 1.0 })
+        .opacity(1.0)
         .fill(t.composer)
         .border(1.0, t.wash(0.08))
         .shadow(1.0, 6.0, Color::BLACK.alpha(0.03));
@@ -17705,16 +17747,11 @@ mod tests {
             composer_delivery(&mut s, "seed-thread"),
             daemon::Delivery::Queue
         );
-        // No explicit model: send gated + named.
+        // No explicit model: runs on the computer
+        // default, send stays open (9f61367 always-send).
         s.pals_ui.pals[0].model_ready = false;
         s.draft = TextEdit::new("hello");
-        assert!(!can_send(&s));
-        send(&mut s);
-        assert!(
-            s.send_error
-                .as_deref()
-                .is_some_and(|e| e.contains("Select a model above to wake Riri"))
-        );
+        assert!(can_send(&s));
         // Draft stashes on the Pal when leaving.
         s.pals_ui.pals[0].model_ready = true;
         s.select_thread(0);

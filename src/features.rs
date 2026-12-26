@@ -3573,8 +3573,58 @@ pub struct QueueHold {
 pub fn can_steer(kind: &str) -> bool {
     matches!(
         kind,
-        "claude-code" | "codex" | "cursor" | "pi" | "omp" | "antigravity"
+        "claude-code" | "codex" | "cursor" | "pi" | "omp" | "antigravity" | "grok-build"
     )
+}
+
+/// Why a message queued in a Pal chat is waiting, or
+/// `None` when nothing needs saying: it is about to join
+/// the running turn (`pals.queue.join.v1`), or no turn is
+/// running (v1 `palQueueNote`, steering.ts at 9f61367).
+/// Cursor/Grok confirm a steer later, so the daemon
+/// leaves their Pal messages queued; Antigravity takes
+/// mid-turn input from 1.5.
+pub fn pal_queue_note(
+    name: &str,
+    status: &str,
+    provider_kind: &str,
+    version: Option<&str>,
+) -> Option<String> {
+    let who = if name.is_empty() { "your Pal" } else { name };
+    if status == "awaiting-approval" {
+        return Some(format!("Answer above and {who} reads this"));
+    }
+    if status != "running" {
+        return None;
+    }
+    let too_old = provider_kind == "antigravity"
+        && version.is_some_and(|version| !version_at_least(version, "1.5.0"));
+    let joins =
+        can_steer(provider_kind) && !matches!(provider_kind, "cursor" | "grok-build") && !too_old;
+    (!joins).then(|| format!("{who} reads this next"))
+}
+
+/// Dotted-numeric version at or past `floor` (v1
+/// `versionAtLeast`); unparseable parts read as 0.
+fn version_at_least(version: &str, floor: &str) -> bool {
+    let part = |text: &str, at: usize| {
+        text.split('.')
+            .nth(at)
+            .and_then(|piece| {
+                piece
+                    .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+    };
+    (0..3).all(|at| {
+        (0..at).any(|before| part(version, before) > part(floor, before))
+            || part(version, at) >= part(floor, at)
+    })
 }
 
 /// "3 queued" / "3 queued \u{b7} 1 paused" / "3 queued
@@ -4828,6 +4878,9 @@ pub struct Features {
     pub queued_editing: Option<String>,
     /// Daemon carries `queue.pause.v1`.
     pub queue_pause_supported: bool,
+    /// Daemon carries `pals.queue.join.v1`: a Pal chat's
+    /// queued message joins the running turn itself.
+    pub pal_queue_join_supported: bool,
     /// Pull-follow poller (records + schedule).
     pub follow: crate::pull_follow::Follow,
     /// Open account sheet, when one is up.
@@ -4922,6 +4975,7 @@ impl Default for Features {
             queue_focus: None,
             queued_editing: None,
             queue_pause_supported: false,
+            pal_queue_join_supported: false,
             follow: crate::pull_follow::Follow::default(),
             account_sheet: None,
             account_name: TextEdit::default(),
@@ -7931,7 +7985,36 @@ mod tests {
         );
         assert!(can_steer("claude-code"));
         assert!(!can_steer("opencode"));
-        assert!(!can_steer("grok-build"));
+        assert!(can_steer("grok-build"));
+        // Pal always-send wait reasons (v1 palQueueNote):
+        // joining providers say nothing, the rest name
+        // when the Pal reads it.
+        assert_eq!(pal_queue_note("Riri", "running", "claude-code", None), None);
+        assert_eq!(
+            pal_queue_note("Riri", "running", "cursor", None).as_deref(),
+            Some("Riri reads this next")
+        );
+        assert_eq!(
+            pal_queue_note("", "running", "grok-build", None).as_deref(),
+            Some("your Pal reads this next")
+        );
+        assert_eq!(
+            pal_queue_note("Riri", "running", "opencode", None).as_deref(),
+            Some("Riri reads this next")
+        );
+        assert_eq!(
+            pal_queue_note("Riri", "awaiting-approval", "claude-code", None).as_deref(),
+            Some("Answer above and Riri reads this")
+        );
+        assert_eq!(pal_queue_note("Riri", "idle", "cursor", None), None);
+        assert_eq!(
+            pal_queue_note("Riri", "running", "antigravity", Some("1.4.2")).as_deref(),
+            Some("Riri reads this next")
+        );
+        assert_eq!(
+            pal_queue_note("Riri", "running", "antigravity", Some("1.5.0")),
+            None
+        );
         // Wire shapes (v1 store.ts).
         let (method, params) = Call::QueueMove {
             thread_id: "t1".into(),

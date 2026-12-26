@@ -238,9 +238,8 @@ pub struct Pal {
     /// An attention is raised at all (error mark).
     pub has_attention: bool,
     /// Explicit provider + model chosen (v1
-    /// `hasExplicitPalModel`); without one the chat
-    /// composer is read-only and the hero guides the
-    /// pick instead of falling back to a default agent.
+    /// `hasExplicitPalModel`); without one the Pal runs
+    /// on the computer default (9f61367) — no send gate.
     pub model_ready: bool,
     /// Model label for the welcome chip (`model ·
     /// effort`, v1 `palModelLabel` minus catalog name).
@@ -6511,8 +6510,9 @@ pub fn floating_header(pal: &Pal, mark: Mark, status: Option<String>, t: Tokens)
 }
 
 /// Empty Pal chat hero (v1 `PalEmptyHero`): 76 avatar,
-/// Meet/name, intro, model guide while no explicit
-/// model, welcome + starters right after one is picked.
+/// name, intro, welcome + starters right after a model
+/// is picked. No model guide: a no-model Pal runs on
+/// the computer default and the composer stays open.
 pub fn empty_hero(ui: &PalsUi, pal: &Pal, mark: Mark, status: Option<String>, t: Tokens) -> El {
     let name = pal.display_name().to_owned();
     let intro = pal.description.trim().to_owned();
@@ -6521,18 +6521,12 @@ pub fn empty_hero(ui: &PalsUi, pal: &Pal, mark: Mark, status: Option<String>, t:
         .as_ref()
         .filter(|(id, _)| id == &pal.id && pal.model_ready)
         .map(|(_, label)| label.clone());
-    let ring = if !pal.model_ready {
-        Mark::Waiting
-    } else if welcome.is_some() {
+    let ring = if welcome.is_some() {
         Mark::Working
     } else {
         mark
     };
-    let heading = if pal.model_ready {
-        name.clone()
-    } else {
-        format!("Meet {name}")
-    };
+    let heading = name.clone();
     let mut hero = col()
         .key("pal-empty-hero")
         .grow(1.0)
@@ -6555,7 +6549,7 @@ pub fn empty_hero(ui: &PalsUi, pal: &Pal, mark: Mark, status: Option<String>, t:
                 .gap(6.0)
                 .child(label(&heading, 22.0, 600.0, t.text))
                 .child(match &status {
-                    Some(status) if pal.model_ready => {
+                    Some(status) => {
                         label(status, 12.0, 400.0, t.dim(0.72)).key("pal-activity-status")
                     }
                     _ => el().size(0.0, 0.0),
@@ -6569,103 +6563,7 @@ pub fn empty_hero(ui: &PalsUi, pal: &Pal, mark: Mark, status: Option<String>, t:
                         .child(label(&intro, 13.5, 400.0, t.dim(0.72)).wrap())
                 }),
         );
-    if !pal.model_ready {
-        let id = pal.id.clone();
-        let settings_id = pal.id.clone();
-        hero = hero.child(
-            col()
-                .key("pal-first-model-guide")
-                .w(456.0)
-                .gap(12.0)
-                .mt(4.0)
-                .padding(18.0)
-                .radius(16.0)
-                .fill(t.composer)
-                .border(1.0, t.wash(0.08))
-                .child(
-                    col()
-                        .gap(3.0)
-                        .child(label(
-                            &format!("Choose a model to wake {name} up"),
-                            14.0,
-                            600.0,
-                            t.text,
-                        ))
-                        .child(
-                            label(
-                                &format!(
-                                    "Pick which agent and model {name} should run on. You can switch anytime in Settings."
-                                ),
-                                12.5,
-                                400.0,
-                                t.dim(0.72),
-                            )
-                            .wrap(),
-                        ),
-                )
-                .child(
-                    row()
-                        .key("pal-welcome-model-picker")
-                        .role("button")
-                        .label(format!("Choose {name}'s model"))
-                        .h(36.0)
-                        .items_center()
-                        .px(12.0)
-                        .radius(10.0)
-                        .border(1.0, t.wash(0.10))
-                        .hover(t.wash(0.037))
-                        .on_press(move |s: &mut State| {
-                            s.pals_ui.intent = Some(Intent::OpenSettings(id.clone()));
-                        })
-                        .child(
-                            label(
-                                &format!("Choose {name}'s model"),
-                                13.0,
-                                500.0,
-                                t.text,
-                            )
-                            .grow(1.0),
-                        )
-                        .child(label(
-                            "Select an agent and model to start chatting",
-                            11.5,
-                            400.0,
-                            t.dim(0.55),
-                        )),
-                )
-                .child(
-                    row()
-                        .items_center()
-                        .child(
-                            label(
-                                "Pals always run on a model you choose.",
-                                11.5,
-                                400.0,
-                                t.dim(0.55),
-                            )
-                            .grow(1.0),
-                        )
-                        .child(
-                            row()
-                                .key("pal-welcome-settings")
-                                .role("button")
-                                .label("Settings")
-                                .h(26.0)
-                                .items_center()
-                                .gap(5.0)
-                                .px(8.0)
-                                .radius(7.0)
-                                .hover(t.wash(0.037))
-                                .on_press(move |s: &mut State| {
-                                    s.pals_ui.intent =
-                                        Some(Intent::OpenSettings(settings_id.clone()));
-                                })
-                                .child(icon(&GEAR, 13.0).color(t.dim(0.72)))
-                                .child(label("Settings", 12.5, 500.0, t.text)),
-                        ),
-                ),
-        );
-    } else if let Some(model_label) = welcome {
+    if let Some(model_label) = welcome {
         let id = pal.id.clone();
         let mut starters = row().gap(8.0).justify_center();
         for prompt in pal.starter_prompts() {
@@ -7745,7 +7643,7 @@ mod tests {
         };
         ui.take_intent(Link::Online);
         let action = ui.outbox[0].clone();
-        // No explicit model: chat stays read-only.
+        // No explicit model: computer default, no gate.
         let mut answer = pal_answer("riri", "active");
         answer["canonical_thread_id"] = serde_json::json!("thread-9");
         let effect = ui.apply(
