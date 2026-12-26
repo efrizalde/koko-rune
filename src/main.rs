@@ -16497,7 +16497,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn clipboard_paste_inserts_at_selection_and_targets_gate_on_live() {
         let mut s = State::default();
         // Seeded rows never raise the + menu.
