@@ -3449,6 +3449,11 @@ impl Client<'_> {
         };
         self.feature_in_flight = None;
         let result = answered?;
+        if matches!(call, Call::WtMerge { .. }) && result.is_ok() {
+            // v1 refreshLists after a merge: branch state
+            // in the lists paints the new head.
+            self.lists_dirty = true;
+        }
         if matches!(call, Call::GoalSet { .. } | Call::GoalClear { .. }) && result.is_ok() {
             // The goal reaches the agent on the next turn;
             // lists/transcript repaint from the goal event.
@@ -8124,6 +8129,33 @@ mod tests {
                         json!({"rows": [], "total": {"key": "", "turns": 0,
                                 "usage": {}, "cost_usd": 0.0}})
                     }
+                    "threads.worktree.merge_preview" => {
+                        // Default target omitted; picked target sent.
+                        assert!(
+                            params == &json!({"thread_id": "t1"})
+                                || params == &json!({"thread_id": "t1", "target_branch": "dev"}),
+                            "preview params {params}"
+                        );
+                        json!({"source_branch": "koko/t1", "targets": ["main", "dev"],
+                               "target_branch": "main", "commits": [],
+                               "commit_count": 0, "verdict": "fast_forward",
+                               "message": "ok", "source_head": "aaa1111",
+                               "target_head": "bbb2222"})
+                    }
+                    "threads.worktree.merge" => {
+                        assert_eq!(
+                            params,
+                            &json!({"thread_id": "t1", "target_branch": "main",
+                                    "expected_source_head": "aaa1111",
+                                    "expected_target_head": "bbb2222"})
+                        );
+                        json!({"target_branch": "main", "head": "aaa1111",
+                               "already_merged": false,
+                               "inspect": {"path": "/wt", "branch": "koko/t1",
+                                           "exists": true, "clean": true,
+                                           "merged": true, "ignored_files": 0,
+                                           "blockers": [], "eligible": true}})
+                    }
                     "github.pr.detail" => {
                         assert_eq!(params, &json!({"project_id": "p1", "number": 7}));
                         json!({"pull_request": {"title": "T", "url": "u",
@@ -8295,6 +8327,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(detail["pull_request"]["state"], json!("OPEN"));
+        let preview = run(
+            &handle,
+            crate::features::Call::WtMergePreview {
+                machine: None,
+                thread_id: "t1".into(),
+                target_branch: None,
+                request: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(preview["verdict"], json!("fast_forward"));
+        run(
+            &handle,
+            crate::features::Call::WtMergePreview {
+                machine: None,
+                thread_id: "t1".into(),
+                target_branch: Some("dev".into()),
+                request: 2,
+            },
+        )
+        .unwrap();
+        let merged = run(
+            &handle,
+            crate::features::Call::WtMerge {
+                machine: None,
+                thread_id: "t1".into(),
+                target_branch: "main".into(),
+                expected_source_head: "aaa1111".into(),
+                expected_target_head: "bbb2222".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(merged["head"], json!("aaa1111"));
         assert_eq!(migrated["thread_id"], json!("t2"));
         assert!(migrated.get("archive_error").is_none());
         drop(handle);

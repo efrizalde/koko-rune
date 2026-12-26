@@ -90,6 +90,7 @@ mod terminal;
 mod theme;
 mod transcript;
 mod whats_new;
+mod wt_merge;
 
 use rune::{
     App, AppSpec, ClipboardContent, Color, Cx, El, FontSmoothing, Icon, Key, KeyEvent, ScrollSpec,
@@ -5158,7 +5159,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                     .child(icon(&SWAP, 16.0).color(t.dim(if t.dark { 0.78 } else { 0.58 })))
                     .child(label("Hand off", 13.0, 400.0, t.dim(0.72))),
             )
-            .child(chrome_button("tb-more", &DOTS, t, t.chrome()))
+            .child(thread_actions_button("tb-more", s, t))
             .child(
                 chrome_button("tb-dock", &PANEL_R, t, t.panel_chrome())
                     .role("button")
@@ -5271,7 +5272,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 t,
                 t.dim(if t.dark { 0.78 } else { 0.58 }),
             ))
-            .child(chrome_button("tb-term", &DOTS, t, t.chrome()))
+            .child(thread_actions_button("tb-term", s, t))
             .child(chrome_button("tb-split", &PANEL_R, t, t.panel_chrome()))
             .child(dock_toggle(t));
         return row()
@@ -5314,7 +5315,7 @@ fn titlebar(s: &State, t: Tokens) -> El {
                 t,
                 t.dim(if t.dark { 0.78 } else { 0.58 }),
             ))
-            .child(chrome_button("tb-term", &DOTS, t, t.chrome()))
+            .child(thread_actions_button("tb-term", s, t))
             .child(chrome_button("tb-split", &PANEL_R, t, t.panel_chrome()))
             .child(dock_toggle(t));
         return row()
@@ -9680,6 +9681,345 @@ fn migrate_overlay(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Worktree-merge eligibility (v1 TitleBar
+/// `mergeSupported` + worktree + not subagent): the
+/// selected thread runs in a worktree on this computer
+/// and its daemon lists `threads.worktree.merge.v1`.
+/// Remote threads stay hidden until a per-machine
+/// feature read exists (the call already routes by
+/// machine); subagent rows carry no flag here yet.
+fn wt_merge_target(s: &State) -> Option<(String, Option<String>, Option<String>)> {
+    if s.new_chat || !wt_merge::supported(&s.features.local_features) {
+        return None;
+    }
+    let thread = s.thread_at(s.selected)?;
+    let branch = thread.worktree_branch.as_ref()?;
+    if thread.id.is_empty() || thread.machine_id.is_some() {
+        return None;
+    }
+    Some((
+        thread.id.clone(),
+        thread.machine_id.clone(),
+        Some(branch.clone()),
+    ))
+}
+
+/// Header dots button: opens the thread actions menu
+/// only while a merge row can paint (v1 header menu);
+/// otherwise the inert chrome it was before.
+fn thread_actions_button(key: &str, s: &State, t: Tokens) -> El {
+    let button = chrome_button(key, &DOTS, t, t.chrome());
+    if wt_merge_target(s).is_none() {
+        return button;
+    }
+    button
+        .role("button")
+        .label("Thread actions")
+        .on_press(|s: &mut State| {
+            s.features.thread_menu_open = !s.features.thread_menu_open;
+        })
+}
+
+/// Thread header actions menu (v1 TitleBar menu):
+/// "Merge branch…" while eligible; other v1 rows
+/// (cleanup/fork/export/…) are still owed surfaces.
+fn thread_actions_menu(s: &State, t: Tokens) -> Option<El> {
+    if !s.features.thread_menu_open {
+        return None;
+    }
+    let (thread_id, machine, branch) = wt_merge_target(s)?;
+    Some(
+        col()
+            .key("thread-actions-menu")
+            .w(216.0)
+            .padding(4.0)
+            .radius(10.0)
+            .fill(t.popover)
+            .border(1.0, t.wash(0.08))
+            .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+            .child(
+                row()
+                    .key("header-worktree-merge")
+                    .role("button")
+                    .label("Merge branch…")
+                    .h(28.0)
+                    .items_center()
+                    .gap(8.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .hover(t.wash(0.037))
+                    .on_press(move |s: &mut State| {
+                        s.features.open_wt_merge(
+                            thread_id.clone(),
+                            machine.clone(),
+                            branch.clone(),
+                        );
+                    })
+                    .child(icon(&BRANCH, 14.0).color(t.dim(0.62)))
+                    .child(label("Merge branch…", 13.0, 400.0, t.text)),
+            )
+            .absolute(1040.0, 40.0),
+    )
+}
+
+/// Worktree merge dialog (v1 dialogs/MergeBranch,
+/// 512 wide): target picker, capped commit list,
+/// verdict line, confirm gated on the previewed
+/// heads. Refresh refetches; a refused confirm shows
+/// fresh state beside the refusal.
+fn wt_merge_overlay(s: &State, t: Tokens) -> Option<El> {
+    let dialog = s.features.wt_merge.as_ref()?;
+    let mut body = col()
+        .key("worktree-merge-dialog")
+        .w(512.0)
+        .gap(12.0)
+        .padding(16.0)
+        .radius(14.0)
+        .fill(t.content)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+        .child(
+            row()
+                .items_center()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(label("Merge branch", 15.0, 600.0, t.text))
+                        .child(
+                            label(&dialog.description(), 13.0, 400.0, t.dim(0.62))
+                                .font(font(13.0, 400.0).lh(18.0))
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    el().key("worktree-merge-close")
+                        .role("button")
+                        .label("Close")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| s.features.close_wt_merge())
+                        .child(label("×", 16.0, 400.0, t.dim(0.62))),
+                ),
+        );
+    if let Some(error) = &dialog.error {
+        body = body.child(
+            label(error, 13.0, 400.0, t.red)
+                .font(font(13.0, 400.0).lh(18.0))
+                .wrap(),
+        );
+    }
+    if dialog.checking() {
+        body = body.child(label("Checking branches", 14.0, 400.0, t.dim(0.62)));
+    }
+    if let (Some(preview), None) = (&dialog.preview, &dialog.result) {
+        let picker_enabled = !dialog.busy && !preview.targets.is_empty();
+        let mut select = row()
+            .key("worktree-merge-target")
+            .role("button")
+            .label("Target branch")
+            .h(32.0)
+            .grow(1.0)
+            .shrink()
+            .items_center()
+            .gap(8.0)
+            .px(10.0)
+            .radius(8.0)
+            .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+            .border(1.0, t.wash(0.10))
+            .child(
+                label(
+                    preview
+                        .target_branch
+                        .as_deref()
+                        .unwrap_or("No target branch"),
+                    14.0,
+                    400.0,
+                    if preview.target_branch.is_some() && picker_enabled {
+                        t.text
+                    } else {
+                        t.dim(0.45)
+                    },
+                )
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+            )
+            .child(icon(&CHEV_D, 12.0).color(t.dim(0.55)));
+        if picker_enabled {
+            select = select.hover(t.wash(0.05)).on_press(|s: &mut State| {
+                if let Some(dialog) = &mut s.features.wt_merge {
+                    dialog.picker_open = !dialog.picker_open;
+                }
+            });
+        }
+        body = body.child(
+            row()
+                .items_center()
+                .gap(10.0)
+                .child(label("Into", 14.0, 400.0, t.dim(0.62)))
+                .child(select),
+        );
+        if dialog.picker_open && picker_enabled {
+            let mut list = col()
+                .key("worktree-merge-targets")
+                .padding(4.0)
+                .radius(10.0)
+                .fill(t.popover)
+                .border(1.0, t.wash(0.08));
+            for target in &preview.targets {
+                let branch = target.clone();
+                let current = preview.target_branch.as_deref() == Some(target.as_str());
+                list = list.child(
+                    row()
+                        .key(format!("worktree-merge-target-{target}"))
+                        .role("button")
+                        .label(target.clone())
+                        .a11y_selected(current)
+                        .h(28.0)
+                        .items_center()
+                        .gap(8.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .hover(t.wash(0.037))
+                        .on_press(move |s: &mut State| {
+                            s.features.wt_merge_pick(branch.clone());
+                        })
+                        .child(
+                            label(target, 13.0, 400.0, t.text)
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        )
+                        .child(if current {
+                            label("✓", 12.0, 600.0, t.dim(0.62))
+                        } else {
+                            el().size(0.0, 0.0)
+                        }),
+                );
+            }
+            body = body.child(list);
+        }
+        if !preview.commits.is_empty() {
+            let mut commits = col().key("worktree-merge-commits").gap(4.0);
+            for commit in &preview.commits {
+                commits = commits.child(
+                    row()
+                        .gap(10.0)
+                        .child(
+                            label(&commit.short_id(), 13.0, 400.0, t.dim(0.62))
+                                .font(font(13.0, 400.0).mono()),
+                        )
+                        .child(
+                            label(&commit.subject, 14.0, 400.0, t.text)
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        ),
+                );
+            }
+            if preview.more_commits() > 0 {
+                commits = commits.child(label(
+                    &format!("And {} more.", preview.more_commits()),
+                    13.0,
+                    400.0,
+                    t.dim(0.62),
+                ));
+            }
+            body = body.child(
+                commits
+                    .max_h(180.0)
+                    .scroll(ScrollSpec::default())
+                    .shrink()
+                    .min_h(0.0),
+            );
+        }
+        body = body.child(
+            label(
+                &preview.message,
+                14.0,
+                400.0,
+                if preview.verdict.calm() {
+                    t.text
+                } else {
+                    t.red
+                },
+            )
+            .font(font(14.0, 400.0).lh(22.0))
+            .wrap(),
+        );
+    }
+    if let Some(result) = &dialog.result {
+        body = body.child(
+            label(&result.line(), 14.0, 400.0, t.text)
+                .font(font(14.0, 400.0).lh(22.0))
+                .wrap(),
+        );
+    }
+    let mut actions = row().items_center().gap(8.0);
+    if dialog.result.is_some() {
+        actions = actions.child(el().grow(1.0)).child(dialog_button(
+            "worktree-merge-done",
+            "Done",
+            DialogButton::Primary,
+            (!dialog.busy).into(),
+            t,
+            |s: &mut State| s.features.close_wt_merge(),
+        ));
+    } else {
+        let mut refresh = row()
+            .key("worktree-merge-refresh")
+            .role("button")
+            .label("Refresh")
+            .h(30.0)
+            .items_center()
+            .gap(6.0)
+            .px(10.0)
+            .radius(8.0)
+            .child(icon(&REFRESH, 13.0).color(t.dim(0.72)))
+            .child(label("Refresh", 13.0, 500.0, t.text));
+        if !dialog.busy {
+            refresh = refresh
+                .hover(t.wash(0.05))
+                .on_press(|s: &mut State| s.features.wt_merge_refresh());
+        }
+        actions = actions
+            .child(refresh)
+            .child(el().grow(1.0))
+            .child(dialog_button(
+                "worktree-merge-cancel",
+                "Cancel",
+                DialogButton::Secondary,
+                (!dialog.busy).into(),
+                t,
+                |s: &mut State| s.features.close_wt_merge(),
+            ))
+            .child(dialog_button(
+                "worktree-merge-confirm",
+                if dialog.busy { "Merging…" } else { "Merge" },
+                DialogButton::Primary,
+                dialog.can_merge().into(),
+                t,
+                |s: &mut State| s.features.wt_merge_confirm(),
+            ));
+    }
+    body = body.child(actions);
+    Some(
+        col()
+            .key("worktree-merge-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(body)
+            .absolute(0.0, 0.0),
+    )
+}
+
 /// `usage.untracked_providers` out of a settings doc.
 fn untracked_of(doc: &serde_json::Value) -> Vec<String> {
     doc.pointer("/usage/untracked_providers")
@@ -13650,6 +13990,21 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 s.pals_ui.close_transfer();
                 return true;
             }
+            // Thread actions menu / merge dialog: Escape
+            // closes (v1 menu/Dialog), never while merging.
+            if ev.key == Key::Escape && s.features.thread_menu_open {
+                s.features.thread_menu_open = false;
+                return true;
+            }
+            if ev.key == Key::Escape
+                && s.features
+                    .wt_merge
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.dismissible())
+            {
+                s.features.wt_merge = None;
+                return true;
+            }
             rest::key(s, ev, tx)
         })
         .on_window_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
@@ -13728,6 +14083,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = migrate_overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(menu) = thread_actions_menu(s, t) {
+        root = root.child(menu);
+    }
+    if let Some(overlay) = wt_merge_overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(overlay) = usage_dialog_overlay(s, t) {
@@ -16463,6 +16824,31 @@ mod tests {
         assert_eq!(s.projects.len(), 3);
         assert_eq!(s.thread_count(), 10);
         assert_eq!(selected_title(&s), "Fix the flaky checkout test");
+    }
+
+    #[test]
+    fn wt_merge_menu_gated_on_feature_and_worktree() {
+        let mut s = State::default();
+        // Seed thread: no worktree, no feature -> no row.
+        assert!(wt_merge_target(&s).is_none());
+        let idx = s.selected;
+        let thread = s.thread_at_mut(idx).unwrap();
+        thread.id = "t1".to_owned();
+        thread.worktree_branch = Some("koko/t1".to_owned());
+        // Worktree alone is not enough (older kokod).
+        assert!(wt_merge_target(&s).is_none());
+        s.features.local_features = vec![wt_merge::FEATURE.to_owned()];
+        assert_eq!(
+            wt_merge_target(&s),
+            Some(("t1".to_owned(), None, Some("koko/t1".to_owned())))
+        );
+        // Remote thread: hidden until its daemon's
+        // features are read (named owed).
+        s.thread_at_mut(idx).unwrap().machine_id = Some("m2".to_owned());
+        assert!(wt_merge_target(&s).is_none());
+        s.thread_at_mut(idx).unwrap().machine_id = None;
+        s.new_chat = true;
+        assert!(wt_merge_target(&s).is_none());
     }
 
     #[test]

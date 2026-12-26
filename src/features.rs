@@ -4296,6 +4296,35 @@ pub enum Call {
         /// Followed target the read settles.
         target: crate::pull_follow::Target,
     },
+    /// `threads.worktree.merge_preview {thread_id,
+    /// target_branch?}` (v1 MergeBranch; gated on
+    /// `threads.worktree.merge.v1` at the menu row).
+    WtMergePreview {
+        /// Owning machine; `None` = local daemon.
+        machine: Option<String>,
+        /// Thread whose worktree branch previews.
+        thread_id: String,
+        /// Picked target; omitted = daemon default.
+        target_branch: Option<String>,
+        /// Dialog request id; stale settles drop.
+        request: u64,
+    },
+    /// `threads.worktree.merge {thread_id,
+    /// target_branch, expected_source_head,
+    /// expected_target_head}`: confirm carries the
+    /// previewed heads, the daemon refuses on a move.
+    WtMerge {
+        /// Owning machine; `None` = local daemon.
+        machine: Option<String>,
+        /// Thread whose worktree branch merges.
+        thread_id: String,
+        /// Target branch from the preview.
+        target_branch: String,
+        /// Previewed source head.
+        expected_source_head: String,
+        /// Previewed target head.
+        expected_target_head: String,
+    },
 }
 
 impl Call {
@@ -4313,7 +4342,9 @@ impl Call {
             | Self::AccountCreate { machine, .. }
             | Self::AccountRemove { machine, .. }
             | Self::BrokerBind { machine, .. }
-            | Self::LegacySignIn { machine, .. } => machine.as_deref(),
+            | Self::LegacySignIn { machine, .. }
+            | Self::WtMergePreview { machine, .. }
+            | Self::WtMerge { machine, .. } => machine.as_deref(),
             Self::MachineInfo { machine }
             | Self::MachineProviders { machine }
             | Self::MachineUpdate { machine } => Some(machine),
@@ -4571,6 +4602,32 @@ impl Call {
                 }
                 ("github.pr.detail", params)
             }
+            Self::WtMergePreview {
+                thread_id,
+                target_branch,
+                ..
+            } => {
+                let mut params = json!({ "thread_id": thread_id });
+                if let (Some(target), Some(obj)) = (target_branch, params.as_object_mut()) {
+                    obj.insert("target_branch".into(), json!(target));
+                }
+                ("threads.worktree.merge_preview", params)
+            }
+            Self::WtMerge {
+                thread_id,
+                target_branch,
+                expected_source_head,
+                expected_target_head,
+                ..
+            } => (
+                "threads.worktree.merge",
+                json!({
+                    "thread_id": thread_id,
+                    "target_branch": target_branch,
+                    "expected_source_head": expected_source_head,
+                    "expected_target_head": expected_target_head,
+                }),
+            ),
         }
     }
 
@@ -4864,6 +4921,12 @@ pub struct Features {
     /// (`machine:kind:lender_account` -> instance), v1
     /// `unfinished`: the next try reuses or discards.
     pub unfinished_borrows: Vec<(String, String)>,
+    /// Open worktree-merge dialog, when one is up
+    /// (v1 MergeBranch; `crate::wt_merge`).
+    pub wt_merge: Option<crate::wt_merge::Dialog>,
+    /// Thread header actions menu open (the dots
+    /// button; merge row gated in main).
+    pub thread_menu_open: bool,
     /// Queued calls for poll to drain.
     pub outbox: Vec<Call>,
 }
@@ -4937,6 +5000,8 @@ impl Default for Features {
             login_term_focused: false,
             login_term_focus_id: None,
             unfinished_borrows: Vec::new(),
+            wt_merge: None,
+            thread_menu_open: false,
             outbox: Vec::new(),
         }
     }
@@ -4949,6 +5014,76 @@ impl Features {
             .iter()
             .filter(|a| a.thread_id == thread_id)
             .collect()
+    }
+
+    /// Opens the worktree-merge dialog for a thread and
+    /// queues its first preview (v1 MergeBranch mount).
+    pub fn open_wt_merge(
+        &mut self,
+        thread_id: String,
+        machine: Option<String>,
+        source_seed: Option<String>,
+    ) {
+        self.thread_menu_open = false;
+        self.wt_merge = Some(crate::wt_merge::Dialog::new(
+            thread_id,
+            machine,
+            source_seed,
+        ));
+        self.wt_merge_refresh();
+    }
+
+    /// Queues a preview fetch for the open dialog
+    /// (open / target pick / Refresh / refused confirm).
+    pub fn wt_merge_refresh(&mut self) {
+        let Some(dialog) = &mut self.wt_merge else {
+            return;
+        };
+        let request = dialog.begin_preview();
+        self.outbox.push(Call::WtMergePreview {
+            machine: dialog.machine.clone(),
+            thread_id: dialog.thread_id.clone(),
+            target_branch: dialog.target.clone(),
+            request,
+        });
+    }
+
+    /// Picks a target branch and refetches its preview.
+    pub fn wt_merge_pick(&mut self, branch: String) {
+        if let Some(dialog) = &mut self.wt_merge {
+            if dialog.busy {
+                return;
+            }
+            dialog.pick_target(branch);
+        } else {
+            return;
+        }
+        self.wt_merge_refresh();
+    }
+
+    /// Confirms the merge with the previewed heads;
+    /// the dialog gate refuses anything else.
+    pub fn wt_merge_confirm(&mut self) {
+        let Some(dialog) = &mut self.wt_merge else {
+            return;
+        };
+        let Some(confirm) = dialog.confirm() else {
+            return;
+        };
+        self.outbox.push(Call::WtMerge {
+            machine: dialog.machine.clone(),
+            thread_id: dialog.thread_id.clone(),
+            target_branch: confirm.target_branch,
+            expected_source_head: confirm.expected_source_head,
+            expected_target_head: confirm.expected_target_head,
+        });
+    }
+
+    /// Closes the merge dialog; never while merging.
+    pub fn close_wt_merge(&mut self) {
+        if self.wt_merge.as_ref().is_some_and(|d| d.dismissible()) {
+            self.wt_merge = None;
+        }
     }
 
     /// Queues a `/btw` card (cap `MAX_ASIDES` per thread,
@@ -7613,6 +7748,47 @@ impl Features {
                 }
                 None
             }
+            (
+                Call::WtMergePreview {
+                    thread_id, request, ..
+                },
+                result,
+            ) => {
+                if let Some(dialog) = &mut self.wt_merge
+                    && dialog.thread_id == *thread_id
+                {
+                    let parsed = result.and_then(|value| {
+                        crate::wt_merge::parse_preview(&value).ok_or_else(|| {
+                            "The daemon answered the merge preview in a shape this build cannot read."
+                                .to_owned()
+                        })
+                    });
+                    dialog.apply_preview(*request, parsed);
+                }
+                None
+            }
+            (Call::WtMerge { thread_id, .. }, result) => {
+                let refresh = if let Some(dialog) = &mut self.wt_merge
+                    && dialog.thread_id == *thread_id
+                {
+                    let parsed = result.and_then(|value| {
+                        crate::wt_merge::parse_result(&value).ok_or_else(|| {
+                            "The daemon answered the merge in a shape this build cannot read."
+                                .to_owned()
+                        })
+                    });
+                    dialog.apply_merge(parsed)
+                } else {
+                    false
+                };
+                if refresh {
+                    // Refused confirm: fresh preview beside
+                    // the refusal (v1 reload), never a blind
+                    // retry of the same heads.
+                    self.wt_merge_refresh();
+                }
+                None
+            }
             (Call::PullDetail { target }, result) => {
                 let notice = self
                     .follow
@@ -7845,6 +8021,75 @@ mod tests {
             providers.iter().find(|r| r.key == "codex").unwrap().turns,
             8
         );
+    }
+
+    #[test]
+    fn wt_merge_dialog_flow_and_refusal_refresh() {
+        let mut f = Features::default();
+        f.open_wt_merge("t1".into(), None, Some("koko/t1".into()));
+        assert_eq!(f.outbox.len(), 1);
+        let preview_call = f.outbox.remove(0);
+        assert_eq!(
+            preview_call.rpc(),
+            (
+                "threads.worktree.merge_preview",
+                json!({ "thread_id": "t1" })
+            ),
+            "default target omitted"
+        );
+        let preview = json!({
+            "source_branch": "koko/t1", "targets": ["main"],
+            "target_branch": "main",
+            "commits": [{"id": "abcdef1234567", "subject": "fix"}],
+            "commit_count": 1, "verdict": "fast_forward",
+            "message": "main can fast-forward by 1 commit.",
+            "source_head": "abcdef1234567", "target_head": "9999999aaaaaa"
+        });
+        f.apply(&preview_call, Ok(preview), &NotifyPrefs::default());
+        assert!(f.wt_merge.as_ref().unwrap().can_merge());
+        f.wt_merge_confirm();
+        assert_eq!(f.outbox.len(), 1);
+        let merge_call = f.outbox.remove(0);
+        assert_eq!(
+            merge_call.rpc(),
+            (
+                "threads.worktree.merge",
+                json!({
+                    "thread_id": "t1", "target_branch": "main",
+                    "expected_source_head": "abcdef1234567",
+                    "expected_target_head": "9999999aaaaaa"
+                })
+            ),
+            "confirm carries the previewed heads"
+        );
+        // Refusal names the error and queues a fresh preview.
+        f.apply(
+            &merge_call,
+            Err("main moved since the preview".into()),
+            &NotifyPrefs::default(),
+        );
+        let dialog = f.wt_merge.as_ref().unwrap();
+        assert!(!dialog.busy);
+        assert_eq!(
+            dialog.error.as_deref(),
+            Some("main moved since the preview")
+        );
+        assert_eq!(f.outbox.len(), 1, "preview refetch queued");
+        assert_eq!(f.outbox[0].rpc().0, "threads.worktree.merge_preview");
+        // A settle for another thread never folds in.
+        let other = Call::WtMergePreview {
+            machine: None,
+            thread_id: "t2".into(),
+            target_branch: None,
+            request: 99,
+        };
+        f.apply(&other, Err("nope".into()), &NotifyPrefs::default());
+        assert_eq!(
+            f.wt_merge.as_ref().unwrap().error.as_deref(),
+            Some("main moved since the preview")
+        );
+        f.close_wt_merge();
+        assert!(f.wt_merge.is_none());
     }
 
     #[test]
