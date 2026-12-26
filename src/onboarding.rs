@@ -79,6 +79,12 @@ pub(crate) fn go(s: &mut State, to: usize) {
         s.rest.onboard_visited[from] = true;
     }
     s.rest.onboard = Some(to);
+    // Connect entry mints the live pairing QR (v1
+    // ConnectScene effect on mount); seeded/offline
+    // scenes hold no client and keep the placeholder.
+    if to == 4 && s.client.is_some() {
+        s.settings.queue_onboarding_invitation();
+    }
 }
 
 /// One onboarding choice into the daemon settings
@@ -284,6 +290,7 @@ pub(crate) fn reopen(s: &mut State) {
     s.rest.onboard_elapsed = 0.0;
     s.rest.onboard_phase = 0.0;
     s.rest.onboard_tick = 0;
+    s.settings.reset_onboarding_invitation();
     s.settings.open = false;
     s.rest.onboard = Some(0);
 }

@@ -1385,6 +1385,10 @@ pub enum Call {
         /// Token lifetime; `None` = never expires.
         expires_in_secs: Option<u64>,
     },
+    /// `access.pairing.create {role: "operator",
+    /// expires_in_secs: 600}` (v1 onboarding ConnectScene
+    /// live QR; no `allow_elevated`, exactly as v1 sends).
+    OnboardPairCreate,
     /// `access.exposure.set {tailscale, mode?}`.
     ExposureSet {
         /// Reachable over Tailscale.
@@ -1471,6 +1475,10 @@ impl Call {
                 }
                 ("access.pairing.create", params)
             }
+            Self::OnboardPairCreate => (
+                "access.pairing.create",
+                json!({ "role": "operator", "expires_in_secs": 600 }),
+            ),
             Self::ExposureSet { tailscale, mode } => {
                 let mut params = json!({ "tailscale": tailscale });
                 if let Some(mode) = mode {
@@ -2655,6 +2663,16 @@ pub struct Settings {
     /// Pair dialog address field (kept beside the dialog
     /// so text_input can borrow it directly).
     pub pair_address: TextEdit,
+    /// Onboarding Connect live pairing link (v1
+    /// ConnectScene `inviteText`); `None` until an
+    /// invitation settles at a non-loopback address.
+    pub onboard_invite: Option<String>,
+    /// Onboarding invitation in flight (v1 `qrBusy`:
+    /// spinner in the QR tile).
+    pub onboard_invite_busy: bool,
+    /// Onboarding invitation already attempted this flow
+    /// (v1 effect runs once per mount).
+    pub onboard_invite_tried: bool,
     // Tools (MCP gateway)
     pub tools: Option<McpView>,
     pub tools_error: Option<String>,
@@ -2827,6 +2845,9 @@ impl Default for Settings {
             access_writes: false,
             pair: None,
             pair_address: TextEdit::default(),
+            onboard_invite: None,
+            onboard_invite_busy: false,
+            onboard_invite_tried: false,
             tools: None,
             tools_error: None,
             tools_found: None,
@@ -3794,6 +3815,30 @@ impl Settings {
         });
     }
 
+    /// Onboarding Connect entry (v1 ConnectScene effect):
+    /// once per flow, read exposure and create the
+    /// operator invitation in parallel; the queue drains
+    /// in order, so the settle sees the exposure. Returns
+    /// whether calls were queued (already tried = false).
+    pub fn queue_onboarding_invitation(&mut self) -> bool {
+        if self.onboard_invite_tried {
+            return false;
+        }
+        self.onboard_invite_tried = true;
+        self.onboard_invite_busy = true;
+        self.queue_call(Call::Exposure);
+        self.queue_call(Call::OnboardPairCreate);
+        true
+    }
+
+    /// Flow restart (v1 remount): the next Connect entry
+    /// mints a fresh invitation.
+    pub fn reset_onboarding_invitation(&mut self) {
+        self.onboard_invite = None;
+        self.onboard_invite_busy = false;
+        self.onboard_invite_tried = false;
+    }
+
     /// Opens the Tools sheet for an entry, a found server
     /// (prefilled, saved switched off), or a new server.
     pub fn open_tool_sheet(&mut self, entry: Option<&McpEntry>, found: Option<&McpFound>) {
@@ -4208,6 +4253,40 @@ impl Settings {
                     pair.busy = false;
                     pair.error = Some(format!("Couldn't create the invitation. {reason}"));
                 }
+            }
+            (Call::OnboardPairCreate, Ok(value)) => {
+                self.onboard_invite_busy = false;
+                let endpoints: Vec<String> = value
+                    .get("endpoints")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let address = suggested_address(&endpoints, self.exposure.as_ref());
+                // v1: no address, a loopback address, or no
+                // environment id paints the placeholder, no QR.
+                self.onboard_invite = if address.is_empty() || is_loopback_address(&address) {
+                    None
+                } else {
+                    pairing_link(
+                        &address,
+                        value
+                            .get("code")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default(),
+                        &self.environment_id,
+                    )
+                };
+            }
+            // v1 swallows the failure (`.catch(() => null)`):
+            // placeholder stays, Pairing options is the route.
+            (Call::OnboardPairCreate, Err(_)) => {
+                self.onboard_invite_busy = false;
+                self.onboard_invite = None;
             }
             (Call::ExposureSet { .. }, Ok(value)) => {
                 self.exposure_tailscale =
@@ -11822,7 +11901,7 @@ fn pairing_link(address: &str, code: &str, environment_id: &str) -> Option<Strin
 
 /// QR tile (v1 QrTile): white rounded square, modules
 /// run-merged per row, 4-module quiet zone.
-fn qr_tile(link: &str, size: f32) -> El {
+pub(crate) fn qr_tile(link: &str, size: f32) -> El {
     let tile = el()
         .size(size, size)
         .radius((size * 0.078).round())
@@ -16870,6 +16949,64 @@ mod tests {
             ),
             "ws://studio.example.ts.net:4173/ws"
         );
+    }
+
+    #[test]
+    fn onboarding_invitation_queues_once_and_settles_link() {
+        let mut st = Settings::default();
+        st.environment_id = "env-1".to_owned();
+        assert!(st.queue_onboarding_invitation());
+        assert!(st.onboard_invite_busy);
+        // v1 effect runs once per mount: re-entry queues nothing.
+        assert!(!st.queue_onboarding_invitation());
+        let calls: Vec<&Call> = st
+            .outbox
+            .iter()
+            .filter_map(|out| match out {
+                Out::Call(call) => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [&Call::Exposure, &Call::OnboardPairCreate]);
+        assert_eq!(
+            Call::OnboardPairCreate.rpc(),
+            (
+                "access.pairing.create",
+                serde_json::json!({ "role": "operator", "expires_in_secs": 600 })
+            )
+        );
+        st.apply_call(
+            &Call::OnboardPairCreate,
+            Ok(serde_json::json!({
+                "code": "123456",
+                "expires_at": "2026-12-26T00:10:00Z",
+                "endpoints": ["http://127.0.0.1:4173", "ws://studio.example.ts.net:4173/ws"],
+            })),
+        );
+        assert!(!st.onboard_invite_busy);
+        assert_eq!(
+            st.onboard_invite.as_deref(),
+            Some(
+                "koko://pair?url=ws%3A%2F%2Fstudio.example.ts.net%3A4173%2Fws&code=123456&environment=env-1"
+            )
+        );
+        // Loopback-only and refused invitations paint no QR
+        // (v1 placeholder), and a flow restart re-arms.
+        st.reset_onboarding_invitation();
+        assert!(st.queue_onboarding_invitation());
+        st.apply_call(
+            &Call::OnboardPairCreate,
+            Ok(serde_json::json!({
+                "code": "123456",
+                "endpoints": ["http://127.0.0.1:4173"],
+            })),
+        );
+        assert_eq!(st.onboard_invite, None);
+        st.reset_onboarding_invitation();
+        assert!(st.queue_onboarding_invitation());
+        st.apply_call(&Call::OnboardPairCreate, Err("offline".to_owned()));
+        assert!(!st.onboard_invite_busy);
+        assert_eq!(st.onboard_invite, None);
     }
 
     #[test]

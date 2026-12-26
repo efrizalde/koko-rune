@@ -4705,7 +4705,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0))
 }
 
-fn spinner(s: &State, t: Tokens, size: f32) -> El {
+pub(crate) fn spinner(s: &State, t: Tokens, size: f32) -> El {
     icon(&SPINNER, size)
         .color(t.dim(0.65))
         .rotate(s.spinner_angle)
