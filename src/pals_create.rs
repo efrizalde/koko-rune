@@ -300,9 +300,9 @@ pub fn create_params(form: &CreateForm) -> CreatePal {
     }
 }
 
-/// First emoji of a typed value (v1 `firstGrapheme`
-/// + Extended_Pictographic test, approximated to the
-/// pictographic ranges, plus VS16/ZWJ chain).
+/// First emoji of a typed value: v1 `firstGrapheme`
+/// with its Extended_Pictographic test, approximated
+/// to the pictographic ranges plus VS16/ZWJ chain.
 pub fn first_emoji(text: &str) -> Option<String> {
     let mut chars = text.trim().chars();
     let first = chars.next()?;
@@ -1560,9 +1560,14 @@ mod tests {
 
     #[test]
     fn preset_and_draft_fill_only_untouched_fields() {
-        let mut form = CreateForm::default();
-        form.name = TextEdit::new("Mine");
-        form.touched.name = true;
+        let mut form = CreateForm {
+            name: TextEdit::new("Mine"),
+            touched: Touched {
+                name: true,
+                ..Touched::default()
+            },
+            ..CreateForm::default()
+        };
         apply_preset(&mut form, &preset());
         assert_eq!(form.name.text, "Mine");
         assert_eq!(form.description.text, "Digs into a question.");
