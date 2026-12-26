@@ -93,7 +93,7 @@ struct Grid {
 fn backdrop_grid(width: f32, height: f32) -> Grid {
     let safe_w = width.max(320.0);
     let safe_h = height.max(240.0);
-    let base_font = if safe_w < 1040.0 { 11.0 } else { 13.0 };
+    let base_font: f32 = if safe_w < 1040.0 { 11.0 } else { 13.0 };
     let min_font = (safe_w / (196.0 * MONO_ADVANCE)).max(safe_h / (68.0 * 1.17));
     let font_size = base_font.max((min_font * 2.0).ceil() / 2.0);
     let line_h = (font_size * 1.17 * 10.0).round() / 10.0;
