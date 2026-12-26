@@ -170,6 +170,27 @@ pub enum MachineAction {
         /// New allowed state.
         allowed: bool,
     },
+    /// `clipboard.set {machine, text}`: put this machine's
+    /// clipboard text on another machine (v1
+    /// `sendClipboardTo`; the local daemon relays).
+    /// `name` only words the settle notice.
+    ClipboardSend {
+        /// Target machine id.
+        machine_id: String,
+        /// Target display name.
+        name: String,
+        /// Clipboard text read locally before queueing.
+        text: String,
+    },
+    /// `clipboard.get {machine}`: read another machine's
+    /// clipboard text (v1 `readClipboardFrom` / Paste
+    /// from…). `name` only words the settle notice.
+    ClipboardPaste {
+        /// Source machine id.
+        machine_id: String,
+        /// Source display name.
+        name: String,
+    },
 }
 
 impl MachineAction {
@@ -193,6 +214,8 @@ impl MachineAction {
             Self::OutboxCancel { .. } => "outbox.cancel",
             Self::ClipboardStatus => "clipboard.status",
             Self::SetClipboardAuto { .. } => "network.allow.set",
+            Self::ClipboardSend { .. } => "clipboard.set",
+            Self::ClipboardPaste { .. } => "clipboard.get",
         }
     }
 
@@ -230,6 +253,12 @@ impl MachineAction {
                 "capability": "clipboard_auto",
                 "allowed": allowed,
             }),
+            Self::ClipboardSend {
+                machine_id, text, ..
+            } => json!({ "machine": machine_id, "text": text }),
+            Self::ClipboardPaste { machine_id, .. } => {
+                json!({ "machine": machine_id })
+            }
         }
     }
 
@@ -318,6 +347,17 @@ pub enum MachineOutcome {
     /// pane does not paint); the switch flips to the
     /// action's `allowed` only now (v1 `then(setOn)`).
     ClipboardAutoSettled,
+    /// `clipboard.set` answered (v1 `ClipboardSetResult`):
+    /// where the text landed (`system`/`buffer`) + bytes.
+    ClipboardSent {
+        /// `stored` word, verbatim.
+        stored: String,
+        /// `bytes` the daemon reports.
+        bytes: u64,
+    },
+    /// `clipboard.get` answered: the source's text
+    /// (empty = nothing to paste, v1).
+    ClipboardText(String),
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -362,7 +402,9 @@ fn spec_line(row: &Value, fallback: &str) -> String {
 /// anything else is online.
 fn status_word(raw: &str) -> (&'static str, bool) {
     let status = raw.trim().to_lowercase();
-    if status.contains("offline") || status.contains("away") {
+    if status.contains("unpaired") {
+        ("Unpaired", false)
+    } else if status.contains("offline") || status.contains("away") {
         ("Offline", false)
     } else if status.contains("paused") {
         ("Paused", false)
@@ -779,6 +821,93 @@ pub fn follow_updates(result: &Value) -> Option<bool> {
     result.get("follow_updates").and_then(Value::as_bool)
 }
 
+/// Longest text one clipboard send/paste carries
+/// (v1 `MAX_CLIPBOARD_BYTES`, counted in UTF-8 bytes).
+pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
+/// Whether this text is over the clipboard cap (v1
+/// `clipboardTooLarge`).
+pub fn clipboard_too_large(text: &str) -> bool {
+    text.len() > MAX_CLIPBOARD_BYTES
+}
+
+/// `1.5 MiB`, `812 KiB`, `3 B` (v1 `formatBytes`).
+pub fn format_bytes(bytes: u64) -> String {
+    // Integer tenths, v1's one-decimal rounding.
+    if bytes >= 1 << 30 {
+        let tenths = (bytes * 10 + (1 << 29)) / (1 << 30);
+        format!("{}.{} GiB", tenths / 10, tenths % 10)
+    } else if bytes >= 1 << 20 {
+        let tenths = (bytes * 10 + (1 << 19)) / (1 << 20);
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
+    } else if bytes >= 1 << 10 {
+        format!("{} KiB", (bytes + 512) / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// One machine clipboard text can go to / come from
+/// (v1 `SendTarget`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardTarget {
+    /// Machine id.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Answers now (online/relaying/needs-update).
+    pub online: bool,
+    /// Row second line (v1 `detail`).
+    pub detail: String,
+}
+
+/// Machines a clipboard can be sent to (v1 `sendTargets`):
+/// every other machine neither paused nor unpaired, in
+/// list order; offline ones receive when they return.
+/// Rows are `(id, name, online, local, paused, status)`.
+pub fn clipboard_targets<'a>(
+    machines: impl IntoIterator<Item = (&'a str, &'a str, bool, bool, bool, &'a str)>,
+) -> Vec<ClipboardTarget> {
+    machines
+        .into_iter()
+        .filter(|(_, _, _, local, paused, status)| {
+            !local && !paused && *status != "Paused" && *status != "Unpaired"
+        })
+        .map(|(id, name, online, _, _, _)| ClipboardTarget {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            online,
+            detail: if online {
+                "Online".to_owned()
+            } else {
+                "Offline · sends when it returns".to_owned()
+            },
+        })
+        .collect()
+}
+
+/// Machines Paste from… can read (v1 `clipboardSources`):
+/// send targets that answer now.
+pub fn clipboard_sources(targets: &[ClipboardTarget]) -> Vec<ClipboardTarget> {
+    targets.iter().filter(|t| t.online).cloned().collect()
+}
+
+/// Notice after a clipboard send (v1
+/// `clipboardSentNotice`): a machine with no desktop
+/// session buffers the text for ten minutes.
+pub fn clipboard_sent_notice(name: &str, stored: &str, bytes: u64) -> (String, String) {
+    (
+        format!("Sent clipboard to {name}"),
+        if stored == "buffer" {
+            format!(
+                "{name} has no desktop session, so the text waits in Koko for 10 minutes. Paste it there with Paste from."
+            )
+        } else {
+            format_bytes(bytes)
+        },
+    )
+}
+
 /// Runs the parse leg for one settled action.
 pub fn parse_outcome(action: &MachineAction, result: &Value) -> Result<MachineOutcome, String> {
     match action {
@@ -792,6 +921,13 @@ pub fn parse_outcome(action: &MachineAction, result: &Value) -> Result<MachineOu
             Ok(MachineOutcome::ClipboardAuto(bool_field(result, "auto")))
         }
         MachineAction::SetClipboardAuto { .. } => Ok(MachineOutcome::ClipboardAutoSettled),
+        MachineAction::ClipboardSend { .. } => Ok(MachineOutcome::ClipboardSent {
+            stored: str_field(result, "stored").to_owned(),
+            bytes: result.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+        }),
+        MachineAction::ClipboardPaste { .. } => Ok(MachineOutcome::ClipboardText(
+            str_field(result, "text").to_owned(),
+        )),
         _ => parse_status(result).map(|status| MachineOutcome::Status(Box::new(status))),
     }
 }
@@ -1219,5 +1355,77 @@ mod tests {
             parse_outcome(&set, &json!({"machine_id": "mac"})).unwrap(),
             MachineOutcome::ClipboardAutoSettled
         );
+    }
+
+    #[test]
+    fn clipboard_send_paste_wire_and_targets_match_v1() {
+        // v1 clipboard.ts + machineUtilities.ts (6b5042c):
+        // set/get go to the local daemon, which relays.
+        let send = MachineAction::ClipboardSend {
+            machine_id: "studio".into(),
+            name: "Studio".into(),
+            text: "hello".into(),
+        };
+        assert_eq!(send.method(), "clipboard.set");
+        assert_eq!(send.params(), json!({"machine": "studio", "text": "hello"}));
+        assert!(send.is_mutation());
+        assert_eq!(
+            parse_outcome(&send, &json!({"stored": "buffer", "bytes": 5})).unwrap(),
+            MachineOutcome::ClipboardSent {
+                stored: "buffer".into(),
+                bytes: 5
+            }
+        );
+        let paste = MachineAction::ClipboardPaste {
+            machine_id: "studio".into(),
+            name: "Studio".into(),
+        };
+        assert_eq!(paste.method(), "clipboard.get");
+        assert_eq!(paste.params(), json!({"machine": "studio"}));
+        assert_eq!(
+            parse_outcome(&paste, &json!({"text": "hi", "source": "system"})).unwrap(),
+            MachineOutcome::ClipboardText("hi".into())
+        );
+        assert_eq!(
+            parse_outcome(&paste, &json!({})).unwrap(),
+            MachineOutcome::ClipboardText(String::new())
+        );
+        // sendTargets: other, unpaused, paired; offline
+        // kept. clipboardSources: online only.
+        let targets = clipboard_targets([
+            ("self", "Desk", true, true, false, "Online"),
+            ("studio", "Studio", true, false, false, "Online"),
+            ("vps", "VPS", false, false, false, "Offline"),
+            ("old", "Old", false, false, true, "Paused"),
+            ("new", "New", false, false, false, "Unpaired"),
+        ]);
+        let ids: Vec<&str> = targets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["studio", "vps"]);
+        assert_eq!(targets[0].detail, "Online");
+        assert_eq!(targets[1].detail, "Offline · sends when it returns");
+        let sources = clipboard_sources(&targets);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].id, "studio");
+        // Cap + notice words (v1).
+        assert!(!clipboard_too_large(&"x".repeat(MAX_CLIPBOARD_BYTES)));
+        assert!(clipboard_too_large(&"x".repeat(MAX_CLIPBOARD_BYTES + 1)));
+        assert_eq!(format_bytes(3), "3 B");
+        assert_eq!(format_bytes(812 * 1024), "812 KiB");
+        assert_eq!(format_bytes(1_572_864), "1.5 MiB");
+        assert_eq!(
+            clipboard_sent_notice("Studio", "system", 5),
+            ("Sent clipboard to Studio".into(), "5 B".into())
+        );
+        assert_eq!(
+            clipboard_sent_notice("Studio", "buffer", 5).1,
+            "Studio has no desktop session, so the text waits in Koko for 10 minutes. Paste it there with Paste from."
+        );
+        // Unpaired members parse as such, never online.
+        let status = parse_status(&json!({"enabled": true, "members": [
+            {"machine_id": "new", "name": "New", "status": "unpaired"}
+        ]}))
+        .unwrap();
+        assert_eq!(status.machines[0].status, "Unpaired");
+        assert!(!status.machines[0].online);
     }
 }
