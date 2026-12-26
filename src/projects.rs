@@ -750,13 +750,22 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         .shrink()
         .truncate(),
     );
+    // Comparison label on the title line, as in the
+    // Projects view (v1 #1888 labels both views).
+    if let Some(compare) = &th.compare_label {
+        top =
+            top.child(label(compare, 11.0, 400.0, t.dim(0.52)).key(format!("compare-label-{idx}")));
+    }
     if !when.is_empty() {
         top = top.child(label(&when, 12.0, 400.0, t.dim(0.52)));
     }
     row()
         .key(format!("thread-{idx}"))
         .role("button")
-        .label(th.title.clone())
+        .label(match &th.compare_label {
+            Some(compare) => format!("{}, {compare}", th.title),
+            None => th.title.clone(),
+        })
         .a11y_selected(selected)
         .h(46.0)
         .w_full()

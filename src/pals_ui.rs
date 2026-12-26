@@ -8014,6 +8014,9 @@ mod tests {
             provider_kind: "claude-code".to_owned(),
             interaction_mode: String::new(),
             problem: None,
+            comparison_group_id: None,
+            created_at: String::new(),
+            inbound: false,
         }
     }
 
