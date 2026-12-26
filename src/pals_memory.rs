@@ -137,6 +137,9 @@ pub enum Slot {
     Settings,
     Pal,
     User,
+    /// Receipt-opened entry sheet (v1
+    /// `MemoryEntrySheet`); editor only, no list.
+    Receipt,
 }
 
 /// A save/delete that replaces a newer entry
@@ -507,6 +510,10 @@ pub struct MemoryState {
     /// via `open_pal`); user list is the shared one.
     pub pal: Saved,
     pub user: Saved,
+    /// Receipt sheet editor (scope set per open).
+    pub receipt: Saved,
+    /// Receipt sheet shown (v1 `PalsUi.entry`).
+    pub receipt_open: bool,
     /// Last delete/conflict note (v1 toast text;
     /// painted inline until toasts are wired here).
     pub notice: Option<String>,
@@ -523,6 +530,8 @@ impl Default for MemoryState {
             settings: Saved::new(Scope::User),
             pal: Saved::new(Scope::Pal(String::new())),
             user: Saved::new(Scope::User),
+            receipt: Saved::new(Scope::User),
+            receipt_open: false,
             notice: None,
         }
     }
@@ -534,6 +543,7 @@ impl MemoryState {
             Slot::Settings => &mut self.settings,
             Slot::Pal => &mut self.pal,
             Slot::User => &mut self.user,
+            Slot::Receipt => &mut self.receipt,
         }
     }
 
@@ -542,6 +552,7 @@ impl MemoryState {
             Slot::Settings => &self.settings,
             Slot::Pal => &self.pal,
             Slot::User => &self.user,
+            Slot::Receipt => &self.receipt,
         }
     }
 
@@ -625,6 +636,22 @@ impl MemoryState {
         }]
     }
 
+    /// Receipt press (v1 `openMemoryEntry`): point the
+    /// sheet editor at the entry's scope and read it.
+    pub fn open_receipt(&mut self, scope: Scope, name: &str) -> Vec<MemCall> {
+        if self.receipt.scope != scope {
+            self.receipt.retarget(scope);
+        }
+        self.receipt_open = true;
+        self.open_entry(Slot::Receipt, name)
+    }
+
+    /// Sheet closed (v1 `closeMemoryEntry`); the editor
+    /// state stays for the slide-out / next open.
+    pub fn close_receipt(&mut self) {
+        self.receipt_open = false;
+    }
+
     /// `memory.changed` (v1 `pals/memory.ts`): re-read
     /// every loaded list on the named scope (all loaded
     /// lists when the scope is absent) plus the scope
@@ -639,7 +666,7 @@ impl MemoryState {
         if self.scopes_loaded && !self.scopes_unsupported {
             calls.push(MemCall::Scopes);
         }
-        for slot in [Slot::Settings, Slot::Pal, Slot::User] {
+        for slot in [Slot::Settings, Slot::Pal, Slot::User, Slot::Receipt] {
             let saved = self.slot(slot);
             let matches = wanted.as_ref().is_none_or(|scope| &saved.scope == scope);
             if matches && (saved.loaded || saved.requested) {
@@ -656,7 +683,7 @@ impl MemoryState {
     /// driven from the settings tick.
     pub fn tick(&mut self, now: f64) -> Vec<MemCall> {
         let mut calls = Vec::new();
-        for slot in [Slot::Settings, Slot::Pal, Slot::User] {
+        for slot in [Slot::Settings, Slot::Pal, Slot::User, Slot::Receipt] {
             let saved = self.slot(slot);
             let query = saved.query.text.trim().to_owned();
             if query != saved.sent_query {
@@ -829,6 +856,9 @@ impl MemoryState {
                     .unwrap_or_else(|| name.clone());
                 saved.open = None;
                 saved.entries.retain(|entry| entry.name != *name);
+                if *slot == Slot::Receipt {
+                    self.receipt_open = false;
+                }
                 self.notice = Some(format!("Deleted {title}"));
                 self.refresh(*slot)
             }
@@ -865,6 +895,9 @@ impl MemoryState {
     }
 
     fn refresh(&mut self, slot: Slot) -> Vec<MemCall> {
+        if slot == Slot::Receipt {
+            return vec![MemCall::Scopes];
+        }
         let scope = self.slot_ref(slot).scope.clone();
         vec![MemCall::List { slot, scope }, MemCall::Scopes]
     }
@@ -965,6 +998,24 @@ impl MemoryState {
                 "2026-12-22T09:00:00Z",
             ),
         ];
+    }
+
+    /// Seeded receipt sheet (pal-receipt-entry scene):
+    /// the remembered entry open in the sheet editor.
+    pub fn seed_receipt(&mut self) {
+        self.seed();
+        self.receipt.retarget(Scope::Pal("riri".to_owned()));
+        let mut editor = Editor::new("feedback_short".to_owned());
+        editor.load(Entry {
+            name: "feedback_short".to_owned(),
+            kind: "feedback".to_owned(),
+            title: "Prefers short replies".to_owned(),
+            description: "Keep answers brief unless asked to go deep.".to_owned(),
+            updated_at: "2026-12-25T09:00:00Z".to_owned(),
+            body: "Keep answers brief unless asked to go deep.".to_owned(),
+        });
+        self.receipt.open = Some(editor);
+        self.receipt_open = true;
     }
 }
 
@@ -1148,7 +1199,7 @@ fn list_block(s: &State, t: Tokens, slot: Slot, title: &str) -> El {
 fn saved_view(s: &State, t: Tokens, slot: Slot, empty_text: &str) -> El {
     let saved = s.settings.memory.slot_ref(slot);
     if saved.open.is_some() {
-        return editor_view(s, t, slot);
+        return editor_view(s, t, slot, "All memories");
     }
     if saved.unsupported {
         return label(
@@ -1330,10 +1381,16 @@ fn save_label(state: &SaveState, t: Tokens) -> El {
     }
 }
 
+/// Receipt sheet body: the entry editor, back label
+/// "Close" (v1 `backLabel="Close"`).
+pub fn receipt_editor_view(s: &State, t: Tokens) -> El {
+    editor_view(s, t, Slot::Receipt, "Close")
+}
+
 /// One entry read/edited in place (v1
 /// `MemoryEntryEditor`): back + save state + delete,
 /// conflict card, Title field, Memory textarea.
-fn editor_view(s: &State, t: Tokens, slot: Slot) -> El {
+fn editor_view(s: &State, t: Tokens, slot: Slot, back_label: &str) -> El {
     let saved = s.settings.memory.slot_ref(slot);
     let Some(editor) = &saved.open else {
         return el();
@@ -1344,12 +1401,16 @@ fn editor_view(s: &State, t: Tokens, slot: Slot) -> El {
             .gap(8.0)
             .child(ghost_button(
                 format!("memory-back-{slot:?}"),
-                "All memories",
+                back_label,
                 Some(&ARROW_L),
                 t.text,
                 t,
                 move |s: &mut State| {
-                    s.settings.memory.slot(slot).open = None;
+                    if slot == Slot::Receipt {
+                        s.settings.memory.close_receipt();
+                    } else {
+                        s.settings.memory.slot(slot).open = None;
+                    }
                 },
             ))
             .child(el().grow(1.0))
@@ -1839,5 +1900,36 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.starts_with("Deleted"))
         );
+    }
+
+    #[test]
+    fn receipt_sheet_opens_reads_and_delete_closes() {
+        let mut state = MemoryState::default();
+        let calls = state.open_receipt(Scope::Pal("riri".into()), "feedback_short");
+        assert!(state.receipt_open);
+        assert_eq!(
+            calls,
+            [MemCall::Read {
+                slot: Slot::Receipt,
+                scope: Scope::Pal("riri".into()),
+                name: "feedback_short".into(),
+            }]
+        );
+        // A second receipt on another scope retargets.
+        state.open_receipt(Scope::User, "user_lang");
+        assert_eq!(state.receipt.scope, Scope::User);
+        // Delete settles like v1 onBack: sheet closes,
+        // only scope counts re-read (no list held).
+        let delete = MemCall::Delete {
+            slot: Slot::Receipt,
+            scope: Scope::User,
+            name: "user_lang".into(),
+            expected: None,
+            force: Force::No,
+        };
+        let follow = state.apply(&delete, Ok(json!({})));
+        assert_eq!(follow, [MemCall::Scopes]);
+        assert!(!state.receipt_open);
+        assert!(state.receipt.open.is_none());
     }
 }

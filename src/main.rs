@@ -63,6 +63,7 @@ mod onboarding_style;
 mod orbital;
 mod pals_create;
 mod pals_memory;
+mod pals_receipts;
 mod pals_settings;
 // Pals/memory RPC data layer; pub keeps the not-yet-
 // surfaced actions (create/settings/channels/…) out
@@ -12298,6 +12299,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 s.pals_ui.create_open = false;
                 return true;
             }
+            // Receipt entry sheet: Escape closes it
+            // (v1 Sheet onOpenChange).
+            if ev.key == Key::Escape && s.settings.memory.receipt_open {
+                s.settings.memory.close_receipt();
+                return true;
+            }
             rest::key(s, ev, tx)
         })
         .on_window_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
@@ -12382,6 +12389,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = pals_settings::overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = pals_receipts::overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(notice) = notice_pill(s, t) {
@@ -14118,6 +14128,31 @@ fn main() {
                     riri.model_ready = false;
                 }
                 s.open_thread = "seed-thread".into();
+            }),
+            ("pal-receipts", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_chat();
+                s.open_thread = "seed-thread".into();
+                seed_transcript(s, Mode::Light, transcript::Slice::Live);
+                s.transcript = vec![pals_receipts::seed_turn()];
+            }),
+            ("pal-receipts-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_chat();
+                s.open_thread = "seed-thread".into();
+                seed_transcript(s, Mode::Dark, transcript::Slice::Live);
+                s.transcript = vec![pals_receipts::seed_turn()];
+            }),
+            ("pal-receipt-entry", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_chat();
+                s.open_thread = "seed-thread".into();
+                seed_transcript(s, Mode::Light, transcript::Slice::Live);
+                s.transcript = vec![pals_receipts::seed_turn()];
+                s.settings.memory.seed_receipt();
             }),
             ("sidebar-connecting", |s: &mut State| {
                 s.mode = Mode::Light;
