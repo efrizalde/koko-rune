@@ -318,7 +318,7 @@ pub(crate) fn finish(s: &mut State) {
         }
     }
     s.rest.onboard = None;
-    s.new_chat = true;
+    crate::enter_new_chat(s);
 }
 
 /// Restart cleanly at hero (v1 `reopenFlow` /
