@@ -15265,7 +15265,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     let hint = |text: &str| label(text, 12.0, 400.0, t.dim(0.36));
     body = body.child(
         row()
-            .mt(4.0)
+            .mt(6.0)
             .min_h(22.0)
             .items_center()
             .gap(5.0)
