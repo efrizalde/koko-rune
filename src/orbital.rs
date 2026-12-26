@@ -700,21 +700,17 @@ fn agent_card(s: &State, t: Tokens, agent: usize, hud_bg: Color) -> El {
                     .filter(|name| !name.is_empty())
             })
             .unwrap_or_else(|| "No account connected".to_owned());
+        let extra = if accounts.len() > 1 {
+            format!("+{}", accounts.len() - 1)
+        } else {
+            String::new()
+        };
         card = card.child(
             row()
                 .items_center()
                 .gap(7.0)
                 .child(label(&who, 12.0, 400.0, t.text).truncate().grow(1.0))
-                .child(label(
-                    if accounts.len() > 1 {
-                        format!("+{}", accounts.len() - 1)
-                    } else {
-                        String::new()
-                    },
-                    10.5,
-                    600.0,
-                    t.dim(0.62),
-                )),
+                .child(label(&extra, 10.5, 600.0, t.dim(0.62))),
         );
     }
     if let Some(note) = &note {
