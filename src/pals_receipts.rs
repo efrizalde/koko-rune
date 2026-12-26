@@ -1,6 +1,6 @@
-//! Pal reply receipts (v1 `6b5042c` `pals/Receipts.tsx`
-//! + `packages/koko-client/src/pals.ts` memory receipts +
-//! `palLearning.ts` skill receipts): under a Pal's settled
+//! Pal reply receipts (v1 `6b5042c` `pals/Receipts.tsx`,
+//! client `pals.ts` memory receipts and `palLearning.ts`
+//! skill receipts): under a Pal's settled
 //! reply, each entry the turn saved reads
 //! "Remembered: <title>" and opens the entry in a 520
 //! sheet (v1 `MemoryEntrySheet` + `MemoryEntryEditor`,
@@ -281,12 +281,18 @@ pub fn pal_memory_receipts(calls: &[ToolCall], pal_id: &str) -> MemoryReceipts {
                             }
                         }
                     }
-                } else if let Some(count) = out
-                    .as_ref()
-                    .and_then(|out| out.get("count"))
-                    .and_then(Value::as_f64)
-                {
-                    anonymous += count.max(0.0).floor() as usize;
+                } else if let Some(count) = out.as_ref().and_then(|out| out.get("count")) {
+                    // v1 floors a numeric count at 0.
+                    anonymous += count
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or_else(|| {
+                            count
+                                .as_f64()
+                                .filter(|f| f.is_finite() && *f > 0.0)
+                                .and_then(|f| format!("{:.0}", f.floor()).parse().ok())
+                                .unwrap_or(0)
+                        });
                 }
             }
             _ => {}
@@ -461,13 +467,16 @@ pub fn learned_skill_label(receipt: &SkillReceipt) -> String {
     format!("Learned skill: {}", receipt.name)
 }
 
+/// One pill press action.
+type Press = Box<dyn Fn(&mut State)>;
+
 fn pill(
     key: String,
     glyph: &'static Icon,
     words: &str,
     icon_alpha: f32,
     text_alpha: f32,
-    press: Option<Box<dyn Fn(&mut State)>>,
+    press: Option<Press>,
     t: Tokens,
 ) -> El {
     let mut pill = row()
@@ -532,7 +541,7 @@ pub fn view(s: &State, t: Tokens, turn: &Turn, idx: usize) -> Option<El> {
                 for call in calls {
                     s.settings.queue_call(crate::settings::Call::Memory(call));
                 }
-            }) as Box<dyn Fn(&mut State)>
+            }) as Press
         });
         row_el = row_el.child(pill(
             format!(
