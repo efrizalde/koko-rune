@@ -6136,6 +6136,27 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                     s.rest.step_find(Step::Next, local);
                                     reveal_find(s, tx);
                                 })
+                                // ⇧Enter steps back (v1 FindBar
+                                // onSubmit shift); Rune's submit
+                                // carries no modifiers, so the
+                                // field previews the key itself.
+                                .on_key_preview(
+                                    |s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+                                        if ev.key == Key::Enter
+                                            && ev.mods.shift
+                                            && !ev.mods.cmd
+                                            && !ev.mods.ctrl
+                                            && !ev.mods.alt
+                                        {
+                                            let local = find_hits(s).len();
+                                            s.rest.step_find(Step::Prev, local);
+                                            reveal_find(s, tx);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                )
                                 .grow(1.0)
                                 .shrink(),
                         )
