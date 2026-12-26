@@ -5078,14 +5078,27 @@ fn titlebar(s: &State, t: Tokens) -> El {
             chrome_button("tb-back", &ARROW_L, t, t.chrome())
                 .role("button")
                 .label("Go back")
-                .on_press(|s: &mut State| rest::go_back(s)),
+                .on_press(|s: &mut State| {
+                    rest::go_back(s);
+                }),
         )
-        .child(chrome_button(
-            "tb-forward",
-            &ARROW_R,
-            t,
-            t.dim(if t.dark { 0.13 } else { 0.16 }),
-        ));
+        .child(
+            chrome_button(
+                "tb-forward",
+                &ARROW_R,
+                t,
+                if s.rest.nav_forward.is_empty() {
+                    t.dim(if t.dark { 0.13 } else { 0.16 })
+                } else {
+                    t.chrome()
+                },
+            )
+            .role("button")
+            .label("Go forward")
+            .on_press(|s: &mut State| {
+                rest::go_forward(s);
+            }),
+        );
     let divider = el()
         .key("titlebar-divider")
         .size(1.0, 20.0)

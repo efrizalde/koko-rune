@@ -8876,7 +8876,7 @@ fn keyboard_pane(s: &State, t: Tokens) -> Vec<El> {
         ("Quote selection", "Ctrl Shift Q"),
         ("Save selection to notes", "Ctrl Shift S"),
     ];
-    let fixed_rows = fixed
+    let fixed_rows: Vec<El> = fixed
         .iter()
         .map(|(name, chord)| setting_row(name, "", chip((*chord).to_owned()), t))
         .collect();
