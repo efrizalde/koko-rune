@@ -526,33 +526,58 @@ impl PalsUi {
                 talking: true,
             }],
             selected_pal: Some("riri".to_owned()),
-            details: vec![
-                crate::pals_rpc::Pal::parse(&serde_json::json!({
-                    "id": "riri",
-                    "profile": {
-                        "name": "Riri",
-                        "description": "Your first Pal. Keeps track of what matters and says it plainly.",
-                        "avatar": { "kind": "preset", "id": "riri" }, "hue": 352,
-                        "soul": "Warm, direct, a little dry. Short answers first, detail when it helps.",
-                        "user_context": "Works on Koko. In Japan for now; home base is Jakarta.",
-                        "capabilities": {
-                            "memory": true,
-                            "model": {
-                                "provider": { "kind": "grok-build", "instance": "default" },
-                                "model": "grok-4", "effort": "high"
-                            }
-                        }
-                    },
-                    "version": 3, "status": "active", "built_in": true, "pinned": true,
-                    "home_dir": "~/.koko/pals/riri",
-                    "created_at": "2026-11-01T09:00:00Z",
-                    "updated_at": "2026-12-20T09:00:00Z",
-                    "last_activity_at": "2026-12-19T09:00:00Z"
-                }))
-                .expect("seeded pal parses"),
-            ],
+            details: vec![seeded_pal()],
             ..Self::default()
         }
+    }
+}
+
+/// Seeded Riri detail (settings drawer scene + card
+/// secondary-press in seeded scenes).
+pub(crate) fn seeded_pal() -> crate::pals_rpc::Pal {
+    use crate::pals_rpc::{PalAvatar, PalCapabilities, PalModel, PalProfile, ProviderInstance};
+    crate::pals_rpc::Pal {
+        id: "riri".to_owned(),
+        profile: PalProfile {
+            name: "Riri".to_owned(),
+            description: "Your first Pal. Keeps track of what matters and says it plainly."
+                .to_owned(),
+            avatar: PalAvatar::Preset {
+                id: "riri".to_owned(),
+            },
+            hue: Some(352),
+            soul: "Warm, direct, a little dry. Short answers first, detail when it helps."
+                .to_owned(),
+            user_context: "Works on Koko. In Japan for now; home base is Jakarta.".to_owned(),
+            system_prompt: String::new(),
+            capabilities: PalCapabilities {
+                memory: true,
+                tasks: true,
+                automations: true,
+                own_skills: true,
+                model: PalModel {
+                    provider: Some(ProviderInstance {
+                        kind: "grok-build".to_owned(),
+                        instance: "default".to_owned(),
+                    }),
+                    model: Some("grok-4".to_owned()),
+                    effort: Some("high".to_owned()),
+                },
+            },
+        },
+        version: 3,
+        status: PalStatus::Active,
+        built_in: true,
+        hidden: false,
+        pinned: true,
+        canonical_thread_id: None,
+        thread_ids: Vec::new(),
+        review_thread_id: None,
+        home_dir: "~/.koko/pals/riri".to_owned(),
+        attention: None,
+        created_at: "2026-11-01T09:00:00Z".to_owned(),
+        updated_at: "2026-12-20T09:00:00Z".to_owned(),
+        last_activity_at: Some("2026-12-19T09:00:00Z".to_owned()),
     }
 }
 

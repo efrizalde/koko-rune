@@ -35,7 +35,7 @@ use crate::pals_rpc::{
     PAL_USER_CONTEXT_MAX_CHARS, Pal, PalAction, PalAvatar, PalCapabilities, PalLifecycleAction,
     PalModel, PalOutcome, PalStatus, ProviderInstance, UpdatePal,
 };
-use crate::settings::{button, switch};
+use crate::settings::{On, button, switch};
 use crate::{State, Tokens, font, glyph, label};
 
 static CLOSE: Icon = glyph(
@@ -405,7 +405,7 @@ impl Drawer {
                 *edit = TextEdit::new(text);
             }
         }
-        self.last_form = form.clone();
+        self.last_form = form;
     }
 
     fn blocked(&self, form: &Form) -> bool {
@@ -448,7 +448,7 @@ impl Drawer {
     pub fn tick(&mut self, now: f64) -> Option<PalAction> {
         let form = self.form();
         if form != self.last_form {
-            self.last_form = form.clone();
+            self.last_form = form;
             self.dirty_since = Some(now);
             if self.save == Save::Error {
                 self.save = Save::Idle;
@@ -634,31 +634,7 @@ impl Drawer {
     /// Seeded scene drawer (pal-settings snaps): Riri
     /// with a persona, a model and memory on.
     pub fn seeded() -> Self {
-        let pal = Pal::parse(&serde_json::json!({
-            "id": "riri",
-            "profile": {
-                "name": "Riri",
-                "description": "Your first Pal. Keeps track of what matters and says it plainly.",
-                "avatar": { "kind": "preset", "id": "riri" },
-                "hue": 352,
-                "soul": "Warm, direct, a little dry. Short answers first, detail when it helps. Never performative.",
-                "user_context": "Works on Koko. In Japan for now; home base is Jakarta.",
-                "system_prompt": "",
-                "capabilities": {
-                    "memory": true, "tasks": true, "automations": true, "own_skills": true,
-                    "model": {
-                        "provider": { "kind": "grok-build", "instance": "default" },
-                        "model": "grok-4", "effort": "high"
-                    }
-                }
-            },
-            "version": 3, "status": "active", "built_in": true, "pinned": true,
-            "home_dir": "~/.koko/pals/riri",
-            "created_at": "2026-11-01T09:00:00Z",
-            "updated_at": "2026-12-20T09:00:00Z"
-        }))
-        .expect("seeded pal parses");
-        Self::open(&pal)
+        Self::open(&crate::pals_ui::seeded_pal())
     }
 }
 
@@ -695,7 +671,7 @@ fn pill(
     text: &str,
     dot: Option<Color>,
     fg: Color,
-    active: bool,
+    active: On,
     page: Page,
     t: Tokens,
 ) -> El {
@@ -703,15 +679,15 @@ fn pill(
         .key(key.to_owned())
         .role("button")
         .label(text.to_owned())
-        .a11y_selected(active)
+        .a11y_selected(active == On::Yes)
         .h(25.0)
         .items_center()
         .gap(5.0)
         .pl(9.0)
         .pr(10.0)
         .radius(999.0)
-        .border(1.0, t.wash(if active { 0.16 } else { 0.08 }))
-        .fill(if active {
+        .border(1.0, t.wash(if active == On::Yes { 0.16 } else { 0.08 }))
+        .fill(if active == On::Yes {
             t.accent().alpha(if t.dark { 0.18 } else { 0.12 })
         } else {
             Color::TRANSPARENT
@@ -739,10 +715,10 @@ fn set_page(s: &mut State, page: Page) {
     }
 }
 
-fn rail_item(page: Page, selected: bool, danger: bool, t: Tokens) -> El {
-    let fg = if danger && !selected {
+fn rail_item(page: Page, selected: On, danger: On, t: Tokens) -> El {
+    let fg = if danger == On::Yes && selected == On::No {
         t.red
-    } else if selected {
+    } else if selected == On::Yes {
         t.text
     } else {
         t.dim(0.68)
@@ -751,22 +727,22 @@ fn rail_item(page: Page, selected: bool, danger: bool, t: Tokens) -> El {
         .key(format!("pal-settings-jump-{}", page.id()))
         .role("button")
         .label(page.label().to_owned())
-        .a11y_selected(selected)
+        .a11y_selected(selected == On::Yes)
         .h(34.0)
         .items_center()
         .px(10.0)
         .radius(9.0)
-        .fill(if selected {
+        .fill(if selected == On::Yes {
             t.wash(0.09)
         } else {
             Color::TRANSPARENT
         })
-        .hover(t.wash(if selected { 0.09 } else { 0.05 }))
+        .hover(t.wash(if selected == On::Yes { 0.09 } else { 0.05 }))
         .on_press(move |s: &mut State| set_page(s, page))
         .child(label(
             page.label(),
             13.0,
-            if selected { 600.0 } else { 500.0 },
+            if selected == On::Yes { 600.0 } else { 500.0 },
             fg,
         ))
 }
@@ -813,12 +789,11 @@ fn text_box(
     key: &str,
     edit: &TextEdit,
     title: &str,
-    height: f32,
-    single: bool,
-    invalid: bool,
+    shape: (f32, On, On),
     pick: fn(&mut Drawer) -> &mut TextEdit,
     t: Tokens,
 ) -> El {
+    let (height, single, invalid) = shape;
     let mut input = text_input(edit, font(13.0, 400.0))
         .key(key.to_owned())
         .label(title.to_owned())
@@ -834,7 +809,7 @@ fn text_box(
         })
         .grow(1.0)
         .shrink();
-    if single {
+    if single == On::Yes {
         input = input.single_line();
     }
     col()
@@ -843,7 +818,14 @@ fn text_box(
         .py(8.0)
         .radius(8.0)
         .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
-        .border(1.0, if invalid { t.red } else { t.wash(0.09) })
+        .border(
+            1.0,
+            if invalid == On::Yes {
+                t.red
+            } else {
+                t.wash(0.09)
+            },
+        )
         .child(input)
 }
 
@@ -866,8 +848,8 @@ fn switch_row(
     key: &str,
     title: &str,
     description: &str,
-    on: bool,
-    divider: bool,
+    on: On,
+    divider: On,
     flip: fn(&mut PalCapabilities),
     t: Tokens,
 ) -> El {
@@ -884,12 +866,12 @@ fn switch_row(
                 .child(label(title, 13.5, 500.0, t.text))
                 .child(label(description, 12.5, 400.0, t.dim(0.68)).wrap()),
         )
-        .child(switch(key, on.into(), t, move |s: &mut State| {
+        .child(switch(key, on, t, move |s: &mut State| {
             if let Some(drawer) = &mut s.pals_settings {
                 flip(&mut drawer.capabilities);
             }
         }));
-    if divider {
+    if divider == On::Yes {
         col()
             .child(el().h(1.0).fill(t.wash(0.07)).mx(16.0))
             .child(out)
@@ -966,9 +948,7 @@ fn profile_page(
                         "pal-settings-emoji-input",
                         &drawer.emoji,
                         "Emoji avatar",
-                        32.0,
-                        true,
-                        false,
+                        (32.0, On::Yes, On::No),
                         |d| &mut d.emoji,
                         t,
                     )
@@ -998,9 +978,14 @@ fn profile_page(
                 "pal-settings-name-input",
                 &drawer.name,
                 "Name",
-                32.0,
-                true,
-                problem_of(problems, "name").map(str::to_owned).is_some(),
+                (
+                    32.0,
+                    On::Yes,
+                    problem_of(problems, "name")
+                        .map(str::to_owned)
+                        .is_some()
+                        .into(),
+                ),
                 |d| &mut d.name,
                 t,
             ),
@@ -1016,11 +1001,14 @@ fn profile_page(
                 "pal-settings-description-input",
                 &drawer.description,
                 "Self-introduction",
-                64.0,
-                false,
-                problem_of(problems, "description")
-                    .map(str::to_owned)
-                    .is_some(),
+                (
+                    64.0,
+                    On::No,
+                    problem_of(problems, "description")
+                        .map(str::to_owned)
+                        .is_some()
+                        .into(),
+                ),
                 |d| &mut d.description,
                 t,
             ),
@@ -1519,9 +1507,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                     "pal-settings-soul-input",
                     &drawer.soul,
                     "Personality",
-                    220.0,
-                    false,
-                    problem_of(&problems, "soul").map(str::to_owned).is_some(),
+                    (220.0, On::No, problem_of(&problems, "soul").map(str::to_owned).is_some().into()),
                     |d| &mut d.soul,
                     t,
                 ),
@@ -1543,9 +1529,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                     "pal-settings-user-context-input",
                     &drawer.user_context,
                     "What you know about me",
-                    180.0,
-                    false,
-                    problem_of(&problems, "user_context").map(str::to_owned).is_some(),
+                    (180.0, On::No, problem_of(&problems, "user_context").map(str::to_owned).is_some().into()),
                     |d| &mut d.user_context,
                     t,
                 ),
@@ -1594,8 +1578,8 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                             "pal-capability-memory",
                             "Memory",
                             "Saves what matters across conversations and reads it back.",
-                            caps.memory,
-                            false,
+                            caps.memory.into(),
+                            On::No,
                             |c| c.memory = !c.memory,
                             t,
                         ))
@@ -1603,8 +1587,8 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                             "pal-capability-tasks",
                             "Tasks",
                             "Sees your tasks and can add or update them.",
-                            caps.tasks,
-                            true,
+                            caps.tasks.into(),
+                            On::Yes,
                             |c| c.tasks = !c.tasks,
                             t,
                         ))
@@ -1612,8 +1596,8 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                             "pal-capability-automations",
                             "Automations",
                             "Can set up schedules that run on their own.",
-                            caps.automations,
-                            true,
+                            caps.automations.into(),
+                            On::Yes,
                             |c| c.automations = !c.automations,
                             t,
                         ))
@@ -1621,8 +1605,8 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                             "pal-capability-own-skills",
                             "Own skills",
                             "Can save methods it learns as skills of its own.",
-                            caps.own_skills,
-                            true,
+                            caps.own_skills.into(),
+                            On::Yes,
                             |c| c.own_skills = !c.own_skills,
                             t,
                         )),
@@ -1662,9 +1646,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                     "pal-settings-system-prompt-input",
                     &drawer.system_prompt,
                     "System prompt",
-                    110.0,
-                    false,
-                    problem_of(&problems, "system_prompt").map(str::to_owned).is_some(),
+                    (110.0, On::No, problem_of(&problems, "system_prompt").map(str::to_owned).is_some().into()),
                     |d| &mut d.system_prompt,
                     t,
                 ),
@@ -1788,7 +1770,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                     state_label,
                     Some(if paused { t.dim(0.4) } else { ok }),
                     t.text,
-                    drawer.page == Page::Lifecycle,
+                    (drawer.page == Page::Lifecycle).into(),
                     Page::Lifecycle,
                     t,
                 ))
@@ -1797,7 +1779,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                     &model_label(model),
                     if chosen { None } else { Some(warn) },
                     if chosen { t.text } else { warn },
-                    drawer.page == Page::Model,
+                    (drawer.page == Page::Model).into(),
                     Page::Model,
                     t,
                 ))
@@ -1818,7 +1800,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                     } else {
                         t.text
                     },
-                    drawer.page == Page::Memory,
+                    (drawer.page == Page::Memory).into(),
                     Page::Memory,
                     t,
                 ))
@@ -1827,7 +1809,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                     "Chat apps",
                     None,
                     t.text,
-                    drawer.page == Page::ChatApps,
+                    (drawer.page == Page::ChatApps).into(),
                     Page::ChatApps,
                     t,
                 )),
@@ -1845,14 +1827,14 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
         );
     let mut rail = col().w(196.0).padding(12.0).gap(2.0);
     for page in CORE_PAGES {
-        rail = rail.child(rail_item(page, drawer.page == page, false, t));
+        rail = rail.child(rail_item(page, (drawer.page == page).into(), On::No, t));
     }
     rail = rail.child(el().h(1.0).fill(t.wash(0.07)).my(8.0).mx(8.0));
     for page in SYSTEM_PAGES {
         rail = rail.child(rail_item(
             page,
-            drawer.page == page,
-            page == Page::Lifecycle,
+            (drawer.page == page).into(),
+            (page == Page::Lifecycle).into(),
             t,
         ));
     }
