@@ -9310,8 +9310,97 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
     ]
 }
 
+/// The daemon document's `computer_use` section (v1
+/// `ComputerUseSettings`), defaults when absent: off,
+/// ask before cursor, no allowed apps, OS driver.
+pub struct ComputerUse {
+    pub enabled: bool,
+    pub foreground: String,
+    pub always_allowed_apps: Vec<String>,
+    pub driver: Option<String>,
+}
+
+/// Read `computer_use` off the held settings document.
+pub fn computer_use(s: &State) -> ComputerUse {
+    computer_use_doc(s.settings.doc.as_ref())
+}
+
+/// Read `computer_use` off one settings document.
+pub fn computer_use_doc(doc: Option<&serde_json::Value>) -> ComputerUse {
+    let section = doc.and_then(|doc| doc.get("computer_use"));
+    let text = |key: &str| {
+        section
+            .and_then(|section| section.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    ComputerUse {
+        enabled: section
+            .and_then(|section| section.get("enabled"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        foreground: text("foreground").unwrap_or_else(|| "ask".into()),
+        always_allowed_apps: section
+            .and_then(|section| section.get("always_allowed_apps"))
+            .and_then(serde_json::Value::as_array)
+            .map(|apps| {
+                apps.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        driver: text("driver"),
+    }
+}
+
+/// v1 Pal detail `updateComputer`: merge the patch into
+/// `computer_use` (siblings kept, `foreground` defaults
+/// to ask) and queue the whole-document write. False
+/// with no document held (offline/seeded): nothing is
+/// faked, the caller names the refusal.
+fn patch_computer(s: &mut State, patch: serde_json::Value) -> bool {
+    let Some(doc) = &mut s.settings.doc else {
+        return false;
+    };
+    let Some(obj) = doc.as_object_mut() else {
+        return false;
+    };
+    let section = obj
+        .entry("computer_use".to_owned())
+        .or_insert_with(|| serde_json::json!({"enabled": false, "foreground": "ask"}));
+    let Some(section) = section.as_object_mut() else {
+        return false;
+    };
+    section
+        .entry("foreground".to_owned())
+        .or_insert_with(|| serde_json::Value::String("ask".into()));
+    if let Some(patch) = patch.as_object() {
+        for (key, value) in patch {
+            section.insert(key.clone(), value.clone());
+        }
+    }
+    s.settings.outbox.push(Out::SettingsDoc);
+    true
+}
+
+/// Computer-use enable flip (Pal detail Device tab).
+pub fn patch_computer_enabled(s: &mut State, enabled: On) -> bool {
+    patch_computer(s, serde_json::json!({"enabled": enabled == On::Yes}))
+}
+
+/// Drop one always-allowed app (Pal detail Device tab).
+pub fn patch_computer_allowed(s: &mut State, app: &str) -> bool {
+    let apps: Vec<String> = computer_use(s)
+        .always_allowed_apps
+        .into_iter()
+        .filter(|held| held != app)
+        .collect();
+    patch_computer(s, serde_json::json!({"always_allowed_apps": apps}))
+}
+
 /// Computer > Allowed apps value: the daemon document's
-/// `computer.always_allowed_apps` count live (v1
+/// `computer_use.always_allowed_apps` count live (v1
 /// Computer.tsx allowed list); seeded scenes keep the
 /// reference "None yet".
 fn allowed_apps_value(st: &Settings) -> String {
@@ -9319,7 +9408,7 @@ fn allowed_apps_value(st: &Settings) -> String {
         return "None yet".to_owned();
     };
     match doc
-        .pointer("/computer/always_allowed_apps")
+        .pointer("/computer_use/always_allowed_apps")
         .and_then(serde_json::Value::as_array)
     {
         Some(apps) if !apps.is_empty() => {
@@ -17305,11 +17394,11 @@ mod tests {
         st.doc = Some(serde_json::json!({}));
         assert_eq!(allowed_apps_value(&st), "None yet");
         st.doc = Some(serde_json::json!({
-            "computer": {"always_allowed_apps": ["Finder"]}
+            "computer_use": {"always_allowed_apps": ["Finder"]}
         }));
         assert_eq!(allowed_apps_value(&st), "1 app");
         st.doc = Some(serde_json::json!({
-            "computer": {"always_allowed_apps": ["Finder", "Safari"]}
+            "computer_use": {"always_allowed_apps": ["Finder", "Safari"]}
         }));
         assert_eq!(allowed_apps_value(&st), "2 apps");
     }

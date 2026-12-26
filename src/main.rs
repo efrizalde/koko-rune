@@ -62,6 +62,7 @@ mod onboarding_hero;
 mod onboarding_style;
 mod orbital;
 mod pals_create;
+mod pals_detail;
 mod pals_memory;
 mod pals_settings;
 // Pals/memory RPC data layer; pub keeps the not-yet-
@@ -1937,6 +1938,19 @@ fn pals_settle(
     action: &pals_rpc::PalAction,
     result: Result<serde_json::Value, String>,
 ) {
+    // The detail pane's chat-apps list (v1 channels
+    // feed): fold before the shell/drawer settle.
+    if matches!(action, pals_rpc::PalAction::ChannelsList { .. }) {
+        let folded = match &result {
+            Ok(value) => match action.parse_outcome(value) {
+                Ok(pals_rpc::PalOutcome::Channels(channels)) => Ok(channels),
+                Ok(_) => Err("The daemon did not list chat apps.".to_owned()),
+                Err(reason) => Err(reason),
+            },
+            Err(reason) => Err(reason.clone()),
+        };
+        s.pals_detail.apply_channels(folded);
+    }
     let drawer_wants = s
         .pals_settings
         .as_ref()
@@ -1969,6 +1983,59 @@ fn pals_settle(
                 s.pals_settings = None;
                 s.pals_ui.queue(pals_rpc::PalAction::List);
                 s.pals_ui.queue(pals_rpc::PalAction::GroupsList);
+            }
+        }
+    }
+}
+
+/// Settle one Pal detail press (v1 `openThread` /
+/// `openSchedule` + schedules nav / `openSettingsTab` /
+/// `openPalSettings(pal, page)`).
+fn pals_detail_action(s: &mut State, action: pals_detail::Action) {
+    match action {
+        pals_detail::Action::OpenThread(thread_id) => {
+            s.record_nav();
+            s.rest.page = rest::Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.new_chat = false;
+            if thread_id != s.open_thread {
+                s.open_thread = thread_id.clone();
+                s.pending_open = Some(thread_id);
+                s.transcript.clear();
+            }
+        }
+        pals_detail::Action::OpenSchedule(id) => {
+            s.record_nav();
+            s.settings.open = false;
+            s.settings.schedules_open = true;
+            if let Some(index) = s.settings.schedules.iter().position(|row| row.id == id) {
+                s.settings.open_schedule_editor(index);
+            }
+        }
+        pals_detail::Action::AllSchedules => {
+            s.record_nav();
+            s.settings.open = false;
+            s.settings.schedules_open = true;
+        }
+        pals_detail::Action::ComputerSettings => {
+            s.record_nav();
+            s.settings.schedules_open = false;
+            s.settings.open = true;
+            s.settings.tab = settings::COMPUTER_TAB;
+            if s.client.is_some() {
+                s.settings.queue_call(settings::Call::ComputerStatus);
+            }
+        }
+        pals_detail::Action::Settings { pal_id, page } => {
+            pals_effect(s, pals_ui::Effect::OpenSettings(pal_id.clone()));
+            if let Some(drawer) = &mut s.pals_settings {
+                drawer.page = page;
+            }
+            if page == pals_settings::Page::Memory {
+                for call in s.settings.memory.open_pal(&pal_id) {
+                    s.settings.queue_call(settings::Call::Memory(call));
+                }
             }
         }
     }
@@ -3339,6 +3406,9 @@ struct State {
     /// Pal settings drawer (src/pals_settings.rs);
     /// `None` while closed.
     pals_settings: Option<Box<pals_settings::Drawer>>,
+    /// Pal detail pane (src/pals_detail.rs): the dock
+    /// content inside a Pal chat.
+    pals_detail: Box<pals_detail::Detail>,
     /// Last poll frame clock (toast timers).
     toast_clock: f64,
 }
@@ -3437,6 +3507,7 @@ impl Default for State {
             toasts: agent_toasts::Toasts::default(),
             pals_ui: pals_ui::PalsUi::default(),
             pals_settings: None,
+            pals_detail: Box::default(),
             toast_clock: 0.0,
         }
     }
@@ -3703,8 +3774,10 @@ impl State {
                 thread_id,
                 turns,
                 requests,
+                approvals,
             } => {
                 if thread_id == self.open_thread {
+                    self.pals_detail.apply_approvals(&thread_id, approvals);
                     self.transcript = turns;
                     for turn in &mut self.transcript {
                         if self.steered_ids.contains(&turn.id) {
@@ -4149,6 +4222,12 @@ impl State {
                 for call in self.settings.memory.changed(changed.scope.as_ref()) {
                     self.settings.queue_call(settings::Call::Memory(call));
                 }
+            }
+            daemon::Event::PalChannelsChanged => {
+                self.pals_detail.channels_changed(&mut self.pals_ui);
+            }
+            daemon::Event::PalChildren { parent_id, result } => {
+                self.pals_detail.apply_children(&parent_id, result);
             }
             daemon::Event::Agent(event) => {
                 let thread_id = event
@@ -12283,7 +12362,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 // border pixel (v1 borderLight, not card edge).
                 card = card.child(el().key("dock-divider").w(1.0).fill(t.border_light()));
             }
-            card = card.child(dock::view(&s.dock, &s.features.follow, t));
+            // A Pal thread's dock is the Pal detail pane,
+            // never the thread dock (v1 Dock.tsx).
+            card = card.child(match current_pal(s) {
+                Some(pal) => {
+                    pals_detail::view(s, pal, pal_mark_live(s, pal), &current_thread_id(s), t)
+                }
+                None => dock::view(&s.dock, &s.features.follow, t),
+            });
         }
     }
     // Popovers overlay the whole window (picker covers the
@@ -12915,6 +13001,44 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.draft = TextEdit::new(&prompt);
         send(s);
         changed = true;
+    }
+    // Pal detail pane: live reads while it is up (v1
+    // mounts: children stale-read, channels feed,
+    // memory lists, computer.status), press actions,
+    // and the children outbox drain.
+    {
+        let live = s.client.is_some() && s.conn == daemon::Conn::Connected;
+        if live
+            && s.dock.open
+            && let Some(pal) = current_pal(s).cloned()
+            && s.pals_detail
+                .ensure(&mut s.pals_ui, &mut s.settings, &pal, now)
+        {
+            changed = true;
+        }
+        if let Some(action) = s.pals_detail.action.take() {
+            pals_detail_action(s, action);
+            changed = true;
+        }
+        if !s.pals_detail.children_outbox.is_empty() {
+            let outbox = std::mem::take(&mut s.pals_detail.children_outbox);
+            for parent_id in outbox {
+                let sent = live
+                    && s.client.as_ref().is_some_and(|client| {
+                        client
+                            .commands
+                            .send(daemon::Command::PalChildren {
+                                parent_id: parent_id.clone(),
+                            })
+                            .is_ok()
+                    });
+                if !sent {
+                    s.pals_detail
+                        .apply_children(&parent_id, Err("Not connected to kokod.".to_owned()));
+                    changed = true;
+                }
+            }
+        }
     }
     // Pals shell: consume the press intent (seeded /
     // offline presses refuse named), then drain queued
@@ -13874,6 +13998,46 @@ fn seed_running(s: &mut State, mode: Mode, kind: u8) {
     }
 }
 
+/// Seeded Pal detail scenes: the dock open inside
+/// Riri's chat on one detail tab, with a routine
+/// linked to her thread, seeded memories and a
+/// computer-use document for the Device tab.
+fn seed_pal_detail(s: &mut State, mode: Mode, tab: pals_detail::Tab) {
+    s.mode = mode;
+    s.conn = daemon::Conn::Connected;
+    s.pals_ui = pals_ui::PalsUi::seeded_chat();
+    s.open_thread = "seed-thread".into();
+    seed_transcript(s, mode, transcript::Slice::Live);
+    s.dock.open = true;
+    *s.pals_detail = pals_detail::Detail::seeded(tab);
+    s.settings.memory.seed();
+    let _ = s.settings.memory.open_pal("riri");
+    s.settings.doc = Some(serde_json::json!({
+        "computer_use": {
+            "enabled": true,
+            "foreground": "ask",
+            "always_allowed_apps": ["Figma", "Notes"],
+        }
+    }));
+    s.settings.schedules = vec![settings::ScheduleRow {
+        id: "seed-routine".into(),
+        name: "Morning digest".into(),
+        line: "Weekdays at 9:00 AM".into(),
+        enabled: true,
+        project_id: String::new(),
+        raw: serde_json::json!({
+            "id": "seed-routine",
+            "name": "Morning digest",
+            "thread_id": "seed-thread",
+            "timing": {"kind": "weekly", "days": [1, 2, 3, 4, 5], "time": "09:00"},
+            "enabled": true,
+        })
+        .to_string(),
+        last_run_key: String::new(),
+        next_run_at: daemon::rfc3339_utc(daemon::now_unix() + 3600),
+    }];
+}
+
 /// Seeded requests scene: three-card queue over the composer.
 fn seed_requests(s: &mut State, mode: Mode) {
     s.mode = mode;
@@ -14118,6 +14282,21 @@ fn main() {
                     riri.model_ready = false;
                 }
                 s.open_thread = "seed-thread".into();
+            }),
+            ("pal-detail", |s: &mut State| {
+                seed_pal_detail(s, Mode::Light, pals_detail::Tab::Work)
+            }),
+            ("pal-detail-dark", |s: &mut State| {
+                seed_pal_detail(s, Mode::Dark, pals_detail::Tab::Work)
+            }),
+            ("pal-detail-safety", |s: &mut State| {
+                seed_pal_detail(s, Mode::Light, pals_detail::Tab::Safety)
+            }),
+            ("pal-detail-mind", |s: &mut State| {
+                seed_pal_detail(s, Mode::Light, pals_detail::Tab::Mind)
+            }),
+            ("pal-detail-device", |s: &mut State| {
+                seed_pal_detail(s, Mode::Dark, pals_detail::Tab::Device)
             }),
             ("sidebar-connecting", |s: &mut State| {
                 s.mode = Mode::Light;

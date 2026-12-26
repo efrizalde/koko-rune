@@ -901,6 +901,7 @@ impl MemoryState {
         self.scopes_requested = true;
         self.settings.loaded = true;
         self.settings.requested = true;
+        self.pal.scope = Scope::Pal("riri".to_owned());
         self.pal.loaded = true;
         self.pal.requested = true;
         self.pal.entries = vec![
@@ -1141,6 +1142,12 @@ fn list_block(s: &State, t: Tokens, slot: Slot, title: &str) -> El {
         .gap(8.0)
         .child(label(title, 13.0, 600.0, t.text))
         .child(saved_view(s, t, slot, "Nothing saved yet"))
+}
+
+/// One scope's saved memories for the Pal detail Mind
+/// tab (v1 `SavedMemories` mount there).
+pub fn saved_memories(s: &State, t: Tokens, slot: Slot, empty_text: &str) -> El {
+    saved_view(s, t, slot, empty_text)
 }
 
 /// One scope's saved memories (v1 `SavedMemories`):
@@ -1802,9 +1809,10 @@ mod tests {
                 scope: Scope::User
             }
         )));
-        // A Pal scope no loaded list shows queues no list.
+        // A Pal scope no loaded list shows queues no list
+        // (the seed loads Riri's list, not Milo's).
         let calls = state.changed(Some(&crate::pals_rpc::MemoryScope::Pal {
-            pal_id: "riri".into(),
+            pal_id: "milo".into(),
         }));
         assert_eq!(calls, [MemCall::Scopes]);
     }
