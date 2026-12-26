@@ -632,8 +632,8 @@ impl Default for CommentDraftState {
     }
 }
 
-/// Editor find bar state (v1 FileEditor `find` + options
-/// + replacement). Boxed like the comment editor: Dock
+/// Editor find bar state (v1 FileEditor find, options,
+/// replacement). Boxed like the comment editor: Dock
 /// rides inside State on the stack.
 struct FileFind {
     query: TextEdit,
@@ -1439,7 +1439,8 @@ impl Dock {
     /// forward from the selection end, backward from its
     /// start, wrapping at both ends; `from` overrides the
     /// origin (typing, option toggles, replace).
-    fn select_file_match(&mut self, backwards: bool, from: Option<usize>) -> bool {
+    fn select_file_match(&mut self, step: crate::rest::Step, from: Option<usize>) -> bool {
+        let backwards = step == crate::rest::Step::Prev;
         let (Some(find), Some(buffer)) = (&self.file_find, &self.buffer) else {
             return false;
         };
@@ -1488,11 +1489,11 @@ impl Dock {
 
     /// ⌘G / ⇧⌘G while the find bar has a query (v1
     /// `findNext`); false lets the chord fall through.
-    fn file_find_next(&mut self, backwards: bool) -> bool {
+    fn file_find_next(&mut self, step: crate::rest::Step) -> bool {
         self.file_find
             .as_ref()
             .is_some_and(|find| !find.query.text.is_empty())
-            && self.select_file_match(backwards, None)
+            && self.select_file_match(step, None)
     }
 
     fn toggle_file_find_option(&mut self, key: &str) {
@@ -1508,7 +1509,7 @@ impl Dock {
             .buffer
             .as_ref()
             .map_or(0, |buffer| buffer.edit.anchor.min(buffer.edit.focus));
-        self.select_file_match(false, Some(from));
+        self.select_file_match(crate::rest::Step::Next, Some(from));
     }
 
     /// Replace the selected match, then select the next
@@ -1538,13 +1539,13 @@ impl Dock {
             &find.replacement.text,
             matched,
             &buffer.edit.text,
-            find.options.regex,
+            find.options,
         );
         let (start, end) = (matched.start, matched.end);
         if let Some(buffer) = &mut self.buffer {
             buffer.edit.text.replace_range(start..end, &insert);
         }
-        self.select_file_match(false, Some(start + insert.len()));
+        self.select_file_match(crate::rest::Step::Next, Some(start + insert.len()));
     }
 
     /// Replace every match in one buffer edit, then
@@ -1568,7 +1569,7 @@ impl Dock {
         if let Some(buffer) = &mut self.buffer {
             buffer.edit.text = text;
         }
-        self.select_file_match(false, Some(0));
+        self.select_file_match(crate::rest::Step::Next, Some(0));
     }
 
     /// Open the go to line field (v1 `goToLine`, ⌘⇧L).
@@ -2373,7 +2374,7 @@ impl Dock {
                 .buffer
                 .as_ref()
                 .map_or(0, |buffer| buffer.edit.anchor.min(buffer.edit.focus));
-            self.select_file_match(false, Some(from));
+            self.select_file_match(crate::rest::Step::Next, Some(from));
         }
         let before = self.pending.len();
         if self.history_search.text != self.seen_history_query {
@@ -8061,14 +8062,7 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
 
 /// One find-bar option toggle (v1 Aa / ab / .* icon
 /// buttons, accent ink while on).
-fn find_option_btn(
-    key: &'static str,
-    text: &str,
-    name: &str,
-    on: bool,
-    size: f32,
-    t: Tokens,
-) -> El {
+fn find_option_btn(key: &'static str, text: &str, name: &str, on: On, size: f32, t: Tokens) -> El {
     el().key(key.to_owned())
         .role("button")
         .label(name.to_owned())
@@ -8088,7 +8082,11 @@ fn find_option_btn(
             text,
             size,
             400.0,
-            if on { accent_fg(t) } else { t.dim(0.45) },
+            if on == On::Yes {
+                accent_fg(t)
+            } else {
+                t.dim(0.45)
+            },
         ))
 }
 
@@ -8164,11 +8162,11 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                         .query
                 })
                 .on_submit(|s: &mut State, _tx: &mut rune::Tx| {
-                    s.dock.select_file_match(false, None);
+                    s.dock.select_file_match(crate::rest::Step::Next, None);
                 })
                 .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
                     if ev.key == Key::Enter && ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl {
-                        s.dock.select_file_match(true, None);
+                        s.dock.select_file_match(crate::rest::Step::Prev, None);
                         true
                     } else if ev.key == Key::Escape {
                         s.dock.file_find = None;
@@ -8211,7 +8209,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     "file-find-case",
                     "Aa",
                     "Match case",
-                    find.options.case_sensitive,
+                    find.options.case_sensitive.into(),
                     11.0,
                     t,
                 ))
@@ -8219,7 +8217,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     "file-find-word",
                     "ab",
                     "Whole word",
-                    find.options.whole_word,
+                    find.options.whole_word.into(),
                     11.0,
                     t,
                 ))
@@ -8227,7 +8225,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     "file-find-regex",
                     ".*",
                     "Regex",
-                    find.options.regex,
+                    find.options.regex.into(),
                     if find.options.regex { 11.0 } else { 13.0 },
                     t,
                 ))
@@ -8251,7 +8249,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     t,
                     t.dim(if find.count > 0 { 0.68 } else { 0.3 }),
                     |s: &mut State| {
-                        s.dock.select_file_match(true, None);
+                        s.dock.select_file_match(crate::rest::Step::Prev, None);
                     },
                 ))
                 .child(icon_btn(
@@ -8260,7 +8258,7 @@ fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
                     t,
                     t.dim(if find.count > 0 { 0.68 } else { 0.3 }),
                     |s: &mut State| {
-                        s.dock.select_file_match(false, None);
+                        s.dock.select_file_match(crate::rest::Step::Next, None);
                     },
                 ))
                 .child(icon_btn(
@@ -8560,7 +8558,11 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                     false
                 }
             } else if ev.is_command('g') && !ev.mods.alt {
-                s.dock.file_find_next(ev.mods.shift)
+                s.dock.file_find_next(if ev.mods.shift {
+                    crate::rest::Step::Prev
+                } else {
+                    crate::rest::Step::Next
+                })
             } else if ev.is_command('l') && ev.mods.shift && !ev.mods.alt {
                 if s.dock.open_file_goto() {
                     tx.focus("file-goto-field", false);
@@ -13425,11 +13427,11 @@ mod tests {
         let find = dock.file_find.as_ref().unwrap();
         assert_eq!((find.index, find.count), (Some(0), 4));
         // ⌘G steps and wraps; ⇧⌘G steps back.
-        assert!(dock.file_find_next(false));
+        assert!(dock.file_find_next(crate::rest::Step::Next));
         assert_eq!(dock.file_find.as_ref().unwrap().index, Some(1));
-        assert!(dock.file_find_next(true));
+        assert!(dock.file_find_next(crate::rest::Step::Prev));
         assert_eq!(dock.file_find.as_ref().unwrap().index, Some(0));
-        assert!(dock.file_find_next(true));
+        assert!(dock.file_find_next(crate::rest::Step::Prev));
         assert_eq!(dock.file_find.as_ref().unwrap().index, Some(3));
         // Whole word drops the scatter match.
         dock.toggle_file_find_option("word");

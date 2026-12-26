@@ -104,9 +104,9 @@ pub fn expand_replacement(
     replacement: &str,
     matched: &FileMatch,
     text: &str,
-    regex_mode: bool,
+    options: FindOptions,
 ) -> String {
-    if !regex_mode {
+    if !options.regex {
         return replacement.to_owned();
     }
     let mut out = String::new();
@@ -167,12 +167,7 @@ pub fn replace_all_text(
     let mut at = 0;
     for matched in &matches {
         out.push_str(&text[at..matched.start]);
-        out.push_str(&expand_replacement(
-            replacement,
-            matched,
-            text,
-            options.regex,
-        ));
+        out.push_str(&expand_replacement(replacement, matched, text, options));
         at = matched.end;
     }
     out.push_str(&text[at..]);
@@ -191,33 +186,46 @@ pub fn parse_go_to_line(
     let range = format!("Line 1 to {total_lines}");
     let entry = input.trim();
     if let Some(percent) = entry.strip_suffix('%')
-        && let Ok(share) = percent.parse::<f64>()
+        && !percent.is_empty()
         && percent.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
         && !percent.starts_with('.')
         && !percent.ends_with('.')
         && percent.matches('.').count() <= 1
     {
-        if share > 100.0 {
+        // Milli-percent integer math (v1 float share):
+        // line = round(share / 100 * total).
+        let (whole, frac) = percent.split_once('.').unwrap_or((percent, ""));
+        let Ok(whole) = whole.parse::<u128>() else {
+            return Err(range);
+        };
+        let frac_milli: u128 = format!("{frac:0<3}")
+            .chars()
+            .take(3)
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0);
+        let milli = whole * 1000 + frac_milli;
+        if milli > 100_000 {
             return Err(range);
         }
-        let line = ((share / 100.0) * total_lines as f64).round() as usize;
+        let line = (milli * u128::try_from(total_lines).unwrap_or(u128::MAX) + 50_000) / 100_000;
+        let line = usize::try_from(line).unwrap_or(usize::MAX);
         return Ok((line.clamp(1, total_lines.max(1)), 1));
     }
     if let Some(rest) = entry.strip_prefix(['+', '-'])
         && !rest.is_empty()
         && rest.chars().all(|ch| ch.is_ascii_digit())
     {
-        let delta: i64 = rest.parse().unwrap_or(i64::MAX);
-        let line = current_line as i64
-            + if entry.starts_with('-') {
-                -delta
+        let line = rest.parse::<usize>().ok().and_then(|delta| {
+            if entry.starts_with('-') {
+                current_line.checked_sub(delta)
             } else {
-                delta
-            };
-        return if line >= 1 && line <= total_lines as i64 {
-            Ok((line as usize, 1))
-        } else {
-            Err(range)
+                current_line.checked_add(delta)
+            }
+        });
+        return match line {
+            Some(line) if line >= 1 && line <= total_lines => Ok((line, 1)),
+            _ => Err(range),
         };
     }
     let (line_text, column_text) = match entry.split_once(':') {
@@ -348,14 +356,14 @@ mod tests {
         assert_eq!(replace_all_text("a a", "a", "$1", PLAIN).0, "$1 $1");
         let matched = find_matches("key=val", r"(\w+)=(\w+)", regex, MAX_MATCHES).0[0].clone();
         assert_eq!(
-            expand_replacement("$2:$1 $$ $&", &matched, "key=val", true),
+            expand_replacement("$2:$1 $$ $&", &matched, "key=val", regex),
             "val:key $ key=val"
         );
         // Past the last group stays literal; a group that
         // did not participate expands to nothing.
         let matched = find_matches("a", "(a)(b)?", regex, MAX_MATCHES).0[0].clone();
         assert_eq!(
-            expand_replacement("[$2][$9]", &matched, "a", true),
+            expand_replacement("[$2][$9]", &matched, "a", regex),
             "[][$9]"
         );
     }
