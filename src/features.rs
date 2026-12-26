@@ -3603,7 +3603,8 @@ fn version_at_least(version: &str, floor: &str) -> bool {
     let parts = |v: &str| {
         v.split('.')
             .map(|part| {
-                part.chars()
+                part.trim_start_matches(|c: char| !c.is_ascii_digit)
+                    .chars()
                     .take_while(char::is_ascii_digit)
                     .collect::<String>()
                     .parse::<u64>()
@@ -8042,6 +8043,35 @@ mod tests {
             None
         );
         assert_eq!(pal_queue_note("Miso", "running", "antigravity", None), None);
+        // Pal always-send wait reasons (v1 palQueueNote):
+        // joining providers say nothing, the rest name
+        // when the Pal reads it.
+        assert_eq!(pal_queue_note("Riri", "running", "claude-code", None), None);
+        assert_eq!(
+            pal_queue_note("Riri", "running", "cursor", None).as_deref(),
+            Some("Riri reads this next")
+        );
+        assert_eq!(
+            pal_queue_note("", "running", "grok-build", None).as_deref(),
+            Some("your Pal reads this next")
+        );
+        assert_eq!(
+            pal_queue_note("Riri", "running", "opencode", None).as_deref(),
+            Some("Riri reads this next")
+        );
+        assert_eq!(
+            pal_queue_note("Riri", "awaiting-approval", "claude-code", None).as_deref(),
+            Some("Answer above and Riri reads this")
+        );
+        assert_eq!(pal_queue_note("Riri", "idle", "cursor", None), None);
+        assert_eq!(
+            pal_queue_note("Riri", "running", "antigravity", Some("1.4.2")).as_deref(),
+            Some("Riri reads this next")
+        );
+        assert_eq!(
+            pal_queue_note("Riri", "running", "antigravity", Some("1.5.0")),
+            None
+        );
         // Wire shapes (v1 store.ts).
         let (method, params) = Call::QueueMove {
             thread_id: "t1".into(),

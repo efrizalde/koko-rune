@@ -1187,7 +1187,7 @@ fn model_strip(
     let model_text = if chosen {
         pal.model_label.clone()
     } else {
-        "Select a model".to_owned()
+        "Computer default".to_owned()
     };
     let amber = amber(t);
     let mut strip = row()
