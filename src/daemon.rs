@@ -8189,6 +8189,7 @@ mod tests {
                 period: 2,
                 group: 0,
                 since: Some("2026-11-23T00:00:00Z".into()),
+                timeline: false,
             },
         )
         .unwrap();

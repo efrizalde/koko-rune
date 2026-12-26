@@ -525,6 +525,14 @@ pub struct UsageRow {
     /// No price known for this row (v1 `unpriced`): the
     /// model-group row offers Set price.
     pub unpriced: bool,
+    /// Provider kind when split by provider (v1
+    /// `split_by_provider`); `None` on old daemons.
+    pub provider: Option<String>,
+    /// Turns with no usage measurement (v1
+    /// `unmeasured_turns`): cost/tokens may be unknown.
+    pub unmeasured_turns: u64,
+    /// Partially measured turns (v1 `partial_turns`).
+    pub partial_turns: u64,
 }
 
 /// Parsed `usage.summary` result.
@@ -561,6 +569,12 @@ fn usage_row(value: &Value) -> UsageRow {
             .get("unpriced")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        provider: value
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        unmeasured_turns: count(value, "unmeasured_turns"),
+        partial_turns: count(value, "partial_turns"),
     }
 }
 
@@ -640,6 +654,272 @@ pub fn since_rfc3339(now_unix: i64, days: i64) -> String {
         (day_secs % 3600) / 60,
         day_secs % 60
     )
+}
+
+/// Usage metrics (v1 METRICS): wire value + label.
+pub const USAGE_METRICS: [(&str, &str); 3] =
+    [("cost", "Cost"), ("tokens", "Tokens"), ("turns", "Turns")];
+
+/// Row amount for a metric (v1 `amount`); tokens =
+/// input (incl. cache writes) + output.
+#[expect(clippy::cast_precision_loss, reason = "chart display scale")]
+pub fn usage_amount(row: &UsageRow, metric: usize) -> f64 {
+    match metric {
+        1 => (row.input + row.output) as f64,
+        2 => row.turns as f64,
+        _ => row.cost_usd,
+    }
+}
+
+/// Metric unknown for this row (v1 `missing`): paints
+/// "—", never a faked zero.
+pub fn usage_missing(row: &UsageRow, metric: usize) -> bool {
+    match metric {
+        2 => false,
+        0 => {
+            row.cost_usd == 0.0
+                && !row.estimated
+                && (row.unpriced || (row.turns > 0 && row.unmeasured_turns == row.turns))
+        }
+        _ => row.turns > 0 && row.unmeasured_turns == row.turns,
+    }
+}
+
+/// `since` bound (v1 `rangeStart`): 24h is rolling;
+/// 7/30 start at the UTC day boundary `days - 1` back so
+/// both partial edges are included; all time omits it.
+pub fn usage_since(now_unix: i64, period: usize) -> Option<String> {
+    let days = USAGE_PERIODS.get(period).and_then(|(_, d)| *d)?;
+    let start = if period == 0 {
+        now_unix - 86_400
+    } else {
+        (now_unix.div_euclid(86_400) - days + 1) * 86_400
+    };
+    Some(since_rfc3339(start, 0))
+}
+
+/// Recombine split rows (v1 `combine`): filter to one
+/// provider when set, group by provider or by row key.
+pub fn combine_usage(rows: &[UsageRow], provider: &str, by_provider: usize) -> Vec<UsageRow> {
+    let mut groups: Vec<UsageRow> = Vec::new();
+    for row in rows {
+        if !provider.is_empty() && row.provider.as_deref() != Some(provider) {
+            continue;
+        }
+        let key = if by_provider > 0 {
+            row.provider.clone().unwrap_or_default()
+        } else {
+            row.key.clone()
+        };
+        if let Some(sum) = groups.iter_mut().find(|g| g.key == key) {
+            if sum.provider != row.provider {
+                sum.provider = None;
+            }
+            sum.turns += row.turns;
+            sum.input += row.input;
+            sum.output += row.output;
+            sum.cached += row.cached;
+            sum.cost_usd += row.cost_usd;
+            sum.cache_saved_usd = match (sum.cache_saved_usd, row.cache_saved_usd) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, b) => a.or(b),
+            };
+            sum.estimated |= row.estimated;
+            sum.unpriced |= row.unpriced;
+            sum.unmeasured_turns += row.unmeasured_turns;
+            sum.partial_turns += row.partial_turns;
+        } else {
+            let mut sum = row.clone();
+            sum.key = key;
+            groups.push(sum);
+        }
+    }
+    groups
+}
+
+/// One activity-chart bucket (v1 `Bucket`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivityBucket {
+    /// UTC key: `YYYY-MM-DDTHH`, `YYYY-MM-DD`, `YYYY-MM`.
+    pub key: String,
+    /// Axis label (hour / `Jan 2` / `Jan 26`).
+    pub label: String,
+    /// Per-provider amounts, first-seen order.
+    pub parts: Vec<(String, f64)>,
+    /// Providers whose amount is unknown in this bucket.
+    pub missing: Vec<String>,
+    /// Some data partial (unpriced / unmeasured).
+    pub incomplete: bool,
+}
+
+/// Bucketed timeline (v1 `activity` result).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Activity {
+    /// Buckets oldest first.
+    pub buckets: Vec<ActivityBucket>,
+    /// Turns with no hour, excluded from the chart.
+    pub unknown: u64,
+    /// Months per bucket on all time (1 = monthly).
+    pub stride: i64,
+}
+
+const MONTH_SHORT: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Bucket timeline rows (v1 `activity`): hourly for 24h
+/// (25 partial-edge hours), daily for 7/30, calendar
+/// months coarsened to at most 30 buckets for all time.
+/// All UTC, as v1 (axis is spelled UTC in the UI).
+pub fn activity_buckets(
+    rows: &[UsageRow],
+    period: usize,
+    now_unix: i64,
+    metric: usize,
+    provider: &str,
+) -> Activity {
+    let hourly = period == 0;
+    let monthly = period >= 3;
+    let stamp = since_rfc3339(now_unix, 0);
+    let year: i64 = stamp[..4].parse().unwrap_or(1970);
+    let month: i64 = stamp[5..7].parse().unwrap_or(1);
+    let last_month = year * 12 + month - 1;
+    let mut first_month = last_month;
+    if monthly {
+        for row in rows
+            .iter()
+            .filter(|r| r.key != "unknown" && r.key.len() >= 7)
+        {
+            let y: i64 = row.key[..4].parse().unwrap_or(year);
+            let m: i64 = row.key[5..7].parse().unwrap_or(1);
+            first_month = first_month.min(y * 12 + m - 1);
+        }
+    }
+    let stride = ((last_month - first_month + 1) + 29) / 30;
+    let size = if monthly {
+        ((last_month - first_month) / stride + 1).max(1)
+    } else if hourly {
+        25
+    } else {
+        USAGE_PERIODS[period.min(2)].1.unwrap_or(7)
+    };
+    let unit = if hourly { 3_600 } else { 86_400 };
+    let start = now_unix.div_euclid(unit) - size + 1;
+    let mut buckets: Vec<ActivityBucket> = (0..size)
+        .map(|i| {
+            let (key, label) = if monthly {
+                let m = first_month + i * stride;
+                let (y, mo) = (m.div_euclid(12), m.rem_euclid(12));
+                (
+                    format!("{y:04}-{:02}", mo + 1),
+                    format!(
+                        "{} {:02}",
+                        MONTH_SHORT[usize::try_from(mo).unwrap_or(0).min(11)],
+                        y.rem_euclid(100)
+                    ),
+                )
+            } else {
+                let at = since_rfc3339((start + i) * unit, 0);
+                if hourly {
+                    (at[..13].to_owned(), format!("{}:00", &at[11..13]))
+                } else {
+                    let mo: usize = at[5..7].parse().unwrap_or(1);
+                    let day = at[8..10].trim_start_matches('0');
+                    (
+                        at[..10].to_owned(),
+                        format!("{} {day}", MONTH_SHORT[(mo - 1).min(11)]),
+                    )
+                }
+            };
+            ActivityBucket {
+                key,
+                label,
+                parts: Vec::new(),
+                missing: Vec::new(),
+                incomplete: false,
+            }
+        })
+        .collect();
+    let mut unknown = 0;
+    for row in rows {
+        if !provider.is_empty() && row.provider.as_deref() != Some(provider) {
+            continue;
+        }
+        if row.key == "unknown" {
+            unknown += row.turns;
+            continue;
+        }
+        let index = if monthly {
+            if row.key.len() < 7 {
+                continue;
+            }
+            let y: i64 = row.key[..4].parse().unwrap_or(year);
+            let m: i64 = row.key[5..7].parse().unwrap_or(1);
+            usize::try_from((y * 12 + m - 1 - first_month) / stride).unwrap_or(usize::MAX)
+        } else {
+            match buckets.iter().position(|b| b.key == row.key) {
+                Some(i) => i,
+                None => continue,
+            }
+        };
+        let Some(bucket) = buckets.get_mut(index) else {
+            continue;
+        };
+        let id = row.provider.clone().unwrap_or_default();
+        if usage_missing(row, metric) && !bucket.missing.contains(&id) {
+            bucket.missing.push(id.clone());
+        }
+        bucket.incomplete |=
+            (metric == 0 && row.unpriced) || (metric != 2 && row.unmeasured_turns > 0);
+        let amount = usage_amount(row, metric);
+        if let Some(part) = bucket.parts.iter_mut().find(|(k, _)| *k == id) {
+            part.1 += amount;
+        } else {
+            bucket.parts.push((id, amount));
+        }
+    }
+    Activity {
+        buckets,
+        unknown,
+        stride,
+    }
+}
+
+/// Chart axis ceiling (v1 `ceiling`): four ticks, nice
+/// step from the v1 ladder; 0 when there is no data.
+pub fn usage_ceiling(max: f64, metric: usize) -> f64 {
+    if max <= 0.0 {
+        return 0.0;
+    }
+    let step = 10f64.powf((max / 4.0).log10().floor());
+    let unit = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
+        .into_iter()
+        .find(|n| n * step * 4.0 >= max)
+        .unwrap_or(10.0);
+    let tick = unit * step;
+    (if metric == 0 {
+        tick.max(0.01)
+    } else {
+        tick.ceil()
+    }) * 4.0
+}
+
+/// Provider chart colour (v1 ActivityChart COLORS,
+/// dark/light pair); unknown providers share slate.
+pub fn provider_color(key: &str, light: usize) -> u32 {
+    let pair = match key {
+        "claude-code" => (0xF0_8555, 0xC8_5728),
+        "codex" => (0xE4_E6EF, 0x3B_4558),
+        "omp" => (0x45_C6AE, 0x14_8477),
+        "antigravity" => (0xA0_8BEF, 0x78_53CA),
+        "opencode" => (0x62_9FF9, 0x23_68CC),
+        "pi" => (0xDF_71AC, 0xBE_4081),
+        "cursor" => (0x4A_BBD9, 0x16_89A6),
+        "grok-build" => (0x99_C750, 0x65_8E24),
+        "acp" => (0xE9_BC5C, 0xAD_7817),
+        _ => return 0x81_92AC,
+    };
+    if light > 0 { pair.1 } else { pair.0 }
 }
 
 // ---------------------------------------------------------------- limits
@@ -3744,6 +4024,9 @@ pub enum Call {
         group: usize,
         /// `since` bound, omitted for all time.
         since: Option<String>,
+        /// Timeline fetch for the activity chart (v1 second
+        /// call): `day_hour` for 24h, else `day`.
+        timeline: bool,
     },
     /// `usage.limits {cached, all_accounts, pooled,
     /// refresh?, untracked_providers}` (+ accounts list
@@ -4074,9 +4357,19 @@ impl Call {
                 "threads.goal.clear",
                 json!({ "thread_id": thread_id, "expected_revision": expected_revision }),
             ),
-            Self::Usage { group, since, .. } => {
+            Self::Usage {
+                period,
+                group,
+                since,
+                timeline,
+            } => {
+                let group_by = if *timeline {
+                    if *period == 0 { "day_hour" } else { "day" }
+                } else {
+                    USAGE_GROUPS[(*group).min(USAGE_GROUPS.len() - 1)].0
+                };
                 let mut params = json!({
-                    "group_by": USAGE_GROUPS[(*group).min(USAGE_GROUPS.len() - 1)].0,
+                    "group_by": group_by,
                     "pooled": true,
                     "split_by_provider": true,
                     "api_equivalent": true,
@@ -4453,6 +4746,14 @@ pub struct Features {
     pub usage_group: usize,
     /// Usage fetch requested for the current selection.
     pub usage_requested: bool,
+    /// Activity-chart timeline rows (v1 second summary).
+    pub usage_timeline: Vec<UsageRow>,
+    /// Fetch instant for bucket edges (v1 `now`).
+    pub usage_now: i64,
+    /// Chart metric index into `USAGE_METRICS`.
+    pub usage_metric: usize,
+    /// Provider filter (v1 selected; empty = all).
+    pub usage_provider: String,
     /// Limits tab selected (v1 TABS; default Usage).
     pub limits_tab: bool,
     /// Limits page data; `None` = not loaded yet.
@@ -4582,9 +4883,13 @@ impl Default for Features {
             usage: None,
             usage_loading: false,
             usage_error: None,
-            usage_period: 2, // Last 30 days (v1 default period)
+            usage_period: 1, // Last 7 days (v1 useState('7'))
             usage_group: 0,
             usage_requested: false,
+            usage_timeline: Vec::new(),
+            usage_now: 0,
+            usage_metric: 0,
+            usage_provider: String::new(),
             limits_tab: false,
             limits: None,
             limits_loading: false,
@@ -6440,6 +6745,16 @@ impl Features {
                 self.goal_error = Some(format!("Couldn't clear the goal. {reason}"));
                 None
             }
+            (Call::Usage { timeline: true, .. }, Ok(value)) => {
+                // Chart series only; the summary settle owns
+                // loading/error so a timeline answer never
+                // relabels the table (v1 keeps one frame).
+                if let Some(summary) = parse_usage(&value) {
+                    self.usage_timeline = summary.rows;
+                }
+                None
+            }
+            (Call::Usage { timeline: true, .. }, Err(_)) => None,
             (Call::Usage { .. }, Ok(value)) => {
                 self.usage_loading = false;
                 match parse_usage(&value) {
@@ -7486,6 +7801,53 @@ mod tests {
     }
 
     #[test]
+    fn activity_buckets_match_v1() {
+        // 2026-12-26T12:00:00Z.
+        let now = 1_798_286_400;
+        assert_eq!(usage_since(now, 0).unwrap(), "2026-12-25T12:00:00Z");
+        assert_eq!(usage_since(now, 1).unwrap(), "2026-12-20T00:00:00Z");
+        assert_eq!(usage_since(now, 3), None);
+        let row = |key: &str, provider: &str, cost: f64| {
+            parse_usage(&json!({
+                "rows": [{ "key": key, "provider": provider, "turns": 2,
+                           "usage": { "input_tokens": 10, "output_tokens": 5 },
+                           "cost_usd": cost }],
+                "total": { "key": "", "turns": 0, "usage": {} },
+            }))
+            .unwrap()
+            .rows
+            .remove(0)
+        };
+        let rows = vec![
+            row("2026-12-26", "codex", 4.0),
+            row("2026-12-26", "pi", 1.0),
+            row("2026-12-20", "codex", 2.0),
+            row("unknown", "codex", 9.0),
+            row("2026-12-19", "codex", 9.0),
+        ];
+        let daily = activity_buckets(&rows, 1, now, 0, "");
+        assert_eq!(daily.buckets.len(), 7);
+        assert_eq!(daily.buckets[0].label, "Dec 20");
+        assert_eq!(daily.buckets[6].parts.len(), 2);
+        assert_eq!(daily.unknown, 2);
+        let filtered = activity_buckets(&rows, 1, now, 0, "pi");
+        assert_eq!(filtered.buckets[6].parts, vec![("pi".to_owned(), 1.0)]);
+        let hourly = activity_buckets(&[row("2026-12-26T12", "codex", 1.0)], 0, now, 2, "");
+        assert_eq!(hourly.buckets.len(), 25);
+        assert_eq!(hourly.buckets[24].label, "12:00");
+        assert_eq!(hourly.buckets[24].parts[0].1, 2.0);
+        let monthly = activity_buckets(&[row("2024-01-15", "codex", 1.0)], 3, now, 0, "");
+        assert!(monthly.stride > 1 && monthly.buckets.len() <= 30);
+        assert_eq!(usage_ceiling(0.0, 0), 0.0);
+        assert_eq!(usage_ceiling(9.0, 0), 10.0);
+        let providers = combine_usage(&rows, "", 1);
+        assert_eq!(
+            providers.iter().find(|r| r.key == "codex").unwrap().turns,
+            8
+        );
+    }
+
+    #[test]
     fn aside_cap_and_settle() {
         let mut f = Features::default();
         for i in 0..4 {
@@ -7762,8 +8124,17 @@ mod tests {
             period: 3,
             group: 1,
             since: None,
+            timeline: false,
         }
         .rpc();
+        let (_, timeline) = Call::Usage {
+            period: 0,
+            group: 0,
+            since: None,
+            timeline: true,
+        }
+        .rpc();
+        assert_eq!(timeline["group_by"], json!("day_hour"));
         assert_eq!(method, "usage.summary");
         assert_eq!(params["group_by"], json!("model"));
         assert!(params.get("since").is_none(), "all time omits since");
