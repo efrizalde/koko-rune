@@ -929,13 +929,14 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
                     .child(label("Effort", 12.0, 400.0, t.dim(0.62)));
             for effort in efforts {
                 let active = form.model.effort.as_deref() == Some(effort.as_str());
+                let picked = effort.clone();
                 chips = chips.child(chip(
                     &format!("create-pal-effort-{effort}"),
                     &crate::effort_label(&effort),
                     active,
                     t,
                     move |s: &mut State| {
-                        s.pals_ui.create.model.effort = Some(effort.clone());
+                        s.pals_ui.create.model.effort = Some(picked.clone());
                     },
                 ));
             }
@@ -954,6 +955,7 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
                     .as_ref()
                     .is_some_and(|provider| &provider.instance == instance);
                 let instance = instance.clone();
+                let picked = instance.clone();
                 chips = chips.child(chip(
                     &format!("create-pal-account-{instance}"),
                     &instance,
@@ -961,7 +963,7 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
                     t,
                     move |s: &mut State| {
                         if let Some(provider) = &mut s.pals_ui.create.model.provider {
-                            provider.instance.clone_from(&instance);
+                            provider.instance.clone_from(&picked);
                         }
                     },
                 ));
