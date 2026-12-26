@@ -307,15 +307,8 @@ impl TaskStatus {
         Self::Canceled,
     ];
 
-    /// Next user-settable status (v1 `USER_STATUSES` cycle).
-    const fn next_user(self) -> Self {
-        match self {
-            Self::Inbox => Self::Todo,
-            Self::Todo => Self::Done,
-            Self::Done => Self::Canceled,
-            _ => Self::Inbox,
-        }
-    }
+    /// User-settable statuses (v1 `USER_STATUSES`, menu order).
+    const USER: [Self; 4] = [Self::Inbox, Self::Todo, Self::Done, Self::Canceled];
 
     /// Wire word (v1 `TaskStatus`).
     pub const fn wire(self) -> &'static str {
@@ -522,6 +515,18 @@ impl TaskCall {
         }
     }
 }
+
+/// Open task property menu (v1 `menu: 'status'|'priority'`,
+/// `TaskMenus.tsx`): applies to the selection, else the
+/// open/focused task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskMenu {
+    Status,
+    Priority,
+}
+
+/// Priority labels (v1 `PRIORITY_LABEL`, menu order 0..=4).
+const PRIORITY_LABELS: [&str; 5] = ["No priority", "Urgent", "High", "Medium", "Low"];
 
 /// Tasks sidebar filter (v1 `TaskFilter` head rows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1210,8 +1215,16 @@ pub struct Rest {
     /// Last mutation failure line (v1 toast, inline here:
     /// no toast surface in this app yet).
     pub task_problem: Option<String>,
-    /// Soft-deleted task id offering Undo (v1 toast action).
-    pub task_deleted: Option<String>,
+    /// Soft-deleted task ids offering Undo (v1 toast
+    /// action; a batch delete offers one Undo for all).
+    pub task_deleted: Vec<String>,
+    /// Selected task identities (v1 `selected` set; daemon
+    /// id, seeded key): x / checkbox / Cmd+A / Shift range.
+    pub task_selected: Vec<String>,
+    /// Range-pick anchor identity (v1 `anchor`).
+    pub task_anchor: Option<String>,
+    /// Open status/priority menu (v1 `menu`).
+    pub task_menu: Option<TaskMenu>,
     /// Quick-add create in flight (v1 `busy`).
     pub task_creating: bool,
     /// Live calls queued for the daemon client.
@@ -1392,7 +1405,10 @@ impl Default for Rest {
             task_loading: false,
             task_error: None,
             task_problem: None,
-            task_deleted: None,
+            task_deleted: Vec::new(),
+            task_selected: Vec::new(),
+            task_anchor: None,
+            task_menu: None,
             task_creating: false,
             task_outbox: Vec::new(),
             task_filter: TaskFilter::All,
@@ -2603,6 +2619,20 @@ impl Rest {
         }
     }
 
+    /// Selection identities that no longer name a row drop
+    /// (v1 prunes `selected` to tasks still shown/known).
+    fn prune_task_selection(&mut self) {
+        let known: Vec<String> = self.tasks.iter().map(task_ident).collect();
+        self.task_selected.retain(|sel| known.contains(sel));
+        if self
+            .task_anchor
+            .as_ref()
+            .is_some_and(|anchor| !known.contains(anchor))
+        {
+            self.task_anchor = None;
+        }
+    }
+
     /// `tasks.items.list` answered: replace (v1), rows in
     /// daemon order — the list view groups by status and
     /// rank order inside a group is the daemon's.
@@ -2610,6 +2640,7 @@ impl Rest {
         self.load_task_hints_once();
         let open = self.open_task_id();
         self.tasks = tasks;
+        self.prune_task_selection();
         self.task_loaded = true;
         self.task_loading = false;
         self.task_error = None;
@@ -2642,6 +2673,7 @@ impl Rest {
         if let Some(id) = deleted_id {
             let open = self.open_task_id();
             self.tasks.retain(|row| row.id != id);
+            self.task_selected.retain(|sel| sel != &id);
             if open.as_deref() == Some(id.as_str()) {
                 self.task_open = None;
             } else {
@@ -2689,8 +2721,8 @@ impl Rest {
                     self.apply_task(task);
                 }
                 self.task_problem = None;
-                if matches!(call, TaskCall::Restore { .. }) {
-                    self.task_deleted = None;
+                if let TaskCall::Restore { id } = call {
+                    self.task_deleted.retain(|gone| gone != id);
                 }
             }
             TaskCall::Delete { id } => {
@@ -2701,7 +2733,10 @@ impl Rest {
                 } else {
                     self.reopen(open);
                 }
-                self.task_deleted = Some(id.clone());
+                self.task_selected.retain(|sel| sel != id);
+                if !self.task_deleted.contains(id) {
+                    self.task_deleted.push(id.clone());
+                }
                 self.task_problem = None;
             }
             TaskCall::Send { key, .. } => {
@@ -5419,14 +5454,13 @@ fn task_sequence(s: &State) -> Vec<usize> {
 /// handler, 3a8730e): the hints bar's keys are real.
 /// ⌘N/C quick-add, j/k/↑↓ move focus (in the detail they
 /// open the next/previous task), ←/→ cross board columns,
-/// Enter opens, S/P cycle status/priority (v1 opens the
-/// status/priority menu; the menu is still owed, the
-/// detail cycle buttons are the standing substitute),
-/// ⌘↵ opens the run composer, ⌘⌫ asks the existing
-/// delete confirm (v1 deletes at once with Undo),
-/// Esc closes the composer / leaves the detail / clears
-/// focus. Selection keys (x, ⌘A, ⇧j/k range) stay owed
-/// with the selection/batch bar. Plain keys yield while
+/// Enter opens, S/P open the status/priority menu on the
+/// targets (selection, else open/focused), x toggles
+/// selection, ⌘A selects the sequence, ⇧j/k/↑↓ range-picks,
+/// ⌘↵ opens the run composer, ⌘⌫ deletes a selection at
+/// once with Undo (single task still asks the confirm),
+/// Esc closes menu/composer / leaves the detail / clears
+/// selection / clears focus. Plain keys yield while
 /// typing in a tasks field, quick-add, or the composer.
 fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
     if s.rest.page != Page::Tasks
@@ -5443,6 +5477,26 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
         s.rest.task_open = None;
         s.rest.task_quick_open = true;
         return true;
+    }
+    if s.rest.task_menu.is_some() {
+        if ev.key == Key::Escape {
+            s.rest.task_menu = None;
+            return true;
+        }
+        if let Key::Text(text) = &ev.key {
+            match text.to_lowercase().as_str() {
+                "s" => {
+                    s.rest.task_menu = Some(TaskMenu::Status);
+                    return true;
+                }
+                "p" => {
+                    s.rest.task_menu = Some(TaskMenu::Priority);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        return false;
     }
     let current = s
         .rest
@@ -5468,6 +5522,8 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
             // v1 openTask(null) also puts the composer away.
             s.rest.task_open = None;
             s.rest.task_run_open = None;
+        } else if !s.rest.task_selected.is_empty() {
+            s.rest.task_selected.clear();
         } else {
             s.rest.task_focused = None;
         }
@@ -5476,7 +5532,23 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
     if s.rest.task_typing || s.rest.task_quick_open || s.rest.task_run_open.is_some() {
         return false;
     }
+    if cmd && ev.is_command('a') && !ev.mods.shift && s.rest.task_open.is_none() {
+        let sequence = task_sequence(s);
+        s.rest.task_selected = sequence
+            .iter()
+            .map(|i| task_ident(&s.rest.tasks[*i]))
+            .collect();
+        s.rest.task_anchor = sequence.first().map(|i| task_ident(&s.rest.tasks[*i]));
+        return true;
+    }
     if cmd && ev.key == Key::Backspace {
+        // A selection deletes at once (v1); a lone task
+        // keeps the existing confirm.
+        let selected = selected_task_indices(s);
+        if s.rest.task_open.is_none() && !selected.is_empty() {
+            delete_tasks_many(s, &selected);
+            return true;
+        }
         let Some(i) = current else { return false };
         let title = s.rest.tasks[i].title.clone();
         s.rest.dialog = Some(Dialog::Confirm {
@@ -5504,16 +5576,31 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
             true
         }
         "s" | "p" => {
-            let Some(i) = current else { return false };
-            if text == "s" {
-                cycle_status(s, i);
-            } else {
-                cycle_priority(s, i);
+            if task_targets(s).is_empty() {
+                return false;
             }
+            s.rest.task_menu = Some(if text == "s" {
+                TaskMenu::Status
+            } else {
+                TaskMenu::Priority
+            });
+            true
+        }
+        "x" => {
+            if s.rest.task_open.is_some() {
+                return false;
+            }
+            let Some(i) = current else { return false };
+            pick_task(s, i, false);
             true
         }
         "j" | "k" => {
             move_task_focus(s, if text == "j" { Step::Next } else { Step::Prev });
+            if ev.mods.shift && s.rest.task_open.is_none() {
+                if let Some(i) = s.rest.task_focused {
+                    pick_task(s, i, true);
+                }
+            }
             true
         }
         _ if ev.key == Key::Down || ev.key == Key::Up => {
@@ -5525,6 +5612,11 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
                     Step::Prev
                 },
             );
+            if ev.mods.shift && s.rest.task_open.is_none() {
+                if let Some(i) = s.rest.task_focused {
+                    pick_task(s, i, true);
+                }
+            }
             true
         }
         _ if ev.key == Key::Enter => {
@@ -8825,6 +8917,11 @@ fn tasks_sidebar(s: &State, t: Tokens) -> El {
                         .on_press(move |s: &mut State| {
                             s.rest.task_filter = filter;
                             s.rest.task_open = None;
+                            let shown: Vec<String> = visible_tasks(s)
+                                .iter()
+                                .map(|i| task_ident(&s.rest.tasks[*i]))
+                                .collect();
+                            s.rest.task_selected.retain(|sel| shown.contains(sel));
                         })
                         .child(el().w(16.0).center().child(glyph))
                         .child(
@@ -8924,75 +9021,101 @@ fn task_row(s: &State, i: usize, t: Tokens) -> El {
         4 => icon(&BARS, 14.0).color(t.dim(0.35)),
         _ => label("···", 12.0, 400.0, t.dim(0.4)),
     };
+    let selected = s.rest.task_selected.contains(&task_ident(task));
+    let focused = s.rest.task_focused == Some(i);
     row()
         .key(format!("task-row-{i}"))
-        .role("button")
-        .label(task.title.clone())
         .h(40.0)
         .items_center()
         .pl(9.0)
         .pr(20.0)
-        // v1 focused row wash (tasks.css focused step).
-        .fill(if s.rest.task_focused == Some(i) {
+        // v1 row wash steps: selected > focused > hover.
+        .fill(if selected {
+            t.wash(if t.dark { 0.095 } else { 0.08 })
+        } else if focused {
             t.wash(0.06)
         } else {
             Color::TRANSPARENT
         })
         .hover(t.wash(0.035))
-        .press_fill(t.wash(0.06))
-        .on_press(move |s: &mut State| {
-            s.rest.task_focused = Some(i);
-            s.rest.task_open = Some(i);
-        })
-        .child(el().size(16.0, 16.0).radius(5.0).border(1.2, t.wash(0.22)))
-        .child(el().w(10.0))
-        .child(el().w(16.0).center().child(priority))
-        .child(el().w(12.0))
         .child(
-            label(&task.key, 12.0, 400.0, t.dim(0.45))
-                .w(40.0)
-                .truncate(),
-        )
-        .child(el().w(6.0))
-        .child(
-            el().w(26.0)
-                .h(30.0)
-                .items_center()
+            el().key(format!("task-select-{i}"))
+                .role("button")
+                .label(format!("Select {}", task.title))
+                .a11y_selected(selected)
+                .size(16.0, 16.0)
+                .radius(5.0)
                 .center()
-                .child(status_glyph(task.status, t)),
-        )
-        .child(el().w(8.0))
-        .child(
-            label(
-                &task.title,
-                13.0,
-                400.0,
-                if matches!(task.status, TaskStatus::Done | TaskStatus::Canceled) {
-                    t.dim(0.55)
+                .fill(if selected { t.text } else { Color::TRANSPARENT })
+                .border(1.2, t.wash(0.22))
+                .on_press(move |s: &mut State| pick_task(s, i, false))
+                .child(if selected {
+                    icon(&CHECK, 11.0).color(t.composer)
                 } else {
-                    t.text
-                },
-            )
-            .grow(1.0)
-            .shrink()
-            .truncate(),
+                    el().size(11.0, 11.0)
+                }),
         )
+        .child(el().w(10.0))
         .child(
             row()
-                .w(163.0)
+                .key(format!("task-open-{i}"))
+                .role("button")
+                .label(task.title.clone())
+                .grow(1.0)
                 .items_center()
-                .gap(8.0)
+                .press_fill(t.wash(0.06))
+                .on_press(move |s: &mut State| {
+                    s.rest.task_focused = Some(i);
+                    s.rest.task_open = Some(i);
+                })
+                .child(el().w(16.0).center().child(priority))
+                .child(el().w(12.0))
                 .child(
-                    el().size(7.0, 7.0)
-                        .radius(4.0)
-                        .fill(project_color(&task.project)),
-                )
-                .child(
-                    label(&task.project, 12.0, 400.0, t.dim(0.6))
-                        .grow(1.0)
+                    label(&task.key, 12.0, 400.0, t.dim(0.45))
+                        .w(40.0)
                         .truncate(),
                 )
-                .child(label(&task.when, 12.0, 400.0, t.dim(0.45))),
+                .child(el().w(6.0))
+                .child(
+                    el().w(26.0)
+                        .h(30.0)
+                        .items_center()
+                        .center()
+                        .child(status_glyph(task.status, t)),
+                )
+                .child(el().w(8.0))
+                .child(
+                    label(
+                        &task.title,
+                        13.0,
+                        400.0,
+                        if matches!(task.status, TaskStatus::Done | TaskStatus::Canceled) {
+                            t.dim(0.55)
+                        } else {
+                            t.text
+                        },
+                    )
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+                )
+                .child(
+                    row()
+                        .w(163.0)
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            el().size(7.0, 7.0)
+                                .radius(4.0)
+                                .fill(project_color(&task.project)),
+                        )
+                        .child(
+                            label(&task.project, 12.0, 400.0, t.dim(0.6))
+                                .grow(1.0)
+                                .truncate(),
+                        )
+                        .child(label(&task.when, 12.0, 400.0, t.dim(0.45))),
+                ),
         )
 }
 
@@ -9058,44 +9181,150 @@ fn submit_quick(s: &mut State) {
         .push(TaskCall::Create { title, project_id });
 }
 
-/// Detail status cycle: seeded mutates locally; live queues
-/// the user-status update and paints the settle, not the
-/// click (v1 `updateTask`).
-fn cycle_status(s: &mut State, i: usize) {
-    let Some(task) = s.rest.tasks.get(i) else {
-        return;
-    };
-    let next = task.status.next_user();
-    if s.rest.tasks_seeded || task.id.is_empty() {
-        if let Some(task) = s.rest.tasks.get_mut(i) {
-            task.status = next;
-        }
-        return;
+/// Selection identity: daemon id live, key seeded (v1
+/// selects by id; seeded rows have none).
+fn task_ident(task: &Task) -> String {
+    if task.id.is_empty() {
+        task.key.clone()
+    } else {
+        task.id.clone()
     }
-    let id = task.id.clone();
-    s.rest.task_problem = None;
-    s.rest
-        .task_outbox
-        .push(TaskCall::SetStatus { id, status: next });
 }
 
-/// Detail priority cycle, same settle discipline.
-fn cycle_priority(s: &mut State, i: usize) {
+/// Selected row indices, selection order kept.
+fn selected_task_indices(s: &State) -> Vec<usize> {
+    s.rest
+        .task_selected
+        .iter()
+        .filter_map(|sel| {
+            s.rest
+                .tasks
+                .iter()
+                .position(|task| &task_ident(task) == sel)
+        })
+        .collect()
+}
+
+/// Menu/delete targets (v1 `targets`): the selection on
+/// the list, else the open/focused task.
+fn task_targets(s: &State) -> Vec<usize> {
+    if s.rest.task_open.is_none() {
+        let selected = selected_task_indices(s);
+        if !selected.is_empty() {
+            return selected;
+        }
+    }
+    s.rest
+        .task_open
+        .filter(|i| *i < s.rest.tasks.len())
+        .or_else(|| s.rest.task_focused.filter(|i| *i < s.rest.tasks.len()))
+        .into_iter()
+        .collect()
+}
+
+/// Toggle/range-pick a row (v1 `pick`): plain toggles and
+/// re-anchors; range adds the anchor..row span of the
+/// painted sequence and keeps the anchor. Focus follows.
+fn pick_task(s: &mut State, i: usize, range: bool) {
     let Some(task) = s.rest.tasks.get(i) else {
         return;
     };
-    let next = (task.priority + 1) % 5;
-    if s.rest.tasks_seeded || task.id.is_empty() {
-        if let Some(task) = s.rest.tasks.get_mut(i) {
-            task.priority = next;
+    let id = task_ident(task);
+    let sequence = task_sequence(s);
+    let anchor_at = s.rest.task_anchor.as_ref().and_then(|anchor| {
+        sequence
+            .iter()
+            .position(|j| &task_ident(&s.rest.tasks[*j]) == anchor)
+    });
+    let at = sequence.iter().position(|j| *j == i);
+    if range && let (Some(a), Some(b)) = (anchor_at, at) {
+        for j in &sequence[a.min(b)..=a.max(b)] {
+            let span_id = task_ident(&s.rest.tasks[*j]);
+            if !s.rest.task_selected.contains(&span_id) {
+                s.rest.task_selected.push(span_id);
+            }
         }
-        return;
+        if s.rest.task_anchor.is_none() {
+            s.rest.task_anchor = Some(id);
+        }
+    } else if let Some(pos) = s.rest.task_selected.iter().position(|sel| sel == &id) {
+        s.rest.task_selected.remove(pos);
+        s.rest.task_anchor = Some(id);
+    } else {
+        s.rest.task_selected.push(id.clone());
+        s.rest.task_anchor = Some(id);
     }
-    let id = task.id.clone();
-    s.rest.task_problem = None;
-    s.rest
-        .task_outbox
-        .push(TaskCall::SetPriority { id, priority: next });
+    s.rest.task_focused = Some(i);
+}
+
+/// Apply a status to every target (v1 `updateMany`): each
+/// live row queues its own update and settles on its own;
+/// seeded rows mutate locally.
+fn set_task_status_many(s: &mut State, targets: &[usize], status: TaskStatus) {
+    for &i in targets {
+        let Some(task) = s.rest.tasks.get(i) else {
+            continue;
+        };
+        if s.rest.tasks_seeded || task.id.is_empty() {
+            s.rest.tasks[i].status = status;
+        } else {
+            let id = task.id.clone();
+            s.rest.task_problem = None;
+            s.rest.task_outbox.push(TaskCall::SetStatus { id, status });
+        }
+    }
+    s.rest.task_menu = None;
+}
+
+/// Apply a priority to every target, same discipline.
+fn set_task_priority_many(s: &mut State, targets: &[usize], priority: usize) {
+    for &i in targets {
+        let Some(task) = s.rest.tasks.get(i) else {
+            continue;
+        };
+        if s.rest.tasks_seeded || task.id.is_empty() {
+            s.rest.tasks[i].priority = priority;
+        } else {
+            let id = task.id.clone();
+            s.rest.task_problem = None;
+            s.rest
+                .task_outbox
+                .push(TaskCall::SetPriority { id, priority });
+        }
+    }
+    s.rest.task_menu = None;
+}
+
+/// Delete every target at once (v1 `deleteTasks`, bar /
+/// Cmd+Backspace on a selection): live rows queue soft
+/// deletes and drop on settle under one Undo; seeded rows
+/// drop locally. Selection clears for the deleted rows.
+fn delete_tasks_many(s: &mut State, targets: &[usize]) {
+    let mut seeded_drop: Vec<usize> = Vec::new();
+    for &i in targets {
+        let Some(task) = s.rest.tasks.get(i) else {
+            continue;
+        };
+        let ident = task_ident(task);
+        s.rest.task_selected.retain(|sel| sel != &ident);
+        if s.rest.tasks_seeded || task.id.is_empty() {
+            seeded_drop.push(i);
+        } else {
+            let id = task.id.clone();
+            s.rest.task_problem = None;
+            s.rest.task_outbox.push(TaskCall::Delete { id });
+        }
+    }
+    seeded_drop.sort_unstable_by(|a, b| b.cmp(a));
+    for i in seeded_drop {
+        if i < s.rest.tasks.len() {
+            s.rest.tasks.remove(i);
+        }
+    }
+    if s.rest.task_open.is_some_and(|i| i >= s.rest.tasks.len()) {
+        s.rest.task_open = None;
+    }
+    s.rest.task_menu = None;
 }
 
 /// Criterion toggle: seeded flips locally; live rewrites
@@ -9270,16 +9499,22 @@ fn task_notice(s: &State, t: Tokens) -> El {
                 },
             ));
     }
-    if s.rest.task_deleted.is_some() {
+    if !s.rest.task_deleted.is_empty() {
+        let n = s.rest.task_deleted.len();
+        let copy = if n == 1 {
+            "Task deleted".to_owned()
+        } else {
+            format!("{n} tasks deleted")
+        };
         return row()
             .key("task-deleted")
             .items_center()
             .gap(8.0)
             .px(20.0)
             .py(8.0)
-            .child(label("Task deleted", 12.5, 400.0, t.dim(0.7)).grow(1.0))
+            .child(label(&copy, 12.5, 400.0, t.dim(0.7)).grow(1.0))
             .child(button("task-undo-delete", "Undo", t, |s: &mut State| {
-                if let Some(id) = s.rest.task_deleted.take() {
+                for id in std::mem::take(&mut s.rest.task_deleted) {
                     s.rest.task_outbox.push(TaskCall::Restore { id });
                 }
             }))
@@ -9288,7 +9523,7 @@ fn task_notice(s: &State, t: Tokens) -> El {
                 "Dismiss",
                 t,
                 |s: &mut State| {
-                    s.rest.task_deleted = None;
+                    s.rest.task_deleted.clear();
                 },
             ));
     }
@@ -9412,6 +9647,155 @@ pub fn tasks_header_controls(s: &State, t: Tokens) -> El {
                 .child(label("Display", 13.0, 500.0, t.text))
                 .child(icon(&CHEV_D, 11.0).color(t.dim(0.5))),
         )
+}
+
+/// Selection bar (v1 `SelectionBar.tsx`): raised 44 pill
+/// centred over the page foot, "{n} selected" + Status /
+/// Priority menus + Delete + Clear. v1's primary Send to
+/// agent opens the batch composer (`send_batch`), still
+/// owed, so no send button paints here.
+fn task_selection_bar(s: &State, t: Tokens) -> El {
+    let selected = selected_task_indices(s);
+    if selected.is_empty() || s.rest.task_open.is_some() {
+        return el().size(0.0, 0.0);
+    }
+    let n = selected.len();
+    row()
+        .key("task-selection")
+        .items_center()
+        .justify_center()
+        .pb(12.0)
+        .child(
+            row()
+                .h(44.0)
+                .items_center()
+                .gap(4.0)
+                .padding(6.0)
+                .radius(14.0)
+                .fill(t.popover)
+                .border(0.6, t.card_edge)
+                .shadow(10.0, 28.0, Color::BLACK.alpha(0.18))
+                .child(
+                    label(&format!("{n} selected"), 13.0, 500.0, t.text)
+                        .pl(10.0)
+                        .pr(12.0),
+                )
+                .child(button("task-batch-status", "Status", t, |s: &mut State| {
+                    s.rest.task_menu = Some(TaskMenu::Status);
+                }))
+                .child(button(
+                    "task-batch-priority",
+                    "Priority",
+                    t,
+                    |s: &mut State| {
+                        s.rest.task_menu = Some(TaskMenu::Priority);
+                    },
+                ))
+                .child(ghost(
+                    "task-selection-delete",
+                    "Delete",
+                    t,
+                    |s: &mut State| {
+                        let targets = selected_task_indices(s);
+                        delete_tasks_many(s, &targets);
+                    },
+                ))
+                .child(ghost(
+                    "task-selection-clear",
+                    "Clear selection",
+                    t,
+                    |s: &mut State| {
+                        s.rest.task_selected.clear();
+                        s.rest.task_menu = None;
+                    },
+                )),
+        )
+}
+
+/// Status/priority menu (v1 `TaskMenus.tsx`): user
+/// statuses / priorities in menu order, checked when every
+/// target already carries the value; picking applies to
+/// all targets (`updateMany`). Paints over the selection
+/// bar, or under the detail property row when open there.
+fn task_menu_view(s: &State, t: Tokens) -> Option<El> {
+    let menu = s.rest.task_menu?;
+    if s.rest.page != Page::Tasks {
+        return None;
+    }
+    let targets = task_targets(s);
+    if targets.is_empty() {
+        return None;
+    }
+    let item = |key: String, name: &str, checked: bool, on_press: Box<dyn Fn(&mut State)>| {
+        row()
+            .key(key)
+            .role("menuitem")
+            .label(name.to_owned())
+            .a11y_selected(checked)
+            .h(30.0)
+            .items_center()
+            .gap(8.0)
+            .px(8.0)
+            .radius(8.0)
+            .hover(t.wash(0.05))
+            .on_press(move |s: &mut State| on_press(s))
+            .child(label(name, 13.5, 400.0, t.text).grow(1.0))
+            .child(el().size(14.0, 14.0).center().child(if checked {
+                icon(&CHECK, 13.0).color(t.text)
+            } else {
+                el().size(0.0, 0.0)
+            }))
+    };
+    let mut panel = col()
+        .key("task-menu")
+        .w(220.0)
+        .padding(4.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    match menu {
+        TaskMenu::Status => {
+            for status in TaskStatus::USER {
+                let checked = targets.iter().all(|i| s.rest.tasks[*i].status == status);
+                panel = panel.child(item(
+                    format!("task-status-{}", status.wire()),
+                    status.label(),
+                    checked,
+                    Box::new(move |s: &mut State| {
+                        let targets = task_targets(s);
+                        set_task_status_many(s, &targets, status);
+                    }),
+                ));
+            }
+        }
+        TaskMenu::Priority => {
+            for (priority, name) in PRIORITY_LABELS.iter().enumerate() {
+                let checked = targets
+                    .iter()
+                    .all(|i| s.rest.tasks[*i].priority == priority);
+                panel = panel.child(item(
+                    format!("task-priority-{priority}"),
+                    name,
+                    checked,
+                    Box::new(move |s: &mut State| {
+                        let targets = task_targets(s);
+                        set_task_priority_many(s, &targets, priority);
+                    }),
+                ));
+            }
+        }
+    }
+    let rows = match menu {
+        TaskMenu::Status => 4.0,
+        TaskMenu::Priority => 5.0,
+    };
+    let (x, y) = if s.rest.task_open.is_some() {
+        (360.0, 190.0)
+    } else {
+        (560.0, 716.0 - rows * 30.0)
+    };
+    Some(panel.absolute(x, y))
 }
 
 fn tasks_content(s: &State, t: Tokens) -> El {
@@ -9646,33 +10030,44 @@ fn tasks_content(s: &State, t: Tokens) -> El {
             .child(kbd(keys, t))
             .child(label(text, 12.0, 400.0, t.dim(0.5)))
     };
+    body = body.child(task_selection_bar(s, t));
     if !s.rest.task_show_hints {
-        // v1 `footVisible`: hints off (or composer open)
-        // paints no bar at all.
+        // v1 `footVisible`: hints off paints no hints bar;
+        // the selection bar above still shows.
         return body;
     }
-    body.child(
-        row()
-            .h(36.0)
-            // Caps paint y784-801 in the refs, 1px
-            // above the centred row.
-            .pb(2.0)
-            .items_center()
-            .gap(20.0)
-            .px(20.0)
+    let selecting = !selected_task_indices(s).is_empty();
+    let mut hints = row()
+        .h(36.0)
+        // Caps paint y784-801 in the refs, 1px
+        // above the centred row.
+        .pb(2.0)
+        .items_center()
+        .gap(20.0)
+        .px(20.0);
+    if selecting {
+        // v1 Hints selecting variant.
+        hints = hints
+            .child(hint(&["S"], "Status"))
+            .child(hint(&["P"], "Priority"))
+            .child(hint(&["Ctrl", "Enter"], "Send to agent"))
+            .child(hint(&["Ctrl", "Backspace"], "Delete"))
+            .child(hint(&["Ctrl", "A"], "Select all"))
+            .child(hint(&["Esc"], "Clear"));
+    } else {
+        hints = hints
             .child(hint(&["↑", "↓"], "Move"))
             .child(hint(&["Enter"], "Open"))
             .child(hint(&["S"], "Status"))
             .child(hint(&["P"], "Priority"))
-            .child(hint(&["Ctrl", "Enter"], "Send to agent"))
-            .child(el().grow(1.0))
-            .child(ghost(
-                "task-hide-hints",
-                "Hide hints",
-                t,
-                |s: &mut State| s.rest.hide_task_hints(),
-            )),
-    )
+            .child(hint(&["Ctrl", "Enter"], "Send to agent"));
+    }
+    body.child(hints.child(el().grow(1.0)).child(ghost(
+        "task-hide-hints",
+        "Hide hints",
+        t,
+        |s: &mut State| s.rest.hide_task_hints(),
+    )))
 }
 
 fn task_board(s: &State, visible: &[usize], t: Tokens) -> El {
@@ -9716,14 +10111,18 @@ fn task_board(s: &State, visible: &[usize], t: Tokens) -> El {
                     .padding(12.0)
                     .radius(10.0)
                     .fill(t.card)
-                    // v1 focused card: 1.5px ink ring.
+                    // v1 focused/selected card: 1.5px ink ring.
                     .border(
-                        if s.rest.task_focused == Some(i) {
+                        if s.rest.task_focused == Some(i)
+                            || s.rest.task_selected.contains(&task_ident(task))
+                        {
                             1.5
                         } else {
                             0.5
                         },
-                        if s.rest.task_focused == Some(i) {
+                        if s.rest.task_focused == Some(i)
+                            || s.rest.task_selected.contains(&task_ident(task))
+                        {
                             t.wash(0.14)
                         } else {
                             t.wash(0.10)
@@ -9790,13 +10189,17 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
                     "task-status",
                     task.status.label(),
                     t,
-                    move |s: &mut State| cycle_status(s, i),
+                    |s: &mut State| {
+                        s.rest.task_menu = Some(TaskMenu::Status);
+                    },
                 ))
                 .child(button(
                     "task-priority",
-                    ["No priority", "Urgent", "High", "Medium", "Low"][task.priority.min(4)],
+                    PRIORITY_LABELS[task.priority.min(4)],
                     t,
-                    move |s: &mut State| cycle_priority(s, i),
+                    |s: &mut State| {
+                        s.rest.task_menu = Some(TaskMenu::Priority);
+                    },
                 ))
                 .child(label(&task.project, 12.5, 400.0, t.dim(0.55)))
                 .child(el().grow(1.0))
@@ -9815,7 +10218,7 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
             .child(el().h(8.0))
             .child(label(&prose, 14.0, 400.0, t.dim(0.85)).wrap());
     }
-    if s.rest.task_problem.is_some() || s.rest.task_deleted.is_some() {
+    if s.rest.task_problem.is_some() || !s.rest.task_deleted.is_empty() {
         column = column.child(task_notice(s, t));
     }
     if !task.criteria.is_empty() {
@@ -11196,6 +11599,9 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     if let Some(menu) = term_menu(s, t) {
         return Some(menu);
     }
+    if let Some(menu) = task_menu_view(s, t) {
+        return Some(menu);
+    }
     if s.rest.machine_menu_open {
         return Some(machine_menu(s, t));
     }
@@ -11384,10 +11790,16 @@ mod tests {
     }
 
     #[test]
-    fn status_cycle_stays_user_settable() {
-        assert_eq!(TaskStatus::Inbox.next_user(), TaskStatus::Todo);
-        assert_eq!(TaskStatus::Todo.next_user(), TaskStatus::Done);
-        assert_eq!(TaskStatus::Running.next_user(), TaskStatus::Inbox);
+    fn status_menu_stays_user_settable() {
+        assert_eq!(
+            TaskStatus::USER,
+            [
+                TaskStatus::Inbox,
+                TaskStatus::Todo,
+                TaskStatus::Done,
+                TaskStatus::Canceled
+            ]
+        );
     }
 
     #[test]
@@ -11506,7 +11918,7 @@ mod tests {
             None,
         );
         assert!(rest.tasks.is_empty());
-        assert_eq!(rest.task_deleted.as_deref(), Some("k1"));
+        assert_eq!(rest.task_deleted, vec!["k1".to_owned()]);
         rest.apply_task_settled(
             &TaskCall::Restore {
                 id: "k1".to_owned(),
@@ -11514,7 +11926,7 @@ mod tests {
             Some(live_task("k1", 2, "2026-12-09T11:00:00Z")),
         );
         assert_eq!(rest.tasks.len(), 1);
-        assert!(rest.task_deleted.is_none());
+        assert!(rest.task_deleted.is_empty());
     }
 
     #[test]
@@ -12050,7 +12462,7 @@ mod tests {
         assert!(!key(&mut s, &plain, &mut tx));
     }
     #[test]
-    fn tasks_keyboard_moves_opens_and_cycles() {
+    fn tasks_keyboard_moves_opens_and_menus() {
         use rune::Mods;
         let text = |t: &str| KeyEvent {
             key: Key::Text(t.to_owned()),
@@ -12090,12 +12502,19 @@ mod tests {
         assert_eq!(s.rest.task_open, Some(0));
         assert!(key(&mut s, &text("j"), &mut tx));
         assert_eq!(s.rest.task_open, Some(1));
-        // S/P cycle the open task (seeded: local mutate).
+        // S opens the status menu, P switches to priority,
+        // Esc closes it; neither mutates by itself.
         let (status, priority) = (s.rest.tasks[1].status, s.rest.tasks[1].priority);
         assert!(key(&mut s, &text("s"), &mut tx));
-        assert_eq!(s.rest.tasks[1].status, status.next_user());
+        assert_eq!(s.rest.task_menu, Some(TaskMenu::Status));
         assert!(key(&mut s, &text("p"), &mut tx));
-        assert_eq!(s.rest.tasks[1].priority, (priority + 1) % 5);
+        assert_eq!(s.rest.task_menu, Some(TaskMenu::Priority));
+        assert!(key(&mut s, &plain(Key::Escape), &mut tx));
+        assert_eq!(s.rest.task_menu, None);
+        assert_eq!(
+            (s.rest.tasks[1].status, s.rest.tasks[1].priority),
+            (status, priority)
+        );
         // Esc leaves the detail, focus kept; Esc again clears it.
         assert!(key(&mut s, &plain(Key::Escape), &mut tx));
         assert_eq!(s.rest.task_open, None);
@@ -12137,8 +12556,7 @@ mod tests {
         // Board: sequence is columns left to right, arrows cross.
         s.rest.task_view = TaskView::Board;
         s.rest.task_focused = Some(4);
-        // S above cycled task 1 into Inbox, ahead of task 4.
-        assert_eq!(task_sequence(&s)[0], 1, "Inbox column first");
+        assert_eq!(task_sequence(&s)[0], 4, "Inbox column first");
         assert!(key(&mut s, &plain(Key::Right), &mut tx));
         assert_eq!(
             s.rest.tasks[s.rest.task_focused.unwrap()].status,
@@ -12146,6 +12564,117 @@ mod tests {
         );
         assert!(key(&mut s, &plain(Key::Left), &mut tx));
         assert_eq!(s.rest.task_focused, Some(4));
+    }
+
+    #[test]
+    fn tasks_selection_batch_menus_and_delete() {
+        use rune::Mods;
+        let text = |t: &str| KeyEvent {
+            key: Key::Text(t.to_owned()),
+            mods: Mods::default(),
+        };
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        s.rest.seed_scene();
+        s.rest.page = Page::Tasks;
+        // x toggles the focused row; Shift+j range-picks.
+        s.rest.task_focused = Some(0);
+        assert!(key(&mut s, &text("x"), &mut tx));
+        assert_eq!(selected_task_indices(&s), vec![0]);
+        let shift_j = KeyEvent {
+            key: Key::Text("J".to_owned()),
+            mods: Mods::SHIFT,
+        };
+        assert!(key(&mut s, &shift_j, &mut tx));
+        assert_eq!(selected_task_indices(&s), vec![0, 1]);
+        assert!(key(&mut s, &shift_j, &mut tx));
+        assert_eq!(selected_task_indices(&s), vec![0, 1, 2]);
+        // Batch status/priority apply to the selection only.
+        set_task_status_many(&mut s, &selected_task_indices(&s), TaskStatus::Todo);
+        assert!(
+            s.rest.tasks[..3]
+                .iter()
+                .all(|t| t.status == TaskStatus::Todo)
+        );
+        assert_eq!(s.rest.tasks[3].status, TaskStatus::Todo);
+        set_task_priority_many(&mut s, &selected_task_indices(&s), 1);
+        assert!(s.rest.tasks[..3].iter().all(|t| t.priority == 1));
+        // Esc clears selection before focus.
+        assert!(key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default()
+            },
+            &mut tx
+        ));
+        assert!(s.rest.task_selected.is_empty());
+        assert!(s.rest.task_focused.is_some());
+        // Cmd+A selects the painted sequence (Done collapsed out).
+        let cmd_a = KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        assert!(key(&mut s, &cmd_a, &mut tx));
+        assert_eq!(selected_task_indices(&s), task_sequence(&s));
+        // Cmd+Backspace deletes the selection at once (seeded).
+        let before = s.rest.tasks.len();
+        let cmd_bs = KeyEvent {
+            key: Key::Backspace,
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        assert!(key(&mut s, &cmd_bs, &mut tx));
+        assert_eq!(s.rest.tasks.len(), before - 5);
+        assert!(s.rest.task_selected.is_empty());
+        assert!(s.rest.dialog.is_none(), "no confirm for a selection");
+        // Live batch: one update/delete call per row queued.
+        let mut live = State::default();
+        live.rest.page = Page::Tasks;
+        live.rest.apply_task_list(vec![
+            live_task("k1", 1, "2026-12-09T10:00:00Z"),
+            live_task("k2", 1, "2026-12-09T10:00:00Z"),
+        ]);
+        live.rest.task_selected = vec!["k1".to_owned(), "k2".to_owned()];
+        let targets = selected_task_indices(&live);
+        set_task_priority_many(&mut live, &targets, 2);
+        delete_tasks_many(&mut live, &targets);
+        assert_eq!(
+            live.rest.task_outbox,
+            vec![
+                TaskCall::SetPriority {
+                    id: "k1".to_owned(),
+                    priority: 2
+                },
+                TaskCall::SetPriority {
+                    id: "k2".to_owned(),
+                    priority: 2
+                },
+                TaskCall::Delete {
+                    id: "k1".to_owned()
+                },
+                TaskCall::Delete {
+                    id: "k2".to_owned()
+                },
+            ]
+        );
+        // Both delete settles land under one Undo list.
+        for id in ["k1", "k2"] {
+            live.rest
+                .apply_task_settled(&TaskCall::Delete { id: id.to_owned() }, None);
+        }
+        assert!(live.rest.tasks.is_empty());
+        assert_eq!(
+            live.rest.task_deleted,
+            vec!["k1".to_owned(), "k2".to_owned()]
+        );
     }
 
     #[test]
