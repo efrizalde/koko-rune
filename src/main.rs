@@ -2959,6 +2959,9 @@ impl State {
             daemon::Event::ProjectAdded { request, result } => {
                 projects::settle_add(self, &request, result);
             }
+            daemon::Event::RootsApplied { result } => {
+                projects::settle_roots(self, result);
+            }
             daemon::Event::Palette { call, result } => {
                 // A settled archive drops the sidebar row
                 // (the open thread stays on screen, v1); a
@@ -3206,26 +3209,67 @@ impl State {
             }
         };
         let visible = |t: &daemon::ThreadRow| !t.child && !t.archived;
+        // Card fold state is a client signal (v1 nav store):
+        // a refresh must not reopen every collapsed card.
+        // Optimistic adds (empty id) survive until their
+        // settle, unless the daemon list already carries
+        // that folder (then the real row owns it).
+        let folds: Vec<(String, bool, bool)> = self
+            .projects
+            .iter()
+            .filter(|p| !p.id.is_empty())
+            .map(|p| (p.id.clone(), p.collapsed, p.settled_open))
+            .collect();
+        // Only a card whose add is still in flight counts:
+        // seeded fixture cards also carry empty ids and must
+        // never survive the first live list.
+        let optimistic: Vec<Project> = self
+            .projects
+            .iter()
+            .filter(|p| {
+                p.id.is_empty()
+                    && (self
+                        .projects_ui
+                        .pending_adds
+                        .iter()
+                        .any(|req| req.path == p.path && req.name == p.name)
+                        || (p.group
+                            && self
+                                .projects_ui
+                                .sheet
+                                .as_ref()
+                                .is_some_and(|sheet| sheet.busy)))
+                    && !lists
+                        .projects
+                        .iter()
+                        .any(|row| row.path == p.path && !p.path.is_empty())
+            })
+            .cloned()
+            .collect();
         self.projects = lists
             .projects
             .iter()
-            .map(|p| Project {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                path: p.path.clone(),
-                threads: lists
-                    .threads
-                    .iter()
-                    .filter(|t| visible(t) && t.project_id == p.id)
-                    .map(row)
-                    .collect(),
-                archived: lists.archived_projects.contains(&p.id),
-                collapsed: false,
-                settled_open: false,
-                group: false,
-                checkout_machines: p.checkout_machines.clone(),
-                space_id: p.space_id.clone(),
+            .map(|p| {
+                let fold = folds.iter().find(|(id, _, _)| id == &p.id);
+                Project {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    path: p.path.clone(),
+                    threads: lists
+                        .threads
+                        .iter()
+                        .filter(|t| visible(t) && t.project_id == p.id)
+                        .map(row)
+                        .collect(),
+                    archived: lists.archived_projects.contains(&p.id),
+                    collapsed: fold.is_some_and(|(_, collapsed, _)| *collapsed),
+                    settled_open: fold.is_some_and(|(_, _, open)| *open),
+                    group: p.group,
+                    checkout_machines: p.checkout_machines.clone(),
+                    space_id: p.space_id.clone(),
+                }
             })
+            .chain(optimistic)
             .collect();
         self.recents = lists
             .threads
@@ -11083,6 +11127,15 @@ fn setup(s: &mut State, waker: rune::Waker) {
     if rune::is_headless() || s.client.is_some() {
         return;
     }
+    // Live runs never paint the seeded fixture projects:
+    // Alpha/Beta/Gamma are parity-scene data, and showing
+    // them pre-connect (or forever, when kokod is down) is
+    // fake data in the real app. Lists replace the empty
+    // state when the daemon answers.
+    s.projects.clear();
+    s.recents.clear();
+    s.selected = 0;
+    s.transcript.clear();
     // Local notification prefs (quiet hours etc.) load
     // live only; seeded scenes keep the defaults.
     s.settings.notify = features::NotifyPrefs::load();
@@ -12225,7 +12278,16 @@ fn seed_dock(s: &mut State, mode: Mode, scene: &'static str) {
 /// Seeded add-project menu scene: the two-row menu over
 /// the Transcript parity fixture background (r5 ref:
 /// bottom-anchored tail, previous card rows 1..4).
+/// v1 6b5042c sidebar always carries the Pals section
+/// ("No Pals yet" in the refs); projects scenes seed it so
+/// the section row and its menus sit on the ref geometry.
+fn seed_pals_empty(s: &mut State) {
+    s.pals_ui.supported = Some(true);
+    s.pals_ui.groups_supported = Some(true);
+}
+
 fn seed_add_menu(s: &mut State, mode: Mode) {
+    seed_pals_empty(s);
     seed_transcript(s, mode, transcript::Slice::Tail);
     s.slice = transcript::Slice::Palette;
     if let Some(last) = s.transcript.last_mut() {
@@ -12237,6 +12299,7 @@ fn seed_add_menu(s: &mut State, mode: Mode) {
 /// Seeded R3 scenes: 0 filter menu (Pinned), 1 Activity view,
 /// 2 search palette, 3 create dialog with a typed folder path.
 fn seed_projects(s: &mut State, mode: Mode, which: u8) {
+    seed_pals_empty(s);
     s.mode = mode;
     s.selected = SELECTED;
     s.conn = daemon::Conn::Connected;
@@ -13780,6 +13843,7 @@ mod tests {
                 path: "/repos/live".to_owned(),
                 checkout_machines: Some(vec!["m-studio".to_owned()]),
                 space_id: Some("sp-work".to_owned()),
+                group: true,
             }],
             threads: vec![
                 daemon::ThreadRow {
@@ -13861,6 +13925,47 @@ mod tests {
         assert_eq!(s.selected, 1, "seed selection clamped into live rows");
         assert_eq!(selected_title(&s), "Free chat");
         assert_eq!(s.last_seq, 41);
+        assert!(s.projects[0].group, "wire kind=group rides the row");
+        // A refresh keeps the fold and an in-flight
+        // optimistic card; seeded cards never return.
+        s.projects[0].collapsed = true;
+        s.projects.push(Project {
+            id: String::new(),
+            name: "delta".to_owned(),
+            path: "/repos/delta".to_owned(),
+            threads: Vec::new(),
+            archived: false,
+            collapsed: false,
+            settled_open: false,
+            group: false,
+            checkout_machines: Some(Vec::new()),
+            space_id: None,
+        });
+        s.projects_ui.pending_adds.push(projects::AddRequest {
+            path: "/repos/delta".to_owned(),
+            name: "delta".to_owned(),
+            group: false,
+            space_id: None,
+            members: Vec::new(),
+            scan: false,
+            extra_folders: Vec::new(),
+        });
+        s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
+            projects: vec![daemon::ProjectRow {
+                id: "p1".to_owned(),
+                name: "Live".to_owned(),
+                path: "/repos/live".to_owned(),
+                checkout_machines: Some(Vec::new()),
+                space_id: None,
+                group: true,
+            }],
+            threads: Vec::new(),
+            archived_projects: Vec::new(),
+            head_seq: 42,
+        })));
+        assert_eq!(s.projects.len(), 2);
+        assert!(s.projects[0].collapsed, "fold survives refresh");
+        assert_eq!(s.projects[1].name, "delta", "optimistic card survives");
         s.apply(daemon::Event::DaemonSeq { seq: 42 });
         assert_eq!(s.last_seq, 42);
         assert_eq!(s.events_seen, 1);
@@ -14151,16 +14256,16 @@ mod tests {
         assert!(rt.find("activity-active").is_some());
         click(&mut rt, "sidebar-view");
         click(&mut rt, "view-projects");
-        // Add menu -> create dialog -> local append + recorded add.
+        // Add menu -> system folder panel -> local append
+        // + recorded add (one folder adds straight away).
         click(&mut rt, "add-project");
         assert!(rt.find("projects-add-menu").is_some());
         click(&mut rt, "add-repository");
-        assert!(rt.find("create-project-dialog").is_some());
-        if let Some(create) = &mut rt.state.projects_ui.create {
-            create.path = TextEdit::new("/home/grope/delta-api");
-        }
+        assert!(rt.file_dialog().is_some(), "folder panel opened");
+        assert!(rt.file_dialog_multiple(), "several folders allowed");
+        rt.resolve_file_dialog_files(Some(vec!["/home/grope/delta-api".into()]))
+            .expect("panel answer lands");
         rt.frame(50.0);
-        click(&mut rt, "create-submit");
         assert_eq!(rt.state.projects.len(), 4);
         assert_eq!(rt.state.projects[3].name, "delta-api");
         assert_eq!(rt.state.projects_ui.pending_adds.len(), 1);

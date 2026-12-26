@@ -117,6 +117,10 @@ pub struct ProjectRow {
     /// v1 `Project.space_id`): absent for free chat and
     /// on daemons without spaces.
     pub space_id: Option<String>,
+    /// Wire `kind == "group"` (v1 `isGroupProject`): a
+    /// parent folder of several repositories. Absent means
+    /// single; dropping it painted group cards as singles.
+    pub group: bool,
 }
 
 /// One thread row from `threads.list` (sidebar subset).
@@ -540,6 +544,11 @@ pub enum Event {
         /// Daemon project id or scan result, or the failure.
         result: Result<crate::projects::Outcome, String>,
     },
+    /// A `projects.roots.apply` settled (folders review).
+    RootsApplied {
+        /// Ok, or the daemon's error line.
+        result: Result<(), String>,
+    },
     /// A palette-command call settled; `call` echoes the
     /// request. `Ok` carries answered spaces (create: the
     /// new space, list: all, settle: none).
@@ -667,6 +676,14 @@ pub enum Command {
     /// Add one project (`projects.add`), or scan a group
     /// folder for the checklist (`projects.scan_repos`).
     AddProject(Box<crate::projects::AddRequest>),
+    /// `projects.roots.apply` for a just-created project's
+    /// extra folders (revision 0, read-only access).
+    ApplyRoots {
+        /// Daemon project id.
+        project_id: String,
+        /// Extra folder paths, pick order.
+        paths: Vec<String>,
+    },
     /// Run one palette-command call (settle / spaces).
     Palette(Box<PaletteCall>),
     /// Run one settings-pane call (`crate::settings::Call`).
@@ -1460,6 +1477,7 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         let space = str_field(row, "space_id").trim();
                         (!space.is_empty()).then(|| space.to_owned())
                     },
+                    group: str_field(row, "kind").trim() == "group",
                 })
                 .collect()
         })
@@ -1922,6 +1940,9 @@ struct Client<'a> {
     /// settles it connection-lost (card removed / sheet
     /// error, named).
     project_in_flight: Option<crate::projects::AddRequest>,
+    /// A `projects.roots.apply` is out; session end settles
+    /// it connection-lost (review draft stays, named).
+    roots_in_flight: bool,
     /// A palette-command call is out; session end settles
     /// it connection-lost (settle rolls back, space dialog
     /// unbusies with the error named).
@@ -2957,6 +2978,31 @@ impl Client<'_> {
                     request: req,
                     result,
                 })
+            }
+            Command::ApplyRoots { project_id, paths } => {
+                self.roots_in_flight = true;
+                // v1 `applyParams`: whole list, revision the
+                // draft started from (0 for a new project).
+                let roots: Vec<Value> = paths
+                    .iter()
+                    .map(|path| {
+                        json!({"id": null, "path": path, "alias": null, "access": "read_only"})
+                    })
+                    .collect();
+                let answered = self.call_rpc(
+                    "projects.roots.apply",
+                    json!({
+                        "project_id": project_id,
+                        "expected_revision": 0,
+                        "roots": roots,
+                    }),
+                );
+                self.roots_in_flight = false;
+                let result = answered?.map(|_| ());
+                if result.is_ok() {
+                    self.lists_dirty = true;
+                }
+                self.post(Event::RootsApplied { result })
             }
             Command::Palette(call) => self.run_palette(*call),
             Command::SettingsCall(call) => {
@@ -4170,6 +4216,7 @@ fn session(
         term_in_flight: None,
         machines_in_flight: None,
         project_in_flight: None,
+        roots_in_flight: false,
         palette_in_flight: None,
         feature_in_flight: None,
         sessions_in_flight: None,
@@ -4248,6 +4295,19 @@ fn session(
             Event::ProjectAdded {
                 request: Box::new(request),
                 result: Err(reason),
+            },
+        );
+    }
+    if client.roots_in_flight {
+        client.roots_in_flight = false;
+        let _ = emit(
+            events,
+            waker,
+            Event::RootsApplied {
+                result: Err(
+                    "connection lost while saving the folders \u{2014} they may not have been saved"
+                        .to_owned(),
+                ),
             },
         );
     }
@@ -7696,6 +7756,15 @@ mod tests {
                         );
                         json!({"id": "p-acme", "name": "acme", "kind": "group"})
                     }
+                    "projects.roots.apply" => {
+                        assert_eq!(
+                            params,
+                            &json!({"project_id": "p-acme", "expected_revision": 0,
+                                    "roots": [{"id": null, "path": "/home/grope/docs",
+                                               "alias": null, "access": "read_only"}]})
+                        );
+                        json!({"revision": 1})
+                    }
                     "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
@@ -7747,6 +7816,7 @@ mod tests {
             space_id: None,
             members: Vec::new(),
             scan: true,
+            extra_folders: Vec::new(),
         };
         let crate::projects::Outcome::Scanned(scan) = run(&handle, scan_req).expect("scan settles")
         else {
@@ -7771,6 +7841,7 @@ mod tests {
             space_id: Some("sp-work".to_owned()),
             members: vec!["api".to_owned(), "web".to_owned()],
             scan: false,
+            extra_folders: Vec::new(),
         };
         assert_eq!(
             run(&handle, add_req).expect("group add settles"),
@@ -7783,11 +7854,30 @@ mod tests {
             space_id: None,
             members: vec!["api".to_owned(), "web".to_owned()],
             scan: false,
+            extra_folders: Vec::new(),
         };
         assert_eq!(
             run(&handle, broken_req).expect_err("add error settles named"),
             "api is not a git repository"
         );
+        // Folders review Save rides roots.apply whole-list.
+        handle
+            .commands
+            .send(Command::ApplyRoots {
+                project_id: "p-acme".to_owned(),
+                paths: vec!["/home/grope/docs".to_owned()],
+            })
+            .unwrap();
+        loop {
+            match next(&handle) {
+                Event::RootsApplied { result } => {
+                    assert_eq!(result, Ok(()));
+                    break;
+                }
+                Event::Lists(_) => {}
+                other => unreachable!("expected roots settle, got {other:?}"),
+            }
+        }
         drop(handle);
         server.join().unwrap();
     }

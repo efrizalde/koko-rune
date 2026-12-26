@@ -2,9 +2,14 @@
 //! v1 record: docs/projects-r3.md (b482d8f `sidebar/rows.tsx`
 //! SectionLabel/AddProjectButton, `sidebar/model.ts` filter,
 //! `sidebar/activity.ts` sections, `groups/add.ts` create).
-//! Repository create appends an optimistic card and queues
-//! the `projects.add { path, name }` request for poll; group
-//! create opens the v1 checklist sheet (`dialogs/
+//! Repository create picks folders with the system panel
+//! (v1 6b5042c `dialogs/NewProject.tsx`): one folder appends
+//! an optimistic card and queues `projects.add { path, name }`
+//! for poll; several ask which is Main, create that, then
+//! open the folders review for the rest (Save is
+//! `projects.roots.apply`, nothing granted before it). Group
+//! create picks the parent folder with the system panel and
+//! opens the v1 checklist sheet (`dialogs/
 //! GroupProject.tsx` + `groups/Checklist.tsx`): the sheet
 //! sends `projects.scan_repos { path }`, nothing ticked, and
 //! `Add group` (enabled at 2+ members) appends the optimistic
@@ -66,6 +71,10 @@ pub struct AddRequest {
     /// itself), daemon order; group adds only.
     pub members: Vec<String>,
     pub scan: bool,
+    /// Extra folders picked with the main one (v1
+    /// NewProject): reviewed after the add settles, saved
+    /// only by `projects.roots.apply`.
+    pub extra_folders: Vec<String>,
 }
 
 /// One repository the scan found (v1 `RepoCandidate`).
@@ -143,6 +152,29 @@ impl Sheet {
     }
 }
 
+/// v1 NewProject sheet: several folders picked at once,
+/// picker order never decides Main.
+#[derive(Debug)]
+pub struct NewProject {
+    pub paths: Vec<String>,
+    pub main: String,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+/// Folders review after a multi-folder create (the bounded
+/// slice of v1 `dialogs/Folders.tsx` this lane ships: main
+/// pinned, extras removable, Save applies the whole list;
+/// alias/access/browse/add-existing stay owed).
+#[derive(Debug)]
+pub struct FoldersReview {
+    pub project_id: String,
+    pub main_path: String,
+    pub extras: Vec<String>,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct Create {
     pub group: bool,
@@ -159,6 +191,10 @@ pub struct Ui {
     pub search_open: bool,
     pub query: TextEdit,
     pub create: Option<Create>,
+    /// Several folders picked: choose Main (v1 NewProject).
+    pub new_project: Option<NewProject>,
+    /// Extra folders awaiting review/Save after create.
+    pub folders_review: Option<FoldersReview>,
     /// The group checklist sheet, over the create dialog.
     pub sheet: Option<Sheet>,
     /// Queued repository `projects.add` requests; poll
@@ -332,6 +368,7 @@ pub fn submit_create(s: &mut State) {
             space_id: None,
             members: Vec::new(),
             scan: true,
+            extra_folders: Vec::new(),
         };
         if let Err(reason) = send(s, &request) {
             sheet.loading = false;
@@ -360,9 +397,174 @@ pub fn submit_create(s: &mut State) {
         space_id: s.rest.active_space.clone(),
         members: Vec::new(),
         scan: false,
+        extra_folders: Vec::new(),
     });
     s.projects_ui.view = View::Projects;
     s.projects_ui.hide_empty = false;
+}
+
+/// System panel answered for Repository: one folder adds
+/// straight away (v1 `addProjectToCurrentSpace`), several
+/// open the NewProject sheet to choose Main, none (cancel)
+/// changes nothing. Duplicates from the panel collapse.
+pub fn picked_repository_folders(s: &mut State, paths: Vec<String>) {
+    let mut unique: Vec<String> = Vec::new();
+    for path in paths {
+        let path = path.trim().to_owned();
+        if !path.is_empty() && !unique.contains(&path) {
+            unique.push(path);
+        }
+    }
+    match unique.len() {
+        0 => {}
+        1 => add_repository(s, unique.remove(0), Vec::new()),
+        _ => {
+            s.projects_ui.menu = Menu::None;
+            s.projects_ui.new_project = Some(NewProject {
+                main: unique[0].clone(),
+                paths: unique,
+                busy: false,
+                error: None,
+            });
+        }
+    }
+}
+
+/// Whether the daemon answers `projects.roots.*` (v1
+/// `supportsProjectRoots`, feature `projects.roots.v1`).
+pub fn roots_supported(s: &State) -> bool {
+    s.features
+        .local_features
+        .iter()
+        .any(|f| f == "projects.roots.v1")
+}
+
+/// NewProject Create: adds Main; the rest ride the request
+/// and open the folders review when the add settles.
+pub fn submit_new_project(s: &mut State) {
+    let Some(sheet) = &s.projects_ui.new_project else {
+        return;
+    };
+    if sheet.busy || !roots_supported(s) {
+        return;
+    }
+    let main = sheet.main.clone();
+    let rest: Vec<String> = sheet
+        .paths
+        .iter()
+        .filter(|path| *path != &main)
+        .cloned()
+        .collect();
+    s.projects_ui.new_project = None;
+    add_repository(s, main, rest);
+}
+
+/// Optimistic card + queued `projects.add` for one folder.
+fn add_repository(s: &mut State, path: String, extra_folders: Vec<String>) {
+    let name = derive_name(&path);
+    if name.is_empty() {
+        return;
+    }
+    s.projects_ui.add_error = None;
+    s.projects_ui.menu = Menu::None;
+    s.projects.push(crate::Project {
+        id: String::new(),
+        name: name.clone(),
+        path: path.clone(),
+        threads: Vec::new(),
+        archived: false,
+        collapsed: false,
+        settled_open: false,
+        group: false,
+        checkout_machines: Some(Vec::new()),
+        space_id: s.rest.active_space.clone(),
+    });
+    s.projects_ui.pending_adds.push(AddRequest {
+        path,
+        name,
+        group: false,
+        space_id: s.rest.active_space.clone(),
+        members: Vec::new(),
+        scan: false,
+        extra_folders,
+    });
+    s.projects_ui.view = View::Projects;
+    s.projects_ui.hide_empty = false;
+}
+
+/// System panel answered for Group (or sheet Change…):
+/// opens/rescans the checklist sheet for that folder. A
+/// name the user edited in the sheet survives Change….
+pub fn picked_group_folder(s: &mut State, path: String) {
+    let path = path.trim().to_owned();
+    if path.is_empty() {
+        return;
+    }
+    let kept_name = s.projects_ui.sheet.take().and_then(|sheet| {
+        let typed = sheet.name.text.trim().to_owned();
+        (!typed.is_empty() && typed != derive_name(&sheet.path)).then_some(typed)
+    });
+    s.projects_ui.create = Some(Create {
+        group: true,
+        path: TextEdit::new(path),
+        name: TextEdit::new(kept_name.unwrap_or_default()),
+    });
+    submit_create(s);
+}
+
+/// Panel could not show: fall back to the typed-path dialog
+/// with the failure named, never a silent dead click.
+pub fn folder_panel_failed(s: &mut State, create: Create, reason: &str) {
+    s.projects_ui.menu = Menu::None;
+    s.projects_ui.create = Some(create);
+    s.projects_ui.add_error = Some(format!("Folder picker failed: {reason}"));
+}
+
+/// Folders review Save: `projects.roots.apply` with the
+/// whole extra list at revision 0 (a just-created project);
+/// access read-only, the daemon default for plain folders
+/// (v1 candidate access needs preview, owed with the full
+/// editor). Busy until the settle; failure keeps the draft.
+pub fn submit_folders_review(s: &mut State) {
+    let Some(review) = &s.projects_ui.folders_review else {
+        return;
+    };
+    if review.busy {
+        return;
+    }
+    if review.extras.is_empty() {
+        s.projects_ui.folders_review = None;
+        return;
+    }
+    let command = crate::daemon::Command::ApplyRoots {
+        project_id: review.project_id.clone(),
+        paths: review.extras.clone(),
+    };
+    let sent = s
+        .client
+        .as_ref()
+        .is_some_and(|client| client.commands.send(command).is_ok());
+    if let Some(review) = &mut s.projects_ui.folders_review {
+        if sent {
+            review.busy = true;
+            review.error = None;
+        } else {
+            review.error = Some("Not connected to kokod.".to_owned());
+        }
+    }
+}
+
+/// Folds a settled `projects.roots.apply`.
+pub fn settle_roots(s: &mut State, result: Result<(), String>) {
+    match result {
+        Ok(()) => s.projects_ui.folders_review = None,
+        Err(reason) => {
+            if let Some(review) = &mut s.projects_ui.folders_review {
+                review.busy = false;
+                review.error = Some(format!("Couldn\u{2019}t save the folders: {reason}"));
+            }
+        }
+    }
 }
 
 /// Ticks or unticks one candidate row (v1 `toggled`):
@@ -409,13 +611,14 @@ pub fn submit_sheet(s: &mut State) {
         space_id: s.rest.active_space.clone(),
         members: order_members(&sheet.selected),
         scan: false,
+        extra_folders: Vec::new(),
     };
     s.projects_ui.add_error = None;
     s.projects.push(crate::Project {
         // Optimistic card; settle_add adopts the daemon id.
         id: String::new(),
         name: request.name.clone(),
-        path: String::new(),
+        path: request.path.clone(),
         threads: Vec::new(),
         archived: false,
         collapsed: false,
@@ -472,16 +675,26 @@ pub fn settle_add(s: &mut State, request: &AddRequest, result: Result<Outcome, S
     }
     match result {
         Ok(Outcome::Added(id)) => {
-            if let Some(p) = s
-                .projects
-                .iter_mut()
-                .find(|p| p.id.is_empty() && p.name == request.name && p.group == request.group)
-            {
-                p.id = id;
+            if let Some(p) = s.projects.iter_mut().find(|p| {
+                p.id.is_empty()
+                    && p.name == request.name
+                    && p.group == request.group
+                    && (request.path.is_empty() || p.path == request.path)
+            }) {
+                p.id.clone_from(&id);
             }
             s.projects_ui.add_error = None;
             if request.group {
                 s.projects_ui.sheet = None;
+            }
+            if !request.extra_folders.is_empty() {
+                s.projects_ui.folders_review = Some(FoldersReview {
+                    project_id: id,
+                    main_path: request.path.clone(),
+                    extras: request.extra_folders.clone(),
+                    busy: false,
+                    error: None,
+                });
             }
         }
         Ok(Outcome::Scanned(_)) => {}
@@ -842,6 +1055,7 @@ mod tests {
                 space_id: None,
                 members: Vec::new(),
                 scan: false,
+                extra_folders: Vec::new(),
             }]
         );
         assert!(s.projects_ui.create.is_none());
@@ -961,12 +1175,11 @@ mod tests {
         rt.frame(0.0);
         click(&mut rt, "add-project");
         click(&mut rt, "add-group");
-        assert!(rt.find("create-project-dialog").is_some());
-        if let Some(create) = &mut rt.state.projects_ui.create {
-            create.path = TextEdit::new("/home/grope/acme");
-        }
+        assert!(rt.file_dialog().is_some(), "folder panel opened");
+        assert!(!rt.file_dialog_multiple(), "one parent folder");
+        rt.resolve_file_dialog(Some("/home/grope/acme".into()))
+            .expect("panel answer lands");
         rt.frame(50.0);
-        click(&mut rt, "create-submit");
         // Sheet opens scanning; the scan request went out.
         assert!(rt.find("group-sheet").is_some());
         assert!(rt.find("group-checklist-loading").is_some());
@@ -1079,6 +1292,59 @@ mod tests {
         assert_eq!(rt.state.projects[3].id, "p-acme");
         assert!(rt.state.projects_ui.sheet.is_none());
         drop(events_tx);
+    }
+
+    /// Several folders picked: sheet asks Main, Create adds
+    /// Main with the rest riding the request, the settle
+    /// opens the folders review, Save sends roots.apply,
+    /// and its settle closes the review. Unsupported daemon
+    /// keeps Create inert (v1 helper copy paints instead).
+    #[test]
+    fn multi_folder_pick_choose_main_review_and_save() {
+        let mut s = State::default();
+        picked_repository_folders(
+            &mut s,
+            vec![
+                "/home/grope/api".to_owned(),
+                "/home/grope/docs".to_owned(),
+                "/home/grope/api".to_owned(),
+            ],
+        );
+        let sheet = s.projects_ui.new_project.as_ref().expect("sheet opens");
+        assert_eq!(sheet.paths.len(), 2, "panel duplicates collapse");
+        assert_eq!(sheet.main, "/home/grope/api");
+        submit_new_project(&mut s);
+        assert!(s.projects_ui.new_project.is_some(), "unsupported: inert");
+        s.features.local_features = vec!["projects.roots.v1".to_owned()];
+        if let Some(sheet) = &mut s.projects_ui.new_project {
+            sheet.main = "/home/grope/docs".to_owned();
+        }
+        submit_new_project(&mut s);
+        assert!(s.projects_ui.new_project.is_none());
+        assert_eq!(s.projects.len(), 4);
+        assert_eq!(s.projects[3].name, "docs", "Main names the project");
+        let req = s.projects_ui.pending_adds[0].clone();
+        assert_eq!(req.extra_folders, ["/home/grope/api"]);
+        settle_add(&mut s, &req, Ok(Outcome::Added("p-docs".to_owned())));
+        let review = s.projects_ui.folders_review.as_ref().expect("review opens");
+        assert_eq!(review.project_id, "p-docs");
+        assert_eq!(review.extras, ["/home/grope/api"]);
+        // Save without a client names it, draft stays.
+        submit_folders_review(&mut s);
+        let review = s.projects_ui.folders_review.as_ref().expect("draft stays");
+        assert!(!review.busy);
+        assert_eq!(review.error.as_deref(), Some("Not connected to kokod."));
+        settle_roots(&mut s, Err("folder is gone".to_owned()));
+        assert!(s.projects_ui.folders_review.as_ref().is_some_and(
+            |r| r.error.as_deref() == Some("Couldn\u{2019}t save the folders: folder is gone")
+        ));
+        settle_roots(&mut s, Ok(()));
+        assert!(s.projects_ui.folders_review.is_none());
+        // One folder adds straight away; cancel is a no-op.
+        picked_repository_folders(&mut s, vec!["/home/grope/solo".to_owned()]);
+        assert_eq!(s.projects.len(), 5);
+        picked_repository_folders(&mut s, Vec::new());
+        assert_eq!(s.projects.len(), 5);
     }
 
     /// Scan failure settles named in the sheet; no client
