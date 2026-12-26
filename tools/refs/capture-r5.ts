@@ -115,6 +115,34 @@ async function cleanFrame(app: App, theme: string) {
   20_000)
 }
 
+/** Select the seeded thread, retrying the row click until
+ * `probe` holds. At v1 6b5042c the sidebar Pals section
+ * loads async and shifts every project row down ~54px; a
+ * click dispatched at pre-shift bounds lands on the row
+ * above (r5 dark capture 51849331395 selected Approval
+ * fixture, transcript-tail never appeared, no dark
+ * terminal/find frames). Bounds re-read per attempt, so a
+ * retry after layout settles hits the seeded row. The
+ * caller's `until` still owns the final debug shot. */
+async function selectThread(
+  app: App,
+  theme: string,
+  threadId: string,
+  probe: () => Promise<boolean>,
+) {
+  for (let attempt = 1; attempt <= 6; attempt++) {
+    await app.getByTestId(`thread-${threadId}`).click()
+    await cleanFrame(app, theme)
+    const deadline = Date.now() + 10_000
+    for (;;) {
+      if (await probe().catch(() => false)) return
+      if (Date.now() > deadline) break
+      await sleep(1000)
+    }
+    console.log(`[refs] ${theme}: seeded click ${attempt} missed, retrying`)
+  }
+}
+
 async function shot(
   app: App,
   theme: string,
@@ -139,11 +167,11 @@ async function capture(theme: 'light' | 'dark') {
   try {
     await until(app, theme, 'seeded-thread', async () =>
       (await count(app, `thread-${THREAD_ID}`)) > 0)
-    await app.getByTestId(`thread-${THREAD_ID}`).click()
-    await cleanFrame(app, theme)
-    await until(app, theme, 'transcript-tail', async () =>
+    const tail = async () =>
       (await count(app, 'transcript-surface')) > 0 &&
-      (await count(app, 'turn-row:u4')) > 0)
+      (await count(app, 'turn-row:u4')) > 0
+    await selectThread(app, theme, THREAD_ID, tail)
+    await until(app, theme, 'transcript-tail', tail)
 
     // Projects: the sidebar add-project menu (repository /
     // group), the Rune `projects` scene's open menu.
