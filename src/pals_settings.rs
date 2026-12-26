@@ -699,7 +699,7 @@ fn pill(
     page: Page,
     t: Tokens,
 ) -> El {
-    let out = row()
+    let mut out = row()
         .key(key.to_owned())
         .role("button")
         .label(text.to_owned())
@@ -786,7 +786,7 @@ fn section(title: &str, description: &str, t: Tokens) -> El {
 /// counter, control, hint.
 fn field(
     title: &str,
-    problem: Option<&str>,
+    problem: Option<String>,
     counter: Option<String>,
     hint: Option<&str>,
     control: El,
@@ -797,7 +797,7 @@ fn field(
         .gap(8.0)
         .child(label(title, 13.0, 500.0, t.text))
         .child(el().grow(1.0));
-    if let Some(problem) = problem {
+    if let Some(problem) = &problem {
         head = head.child(label(problem, 12.0, 400.0, t.red).truncate());
     } else if let Some(counter) = counter {
         head = head.child(label(&counter, 12.0, 400.0, t.dim(0.55)));
@@ -898,7 +898,7 @@ fn switch_row(
     }
 }
 
-fn profile_page(drawer: &Drawer, form: &Form, problems: &[(&str, String)], t: Tokens) -> El {
+fn profile_page(drawer: &Drawer, form: &Form, problems: &[(&'static str, String)], t: Tokens) -> El {
     let hues: [u32; 8] = [352, 20, 45, 120, 160, 210, 265, 300];
     let mut swatches = row().gap(8.0).items_center();
     for hue in hues {
@@ -986,7 +986,7 @@ fn profile_page(drawer: &Drawer, form: &Form, problems: &[(&str, String)], t: To
         ))
         .child(field(
             "Name",
-            problem_of(problems, "name"),
+            problem_of(problems, "name").map(str::to_owned),
             None,
             None,
             text_box(
@@ -995,7 +995,7 @@ fn profile_page(drawer: &Drawer, form: &Form, problems: &[(&str, String)], t: To
                 "Name",
                 32.0,
                 true,
-                problem_of(problems, "name").is_some(),
+                problem_of(problems, "name").map(str::to_owned).is_some(),
                 |d| &mut d.name,
                 t,
             ),
@@ -1003,7 +1003,7 @@ fn profile_page(drawer: &Drawer, form: &Form, problems: &[(&str, String)], t: To
         ))
         .child(field(
             "Self-introduction",
-            problem_of(problems, "description"),
+            problem_of(problems, "description").map(str::to_owned),
             (!form.description.is_empty())
                 .then(|| counter(&form.description, PAL_DESCRIPTION_MAX_CHARS)),
             None,
@@ -1013,7 +1013,9 @@ fn profile_page(drawer: &Drawer, form: &Form, problems: &[(&str, String)], t: To
                 "Self-introduction",
                 64.0,
                 false,
-                problem_of(problems, "description").is_some(),
+                problem_of(problems, "description")
+                    .map(str::to_owned)
+                    .is_some(),
                 |d| &mut d.description,
                 t,
             ),
@@ -1086,6 +1088,7 @@ fn model_page(s: &State, drawer: &Drawer, t: Tokens) -> El {
                 }),
         );
     }
+    let chosen_label = model_label(model);
     let models = crate::models_for(s, drawer.model_agent);
     let mut model_rows = col().gap(2.0);
     if models.is_empty() {
@@ -1194,7 +1197,7 @@ fn model_page(s: &State, drawer: &Drawer, t: Tokens) -> El {
                         .gap(1.0)
                         .child(label(
                             if chosen {
-                                &model_label(model)
+                                &chosen_label
                             } else {
                                 "Choose a model"
                             },
@@ -1322,7 +1325,7 @@ fn lifecycle_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
                                     } else {
                                         PalLifecycleAction::Pause
                                     };
-                                    drawer.lifecycle_busy = Some(act);
+                                    drawer.lifecycle_busy = Some(act.clone());
                                     s.pals_ui.queue(PalAction::Lifecycle {
                                         pal_id: drawer.pal_id.clone(),
                                         action: act,
@@ -1504,7 +1507,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
             ))
             .child(field(
                 "Personality",
-                problem_of(&problems, "soul"),
+                problem_of(&problems, "soul").map(str::to_owned),
                 Some(counter(&form.soul, PAL_SOUL_MAX_CHARS)),
                 None,
                 text_box(
@@ -1513,7 +1516,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                     "Personality",
                     220.0,
                     false,
-                    problem_of(&problems, "soul").is_some(),
+                    problem_of(&problems, "soul").map(str::to_owned).is_some(),
                     |d| &mut d.soul,
                     t,
                 ),
@@ -1528,7 +1531,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
             ))
             .child(field(
                 "About me",
-                problem_of(&problems, "user_context"),
+                problem_of(&problems, "user_context").map(str::to_owned),
                 Some(counter(&form.user_context, PAL_USER_CONTEXT_MAX_CHARS)),
                 None,
                 text_box(
@@ -1537,7 +1540,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                     "What you know about me",
                     180.0,
                     false,
-                    problem_of(&problems, "user_context").is_some(),
+                    problem_of(&problems, "user_context").map(str::to_owned).is_some(),
                     |d| &mut d.user_context,
                     t,
                 ),
@@ -1646,7 +1649,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
             ))
             .child(field(
                 "System prompt",
-                problem_of(&problems, "system_prompt"),
+                problem_of(&problems, "system_prompt").map(str::to_owned),
                 (!form.system_prompt.is_empty())
                     .then(|| counter(&form.system_prompt, PAL_SYSTEM_PROMPT_MAX_CHARS)),
                 Some("Replaces Koko's own instructions for this Pal. Leave it empty to use them."),
@@ -1656,7 +1659,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                     "System prompt",
                     110.0,
                     false,
-                    problem_of(&problems, "system_prompt").is_some(),
+                    problem_of(&problems, "system_prompt").map(str::to_owned).is_some(),
                     |d| &mut d.system_prompt,
                     t,
                 ),
