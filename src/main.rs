@@ -16190,7 +16190,6 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
                 action: "Archive".to_owned(),
                 intent: "threads.archive { thread_id }".to_owned(),
                 drop_task: None,
-                drop_machine: None,
                 archive_thread: None,
             });
         }

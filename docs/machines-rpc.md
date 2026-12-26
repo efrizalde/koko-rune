@@ -22,7 +22,7 @@ the client already dialled, never v1's `~/.koko`/4173.
 | Show a code | `network.code.create` | `{}` | `{code, endpoints[]}`, code works ten minutes |
 | Rename | `network.rename` | `{machine_id, name}` | fresh status |
 | Pause/resume | `network.pause` | `{machine_id, paused}` | fresh status |
-| Remove (confirm) | `network.remove` | `{machine_id, stolen:false, also_remove:true}` | fresh status |
+| Remove (confirm) | `network.remove` | `{machine_id, stolen, also_remove:[ids]}` | fresh status |
 | Add found | `network.add` | `{found_id}` | fresh status |
 | Merge found | `network.merge` | `{found_id}` | fresh status |
 | Keep reachable | `network.keep_reachable.set` | `{enabled}` | fresh status |
@@ -191,10 +191,9 @@ duplicate ids are dropped, never fired back verbatim.
   add (v1 opens the environment dialog; no dialog here
   yet); Get Tailscale and What is this? record intents
   only (no URL opener / explainer surface in the app yet).
-- Remove "stolen" variant (v1 checkbox in the remove
-  dialog, rest-owned; `also_remove` there is the checked
-  member id list, not `true`), sidebar machine row name
-  from members (hostname stands).
+- Sidebar machine row name from members (hostname
+  stands). Remove stolen/also_remove landed r45
+  (docs/fed-r45.md).
 - No device test: pairing against a second real machine is
   unverified; fake-daemon frames are the proof here.
 

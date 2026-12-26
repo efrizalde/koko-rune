@@ -633,11 +633,25 @@ pub enum Dialog {
         intent: String,
         /// Task index to drop locally on confirm, if any.
         drop_task: Option<usize>,
-        /// Machine index to drop locally on confirm, if any.
-        drop_machine: Option<usize>,
         /// Thread to archive on confirm: flat index + daemon
         /// id (empty id = seeded row, removed locally).
         archive_thread: Option<(usize, String)>,
+    },
+    /// Remove a network member (v1 `RemoveDialog`):
+    /// stolen checkbox + also-remove checkboxes over the
+    /// other members; confirm sends `network.remove` and
+    /// the dialog stays busy/error until it settles.
+    RemoveMachine {
+        /// Member to remove.
+        machine_id: String,
+        /// Its display name (title/desc).
+        name: String,
+        /// "This machine might be lost or stolen".
+        stolen: bool,
+        /// Ticked other-member ids, in tick order; the
+        /// wire list is re-ordered to member order (v1
+        /// filters `others` by the tick map).
+        also_remove: Vec<String>,
     },
     /// Add a machine by code (`environments/Dialogs.tsx`).
     AddMachine,
@@ -2509,6 +2523,46 @@ impl Rest {
         true
     }
 
+    /// Confirm in the remove dialog (v1 `RemoveDialog`
+    /// `remove`): queue `network.remove` with the stolen
+    /// flag and the ticked others in member order (v1
+    /// filters `others` by its tick map). Live, the dialog
+    /// stays open busy until the settle closes it or names
+    /// the error inside it; seeded/offline, the rows drop
+    /// locally and it closes at once. False when the
+    /// single-flight guard drops the press.
+    pub fn confirm_remove_machine(&mut self) -> bool {
+        let Some(Dialog::RemoveMachine {
+            machine_id,
+            stolen,
+            also_remove,
+            ..
+        }) = self.dialog.clone()
+        else {
+            return false;
+        };
+        let also_remove: Vec<String> = self
+            .machines
+            .iter()
+            .filter(|m| m.id != machine_id && also_remove.contains(&m.id))
+            .map(|m| m.id.clone())
+            .collect();
+        if !self.queue_machine(MachineAction::Remove {
+            machine_id: machine_id.clone(),
+            stolen,
+            also_remove: also_remove.clone(),
+        }) {
+            return false;
+        }
+        self.dialog_error = None;
+        if !self.machines_live {
+            self.machines
+                .retain(|m| m.id != machine_id && !also_remove.contains(&m.id));
+            self.dialog = None;
+        }
+        true
+    }
+
     /// Folds one settled machines call. A status answer
     /// replaces the list (and clears any shown code, v1/v2);
     /// an unreadable/refused answer keeps the cache under the
@@ -2567,6 +2621,12 @@ impl Rest {
                     self.dialog_address = TextEdit::default();
                     self.dialog_error = None;
                 }
+                if matches!(action, MachineAction::Remove { .. })
+                    && matches!(self.dialog, Some(Dialog::RemoveMachine { .. }))
+                {
+                    self.dialog = None;
+                    self.dialog_error = None;
+                }
             }
             Ok(MachineOutcome::Code { code, endpoints }) => {
                 self.machine_code = Some(code);
@@ -2616,7 +2676,12 @@ impl Rest {
                 self.machines_outbox.push(MachineAction::OutboxList);
             }
             Err(reason) => {
-                if matches!(action, MachineAction::Join { .. }) {
+                if matches!(action, MachineAction::Join { .. })
+                    || (matches!(action, MachineAction::Remove { .. })
+                        && matches!(self.dialog, Some(Dialog::RemoveMachine { .. })))
+                {
+                    // v1 keeps the dialog open with the error
+                    // inside it (join + remove).
                     self.dialog_error = Some(reason);
                 } else if matches!(action, MachineAction::ClipboardStatus) {
                     // v1 `readClipboardAuto` catch: a daemon
@@ -5556,7 +5621,6 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
                 action: "Archive".to_owned(),
                 intent: "threads.archive { thread_id }".to_owned(),
                 drop_task: None,
-                drop_machine: None,
                 archive_thread: Some((s.selected, thread_id)),
             });
         }
@@ -6413,7 +6477,6 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
             action: "Delete".to_owned(),
             intent: "tasks.items.delete { id }".to_owned(),
             drop_task: Some(i),
-            drop_machine: None,
             archive_thread: None,
         });
         return true;
@@ -7867,21 +7930,15 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
                     "Remove",
                     t,
                     move |s: &mut State| {
-                        let name = s
-                            .rest
-                            .machines
-                            .get(i)
-                            .map_or_else(String::new, |m| m.name.clone());
-                        s.rest.dialog = Some(Dialog::Confirm {
-                            title: format!("Remove {name}?"),
-                            desc: "Every machine then drops the keys and device tokens it gave it."
-                                .to_owned(),
-                            action: "Remove".to_owned(),
-                            intent: "network.remove".to_owned(),
-                            drop_task: None,
-                            drop_machine: Some(i),
-                            archive_thread: None,
-                        });
+                        if let Some(machine) = s.rest.machines.get(i) {
+                            s.rest.dialog_error = None;
+                            s.rest.dialog = Some(Dialog::RemoveMachine {
+                                machine_id: machine.id.clone(),
+                                name: machine.name.clone(),
+                                stolen: false,
+                                also_remove: Vec::new(),
+                            });
+                        }
                     },
                 ));
             }
@@ -11499,7 +11556,6 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
                         action: "Delete".to_owned(),
                         intent: "tasks.items.delete { id }".to_owned(),
                         drop_task: Some(i),
-                        drop_machine: None,
                         archive_thread: None,
                     });
                 })),
@@ -11943,14 +11999,12 @@ fn dialog_view(s: &State, t: Tokens) -> El {
             action,
             intent,
             drop_task,
-            drop_machine,
             archive_thread,
         }) => {
             let intent = intent.clone();
             let drop_task = *drop_task;
-            let drop_machine = *drop_machine;
             let archive_thread = archive_thread.clone();
-            let destructive = action == "Delete" || action == "Remove";
+            let destructive = action == "Delete";
             dialog_shell(
                 title,
                 desc,
@@ -12000,25 +12054,142 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                                     }
                                 }
                             }
-                            if let Some(i) = drop_machine {
-                                // Live: network.remove answers with
-                                // the fresh list; offline/seeded
-                                // drops the row locally.
-                                if let Some(id) = s.rest.machines.get(i).map(|m| m.id.clone()) {
-                                    s.rest
-                                        .queue_machine(MachineAction::Remove { machine_id: id });
-                                }
-                                if !s.rest.machines_live && i < s.rest.machines.len() {
-                                    s.rest.machines.remove(i);
-                                }
-                            }
-                            if archive_thread.is_none()
-                                && drop_task.is_none()
-                                && drop_machine.is_none()
-                            {
+                            if archive_thread.is_none() && drop_task.is_none() {
                                 s.rest.intent(intent.clone());
                             }
                             s.rest.dialog = None;
+                        },
+                    )),
+                t,
+            )
+        }
+        Some(Dialog::RemoveMachine {
+            machine_id,
+            name,
+            stolen,
+            also_remove,
+        }) => {
+            // v1 RemoveDialog: stolen field, then the
+            // also-remove checkboxes over every other
+            // member; error inside, busy confirm.
+            let busy = s.rest.machines_busy;
+            let check_row =
+                |key: String, text: String, checked: bool, on_press: Box<dyn Fn(&mut State)>| {
+                    row()
+                        .key(key)
+                        .role("checkbox")
+                        .label(text.clone())
+                        .a11y_selected(checked)
+                        .items_center()
+                        .gap(8.0)
+                        .on_press(move |s: &mut State| on_press(s))
+                        .child(
+                            el().size(16.0, 16.0)
+                                .radius(4.0)
+                                .center()
+                                .fill(if checked { t.text } else { Color::TRANSPARENT })
+                                .border(1.0, t.wash(0.25))
+                                .child(if checked {
+                                    icon(&CHECK, 11.0).color(t.composer)
+                                } else {
+                                    el().size(11.0, 11.0)
+                                }),
+                        )
+                        .child(label(&text, 14.0, 400.0, t.text))
+                };
+            let field_label = |text: &str| label(text, 12.0, 500.0, t.dim(0.62));
+            let mut body = col().px(16.0).pb(4.0).gap(12.0).child(
+                col()
+                    .gap(6.0)
+                    .child(field_label("If it is lost or stolen"))
+                    .child(check_row(
+                        "machine-remove-stolen".to_owned(),
+                        "This machine might be lost or stolen".to_owned(),
+                        *stolen,
+                        Box::new(|s: &mut State| {
+                            if let Some(Dialog::RemoveMachine { stolen, .. }) = &mut s.rest.dialog {
+                                *stolen = !*stolen;
+                            }
+                        }),
+                    ))
+                    .child(
+                        label(
+                            "Every machine then drops the keys and device tokens it gave it.",
+                            13.0,
+                            400.0,
+                            t.dim(0.62),
+                        )
+                        .wrap(),
+                    ),
+            );
+            let others: Vec<(String, String)> = s
+                .rest
+                .machines
+                .iter()
+                .filter(|m| &m.id != machine_id)
+                .map(|m| (m.id.clone(), m.name.clone()))
+                .collect();
+            if !others.is_empty() {
+                let mut field = col()
+                    .gap(6.0)
+                    .child(field_label("Also remove machines it added"));
+                for (id, other_name) in others {
+                    let checked = also_remove.contains(&id);
+                    field = field.child(check_row(
+                        format!("machine-remove-also-{id}"),
+                        other_name,
+                        checked,
+                        Box::new(move |s: &mut State| {
+                            if let Some(Dialog::RemoveMachine { also_remove, .. }) =
+                                &mut s.rest.dialog
+                            {
+                                if let Some(at) = also_remove.iter().position(|x| x == &id) {
+                                    also_remove.remove(at);
+                                } else {
+                                    also_remove.push(id.clone());
+                                }
+                            }
+                        }),
+                    ));
+                }
+                body = body.child(field);
+            }
+            if let Some(error) = &s.rest.dialog_error {
+                body = body.child(
+                    label(error, 13.0, 400.0, t.red)
+                        .key("machine-remove-error")
+                        .wrap(),
+                );
+            }
+            dialog_shell(
+                &format!("Remove {name}?"),
+                &format!(
+                    "{name} leaves your network on every machine. Its projects and threads stay on it."
+                ),
+                body,
+                row()
+                    .gap(8.0)
+                    .child(dialog_button(
+                        "dialog-cancel",
+                        "Cancel",
+                        DialogButton::Secondary,
+                        t,
+                        |s: &mut State| {
+                            s.rest.dialog = None;
+                            s.rest.dialog_error = None;
+                        },
+                    ))
+                    .child(dialog_button(
+                        "machine-remove-confirm",
+                        if busy {
+                            "Removing\u{2026}"
+                        } else {
+                            "Remove from network"
+                        },
+                        DialogButton::Destructive,
+                        t,
+                        |s: &mut State| {
+                            s.rest.confirm_remove_machine();
                         },
                     )),
                 t,
@@ -15004,6 +15175,110 @@ mod tests {
         assert!(rest.machines_problem.is_none());
         // Get Tailscale queues the v1 download URL.
         assert_eq!(TAILSCALE_DOWNLOAD, "https://tailscale.com/download");
+    }
+
+    #[test]
+    fn remove_machine_dialog_stolen_also_and_settle() {
+        use crate::machines_rpc::{MachineRow, NetworkStatus};
+        let machine = |id: &str, name: &str, local: bool| Machine {
+            id: id.into(),
+            name: name.into(),
+            detail: String::new(),
+            status: "Online".into(),
+            online: true,
+            local,
+            paused: false,
+        };
+        let mut rest = Rest::default();
+        rest.machines = vec![
+            machine("m-self", "Desk", true),
+            machine("m-studio", "Studio", false),
+            machine("m-vps", "VPS", false),
+        ];
+        rest.machines_live = true;
+        // Ticked out of member order, plus a stale id and
+        // the target itself: the wire list is the other
+        // members in member order (v1 filters `others`).
+        rest.dialog = Some(Dialog::RemoveMachine {
+            machine_id: "m-studio".into(),
+            name: "Studio".into(),
+            stolen: true,
+            also_remove: vec![
+                "m-vps".into(),
+                "m-gone".into(),
+                "m-studio".into(),
+                "m-self".into(),
+            ],
+        });
+        assert!(rest.confirm_remove_machine());
+        assert!(rest.machines_busy);
+        assert!(
+            matches!(rest.dialog, Some(Dialog::RemoveMachine { .. })),
+            "live dialog stays open busy until the settle"
+        );
+        assert!(!rest.confirm_remove_machine(), "no twin remove");
+        let action = rest.machines_outbox.last().unwrap().clone();
+        assert_eq!(
+            action,
+            MachineAction::Remove {
+                machine_id: "m-studio".into(),
+                stolen: true,
+                also_remove: vec!["m-self".into(), "m-vps".into()],
+            }
+        );
+        // Refusal names itself inside the dialog, not the
+        // pane problem; the list stands.
+        rest.apply_machines(&action, Err("machine is busy".into()));
+        assert!(!rest.machines_busy);
+        assert_eq!(rest.dialog_error.as_deref(), Some("machine is busy"));
+        assert!(rest.machines_problem.is_none());
+        assert_eq!(rest.machines.len(), 3);
+        // Retry settles: fresh status folds, dialog closes.
+        assert!(rest.confirm_remove_machine());
+        let action = rest.machines_outbox.last().unwrap().clone();
+        rest.apply_machines(
+            &action,
+            Ok(MachineOutcome::Status(Box::new(NetworkStatus {
+                enabled: true,
+                machines: vec![MachineRow {
+                    id: "m-self".into(),
+                    name: "Desk".into(),
+                    detail: String::new(),
+                    status: "Online".into(),
+                    online: true,
+                    local: true,
+                    paused: false,
+                }],
+                found: Vec::new(),
+                tailscale_note: None,
+                tailscale_missing: false,
+                follow_updates: None,
+            }))),
+        );
+        assert!(rest.dialog.is_none() && rest.dialog_error.is_none());
+        assert_eq!(rest.machines.len(), 1);
+        // Seeded/offline: rows drop locally, dialog closes.
+        rest.machines_live = false;
+        rest.machines = vec![
+            machine("m-self", "Desk", true),
+            machine("m-studio", "Studio", false),
+            machine("m-vps", "VPS", false),
+        ];
+        rest.dialog = Some(Dialog::RemoveMachine {
+            machine_id: "m-studio".into(),
+            name: "Studio".into(),
+            stolen: false,
+            also_remove: vec!["m-vps".into()],
+        });
+        assert!(rest.confirm_remove_machine());
+        assert!(rest.dialog.is_none());
+        assert_eq!(
+            rest.machines
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["m-self"]
+        );
     }
 
     #[test]

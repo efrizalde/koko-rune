@@ -7783,8 +7783,8 @@ mod tests {
                     "network.remove" => {
                         assert_eq!(
                             params,
-                            &json!({"machine_id": "m-studio", "stolen": false,
-                                    "also_remove": true})
+                            &json!({"machine_id": "m-studio", "stolen": true,
+                                    "also_remove": ["m-self"]})
                         );
                         let frame = json!({"id": id, "error": {
                             "code": -32000, "message": "machine is busy"}})
@@ -7913,6 +7913,8 @@ mod tests {
             &handle,
             MachineAction::Remove {
                 machine_id: "m-studio".into(),
+                stolen: true,
+                also_remove: vec!["m-self".into()],
             },
         )
         .unwrap_err();
