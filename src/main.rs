@@ -14079,6 +14079,9 @@ fn seed_draft(s: &mut State, mode: Mode) {
 /// Seeded picker scene: draft state, popover open on Codex
 /// (b482d8f model-picker refs).
 fn seed_picker(s: &mut State, mode: Mode) {
+    // 6b5042c model-picker refs carry the empty Pals
+    // section above Projects, like find/palette.
+    seed_pals_empty(s);
     seed_draft(s, mode);
     // 04b022b model-picker refs carry the composer-draft
     // sidebar order (Streaming second), like the draft
@@ -14102,8 +14105,9 @@ fn seed_dock(s: &mut State, mode: Mode, scene: &'static str) {
 /// the Transcript parity fixture background (r5 ref:
 /// bottom-anchored tail, previous card rows 1..4).
 /// v1 6b5042c sidebar always carries the Pals section
-/// ("No Pals yet" in the refs); projects and find scenes
-/// seed it so their rows sit on the ref geometry.
+/// ("No Pals yet" in the refs); projects, find, palette
+/// and picker scenes seed it so their rows sit on the
+/// ref geometry.
 fn seed_pals_empty(s: &mut State) {
     s.pals_ui.supported = Some(true);
     s.pals_ui.groups_supported = Some(true);
@@ -14244,7 +14248,10 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
             // Palette ref background: Transcript parity
             // fixture selected, bottom-anchored tail with
             // the edited-files card (Palette slice framing;
-            // the dock itself stays shut).
+            // the dock itself stays shut). The 6b5042c ref
+            // sidebar carries the empty Pals section above
+            // Projects (same fixture gap find had in r39).
+            seed_pals_empty(s);
             seed_transcript(s, mode, transcript::Slice::Tail);
             s.rest.seed_scene();
             s.slice = transcript::Slice::Palette;
@@ -16758,6 +16765,31 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("pals-header").is_some(), "Pals section paints");
         assert!(rt.find("project-block-0").is_some());
+    }
+
+    #[test]
+    fn seeded_palette_and_picker_scenes_carry_empty_pals_section() {
+        // 6b5042c palette/model-picker refs show
+        // "Pals / No Pals yet" above Projects; without it
+        // every sidebar row sits a section-height above
+        // the ref (same fixture gap find had in r39).
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        for seed in [
+            (|s: &mut State| seed_rest(s, Mode::Light, 0)) as fn(&mut State),
+            |s: &mut State| seed_picker(s, Mode::Light),
+        ] {
+            let mut state = State::default();
+            seed(&mut state);
+            assert_eq!(state.pals_ui.supported, Some(true));
+            assert!(state.pals_ui.pals.is_empty());
+            let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+            rt.frame(0.0);
+            assert!(rt.find("pals-header").is_some(), "Pals section paints");
+            assert!(rt.find("project-block-0").is_some());
+        }
     }
 
     #[test]
