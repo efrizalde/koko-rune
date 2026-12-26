@@ -50,6 +50,7 @@ mod drafts;
 mod edit_menu;
 mod editors;
 mod features;
+mod file_find;
 mod file_icons;
 mod file_preview;
 mod front_matter;

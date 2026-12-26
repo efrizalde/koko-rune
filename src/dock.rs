@@ -640,6 +640,31 @@ impl Default for CommentDraftState {
     }
 }
 
+/// Editor find bar state (v1 FileEditor find, options,
+/// replacement). Boxed like the comment editor: Dock
+/// rides inside State on the stack.
+struct FileFind {
+    query: TextEdit,
+    replacement: TextEdit,
+    options: crate::file_find::FindOptions,
+    /// Selected match index; `None` before the first
+    /// select / with no matches (v1 `index: -1`).
+    index: Option<usize>,
+    count: usize,
+    error: Option<String>,
+    /// Query last selected for; typing re-selects from
+    /// the caret on the next tick (v1 field onChange).
+    seen_query: String,
+}
+
+/// Go to line field state (v1 FileEditor `goto`).
+struct FileGoto {
+    value: TextEdit,
+    error: Option<String>,
+    current: usize,
+    total: usize,
+}
+
 /// Branch base picker state (v1 `branchBase`/`bases` +
 /// menu-local search/page). Boxed: Dock rides inside
 /// State on the stack and the extra TextEdit tipped a
@@ -781,6 +806,15 @@ pub struct Dock {
     /// Dirty buffers of files switched away from, by path:
     /// unsaved edits are never dropped by navigation.
     stash: HashMap<String, FileBuffer>,
+    /// Find/replace bar over the editable buffer (v1
+    /// FileEditor find); `None` closed. A file switch
+    /// closes it (the v1 editor remounts per file).
+    file_find: Option<Box<FileFind>>,
+    /// Replace row open; stays as left across files for
+    /// the session (v1 `replaceWasOpen`).
+    file_replace_open: bool,
+    /// Go to line field over the editor (v1 `goto`).
+    file_goto: Option<Box<FileGoto>>,
     /// A conflicted save is re-reading the disk to raise
     /// the conflict bar (v1 `writeBuffer` catch).
     conflict_read: bool,
@@ -958,6 +992,9 @@ impl Default for Dock {
             file: Load::Idle,
             buffer: None,
             stash: HashMap::new(),
+            file_find: None,
+            file_replace_open: false,
+            file_goto: None,
             conflict_read: false,
             autosave: false,
             file_gone: false,
@@ -1363,6 +1400,234 @@ impl Dock {
         self.close_tab(Tab::File);
     }
 
+    /// Open the find bar (v1 FileEditor `find`): a short
+    /// single-line selection seeds the query, else the
+    /// previous query stands. Editable buffer only —
+    /// read-only files keep their preview and no find bar.
+    fn open_file_find(&mut self) -> bool {
+        if self.seeded || self.buffer.is_none() || self.file_preview {
+            return false;
+        }
+        let picked = self.buffer.as_ref().and_then(|buffer| {
+            let (start, end) = (
+                buffer.edit.anchor.min(buffer.edit.focus),
+                buffer.edit.anchor.max(buffer.edit.focus),
+            );
+            let text = buffer.edit.text.get(start..end)?;
+            (end > start && text.chars().count() < 200 && !text.contains('\n'))
+                .then(|| text.to_owned())
+        });
+        match &mut self.file_find {
+            Some(find) => {
+                if let Some(picked) = picked {
+                    find.query = TextEdit::new(&picked);
+                    find.seen_query = picked;
+                }
+                find.index = None;
+                find.count = 0;
+                find.error = None;
+            }
+            None => {
+                let query = picked.unwrap_or_default();
+                self.file_find = Some(Box::new(FileFind {
+                    seen_query: query.clone(),
+                    query: TextEdit::new(&query),
+                    replacement: TextEdit::default(),
+                    options: crate::file_find::FindOptions::default(),
+                    index: None,
+                    count: 0,
+                    error: None,
+                }));
+            }
+        }
+        true
+    }
+
+    /// Select the next/previous match (v1 `select`):
+    /// forward from the selection end, backward from its
+    /// start, wrapping at both ends; `from` overrides the
+    /// origin (typing, option toggles, replace).
+    fn select_file_match(&mut self, step: crate::rest::Step, from: Option<usize>) -> bool {
+        let backwards = step == crate::rest::Step::Prev;
+        let (Some(find), Some(buffer)) = (&self.file_find, &self.buffer) else {
+            return false;
+        };
+        let (matches, error) = crate::file_find::find_matches(
+            &buffer.edit.text,
+            &find.query.text,
+            find.options,
+            crate::file_find::MAX_MATCHES,
+        );
+        if matches.is_empty() {
+            if let Some(find) = &mut self.file_find {
+                find.index = None;
+                find.count = 0;
+                find.error = error.map(str::to_owned);
+            }
+            return false;
+        }
+        let origin = from.unwrap_or(if backwards {
+            buffer.edit.anchor.min(buffer.edit.focus)
+        } else {
+            buffer.edit.anchor.max(buffer.edit.focus)
+        });
+        let index = if backwards {
+            matches
+                .iter()
+                .rposition(|matched| matched.start < origin)
+                .unwrap_or(matches.len() - 1)
+        } else {
+            matches
+                .iter()
+                .position(|matched| matched.start >= origin)
+                .unwrap_or(0)
+        };
+        let matched = &matches[index];
+        if let Some(buffer) = &mut self.buffer {
+            buffer.edit.anchor = matched.start;
+            buffer.edit.focus = matched.end;
+        }
+        if let Some(find) = &mut self.file_find {
+            find.index = Some(index);
+            find.count = matches.len();
+            find.error = None;
+        }
+        true
+    }
+
+    /// ⌘G / ⇧⌘G while the find bar has a query (v1
+    /// `findNext`); false lets the chord fall through.
+    fn file_find_next(&mut self, step: crate::rest::Step) -> bool {
+        self.file_find
+            .as_ref()
+            .is_some_and(|find| !find.query.text.is_empty())
+            && self.select_file_match(step, None)
+    }
+
+    fn toggle_file_find_option(&mut self, key: &str) {
+        let Some(find) = &mut self.file_find else {
+            return;
+        };
+        match key {
+            "case" => find.options.case_sensitive = !find.options.case_sensitive,
+            "word" => find.options.whole_word = !find.options.whole_word,
+            _ => find.options.regex = !find.options.regex,
+        }
+        let from = self
+            .buffer
+            .as_ref()
+            .map_or(0, |buffer| buffer.edit.anchor.min(buffer.edit.focus));
+        self.select_file_match(crate::rest::Step::Next, Some(from));
+    }
+
+    /// Replace the selected match, then select the next
+    /// one after it (v1 `replaceOne`). The buffer edit is
+    /// the undoable text itself; dirty derives as usual.
+    fn replace_file_match(&mut self) {
+        let (Some(find), Some(buffer)) = (&self.file_find, &self.buffer) else {
+            return;
+        };
+        if find.query.text.is_empty() || find.error.is_some() {
+            return;
+        }
+        let (matches, _) = crate::file_find::find_matches(
+            &buffer.edit.text,
+            &find.query.text,
+            find.options,
+            crate::file_find::MAX_MATCHES,
+        );
+        let Some(matched) = find
+            .index
+            .and_then(|index| matches.get(index))
+            .or_else(|| matches.first())
+        else {
+            return;
+        };
+        let insert = crate::file_find::expand_replacement(
+            &find.replacement.text,
+            matched,
+            &buffer.edit.text,
+            find.options,
+        );
+        let (start, end) = (matched.start, matched.end);
+        if let Some(buffer) = &mut self.buffer {
+            buffer.edit.text.replace_range(start..end, &insert);
+        }
+        self.select_file_match(crate::rest::Step::Next, Some(start + insert.len()));
+    }
+
+    /// Replace every match in one buffer edit, then
+    /// re-select from the top (v1 `replaceAll`).
+    fn replace_all_file_matches(&mut self) {
+        let (Some(find), Some(buffer)) = (&self.file_find, &self.buffer) else {
+            return;
+        };
+        if find.query.text.is_empty() || find.error.is_some() {
+            return;
+        }
+        let (text, count, _) = crate::file_find::replace_all_text(
+            &buffer.edit.text,
+            &find.query.text,
+            &find.replacement.text,
+            find.options,
+        );
+        if count == 0 {
+            return;
+        }
+        if let Some(buffer) = &mut self.buffer {
+            buffer.edit.text = text;
+        }
+        self.select_file_match(crate::rest::Step::Next, Some(0));
+    }
+
+    /// Open the go to line field (v1 `goToLine`, ⌘⇧L).
+    fn open_file_goto(&mut self) -> bool {
+        if self.seeded || self.buffer.is_none() || self.file_preview {
+            return false;
+        }
+        let Some(buffer) = &self.buffer else {
+            return false;
+        };
+        self.file_goto = Some(Box::new(FileGoto {
+            value: TextEdit::default(),
+            error: None,
+            current: crate::file_find::line_of(
+                &buffer.edit.text,
+                buffer.edit.anchor.min(buffer.edit.focus),
+            ),
+            total: buffer.edit.text.matches('\n').count() + 1,
+        }));
+        true
+    }
+
+    /// Submit go to line: a bad entry names the valid
+    /// range and stays open; a good one moves the caret.
+    fn submit_file_goto(&mut self) -> bool {
+        let (Some(goto), Some(buffer)) = (&self.file_goto, &self.buffer) else {
+            return false;
+        };
+        let total = buffer.edit.text.matches('\n').count() + 1;
+        let current =
+            crate::file_find::line_of(&buffer.edit.text, buffer.edit.anchor.min(buffer.edit.focus));
+        match crate::file_find::parse_go_to_line(&goto.value.text, total, current) {
+            Ok((line, column)) => {
+                let at = crate::file_find::offset_of_line(&buffer.edit.text, line, column);
+                if let Some(buffer) = &mut self.buffer {
+                    buffer.edit.anchor = at;
+                    buffer.edit.focus = at;
+                }
+                self.file_goto = None;
+                true
+            }
+            Err(error) => {
+                if let Some(goto) = &mut self.file_goto {
+                    goto.error = Some(error);
+                }
+                false
+            }
+        }
+    }
+
     /// Close-dirty bar, Save: save, then close if the save
     /// lands clean (typed-during-save or a failure stays).
     fn save_and_close(&mut self) {
@@ -1542,6 +1807,8 @@ impl Dock {
         self.file = Load::Idle;
         self.buffer = None;
         self.stash.clear();
+        self.file_find = None;
+        self.file_goto = None;
         self.conflict_read = false;
         self.file_gone = false;
         self.confirm_close = false;
@@ -2100,6 +2367,23 @@ impl Dock {
         }
         self.sync_fm();
         self.sync_md_outline();
+        // Find field typing re-selects from the caret
+        // (v1 onChange); the field edit itself only
+        // writes the query text.
+        let find_typed = self
+            .file_find
+            .as_ref()
+            .is_some_and(|find| find.query.text != find.seen_query);
+        if find_typed {
+            if let Some(find) = &mut self.file_find {
+                find.seen_query.clone_from(&find.query.text);
+            }
+            let from = self
+                .buffer
+                .as_ref()
+                .map_or(0, |buffer| buffer.edit.anchor.min(buffer.edit.focus));
+            self.select_file_match(crate::rest::Step::Next, Some(from));
+        }
         let before = self.pending.len();
         if self.history_search.text != self.seen_history_query {
             self.seen_history_query = self.history_search.text.clone();
@@ -3471,6 +3755,8 @@ impl Dock {
             self.table_sel = None;
             self.table_copy_error = None;
             self.file_path = path;
+            self.file_find = None;
+            self.file_goto = None;
             self.file = Load::Idle;
             self.conflict_read = false;
             self.file_gone = false;
@@ -7791,6 +8077,401 @@ fn file_actions_menu(dock: &Dock, t: Tokens) -> El {
     row().justify_end().pr(4.0).py(4.0).child(menu)
 }
 
+/// One find-bar option toggle (v1 Aa / ab / .* icon
+/// buttons, accent ink while on).
+fn find_option_btn(key: &'static str, text: &str, name: &str, on: On, size: f32, t: Tokens) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .size(28.0, 28.0)
+        .radius(9.0)
+        .center()
+        .hover(t.wash(0.06))
+        .press_fill(t.wash(0.09))
+        .on_press(move |s: &mut State| {
+            s.dock.toggle_file_find_option(match key {
+                "file-find-case" => "case",
+                "file-find-word" => "word",
+                _ => "regex",
+            });
+        })
+        .child(label(
+            text,
+            size,
+            400.0,
+            if on == On::Yes {
+                accent_fg(t)
+            } else {
+                t.dim(0.45)
+            },
+        ))
+}
+
+/// Find/replace bar over the editable buffer (v1
+/// FileEditor `file-find-bar`: 40px rows, field 240,
+/// count, prev/next/close; replace row indented 38).
+fn file_find_bar(dock: &Dock, find: &FileFind, t: Tokens) -> El {
+    let count = if let Some(error) = &find.error {
+        error.clone()
+    } else if find.query.text.is_empty() {
+        String::new()
+    } else if find.count > 0 {
+        format!(
+            "{} of {}{}",
+            find.index.map_or(0, |index| index + 1),
+            find.count,
+            if find.count >= crate::file_find::MAX_MATCHES {
+                "+"
+            } else {
+                ""
+            }
+        )
+    } else {
+        "No results".to_owned()
+    };
+    let field = row()
+        .key("file-find-shell")
+        .w(240.0)
+        .shrink()
+        .min_w(72.0)
+        .h(28.0)
+        .items_center()
+        .gap(6.0)
+        .pl(10.0)
+        .pr(8.0)
+        .radius(9.0)
+        .fill(if t.dark {
+            hue(0x0023_2323)
+        } else {
+            t.wash(0.04)
+        })
+        .border(
+            1.0,
+            if find.error.is_some() {
+                t.red
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(icon(&SEARCH, 14.0).color(t.dim(if t.dark { 0.28 } else { 0.34 })))
+        .child(
+            text_input(&find.query, font(13.0, 400.0))
+                .single_line()
+                .key("file-find-field")
+                .label("Find in file")
+                .color(t.text)
+                .placeholder("Find", t.dim(0.4))
+                .on_edit(|s: &mut State| {
+                    &mut s
+                        .dock
+                        .file_find
+                        .get_or_insert_with(|| {
+                            Box::new(FileFind {
+                                query: TextEdit::default(),
+                                replacement: TextEdit::default(),
+                                options: crate::file_find::FindOptions::default(),
+                                index: None,
+                                count: 0,
+                                error: None,
+                                seen_query: String::new(),
+                            })
+                        })
+                        .query
+                })
+                .on_submit(|s: &mut State, _tx: &mut rune::Tx| {
+                    s.dock.select_file_match(crate::rest::Step::Next, None);
+                })
+                .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+                    if ev.key == Key::Enter && ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl {
+                        s.dock.select_file_match(crate::rest::Step::Prev, None);
+                        true
+                    } else if ev.key == Key::Escape {
+                        s.dock.file_find = None;
+                        tx.focus("dock-file-input", false);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .grow(1.0)
+                .shrink(),
+        );
+    let mut bar = col()
+        .key("file-find-bar")
+        .border_sides([0.0, 0.0, 0.6, 0.0], t.border_light())
+        .child(
+            row()
+                .h(40.0)
+                .items_center()
+                .gap(6.0)
+                .pl(4.0)
+                .pr(4.0)
+                .child(icon_btn(
+                    "file-find-replace-toggle",
+                    if dock.file_replace_open {
+                        &CHEV_D
+                    } else {
+                        &CHEV_R
+                    },
+                    t,
+                    if dock.file_replace_open {
+                        accent_fg(t)
+                    } else {
+                        t.dim(0.55)
+                    },
+                    |s: &mut State| s.dock.file_replace_open = !s.dock.file_replace_open,
+                ))
+                .child(field)
+                .child(find_option_btn(
+                    "file-find-case",
+                    "Aa",
+                    "Match case",
+                    find.options.case_sensitive.into(),
+                    11.0,
+                    t,
+                ))
+                .child(find_option_btn(
+                    "file-find-word",
+                    "ab",
+                    "Whole word",
+                    find.options.whole_word.into(),
+                    11.0,
+                    t,
+                ))
+                .child(find_option_btn(
+                    "file-find-regex",
+                    ".*",
+                    "Regex",
+                    find.options.regex.into(),
+                    if find.options.regex { 11.0 } else { 13.0 },
+                    t,
+                ))
+                .child(
+                    label(
+                        &count,
+                        12.0,
+                        400.0,
+                        if find.error.is_some() {
+                            t.red
+                        } else {
+                            t.dim(0.58)
+                        },
+                    )
+                    .key("file-find-count"),
+                )
+                .child(el().grow(1.0).shrink().min_w(0.0))
+                .child(icon_btn(
+                    "file-find-previous",
+                    &CHEV_U,
+                    t,
+                    t.dim(if find.count > 0 { 0.68 } else { 0.3 }),
+                    |s: &mut State| {
+                        s.dock.select_file_match(crate::rest::Step::Prev, None);
+                    },
+                ))
+                .child(icon_btn(
+                    "file-find-next",
+                    &CHEV_D,
+                    t,
+                    t.dim(if find.count > 0 { 0.68 } else { 0.3 }),
+                    |s: &mut State| {
+                        s.dock.select_file_match(crate::rest::Step::Next, None);
+                    },
+                ))
+                .child(icon_btn(
+                    "file-find-close",
+                    &X,
+                    t,
+                    t.dim(0.68),
+                    |s: &mut State| {
+                        s.dock.file_find = None;
+                    },
+                )),
+        );
+    if dock.file_replace_open {
+        bar = bar.child(
+            row()
+                .key("file-replace-row")
+                .h(40.0)
+                .items_center()
+                .gap(6.0)
+                .pl(38.0)
+                .pr(4.0)
+                .child(
+                    row()
+                        .w(240.0)
+                        .shrink()
+                        .min_w(72.0)
+                        .h(28.0)
+                        .items_center()
+                        .pl(10.0)
+                        .pr(8.0)
+                        .radius(9.0)
+                        .fill(if t.dark {
+                            hue(0x0023_2323)
+                        } else {
+                            t.wash(0.04)
+                        })
+                        .child(
+                            text_input(&find.replacement, font(13.0, 400.0))
+                                .single_line()
+                                .key("file-replace-field")
+                                .label("Replace with")
+                                .color(t.text)
+                                .placeholder("Replace with", t.dim(0.4))
+                                .on_edit(|s: &mut State| {
+                                    &mut s
+                                        .dock
+                                        .file_find
+                                        .get_or_insert_with(|| {
+                                            Box::new(FileFind {
+                                                query: TextEdit::default(),
+                                                replacement: TextEdit::default(),
+                                                options: crate::file_find::FindOptions::default(),
+                                                index: None,
+                                                count: 0,
+                                                error: None,
+                                                seen_query: String::new(),
+                                            })
+                                        })
+                                        .replacement
+                                })
+                                .on_submit(|s: &mut State, _tx: &mut rune::Tx| {
+                                    s.dock.replace_file_match();
+                                })
+                                .on_key_preview(
+                                    |s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+                                        if ev.key == Key::Escape {
+                                            s.dock.file_find = None;
+                                            tx.focus("dock-file-input", false);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                )
+                                .grow(1.0)
+                                .shrink(),
+                        ),
+                )
+                .child(button(
+                    "file-replace-one",
+                    "Replace",
+                    t,
+                    if find.count > 0 {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Disabled
+                    },
+                    |s: &mut State| s.dock.replace_file_match(),
+                ))
+                .child(button(
+                    "file-replace-all",
+                    "Replace all",
+                    t,
+                    if find.count > 0 {
+                        ButtonKind::Ghost
+                    } else {
+                        ButtonKind::Disabled
+                    },
+                    |s: &mut State| s.dock.replace_all_file_matches(),
+                )),
+        );
+    }
+    bar
+}
+
+/// Go to line bar (v1 `file-goto-bar`: field 160, hint
+/// `Line {current} of {total}` or the range error).
+fn file_goto_bar(goto: &FileGoto, t: Tokens) -> El {
+    row()
+        .key("file-goto-bar")
+        .h(40.0)
+        .items_center()
+        .gap(6.0)
+        .pl(8.0)
+        .pr(4.0)
+        .border_sides([0.0, 0.0, 0.6, 0.0], t.border_light())
+        .child(
+            row()
+                .w(160.0)
+                .shrink()
+                .min_w(96.0)
+                .h(28.0)
+                .items_center()
+                .pl(10.0)
+                .pr(8.0)
+                .radius(9.0)
+                .fill(if t.dark {
+                    hue(0x0023_2323)
+                } else {
+                    t.wash(0.04)
+                })
+                .border(
+                    1.0,
+                    if goto.error.is_some() {
+                        t.red
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .child(
+                    text_input(&goto.value, font(13.0, 400.0))
+                        .single_line()
+                        .key("file-goto-field")
+                        .label("Go to line")
+                        .color(t.text)
+                        .placeholder("42, +5, 50%", t.dim(0.4))
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .dock
+                                .file_goto
+                                .get_or_insert_with(|| {
+                                    Box::new(FileGoto {
+                                        value: TextEdit::default(),
+                                        error: None,
+                                        current: 1,
+                                        total: 1,
+                                    })
+                                })
+                                .value
+                        })
+                        .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+                            if s.dock.submit_file_goto() {
+                                tx.focus("dock-file-input", false);
+                            }
+                        })
+                        .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
+                            if ev.key == Key::Escape {
+                                s.dock.file_goto = None;
+                                tx.focus("dock-file-input", false);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .grow(1.0)
+                        .shrink(),
+                ),
+        )
+        .child(
+            label(
+                goto.error
+                    .as_deref()
+                    .unwrap_or(&format!("Line {} of {}", goto.current, goto.total)),
+                12.0,
+                400.0,
+                if goto.error.is_some() {
+                    t.red
+                } else {
+                    t.dim(0.58)
+                },
+            )
+            .key("file-goto-hint")
+            .truncate(),
+        )
+}
+
 fn editor_pane(dock: &Dock, t: Tokens) -> El {
     let breadcrumb = dock.file_path.replace('/', " \u{203a} ");
     let buffer = dock.buffer.as_ref().filter(|_| !dock.seeded);
@@ -7879,10 +8560,33 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
         // preview so the field never types the chord.
         // Seeded scenes have no buffer: save is a no-op
         // and nothing paints differently.
-        .on_key_preview(|s: &mut State, ev: &KeyEvent, _tx: &mut rune::Tx| {
+        .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| {
             if save_chord(ev) {
                 s.dock.save_file(On::No);
                 true
+            } else if ev.is_command('f') && !ev.mods.shift && !ev.mods.alt {
+                // While the editor has focus ⌘F is the
+                // file's, not the thread's (v1 find/keys);
+                // no editable buffer falls through.
+                if s.dock.open_file_find() {
+                    tx.focus("file-find-field", false);
+                    true
+                } else {
+                    false
+                }
+            } else if ev.is_command('g') && !ev.mods.alt {
+                s.dock.file_find_next(if ev.mods.shift {
+                    crate::rest::Step::Prev
+                } else {
+                    crate::rest::Step::Next
+                })
+            } else if ev.is_command('l') && ev.mods.shift && !ev.mods.alt {
+                if s.dock.open_file_goto() {
+                    tx.focus("file-goto-field", false);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -8086,6 +8790,12 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
             Retry::File,
             t,
         ));
+    }
+    if let Some(goto) = &dock.file_goto {
+        pane = pane.child(file_goto_bar(goto, t));
+    }
+    if let Some(find) = &dock.file_find {
+        pane = pane.child(file_find_bar(dock, find, t));
     }
     if dock.file_preview
         && let Some(kind) = preview_kind(&dock.file_path)
@@ -12715,6 +13425,69 @@ mod tests {
         assert!(dock.tabs.contains(&Tab::File), "failure stays open");
         assert!(!dock.close_after_save);
         assert!(dock.file_dirty(), "edits kept");
+    }
+
+    #[test]
+    fn editor_find_replace_and_goto_follow_v1() {
+        let mut dock = Dock::default();
+        // No editable buffer: no find bar (v1 read-only).
+        assert!(!dock.open_file_find());
+        assert!(!dock.open_file_goto());
+        let mut buffer = FileBuffer::empty();
+        buffer.base = "Cat cat\nscatter cat\n".into();
+        buffer.edit = TextEdit::new(&buffer.base);
+        dock.buffer = Some(buffer);
+        // Selection seeds the query; typing re-selects.
+        dock.buffer.as_mut().unwrap().edit.anchor = 0;
+        dock.buffer.as_mut().unwrap().edit.focus = 3;
+        assert!(dock.open_file_find());
+        assert_eq!(dock.file_find.as_ref().unwrap().query.text, "Cat");
+        dock.file_find.as_mut().unwrap().query.text = "cat".into();
+        dock.tick(1.0);
+        let find = dock.file_find.as_ref().unwrap();
+        assert_eq!((find.index, find.count), (Some(0), 4));
+        // ⌘G steps and wraps; ⇧⌘G steps back.
+        assert!(dock.file_find_next(crate::rest::Step::Next));
+        assert_eq!(dock.file_find.as_ref().unwrap().index, Some(1));
+        assert!(dock.file_find_next(crate::rest::Step::Prev));
+        assert_eq!(dock.file_find.as_ref().unwrap().index, Some(0));
+        assert!(dock.file_find_next(crate::rest::Step::Prev));
+        assert_eq!(dock.file_find.as_ref().unwrap().index, Some(3));
+        // Whole word drops the scatter match.
+        dock.toggle_file_find_option("word");
+        assert_eq!(dock.file_find.as_ref().unwrap().count, 3);
+        // Replace one advances; replace all finishes.
+        dock.file_find.as_mut().unwrap().replacement.text = "dog".into();
+        dock.replace_file_match();
+        assert!(dock.buffer.as_ref().unwrap().edit.text.contains("dog"));
+        dock.replace_all_file_matches();
+        assert_eq!(
+            dock.buffer.as_ref().unwrap().edit.text,
+            "dog dog\nscatter dog\n"
+        );
+        assert!(dock.buffer.as_ref().unwrap().dirty());
+        // Bad pattern names itself, count zero.
+        dock.toggle_file_find_option("regex");
+        dock.file_find.as_mut().unwrap().query.text = "(".into();
+        dock.tick(2.0);
+        let find = dock.file_find.as_ref().unwrap();
+        assert_eq!(find.error.as_deref(), Some("Bad pattern"));
+        assert_eq!(find.count, 0);
+        // Go to line: range error stays, good entry lands.
+        assert!(dock.open_file_goto());
+        dock.file_goto.as_mut().unwrap().value.text = "9".into();
+        assert!(!dock.submit_file_goto());
+        assert_eq!(
+            dock.file_goto.as_ref().unwrap().error.as_deref(),
+            Some("Line 1 to 3")
+        );
+        dock.file_goto.as_mut().unwrap().value.text = "2:3".into();
+        assert!(dock.submit_file_goto());
+        assert!(dock.file_goto.is_none());
+        assert_eq!(dock.buffer.as_ref().unwrap().edit.focus, 10);
+        // A file switch closes both bars.
+        dock.open_file("src/other.rs".into());
+        assert!(dock.file_find.is_none());
     }
 
     #[test]
