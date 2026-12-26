@@ -33,7 +33,8 @@
 //! `platform/update.ts` state has no rune seam yet),
 //! NetworkIntro, and the artwork scrim/logo radial
 //! (banner + logo paint; the radial scrim SVG does
-//! not).
+//! not). Settings > About's Koko row paints
+//! `APP_VERSION` (r42), not the crate version.
 
 use std::cmp::Ordering;
 use std::sync::OnceLock;

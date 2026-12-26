@@ -14,18 +14,22 @@
 //! non-Riri preset uploads these exact bytes after
 //! create (v1 `readPresetPortrait`); Riri's preset
 //! avatar travels as-is and the daemon's own bundled
-//! portrait paints. Uploaded-avatar bytes
-//! (`pals.avatar.get`) are a separate lane; until then
-//! an image avatar paints the hue initial, except the
-//! built-in Pal, whose instant fallback is Riri's
-//! portrait exactly as v1 `PalAvatar`.
+//! portrait paints. Uploaded avatars ride
+//! `pals.avatar.get` once per `pal_id:revision`
+//! (v1 `store.ts` `avatarFile`, 200-entry cap, a
+//! failed read is forgotten so the next list retries);
+//! until the bytes land an image avatar paints the hue
+//! initial, except the built-in Pal, whose instant
+//! fallback is Riri's portrait exactly as v1
+//! `PalAvatar`.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{Color, El, ImageCache, Pixels, SurfaceFit, el};
 
 use crate::Tokens;
-use crate::pals_rpc::PalAvatar;
+use crate::pals_rpc::{PAL_AVATAR_MAX_BYTES, PalAvatar, PalAvatarImage};
 
 /// One shipped portrait (v1 `PRESET_PORTRAITS` entry).
 #[derive(Debug)]
@@ -132,20 +136,100 @@ pub fn pixels(id: &str) -> Option<Pixels> {
 /// portrait, so callers keep their emoji/initial
 /// branches.
 pub fn portrait_el(id: &str, size: f32, radius: f32, t: Tokens) -> Option<El> {
-    let pixels = pixels(id)?;
-    Some(
-        el().size(size, size)
-            .radius(radius)
-            .border(
-                1.0,
-                if t.dark {
-                    Color::WHITE.alpha(0.10)
-                } else {
-                    Color::BLACK.alpha(0.08)
-                },
-            )
-            .pixels_fit(&pixels, SurfaceFit::Fill),
-    )
+    Some(pixels_el(&pixels(id)?, size, radius, t))
+}
+
+/// The shared image-branch paint (preset or uploaded).
+fn pixels_el(pixels: &Pixels, size: f32, radius: f32, t: Tokens) -> El {
+    el().size(size, size)
+        .radius(radius)
+        .border(
+            1.0,
+            if t.dark {
+                Color::WHITE.alpha(0.10)
+            } else {
+                Color::BLACK.alpha(0.08)
+            },
+        )
+        .pixels_fit(pixels, SurfaceFit::Fill)
+}
+
+/// Uploaded-avatar cache (v1 `avatarFiles`): decoded
+/// pixels by `pal_id:revision`, insertion order for
+/// the 200 cap, plus reads in flight so a list
+/// re-fold never queues the same revision twice.
+#[derive(Default)]
+struct Uploaded {
+    order: VecDeque<(String, u32)>,
+    pixels: HashMap<(String, u32), Pixels>,
+    in_flight: HashSet<(String, u32)>,
+}
+
+fn uploaded() -> &'static Mutex<Uploaded> {
+    static UPLOADED: OnceLock<Mutex<Uploaded>> = OnceLock::new();
+    UPLOADED.get_or_init(|| Mutex::new(Uploaded::default()))
+}
+
+/// Claim one `pals.avatar.get` read: true only when
+/// this revision is neither decoded nor already in
+/// flight (v1 reads once per revision).
+pub fn claim_uploaded(pal_id: &str, revision: u32) -> bool {
+    let key = (pal_id.to_owned(), revision);
+    let mut cache = uploaded().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.pixels.contains_key(&key) || cache.in_flight.contains(&key) {
+        return false;
+    }
+    cache.in_flight.insert(key);
+    true
+}
+
+/// Settle a read with the daemon's bytes under the
+/// requested revision (v1 keys the promise by the
+/// revision it asked for): base64 + decode, cap the
+/// cache at 200 evicting oldest. Undecodable or
+/// oversize bytes settle as a failure (forgotten,
+/// the fallback paints; v1's broken-image shape).
+pub fn store_uploaded(pal_id: &str, revision: u32, image: &PalAvatarImage) {
+    let key = (pal_id.to_owned(), revision);
+    let decoded = crate::terminal::base64_decode(&image.data_base64)
+        .filter(|bytes| !bytes.is_empty() && bytes.len() <= PAL_AVATAR_MAX_BYTES)
+        .and_then(|bytes| {
+            let cache = ImageCache::new(Arc::new(|| {}));
+            let image = cache.load(Arc::<[u8]>::from(bytes));
+            image.wait().ok().map(|_| image.pixels().clone())
+        });
+    let mut cache = uploaded().lock().unwrap_or_else(|e| e.into_inner());
+    cache.in_flight.remove(&key);
+    let Some(pixels) = decoded else { return };
+    if cache.pixels.insert(key.clone(), pixels).is_none() {
+        cache.order.push_back(key);
+    }
+    while cache.order.len() > 200 {
+        if let Some(oldest) = cache.order.pop_front() {
+            cache.pixels.remove(&oldest);
+        }
+    }
+}
+
+/// Settle a refused read: forgotten, so the next
+/// list fold retries (v1 deletes the failed entry).
+pub fn fail_uploaded(pal_id: &str, revision: u32) {
+    uploaded()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .in_flight
+        .remove(&(pal_id.to_owned(), revision));
+}
+
+/// The uploaded picture's paint, once decoded.
+pub fn uploaded_el(pal_id: &str, revision: u32, size: f32, radius: f32, t: Tokens) -> Option<El> {
+    let pixels = uploaded()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pixels
+        .get(&(pal_id.to_owned(), revision))?
+        .clone();
+    Some(pixels_el(&pixels, size, radius, t))
 }
 
 #[cfg(test)]
@@ -203,6 +287,36 @@ mod tests {
         assert_eq!(portrait_id(Some(&emoji), None), None);
         assert_eq!(portrait_id(None, Some("nope")), None);
         assert_eq!(portrait_id(None, None), None);
+    }
+
+    #[test]
+    fn uploaded_reads_once_per_revision_and_decodes() {
+        let image = PalAvatarImage {
+            mime: "image/jpeg".to_owned(),
+            data_base64: crate::terminal::base64_encode(preset_portrait("writer").unwrap().bytes),
+            revision: 7,
+        };
+        assert!(claim_uploaded("pal-up", 7));
+        assert!(!claim_uploaded("pal-up", 7), "in flight");
+        store_uploaded("pal-up", 7, &image);
+        assert!(!claim_uploaded("pal-up", 7), "decoded");
+        assert!(claim_uploaded("pal-up", 8), "new revision reads again");
+        fail_uploaded("pal-up", 8);
+        assert!(claim_uploaded("pal-up", 8), "failure is forgotten");
+        fail_uploaded("pal-up", 8);
+        // Garbage bytes settle as failure, never cached.
+        assert!(claim_uploaded("pal-bad", 1));
+        store_uploaded(
+            "pal-bad",
+            1,
+            &PalAvatarImage {
+                mime: "image/png".to_owned(),
+                data_base64: crate::terminal::base64_encode(b"not an image"),
+                revision: 1,
+            },
+        );
+        assert!(claim_uploaded("pal-bad", 1));
+        fail_uploaded("pal-bad", 1);
     }
 
     #[test]

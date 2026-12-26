@@ -195,12 +195,13 @@ impl Mark {
 pub enum Avatar {
     Emoji(String),
     Preset(String),
-    /// Uploaded picture; its bytes ride
-    /// `pals.avatar.get` (owed lane), so it paints the
-    /// hue initial meanwhile — except the built-in
+    /// Uploaded picture at this revision; its bytes
+    /// ride `pals.avatar.get` once per revision
+    /// (`crate::pals_portraits`), painting the hue
+    /// initial until they land — except the built-in
     /// Pal, whose instant fallback is Riri's bundled
     /// portrait (v1 `PalAvatar`).
-    Image,
+    Image(u32),
     /// Unknown avatar kind: hue initial disc.
     Initial,
 }
@@ -1120,6 +1121,7 @@ impl PalsUi {
     /// screen changes before the re-read lands. Draft
     /// and a just-ready model transition survive.
     fn put(&mut self, folded: Pal) {
+        self.want_avatars(std::slice::from_ref(&folded), None);
         if let Some(at) = self.pals.iter().position(|pal| pal.id == folded.id) {
             let old = &self.pals[at];
             if !old.model_ready && folded.model_ready {
@@ -1165,6 +1167,18 @@ impl PalsUi {
                 self.queue_remote(machine, action);
             }
             _ => self.queue(action),
+        }
+    }
+
+    /// Queue `pals.avatar.get` for every listed Pal
+    /// whose uploaded picture is not decoded yet
+    /// (v1 `usePalAvatarFile` per card; claim dedupes
+    /// in-flight/decoded revisions).
+    fn want_avatars(&mut self, pals: &[Pal], machine_id: Option<&str>) {
+        for (pal_id, revision) in avatar_wants(pals) {
+            if crate::pals_portraits::claim_uploaded(&pal_id, revision) {
+                self.queue_on(machine_id, PalAction::AvatarGet { pal_id, revision });
+            }
         }
     }
 
@@ -2277,6 +2291,7 @@ impl PalsUi {
                         .filter(|pal| pal.status != PalStatus::Deleting)
                         .map(fold_pal)
                         .collect();
+                    self.want_avatars(&folded, Some(machine_id));
                     match self
                         .remotes
                         .iter_mut()
@@ -2386,6 +2401,18 @@ impl PalsUi {
                     }
                 }
             }
+            (PalAction::AvatarGet { pal_id, revision }, result) => {
+                match result {
+                    Ok(value) => match action.parse_outcome(&value) {
+                        Ok(PalOutcome::AvatarImage(image)) => {
+                            crate::pals_portraits::store_uploaded(pal_id, *revision, &image);
+                        }
+                        _ => crate::pals_portraits::fail_uploaded(pal_id, *revision),
+                    },
+                    Err(_) => crate::pals_portraits::fail_uploaded(pal_id, *revision),
+                }
+                None
+            }
             (PalAction::DraftsCreate { .. }, Ok(value)) => {
                 self.create.describe_busy = false;
                 match action.parse_outcome(&value) {
@@ -2486,6 +2513,11 @@ impl PalsUi {
                         }
                     }
                     self.refresh_marks();
+                    for (pal_id, revision) in avatar_wants(&self.pals) {
+                        if crate::pals_portraits::claim_uploaded(&pal_id, revision) {
+                            self.queue(PalAction::AvatarGet { pal_id, revision });
+                        }
+                    }
                     if let Some(selected) = &self.selected_pal
                         && !self.pals.iter().any(|pal| &pal.id == selected)
                     {
@@ -2787,6 +2819,21 @@ impl PalsUi {
                     }
                 }
             }
+            (PalAction::AvatarGet { pal_id, revision }, result) => {
+                // v1 `avatarFile`: bytes decode into the
+                // shared cache; a refusal is forgotten
+                // and the fallback keeps painting.
+                match result {
+                    Ok(value) => match action.parse_outcome(&value) {
+                        Ok(PalOutcome::AvatarImage(image)) => {
+                            crate::pals_portraits::store_uploaded(pal_id, *revision, &image);
+                        }
+                        _ => crate::pals_portraits::fail_uploaded(pal_id, *revision),
+                    },
+                    Err(_) => crate::pals_portraits::fail_uploaded(pal_id, *revision),
+                }
+                None
+            }
             (PalAction::DraftsCreate { .. }, Ok(value)) => {
                 self.create.describe_busy = false;
                 match action.parse_outcome(&value) {
@@ -2926,6 +2973,7 @@ impl PalsUi {
 
     fn fold_detail(&mut self, pal: crate::pals_rpc::Pal) {
         let card = fold_pal(&pal);
+        self.want_avatars(std::slice::from_ref(&card), None);
         if let Some(slot) = self.pals.iter_mut().find(|p| p.id == pal.id) {
             *slot = card;
         }
@@ -3477,6 +3525,16 @@ pub(crate) fn seeded_pal() -> crate::pals_rpc::Pal {
 /// is v1 `palMark`'s head (waiting, error, paused);
 /// working/unread read thread live state and land
 /// with that feed (owed), never guessed here.
+/// `(pal_id, revision)` for every uploaded avatar.
+fn avatar_wants(pals: &[Pal]) -> Vec<(String, u32)> {
+    pals.iter()
+        .filter_map(|pal| match pal.avatar {
+            Avatar::Image(revision) => Some((pal.id.clone(), revision)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn fold_pal(pal: &crate::pals_rpc::Pal) -> Pal {
     let model = &pal.profile.capabilities.model;
     let model_ready = model
@@ -3495,7 +3553,7 @@ fn fold_pal(pal: &crate::pals_rpc::Pal) -> Pal {
         avatar: match &pal.profile.avatar {
             PalAvatar::Emoji { emoji } => Avatar::Emoji(emoji.clone()),
             PalAvatar::Preset { id } => Avatar::Preset(id.clone()),
-            PalAvatar::Image { .. } => Avatar::Image,
+            PalAvatar::Image { revision } => Avatar::Image(*revision),
             PalAvatar::Unknown { .. } => Avatar::Initial,
         },
         hue: pal.profile.hue.and_then(|hue| i32::try_from(hue).ok()),
@@ -3632,9 +3690,14 @@ pub fn ring_color(t: Tokens, mark: Mark) -> Color {
 /// Riri's, v1 `PalAvatar`), else emoji on a quiet
 /// disc, else the hue initial.
 pub(crate) fn avatar_core(pal: &Pal, size: f32, radius: f32, t: Tokens) -> El {
+    if let Avatar::Image(revision) = pal.avatar
+        && let Some(el) = crate::pals_portraits::uploaded_el(&pal.id, revision, size, radius, t)
+    {
+        return el;
+    }
     let portrait = match &pal.avatar {
         Avatar::Preset(id) => Some(id.as_str()),
-        Avatar::Image if pal.built_in => Some("riri"),
+        Avatar::Image(_) if pal.built_in => Some("riri"),
         _ => None,
     };
     if let Some(id) = portrait
@@ -3733,7 +3796,7 @@ pub(crate) fn avatar_for(
         avatar: match kind {
             PalAvatar::Emoji { emoji } => Avatar::Emoji(emoji.clone()),
             PalAvatar::Preset { id } => Avatar::Preset(id.clone()),
-            PalAvatar::Image { .. } => Avatar::Image,
+            PalAvatar::Image { revision } => Avatar::Image(*revision),
             PalAvatar::Unknown { .. } => Avatar::Initial,
         },
         hue: hue.and_then(|hue| i32::try_from(hue).ok()),
@@ -6994,6 +7057,48 @@ mod tests {
         ui.apply(&list, Err("method not found".into()));
         assert_eq!(ui.supported, Some(false));
         assert!(ui.pals.is_empty());
+    }
+
+    #[test]
+    fn image_avatar_reads_once_per_revision_and_settles() {
+        let mut ui = PalsUi::default();
+        let mut answer = pal_answer("pal-avatar-r42", "active");
+        answer["profile"]["avatar"] = serde_json::json!({ "kind": "image", "revision": 3 });
+        let list = serde_json::json!({ "pals": [answer] });
+        ui.apply(&PalAction::List, Ok(list.clone()));
+        assert_eq!(ui.pals[0].avatar, Avatar::Image(3));
+        assert_eq!(
+            ui.outbox,
+            [PalAction::AvatarGet {
+                pal_id: "pal-avatar-r42".into(),
+                revision: 3
+            }]
+        );
+        assert_eq!(ui.outbox[0].method(), "pals.avatar.get");
+        assert_eq!(
+            ui.outbox[0].params(),
+            serde_json::json!({ "pal_id": "pal-avatar-r42" })
+        );
+        // A list re-fold while in flight queues no twin.
+        ui.apply(&PalAction::List, Ok(list));
+        assert_eq!(ui.outbox.len(), 1);
+        let action = ui.outbox[0].clone();
+        let bytes = crate::pals_portraits::preset_portrait("planner")
+            .expect("shipped")
+            .bytes;
+        let effect = ui.apply(
+            &action,
+            Ok(serde_json::json!({
+                "mime": "image/jpeg",
+                "data_base64": crate::terminal::base64_encode(bytes),
+                "revision": 3
+            })),
+        );
+        assert_eq!(effect, None);
+        assert!(
+            !crate::pals_portraits::claim_uploaded("pal-avatar-r42", 3),
+            "decoded revision never re-reads"
+        );
     }
 
     #[test]

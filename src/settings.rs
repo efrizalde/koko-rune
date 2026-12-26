@@ -9797,7 +9797,7 @@ fn about_rows(st: &Settings, t: Tokens) -> Vec<El> {
         value_row(
             "Koko",
             "App version and update status.",
-            env!("CARGO_PKG_VERSION"),
+            crate::whats_new::APP_VERSION,
             t,
         ),
         value_row(
