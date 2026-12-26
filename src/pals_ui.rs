@@ -7854,6 +7854,9 @@ mod tests {
             updated_at: String::new(),
             provider_kind: "claude-code".to_owned(),
             interaction_mode: String::new(),
+            comparison_group_id: None,
+            created_at: String::new(),
+            inbound: false,
         }
     }
 

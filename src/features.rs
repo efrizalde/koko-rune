@@ -2310,9 +2310,11 @@ pub fn binding_used(limits: &[LimitWindow], now_unix: i64) -> Option<f64> {
         .reduce(f64::max)
 }
 
-/// Rail windows for one entry (v1 `railWindows`, 593bf23):
-/// split 5h/Weekly when either exists, else one full ring
-/// for other quotas.
+/// Rail windows for one entry (v1 `railWindows`, #1912):
+/// split 5h/Weekly only when both exist; a provider with
+/// one window (weekly-only, 5h-only, or other quotas)
+/// fills the whole ring from its tightest limit, so the
+/// ring never paints as a lone half arc.
 pub fn rail_windows(entry: &ProviderLimits, now_unix: i64) -> Vec<RailWindow> {
     let session: Vec<LimitWindow> = entry
         .limits
@@ -2326,7 +2328,7 @@ pub fn rail_windows(entry: &ProviderLimits, now_unix: i64) -> Vec<RailWindow> {
         .filter(|w| window_label(w) == "Weekly")
         .cloned()
         .collect();
-    if session.is_empty() && weekly.is_empty() {
+    if session.is_empty() || weekly.is_empty() {
         return vec![RailWindow {
             half: None,
             label: "",
@@ -7995,6 +7997,31 @@ mod tests {
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].half, None);
         assert_eq!(windows[0].used, Some(40.0));
+        // One window alone fills the whole ring (#1912):
+        // weekly-only and 5h-only providers, tightest of
+        // everything they report, no half label.
+        for limits in [
+            vec![win("Weekly", 1.0, Some(10_080))],
+            vec![win("5 hours", 20.0, Some(300))],
+            vec![
+                win("Weekly", 1.0, Some(10_080)),
+                win("monthly", 70.0, Some(43_200)),
+            ],
+        ] {
+            let single = ProviderLimits {
+                limits,
+                ..other.clone()
+            };
+            let windows = rail_windows(&single, now);
+            assert_eq!(windows.len(), 1, "{windows:?}");
+            assert_eq!(windows[0].half, None);
+            assert_eq!(windows[0].label, "");
+        }
+        let weekly_only = ProviderLimits {
+            limits: vec![win("Weekly", 1.0, Some(10_080))],
+            ..other
+        };
+        assert_eq!(rail_windows(&weekly_only, now)[0].used, Some(1.0));
         // Bare primary without a length is not a 5h window.
         assert_eq!(window_label(&win("primary", 1.0, None)), "primary");
         assert_eq!(window_label(&win("primary", 1.0, Some(300))), "5h");

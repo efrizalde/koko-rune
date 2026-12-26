@@ -651,6 +651,9 @@ struct Thread {
     /// Interaction mode index (#111, wire
     /// `interaction_mode`); seed rows are Default.
     interaction: usize,
+    /// "Compare 1 of 3" for a live model-comparison run
+    /// (#1888); runs share one title. `None` otherwise.
+    compare_label: Option<String>,
 }
 
 impl Thread {
@@ -721,6 +724,7 @@ impl From<&SeedThread> for Thread {
             updated_at: String::new(),
             provider_kind: String::new(),
             interaction: 0,
+            compare_label: None,
         }
     }
 }
@@ -1081,6 +1085,7 @@ pub(crate) fn stash_current(s: &mut State) -> bool {
                     asset_id: asset_id.clone(),
                     media_type: media_type.clone(),
                     size: *size,
+                    borrowed: a.borrowed,
                 },
                 // Failed uploads ride as name-only and
                 // restore as failed chips, never faked
@@ -1091,6 +1096,7 @@ pub(crate) fn stash_current(s: &mut State) -> bool {
                     asset_id: String::new(),
                     media_type: media_type_for(&a.name).to_owned(),
                     size: 0,
+                    borrowed: a.borrowed,
                 },
             })
             .collect(),
@@ -1157,6 +1163,7 @@ fn restore_stash(s: &mut State, id: u64) {
                         size: a.size,
                     }
                 },
+                borrowed: a.borrowed,
             }
         })
         .collect();
@@ -1525,6 +1532,7 @@ fn apply_declined_return(
                     media_type,
                     size: 0,
                 },
+                borrowed: false,
             });
         } else if let Some(path) = &item.path {
             if s.attachments.iter().any(|att| att.name == item.name) {
@@ -2351,6 +2359,12 @@ struct Attachment {
     name: String,
     image: bool,
     state: AttachState,
+    /// Restored from a sent prompt (#1878): the upload
+    /// is the original thread's, so removing the chip or
+    /// clearing the draft drops only the reference and
+    /// never deletes the file. False on a fresh pick;
+    /// sending references the same asset either way.
+    borrowed: bool,
 }
 
 /// MIME type by extension (v1 `uploadMediaType` fallback).
@@ -2398,6 +2412,7 @@ fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
                     name,
                     image: false,
                     state: AttachState::Failed("File is larger than 25 MB.".to_owned()),
+                    borrowed: false,
                 });
             }
             _ => match std::fs::read(path) {
@@ -2410,6 +2425,7 @@ fn attach_paths(s: &mut State, files: &[std::path::PathBuf]) {
                         name,
                         image: false,
                         state: AttachState::Failed(format!("Could not read file: {err}")),
+                        borrowed: false,
                     });
                 }
             },
@@ -2431,6 +2447,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             name,
             image,
             state: AttachState::Failed("File is larger than 25 MB.".to_owned()),
+            borrowed: false,
         });
         return;
     }
@@ -2440,6 +2457,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
             name,
             image,
             state: AttachState::Failed("Not connected to kokod.".to_owned()),
+            borrowed: false,
         });
         return;
     };
@@ -2462,6 +2480,7 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
         } else {
             AttachState::Failed("Daemon client stopped.".to_owned())
         },
+        borrowed: false,
     });
 }
 
@@ -4696,6 +4715,10 @@ impl State {
             .chain(self.recents.iter().map(|th| (None, th.clone())))
             .filter(|(_, th)| !th.id.is_empty())
             .collect();
+        // Comparison runs labelled over the whole list
+        // (archived/inbound excluded inside, #1888), so a
+        // run hidden by a filter still counts in the set.
+        let compare_labels = daemon::comparison_labels(&lists.threads);
         let row = |t: &daemon::ThreadRow| {
             let kept = prior.iter().find(|(id, _, _, _)| id == &t.id);
             Thread {
@@ -4721,6 +4744,7 @@ impl State {
                 updated_at: t.updated_at.clone(),
                 provider_kind: t.provider_kind.clone(),
                 interaction: interaction_index(&t.interaction_mode),
+                compare_label: compare_labels.get(&t.id).cloned(),
             }
         };
         // Pal-owned threads stay out of the ordinary
@@ -5834,8 +5858,14 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     let mut row_ = row()
         .key(format!("thread-{idx}"))
         .role("button")
-        .label(
-            match thread_status_label(
+        .label({
+            // Title, then compare label, then status
+            // words (v1 aria-label order, #1888).
+            let mut parts = vec![th.title.clone()];
+            if let Some(compare) = &th.compare_label {
+                parts.push(compare.clone());
+            }
+            if let Some(words) = thread_status_label(
                 th.status,
                 if th.unread {
                     ReadState::Unread
@@ -5843,10 +5873,10 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
                     ReadState::Read
                 },
             ) {
-                Some(words) => format!("{}, {words}", th.title),
-                None => th.title.clone(),
-            },
-        )
+                parts.push(words.to_owned());
+            }
+            parts.join(", ")
+        })
         .a11y_selected(selected)
         .h(28.0)
         .w_full()
@@ -5893,6 +5923,13 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .shrink()
             .truncate(),
         );
+    // Comparison label after the title, never truncated:
+    // it tells same-title runs apart (v1 #1888, 11px
+    // secondary; v1's fixed digit cells are owed).
+    if let Some(compare) = &th.compare_label {
+        row_ = row_
+            .child(label(compare, 11.0, 400.0, t.dim(0.52)).key(format!("compare-label-{idx}")));
+    }
     // Projects view markers stay on the top line
     // (fc51519): draft pencil after the title, worktree
     // fork before the trailing status glyph.
@@ -15158,6 +15195,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             updated_at: String::new(),
             provider_kind: String::new(),
             interaction: 0,
+            compare_label: None,
         })
         .collect();
 }
@@ -15223,6 +15261,7 @@ fn seed_composer(s: &mut State, mode: Mode) {
                 media_type: "image/png".to_owned(),
                 size: 0,
             },
+            borrowed: false,
         },
         Attachment {
             key: 2,
@@ -15233,6 +15272,7 @@ fn seed_composer(s: &mut State, mode: Mode) {
                 media_type: "text/markdown".to_owned(),
                 size: 0,
             },
+            borrowed: false,
         },
     ];
     s.agent = 0;
@@ -16484,6 +16524,7 @@ mod tests {
             name: "a.png".to_owned(),
             image: true,
             state: AttachState::Uploading,
+            borrowed: false,
         });
         assert!(!can_send(&s), "uploading chip blocks send");
         s.apply(daemon::Event::UploadSettled {
@@ -16531,6 +16572,7 @@ mod tests {
             name: "b.png".to_owned(),
             image: true,
             state: AttachState::Uploading,
+            borrowed: false,
         });
         s.apply(daemon::Event::SendSettled(Ok(daemon::SendOutcome {
             thread_id: "t-new".to_owned(),
@@ -17470,6 +17512,9 @@ mod tests {
                     updated_at: "2026-11-02T09:00:00Z".to_owned(),
                     provider_kind: "claude-code".to_owned(),
                     interaction_mode: "plan".to_owned(),
+                    comparison_group_id: None,
+                    created_at: String::new(),
+                    inbound: false,
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -17491,6 +17536,9 @@ mod tests {
                     updated_at: String::new(),
                     provider_kind: String::new(),
                     interaction_mode: String::new(),
+                    comparison_group_id: None,
+                    created_at: String::new(),
+                    inbound: false,
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -17512,6 +17560,9 @@ mod tests {
                     updated_at: String::new(),
                     provider_kind: String::new(),
                     interaction_mode: String::new(),
+                    comparison_group_id: None,
+                    created_at: String::new(),
+                    inbound: false,
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -17637,6 +17688,9 @@ mod tests {
             updated_at: String::new(),
             provider_kind: String::new(),
             interaction_mode: String::new(),
+            comparison_group_id: None,
+            created_at: String::new(),
+            inbound: false,
         };
         s.apply(lists(true, vec![row("t1"), row("t2")]));
         s.projects[0].threads[1].draft = "keep me".to_owned();
@@ -17678,6 +17732,9 @@ mod tests {
             updated_at: String::new(),
             provider_kind: "claude-code".to_owned(),
             interaction_mode: String::new(),
+            comparison_group_id: None,
+            created_at: String::new(),
+            inbound: false,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: Vec::new(),
@@ -17851,6 +17908,37 @@ mod tests {
         assert_eq!(s.stashes.len(), 1, "the way draft was stashed");
         assert_eq!(s.stashes.list()[0].text, "in the way");
         assert_eq!(s.rest.notice.as_deref(), Some("Stashed prompt restored"));
+    }
+
+    #[test]
+    fn borrowed_marker_rides_stash_and_restore_fresh_stays_unmarked() {
+        // #1878: a borrowed chip (restored from a sent
+        // prompt) keeps its marker through stash/restore;
+        // a fresh pick never gains one.
+        let mut s = State {
+            draft: TextEdit::new("look at these"),
+            ..State::default()
+        };
+        let chip = |key: u64, name: &str, borrowed: bool| Attachment {
+            key,
+            name: name.to_owned(),
+            image: true,
+            state: AttachState::Ready {
+                asset_id: format!("asset-{key}"),
+                media_type: "image/png".to_owned(),
+                size: 3,
+            },
+            borrowed,
+        };
+        s.attachments = vec![chip(1, "theirs.png", true), chip(2, "mine.png", false)];
+        assert!(stash_current(&mut s));
+        let held = &s.stashes.list()[0].attachments;
+        assert!(held[0].borrowed, "borrowed rides the stash");
+        assert!(!held[1].borrowed, "fresh stays unmarked");
+        restore_stash(&mut s, 1);
+        assert_eq!(s.attachments.len(), 2);
+        assert!(s.attachments[0].borrowed, "marker restored");
+        assert!(!s.attachments[1].borrowed);
     }
 
     #[test]

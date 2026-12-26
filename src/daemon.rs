@@ -180,6 +180,55 @@ pub struct ThreadRow {
     /// Interaction mode wire word (#111, `interaction_mode`);
     /// empty when absent, which v1 reads as `default`.
     pub interaction_mode: String,
+    /// Model-comparison group (wire `comparison_group_id`,
+    /// #42): runs of one prompt share it and one title, so
+    /// the sidebar labels them apart (#1888).
+    pub comparison_group_id: Option<String>,
+    /// Creation instant (wire `created_at`, ISO); orders
+    /// comparison runs oldest first. Empty when absent.
+    pub created_at: String,
+    /// Inbound thread (wire `inbound`): never a
+    /// comparison run for labelling (v1 `comparisonLabels`).
+    pub inbound: bool,
+}
+
+/// "Compare 1 of 3" per live comparison run, oldest first
+/// (v1 `comparisonLabels`, #1888): runs share one title,
+/// so the row needs the label to tell them apart before
+/// one is opened. Archiving a run drops it and renumbers
+/// the rest; a lone remaining run, inbound threads, and
+/// ordinary threads get no label. Keyed by thread id.
+pub fn comparison_labels(threads: &[ThreadRow]) -> std::collections::HashMap<String, String> {
+    let mut groups: std::collections::HashMap<&str, Vec<&ThreadRow>> =
+        std::collections::HashMap::new();
+    for thread in threads {
+        let Some(group) = thread.comparison_group_id.as_deref() else {
+            continue;
+        };
+        if thread.archived || thread.inbound {
+            continue;
+        }
+        groups.entry(group).or_default().push(thread);
+    }
+    let mut labels = std::collections::HashMap::new();
+    for group in groups.values_mut() {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let total = group.len();
+        for (index, thread) in group.iter().enumerate() {
+            labels.insert(
+                thread.id.clone(),
+                format!("Compare {} of {total}", index + 1),
+            );
+        }
+    }
+    labels
 }
 
 /// Initial/refresh lists, replace semantics.
@@ -1688,6 +1737,12 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .unwrap_or_default()
                         .to_owned(),
                     interaction_mode: str_field(row, "interaction_mode").to_owned(),
+                    comparison_group_id: {
+                        let group = str_field(row, "comparison_group_id").trim();
+                        (!group.is_empty()).then(|| group.to_owned())
+                    },
+                    created_at: str_field(row, "created_at").to_owned(),
+                    inbound: row.get("inbound").and_then(Value::as_bool).unwrap_or(false),
                 })
                 .collect()
         })
@@ -5119,6 +5174,52 @@ mod tests {
         assert_eq!(head_seq_of(&json!({"head_seq": -3})), 0);
         assert_eq!(head_seq_of(&json!({"head_seq": "41"})), 0);
         assert_eq!(head_seq_of(&json!({"head_seq": u64::MAX})), i64::MAX);
+    }
+
+    #[test]
+    fn comparison_labels_number_live_runs_oldest_first() {
+        // v1 #1888 test shape: live runs numbered oldest
+        // first; archived, inbound, and lone runs unlabelled.
+        let run = |id: &str, at: &str, extra: Value| {
+            let mut row = json!({
+                "id": id, "project_id": "p1", "title": "Same prompt",
+                "status": "idle", "created_at": at,
+                "comparison_group_id": "g1",
+            });
+            row.as_object_mut()
+                .expect("row object")
+                .extend(extra.as_object().expect("extra object").clone());
+            row
+        };
+        let lists = parse_lists(
+            &json!({}),
+            &json!({"threads": [
+                run("third", "2026-10-20T00:00:03Z", json!({})),
+                run("first", "2026-10-20T00:00:01Z", json!({})),
+                run("second", "2026-10-20T00:00:02Z", json!({})),
+                run("gone", "2026-10-20T00:00:04Z", json!({"status": "archived"})),
+                run("in", "2026-10-20T00:00:05Z", json!({"inbound": true})),
+                run("lone", "2026-10-20T00:00:06Z",
+                    json!({"comparison_group_id": "g2"})),
+                {"id": "plain", "project_id": "p1", "title": "Ordinary"},
+            ]}),
+        );
+        let labels = comparison_labels(&lists.threads);
+        assert_eq!(labels.len(), 3, "{labels:?}");
+        assert_eq!(labels["first"], "Compare 1 of 3");
+        assert_eq!(labels["second"], "Compare 2 of 3");
+        assert_eq!(labels["third"], "Compare 3 of 3");
+        // Archiving one run renumbers the rest.
+        let mut threads = lists.threads;
+        for thread in &mut threads {
+            if thread.id == "first" {
+                thread.archived = true;
+            }
+        }
+        let labels = comparison_labels(&threads);
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert_eq!(labels["second"], "Compare 1 of 2");
+        assert_eq!(labels["third"], "Compare 2 of 2");
     }
 
     #[test]

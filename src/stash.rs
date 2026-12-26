@@ -44,6 +44,10 @@ pub struct StashedAttachment {
     pub media_type: String,
     /// Byte size.
     pub size: u64,
+    /// Restored from a sent prompt (#1878): the upload
+    /// belongs to the original thread, so draft cleanup
+    /// never deletes it. Absent/false on a fresh pick.
+    pub borrowed: bool,
 }
 
 /// One set-aside draft (v1 `StashEntry`).
@@ -329,13 +333,21 @@ fn entry_json(entry: &StashEntry) -> Value {
         "id": entry.id,
         "at": entry.at,
         "text": entry.text,
-        "attachments": entry.attachments.iter().map(|a| json!({
-            "name": a.name,
-            "image": a.image,
-            "asset_id": a.asset_id,
-            "media_type": a.media_type,
-            "size": a.size,
-        })).collect::<Vec<_>>(),
+        "attachments": entry.attachments.iter().map(|a| {
+            // Borrowed rides only when set (v1 spread,
+            // #1878); a fresh attachment writes no marker.
+            let mut row = json!({
+                "name": a.name,
+                "image": a.image,
+                "asset_id": a.asset_id,
+                "media_type": a.media_type,
+                "size": a.size,
+            });
+            if a.borrowed {
+                row["borrowed"] = json!(true);
+            }
+            row
+        }).collect::<Vec<_>>(),
         "quotes": entry.quotes.iter().map(quote_json).collect::<Vec<_>>(),
         "thread_id": entry.thread_id,
     })
@@ -389,6 +401,10 @@ fn parse_attachment(row: &Value) -> Option<StashedAttachment> {
         asset_id: text_of(row, "asset_id").unwrap_or_default().to_owned(),
         media_type: text_of(row, "media_type").unwrap_or_default().to_owned(),
         size: row.get("size").and_then(Value::as_u64).unwrap_or(0),
+        borrowed: row
+            .get("borrowed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -527,6 +543,7 @@ mod tests {
             asset_id: "x".to_owned(),
             media_type: "text/plain".to_owned(),
             size: 1,
+            borrowed: false,
         });
         assert_eq!(stash_preview(&files), "log.txt");
         assert_eq!(stash_preview(&entry(3, "")), "Empty prompt");
@@ -559,6 +576,7 @@ mod tests {
             asset_id: "asset-1".to_owned(),
             media_type: "text/plain".to_owned(),
             size: 42,
+            borrowed: true,
         });
         held.quotes.push(quote("thread-1", "check this"));
         let mut stashes = StashStore::default();
@@ -569,6 +587,9 @@ mod tests {
         stashes.save_to(&path).expect("save");
         let loaded = StashStore::load_from_at(&path, 0);
         assert_eq!(loaded.to_json(), stashes.to_json());
+        // The borrowed marker survives the round trip
+        // (#1878); the older entry's attachments stay fresh.
+        assert!(loaded.get(7).expect("held").attachments[0].borrowed);
         assert_eq!(loaded.next_key(), 8, "ids never reissued");
         assert_eq!(loaded.max_quote_key(), 1);
         drop(std::fs::remove_dir_all(&dir));
