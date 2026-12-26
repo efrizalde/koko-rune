@@ -1149,11 +1149,9 @@ mod tests {
             json!({"sessions": [session_json("claude-code", "a", "2026-12-23T02:00:00Z")],
                    "next_cursor": "c1"}),
         );
-        assert_eq!(picker.rows.len(), 1);
-        assert!(picker.has_more());
-        // Load more asks only the provider with a cursor,
-        // carrying it; the new row tops up the same page.
-        picker.navigate(1);
+        // The load keeps filling the page (v1): it follows
+        // the cursor at once, asking only that provider.
+        assert!(picker.loading);
         assert_eq!(picker.outbox.len(), 1);
         assert_eq!(
             picker.outbox[0].rpc().1,
@@ -1212,7 +1210,7 @@ mod tests {
         );
         assert!(picker.rows.is_empty());
         assert!(picker.has_more());
-        picker.navigate(1);
+        // The filling load already re-asked with the cursor.
         settle(
             &mut picker,
             "pi",
