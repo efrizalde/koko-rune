@@ -81,4 +81,15 @@ surfaces that fit one bounded slice.
 
 ## Gate
 
-TBD.
+CI linux green at 388d4bb (fmt `--check`, clippy
+`--workspace --all-targets -D warnings`, full
+`cargo test --workspace` incl. 3 new tests: scope
+picker direct/same/unknown, `memory.changed`
+clean-vs-dirty editor, avatar upload
+queue/busy/settle/refusal; snaps). Local targeted
+test run was stopped after CI went green — the
+fresh worktree was still compiling dependencies
+under lane contention (`CARGO_BUILD_JOBS=1`).
+Seeded `settings-memory-scope` + `pal-settings`
+snaps added to CI and eye-checked from the
+artifact.

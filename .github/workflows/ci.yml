@@ -117,6 +117,8 @@ jobs:
           cargo run -- --snap pal-inspect.png --scene pal-inspect --scale 1
           cargo run -- --snap pal-move.png --scene pal-move --scale 1
           cargo run -- --snap pal-settings-memory.png --scene pal-settings-memory --scale 1
+          cargo run -- --snap settings-memory-scope.png --scene settings-memory-scope --scale 1
+          cargo run -- --snap pal-settings.png --scene pal-settings --scale 1
           cargo run -- --snap pals-card-menu.png --scene pals-card-menu --scale 1
           cargo run -- --snap pals-card-menu-dark.png --scene pals-card-menu-dark --scale 1
           cargo run -- --snap pal-delete.png --scene pal-delete --scale 1
