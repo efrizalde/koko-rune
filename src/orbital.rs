@@ -25,7 +25,6 @@ struct Placement {
     x: f32,
     y: f32,
     is_default: bool,
-    ready: bool,
 }
 
 struct Geo {
@@ -86,7 +85,6 @@ fn placements(ready: &[bool], default: usize, geo: &Geo) -> Vec<Placement> {
                 x: (geo.cx + angle.cos() * geo.inner_rx).round(),
                 y: (geo.cy + angle.sin() * geo.inner_ry).round(),
                 is_default: agent == default,
-                ready: true,
             }
         })
         .collect();
@@ -112,7 +110,6 @@ fn placements(ready: &[bool], default: usize, geo: &Geo) -> Vec<Placement> {
             x: (geo.cx + angle.cos() * geo.outer_rx).round(),
             y: (geo.cy + angle.sin() * geo.outer_ry).round(),
             is_default: false,
-            ready: ready[agent],
         });
     }
     out
@@ -898,17 +895,17 @@ mod tests {
 
     fn provider(
         kind: &str,
-        available: bool,
-        binary: bool,
+        available: On,
+        binary: On,
         models: &[Option<&str>],
     ) -> crate::daemon::ProviderRow {
         crate::daemon::ProviderRow {
             kind: kind.to_owned(),
             display_name: kind.to_owned(),
-            available,
+            available: available == On::Yes,
             unavailable_reason: None,
             version: None,
-            binary_path: binary.then(|| "/bin/x".to_owned()),
+            binary_path: (binary == On::Yes).then(|| "/bin/x".to_owned()),
             supported_efforts: Vec::new(),
             models: models
                 .iter()
@@ -933,7 +930,7 @@ mod tests {
         assert_eq!(
             derive_agent(
                 "codex",
-                Some(&provider("codex", false, false, &[])),
+                Some(&provider("codex", On::No, On::No, &[])),
                 &[],
                 On::No
             ),
@@ -942,7 +939,7 @@ mod tests {
         assert_eq!(
             derive_agent(
                 "codex",
-                Some(&provider("codex", false, true, &[])),
+                Some(&provider("codex", On::No, On::Yes, &[])),
                 &[],
                 On::No
             ),
@@ -951,7 +948,7 @@ mod tests {
         assert_eq!(
             derive_agent(
                 "codex",
-                Some(&provider("codex", true, true, &[])),
+                Some(&provider("codex", On::Yes, On::Yes, &[])),
                 &["signed_in"],
                 On::No
             ),
@@ -960,7 +957,7 @@ mod tests {
         assert_eq!(
             derive_agent(
                 "codex",
-                Some(&provider("codex", true, true, &[])),
+                Some(&provider("codex", On::Yes, On::Yes, &[])),
                 &["signed_out"],
                 On::No
             ),
@@ -969,7 +966,7 @@ mod tests {
         assert_eq!(
             derive_agent(
                 "codex",
-                Some(&provider("codex", true, true, &[])),
+                Some(&provider("codex", On::Yes, On::Yes, &[])),
                 &[],
                 On::No
             ),
@@ -979,7 +976,7 @@ mod tests {
         assert_eq!(
             derive_agent(
                 "omp",
-                Some(&provider("omp", true, true, &[Some("apple")])),
+                Some(&provider("omp", On::Yes, On::Yes, &[Some("apple")])),
                 &[],
                 On::No
             ),
@@ -988,7 +985,7 @@ mod tests {
         assert_eq!(
             derive_agent(
                 "omp",
-                Some(&provider("omp", true, true, &[Some("apple"), None])),
+                Some(&provider("omp", On::Yes, On::Yes, &[Some("apple"), None])),
                 &[],
                 On::No
             ),
@@ -997,7 +994,7 @@ mod tests {
         assert_eq!(
             derive_agent(
                 "codex",
-                Some(&provider("codex", true, true, &[])),
+                Some(&provider("codex", On::Yes, On::Yes, &[])),
                 &["signed_in"],
                 On::Yes
             ),
