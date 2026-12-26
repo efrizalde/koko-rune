@@ -405,7 +405,8 @@ fn icon_btn(key: &str, glyph: &'static Icon, name: &str, t: Tokens) -> El {
 
 /// One grid card: 68 tall, radius 11, ringed 28 avatar
 /// over an 11px name (v1 `PalCard`).
-fn card(pal: &Pal, selected: bool, t: Tokens) -> El {
+fn card(pal: &Pal, selected_pal: Option<&str>, t: Tokens) -> El {
+    let selected = selected_pal == Some(pal.id.as_str());
     let name = if pal.name.is_empty() {
         "Untitled Pal"
     } else {
@@ -673,8 +674,7 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
         for chunk in cards[..shown].chunks(COLS) {
             let mut grid_row = row().gap(6.0).w_full();
             for pal in chunk {
-                let selected = ui.selected_pal.as_deref() == Some(pal.id.as_str());
-                grid_row = grid_row.child(card(pal, selected, t));
+                grid_row = grid_row.child(card(pal, ui.selected_pal.as_deref(), t));
             }
             for _ in chunk.len()..COLS {
                 grid_row = grid_row.child(el().grow(1.0).min_w(0.0));
