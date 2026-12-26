@@ -914,7 +914,8 @@ fn current_quotes(s: &State) -> Vec<&quote::TerminalQuote> {
 /// every attachment uploaded, and a non-empty draft, a
 /// ready attachment, or a staged quote chip.
 fn can_send(s: &State) -> bool {
-    !s.send_busy
+    s.secret_queue.is_empty()
+        && !s.send_busy
         && !s.target_busy
         && s.attachments
             .iter()
@@ -952,6 +953,12 @@ fn persist_stashes(s: &mut State, ok: &str) {
 /// flight, or the stash is full — each named, never
 /// silently dropped.
 pub(crate) fn stash_current(s: &mut State) -> bool {
+    // A held key is never written anywhere, the
+    // stash included, until the person chooses.
+    if !s.secret_queue.is_empty() {
+        s.rest.notice = Some(secret_held_line(s.secret_queue.len()).to_owned());
+        return false;
+    }
     if composer_empty(s) {
         s.rest.notice = Some("Nothing to stash yet".to_owned());
         return false;
@@ -1375,6 +1382,13 @@ fn apply_declined_return(
 }
 
 fn send(s: &mut State) {
+    // A caught key must not go out by habit (v1:
+    // send disabled while held, Enter opens the
+    // name form instead).
+    if !s.secret_queue.is_empty() {
+        s.send_error = Some(secret_held_line(s.secret_queue.len()).to_owned());
+        return;
+    }
     // Slash commands first (v1): `/btw` asks a side question
     // that never reaches the agent or transcript; `/goal`
     // edits/sets the thread's persistent goal. Neither is a
@@ -1978,7 +1992,10 @@ fn paste_into_composer(s: &mut State, content: &ClipboardContent) -> bool {
         attach_bytes(s, "pasted-image.png".to_owned(), image.png().to_vec());
         return true;
     }
-    if content.text().len() >= LARGE_PASTE_BYTES {
+    // The secret catcher wins over the large-paste
+    // attachment (v1): a key inside stays inline
+    // and is held, never uploaded as a file.
+    if content.text().len() >= LARGE_PASTE_BYTES && secret::find_secret(content.text()).is_none() {
         attach_bytes(
             s,
             "pasted-text.txt".to_owned(),
@@ -1999,6 +2016,762 @@ fn chip_title(att: &Attachment) -> &str {
     } else {
         &att.name
     }
+}
+
+/// One pasted key held by the catcher (v1
+/// `HeldSecret`): resolves one at a time from the
+/// head; while any key is held nothing is sent,
+/// stashed, or kept as a per-thread draft.
+#[derive(Clone)]
+struct HeldSecret {
+    secret_match: secret::SecretMatch,
+    /// Name form open for this (head) key.
+    naming: bool,
+}
+
+impl std::fmt::Debug for HeldSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldSecret")
+            .field("secret_match", &self.secret_match)
+            .field("naming", &self.naming)
+            .finish()
+    }
+}
+
+/// The name form (v1 `SecretNameForm` state):
+/// name and env file, target checked as they change
+/// (`secrets.target`, no value) so Replace and the
+/// `.gitignore` line say what will happen first.
+#[derive(Clone)]
+struct SecretCatchForm {
+    thread_id: Option<String>,
+    project_id: Option<String>,
+    name: TextEdit,
+    file: String,
+    /// Person picked the file; the first look no
+    /// longer chooses it.
+    picked: bool,
+    busy: bool,
+    error: Option<String>,
+    /// Settled check for `check_key`, or its refusal.
+    check: Option<Result<rest::SecretTarget, String>>,
+    check_key: Option<(String, String)>,
+    seen: (String, String),
+    seen_at: f64,
+    /// First look at both files under the guessed
+    /// name: (file, answer) with `None` in flight.
+    initial: Vec<(String, Option<Result<rest::SecretTarget, String>>)>,
+    initial_name: String,
+}
+
+impl SecretCatchForm {
+    fn valid(&self) -> bool {
+        rest::secret_name_valid(&self.name.text)
+    }
+
+    fn target(&self) -> Option<&rest::SecretTarget> {
+        match &self.check {
+            Some(Ok(target)) => Some(target),
+            _ => None,
+        }
+    }
+
+    /// v1 `blocked`: a refused check or a tracked
+    /// file. An unignored file is not blocked —
+    /// storing adds it to `.gitignore`.
+    fn blocked(&self) -> bool {
+        matches!(&self.check, Some(Err(_))) || self.target().is_some_and(|t| t.tracked)
+    }
+
+    fn add_ignore(&self) -> bool {
+        self.target().is_some_and(|t| !t.ignored && !t.tracked)
+    }
+
+    /// Guidance line (v1 `message`, backticks
+    /// stripped as painted) + paints-red flag.
+    fn message(&self) -> Option<(String, bool)> {
+        if !self.valid() {
+            return None;
+        }
+        let file = &self.file;
+        match &self.check {
+            None => None,
+            Some(Err(reason)) => Some((reason.clone(), true)),
+            Some(Ok(target)) if target.tracked => Some((
+                format!("Git tracks {file}, so it can't hold a key. Choose another file."),
+                true,
+            )),
+            Some(Ok(target)) if target.replaces => Some((
+                format!(
+                    "{file} already has {}. Storing replaces it.",
+                    self.name.text
+                ),
+                false,
+            )),
+            Some(Ok(_)) if self.add_ignore() => Some((
+                format!("Git doesn't ignore {file} yet; Koko adds it to .gitignore."),
+                false,
+            )),
+            Some(Ok(_)) => Some((format!("Saved to {file}, which Git ignores."), false)),
+        }
+    }
+
+    fn can_store(&self) -> bool {
+        !self.busy && self.valid() && self.check.is_some() && !self.blocked()
+    }
+}
+
+impl SecretCatchForm {
+    /// Empty form, only to give the name field an
+    /// edit target if it outlives the form.
+    fn blank() -> Self {
+        Self {
+            thread_id: None,
+            project_id: None,
+            name: TextEdit::default(),
+            file: CATCH_FILES[0].to_owned(),
+            picked: false,
+            busy: false,
+            error: None,
+            check: None,
+            check_key: None,
+            seen: (String::new(), CATCH_FILES[0].to_owned()),
+            seen_at: 0.0,
+            initial: Vec::new(),
+            initial_name: String::new(),
+        }
+    }
+}
+
+/// Env files the catcher offers (v1 `CATCH_FILES`).
+const CATCH_FILES: [&str; 2] = [".env.local", ".env"];
+
+/// Held-key refusal line (v1 `disabledReason` /
+/// stash feedback).
+fn secret_held_line(count: usize) -> &'static str {
+    if count > 1 {
+        "Choose what to do with the keys first."
+    } else {
+        "Choose what to do with the key first."
+    }
+}
+
+/// Scan the draft for a fresh insert (v1 composer
+/// `onChange` + relocate effect, run from `poll`):
+/// every recognized key in the insert queues
+/// behind the held ones; a held key deleted or
+/// edited away drops alone. Programmatic draft
+/// swaps that must not scan (thread switch) sync
+/// `secret_seen_draft` themselves.
+fn secret_catch_scan(s: &mut State) {
+    if s.draft.text == s.secret_seen_draft {
+        return;
+    }
+    let previous = std::mem::replace(&mut s.secret_seen_draft, s.draft.text.clone());
+    if !s.secret_queue.is_empty() {
+        let held: Vec<secret::SecretMatch> = s
+            .secret_queue
+            .iter()
+            .map(|h| h.secret_match.clone())
+            .collect();
+        let relocated = secret::relocate(&held, &s.draft.text);
+        let mut queue = Vec::new();
+        for (entry, found) in s.secret_queue.drain(..).zip(relocated) {
+            if let Some(secret_match) = found {
+                queue.push(HeldSecret {
+                    secret_match,
+                    naming: entry.naming,
+                });
+            } else if entry.naming {
+                s.secret_form = None;
+            }
+        }
+        s.secret_queue = queue;
+    }
+    let range = secret::inserted_range(&previous, &s.draft.text);
+    let hits = secret::scan_inserted(&s.draft.text, range);
+    if hits.is_empty() {
+        return;
+    }
+    let held: Vec<secret::SecretMatch> = s
+        .secret_queue
+        .iter()
+        .map(|h| h.secret_match.clone())
+        .collect();
+    for secret_match in secret::new_held(&held, hits, &s.secret_kept) {
+        s.secret_queue.push(HeldSecret {
+            secret_match,
+            naming: false,
+        });
+    }
+}
+
+/// Keep-as-text outcome (v1 `keepSecret(send)`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecretKeep {
+    /// Stay in the draft.
+    Text,
+    /// Send once the last held key resolves.
+    Send,
+}
+
+/// Keep the head key as text (v1 `keepSecret`):
+/// this session, in memory only, it is not flagged
+/// again. Keeping one never releases another.
+pub(crate) fn secret_keep(s: &mut State, keep: SecretKeep) {
+    if s.secret_queue.is_empty() {
+        return;
+    }
+    let head = s.secret_queue.remove(0);
+    s.secret_kept.push(head.secret_match.value);
+    if head.naming {
+        s.secret_form = None;
+    }
+    if keep == SecretKeep::Send && s.secret_queue.is_empty() {
+        send(s);
+    }
+}
+
+/// Open the name form for the head key (v1 Store
+/// privately): workspace from the open thread /
+/// draft project; the first look checks both env
+/// files under the guessed name so an existing
+/// git-ignored one is picked.
+pub(crate) fn secret_open_form(s: &mut State) {
+    let Some(head) = s.secret_queue.first() else {
+        return;
+    };
+    let Some((thread_id, project_id)) = rest::secret_workspace_ids(s) else {
+        return;
+    };
+    let name = head.secret_match.name.clone();
+    s.secret_queue[0].naming = true;
+    s.secret_form = Some(SecretCatchForm {
+        thread_id: thread_id.clone(),
+        project_id: project_id.clone(),
+        name: TextEdit::new(&name),
+        file: CATCH_FILES[0].to_owned(),
+        picked: false,
+        busy: false,
+        error: None,
+        check: None,
+        check_key: Some((name.clone(), CATCH_FILES[0].to_owned())),
+        seen: (name.clone(), CATCH_FILES[0].to_owned()),
+        seen_at: 0.0,
+        initial: CATCH_FILES
+            .iter()
+            .map(|file| ((*file).to_owned(), None))
+            .collect(),
+        initial_name: name.clone(),
+    });
+    for file in CATCH_FILES {
+        s.rest
+            .palette_outbox
+            .push(rest::PaletteCall::SecretCatchTarget {
+                thread_id: thread_id.clone(),
+                project_id: project_id.clone(),
+                env_key: name.clone(),
+                file: file.to_owned(),
+            });
+    }
+}
+
+/// Back to the detection line (v1 form Cancel /
+/// Escape); a store in flight refuses.
+pub(crate) fn secret_cancel_form(s: &mut State) {
+    if s.secret_form.as_ref().is_some_and(|form| form.busy) {
+        return;
+    }
+    s.secret_form = None;
+    if let Some(head) = s.secret_queue.first_mut() {
+        head.naming = false;
+    }
+}
+
+/// Commit the form (v1 `store`): gates, then
+/// `secrets.store` rides the palette outbox with
+/// the held value; the settle rewrites the run to
+/// `$NAME`, a refusal stays inline.
+pub(crate) fn secret_commit_store(s: &mut State) {
+    let Some(form) = &s.secret_form else {
+        return;
+    };
+    if !form.can_store() {
+        return;
+    }
+    // The run may have moved since the form opened.
+    secret_catch_scan(s);
+    let Some(head) = s.secret_queue.first() else {
+        s.secret_form = None;
+        return;
+    };
+    if !head.naming {
+        return;
+    }
+    let value = head.secret_match.value.clone();
+    let Some(form) = s.secret_form.as_mut() else {
+        return;
+    };
+    form.busy = true;
+    form.error = None;
+    let call = rest::PaletteCall::SecretStore {
+        thread_id: form.thread_id.clone(),
+        project_id: form.project_id.clone(),
+        env_key: form.name.text.clone(),
+        value: rest::SecretValue(value),
+        file: form.file.clone(),
+        add_to_gitignore: form.add_ignore(),
+    };
+    s.rest.palette_outbox.push(call);
+}
+
+/// Form tick (from `poll`): name uppercased as
+/// typed, target re-checked 200 ms after name/file
+/// settle (v1 debounce; the first look is queued
+/// at open). A criteria change drops the settled
+/// check at once so Store never rides another
+/// name/file's check.
+fn secret_catch_tick(s: &mut State, now: f64) -> bool {
+    let Some(form) = &mut s.secret_form else {
+        return false;
+    };
+    let upper = form.name.text.to_uppercase();
+    if upper != form.name.text {
+        form.name.text = upper;
+    }
+    let seen = (form.name.text.clone(), form.file.clone());
+    if seen != form.seen {
+        form.seen = seen;
+        form.seen_at = now;
+        form.check = None;
+        form.check_key = None;
+        form.error = None;
+    }
+    let key = (form.name.text.clone(), form.file.clone());
+    if s.client.is_some()
+        && form.valid()
+        && form.check_key.as_ref() != Some(&key)
+        && now - form.seen_at >= 0.2
+    {
+        form.check_key = Some(key.clone());
+        let call = rest::PaletteCall::SecretCatchTarget {
+            thread_id: form.thread_id.clone(),
+            project_id: form.project_id.clone(),
+            env_key: key.0,
+            file: key.1,
+        };
+        s.rest.palette_outbox.push(call);
+    }
+    true
+}
+
+/// A target check dropped unsent (offline): clear
+/// its claim so the form re-checks when the daemon
+/// is back (v1 checks run again once it returns);
+/// the first-look file pick gives up rather than
+/// wedging on answers that will never land.
+fn secret_catch_target_dropped(s: &mut State, call: &rest::PaletteCall) {
+    let rest::PaletteCall::SecretCatchTarget { env_key, file, .. } = call else {
+        return;
+    };
+    if let Some(form) = &mut s.secret_form {
+        if form.check_key.as_ref() == Some(&(env_key.clone(), file.clone())) {
+            form.check_key = None;
+            form.seen_at = 0.0;
+        }
+        if *env_key == form.initial_name {
+            form.picked = true;
+        }
+    }
+}
+
+/// Settle a catcher call (intercepted in `apply` /
+/// the offline outbox drain before the sheet fold):
+/// target answers fold into the form (first look
+/// picks the file), a store rewrites the held run
+/// to `$NAME` — all the agent receives — and
+/// notices; refusals stay inline / named.
+fn apply_secret_catch_palette(
+    s: &mut State,
+    call: &rest::PaletteCall,
+    result: Result<rest::PaletteOutcome, String>,
+) {
+    match call {
+        rest::PaletteCall::SecretCatchTarget { env_key, file, .. } => {
+            let Some(form) = &mut s.secret_form else {
+                return;
+            };
+            let answer = match result {
+                Ok(outcome) => match outcome.secret_target {
+                    Some(target) => Ok(target),
+                    None => return,
+                },
+                Err(reason) => Err(reason),
+            };
+            if *env_key == form.initial_name
+                && let Some(slot) = form
+                    .initial
+                    .iter_mut()
+                    .find(|(name, answer)| name == file && answer.is_none())
+            {
+                slot.1 = Some(answer.clone());
+                // Both files answered: an existing
+                // git-ignored env file first (`.env`
+                // before `.env.local`), else stay.
+                if !form.picked && form.initial.iter().all(|(_, a)| a.is_some()) {
+                    let best = [".env", ".env.local"].iter().find(|want| {
+                        form.initial.iter().any(|(name, a)| {
+                            name == *want
+                                && matches!(a, Some(Ok(t)) if t.exists && t.ignored && !t.tracked)
+                        })
+                    });
+                    if let Some(best) = best {
+                        form.file = (*best).to_owned();
+                        form.seen = (form.name.text.clone(), form.file.clone());
+                        if form.name.text == form.initial_name {
+                            form.check = form
+                                .initial
+                                .iter()
+                                .find(|(name, _)| name == &form.file)
+                                .and_then(|(_, a)| a.clone());
+                            form.check_key = Some((form.name.text.clone(), form.file.clone()));
+                        } else {
+                            form.check = None;
+                            form.check_key = None;
+                        }
+                    }
+                    form.picked = true;
+                }
+            }
+            if form.check_key.as_ref() == Some(&(env_key.clone(), file.clone())) {
+                form.check = Some(answer);
+            }
+        }
+        rest::PaletteCall::SecretStore { .. } => match result {
+            Ok(outcome) => {
+                let Some((env_key, file, _replaced, gitignore_updated)) = outcome.secret_stored
+                else {
+                    return;
+                };
+                // Left the form meanwhile: the late
+                // store must not rewrite this draft.
+                if !s.secret_queue.first().is_some_and(|head| head.naming) {
+                    return;
+                }
+                secret_catch_scan(s);
+                let Some(head) = s.secret_queue.first().cloned() else {
+                    s.secret_form = None;
+                    return;
+                };
+                if !head.naming {
+                    return;
+                }
+                let (start, end) = (head.secret_match.start, head.secret_match.end);
+                let source = s.draft.text.clone();
+                let token = format!("${env_key}");
+                let lead = if start > 0 && !source[..start].ends_with(char::is_whitespace) {
+                    " "
+                } else {
+                    ""
+                };
+                let trail = if source[end..].starts_with(char::is_whitespace) {
+                    ""
+                } else {
+                    " "
+                };
+                s.draft = TextEdit::new(format!(
+                    "{}{lead}{token}{trail}{}",
+                    &source[..start],
+                    &source[end..]
+                ));
+                s.secret_seen_draft = s.draft.text.clone();
+                s.secret_queue.remove(0);
+                s.secret_form = None;
+                // Remaining held keys relocate onto the
+                // rewritten draft at once.
+                if !s.secret_queue.is_empty() {
+                    let held: Vec<secret::SecretMatch> = s
+                        .secret_queue
+                        .iter()
+                        .map(|h| h.secret_match.clone())
+                        .collect();
+                    let relocated = secret::relocate(&held, &s.draft.text);
+                    s.secret_queue = s
+                        .secret_queue
+                        .drain(..)
+                        .zip(relocated)
+                        .filter_map(|(entry, found)| {
+                            found.map(|secret_match| HeldSecret {
+                                secret_match,
+                                naming: entry.naming,
+                            })
+                        })
+                        .collect();
+                }
+                s.rest.notice = Some(format!(
+                    "Stored {env_key} in {file}{}",
+                    if gitignore_updated {
+                        " and added it to .gitignore"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            Err(reason) => {
+                if let Some(form) = &mut s.secret_form {
+                    form.busy = false;
+                    form.error = Some(reason);
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+/// The catcher tray above the pill (v1
+/// `SecretCatch.tsx` in the composer tray grammar):
+/// detection line, or the name form. Hidden while
+/// nothing is held, so seeded scenes are unchanged.
+fn secret_catch_tray(s: &State, t: Tokens) -> El {
+    let Some(head) = s.secret_queue.first() else {
+        return el().size(0.0, 0.0);
+    };
+    let card = col()
+        .key("secret-catch-card")
+        .w_full()
+        .mb(8.0)
+        .radius(12.0)
+        .fill(t.composer)
+        .border(1.0, t.wash(0.08))
+        .shadow(1.0, 6.0, Color::BLACK.alpha(0.03));
+    let ghost = |key: &'static str, text: &'static str, on_press: fn(&mut State)| {
+        row()
+            .key(key)
+            .role("button")
+            .label(text)
+            .h(28.0)
+            .items_center()
+            .px(10.0)
+            .radius(8.0)
+            .hover(t.wash(0.05))
+            .press_fill(t.wash(0.08))
+            .on_press(on_press)
+            .child(label(text, 13.0, 500.0, t.text))
+    };
+    if !head.naming || s.secret_form.is_none() {
+        let held = s.secret_queue.len();
+        let workspace = rest::secret_workspace_ids(s).is_some();
+        let provider = head.secret_match.provider;
+        let mut provider = provider.to_owned();
+        if let Some(first) = provider.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        let sub = if workspace {
+            format!("{provider}, pasted just now")
+        } else {
+            "Open a project to store it privately".to_owned()
+        };
+        let store = row()
+            .key("secret-store")
+            .role("button")
+            .label("Store privately")
+            .h(28.0)
+            .items_center()
+            .px(10.0)
+            .radius(8.0)
+            .fill(if workspace { t.text } else { t.wash(0.037) })
+            .hover(t.dim(0.85))
+            .press_fill(t.wash(0.08))
+            .on_press(|s: &mut State| secret_open_form(s))
+            .child(label(
+                "Store privately",
+                13.0,
+                500.0,
+                if workspace { t.composer } else { t.dim(0.55) },
+            ));
+        return card.child(
+            row()
+                .key("secret-catch")
+                .items_center()
+                .gap(8.0)
+                .min_h(40.0)
+                .pl(12.0)
+                .pr(6.0)
+                .child(icon(&rest::KEY, 14.0).color(t.dim(0.62)))
+                .child(label(
+                    &if held > 1 {
+                        format!("Looks like {held} API keys.")
+                    } else {
+                        "Looks like an API key.".to_owned()
+                    },
+                    13.0,
+                    500.0,
+                    t.text,
+                ))
+                .child(label(&sub, 12.0, 400.0, t.dim(0.45)).shrink().truncate())
+                .child(el().grow(1.0))
+                .child(ghost("secret-keep", "Keep as text", |s: &mut State| {
+                    secret_keep(s, SecretKeep::Text);
+                }))
+                .child(store),
+        );
+    }
+    let Some(form) = s.secret_form.as_ref() else {
+        return card;
+    };
+    let valid = form.valid();
+    let can_store = form.can_store();
+    let replaces = form.target().is_some_and(|target| target.replaces);
+    let field_fill = t.wash(if t.dark { 0.06 } else { 0.04 });
+    let mut name_field = row()
+        .h(28.0)
+        .items_center()
+        .gap(6.0)
+        .px(10.0)
+        .radius(9.0)
+        .fill(field_fill)
+        .grow(1.0)
+        .shrink()
+        .child(label("$", 12.5, 400.0, t.dim(0.45)).font(font(12.5, 400.0).mono()))
+        .child(
+            text_input(&form.name, font(12.5, 400.0).mono())
+                .single_line()
+                .key("secret-name-input")
+                .label("Variable name")
+                .color(t.text)
+                .on_edit(|s: &mut State| {
+                    &mut s
+                        .secret_form
+                        .get_or_insert_with(SecretCatchForm::blank)
+                        .name
+                })
+                .on_submit(|s: &mut State, _| secret_commit_store(s))
+                .grow(1.0)
+                .shrink(),
+        );
+    if !valid {
+        name_field = name_field.border(1.0, t.red);
+    }
+    let file_chip = row()
+        .key("secret-file")
+        .role("button")
+        .label(format!("Env file {}", form.file))
+        .h(28.0)
+        .items_center()
+        .gap(6.0)
+        .px(10.0)
+        .radius(9.0)
+        .fill(field_fill)
+        .hover(t.wash(0.06))
+        .press_fill(t.wash(0.09))
+        .on_press(|s: &mut State| {
+            if let Some(form) = &mut s.secret_form {
+                form.picked = true;
+                form.file = if form.file == CATCH_FILES[0] {
+                    CATCH_FILES[1].to_owned()
+                } else {
+                    CATCH_FILES[0].to_owned()
+                };
+            }
+        })
+        .child(label(&form.file, 12.5, 500.0, t.text).font(font(12.5, 500.0).mono()));
+    let mut body = col()
+        .key("secret-name")
+        .gap(8.0)
+        .pl(12.0)
+        .pr(6.0)
+        .pt(10.0)
+        .pb(6.0)
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .min_h(20.0)
+                .child(icon(&rest::KEY, 14.0).color(t.dim(0.62)))
+                .child(label("Store the key privately", 13.0, 500.0, t.text))
+                .child(el().grow(1.0))
+                .child(
+                    label(
+                        "The agent gets the name, never the value",
+                        12.0,
+                        400.0,
+                        t.dim(0.45),
+                    )
+                    .shrink()
+                    .truncate(),
+                ),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(name_field)
+                .child(file_chip),
+        );
+    if !valid {
+        body = body.child(
+            label(
+                "Use letters, digits and underscores, and start with a letter.",
+                12.0,
+                400.0,
+                t.red,
+            )
+            .key("secret-name-error")
+            .wrap(),
+        );
+    }
+    if let Some(error) = &form.error {
+        body = body.child(label(error, 12.0, 400.0, t.red).key("secret-error").wrap());
+    }
+    let (message, failing) = form.message().unwrap_or((String::new(), false));
+    let store_label = if form.busy {
+        "Storing…"
+    } else if replaces {
+        "Replace"
+    } else {
+        "Store"
+    };
+    let store = row()
+        .key("secret-confirm")
+        .role("button")
+        .label(store_label)
+        .h(28.0)
+        .items_center()
+        .px(12.0)
+        .radius(8.0)
+        .fill(if can_store { t.text } else { t.wash(0.037) })
+        .hover(t.dim(0.85))
+        .press_fill(t.wash(0.08))
+        .on_press(|s: &mut State| secret_commit_store(s))
+        .child(label(
+            store_label,
+            13.0,
+            500.0,
+            if can_store { t.composer } else { t.dim(0.55) },
+        ));
+    body = body.child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .min_h(28.0)
+            .child(
+                label(
+                    &message,
+                    12.0,
+                    400.0,
+                    if failing { t.red } else { t.dim(0.45) },
+                )
+                .key("secret-message")
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+            )
+            .child(ghost("secret-cancel", "Cancel", |s: &mut State| {
+                secret_cancel_form(s);
+            }))
+            .child(store),
+    );
+    card.child(body)
 }
 
 /// Composer target pick snapshot, for switch rollback.
@@ -2217,6 +2990,17 @@ struct State {
     /// open thread's paint and send.
     quotes: Vec<quote::TerminalQuote>,
     next_quote_key: u64,
+    /// Pasted keys held by the secret catcher (v1
+    /// `secretQueue`): head resolves first.
+    secret_queue: Vec<HeldSecret>,
+    /// Name form for the head key, while open.
+    secret_form: Option<SecretCatchForm>,
+    /// Values kept as text this session (v1
+    /// `keptSecrets`, in memory only).
+    secret_kept: Vec<String>,
+    /// Draft text at the last catcher scan; the
+    /// insert diff rides it (v1 `textNow`).
+    secret_seen_draft: String,
     /// Chip whose comment editor is open (v1
     /// QuoteChips `editing`), with its field text
     /// mirrored into the chip as typed.
@@ -2375,6 +3159,10 @@ impl Default for State {
             next_attach_key: 1,
             quotes: Vec::new(),
             next_quote_key: 1,
+            secret_queue: Vec::new(),
+            secret_form: None,
+            secret_kept: Vec::new(),
+            secret_seen_draft: String::new(),
             quote_editing: None,
             quote_comment: TextEdit::default(),
             stashes: stash::StashStore::default(),
@@ -2559,13 +3347,23 @@ impl State {
         // the arriving thread's. New-chat drafts stay put.
         if !self.new_chat && idx != self.selected {
             let leaving = self.selected;
+            // A held key is never saved as a draft
+            // (v1): leaving drops the queue and the
+            // text with it, arriving text is not
+            // scanned as a fresh insert.
+            let held = !self.secret_queue.is_empty();
+            if held {
+                self.secret_queue.clear();
+                self.secret_form = None;
+            }
             let text = std::mem::take(&mut self.draft.text);
             if let Some(th) = self.thread_at_mut(leaving) {
-                th.draft = text;
+                th.draft = if held { String::new() } else { text };
             }
             if let Some(th) = self.thread_at_mut(idx) {
                 self.draft = TextEdit::new(std::mem::take(&mut th.draft));
             }
+            self.secret_seen_draft = self.draft.text.clone();
         }
         self.record_nav();
         self.rest.page = rest::Page::Home;
@@ -3039,7 +3837,15 @@ impl State {
                 {
                     p.space_id = previous.clone();
                 }
-                self.rest.apply_palette(&call, result);
+                if matches!(
+                    &*call,
+                    rest::PaletteCall::SecretCatchTarget { .. }
+                        | rest::PaletteCall::SecretStore { .. }
+                ) {
+                    apply_secret_catch_palette(self, &call, result);
+                } else {
+                    self.rest.apply_palette(&call, result);
+                }
             }
             daemon::Event::SettingsCall { call, result } => {
                 if matches!(&*call, settings::Call::Install(_)) && result.is_ok() {
@@ -6054,6 +6860,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 ),
         );
     }
+    composer_col = composer_col.child(secret_catch_tray(s, t));
     composer_col = composer_col.child(stash_tray(s, t));
     composer_col = composer_col.child(queued_tray(s, t));
     composer_col.child(pill).child(
@@ -11330,6 +12137,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     } else {
         dock::Link::Offline
     };
+    // Pasted-secret catcher: scan the insert, tick
+    // the name form's target debounce (queued
+    // checks drain with the palette outbox below).
+    let secret_before = s.secret_queue.len();
+    secret_catch_scan(s);
+    if s.secret_queue.len() != secret_before {
+        changed = true;
+    }
+    if secret_catch_tick(s, now) {
+        tx.request_poll();
+    }
     let find_thread = current_thread_id(s);
     changed |= s.rest.tick(now, live, &find_thread);
     // Settings panes re-read on their cadence (registry
@@ -11919,9 +12737,20 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // A dropped target check is silent too:
                 // v1 with no client never checks and
                 // paints no guidance (save stays blocked).
-                if !matches!(
+                if matches!(call, rest::PaletteCall::SecretCatchTarget { .. }) {
+                    secret_catch_target_dropped(s, &call);
+                } else if matches!(call, rest::PaletteCall::SecretStore { .. }) {
+                    apply_secret_catch_palette(
+                        s,
+                        &call,
+                        Err("Not connected to kokod — change not sent.".to_owned()),
+                    );
+                    changed = true;
+                } else if !matches!(
                     call,
-                    rest::PaletteCall::ListSpaces | rest::PaletteCall::SecretTarget { .. }
+                    rest::PaletteCall::ListSpaces
+                        | rest::PaletteCall::SecretTarget { .. }
+                        | rest::PaletteCall::SecretCatchTarget { .. }
                 ) {
                     // Roll the optimistic settle/rename back too.
                     if let rest::PaletteCall::Rename {
@@ -11974,9 +12803,19 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.conn = daemon::Conn::Unavailable {
                     reason: "daemon client stopped".to_owned(),
                 };
-                if !matches!(
+                if matches!(call, rest::PaletteCall::SecretCatchTarget { .. }) {
+                    secret_catch_target_dropped(s, &call);
+                } else if matches!(call, rest::PaletteCall::SecretStore { .. }) {
+                    apply_secret_catch_palette(
+                        s,
+                        &call,
+                        Err("Daemon client stopped — change not sent.".to_owned()),
+                    );
+                } else if !matches!(
                     call,
-                    rest::PaletteCall::ListSpaces | rest::PaletteCall::SecretTarget { .. }
+                    rest::PaletteCall::ListSpaces
+                        | rest::PaletteCall::SecretTarget { .. }
+                        | rest::PaletteCall::SecretCatchTarget { .. }
                 ) {
                     s.rest.apply_palette(
                         &call,
@@ -13673,6 +14512,138 @@ mod tests {
             s.attachments.last().unwrap().state,
             AttachState::Failed(_)
         ));
+    }
+
+    #[test]
+    fn pasted_secret_held_blocks_send_and_stash_until_stored_or_kept() {
+        // v1 SecretCatch: a pasted key queues, send /
+        // stash refuse, Store checks both env files
+        // then secrets.store rewrites the run to
+        // $NAME; a second key waits its turn, Keep
+        // releases it and it is not flagged again.
+        let key = format!("sk-proj-{}", "aB3x".repeat(12));
+        let other = format!("ghp_{}", "cD4y".repeat(9));
+        let mut s = State::default();
+        // Large paste carrying a key stays inline
+        // (catcher wins over the text attachment).
+        let large = format!("{} {key}", "x".repeat(LARGE_PASTE_BYTES));
+        assert!(!paste_into_composer(&mut s, &ClipboardContent::new(large)));
+        assert!(s.attachments.is_empty());
+        s.draft = TextEdit::new(format!("use {key} and {other} please"));
+        secret_catch_scan(&mut s);
+        assert_eq!(s.secret_queue.len(), 2);
+        assert_eq!(s.secret_queue[0].secret_match.name, "OPENAI_API_KEY");
+        assert_eq!(s.secret_queue[1].secret_match.name, "GITHUB_TOKEN");
+        assert!(!can_send(&s), "held keys block send");
+        send(&mut s);
+        assert_eq!(
+            s.send_error.as_deref(),
+            Some("Choose what to do with the keys first.")
+        );
+        assert!(!stash_current(&mut s), "held keys block stash");
+        assert!(s.stashes.is_empty());
+        // Store privately: both files checked under
+        // the guessed name, no value rides.
+        secret_open_form(&mut s);
+        assert_eq!(s.rest.palette_outbox.len(), 2);
+        assert!(s.rest.palette_outbox.iter().all(|call| matches!(
+            call,
+            rest::PaletteCall::SecretCatchTarget { env_key, .. }
+                if env_key == "OPENAI_API_KEY"
+        )));
+        assert!(!format!("{:?}", s.rest.palette_outbox).contains(&key));
+        let checks = std::mem::take(&mut s.rest.palette_outbox);
+        // Unchecked: store blocked.
+        secret_commit_store(&mut s);
+        assert!(s.rest.palette_outbox.is_empty());
+        // .env exists + ignored: first look picks it.
+        for call in &checks {
+            let file = match call {
+                rest::PaletteCall::SecretCatchTarget { file, .. } => file.clone(),
+                _ => unreachable!(),
+            };
+            apply_secret_catch_palette(
+                &mut s,
+                call,
+                Ok(rest::PaletteOutcome {
+                    secret_target: Some(rest::SecretTarget {
+                        file: file.clone(),
+                        replaces: false,
+                        ignored: file == ".env",
+                        tracked: false,
+                        exists: file == ".env",
+                    }),
+                    ..rest::PaletteOutcome::default()
+                }),
+            );
+        }
+        let form = s.secret_form.as_ref().expect("form open");
+        assert_eq!(form.file, ".env", "existing ignored file picked");
+        assert_eq!(
+            form.message(),
+            Some(("Saved to .env, which Git ignores.".to_owned(), false))
+        );
+        // Store queues secrets.store with the value
+        // (redacted in Debug); busy refuses cancel.
+        secret_commit_store(&mut s);
+        assert_eq!(s.rest.palette_outbox.len(), 1);
+        let store = s.rest.palette_outbox.remove(0);
+        assert!(matches!(
+            store,
+            rest::PaletteCall::SecretStore { ref env_key, ref file, add_to_gitignore: false, .. }
+                if env_key == "OPENAI_API_KEY" && file == ".env"
+        ));
+        assert!(!format!("{store:?}").contains(&key));
+        secret_cancel_form(&mut s);
+        assert!(s.secret_form.is_some(), "busy refuses cancel");
+        // Refusal stays inline, form stays open.
+        apply_secret_catch_palette(&mut s, &store, Err("daemon refused".to_owned()));
+        assert_eq!(
+            s.secret_form.as_ref().and_then(|f| f.error.as_deref()),
+            Some("daemon refused")
+        );
+        secret_commit_store(&mut s);
+        let store = s.rest.palette_outbox.remove(0);
+        apply_secret_catch_palette(
+            &mut s,
+            &store,
+            Ok(rest::PaletteOutcome {
+                secret_stored: Some(("OPENAI_API_KEY".into(), ".env".into(), false, false)),
+                ..rest::PaletteOutcome::default()
+            }),
+        );
+        assert_eq!(
+            s.draft.text,
+            format!("use $OPENAI_API_KEY and {other} please")
+        );
+        assert_eq!(s.secret_queue.len(), 1, "second key still held");
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("Stored OPENAI_API_KEY in .env")
+        );
+        assert!(!can_send(&s));
+        // Keep the second as text: send unblocks and
+        // re-inserting the same value is not flagged.
+        secret_keep(&mut s, SecretKeep::Text);
+        assert!(s.secret_queue.is_empty());
+        assert!(can_send(&s));
+        s.draft = TextEdit::new(format!("again {other}"));
+        secret_catch_scan(&mut s);
+        assert!(s.secret_queue.is_empty(), "kept value not re-flagged");
+        // Deleting a held key drops it alone.
+        s.draft = TextEdit::new(format!("new {key}"));
+        secret_catch_scan(&mut s);
+        assert_eq!(s.secret_queue.len(), 1);
+        s.draft = TextEdit::new("new ");
+        secret_catch_scan(&mut s);
+        assert!(s.secret_queue.is_empty(), "edited-away key drops");
+        // No workspace (new chat): form refuses to open.
+        s.draft = TextEdit::new(format!("x {key}"));
+        secret_catch_scan(&mut s);
+        s.new_chat = true;
+        secret_open_form(&mut s);
+        assert!(s.secret_form.is_none());
+        assert!(!s.secret_queue[0].naming);
     }
 
     #[test]

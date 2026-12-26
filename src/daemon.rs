@@ -1246,6 +1246,29 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
             "secrets.target",
             secret_params(thread_id, project_id, env_key, file, None),
         ),
+        PaletteCall::SecretCatchTarget {
+            thread_id,
+            project_id,
+            env_key,
+            file,
+        } => (
+            "secrets.target",
+            secret_params(thread_id, project_id, env_key, file, None),
+        ),
+        PaletteCall::SecretStore {
+            thread_id,
+            project_id,
+            env_key,
+            value,
+            file,
+            add_to_gitignore,
+        } => {
+            // v1 `SecretsStoreParams`: the add shape
+            // plus `add_to_gitignore`.
+            let mut params = secret_params(thread_id, project_id, env_key, file, Some(&value.0));
+            params["add_to_gitignore"] = json!(add_to_gitignore);
+            ("secrets.store", params)
+        }
         PaletteCall::SecretAdd {
             thread_id,
             project_id,
@@ -1330,7 +1353,7 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<PaletteOutc
                 ..PaletteOutcome::default()
             })
         }
-        PaletteCall::SecretTarget { .. } => {
+        PaletteCall::SecretTarget { .. } | PaletteCall::SecretCatchTarget { .. } => {
             let file = str_field(value, "file").trim();
             if file.is_empty() {
                 return Err("secrets.target answered without a file".to_owned());
@@ -1361,6 +1384,23 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<PaletteOutc
                         .get("replaced")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                )),
+                ..PaletteOutcome::default()
+            })
+        }
+        PaletteCall::SecretStore { .. } => {
+            let env_key = str_field(value, "env_key").trim();
+            let file = str_field(value, "file").trim();
+            if env_key.is_empty() || file.is_empty() {
+                return Err("secrets.store answered without env_key/file".to_owned());
+            }
+            let flag = |name: &str| value.get(name).and_then(Value::as_bool).unwrap_or(false);
+            Ok(PaletteOutcome {
+                secret_stored: Some((
+                    env_key.to_owned(),
+                    file.to_owned(),
+                    flag("replaced"),
+                    flag("gitignore_updated"),
                 )),
                 ..PaletteOutcome::default()
             })
@@ -7204,6 +7244,37 @@ mod tests {
             Some(("STRIPE_SECRET_KEY".into(), ".env.local".into(), true))
         );
         assert!(parse_palette_result(&add, &json!({"env_key": "K"})).is_err());
+        // Paste catcher: store carries the gitignore
+        // offer; its answer names the update.
+        let store = PaletteCall::SecretStore {
+            thread_id: Some("t1".into()),
+            project_id: None,
+            env_key: "OPENAI_API_KEY".into(),
+            value: SecretValue("sk-test".into()),
+            file: ".env.local".into(),
+            add_to_gitignore: true,
+        };
+        assert_eq!(
+            palette_call_rpc(&store),
+            (
+                "secrets.store",
+                json!({"thread_id": "t1", "env_key": "OPENAI_API_KEY",
+                       "value": "sk-test", "file": ".env.local",
+                       "add_to_gitignore": true})
+            )
+        );
+        assert!(!format!("{store:?}").contains("sk-test"));
+        let parsed = parse_palette_result(
+            &store,
+            &json!({"env_key": "OPENAI_API_KEY", "file": ".env.local",
+                    "replaced": false, "gitignore_updated": true}),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.secret_stored,
+            Some(("OPENAI_API_KEY".into(), ".env.local".into(), false, true))
+        );
+        assert!(parse_palette_result(&store, &json!({})).is_err());
     }
 
     #[test]
