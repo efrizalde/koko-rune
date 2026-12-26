@@ -22,6 +22,26 @@ carries all eight daemon rows; seven list, so "More
 agents" lands where the ref paints it instead of one
 row low.
 
+Parity (Δ8 vs `reference-6b5042c`, CI 51936321237
+linux snaps, `xtask compare`):
+
+| frame | before (r39) | after |
+| --- | ---: | ---: |
+| settings-agents light | 96.62 | 97.01 |
+| settings-agents dark | 88.66 | 96.62 |
+| surface mean | 92.6400 | 96.8150 |
+
++4.1750 on the surface; projected 18-surface mean
+94.3487 + 4.1750/18 = 94.5806 if other surfaces
+unchanged (not re-measured; other r40 lanes move
+others). Onboarding frames unchanged (96.38 /
+95.52, light snap byte-identical to r39). Eye-checked
+settings-agents-dark snap vs ref: seven rows, More
+agents card and update copy land on the reference.
+Gates: CI linux green (fmt, clippy `-D warnings`,
+cargo test --workspace, snap capture) at the clippy
+fix; windows still in progress at record time.
+
 ## Startup gate (onboarding-r38 owed)
 
 `should_onboard`/`is_returning_user` port v1
