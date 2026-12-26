@@ -21,6 +21,33 @@ backdrop grid/camera/engine did not. Ported:
   Skip to workspace · Connect to another machine,
   gap 8. The reduced-motion caption is gone in v1.
 - CTA pads back to source 22/12.
+- Backdrop layer offset: v1 `computeBackdropGridMetrics`
+  centres the overshoot grid at offsetLeft/offsetTop
+  (-10/-8 at 1280x820); painting at 0,0 shifted every
+  ASCII glyph (backdrop-top band 80.50). Grid metrics
+  ported exactly (font scale, cols/rows, aspect);
+  agents camera takes the same offset correction.
+
+## Parity (Δ8 vs reference-6b5042c, CI 51905729720 snaps)
+
+| frame | before | after |
+| --- | ---: | ---: |
+| onboarding light | 84.0871 | 96.3835 |
+| onboarding dark | 83.7917 | 95.5181 |
+| surface mean | 83.9394 | 95.9508 |
+
++12.0114 on the surface; projected 18-surface mean
+93.3411 + 12.0114/18 = 94.0084 if other surfaces
+unchanged (not re-measured; r37/r38 lanes move
+others). Eye-checked light + agents snaps: disk,
+lockup, CTA and ghost row land on the reference.
+Residual is glyph raster/AA phase, dark trailing
+light by 0.87 as before.
+
+Gates: CI linux green at 1735bdf (fmt, clippy
+-D warnings, cargo test --workspace, snap capture);
+ohmyrust audit --changed 0 errors. Windows job
+still in progress at record time.
 
 ## Agent detection (v1 `model.ts`/`agentsStore.ts`)
 
