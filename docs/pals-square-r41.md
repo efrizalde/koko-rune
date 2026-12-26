@@ -53,8 +53,16 @@ since both ride `read_avatar_image`.
 
 ## Gate
 
-fmt + clippy `--all-targets -D warnings` +
-targeted tests (v1 `squarePng.test.ts` four cases
-ported: round-trip, centred square columns,
-downscale to limit, non-PNG left alone; plus
-create-path picked-PNG crop). `CARGO_BUILD_JOBS=1`.
+CI linux green at 99f4765 (fmt `--check`, clippy
+`--workspace --all-targets -D warnings`, full
+`cargo test --workspace` incl. v1
+`squarePng.test.ts` four cases ported:
+round-trip, centred square columns, downscale to
+limit, non-PNG left alone; plus create-path
+picked-PNG crop; snaps), run 51945247086, windows
+in progress at record. Local targeted run stopped
+after CI went green — fresh worktree still
+compiling dependencies under lane contention
+(`CARGO_BUILD_JOBS=1`). ohmyrust audit --changed:
+PASS 100/100, 0 errors (committed tree, 0 files
+in scope).
