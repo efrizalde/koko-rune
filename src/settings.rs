@@ -44,7 +44,7 @@
 //! document (seeded snaps) patches/answers record locally
 //! in `patches`/`answered` and nothing is claimed sent.
 
-use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input};
+use rune::{Color, El, Icon, LiveRegion, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 
 use crate::{
     AGENT_KINDS, AGENTS, ALERT, BELL, CALENDAR, CHECK, CHEV_D, CHEV_R, FOLDER, GEAR, Mode,
@@ -6562,6 +6562,17 @@ fn nav(s: &State, t: Tokens) -> El {
                 ),
         );
     let visible = st.visible_tabs();
+    // Screen-reader line for the search (v1
+    // `settingsSpoken.ts`): a query speaks its count or
+    // the empty line word for word; browsing is silent.
+    let spoken = crate::spoken::settings_spoken(crate::spoken::SettingsSearch {
+        query: &st.query.text,
+        results: visible.len(),
+        empty_text: &format!(
+            "No settings match \u{201c}{}\u{201d}.",
+            st.query.text.trim()
+        ),
+    });
     let mut list = col().key("settings-tabs").shrink().min_h(0.0);
     let mut last_group = "";
     for i in visible {
@@ -6687,7 +6698,18 @@ fn nav(s: &State, t: Tokens) -> El {
             .wrap(),
         );
     }
-    col_.child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+    col_
+        // Announcer (v1 role status, aria-live polite);
+        // zero-size so nav geometry is the refs' exactly,
+        // same seam as the palette announcer in rest.rs.
+        .child(
+            el().key("settings-announcer")
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .label(spoken)
+                .size(0.0, 0.0),
+        )
+        .child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0))
         .child(el().grow(1.0))
         .child(
             row()
