@@ -1,4 +1,4 @@
-//! Gargantua paint (v1 Gargantua.tsx at 04b022b): backdrop, fixed block, banner.
+//! Gargantua paint (v1 Gargantua.tsx at 6b5042c): backdrop, fixed block, banner.
 
 use rune::{El, col, el, text};
 
@@ -46,7 +46,8 @@ pub(crate) enum BackdropMode {
 /// Agents-core camera for a window (v1
 /// `computeAgentsTargetCamera` over the orbital core).
 pub(crate) fn agents_camera(width: f32, height: f32) -> Camera {
-    let (cols, rows, cell_w, line_h, aspect) = backdrop_grid(width, height);
+    let m = backdrop_grid(width, height);
+    let (cols, rows, cell_w, line_h, aspect) = (m.cols, m.rows, m.cell_w, m.line_h, m.aspect);
     let stage_h = (height - 52.0 - 70.0).max(460.0);
     let cx = (width / 2.0).round();
     let cy = 52.0 + (stage_h * 0.49).round();
@@ -54,8 +55,8 @@ pub(crate) fn agents_camera(width: f32, height: f32) -> Camera {
     let inner_ry = (stage_h * 0.28).round().min(182.0);
     #[expect(clippy::cast_precision_loss, reason = "grid dimensions are small")]
     let (cols_f, rows_f) = (cols as f32, rows as f32);
-    let center_x = ((cx / cell_w) / cols_f - 0.5) * 2.0 * aspect;
-    let center_y = ((cy / line_h) / rows_f - 0.5) * 2.0;
+    let center_x = (((cx - m.offset_left) / cell_w) / cols_f - 0.5) * 2.0 * aspect;
+    let center_y = (((cy - m.offset_top) / line_h) / rows_f - 0.5) * 2.0;
     let half_h = rows_f * line_h / 2.0;
     let zoom = (inner_rx * 0.64).min(inner_ry * 0.84) / (1.3 * half_h.max(1.0));
     Camera {
@@ -71,30 +72,60 @@ pub(crate) fn agents_camera(width: f32, height: f32) -> Camera {
     }
 }
 
-/// Backdrop grid: cols, rows, cell width, line height,
-/// aspect (v1 `GargantuaBackdrop` sizing).
-fn backdrop_grid(width: f32, height: f32) -> (usize, usize, f32, f32, f32) {
-    let (font_size, line_h) = if width < 1040.0 {
-        (11.0, 13.0)
-    } else {
-        (13.0, 15.2)
-    };
+/// Backdrop grid metrics (v1 `computeBackdropGridMetrics`
+/// at 6b5042c): font scales so the grid covers the
+/// window near 196x68 cells; the layer paints at
+/// `offset_left`/`offset_top` (negative at 1280x820:
+/// -10/-8), centring the overshoot.
+struct Grid {
+    cols: usize,
+    rows: usize,
+    font_size: f32,
+    cell_w: f32,
+    line_h: f32,
+    aspect: f32,
+    grid_w: f32,
+    grid_h: f32,
+    offset_left: f32,
+    offset_top: f32,
+}
+
+fn backdrop_grid(width: f32, height: f32) -> Grid {
+    let safe_w = width.max(320.0);
+    let safe_h = height.max(240.0);
+    let base_font = if safe_w < 1040.0 { 11.0 } else { 13.0 };
+    let min_font = (safe_w / (196.0 * MONO_ADVANCE)).max(safe_h / (68.0 * 1.17));
+    let font_size = base_font.max((min_font * 2.0).ceil() / 2.0);
+    let line_h = (font_size * 1.17 * 10.0).round() / 10.0;
     let cell_w = font_size * MONO_ADVANCE;
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "window dimensions are positive and bounded"
     )]
-    let cols = ((width / cell_w).ceil() as usize + 2).min(210);
+    let cols = (safe_w / cell_w).ceil() as usize + 2;
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "window dimensions are positive and bounded"
     )]
-    let rows = ((height / line_h).ceil() as usize + 1).min(72);
+    let rows = (safe_h / line_h).ceil() as usize + 1;
     #[expect(clippy::cast_precision_loss, reason = "grid dimensions are small")]
-    let aspect = (cols as f32 * cell_w) / (rows as f32 * line_h);
-    (cols, rows, cell_w, line_h, aspect)
+    let grid_w = cols as f32 * cell_w;
+    #[expect(clippy::cast_precision_loss, reason = "grid dimensions are small")]
+    let grid_h = rows as f32 * line_h;
+    Grid {
+        cols,
+        rows,
+        font_size,
+        cell_w,
+        line_h,
+        aspect: grid_w / grid_h,
+        grid_w,
+        grid_h,
+        offset_left: ((safe_w - grid_w) / 2.0).round(),
+        offset_top: ((safe_h - grid_h) / 2.0).round(),
+    }
 }
 
 /// Full-viewport backdrop (hero B-roll / agents core).
@@ -108,23 +139,22 @@ pub(crate) fn backdrop_el(
     elapsed: f32,
     phase: f32,
 ) -> El {
-    let (cols, rows, _cell_w, line_h, aspect) = backdrop_grid(width, height);
-    let font_size = if width < 1040.0 { 11.0 } else { 13.0 };
+    let m = backdrop_grid(width, height);
     let (camera, stars) = match mode {
         BackdropMode::Hero => (sample_broll(elapsed), Stars::Show),
         BackdropMode::Agents => (agents_camera(width, height), Stars::Hide),
     };
-    let layers = render_camera(cols, rows, aspect, camera, phase, stars);
+    let layers = render_camera(m.cols, m.rows, m.aspect, camera, phase, stars);
     layers_el(
         "onboarding-gargantua-backdrop",
         layers,
         t,
-        font_size,
-        line_h,
-        width,
-        height,
+        m.font_size,
+        m.line_h,
+        m.grid_w.ceil() + 4.0,
+        m.grid_h.ceil() + 2.0,
     )
-    .absolute(0.0, 0.0)
+    .absolute(m.offset_left, m.offset_top)
 }
 
 /// Standalone fixed-grid block (v1 `Gargantua`).
@@ -198,4 +228,18 @@ pub(crate) fn banner_el(
         ((height - grid_h) / 2.0).round(),
     );
     col().size(width, height).fill(void_bg(t)).child(inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backdrop_grid;
+
+    #[test]
+    fn backdrop_grid_at_reference_window() {
+        let m = backdrop_grid(1280.0, 820.0);
+        assert_eq!((m.cols, m.rows), (166, 55));
+        assert_eq!(m.font_size, 13.0);
+        assert_eq!(m.line_h, 15.2);
+        assert_eq!((m.offset_left, m.offset_top), (-10.0, -8.0));
+    }
 }
