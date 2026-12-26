@@ -193,6 +193,13 @@ pub struct Lists {
     pub archived_projects: Vec<String>,
     /// Event head at list time; the subscribe cursor.
     pub head_seq: i64,
+    /// v1 9f61367 `threads.list` completeness: false means
+    /// absence proves nothing, so apply must not prune
+    /// unnamed threads (rows, drafts, unread). Absent on
+    /// the wire (pre-9f61367 kokod, remote override) parses
+    /// as true: those lists were authoritative, and delete
+    /// propagation must keep working against them.
+    pub complete: bool,
 }
 
 /// One model row from `providers.list` (`ProviderModel` subset).
@@ -1701,6 +1708,10 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
         threads: thread_rows,
         archived_projects,
         head_seq: head_seq_of(threads),
+        complete: threads
+            .get("complete")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
     }
 }
 
@@ -5096,6 +5107,14 @@ mod tests {
         assert!(lists.threads.iter().all(|t| t.machine_id.is_none()));
         assert_eq!(lists.projects[0].checkout_machines, Some(Vec::new()));
         assert_eq!(lists.head_seq, 41);
+        // Absent `complete` (pre-9f61367 kokod) is
+        // authoritative; explicit false is honoured.
+        assert!(lists.complete);
+        let partial = parse_lists(
+            &json!({}),
+            &json!({"threads": [], "head_seq": 1, "complete": false}),
+        );
+        assert!(!partial.complete);
         // Malformed heads clamp/saturate, never replay blindly.
         assert_eq!(head_seq_of(&json!({"head_seq": -3})), 0);
         assert_eq!(head_seq_of(&json!({"head_seq": "41"})), 0);

@@ -4682,6 +4682,20 @@ impl State {
             .filter(|th| !th.id.is_empty())
             .map(|th| (th.id.clone(), th.unread, th.settled, th.draft.clone()))
             .collect();
+        // Rows kept whole for an incomplete list (below):
+        // (owning project id, None = recents).
+        let prior_rows: Vec<(Option<String>, Thread)> = self
+            .projects
+            .iter()
+            .flat_map(|p| {
+                p.threads
+                    .iter()
+                    .map(|th| (Some(p.id.clone()), th.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .chain(self.recents.iter().map(|th| (None, th.clone())))
+            .filter(|(_, th)| !th.id.is_empty())
+            .collect();
         let row = |t: &daemon::ThreadRow| {
             let kept = prior.iter().find(|(id, _, _, _)| id == &t.id);
             Thread {
@@ -4713,17 +4727,35 @@ impl State {
         // lists (v1 `palThreadIds`); their live state
         // feeds the Pal marks instead.
         let pal_ids = self.pals_ui.pal_thread_ids();
+        // Incomplete list: marks for unnamed Pal threads
+        // survive; absence proves nothing (v1 9f61367).
+        let named: Vec<&str> = lists.threads.iter().map(|t| t.id.as_str()).collect();
+        let kept_marks = |prior: &[String]| -> Vec<String> {
+            if lists.complete {
+                Vec::new()
+            } else {
+                prior
+                    .iter()
+                    .filter(|id| !named.contains(&id.as_str()))
+                    .cloned()
+                    .collect()
+            }
+        };
+        let kept_running = kept_marks(&self.pals_ui.running_threads);
+        let kept_waiting = kept_marks(&self.pals_ui.waiting_threads);
         self.pals_ui.running_threads = lists
             .threads
             .iter()
             .filter(|t| t.running && pal_ids.contains(&t.id))
             .map(|t| t.id.clone())
+            .chain(kept_running)
             .collect();
         self.pals_ui.waiting_threads = lists
             .threads
             .iter()
             .filter(|t| t.pending && pal_ids.contains(&t.id))
             .map(|t| t.id.clone())
+            .chain(kept_waiting)
             .collect();
         self.pals_ui.refresh_marks();
         self.pals_ui.fold_desk_live(&lists.threads);
@@ -4796,6 +4828,26 @@ impl State {
             .filter(|t| visible(t) && t.project_id == daemon::FREE_CHAT_PROJECT_ID)
             .map(row)
             .collect();
+        // Incomplete `threads.list` (v1 9f61367
+        // `complete: false`): unnamed prior rows keep
+        // their place, draft and unread instead of being
+        // pruned; a complete list still replaces wholesale
+        // so deletions propagate.
+        if !lists.complete {
+            for (project_id, th) in prior_rows {
+                if lists.threads.iter().any(|t| t.id == th.id) {
+                    continue;
+                }
+                match project_id {
+                    Some(pid) => {
+                        if let Some(p) = self.projects.iter_mut().find(|p| p.id == pid) {
+                            p.threads.push(th);
+                        }
+                    }
+                    None => self.recents.push(th),
+                }
+            }
+        }
         // Task rows may have landed before the lists named
         // their projects; rename from the fresh lists.
         for i in 0..self.rest.tasks.len() {
@@ -17464,6 +17516,7 @@ mod tests {
             ],
             archived_projects: vec!["p1".to_owned()],
             head_seq: 41,
+            complete: true,
         })));
         assert_eq!(s.projects.len(), 1);
         assert!(s.projects[0].archived);
@@ -17532,6 +17585,7 @@ mod tests {
             threads: Vec::new(),
             archived_projects: Vec::new(),
             head_seq: 42,
+            complete: true,
         })));
         assert_eq!(s.projects.len(), 2);
         assert!(s.projects[0].collapsed, "fold survives refresh");
@@ -17539,6 +17593,61 @@ mod tests {
         s.apply(daemon::Event::DaemonSeq { seq: 42 });
         assert_eq!(s.last_seq, 42);
         assert_eq!(s.events_seen, 1);
+    }
+
+    #[test]
+    fn incomplete_thread_list_never_prunes_unnamed_rows() {
+        // v1 9f61367 `complete: false`: absence proves
+        // nothing, so the unnamed row, its draft and its
+        // unread flag survive; a complete list prunes.
+        let mut s = State::default();
+        let lists = |complete: bool, threads: Vec<daemon::ThreadRow>| {
+            daemon::Event::Lists(Box::new(daemon::Lists {
+                projects: vec![daemon::ProjectRow {
+                    id: "p1".to_owned(),
+                    name: "Live".to_owned(),
+                    path: "/repos/live".to_owned(),
+                    checkout_machines: Some(Vec::new()),
+                    space_id: None,
+                    group: false,
+                }],
+                threads,
+                archived_projects: Vec::new(),
+                head_seq: 1,
+                complete,
+            }))
+        };
+        let row = |id: &str| daemon::ThreadRow {
+            id: id.to_owned(),
+            project_id: "p1".to_owned(),
+            title: id.to_owned(),
+            pinned: false,
+            failed: false,
+            pending: false,
+            running: false,
+            settled: false,
+            snoozed: false,
+            archived: false,
+            child: false,
+            parent_thread_id: None,
+            delegation: false,
+            subagent: false,
+            machine_id: None,
+            worktree_branch: None,
+            updated_at: String::new(),
+            provider_kind: String::new(),
+            interaction_mode: String::new(),
+        };
+        s.apply(lists(true, vec![row("t1"), row("t2")]));
+        s.projects[0].threads[1].draft = "keep me".to_owned();
+        s.projects[0].threads[1].unread = true;
+        s.apply(lists(false, vec![row("t1")]));
+        assert_eq!(s.projects[0].threads.len(), 2, "unnamed row kept");
+        assert_eq!(s.projects[0].threads[1].id, "t2");
+        assert_eq!(s.projects[0].threads[1].draft, "keep me");
+        assert!(s.projects[0].threads[1].unread);
+        s.apply(lists(true, vec![row("t1")]));
+        assert_eq!(s.projects[0].threads.len(), 1, "complete list prunes");
     }
 
     #[test]
@@ -17575,6 +17684,7 @@ mod tests {
             threads: vec![row("seed-thread", true), row("t-ordinary", false)],
             archived_projects: Vec::new(),
             head_seq: 7,
+            complete: true,
         })));
         // Pal thread filtered out, open Pal not yanked,
         // running state feeds the composer + mark.
