@@ -13220,10 +13220,6 @@ fn dock_context(s: &State) -> (String, String, String, String) {
     (String::new(), String::new(), "Global".into(), String::new())
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "spinner angle in [0, TAU); f32 paint precision is enough"
-)]
 /// Persist staged chips when they changed since
 /// the last write (stage/remove/comment/send/
 /// stash all land here, v1 draft `keep`): live
@@ -13243,6 +13239,10 @@ fn persist_quotes(s: &mut State) {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "spinner angle in [0, TAU); f32 paint precision is enough"
+)]
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     persist_quotes(s);
     // OS-notification clicks (src/notify.rs): a followed
