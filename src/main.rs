@@ -15057,6 +15057,16 @@ fn main() {
                 s.pals_ui = pals_ui::PalsUi::seeded_group_chat();
                 s.pals_ui.open_group_settings("group-release");
             }),
+            ("pals-group-plan", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_group_plan();
+            }),
+            ("pals-group-plan-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_group_plan();
+            }),
             ("pals-group-empty", |s: &mut State| {
                 s.mode = Mode::Light;
                 s.conn = daemon::Conn::Connected;
