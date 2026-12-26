@@ -6118,9 +6118,15 @@ mod tests {
                         })
                     }
                     "threads.update" => {
-                        assert_eq!(
-                            req["params"],
-                            json!({"thread_id": "t1", "permission_mode": "full-access"})
+                        // Permission switch, then interaction
+                        // switch (#111): both exact shapes.
+                        assert!(
+                            req["params"]
+                                == json!({"thread_id": "t1", "permission_mode": "full-access"})
+                                || req["params"]
+                                    == json!({"thread_id": "t1", "interaction_mode": "plan"}),
+                            "unexpected threads.update params: {}",
+                            req["params"]
                         );
                         json!({"id": "t1", "title": "Hi",
                                "permission_mode": "full-access"})
