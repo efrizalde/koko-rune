@@ -295,6 +295,16 @@ impl Tokens {
         self.ink.alpha(a)
     }
 
+    /// v1 `muted(t, f)` (`composer/Menu.tsx`): the muted
+    /// ink at f of its own alpha — ink 0.598 light /
+    /// 0.58 dark, scaled by f. Not `dim(f)`: copying the
+    /// fraction as the alpha paints ~1.7x too strong
+    /// (6b5042c terminal ref Pals header core 155/105
+    /// vs dim(0.58)'s 105/159).
+    pub(crate) fn muted(self, f: f32) -> Color {
+        self.dim((if self.dark { 0.58 } else { 0.598 }) * f)
+    }
+
     /// v1 `borderLight` hairline (dock left edge, section
     /// dividers): ink at ~6% light / ~4% dark over the
     /// content surface, measured off the 62b5248 refs
@@ -5493,7 +5503,9 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             .gap(4.0)
             .mt(-2.0)
             .ml(2.0)
-            .child(label("Pending", 12.0, 500.0, amber))
+            // v1 badge Label size 10 (rows.tsx); 12
+            // painted 44px wide vs ref 36 (6b5042c).
+            .child(label("Pending", 10.0, 500.0, amber))
             .child(icon(&HOURGLASS, 13.0).color(amber)),
         Status::Running => {
             icon(&PLUS_CIRCLE, 15.0).color(hue(if t.dark { 0x006A_A7F4 } else { 0x0027_6ED2 }))
@@ -15137,6 +15149,17 @@ mod tests {
         assert_eq!(dark.pack(0x00FE_C844), dark.dim(0.72));
         assert_eq!(light.pack(0x00D7_E3E8), hue(0x00D7_E3E8));
         assert_eq!(dark.pack(0x00D7_E3E8), hue(0x0049_4E3E));
+    }
+
+    #[test]
+    fn muted_scales_the_muted_ink_not_the_fraction() {
+        // v1 muted(t, f) = ink (0.598 light / 0.58
+        // dark) * f; dim(f) paints far too strong.
+        let light = Tokens::of(Mode::Light);
+        let dark = Tokens::of(Mode::Dark);
+        assert_eq!(light.muted(0.58), light.dim(0.598 * 0.58));
+        assert_eq!(dark.muted(0.48), dark.dim(0.58 * 0.48));
+        assert_eq!(light.muted(1.0), light.dim(0.598));
     }
 
     #[test]

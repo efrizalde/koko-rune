@@ -3110,7 +3110,11 @@ fn icon_btn(key: &str, glyph: &'static Icon, name: &str, t: Tokens) -> El {
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(glyph, 15.0).color(t.dim(0.72)))
+        // v1 kit IconButton rest glyph is
+        // iconSecondary, core 106/153 on the
+        // 6b5042c refs = muted(1), not dim(0.72)
+        // (core 73/189).
+        .child(icon(glyph, 15.0).color(t.muted(1.0)))
 }
 
 /// Card slot in section coordinates (grid inset
@@ -3615,7 +3619,7 @@ fn pals_empty_line(pals: &[Pal], computer: &str, t: Tokens) -> Option<El> {
                     &crate::pals_transfer::empty_state_line(state, computer, built_in),
                     14.0,
                     400.0,
-                    t.dim(0.48),
+                    t.muted(0.48),
                 )
                 .truncate(),
             ),
@@ -4493,7 +4497,7 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
         .gap(ICON_GAP)
         .pl(ROW_INDENT + INSET)
         .pr(6.0 + INSET)
-        .child(label("Pals", 14.0, 400.0, t.dim(0.58)));
+        .child(label("Pals", 14.0, 400.0, t.muted(0.58)));
     if crate::pals_transfer::show_computer_filter(&choices) {
         header = header.child(computer_filter(ui, &choices, t));
     }
@@ -4572,7 +4576,7 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
                     .on_press(|s: &mut State| {
                         s.pals_ui.expanded = !s.pals_ui.expanded;
                     })
-                    .child(label(&text, 12.0, 400.0, t.dim(0.58))),
+                    .child(label(&text, 12.0, 400.0, t.muted(0.58))),
             ),
         );
     }
@@ -4591,7 +4595,7 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
                     .h(28.0)
                     .items_center()
                     .pl(ROW_INDENT + INSET + 20.0)
-                    .child(label("No Pals yet", 14.0, 400.0, t.dim(0.48))),
+                    .child(label("No Pals yet", 14.0, 400.0, t.muted(0.48))),
             );
         }
     } else if remote.is_none() && ui.groups_supported == Some(true) {
@@ -4609,7 +4613,7 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
                 .gap(ICON_GAP)
                 .pl(ROW_INDENT + INSET)
                 .pr(6.0 + INSET)
-                .child(label("Groups", 12.0, 400.0, t.dim(0.5)).grow(1.0))
+                .child(label("Groups", 12.0, 400.0, t.muted(0.5)).grow(1.0))
                 .child(icon_btn("pal-groups-new", &PLUS, "New group", t).on_press(
                     |s: &mut State| {
                         s.pals_ui.intent = Some(Intent::NewGroup);
@@ -4629,7 +4633,7 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
                         "Chat with several Pals at once",
                         12.0,
                         400.0,
-                        t.dim(0.48),
+                        t.muted(0.48),
                     )),
             );
         }
