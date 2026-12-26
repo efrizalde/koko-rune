@@ -2526,6 +2526,15 @@ pub struct Settings {
     pub fetch_base_branch: bool,
     pub automatic_worktree_cleanup: bool,
     pub generate_titles: bool,
+    /// Daemon `older_after` (v1 Auto-settle inactive
+    /// threads); `None` = field absent from the settings
+    /// document, so the row stays hidden exactly as v1
+    /// (`s.older_after !== undefined`). Present-but-null
+    /// reads as the daemon default `seven_days`.
+    pub older_after: Option<String>,
+    /// Daemon `archive_settled_after` (v1 Archive settled
+    /// threads); same presence rule, default `never`.
+    pub archive_settled_after: Option<String>,
     pub tell_agents_about_koko: bool,
     pub ask_before_close: bool,
     pub wrap_lines: bool,
@@ -2804,6 +2813,8 @@ impl Default for Settings {
             fetch_base_branch: true,
             automatic_worktree_cleanup: false,
             generate_titles: true,
+            older_after: None,
+            archive_settled_after: None,
             tell_agents_about_koko: true,
             ask_before_close: true,
             wrap_lines: true,
@@ -3074,6 +3085,26 @@ impl Settings {
         if let Some(v) = get_bool("generate_titles") {
             self.generate_titles = v;
         }
+        // Settle rows (v1 primary.tsx): painted only when
+        // the daemon document carries the field; a null
+        // value reads as the daemon default (older.ts
+        // `olderAfter` / `archiveSettledAfter`).
+        self.older_after = doc.get("older_after").map(|v| {
+            v.as_str()
+                .filter(|s| OLDER_AFTER_CHOICES.iter().any(|(value, _)| value == s))
+                .unwrap_or("seven_days")
+                .to_owned()
+        });
+        self.archive_settled_after = doc.get("archive_settled_after").map(|v| {
+            v.as_str()
+                .filter(|s| {
+                    ARCHIVE_SETTLED_AFTER_CHOICES
+                        .iter()
+                        .any(|(value, _)| value == s)
+                })
+                .unwrap_or("never")
+                .to_owned()
+        });
         if let Some(v) = get_bool("tell_agents_about_koko") {
             self.tell_agents_about_koko = v;
         }
@@ -5080,6 +5111,26 @@ fn save_device_pref(
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+/// v1 `OLDER_AFTER_CHOICES` (koko-client older.ts), menu
+/// order: wire value + label.
+const OLDER_AFTER_CHOICES: [(&str, &str); 7] = [
+    ("never", "Never"),
+    ("thirty_minutes", "30 minutes"),
+    ("two_hours", "2 hours"),
+    ("one_day", "1 day"),
+    ("three_days", "3 days"),
+    ("seven_days", "7 days"),
+    ("thirty_days", "30 days"),
+];
+
+/// v1 `ARCHIVE_SETTLED_AFTER_CHOICES` (older.ts).
+const ARCHIVE_SETTLED_AFTER_CHOICES: [(&str, &str); 4] = [
+    ("never", "Never"),
+    ("seven_days", "After 7 days settled"),
+    ("thirty_days", "After 30 days settled"),
+    ("ninety_days", "After 90 days settled"),
+];
+
 /// Writes one recorded patch into the settings document at
 /// its v1 field. Keys with no daemon field (appearance,
 /// icon pack, device-local switches, local rows) stay out
@@ -5109,6 +5160,19 @@ fn apply_patch_to_doc(doc: &mut serde_json::Value, key: &str, value: &str) {
             obj.insert("auto_update_daemon".to_owned(), boolean(value));
         }
         "update_track" if matches!(value, "stable" | "dev") => {
+            obj.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+        }
+        // Settle selects (v1 updateSettings({older_after})
+        // / {archive_settled_after}): top-level wire value,
+        // only a known choice writes.
+        "older_after" if OLDER_AFTER_CHOICES.iter().any(|(v, _)| *v == value) => {
+            obj.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+        }
+        "archive_settled_after"
+            if ARCHIVE_SETTLED_AFTER_CHOICES
+                .iter()
+                .any(|(v, _)| *v == value) =>
+        {
             obj.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
         }
         "ask_deadlines" => {
@@ -5943,6 +6007,52 @@ fn nav(s: &State, t: Tokens) -> El {
         )
 }
 
+/// One settle select row (v1 primary.tsx Threads): the
+/// press cycles the choices like every select here (the
+/// popover menu is owed repo-wide) and patches the daemon
+/// document at the wire field, so the write rides
+/// `settings.update` through the settings outbox.
+fn settle_row(
+    title: &str,
+    desc: &str,
+    key: &'static str,
+    choices: &'static [(&'static str, &'static str)],
+    current: &str,
+    t: Tokens,
+) -> El {
+    let idx = choices
+        .iter()
+        .position(|(value, _)| *value == current)
+        .unwrap_or(0);
+    setting_row(
+        title,
+        desc,
+        select(
+            match key {
+                "older_after" => "settings-older-after",
+                _ => "settings-archive-settled-after",
+            },
+            choices[idx].1,
+            t,
+            move |s: &mut State| {
+                let slot = match key {
+                    "older_after" => &mut s.settings.older_after,
+                    _ => &mut s.settings.archive_settled_after,
+                };
+                let cur = slot
+                    .as_deref()
+                    .and_then(|v| choices.iter().position(|(value, _)| *value == v))
+                    .unwrap_or(0);
+                let next = choices[(cur + 1) % choices.len()].0;
+                *slot = Some(next.to_owned());
+                s.settings.patch(key, next);
+            },
+        )
+        .w(190.0),
+        t,
+    )
+}
+
 fn general_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     vec![
@@ -6023,29 +6133,57 @@ fn general_pane(s: &State, t: Tokens) -> Vec<El> {
         ),
         section_general(
             "Threads",
-            vec![
-                switch_row(
+            {
+                // v1 order: titles, (title agent / helper /
+                // stop-silent owed), auto-settle, archive
+                // settled, tell agents, ask before closing.
+                // Settle rows paint only when the daemon
+                // document carries the field (v1
+                // `!== undefined`), so seeded scenes and
+                // older daemons paint as before.
+                let mut rows = vec![switch_row(
                     "Generate thread titles",
                     "Names the thread from its first message using the agent.",
                     "generate_titles",
                     st,
                     t,
-                ),
-                switch_row(
+                )];
+                if let Some(current) = &st.older_after {
+                    rows.push(settle_row(
+                        "Auto-settle inactive threads",
+                        "Threads without a new turn settle into the Settled group. Pinned, working, waiting and unread threads stay active.",
+                        "older_after",
+                        &OLDER_AFTER_CHOICES,
+                        current,
+                        t,
+                    ));
+                }
+                if let Some(current) = &st.archive_settled_after {
+                    rows.push(settle_row(
+                        "Archive settled threads",
+                        "Settled threads archive after this long. Snoozed, failed and schedule threads stay settled. Archived threads can be brought back.",
+                        "archive_settled_after",
+                        &ARCHIVE_SETTLED_AFTER_CHOICES,
+                        current,
+                        t,
+                    ));
+                }
+                rows.push(switch_row(
                     "Tell agents about Koko",
                     "Adds a short guide to new agent sessions: how to show images, link notes and tasks, and reach other threads.",
                     "tell_agents_about_koko",
                     st,
                     t,
-                ),
-                switch_row(
+                ));
+                rows.push(switch_row(
                     "Ask before closing while threads work",
                     "Agents keep going after the window closes. The prompt lists them and offers to stop them.",
                     "ask_before_close",
                     st,
                     t,
-                ),
-            ],
+                ));
+                rows
+            },
             t,
         ),
         section_general(
@@ -16742,6 +16880,42 @@ mod tests {
                 decision: "deny".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn settle_rows_follow_daemon_field_presence_and_write() {
+        let mut st = Settings::default();
+        // Absent fields: rows hidden (None), as v1.
+        st.apply_doc(serde_json::json!({ "generate_titles": true }));
+        assert_eq!(st.older_after, None);
+        assert_eq!(st.archive_settled_after, None);
+        // Present values land; null reads as daemon default.
+        st.apply_doc(serde_json::json!({
+            "older_after": "one_day",
+            "archive_settled_after": null,
+            "unknown_future_key": {"keep": true},
+        }));
+        assert_eq!(st.older_after.as_deref(), Some("one_day"));
+        assert_eq!(st.archive_settled_after.as_deref(), Some("never"));
+        // A pick writes the wire value into the held doc
+        // and queues the settings.update outbox arm;
+        // sibling unknown keys survive the write.
+        st.older_after = Some("three_days".to_owned());
+        st.patch("older_after", "three_days");
+        st.archive_settled_after = Some("thirty_days".to_owned());
+        st.patch("archive_settled_after", "thirty_days");
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(doc["older_after"], serde_json::json!("three_days"));
+        assert_eq!(
+            doc["archive_settled_after"],
+            serde_json::json!("thirty_days")
+        );
+        assert_eq!(doc["unknown_future_key"], serde_json::json!({"keep": true}));
+        assert_eq!(st.outbox, vec![Out::SettingsDoc, Out::SettingsDoc]);
+        // Unknown choice never writes.
+        st.patch("older_after", "eventually");
+        assert_eq!(st.doc.as_ref().unwrap()["older_after"], "three_days");
+        assert_eq!(st.outbox.len(), 2);
     }
 
     #[test]
