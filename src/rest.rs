@@ -13610,6 +13610,10 @@ mod tests {
                 revision: 1,
                 updated_at: updated.to_owned(),
                 deleted,
+                created_by_thread: None,
+                category: None,
+                stale_path: None,
+                undated: false,
             }
         };
         state.dock.set_notes_for_test(vec![

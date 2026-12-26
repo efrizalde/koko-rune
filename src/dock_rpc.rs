@@ -670,6 +670,16 @@ pub struct NoteRow {
     pub updated_at: String,
     /// In Recently deleted: hidden from the pane.
     pub deleted: bool,
+    /// Writing thread; `None` = the user (v1 `noteAuthor`).
+    pub created_by_thread: Option<String>,
+    /// Coordinator category (`preference`/`decision`/
+    /// `convention`/`gotcha`), when categorized.
+    pub category: Option<String>,
+    /// Stale claim's changed path (`stale.path`), when the
+    /// note may be outdated.
+    pub stale_path: Option<String>,
+    /// Predates note categories (v1 Undated section).
+    pub undated: bool,
 }
 
 /// One full note (`notes.get` `note`, or the bare note
@@ -745,8 +755,14 @@ pub enum DockData {
         /// Cursor for the older page, when one exists.
         next_before_seq: Option<i64>,
     },
-    /// All notes (pane filters by scope).
-    Notes(Vec<NoteRow>),
+    /// All notes (pane filters by scope) + when categories
+    /// began (`history_since`, for Undated snippets).
+    Notes {
+        /// Every note row.
+        rows: Vec<NoteRow>,
+        /// `notes.list` `history_since`, when sent.
+        history_since: Option<String>,
+    },
     /// One full note (`notes.get`/`create`/`update` answer).
     Note(NoteDetail),
     /// Environment write / publish notice line (v1 toast copy).
@@ -1644,9 +1660,9 @@ pub fn parse_artifacts(result: &Value) -> (Vec<ArtifactRow>, Option<i64>) {
     (items, next)
 }
 
-/// Parses `notes.list`.
-pub fn parse_notes(result: &Value) -> Vec<NoteRow> {
-    result
+/// Parses `notes.list`: rows + `history_since`.
+pub fn parse_notes(result: &Value) -> (Vec<NoteRow>, Option<String>) {
+    let rows = result
         .get("notes")
         .and_then(Value::as_array)
         .map(|rows| {
@@ -1669,11 +1685,16 @@ pub fn parse_notes(result: &Value) -> Vec<NoteRow> {
                         revision: u64_field(row, "revision"),
                         updated_at: str_field(row, "updated_at").to_owned(),
                         deleted: row.get("deleted_at").is_some_and(|v| !v.is_null()),
+                        created_by_thread: opt_str(row, "created_by_thread"),
+                        category: opt_str(row, "category"),
+                        stale_path: row.get("stale").and_then(|stale| opt_str(stale, "path")),
+                        undated: bool_field(row, "undated"),
                     }
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (rows, opt_str(result, "history_since"))
 }
 
 /// Parses a full note: `notes.get` wraps it in `note`
@@ -2161,13 +2182,20 @@ mod tests {
         assert!(claude_artifact_url("https://claude.ai/artifacts/x").is_some());
         assert!(claude_artifact_url("https://claude.ai.evil.test/artifacts/x").is_none());
         assert!(claude_artifact_url("https://claude.ai:8443/artifacts/x").is_none());
-        let notes = parse_notes(&json!({"notes": [
+        let (notes, history_since) = parse_notes(&json!({"notes": [
             {"id": "n1", "scope": "project", "project_id": "alpha",
              "thread_id": null, "title": "Rollout order", "preview": "First",
              "checklist": {"done": 2, "total": 3}, "pinned": true,
-             "revision": 1, "updated_at": "2026-12-09T09:20:00Z"},
-        ]}));
+             "revision": 1, "updated_at": "2026-12-09T09:20:00Z",
+             "created_by_thread": "t9", "category": "gotcha",
+             "stale": {"path": "src/auth/session.ts"}, "undated": true},
+        ], "history_since": "2026-10-25"}));
         assert_eq!(notes[0].checklist, (2, 3));
+        assert_eq!(notes[0].created_by_thread.as_deref(), Some("t9"));
+        assert_eq!(notes[0].category.as_deref(), Some("gotcha"));
+        assert_eq!(notes[0].stale_path.as_deref(), Some("src/auth/session.ts"));
+        assert!(notes[0].undated);
+        assert_eq!(history_since.as_deref(), Some("2026-10-25"));
         // Two weeks after 2026-12-09T09:20Z reads "2w" (seeded refs).
         let then = iso_days("2026-12-09").unwrap() * 86_400 + 9 * 3600 + 20 * 60;
         assert_eq!(

@@ -3409,9 +3409,13 @@ impl Client<'_> {
                         }
                     })
             }
-            DockFetch::Notes => self
-                .call_rpc("notes.list", json!({}))?
-                .map(|result| DockData::Notes(parse_notes(&result))),
+            DockFetch::Notes => self.call_rpc("notes.list", json!({}))?.map(|result| {
+                let (rows, history_since) = parse_notes(&result);
+                DockData::Notes {
+                    rows,
+                    history_since,
+                }
+            }),
             DockFetch::NoteSave { thread_id, body } => self
                 .call_rpc(
                     "notes.update",
@@ -5233,7 +5237,7 @@ mod tests {
         .unwrap();
         assert!(matches!(artifacts, DockData::Artifacts { .. }));
         let notes = dock(&handle, DockFetch::Notes).unwrap();
-        assert!(matches!(notes, DockData::Notes(_)));
+        assert!(matches!(notes, DockData::Notes { .. }));
         let saved = dock(
             &handle,
             DockFetch::NoteSave {
