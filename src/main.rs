@@ -2020,6 +2020,31 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect, tx: Option<&mut Tx>) {
                 }
             }
         }
+        pals_ui::Effect::AttachGroupFiles => {
+            // v1 `attach`: pick files (prompt
+            // "Attach"), then upload each in order.
+            match tx {
+                Some(tx) => {
+                    let options = rune::FileDialogOptions {
+                        title: "Attach".into(),
+                        ..Default::default()
+                    };
+                    tx.open_files(options, |s: &mut State, result, _| match result {
+                        Ok(Some(files)) => begin_group_attach(s, files),
+                        Ok(None) => {}
+                        Err(err) => {
+                            s.pals_ui.group_error = Some(format!("File picker failed: {err}"));
+                        }
+                    });
+                }
+                None => {
+                    s.pals_ui.group_error = Some(
+                        "The file picker is not available here \u{2014} no file was attached."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
         pals_ui::Effect::OpenRemoteThread {
             machine_id,
             pal_id,
@@ -2557,6 +2582,127 @@ fn attach_bytes(s: &mut State, name: String, bytes: Vec<u8>) {
         },
         borrowed: false,
     });
+}
+
+/// One group-composer attach batch (v1
+/// `uploadGroupFiles`): the picks still to upload,
+/// the ones already up, and the upload key the
+/// settle event will name.
+#[derive(Debug)]
+struct GroupAttachBatch {
+    paths: Vec<std::path::PathBuf>,
+    next: usize,
+    uploaded: Vec<pals_rpc::PalGroupAttachment>,
+    awaiting: Option<u64>,
+}
+
+/// Start a group attach batch (v1 `attach`): the
+/// composer line clears and says Attaching\u{2026}
+/// until the batch settles whole or refused.
+fn begin_group_attach(s: &mut State, paths: Vec<std::path::PathBuf>) {
+    if paths.is_empty() || s.group_attach.is_some() {
+        return;
+    }
+    s.pals_ui.begin_group_attach();
+    s.group_attach = Some(GroupAttachBatch {
+        paths,
+        next: 0,
+        uploaded: Vec::new(),
+        awaiting: None,
+    });
+    advance_group_attach(s);
+}
+
+/// Upload the batch's next pick, or settle it whole
+/// when none is left. A read failure, the v1 size
+/// cap, no daemon, or a stopped client refuses the
+/// batch (v1 throws out of `uploadGroupFiles`, so
+/// none of the batch lands as chips).
+fn advance_group_attach(s: &mut State) {
+    let Some(batch) = &mut s.group_attach else {
+        return;
+    };
+    let Some(path) = batch.paths.get(batch.next).cloned() else {
+        if let Some(batch) = s.group_attach.take() {
+            s.pals_ui.settle_group_attach(Ok(batch.uploaded));
+        }
+        return;
+    };
+    batch.next += 1;
+    let name = path
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    let refuse = |s: &mut State, reason: String| {
+        s.group_attach = None;
+        s.pals_ui.settle_group_attach(Err(reason));
+    };
+    let bytes = match std::fs::metadata(&path) {
+        Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
+            refuse(s, "File is larger than 25 MB.".to_owned());
+            return;
+        }
+        _ => match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                refuse(s, format!("Could not read file: {err}"));
+                return;
+            }
+        },
+    };
+    let Some(client) = &s.client else {
+        refuse(s, "Not connected to kokod.".to_owned());
+        return;
+    };
+    let key = s.next_attach_key;
+    s.next_attach_key += 1;
+    let media_type = media_type_for(&name).to_owned();
+    let req = daemon::UploadRequest {
+        key,
+        name,
+        media_type,
+        bytes,
+    };
+    if client
+        .commands
+        .send(daemon::Command::Upload(Box::new(req)))
+        .is_err()
+    {
+        refuse(s, "Daemon client stopped.".to_owned());
+        return;
+    }
+    if let Some(batch) = &mut s.group_attach {
+        batch.awaiting = Some(key);
+    }
+}
+
+/// An upload settled: the group batch's key advances
+/// it (asset joins, next pick uploads, a refusal
+/// drops the batch); any other key is a composer
+/// chip's. Returns whether the batch took it.
+fn settle_group_upload(s: &mut State, key: u64, result: &Result<daemon::AssetRow, String>) -> bool {
+    let Some(batch) = &mut s.group_attach else {
+        return false;
+    };
+    if batch.awaiting != Some(key) {
+        return false;
+    }
+    batch.awaiting = None;
+    match result {
+        Ok(asset) => {
+            batch.uploaded.push(pals_rpc::PalGroupAttachment {
+                asset_id: asset.id.clone(),
+                name: asset.name.clone(),
+                media_type: asset.media_type.clone(),
+                size: asset.size,
+            });
+            advance_group_attach(s);
+        }
+        Err(reason) => {
+            s.group_attach = None;
+            s.pals_ui.settle_group_attach(Err(reason.clone()));
+        }
+    }
+    true
 }
 
 /// Text pastes at or above this size become attachments
@@ -3626,6 +3772,11 @@ struct State {
     draft: TextEdit,
     attachments: Vec<Attachment>,
     next_attach_key: u64,
+    /// Group composer attach batch in flight (v1
+    /// `uploadGroupFiles`): picks upload one at a
+    /// time in order; the batch lands as chips only
+    /// when every upload did.
+    group_attach: Option<GroupAttachBatch>,
     /// Staged terminal citation chips (v1 #104),
     /// each held by its thread's draft; only the
     /// open thread's paint and send.
@@ -3826,6 +3977,7 @@ impl Default for State {
             draft: TextEdit::default(),
             attachments: Vec::new(),
             next_attach_key: 1,
+            group_attach: None,
             quotes: Vec::new(),
             next_quote_key: 1,
             quotes_saved: "[]".to_owned(),
@@ -4753,7 +4905,9 @@ impl State {
                 }
             }
             daemon::Event::UploadSettled { key, result } => {
-                if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
+                if settle_group_upload(self, key, &result) {
+                    // The group batch took it.
+                } else if let Some(att) = self.attachments.iter_mut().find(|a| a.key == key) {
                     att.state = match result {
                         Ok(asset) => AttachState::Ready {
                             asset_id: asset.id,
@@ -17289,6 +17443,93 @@ mod tests {
         assert_eq!(s.attachments[0].key, 10);
         assert_eq!(s.open_thread, "t-new");
         assert_eq!(s.pending_open.as_deref(), Some("t-new"));
+    }
+
+    #[test]
+    fn group_attach_uploads_in_order_and_settles_whole() {
+        let mut s = State::default();
+        let dir =
+            std::env::temp_dir().join(format!("koko-r45-group-attach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = dir.join("one.md");
+        let two = dir.join("two.txt");
+        std::fs::write(&one, b"# one").unwrap();
+        std::fs::write(&two, b"two").unwrap();
+        // No daemon: the batch refuses named, no chips.
+        begin_group_attach(&mut s, vec![one.clone()]);
+        assert!(!s.pals_ui.group_uploading);
+        assert!(s.group_attach.is_none());
+        assert_eq!(
+            s.pals_ui.group_error.as_deref(),
+            Some("Not connected to kokod.")
+        );
+        // With a client: one upload at a time, in pick
+        // order; chips land only when the batch does.
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        begin_group_attach(&mut s, vec![one, two]);
+        assert!(s.pals_ui.group_uploading);
+        assert_eq!(s.pals_ui.group_error, None);
+        let daemon::Command::Upload(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected upload command");
+        };
+        assert_eq!(req.name, "one.md");
+        assert_eq!(req.media_type, "text/markdown");
+        assert!(commands_rx.try_recv().is_err(), "second waits");
+        s.apply(daemon::Event::UploadSettled {
+            key: req.key,
+            result: Ok(daemon::AssetRow {
+                id: "asset-one".to_owned(),
+                name: "one.md".to_owned(),
+                media_type: "text/markdown".to_owned(),
+                size: 5,
+            }),
+        });
+        assert!(s.pals_ui.group_attachments.is_empty(), "batch not whole");
+        let daemon::Command::Upload(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected second upload");
+        };
+        assert_eq!(req.name, "two.txt");
+        s.apply(daemon::Event::UploadSettled {
+            key: req.key,
+            result: Ok(daemon::AssetRow {
+                id: "asset-two".to_owned(),
+                name: "two.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                size: 3,
+            }),
+        });
+        assert!(!s.pals_ui.group_uploading);
+        assert!(s.group_attach.is_none());
+        assert_eq!(
+            s.pals_ui
+                .group_attachments
+                .iter()
+                .map(|a| a.asset_id.as_str())
+                .collect::<Vec<_>>(),
+            ["asset-one", "asset-two"]
+        );
+        // A refused upload drops its batch, held chips stay.
+        let three = dir.join("three.txt");
+        std::fs::write(&three, b"three").unwrap();
+        begin_group_attach(&mut s, vec![three]);
+        let daemon::Command::Upload(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected third upload");
+        };
+        s.apply(daemon::Event::UploadSettled {
+            key: req.key,
+            result: Err("Upload failed (413)".to_owned()),
+        });
+        assert_eq!(s.pals_ui.group_attachments.len(), 2);
+        assert_eq!(
+            s.pals_ui.group_error.as_deref(),
+            Some("Upload failed (413)")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

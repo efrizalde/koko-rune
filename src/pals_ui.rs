@@ -86,9 +86,9 @@ use crate::pals_create::CreateForm;
 use crate::pals_rpc::{
     CreateGroup, PAL_GROUP_KEEP_TALKING_MAX_ROUNDS, PAL_GROUP_MAX_MEMBERS, PAL_GROUP_MIN_MEMBERS,
     PAL_GROUP_NAME_MAX_CHARS, PAL_GROUP_PROMPT_MAX_CHARS, PalAction, PalAttentionReason, PalAvatar,
-    PalGroup, PalGroupAuthor, PalGroupMember, PalGroupMemberStatus, PalGroupMessage,
-    PalGroupMessageKind, PalGroupPlan, PalGroupReplyMode, PalGroupSpeakingMode, PalGroupsChanged,
-    PalLifecycleAction, PalModel, PalOutcome, PalPreset, PalStatus, UpdateGroup,
+    PalGroup, PalGroupAttachment, PalGroupAuthor, PalGroupMember, PalGroupMemberStatus,
+    PalGroupMessage, PalGroupMessageKind, PalGroupPlan, PalGroupReplyMode, PalGroupSpeakingMode,
+    PalGroupsChanged, PalLifecycleAction, PalModel, PalOutcome, PalPreset, PalStatus, UpdateGroup,
 };
 use crate::pals_transfer::{
     ComputerChoice, ComputerPals, Dialog as TransferDialog, InspectBusy, MachineFacts, PendingSave,
@@ -682,6 +682,9 @@ pub enum Intent {
     /// Group row menu Delete\u{2026}: ask the v1
     /// confirm dialog (`askDeleteGroup`).
     DeleteGroup(String),
+    /// Group composer paperclip (v1 `attach`): pick
+    /// files, upload each, hold them as chips.
+    AttachGroupFiles,
 }
 
 /// Open card menu (v1 `PalMenu`): the Pal plus the
@@ -853,6 +856,12 @@ pub struct PalsUi {
     pub group_draft: TextEdit,
     /// Mentions picked in the composer (id, name).
     pub group_picked: Vec<(String, String)>,
+    /// Files uploaded for the next group message
+    /// (v1 `GroupComposer` attachments), chip order.
+    pub group_attachments: Vec<PalGroupAttachment>,
+    /// A picked batch is uploading (v1 `uploading`):
+    /// attach + send wait, the line says Attaching\u{2026}
+    pub group_uploading: bool,
     /// `pals.groups.send` in flight.
     pub group_send_busy: bool,
     /// Composer error line (send refusal).
@@ -996,6 +1005,11 @@ pub enum Effect {
         /// Computer the package installs on.
         machine_id: Option<String>,
     },
+    /// Group composer paperclip: show the file
+    /// picker, then upload the picks in order (v1
+    /// `attach` + `uploadGroupFiles`). Only poll can
+    /// show it (it owns the `Tx`).
+    AttachGroupFiles,
     /// A Pal opened on another computer: its
     /// conversation lives there (multi-machine chat
     /// lane); the owner selects that computer and
@@ -2107,6 +2121,19 @@ impl PalsUi {
                 self.ask_delete_group(&group_id);
                 None
             }
+            Intent::AttachGroupFiles => {
+                // v1 opens the picker regardless; only
+                // the upload needs the daemon, and its
+                // refusal lands on the composer line.
+                // The button is disabled while uploading
+                // or sending (v1), so a press then is a
+                // no-op here too.
+                if self.group_uploading || self.group_send_busy {
+                    None
+                } else {
+                    Some(Effect::AttachGroupFiles)
+                }
+            }
             Intent::ExportPal(pal_id) => {
                 // One export dialog: the transfer lane's
                 // (save panel after the answer, v1
@@ -2749,6 +2776,7 @@ impl PalsUi {
                         }
                         self.group_draft = TextEdit::default();
                         self.group_picked.clear();
+                        self.group_attachments.clear();
                         self.group_error = None;
                         self.group_client_seq += 1;
                         None
@@ -7721,6 +7749,71 @@ mod tests {
         ui.close_group();
         assert_eq!(ui.open_group, None);
         assert_eq!(ui.timeline.len(), 6);
+    }
+
+    #[test]
+    fn group_attach_chips_send_and_settle() {
+        let mut ui = PalsUi::seeded_group_chat();
+        let chip = |id: &str| PalGroupAttachment {
+            asset_id: id.into(),
+            name: format!("{id}.md"),
+            media_type: "text/markdown".into(),
+            size: 820,
+        };
+        // A refused batch adds none of it and names
+        // the line; uploading clears either way.
+        ui.begin_group_attach();
+        assert!(ui.group_uploading);
+        ui.settle_group_attach(Err("Upload failed (413)".into()));
+        assert!(!ui.group_uploading);
+        assert!(ui.group_attachments.is_empty());
+        assert_eq!(ui.group_error.as_deref(), Some("Upload failed (413)"));
+        // A landed batch joins once each; the paperclip
+        // intent is a no-op while uploading.
+        ui.begin_group_attach();
+        ui.intent = Some(Intent::AttachGroupFiles);
+        assert_eq!(ui.take_intent(Link::Online), None);
+        ui.settle_group_attach(Ok(vec![chip("a"), chip("b"), chip("a")]));
+        assert_eq!(ui.group_attachments.len(), 2);
+        ui.intent = Some(Intent::AttachGroupFiles);
+        assert_eq!(ui.take_intent(Link::Online), Some(Effect::AttachGroupFiles));
+        // Remove is by asset; files alone send (empty
+        // text), Split work still needs words.
+        ui.remove_group_attachment("b");
+        ui.send_group(crate::pals_group_chat::SendKind::SplitWork);
+        assert!(ui.outbox.is_empty());
+        ui.send_group(crate::pals_group_chat::SendKind::Message);
+        assert_eq!(ui.outbox.len(), 1);
+        assert_eq!(
+            ui.outbox[0].params()["attachments"],
+            serde_json::json!([{
+                "asset_id": "a",
+                "name": "a.md",
+                "media_type": "text/markdown",
+                "size": 820
+            }])
+        );
+        assert_eq!(ui.outbox[0].params()["text"], "");
+        // Refusal keeps the chips; success clears them.
+        let action = ui.outbox[0].clone();
+        ui.apply(&action, Err("round is full".into()));
+        assert_eq!(ui.group_attachments.len(), 1);
+        ui.outbox.clear();
+        ui.send_group(crate::pals_group_chat::SendKind::Message);
+        let action = ui.outbox[0].clone();
+        ui.apply(&action, Ok(message(6, "")));
+        assert!(ui.group_attachments.is_empty());
+        // Over twenty blocks send; an upload in flight
+        // blocks it too.
+        ui.group_attachments = (0..21).map(|n| chip(&format!("f{n}"))).collect();
+        ui.group_draft = TextEdit::new("hi");
+        ui.outbox.clear();
+        ui.send_group(crate::pals_group_chat::SendKind::Message);
+        assert!(ui.outbox.is_empty());
+        ui.group_attachments.truncate(1);
+        ui.group_uploading = true;
+        ui.send_group(crate::pals_group_chat::SendKind::Message);
+        assert!(ui.outbox.is_empty());
     }
 
     #[test]

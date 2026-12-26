@@ -13,17 +13,27 @@
 //! (r42: a proposed/pending step's who-select cycles
 //! the active members, kit Select precedent, and a
 //! proposed multi-step plan removes a step, both via
-//! `pals.groups.plan.edit`). Attachments upload and
-//! the group detail pane stay owed (named refusals).
+//! `pals.groups.plan.edit`). Attachments (r45, v1
+//! `7d6028d` `conversations/Attachments.tsx` +
+//! `actions.ts` `uploadGroupFiles` + client
+//! `palGroupConversations.ts`): the paperclip picks
+//! files, each uploads in pick order through the
+//! owner's `POST /assets` seam, and the batch lands
+//! as removable chips only when every upload did
+//! (a refusal keeps the held chips and names the
+//! line); send carries them, text may be empty,
+//! over twenty blocks send + Split work with v1's
+//! line. The group detail pane stays owed.
 //! Group settings/delete
 //! ride the sheet + confirm in `crate::pals_ui`.
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, auto_grow, col, el, icon, row, text_input};
 
 use crate::pals_rpc::{
-    PAL_GROUP_KEEP_TALKING_MAX_ROUNDS, PAL_GROUP_MESSAGE_MAX_CHARS, PalAction, PalGroupAuthor,
-    PalGroupMessage, PalGroupMessageKind, PalGroupNotice, PalGroupPlan, PalGroupPlanAction,
-    PalGroupPlanStatus, PalGroupPlanStepEdit, PalGroupPlanStepStatus, SendGroupMessage,
+    PAL_GROUP_ATTACHMENTS_MAX, PAL_GROUP_KEEP_TALKING_MAX_ROUNDS, PAL_GROUP_MESSAGE_MAX_CHARS,
+    PalAction, PalGroupAttachment, PalGroupAuthor, PalGroupMessage, PalGroupMessageKind,
+    PalGroupNotice, PalGroupPlan, PalGroupPlanAction, PalGroupPlanStatus, PalGroupPlanStepEdit,
+    PalGroupPlanStepStatus, SendGroupMessage,
 };
 use crate::pals_ui::{Group, Intent, PalsUi, avatar, group_avatars_sized};
 use crate::{State, Tokens, font, glyph, label};
@@ -60,6 +70,37 @@ static CLOSE: Icon = glyph(
 
 /// The label that addresses everyone (v1 `EVERYONE_LABEL`).
 const EVERYONE: &str = "everyone";
+
+/// v1 `attachmentProblem`: why the composer's
+/// attachments can't be sent, or none.
+pub fn attachment_problem(count: usize) -> Option<String> {
+    (count > PAL_GROUP_ATTACHMENTS_MAX)
+        .then(|| format!("Attach up to {PAL_GROUP_ATTACHMENTS_MAX} files to one message"))
+}
+
+/// v1 `fileSize`: a file's size, short.
+pub fn file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        // v1 rounds half up (`Math.round`).
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        // v1 `toFixed(1)`, in integer tenths.
+        let tenths = (u128::from(bytes) * 10 + 512 * 1024) / (1024 * 1024);
+        format!("{}.{} MB", tenths / 10, tenths % 10)
+    }
+}
+
+/// v1 `addAttachments`: uploads join the held chips
+/// once each (by asset), in the order picked.
+pub fn add_attachments(held: &mut Vec<PalGroupAttachment>, added: Vec<PalGroupAttachment>) {
+    for attachment in added {
+        if !held.iter().any(|a| a.asset_id == attachment.asset_id) {
+            held.push(attachment);
+        }
+    }
+}
 
 /// v1 `mentionQuery`: the `@query` at the end of the
 /// text (byte start, query), or none. An `@` inside a
@@ -345,11 +386,39 @@ impl PalsUi {
         }
     }
 
+    /// A picked batch starts uploading (v1 `attach`):
+    /// the error line clears, send waits.
+    pub fn begin_group_attach(&mut self) {
+        self.group_uploading = true;
+        self.group_error = None;
+    }
+
+    /// A picked batch settles (v1 `attach`): every
+    /// upload landed, the chips join once each; a
+    /// refusal adds none of the batch, keeps the held
+    /// chips, and names the line.
+    pub fn settle_group_attach(&mut self, result: Result<Vec<PalGroupAttachment>, String>) {
+        self.group_uploading = false;
+        match result {
+            Ok(uploaded) => add_attachments(&mut self.group_attachments, uploaded),
+            Err(reason) => self.group_error = Some(reason),
+        }
+    }
+
+    /// Chip remove (v1 `onRemove`): by asset id.
+    pub fn remove_group_attachment(&mut self, asset_id: &str) {
+        self.group_attachments
+            .retain(|attachment| attachment.asset_id != asset_id);
+    }
+
     /// Composer send (v1 `send`): busy-guarded, over-
     /// limit refused, mentions from the picks still
     /// written (`@everyone` addresses every member).
-    /// The draft clears only when the daemon settles
-    /// ok; a refusal keeps it with the error line.
+    /// Attached files carry an empty text (Split work
+    /// still needs words); over twenty files or an
+    /// upload in flight refuses. The draft clears
+    /// only when the daemon settles ok; a refusal
+    /// keeps it, and the chips, with the error line.
     pub fn send_group(&mut self, kind: SendKind) {
         let split_work = kind == SendKind::SplitWork;
         let Some(group) = self.open_group_record().cloned() else {
@@ -357,13 +426,20 @@ impl PalsUi {
         };
         let body = self.group_draft.text.trim().to_owned();
         let over = body.chars().count() > PAL_GROUP_MESSAGE_MAX_CHARS;
+        let too_many = attachment_problem(self.group_attachments.len()).is_some();
+        let can_send = (!body.is_empty() || !self.group_attachments.is_empty())
+            && !over
+            && !too_many
+            && !self.group_uploading;
         let can_split = !body.is_empty()
             && !over
+            && !too_many
+            && !self.group_uploading
             && group
                 .plan
                 .as_ref()
                 .is_none_or(|plan| plan.status == PalGroupPlanStatus::Proposed);
-        if self.group_send_busy || over || (split_work && !can_split) || body.is_empty() {
+        if self.group_send_busy || (split_work && !can_split) || (!split_work && !can_send) {
             return;
         }
         let everyone = keeps_everyone(&body);
@@ -388,7 +464,7 @@ impl PalsUi {
             mentions,
             mention_all: everyone,
             client_id,
-            attachments: Vec::new(),
+            attachments: self.group_attachments.clone(),
             split_work,
         })));
     }
@@ -948,19 +1024,26 @@ fn message_row(ui: &PalsUi, group: &Group, message: &PalGroupMessage, t: Tokens)
                     .child(label(&message.text, 14.0, 400.0, t.text).wrap()),
             );
         }
-        for attachment in &message.attachments {
-            col_el = col_el.child(
-                row()
-                    .key(format!("group-attachment-{}", attachment.asset_id))
-                    .items_center()
-                    .gap(6.0)
-                    .px(10.0)
-                    .py(6.0)
-                    .radius(10.0)
-                    .border(1.0, t.wash(0.09))
-                    .child(icon(&CLIP, 13.0).color(t.dim(0.65)))
-                    .child(label(&attachment.name, 12.5, 400.0, t.text).truncate()),
-            );
+        if !message.attachments.is_empty() {
+            // v1 `MessageAttachments`: wrapping chips
+            // with the size detail, under the bubble.
+            let mut chips = row()
+                .key(format!("group-message-{}-attachments", message.seq))
+                .flex_wrap()
+                .gap(6.0);
+            for attachment in &message.attachments {
+                chips = chips.child(attachment_chip(
+                    &format!(
+                        "group-message-{}-attachments-{}",
+                        message.seq, attachment.asset_id
+                    ),
+                    &attachment.name,
+                    Some(file_size(attachment.size)),
+                    None,
+                    t,
+                ));
+            }
+            col_el = col_el.child(chips);
         }
         return col_el;
     }
@@ -1224,10 +1307,10 @@ fn plan_card(ui: &PalsUi, group: &Group, message: &PalGroupMessage, t: Tokens) -
 }
 
 /// Floating composer (v1 `GroupComposer`): mention
-/// picker above, attach (upload owed, named), text,
+/// picker above, attached-file chips, attach, text,
 /// Split work while it can split, Stop while talking
 /// with nothing to send, else Send. Error / over-
-/// limit line under.
+/// limit / too-many / Attaching\u{2026} line under.
 fn composer(ui: &PalsUi, group: &Group, column_w: f32, t: Tokens) -> El {
     let text = &ui.group_draft.text;
     let candidates = ui.mention_candidates(group);
@@ -1237,8 +1320,17 @@ fn composer(ui: &PalsUi, group: &Group, column_w: f32, t: Tokens) -> El {
         .as_ref()
         .is_some_and(|(everyone, members)| *everyone || !members.is_empty());
     let over = text.trim().chars().count() > PAL_GROUP_MESSAGE_MAX_CHARS;
-    let can_send = !text.trim().is_empty() && !over && !ui.group_send_busy;
-    let can_split = can_send
+    let too_many = attachment_problem(ui.group_attachments.len());
+    let can_send = (!text.trim().is_empty() || !ui.group_attachments.is_empty())
+        && !over
+        && too_many.is_none()
+        && !ui.group_uploading
+        && !ui.group_send_busy;
+    let can_split = !text.trim().is_empty()
+        && !over
+        && too_many.is_none()
+        && !ui.group_uploading
+        && !ui.group_send_busy
         && group.members.len() > 1
         && group
             .plan
@@ -1285,6 +1377,21 @@ fn composer(ui: &PalsUi, group: &Group, column_w: f32, t: Tokens) -> El {
             ));
         }
         stack = stack.child(picker);
+    }
+    if !ui.group_attachments.is_empty() {
+        // v1 `ComposerAttachments`: wrapping chips,
+        // each removable by asset id.
+        let mut chips = row().key("group-composer-attachments").flex_wrap().gap(6.0);
+        for attachment in &ui.group_attachments {
+            chips = chips.child(attachment_chip(
+                &format!("group-composer-attachment-{}", attachment.asset_id),
+                &attachment.name,
+                Some(file_size(attachment.size)),
+                Some(attachment.asset_id.clone()),
+                t,
+            ));
+        }
+        stack = stack.child(chips);
     }
 
     let editor = auto_grow(
@@ -1335,9 +1442,13 @@ fn composer(ui: &PalsUi, group: &Group, column_w: f32, t: Tokens) -> El {
                 .center()
                 .shrink()
                 .hover(t.wash(0.05))
+                .opacity(if ui.group_uploading || ui.group_send_busy {
+                    0.5
+                } else {
+                    1.0
+                })
                 .on_press(|s: &mut State| {
-                    s.rest.notice =
-                        Some("Attaching files to a group isn't in this build yet.".to_owned());
+                    s.pals_ui.intent = Some(Intent::AttachGroupFiles);
                 })
                 .child(icon(&CLIP, 16.0).color(t.dim(0.7))),
         )
@@ -1408,8 +1519,61 @@ fn composer(ui: &PalsUi, group: &Group, column_w: f32, t: Tokens) -> El {
             400.0,
             t.red,
         )));
+    } else if let Some(problem) = &too_many {
+        stack = stack.child(row().pl(10.0).child(label(problem, 12.0, 400.0, t.red)));
+    } else if ui.group_uploading {
+        stack = stack.child(row().pl(10.0).child(label(
+            "Attaching\u{2026}",
+            12.0,
+            400.0,
+            t.dim(0.7),
+        )));
     }
     stack
+}
+
+/// One file chip (v1 `Attachments.tsx` `Chip`): 26
+/// high, paperclip, name, size detail, and on the
+/// composer's chips a remove button.
+fn attachment_chip(
+    key: &str,
+    name: &str,
+    detail: Option<String>,
+    remove_asset: Option<String>,
+    t: Tokens,
+) -> El {
+    let mut chip = row()
+        .key(key.to_owned())
+        .h(26.0)
+        .items_center()
+        .gap(6.0)
+        .pl(8.0)
+        .pr(if remove_asset.is_some() { 2.0 } else { 10.0 })
+        .radius(8.0)
+        .fill(t.wash(0.06))
+        .max_w(260.0)
+        .child(icon(&CLIP, 13.0).color(t.dim(0.7)))
+        .child(label(name, 12.0, 400.0, t.text).shrink().truncate());
+    if let Some(detail) = detail {
+        chip = chip.child(label(&detail, 11.0, 400.0, t.dim(0.6)).shrink());
+    }
+    if let Some(asset_id) = remove_asset {
+        chip = chip.child(
+            el().key(format!("{key}-remove"))
+                .role("button")
+                .label(format!("Remove {name}"))
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .center()
+                .shrink()
+                .hover(t.wash(0.07))
+                .on_press(move |s: &mut State| {
+                    s.pals_ui.remove_group_attachment(&asset_id);
+                })
+                .child(icon(&CLOSE, 11.0).color(t.dim(0.6))),
+        );
+    }
+    chip
 }
 
 fn mention_option(
@@ -1503,6 +1667,31 @@ mod tests {
         assert!(keeps_everyone("@Everyone"));
         assert!(!keeps_everyone("a@everyone"));
         assert!(!keeps_everyone("@everyone2"));
+    }
+
+    #[test]
+    fn attachment_helpers_match_v1() {
+        // v1 `palGroupConversations.test.ts` values.
+        assert_eq!(attachment_problem(20), None);
+        assert_eq!(
+            attachment_problem(21).as_deref(),
+            Some("Attach up to 20 files to one message")
+        );
+        assert_eq!(file_size(820), "820 B");
+        assert_eq!(file_size(14 * 1024), "14 KB");
+        assert_eq!(file_size(3_355_443), "3.2 MB");
+        let chip = |id: &str| PalGroupAttachment {
+            asset_id: id.into(),
+            name: format!("{id}.txt"),
+            media_type: "text/plain".into(),
+            size: 1,
+        };
+        let mut held = vec![chip("a")];
+        add_attachments(&mut held, vec![chip("b"), chip("a")]);
+        assert_eq!(
+            held.iter().map(|a| a.asset_id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
     }
 
     #[test]
