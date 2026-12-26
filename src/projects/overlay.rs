@@ -5,8 +5,9 @@
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text, text_input};
 
 use super::{
-    Candidate, Create, Filter, Menu, Sheet, View, derive_name, selection_helper, submit_create,
-    submit_sheet, toggle_candidate,
+    Candidate, Create, Filter, Menu, Sheet, View, derive_name, folder_panel_failed,
+    picked_group_folder, picked_repository_folders, roots_supported, selection_helper,
+    submit_create, submit_folders_review, submit_new_project, submit_sheet, toggle_candidate,
 };
 use crate::{CHECK, MARK, SEARCH, State, Tokens, font, glyph, label};
 
@@ -108,7 +109,7 @@ fn separator(t: Tokens) -> El {
     el().h(1.0).mx(8.0).my(4.0).fill(t.wash(0.09))
 }
 
-fn view_menu(s: &State, t: Tokens) -> El {
+fn view_menu(s: &State, t: Tokens, dy: f32) -> El {
     menu_panel("projects-view-menu", 164.0, t)
         .child(menu_item(
             "view-projects",
@@ -132,10 +133,10 @@ fn view_menu(s: &State, t: Tokens) -> El {
                 s.projects_ui.menu = Menu::None;
             },
         ))
-        .absolute(66.0, 201.0)
+        .absolute(66.0, 201.0 + dy)
 }
 
-fn filter_menu(s: &State, t: Tokens) -> El {
+fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
     let ui = &s.projects_ui;
     let mut menu = menu_panel("projects-filter-menu", 192.0, t).child(
         label("Show", 12.0, 500.0, t.dim(0.55))
@@ -185,13 +186,55 @@ fn filter_menu(s: &State, t: Tokens) -> El {
             },
         ));
     }
-    menu.absolute(84.0, 201.0)
+    menu.absolute(84.0, 201.0 + dy)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Repository,
     Group,
+}
+
+/// System folder panel (v1 `pickFolderDialog` /
+/// `pickFoldersDialog`): Repository allows several folders
+/// at once (6b5042c NewProject), Group picks the parent.
+/// Cancel changes nothing; a panel that cannot show falls
+/// back to the typed-path dialog, failure named.
+fn pick_folders(s: &mut State, tx: &mut rune::Tx, kind: Kind) {
+    s.projects_ui.menu = Menu::None;
+    let options = rune::FileDialogOptions {
+        title: match kind {
+            Kind::Repository => "Add project".into(),
+            Kind::Group => "Add group of repositories".into(),
+        },
+        confirm_label: Some("Choose".into()),
+        ..Default::default()
+    };
+    match kind {
+        Kind::Repository => tx.open_folders(options, |s: &mut State, result, _| match result {
+            Ok(Some(paths)) => picked_repository_folders(
+                s,
+                paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect(),
+            ),
+            Ok(None) => {}
+            Err(err) => folder_panel_failed(s, Create::default(), &err.to_string()),
+        }),
+        Kind::Group => tx.open_folder(options, |s: &mut State, result, _| match result {
+            Ok(Some(path)) => picked_group_folder(s, path.to_string_lossy().into_owned()),
+            Ok(None) => {}
+            Err(err) => folder_panel_failed(
+                s,
+                Create {
+                    group: true,
+                    ..Create::default()
+                },
+                &err.to_string(),
+            ),
+        }),
+    }
 }
 
 /// Described add-menu row (v1 GROUP_COPY, icon on first line).
@@ -210,13 +253,7 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
         .radius(8.0)
         .hover(t.wash(0.05))
         .press_fill(t.wash(0.08))
-        .on_press(move |s: &mut State| {
-            s.projects_ui.menu = Menu::None;
-            s.projects_ui.create = Some(Create {
-                group: kind == Kind::Group,
-                ..Create::default()
-            });
-        })
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| pick_folders(s, tx, kind))
         // v1 MenuItem described: icon 16 ink 0.8, label
         // 14/20, desc 12/16 muted. Content sits 1px right
         // of px8 and the icon 2px up of mt2 in the
@@ -236,7 +273,7 @@ fn add_item(key: &str, glyph: &'static Icon, name: &str, desc: &str, kind: Kind,
         )
 }
 
-fn add_menu(t: Tokens) -> El {
+fn add_menu(t: Tokens, dy: f32) -> El {
     menu_panel("projects-add-menu", 288.0, t)
         .pt(7.0)
         .pb(4.0)
@@ -256,7 +293,7 @@ fn add_menu(t: Tokens) -> El {
             Kind::Group,
             t,
         ))
-        .absolute(276.0, 199.0)
+        .absolute(276.0, 199.0 + dy)
 }
 
 fn field(
@@ -585,16 +622,26 @@ fn group_sheet(s: &State, t: Tokens) -> El {
                 .items_center()
                 .radius(7.0)
                 .hover(t.wash(0.05))
-                .on_press(|s: &mut State| {
-                    // No system folder panel yet: Change
-                    // returns to the path dialog, prefilled.
-                    if let Some(sheet) = s.projects_ui.sheet.take() {
-                        s.projects_ui.create = Some(Create {
-                            group: true,
-                            path: TextEdit::new(sheet.path),
-                            name: sheet.name,
-                        });
-                    }
+                .on_press(|_s: &mut State, tx: &mut rune::Tx| {
+                    // Change… re-picks with the system panel
+                    // and rescans (v1 GroupProject); cancel
+                    // keeps the sheet as it was.
+                    let options = rune::FileDialogOptions {
+                        title: "Add group of repositories".into(),
+                        confirm_label: Some("Choose".into()),
+                        ..Default::default()
+                    };
+                    tx.open_folder(options, |s: &mut State, result, _| match result {
+                        Ok(Some(path)) => {
+                            picked_group_folder(s, path.to_string_lossy().into_owned())
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            if let Some(sheet) = &mut s.projects_ui.sheet {
+                                sheet.error = Some(format!("Folder picker failed: {err}"));
+                            }
+                        }
+                    });
                 })
                 .child(label("Change\u{2026}", 13.0, 500.0, t.dim(0.85))),
         );
@@ -895,6 +942,334 @@ fn group_sheet(s: &State, t: Tokens) -> El {
         .absolute(0.0, 0.0)
 }
 
+fn sheet_scrim(key: &str, panel: El) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.18))
+        .child(panel)
+        .absolute(0.0, 0.0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SheetButton {
+    Primary,
+    Secondary,
+    PrimaryDisabled,
+    SecondaryDisabled,
+}
+
+fn sheet_button(
+    key: &str,
+    name: &str,
+    kind: SheetButton,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let primary = matches!(kind, SheetButton::Primary | SheetButton::PrimaryDisabled);
+    let enabled = matches!(kind, SheetButton::Primary | SheetButton::Secondary);
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .h(32.0)
+        .px(14.0)
+        .items_center()
+        .radius(8.0)
+        .fill(if primary && enabled {
+            t.text
+        } else if primary {
+            t.wash(0.06)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if primary {
+                Color::TRANSPARENT
+            } else {
+                t.wash(0.10)
+            },
+        )
+        .hover(t.wash(0.05))
+        .on_press(on_press)
+        .child(label(
+            name,
+            14.0,
+            500.0,
+            if primary && enabled {
+                t.composer
+            } else if enabled {
+                t.text
+            } else {
+                t.dim(0.45)
+            },
+        ))
+}
+
+/// v1 NewProject (512): "{n} folders picked. Choose the
+/// main folder." radio rows, supported/unsupported helper,
+/// Cancel / Create.
+fn new_project_sheet(s: &State, t: Tokens) -> El {
+    let Some(sheet) = &s.projects_ui.new_project else {
+        return el();
+    };
+    let supported = roots_supported(s);
+    let mut rows = col().gap(2.0);
+    for path in &sheet.paths {
+        let checked = *path == sheet.main;
+        let pick = path.clone();
+        rows = rows.child(
+            row()
+                .key(format!("new-project-main-{}", derive_name(path)))
+                .role("radio")
+                .label(derive_name(path))
+                .a11y_selected(checked)
+                .items_center()
+                .gap(10.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .hover(t.wash(0.04))
+                .on_press(move |s: &mut State| {
+                    if let Some(sheet) = &mut s.projects_ui.new_project
+                        && !sheet.busy
+                    {
+                        sheet.main.clone_from(&pick);
+                    }
+                })
+                .child(
+                    el().size(16.0, 16.0)
+                        .radius(8.0)
+                        .center()
+                        .border(1.5, t.dim(if checked { 0.9 } else { 0.35 }))
+                        .child(if checked {
+                            el().size(8.0, 8.0).radius(4.0).fill(t.text)
+                        } else {
+                            el().size(8.0, 8.0)
+                        }),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .child(label(&derive_name(path), 14.0, 500.0, t.text).truncate())
+                        .child(label(path, 12.0, 400.0, t.dim(0.5)).truncate()),
+                ),
+        );
+    }
+    let mut panel = col()
+        .key("new-project-folders")
+        .w(512.0)
+        .px(20.0)
+        .pt(20.0)
+        .pb(16.0)
+        .gap(12.0)
+        .radius(14.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(6.0, 32.0, Color::BLACK.alpha(0.18))
+        .child(
+            col()
+                .gap(4.0)
+                .child(label("New project", 17.0, 600.0, t.text))
+                .child(label(
+                    &format!("{} folders picked. Choose the main folder.", sheet.paths.len()),
+                    13.0,
+                    400.0,
+                    t.dim(0.62),
+                )),
+        )
+        .child(rows)
+        .child(
+            label(
+                if supported {
+                    "The main folder names the project and is where chats start. The others join as extra folders, reviewed before saving."
+                } else {
+                    "Update Koko on this computer to add several folders at once. Cancel and pick one folder to add it now."
+                },
+                12.0,
+                400.0,
+                t.dim(0.45),
+            )
+            .wrap(),
+        );
+    if let Some(error) = &sheet.error {
+        panel = panel.child(label(error, 12.0, 400.0, t.red).wrap());
+    }
+    panel = panel.child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(el().grow(1.0))
+            .child(sheet_button(
+                "new-project-cancel",
+                "Cancel",
+                if sheet.busy {
+                    SheetButton::SecondaryDisabled
+                } else {
+                    SheetButton::Secondary
+                },
+                t,
+                |s: &mut State| {
+                    if !s.projects_ui.new_project.as_ref().is_some_and(|sh| sh.busy) {
+                        s.projects_ui.new_project = None;
+                    }
+                },
+            ))
+            .child(sheet_button(
+                "new-project-create",
+                "Create",
+                if supported && !sheet.busy {
+                    SheetButton::Primary
+                } else {
+                    SheetButton::PrimaryDisabled
+                },
+                t,
+                submit_new_project,
+            )),
+    );
+    sheet_scrim("new-project-scrim", panel)
+}
+
+/// Folders review: main pinned first, extras removable,
+/// Cancel drops the draft, Save applies (v1 Folders copy
+/// for the bounded slice; full editor owed).
+fn folders_review_sheet(s: &State, t: Tokens) -> El {
+    let Some(review) = &s.projects_ui.folders_review else {
+        return el();
+    };
+    let mut rows = col().gap(2.0).child(
+        row()
+            .key("folders-main")
+            .items_center()
+            .gap(10.0)
+            .px(8.0)
+            .py(6.0)
+            .child(icon(&FOLDER_FILLED, 16.0).color(t.dim(0.55)))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .child(label(&derive_name(&review.main_path), 14.0, 500.0, t.text).truncate())
+                    .child(label(&review.main_path, 12.0, 400.0, t.dim(0.5)).truncate()),
+            )
+            .child(badge("Main", t)),
+    );
+    for (i, path) in review.extras.iter().enumerate() {
+        rows = rows.child(
+            row()
+                .key(format!("folders-extra-{i}"))
+                .items_center()
+                .gap(10.0)
+                .px(8.0)
+                .py(6.0)
+                .child(icon(&FOLDER_FILLED, 16.0).color(t.dim(0.55)))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .child(label(&derive_name(path), 14.0, 500.0, t.text).truncate())
+                        .child(label(path, 12.0, 400.0, t.dim(0.5)).truncate()),
+                )
+                .child(badge("Read-only", t))
+                .child(
+                    row()
+                        .key(format!("folders-remove-{i}"))
+                        .role("button")
+                        .label(format!("Remove {}", derive_name(path)))
+                        .h(26.0)
+                        .px(8.0)
+                        .items_center()
+                        .radius(7.0)
+                        .hover(t.wash(0.05))
+                        .on_press(move |s: &mut State| {
+                            if let Some(review) = &mut s.projects_ui.folders_review
+                                && !review.busy
+                                && i < review.extras.len()
+                            {
+                                review.extras.remove(i);
+                            }
+                        })
+                        .child(label("Remove", 13.0, 500.0, t.dim(0.85))),
+                ),
+        );
+    }
+    let mut panel = col()
+        .key("folders-review")
+        .w(512.0)
+        .px(20.0)
+        .pt(20.0)
+        .pb(16.0)
+        .gap(12.0)
+        .radius(14.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(6.0, 32.0, Color::BLACK.alpha(0.18))
+        .child(
+            col()
+                .gap(4.0)
+                .child(label("Folders", 17.0, 600.0, t.text))
+                .child(
+                    label(
+                        "The main folder is where chats start. Extra folders join read-only; nothing is saved until Save.",
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                ),
+        )
+        .child(rows);
+    if let Some(error) = &review.error {
+        panel = panel.child(label(error, 12.0, 400.0, t.red).wrap());
+    }
+    panel = panel.child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(el().grow(1.0))
+            .child(sheet_button(
+                "folders-cancel",
+                "Cancel",
+                if review.busy {
+                    SheetButton::SecondaryDisabled
+                } else {
+                    SheetButton::Secondary
+                },
+                t,
+                |s: &mut State| {
+                    if !s
+                        .projects_ui
+                        .folders_review
+                        .as_ref()
+                        .is_some_and(|r| r.busy)
+                    {
+                        s.projects_ui.folders_review = None;
+                    }
+                },
+            ))
+            .child(sheet_button(
+                "folders-save",
+                if review.busy {
+                    "Saving\u{2026}"
+                } else {
+                    "Save"
+                },
+                if review.busy {
+                    SheetButton::PrimaryDisabled
+                } else {
+                    SheetButton::Primary
+                },
+                t,
+                submit_folders_review,
+            )),
+    );
+    sheet_scrim("folders-review-scrim", panel)
+}
+
 /// Palette-style search: grouped Projects / Threads results.
 fn search_palette(s: &State, t: Tokens) -> El {
     let query = s.projects_ui.query.text.trim().to_lowercase();
@@ -996,8 +1371,16 @@ fn search_palette(s: &State, t: Tokens) -> El {
     // Flat thread index matches the sidebar selection model.
     let mut idx = 0;
     let mut thread_rows: Vec<El> = Vec::new();
-    for p in &s.projects {
-        for th in &p.threads {
+    // Project threads, then free chats (Recents): a search
+    // that cannot find a free chat is a fake surface.
+    let groups: Vec<(&str, &[crate::Thread])> = s
+        .projects
+        .iter()
+        .map(|p| (p.name.as_str(), p.threads.as_slice()))
+        .chain(std::iter::once(("Free chat", s.recents.as_slice())))
+        .collect();
+    for (name, threads) in groups {
+        for th in threads {
             if hits(&th.title) && thread_rows.len() < 6 {
                 let at = idx;
                 thread_rows.push(
@@ -1024,7 +1407,7 @@ fn search_palette(s: &State, t: Tokens) -> El {
                                 .shrink()
                                 .truncate(),
                         )
-                        .child(label(&p.name, 12.0, 400.0, t.dim(0.5)).truncate()),
+                        .child(label(name, 12.0, 400.0, t.dim(0.5)).truncate()),
                 );
             }
             idx += 1;
@@ -1059,13 +1442,26 @@ fn panel_is_empty(s: &State, query: &str) -> bool {
                     .iter()
                     .any(|th| th.title.to_lowercase().contains(query))
         })
+        && !s
+            .recents
+            .iter()
+            .any(|th| th.title.to_lowercase().contains(query))
 }
 
-/// Root overlay: group sheet > create dialog > search
-/// palette > menus.
+/// Root overlay: group sheet > folders review > new
+/// project > create dialog > search palette > section
+/// menus. Menus root-anchor (inside the sidebar they paint
+/// under the list) offset by the Pals section height, so
+/// they track the Projects row wherever Pals pushes it.
 pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     if s.projects_ui.sheet.is_some() {
         return Some(group_sheet(s, t));
+    }
+    if s.projects_ui.folders_review.is_some() {
+        return Some(folders_review_sheet(s, t));
+    }
+    if s.projects_ui.new_project.is_some() {
+        return Some(new_project_sheet(s, t));
     }
     if s.projects_ui.create.is_some() {
         return Some(create_dialog(s, t));
@@ -1073,10 +1469,11 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     if s.projects_ui.search_open {
         return Some(search_palette(s, t));
     }
+    let dy = crate::pals_ui::section_height(&s.pals_ui);
     match s.projects_ui.menu {
         Menu::None => None,
-        Menu::View => Some(view_menu(s, t)),
-        Menu::Filter => Some(filter_menu(s, t)),
-        Menu::Add => Some(add_menu(t)),
+        Menu::View => Some(view_menu(s, t, dy)),
+        Menu::Filter => Some(filter_menu(s, t, dy)),
+        Menu::Add => Some(add_menu(t, dy)),
     }
 }

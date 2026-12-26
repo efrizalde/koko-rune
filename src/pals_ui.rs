@@ -1034,6 +1034,46 @@ fn options_menu(ui: &PalsUi, t: Tokens) -> El {
         .absolute(256.0 - INSET - 200.0, 36.0)
 }
 
+/// Painted height of [`section`], for root-anchored
+/// overlays below it (projects section menus must track
+/// the Projects row wherever this section pushes it).
+/// Mirrors the layout below; the options menu is absolute
+/// and adds nothing.
+pub fn section_height(ui: &PalsUi) -> f32 {
+    if ui.supported != Some(true) {
+        return 0.0;
+    }
+    let cards = ui.ordered();
+    let shown = if ui.expanded {
+        cards.len()
+    } else {
+        cards.len().min(CARD_LIMIT)
+    };
+    let mut height = 6.0 + 28.0 + 2.0;
+    if shown > 0 {
+        height += 2.0 + 4.0;
+        for row in 0..shown.div_ceil(COLS) {
+            height += 68.0 + if row > 0 { 6.0 } else { 0.0 };
+        }
+    }
+    if cards.len() > shown || ui.expanded {
+        height += 2.0 + 24.0;
+    }
+    if ui.pals.is_empty() {
+        height += 28.0;
+    } else if ui.groups_supported == Some(true) {
+        height += 4.0 + 24.0;
+        if ui.groups.is_empty() {
+            height += 26.0;
+        } else {
+            for _ in &ui.groups {
+                height += 30.0;
+            }
+        }
+    }
+    height
+}
+
 /// The whole section, or nothing while unsupported.
 /// Callers mount it between the sidebar actions and the
 /// Projects section label (v1 `Sidebar.tsx`).
@@ -1405,5 +1445,12 @@ mod tests {
         let ui = PalsUi::default();
         assert_eq!(ui.supported, None);
         assert!(ui.ordered().is_empty());
+        assert_eq!(section_height(&ui), 0.0);
+        let empty = PalsUi {
+            supported: Some(true),
+            groups_supported: Some(true),
+            ..PalsUi::default()
+        };
+        assert_eq!(section_height(&empty), 64.0, "header + No Pals yet");
     }
 }
