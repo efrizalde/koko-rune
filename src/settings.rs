@@ -2536,6 +2536,24 @@ pub struct Settings {
     /// Daemon `archive_settled_after` (v1 Archive settled
     /// threads); same presence rule, default `never`.
     pub archive_settled_after: Option<String>,
+    /// Daemon `thread_cleanup` map (v1 Settings >
+    /// Projects, per-project settle cleanup), mirrored
+    /// from the held document by `apply_doc` so the pane
+    /// paints the daemon's values and seeded scenes paint
+    /// the all-off defaults. Writes merge into this map
+    /// and, live, into the held document for
+    /// `settings.update` (see `set_thread_cleanup`).
+    pub thread_cleanup: serde_json::Value,
+    /// Projects pane selected project (v1 `projectId`
+    /// state): daemon id live, project name for seeded
+    /// rows whose id is empty; empty = first project.
+    pub cleanup_project: String,
+    /// Build-output folders field draft (v1 FolderRow
+    /// local state, keyed by project there).
+    pub cleanup_folders: TextEdit,
+    /// Selection key `cleanup_folders` was seeded for;
+    /// a mismatch re-seeds from the cleanup map.
+    pub cleanup_folders_for: String,
     pub tell_agents_about_koko: bool,
     pub ask_before_close: bool,
     pub wrap_lines: bool,
@@ -2819,6 +2837,10 @@ impl Default for Settings {
             generate_titles: true,
             older_after: None,
             archive_settled_after: None,
+            thread_cleanup: serde_json::json!({}),
+            cleanup_project: String::new(),
+            cleanup_folders: TextEdit::default(),
+            cleanup_folders_for: String::new(),
             tell_agents_about_koko: true,
             ask_before_close: true,
             wrap_lines: true,
@@ -3110,6 +3132,16 @@ impl Settings {
                 .unwrap_or("never")
                 .to_owned()
         });
+        // Per-project settle cleanup (v1 Projects.tsx
+        // reads `settings.thread_cleanup?.[project.id] ??
+        // {}`): mirror the whole map, unknown project
+        // entries and fields included, so a later write
+        // never wipes a sibling.
+        self.thread_cleanup = doc
+            .get("thread_cleanup")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
         if let Some(v) = get_bool("tell_agents_about_koko") {
             self.tell_agents_about_koko = v;
         }
@@ -3258,6 +3290,89 @@ impl Settings {
         }
         self.outbox.push(Out::SettingsDoc);
         true
+    }
+
+    /// One project's settle cleanup (v1
+    /// `settings.thread_cleanup?.[project.id] ?? {}`).
+    pub fn cleanup_of(&self, project_id: &str) -> serde_json::Value {
+        self.thread_cleanup
+            .get(project_id)
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}))
+    }
+
+    /// Per-project cleanup write (v1 Projects.tsx
+    /// `change` / `changeOlderAfter` ->
+    /// `updateSettings({ thread_cleanup: { ...current,
+    /// [project.id]: { ...current[project.id], ...patch
+    /// } } })`): merge `patch` into the project's entry,
+    /// a null patch value deletes its key (v1 inherit
+    /// deletes `older_after`), sibling projects, fields
+    /// and unknown keys survive. Live, the same merge
+    /// lands in the held document and queues
+    /// `settings.update`; seeded (no document, or a seed
+    /// row's empty id) the mirror flips locally and
+    /// records only, like every seeded switch. Returns
+    /// whether a daemon write queued.
+    pub fn set_thread_cleanup(&mut self, project_id: &str, patch: &serde_json::Value) -> bool {
+        let Some(patch) = patch.as_object() else {
+            return false;
+        };
+        for (key, value) in patch {
+            self.patches
+                .push(format!("thread_cleanup.{project_id}.{key}={value}"));
+        }
+        merge_cleanup(&mut self.thread_cleanup, project_id, patch);
+        if project_id.is_empty() {
+            return false;
+        }
+        let Some(doc) = &mut self.doc else {
+            return false;
+        };
+        let before = doc.clone();
+        if let Some(obj) = doc.as_object_mut() {
+            let map = obj
+                .entry("thread_cleanup".to_owned())
+                .or_insert_with(|| serde_json::json!({}));
+            if !map.is_object() {
+                *map = serde_json::json!({});
+            }
+            merge_cleanup(map, project_id, patch);
+        }
+        if *doc == before {
+            return false;
+        }
+        self.outbox.push(Out::SettingsDoc);
+        true
+    }
+
+    /// Build-output folders save (v1 FolderRow `save`):
+    /// parse the draft, an empty parse restores the
+    /// current text and writes nothing, an unchanged
+    /// list writes nothing, the default list writes
+    /// `[]` (absent/empty = defaults on the wire).
+    pub fn save_cleanup_folders(&mut self, project_id: &str) {
+        let names = parse_folders(&self.cleanup_folders.text);
+        let current = folder_text(&self.cleanup_of(project_id));
+        if names.is_empty() {
+            self.cleanup_folders = TextEdit::new(&current);
+            return;
+        }
+        let text = names.join(", ");
+        self.cleanup_folders = TextEdit::new(&text);
+        if text == current {
+            return;
+        }
+        let stored: Vec<String> = if names.join(",") == DEFAULT_BUILD_OUTPUT_FOLDERS.join(",") {
+            Vec::new()
+        } else {
+            names
+        };
+        self.set_thread_cleanup(
+            project_id,
+            &serde_json::json!({ "build_output_folders": stored }),
+        );
     }
 
     /// Queues one settings-pane call for `poll` to drain.
@@ -5128,6 +5243,95 @@ const OLDER_AFTER_CHOICES: [(&str, &str); 7] = [
     ("thirty_days", "30 days"),
 ];
 
+/// v1 `SETTLE_CHOICES` (settings/Projects.tsx): when a
+/// project's thread settles on idle, wire + label.
+const SETTLE_AFTER_CHOICES: [(&str, &str); 4] = [
+    ("never", "Only when archived"),
+    ("thirty_minutes", "After 30 minutes idle"),
+    ("two_hours", "After 2 hours idle"),
+    ("one_day", "After a day idle"),
+];
+
+/// v1 `DEFAULT_BUILD_OUTPUT_FOLDERS` (koko-client
+/// types.ts): cleaned when a project names none.
+const DEFAULT_BUILD_OUTPUT_FOLDERS: [&str; 11] = [
+    "target",
+    "node_modules",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    "dist",
+    "build",
+    "DerivedData",
+    ".build",
+];
+
+/// Merge one cleanup patch into a `thread_cleanup` map
+/// (v1 spread merge); a null value deletes its key.
+fn merge_cleanup(
+    map: &mut serde_json::Value,
+    project_id: &str,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) {
+    if !map.is_object() {
+        *map = serde_json::json!({});
+    }
+    let Some(map) = map.as_object_mut() else {
+        return;
+    };
+    let entry = map
+        .entry(project_id.to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    if !entry.is_object() {
+        *entry = serde_json::json!({});
+    }
+    if let Some(entry) = entry.as_object_mut() {
+        for (key, value) in patch {
+            if value.is_null() {
+                entry.remove(key);
+            } else {
+                entry.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// v1 `parseFolders` (Projects.tsx): comma/space
+/// separated names, `.`/`..`/`.git` and anything with a
+/// path separator dropped, deduped in order.
+fn parse_folders(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in text.split(|c: char| c.is_whitespace() || c == ',') {
+        let name = name.trim();
+        if name.is_empty()
+            || matches!(name, "." | ".." | ".git")
+            || name.contains(['\\', '/'])
+            || names.iter().any(|held| held == name)
+        {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    names
+}
+
+/// v1 `folderText` (Projects.tsx): the project's folder
+/// list as typed text, defaults when none named.
+fn folder_text(cleanup: &serde_json::Value) -> String {
+    let named: Vec<&str> = cleanup
+        .get("build_output_folders")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| list.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    if named.is_empty() {
+        DEFAULT_BUILD_OUTPUT_FOLDERS.join(", ")
+    } else {
+        named.join(", ")
+    }
+}
+
 /// v1 `ARCHIVE_SETTLED_AFTER_CHOICES` (older.ts).
 const ARCHIVE_SETTLED_AFTER_CHOICES: [(&str, &str); 4] = [
     ("never", "Never"),
@@ -5778,9 +5982,7 @@ fn flip(slot: &mut bool) -> &'static str {
 /// `apply_patch_to_doc`/`apply_doc`). The rest have no
 /// v1 switch at 04b022b — Offer connectors / Copy
 /// missing skills / Review before installing are
-/// list-pane actions there, Stop dev servers / Clean
-/// build output are per-project
-/// `thread_cleanup[project]`, Ask before using an app
+/// list-pane actions there, Ask before using an app
 /// is the `computer_use.foreground` select — so they
 /// flip locally and record only, never faked into an
 /// invented field (docs/settings-persist.md).
@@ -9703,6 +9905,272 @@ fn computer_setup_rows(st: &Settings, live: On, t: Tokens) -> Vec<El> {
     rows
 }
 
+/// Settings > Projects (v1 settings/Projects.tsx):
+/// per-project settle cleanup over the daemon
+/// `thread_cleanup` map. Every control writes through
+/// `set_thread_cleanup` (`settings.update` live); the
+/// auto-settle row paints only when the daemon document
+/// carries the global `older_after` (v1
+/// `settings.older_after !== undefined`). Selects cycle
+/// on press like every select here (popover owed). The
+/// Worktrees list (`cleanup.worktrees` + usage/clean)
+/// is still owed; its section keeps the unknown-size
+/// row rather than inventing sizes.
+fn projects_pane(s: &State, t: Tokens) -> Vec<El> {
+    let st = &s.settings;
+    // Selection identity: daemon id live, name for seed
+    // rows (empty id); unknown/empty selects the first
+    // project, as v1's `projects[0]` fallback.
+    let key_of = |p: &crate::Project| {
+        if p.id.is_empty() {
+            p.name.clone()
+        } else {
+            p.id.clone()
+        }
+    };
+    let Some(project) = s
+        .projects
+        .iter()
+        .find(|p| key_of(p) == st.cleanup_project)
+        .or_else(|| s.projects.first())
+    else {
+        return vec![section(
+            "Projects",
+            vec![setting_row(
+                "No projects yet",
+                "Add a project from the sidebar, then choose what happens when its threads settle.",
+                el(),
+                t,
+            )],
+            t,
+        )];
+    };
+    let pid = project.id.clone();
+    let sel_key = key_of(project);
+    let cleanup = st.cleanup_of(&pid);
+    let flag = |key: &str| {
+        cleanup
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    let mut rows: Vec<El> = Vec::new();
+    if s.projects.len() > 1 {
+        let keys: Vec<String> = s.projects.iter().map(&key_of).collect();
+        let at = keys.iter().position(|k| *k == sel_key).unwrap_or(0);
+        rows.push(setting_row(
+            "Project",
+            "",
+            select("projects-select", &project.name, t, move |s: &mut State| {
+                s.settings.cleanup_project = keys[(at + 1) % keys.len()].clone();
+                s.settings.cleanup_folders_for = String::new();
+            })
+            .w(190.0),
+            t,
+        ));
+    }
+    if st.older_after.is_some() {
+        // inherit + OLDER_AFTER_CHOICES, v1 order.
+        let current = cleanup
+            .get("older_after")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| OLDER_AFTER_CHOICES.iter().any(|(value, _)| value == v))
+            .unwrap_or("inherit");
+        let label = if current == "inherit" {
+            "Use the general setting"
+        } else {
+            OLDER_AFTER_CHOICES
+                .iter()
+                .find(|(value, _)| *value == current)
+                .map_or("Use the general setting", |(_, label)| label)
+        };
+        let pid = pid.clone();
+        rows.push(setting_row(
+            "Auto-settle inactive threads",
+            "Threads in this project with no new turn settle into the Settled group. Pinned, working, waiting and unread threads stay active.",
+            select("projects-older-after", label, t, move |s: &mut State| {
+                let held = s.settings.cleanup_of(&pid);
+                let cur = held
+                    .get("older_after")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|v| {
+                        OLDER_AFTER_CHOICES
+                            .iter()
+                            .position(|(value, _)| *value == v)
+                            .map(|i| i + 1)
+                    })
+                    .unwrap_or(0);
+                let next = (cur + 1) % (OLDER_AFTER_CHOICES.len() + 1);
+                let patch = if next == 0 {
+                    serde_json::json!({ "older_after": null })
+                } else {
+                    serde_json::json!({ "older_after": OLDER_AFTER_CHOICES[next - 1].0 })
+                };
+                s.settings.set_thread_cleanup(&pid, &patch);
+            })
+            .w(190.0),
+            t,
+        ));
+    }
+    {
+        let current = cleanup
+            .get("settle_after")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| SETTLE_AFTER_CHOICES.iter().any(|(value, _)| value == v))
+            .unwrap_or("never");
+        let label = SETTLE_AFTER_CHOICES
+            .iter()
+            .find(|(value, _)| *value == current)
+            .map_or(SETTLE_AFTER_CHOICES[0].1, |(_, label)| label);
+        let pid = pid.clone();
+        rows.push(setting_row(
+            "Settle threads",
+            "A thread settles when you archive it, or after it sits idle this long. Finishing a turn never settles it.",
+            select("projects-settle-after", label, t, move |s: &mut State| {
+                let held = s.settings.cleanup_of(&pid);
+                let cur = held
+                    .get("settle_after")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|v| {
+                        SETTLE_AFTER_CHOICES
+                            .iter()
+                            .position(|(value, _)| *value == v)
+                    })
+                    .unwrap_or(0);
+                let next = SETTLE_AFTER_CHOICES[(cur + 1) % SETTLE_AFTER_CHOICES.len()].0;
+                s.settings.set_thread_cleanup(
+                    &pid,
+                    &serde_json::json!({ "settle_after": next }),
+                );
+            })
+            .w(190.0),
+            t,
+        ));
+    }
+    for (title, desc, key, test_id) in [
+        (
+            "Stop what a thread started when it settles",
+            "Dev servers and other processes its agent or terminals left running.",
+            "stop_on_settle",
+            "projects-stop-on-settle",
+        ),
+        (
+            "Clean build output when it settles",
+            "Removes the build folders below from the thread\u{2019}s worktree. Source, tracked files and files in use stay.",
+            "clean_on_settle",
+            "projects-clean-on-settle",
+        ),
+        (
+            "Clean build output when archiving",
+            "Removes the build folders below from the thread\u{2019}s worktree. Source, tracked files and files in use stay.",
+            "clean_on_archive",
+            "projects-clean-on-archive",
+        ),
+    ] {
+        let pid = pid.clone();
+        rows.push(setting_row(
+            title,
+            desc,
+            switch(test_id, flag(key).into(), t, move |s: &mut State| {
+                let on = s
+                    .settings
+                    .cleanup_of(&pid)
+                    .get(key)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                s.settings
+                    .set_thread_cleanup(&pid, &serde_json::json!({ key: !on }));
+            }),
+            t,
+        ));
+    }
+    // Build output folders (v1 FolderRow): full-width
+    // field under the description; Enter and blur save
+    // (v1 onSubmit/onBlur).
+    let draft = if st.cleanup_folders_for == sel_key {
+        st.cleanup_folders.clone()
+    } else {
+        TextEdit::new(folder_text(&cleanup))
+    };
+    let edit_key = sel_key.clone();
+    let edit_pid = pid.clone();
+    let submit_key = sel_key.clone();
+    let submit_pid = pid.clone();
+    let blur_key = sel_key;
+    let blur_pid = pid;
+    rows.push(
+        col()
+            .pl(19.0)
+            .pr(19.0)
+            .pt(17.0)
+            .pb(15.0)
+            .gap(4.0)
+            .child(
+                label("Build output folders", 14.0, 500.0, t.text).font(font(14.0, 500.0).lh(21.0)),
+            )
+            .child(
+                label(
+                    "Only folders git ignores are removed.",
+                    14.0,
+                    400.0,
+                    t.dim(0.57),
+                )
+                .font(font(14.0, 400.0).lh(22.4)),
+            )
+            .child(
+                row()
+                    .mt(6.0)
+                    .h(32.0)
+                    .items_center()
+                    .px(10.0)
+                    .radius(8.0)
+                    .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                    .border(1.0, t.wash(0.09))
+                    .child(
+                        text_input(&draft, font(13.0, 400.0))
+                            .key("projects-folders")
+                            .label("Build output folders")
+                            .color(t.text)
+                            .single_line()
+                            .on_edit(move |s: &mut State| {
+                                if s.settings.cleanup_folders_for != edit_key {
+                                    let text = folder_text(&s.settings.cleanup_of(&edit_pid));
+                                    s.settings.cleanup_folders = TextEdit::new(&text);
+                                    s.settings.cleanup_folders_for = edit_key.clone();
+                                }
+                                &mut s.settings.cleanup_folders
+                            })
+                            .on_submit(move |s: &mut State, _: &mut rune::Tx| {
+                                if s.settings.cleanup_folders_for == submit_key {
+                                    s.settings.save_cleanup_folders(&submit_pid);
+                                }
+                            })
+                            .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
+                                // Blur saves too (v1 onBlur).
+                                if !focused && s.settings.cleanup_folders_for == blur_key {
+                                    s.settings.save_cleanup_folders(&blur_pid);
+                                }
+                            })
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            ),
+    );
+    vec![
+        section("When a thread settles", rows, t),
+        section(
+            "Worktrees",
+            vec![value_row(
+                "Worktree disk space",
+                "Across every project on this machine.",
+                "\u{2014}",
+                t,
+            )],
+            t,
+        ),
+    ]
+}
+
 fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
     let st = &s.settings;
     // Live = a daemon settings document is held. The
@@ -9794,38 +10262,6 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
             ],
             t,
         )],
-        "projects" => vec![
-            section(
-                "When a thread settles",
-                vec![
-                    extra_row(
-                        4,
-                        "Stop dev servers",
-                        "Stop the thread's dev server and free its port when it settles.",
-                        st,
-                        t,
-                    ),
-                    extra_row(
-                        5,
-                        "Clean build output",
-                        "Remove target and node_modules from settled worktrees.",
-                        st,
-                        t,
-                    ),
-                ],
-                t,
-            ),
-            section(
-                "Worktrees",
-                vec![value_row(
-                    "Worktree disk space",
-                    "Across every project on this machine.",
-                    "—",
-                    t,
-                )],
-                t,
-            ),
-        ],
         "computer" => vec![
             section(
                 "Access",
@@ -10550,6 +10986,7 @@ fn pane(s: &State, t: Tokens) -> Vec<El> {
         "devices" => devices_pane(s, t),
         "accounts" => accounts_pane(s, t),
         "tools" => tools_pane(s, t),
+        "projects" => projects_pane(s, t),
         "machines" => machines_sections(s, t),
         "storage" => storage_pane(s, t),
         id => generic_pane(s, t, id),
@@ -16979,6 +17416,84 @@ mod tests {
         st.patch("older_after", "eventually");
         assert_eq!(st.doc.as_ref().unwrap()["older_after"], "three_days");
         assert_eq!(st.outbox.len(), 2);
+    }
+
+    #[test]
+    fn project_cleanup_writes_merge_into_thread_cleanup() {
+        let mut st = Settings::default();
+        // Daemon map mirrors whole: sibling project and
+        // unknown fields survive every write below.
+        st.apply_doc(serde_json::json!({
+            "older_after": "seven_days",
+            "thread_cleanup": {
+                "p1": {"clean_on_settle": true, "future_knob": 3},
+                "p2": {"stop_on_settle": true},
+            },
+            "unknown_future_key": {"keep": true},
+        }));
+        assert_eq!(st.cleanup_of("p1")["clean_on_settle"], true);
+        assert_eq!(st.cleanup_of("nope"), serde_json::json!({}));
+        // Switch + selects merge into p1 only and queue
+        // the settings.update outbox arm each time.
+        assert!(st.set_thread_cleanup("p1", &serde_json::json!({"stop_on_settle": true})));
+        assert!(st.set_thread_cleanup(
+            "p1",
+            &serde_json::json!({"older_after": "one_day", "settle_after": "two_hours"})
+        ));
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(
+            doc["thread_cleanup"]["p1"],
+            serde_json::json!({
+                "clean_on_settle": true,
+                "future_knob": 3,
+                "stop_on_settle": true,
+                "older_after": "one_day",
+                "settle_after": "two_hours",
+            })
+        );
+        assert_eq!(
+            doc["thread_cleanup"]["p2"],
+            serde_json::json!({"stop_on_settle": true})
+        );
+        assert_eq!(doc["unknown_future_key"], serde_json::json!({"keep": true}));
+        assert_eq!(st.outbox, vec![Out::SettingsDoc, Out::SettingsDoc]);
+        // Inherit deletes the override key (v1
+        // changeOlderAfter), siblings stay.
+        assert!(st.set_thread_cleanup("p1", &serde_json::json!({"older_after": null})));
+        assert!(
+            st.doc.as_ref().unwrap()["thread_cleanup"]["p1"]
+                .get("older_after")
+                .is_none()
+        );
+        // Folders: parse drops paths/.git/dupes, a real
+        // list writes, the default list writes [], an
+        // empty parse restores and writes nothing.
+        st.cleanup_folders = TextEdit::new("target, out ../x .git target a/b");
+        st.save_cleanup_folders("p1");
+        assert_eq!(
+            st.doc.as_ref().unwrap()["thread_cleanup"]["p1"]["build_output_folders"],
+            serde_json::json!(["target", "out"])
+        );
+        st.cleanup_folders = TextEdit::new(DEFAULT_BUILD_OUTPUT_FOLDERS.join(", "));
+        st.save_cleanup_folders("p1");
+        assert_eq!(
+            st.doc.as_ref().unwrap()["thread_cleanup"]["p1"]["build_output_folders"],
+            serde_json::json!([])
+        );
+        let queued = st.outbox.len();
+        st.cleanup_folders = TextEdit::new(" . .. ");
+        st.save_cleanup_folders("p1");
+        assert_eq!(st.outbox.len(), queued);
+        assert_eq!(
+            st.cleanup_folders.text,
+            DEFAULT_BUILD_OUTPUT_FOLDERS.join(", ")
+        );
+        // Seeded (no document / empty seed id): mirror
+        // flips locally, no daemon write is claimed.
+        let mut seeded = Settings::default();
+        assert!(!seeded.set_thread_cleanup("p1", &serde_json::json!({"clean_on_archive": true})));
+        assert_eq!(seeded.cleanup_of("p1")["clean_on_archive"], true);
+        assert!(seeded.outbox.is_empty());
     }
 
     #[test]
