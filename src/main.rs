@@ -14060,9 +14060,22 @@ fn seed_transcript(s: &mut State, mode: Mode, slice: transcript::Slice) {
     s.hover_turn = None;
 }
 
+/// Seeded transcript parity scenes (tail/top/work): the
+/// 6b5042c rich-bottom refs carry the empty Pals section
+/// above Projects; without it every sidebar row sits a
+/// section-height above the ref (same fixture gap the
+/// projects/find/terminal scenes already seed past).
+/// Dock/palette backgrounds keep their own lanes' seeding.
+fn seed_transcript_ref(s: &mut State, mode: Mode, slice: transcript::Slice) {
+    seed_pals_empty(s);
+    seed_transcript(s, mode, slice);
+}
+
 /// Seeded composer scene: typed draft, two attachment chips,
 /// Codex model + Low effort chips (v1 reference defaults).
 fn seed_composer(s: &mut State, mode: Mode) {
+    // 6b5042c sidebar carries the empty Pals section.
+    seed_pals_empty(s);
     s.mode = mode;
     s.selected = SELECTED;
     s.conn = daemon::Conn::Connected;
@@ -14099,6 +14112,9 @@ fn seed_composer(s: &mut State, mode: Mode) {
 /// profile sidebar, stored Codex/GPT-6.1-Sol/Low choices
 /// (b482d8f draft refs). No thread selected.
 fn seed_draft(s: &mut State, mode: Mode) {
+    // 6b5042c draft/model-picker refs carry the empty
+    // Pals section above Projects.
+    seed_pals_empty(s);
     s.mode = mode;
     seed_alpha(s, SeedProfile::Composer);
     s.selected = usize::MAX;
@@ -14136,8 +14152,9 @@ fn seed_dock(s: &mut State, mode: Mode, scene: &'static str) {
 /// the Transcript parity fixture background (r5 ref:
 /// bottom-anchored tail, previous card rows 1..4).
 /// v1 6b5042c sidebar always carries the Pals section
-/// ("No Pals yet" in the refs); projects and find scenes
-/// seed it so their rows sit on the ref geometry.
+/// ("No Pals yet" in the refs); projects, find, terminal,
+/// transcript and composer scenes seed it so their rows
+/// sit on the ref geometry.
 fn seed_pals_empty(s: &mut State) {
     s.pals_ui.supported = Some(true);
     s.pals_ui.groups_supported = Some(true);
@@ -14825,22 +14842,22 @@ fn main() {
                 s.shield_shown = true;
             }),
             ("transcript", |s: &mut State| {
-                seed_transcript(s, Mode::Light, transcript::Slice::Tail)
+                seed_transcript_ref(s, Mode::Light, transcript::Slice::Tail)
             }),
             ("transcript-dark", |s: &mut State| {
-                seed_transcript(s, Mode::Dark, transcript::Slice::Tail);
+                seed_transcript_ref(s, Mode::Dark, transcript::Slice::Tail);
             }),
             ("transcript-top", |s: &mut State| {
-                seed_transcript(s, Mode::Light, transcript::Slice::Top);
+                seed_transcript_ref(s, Mode::Light, transcript::Slice::Top);
             }),
             ("transcript-top-dark", |s: &mut State| {
-                seed_transcript(s, Mode::Dark, transcript::Slice::Top);
+                seed_transcript_ref(s, Mode::Dark, transcript::Slice::Top);
             }),
             ("transcript-work", |s: &mut State| {
-                seed_transcript(s, Mode::Light, transcript::Slice::Work);
+                seed_transcript_ref(s, Mode::Light, transcript::Slice::Work);
             }),
             ("transcript-work-dark", |s: &mut State| {
-                seed_transcript(s, Mode::Dark, transcript::Slice::Work);
+                seed_transcript_ref(s, Mode::Dark, transcript::Slice::Work);
             }),
             ("sidebar-unavailable", |s: &mut State| {
                 s.mode = Mode::Light;
@@ -16803,6 +16820,44 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("pals-header").is_some(), "Pals section paints");
         assert!(rt.find("project-block-0").is_some());
+    }
+
+    #[test]
+    fn seeded_transcript_composer_scenes_carry_empty_pals_section() {
+        // 6b5042c rich-bottom + draft/model-picker refs show
+        // "Pals / No Pals yet" above Projects; the transcript
+        // and composer seeded scenes omitted it, shifting
+        // every sidebar row a section-height above the ref.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        for seed in [
+            (|s: &mut State| {
+                seed_transcript_ref(s, Mode::Dark, transcript::Slice::Tail);
+            }) as fn(&mut State),
+            |s: &mut State| seed_draft(s, Mode::Dark),
+            |s: &mut State| seed_picker(s, Mode::Light),
+            |s: &mut State| seed_composer(s, Mode::Light),
+        ] {
+            let mut state = State::default();
+            seed(&mut state);
+            assert_eq!(state.pals_ui.supported, Some(true));
+            assert!(state.pals_ui.pals.is_empty());
+            let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+            rt.frame(0.0);
+            assert!(rt.find("pals-header").is_some(), "Pals section paints");
+            assert!(rt.find("project-block-0").is_some());
+        }
+        // Scroll fix untouched: the transcript scroll row
+        // still paints (items_start/stick_bottom in
+        // transcript.rs, Grope's unscrollable-chat fix).
+        let mut state = State::default();
+        seed_transcript_ref(&mut state, Mode::Light, transcript::Slice::Tail);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("transcript-scroll").is_some());
+        assert!(rt.find("transcript-column").is_some());
     }
 
     #[test]
