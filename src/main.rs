@@ -2723,9 +2723,7 @@ fn secret_catch_tray(s: &State, t: Tokens) -> El {
     if let Some(error) = &form.error {
         body = body.child(label(error, 12.0, 400.0, t.red).key("secret-error").wrap());
     }
-    let (message, failing) = form
-        .message()
-        .unwrap_or((String::new(), false));
+    let (message, failing) = form.message().unwrap_or((String::new(), false));
     let store_label = if form.busy {
         "Storing…"
     } else if replaces {

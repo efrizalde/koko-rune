@@ -1265,8 +1265,7 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
         } => {
             // v1 `SecretsStoreParams`: the add shape
             // plus `add_to_gitignore`.
-            let mut params =
-                secret_params(thread_id, project_id, env_key, file, Some(&value.0));
+            let mut params = secret_params(thread_id, project_id, env_key, file, Some(&value.0));
             params["add_to_gitignore"] = json!(add_to_gitignore);
             ("secrets.store", params)
         }
