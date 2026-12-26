@@ -6177,9 +6177,8 @@ fn palette(s: &State, t: Tokens) -> El {
         )));
     }
     let mut group = "";
-    let mut first_in_group = false;
     for (i, item) in items.iter().enumerate() {
-        first_in_group = item.group != group;
+        let first_in_group = item.group != group;
         if item.group != group {
             if !group.is_empty() {
                 list = list.child(el().h(1.0).mx(8.0).my(5.0).fill(t.wash(0.09)));
