@@ -15629,11 +15629,11 @@ mod tests {
         // opens find and closes the menu.
         let mut s = State::default();
         let mut tx = rune::Tx::default();
-        let press = |s: &mut State, tx: &mut rune::Tx, key: Key| {
+        let press = |s: &mut State, tx: &mut rune::Tx, k: Key| {
             key(
                 s,
                 &KeyEvent {
-                    key,
+                    key: k,
                     mods: rune::Mods::default(),
                 },
                 tx,
