@@ -3429,7 +3429,7 @@ struct State {
     /// Live `providers.list` catalog; empty = seeded rail.
     catalog: Vec<daemon::ProviderRow>,
     /// Ask the client for a force-refresh on the next poll.
-    pending_catalog_refresh: bool,
+    pub(crate) pending_catalog_refresh: bool,
     /// A send is in flight until its settle event.
     send_busy: bool,
     /// Running-turn delivery pick (v1 #249): false = Queue
@@ -4606,6 +4606,10 @@ impl State {
             self.rest.split_cache.clear();
             self.rest.active_pane = 0;
         }
+        // First-run gate (v1 `useOnboardingGate`): lists
+        // have landed, so brand-new installs open the flow
+        // and returning users get the completion mark.
+        onboarding::startup_gate(self, lists.projects.len(), lists.threads.len());
         self.request_open();
     }
 

@@ -8085,6 +8085,25 @@ fn agent_tile(name: &str, kind: &str, size: f32, t: Tokens) -> El {
         .child(inner)
 }
 
+/// The agents to list (v1 `selectableProviders` +
+/// primary.tsx): Cursor became Grok Build — its own
+/// entry only where it is still needed (Cursor working
+/// and no Grok Build yet); ACP agents list under
+/// "More agents", never here.
+pub(crate) fn listed_providers<'a>(
+    catalog: &'a [crate::daemon::ProviderRow],
+) -> Vec<&'a crate::daemon::ProviderRow> {
+    let grok = catalog.iter().find(|p| p.kind == "grok-build");
+    catalog
+        .iter()
+        .filter(|p| p.kind != "acp")
+        .filter(|p| match grok {
+            None => true,
+            Some(grok) => p.kind != "cursor" || (p.available && !grok.available),
+        })
+        .collect()
+}
+
 /// Installed agents (v1 InstalledAgents): version beside
 /// the name, status line, aligned check action + enable
 /// switch, chevron reveals the executable path. Rows are
@@ -8104,9 +8123,10 @@ fn installed_section(s: &State, t: Tokens) -> El {
             t,
         );
     }
+    let listed = listed_providers(&s.catalog);
     let mut rows = Vec::new();
-    let last = s.catalog.len().saturating_sub(1);
-    for (idx, provider) in s.catalog.iter().enumerate() {
+    let last = listed.len().saturating_sub(1);
+    for (idx, provider) in listed.into_iter().enumerate() {
         let kind = provider.kind.clone();
         let enabled = st
             .disabled_providers
@@ -16739,6 +16759,39 @@ pub fn schedules_view(s: &State, t: Tokens) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listed_providers_hides_cursor_behind_grok() {
+        // v1 selectableProviders: Cursor's entry only
+        // where still needed; acp never lists here.
+        let row = |kind: &str, available: bool| crate::daemon::ProviderRow {
+            kind: kind.to_owned(),
+            display_name: kind.to_owned(),
+            available,
+            unavailable_reason: None,
+            version: None,
+            binary_path: None,
+            supported_efforts: Vec::new(),
+            models: Vec::new(),
+            instances: Vec::new(),
+        };
+        let kinds = |catalog: &[crate::daemon::ProviderRow]| {
+            listed_providers(catalog)
+                .iter()
+                .map(|p| p.kind.clone())
+                .collect::<Vec<_>>()
+        };
+        let both = vec![
+            row("cursor", true),
+            row("grok-build", true),
+            row("acp", true),
+        ];
+        assert_eq!(kinds(&both), ["grok-build"]);
+        let cursor_only = vec![row("cursor", true), row("grok-build", false)];
+        assert_eq!(kinds(&cursor_only), ["cursor", "grok-build"]);
+        let no_grok = vec![row("cursor", true), row("codex", true)];
+        assert_eq!(kinds(&no_grok), ["cursor", "codex"]);
+    }
 
     #[test]
     fn nav_glyphs_match_ref_marks() {

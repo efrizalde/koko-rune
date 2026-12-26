@@ -79,6 +79,14 @@ pub(crate) fn go(s: &mut State, to: usize) {
         s.rest.onboard_visited[from] = true;
     }
     s.rest.onboard = Some(to);
+    // Agents entry probes detection once per run (v1
+    // `startDetection`): force-refresh the provider
+    // catalog; account summaries already ride the
+    // startup limits read the tiles fold from.
+    if to == 1 && s.client.is_some() && !s.rest.onboard_detected {
+        s.rest.onboard_detected = true;
+        s.pending_catalog_refresh = true;
+    }
     // Connect entry mints the live pairing QR (v1
     // ConnectScene effect on mount); seeded/offline
     // scenes hold no client and keep the placeholder.
@@ -222,13 +230,6 @@ fn completed_path() -> Option<std::path::PathBuf> {
 
 /// Whether the stored mark says the flow already ran
 /// (v1 `isCompleted`); missing/unreadable is false.
-/// The startup gate that reads this is still owed in
-/// the shell: nothing auto-opens onboarding live yet,
-/// so today the mark only persists.
-#[expect(
-    dead_code,
-    reason = "startup gate owed in the shell; mark persists meanwhile"
-)]
 pub(crate) fn load_completed() -> bool {
     completed_path().is_some_and(|path| load_completed_from(&path))
 }
@@ -324,6 +325,7 @@ pub(crate) fn finish(s: &mut State) {
 /// Settings About "Setup Again").
 pub(crate) fn reopen(s: &mut State) {
     engine_reset();
+    s.rest.onboard_detected = false;
     s.rest.onboard_visited = [false; 5];
     s.rest.onboard_card = None;
     s.rest.onboard_card_dismissed = false;
@@ -334,6 +336,86 @@ pub(crate) fn reopen(s: &mut State) {
     s.settings.reset_onboarding_invitation();
     s.settings.open = false;
     s.rest.onboard = Some(0);
+}
+
+/// The gate (v1 `model.ts` `shouldOnboard`): brand-new
+/// installs only — lists loaded, connected, nothing to
+/// open, never finished. `KOKO_ONBOARDING=1` forces it.
+pub(crate) fn should_onboard(
+    connected: bool,
+    projects: usize,
+    threads: usize,
+    thread_open: bool,
+    completed: bool,
+    forced: bool,
+) -> bool {
+    if !connected {
+        return false;
+    }
+    if forced {
+        return true;
+    }
+    !completed && projects == 0 && threads == 0 && !thread_open
+}
+
+/// A window with data and no completion mark is a
+/// returning user (v1 `isReturningUser`): record it so
+/// deleting everything later does not bring the flow back.
+pub(crate) fn is_returning_user(projects: usize, threads: usize, completed: bool) -> bool {
+    !completed && (projects > 0 || threads > 0)
+}
+
+/// `KOKO_ONBOARDING_SCENE` start scene (v1 `flow.ts`
+/// `resolveStartScene`; `prefs` means style).
+fn start_scene(raw: Option<&str>) -> usize {
+    match raw {
+        Some("agents") => 1,
+        Some("projects") => 2,
+        Some("style" | "prefs") => 3,
+        Some("connect") => 4,
+        _ => 0,
+    }
+}
+
+/// Startup gate (v1 `useOnboardingGate`), run when the
+/// project/thread lists land: open the flow for a
+/// brand-new install, write the mark for a returning
+/// user, settle either way. Seeded scenes hold no
+/// client and never gate. Latched once settled or
+/// while the flow is open, so importing projects does
+/// not close it under the user.
+pub(crate) fn startup_gate(s: &mut State, projects: usize, threads: usize) {
+    if s.client.is_none() || s.rest.onboard_gate_done || s.rest.onboard.is_some() {
+        return;
+    }
+    let forced = std::env::var("KOKO_ONBOARDING").is_ok_and(|v| v == "1");
+    let completed = load_completed();
+    let connected = s.conn == crate::daemon::Conn::Connected;
+    if should_onboard(
+        connected,
+        projects,
+        threads,
+        !s.open_thread.is_empty(),
+        completed,
+        forced,
+    ) {
+        s.rest.onboard_gate_done = true;
+        let scene = start_scene(std::env::var("KOKO_ONBOARDING_SCENE").ok().as_deref());
+        s.rest.onboard = Some(scene);
+        if scene == 1 {
+            s.rest.onboard_detected = true;
+            s.pending_catalog_refresh = true;
+        }
+    } else if connected && !forced && is_returning_user(projects, threads, completed) {
+        s.rest.onboard_gate_done = true;
+        if let Some(path) = completed_path()
+            && let Err(reason) = save_completed_to(&path)
+        {
+            eprintln!("onboarding completion not saved: {reason}");
+        }
+    } else if completed {
+        s.rest.onboard_gate_done = true;
+    }
 }
 
 /// Advance the Gargantua clock (poll, live only):
@@ -1295,6 +1377,28 @@ mod tests {
         assert_eq!(s.rest.intents.len(), 1);
         assert!(s.rest.intents[0].starts_with("sessions.import_all {"));
         assert!(s.rest.intents[0].contains(r#""root":"/work/alpha""#));
+    }
+
+    #[test]
+    fn startup_gate_rules_match_v1_model() {
+        // Brand-new: connected, empty, never finished.
+        assert!(should_onboard(true, 0, 0, false, false, false));
+        // Any data, a restored thread, or the mark: no.
+        assert!(!should_onboard(true, 1, 0, false, false, false));
+        assert!(!should_onboard(true, 0, 1, false, false, false));
+        assert!(!should_onboard(true, 0, 0, true, false, false));
+        assert!(!should_onboard(true, 0, 0, false, true, false));
+        // Not connected never opens, even forced.
+        assert!(!should_onboard(false, 0, 0, false, false, true));
+        // Forced opens on an existing data directory.
+        assert!(should_onboard(true, 3, 9, true, true, true));
+        assert!(is_returning_user(1, 0, false));
+        assert!(is_returning_user(0, 2, false));
+        assert!(!is_returning_user(0, 0, false));
+        assert!(!is_returning_user(1, 1, true));
+        assert_eq!(start_scene(Some("prefs")), 3);
+        assert_eq!(start_scene(Some("connect")), 4);
+        assert_eq!(start_scene(None), 0);
     }
 
     #[test]
