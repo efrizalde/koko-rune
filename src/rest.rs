@@ -12590,14 +12590,15 @@ mod tests {
         assert!(key(&mut s, &shift_j, &mut tx));
         assert_eq!(selected_task_indices(&s), vec![0, 1, 2]);
         // Batch status/priority apply to the selection only.
-        set_task_status_many(&mut s, &selected_task_indices(&s), TaskStatus::Todo);
+        let targets = selected_task_indices(&s);
+        set_task_status_many(&mut s, &targets, TaskStatus::Todo);
         assert!(
             s.rest.tasks[..3]
                 .iter()
                 .all(|t| t.status == TaskStatus::Todo)
         );
         assert_eq!(s.rest.tasks[3].status, TaskStatus::Todo);
-        set_task_priority_many(&mut s, &selected_task_indices(&s), 1);
+        set_task_priority_many(&mut s, &targets, 1);
         assert!(s.rest.tasks[..3].iter().all(|t| t.priority == 1));
         // Esc clears selection before focus.
         assert!(key(
