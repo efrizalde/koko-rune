@@ -4,17 +4,17 @@
 //! secondary line and in the accessible label). The dialog
 //! lists saved sessions from every provider
 //! (`sessions.list`, server-side search debounced 180ms)
-//! and resumes through `sessions.resume`. First page per
-//! provider only: v1's cursor paging, agent/project filter
-//! chips and machine scope are not ported yet
-//! (docs/delta-141-b.md).
+//! and resumes through `sessions.resume`. Cursor paging
+//! (v1 `SessionPager`) and the refresh button are ported
+//! (docs/termfind-r36.md); agent/project filter chips,
+//! provider availability and machine scope are not yet.
 
 use std::collections::HashMap;
 
 use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 use serde_json::{Value, json};
 
-use crate::{SEARCH, State, Tokens, font, label};
+use crate::{REFRESH, SEARCH, State, Tokens, font, label};
 
 /// Providers the picker asks (v1 `SESSION_PROVIDERS`).
 pub const SESSION_PROVIDERS: [&str; 8] = [
@@ -191,6 +191,7 @@ pub enum Call {
         provider: String,
         query: String,
         project_id: Option<String>,
+        cursor: Option<String>,
         generation: u64,
     },
     Resume {
@@ -225,6 +226,7 @@ impl Call {
                 provider,
                 query,
                 project_id,
+                cursor,
                 ..
             } => (
                 "sessions.list",
@@ -232,7 +234,7 @@ impl Call {
                     "provider": provider,
                     "project_id": project_id,
                     "query": query,
-                    "cursor": Value::Null,
+                    "cursor": cursor,
                 }),
             ),
             Self::Resume {
@@ -260,7 +262,27 @@ impl Call {
     }
 }
 
-/// Picker state (v1 SessionPicker subset).
+/// Fetches per load before giving the page back short
+/// (v1 `FETCHES_PER_LOAD`).
+const FETCHES_PER_LOAD: usize = 4;
+
+/// One provider's paging stream (v1 `Stream`): the last
+/// fetched batch, how much of it the pages have consumed,
+/// and the cursor for the next batch.
+#[derive(Debug, Default)]
+struct Stream {
+    kind: String,
+    cursor: Option<String>,
+    done: bool,
+    buffer: Vec<SessionRow>,
+    offset: usize,
+    cursors: Vec<String>,
+    inflight: bool,
+}
+
+/// Picker state (v1 SessionPicker + SessionPager subset).
+/// `rows` mirrors the shown page; `pages` keeps every
+/// loaded page so Previous/Next revisit without refetch.
 #[derive(Debug, Default)]
 pub struct Picker {
     pub open: bool,
@@ -268,14 +290,23 @@ pub struct Picker {
     pub rows: Vec<SessionRow>,
     /// Per-provider failures, provider order.
     pub errors: Vec<(String, String)>,
-    /// List calls still out for the current generation.
-    pub loading: usize,
+    /// A page load is in flight (v1 `listLoading`).
+    pub loading: bool,
     /// Row key being resumed.
     pub opening: Option<String>,
     pub resume_error: Option<String>,
     pub selected: usize,
     pub project_id: Option<String>,
     pub outbox: Vec<Call>,
+    /// Shown page index.
+    pub page: usize,
+    pages: Vec<Vec<SessionRow>>,
+    streams: Vec<Stream>,
+    seen: Vec<String>,
+    additions: Vec<SessionRow>,
+    room: usize,
+    rounds: usize,
+    target_page: usize,
     generation: u64,
     searched: String,
     query_changed_at: Option<f64>,
@@ -303,18 +334,158 @@ impl Picker {
     fn search(&mut self) {
         self.generation += 1;
         self.rows.clear();
+        self.pages.clear();
+        self.page = 0;
         self.errors.clear();
         self.selected = 0;
-        self.loading = SESSION_PROVIDERS.len();
-        for provider in SESSION_PROVIDERS {
-            self.outbox.push(Call::List {
-                provider: provider.to_owned(),
-                query: self.query.text.trim().to_owned(),
-                project_id: self.project_id.clone(),
-                generation: self.generation,
-            });
-        }
+        self.seen.clear();
+        self.streams = SESSION_PROVIDERS
+            .iter()
+            .map(|kind| Stream {
+                kind: (*kind).to_owned(),
+                ..Stream::default()
+            })
+            .collect();
         self.searched = self.query.text.clone();
+        self.load(0);
+    }
+
+    /// Refresh button (v1 `sessions-refresh`): drop every
+    /// page/cursor and re-ask from the first batch.
+    pub fn refresh(&mut self) {
+        if self.open && self.opening.is_none() {
+            self.search();
+        }
+    }
+
+    /// More rows may exist: a buffered batch is not fully
+    /// consumed, or a provider has a next cursor (v1
+    /// `SessionPager.hasMore`).
+    pub fn has_more(&self) -> bool {
+        self.streams
+            .iter()
+            .any(|stream| stream.offset < stream.buffer.len() || !stream.done)
+    }
+
+    /// Loaded page count (v1 `SessionPager.lastPage + 1`).
+    pub fn pages_len(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Previous/Next/Load-more (v1 `navigate`): a loaded
+    /// page shows at once; past the last loaded page a new
+    /// load fills it.
+    pub fn navigate(&mut self, page: usize) {
+        if self.loading || self.opening.is_some() {
+            return;
+        }
+        if page < self.pages.len() {
+            self.page = page;
+            self.rows = self.pages[page].clone();
+            self.selected = 0;
+        } else if self.has_more() {
+            self.load(page);
+        }
+    }
+
+    /// Start filling the tail page (or a fresh page when
+    /// the tail is full) up to `SESSION_PAGE_SIZE` rows
+    /// (v1 `SessionPager.load`).
+    fn load(&mut self, target: usize) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        self.target_page = target;
+        self.rounds = 0;
+        self.additions.clear();
+        self.room = match self.pages.last() {
+            Some(tail) if tail.len() < SESSION_PAGE_SIZE => SESSION_PAGE_SIZE - tail.len(),
+            _ => SESSION_PAGE_SIZE,
+        };
+        self.pump();
+    }
+
+    /// Drive the current load: refill exhausted streams
+    /// (an unfetched head might outrank every buffered
+    /// row), else merge the newest buffered row, until the
+    /// page is full, nothing is left, or the fetch-round
+    /// cap gives the page back short.
+    fn pump(&mut self) {
+        loop {
+            if self.additions.len() >= self.room {
+                break;
+            }
+            let refill: Vec<usize> = self
+                .streams
+                .iter()
+                .enumerate()
+                .filter(|(_, stream)| {
+                    !stream.done && !stream.inflight && stream.offset == stream.buffer.len()
+                })
+                .map(|(at, _)| at)
+                .collect();
+            if !refill.is_empty() {
+                if self.rounds >= FETCHES_PER_LOAD {
+                    break;
+                }
+                self.rounds += 1;
+                for at in refill {
+                    let stream = &mut self.streams[at];
+                    stream.inflight = true;
+                    self.outbox.push(Call::List {
+                        provider: stream.kind.clone(),
+                        query: self.query.text.trim().to_owned(),
+                        project_id: self.project_id.clone(),
+                        cursor: stream.cursor.clone(),
+                        generation: self.generation,
+                    });
+                }
+                return;
+            }
+            if self.streams.iter().any(|stream| stream.inflight) {
+                return;
+            }
+            // Newest buffered head wins, key tiebreak.
+            let best = self
+                .streams
+                .iter()
+                .enumerate()
+                .filter_map(|(at, stream)| stream.buffer.get(stream.offset).map(|row| (at, row)))
+                .min_by(|(_, a), (_, b)| {
+                    b.session
+                        .updated_at
+                        .cmp(&a.session.updated_at)
+                        .then_with(|| a.key.cmp(&b.key))
+                })
+                .map(|(at, _)| at);
+            let Some(at) = best else { break };
+            let stream = &mut self.streams[at];
+            let row = stream.buffer[stream.offset].clone();
+            stream.offset += 1;
+            if !self.seen.contains(&row.key) {
+                self.seen.push(row.key.clone());
+                self.additions.push(row);
+            }
+        }
+        self.commit();
+    }
+
+    /// Settle a load: additions top up a short tail page
+    /// or become a new page; the target page (clamped to
+    /// the last loaded) shows, selection back to the top.
+    fn commit(&mut self) {
+        self.loading = false;
+        if !self.additions.is_empty() {
+            let additions = std::mem::take(&mut self.additions);
+            match self.pages.last_mut() {
+                Some(tail) if tail.len() < SESSION_PAGE_SIZE => tail.extend(additions),
+                _ => self.pages.push(additions),
+            }
+        }
+        self.page = self.target_page.min(self.pages.len().saturating_sub(1));
+        self.rows = self.pages.get(self.page).cloned().unwrap_or_default();
+        self.selected = 0;
     }
 
     /// Query differs from the last searched one: poll must
@@ -362,24 +533,57 @@ impl Picker {
                 if *generation != self.generation || !self.open {
                     return None;
                 }
-                self.loading = self.loading.saturating_sub(1);
+                let at = self
+                    .streams
+                    .iter()
+                    .position(|stream| &stream.kind == provider)?;
+                self.streams[at].inflight = false;
                 match result {
                     Ok(value) => {
-                        for row in parse_sessions(&value, projects) {
-                            if !self.rows.iter().any(|held| held.key == row.key) {
-                                self.rows.push(row);
-                            }
-                        }
+                        let mut rows = parse_sessions(&value, projects);
                         // Newest first, key tiebreak (v1 pager).
-                        self.rows.sort_by(|a, b| {
+                        rows.sort_by(|a, b| {
                             b.session
                                 .updated_at
                                 .cmp(&a.session.updated_at)
                                 .then_with(|| a.key.cmp(&b.key))
                         });
-                        self.rows.truncate(SESSION_PAGE_SIZE);
+                        let next = value
+                            .get("next_cursor")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let stream = &mut self.streams[at];
+                        stream.buffer = rows;
+                        stream.offset = 0;
+                        match next {
+                            Some(cursor) if stream.cursors.contains(&cursor) => {
+                                // v1 repeated-page guard.
+                                stream.done = true;
+                                self.errors.push((
+                                    provider.clone(),
+                                    "The agent repeated a session page. Refresh to try again."
+                                        .to_owned(),
+                                ));
+                            }
+                            Some(cursor) => {
+                                stream.cursors.push(cursor.clone());
+                                stream.cursor = Some(cursor);
+                            }
+                            None => {
+                                stream.cursor = None;
+                                stream.done = true;
+                            }
+                        }
                     }
-                    Err(reason) => self.errors.push((provider.clone(), reason)),
+                    Err(reason) => {
+                        self.streams[at].done = true;
+                        if !self.errors.iter().any(|(kind, _)| kind == provider) {
+                            self.errors.push((provider.clone(), reason));
+                        }
+                    }
+                }
+                if self.loading {
+                    self.pump();
                 }
                 None
             }
@@ -526,8 +730,8 @@ pub fn view(s: &State, t: Tokens) -> El {
         }
         list = list.child(row_el);
     }
-    if picker.loading > 0 || picker.rows.is_empty() {
-        let (head, sub) = if picker.loading > 0 {
+    if picker.loading || picker.rows.is_empty() {
+        let (head, sub) = if picker.loading {
             (
                 if picker.query.text.trim().is_empty() {
                     "Finding saved sessions…"
@@ -540,6 +744,12 @@ pub fn view(s: &State, t: Tokens) -> El {
             (
                 "Sessions couldn’t be loaded",
                 "Check the agent details below and refresh to retry.",
+            )
+        } else if picker.has_more() {
+            // v1: an empty batch with a next cursor.
+            (
+                "No matches in this batch",
+                "Load more sessions to keep looking.",
             )
         } else if !picker.query.text.trim().is_empty() {
             ("", "Try another title, folder, or session ID.")
@@ -562,6 +772,54 @@ pub fn view(s: &State, t: Tokens) -> El {
                 .child(label(&head, 14.0, 500.0, t.text).wrap())
                 .child(label(sub, 13.0, 400.0, t.dim(0.62)).wrap()),
         );
+    }
+
+    // Previous / Next / Load more (v1 pager row): shown
+    // past the first page or while more may exist.
+    let has_next = picker.has_more() || picker.page + 1 < picker.pages_len();
+    if picker.page > 0 || has_next {
+        let busy = picker.loading || picker.opening.is_some();
+        let ghost = |key: &str, text: &str, target: usize| {
+            let mut button = row()
+                .key(key.to_owned())
+                .role("button")
+                .label(text.to_owned())
+                .h(32.0)
+                .items_center()
+                .px(12.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .child(label(
+                    text,
+                    13.0,
+                    500.0,
+                    if busy { t.dim(0.45) } else { t.text },
+                ));
+            if !busy {
+                button = button.on_press(move |s: &mut State| s.sessions.navigate(target));
+            }
+            button
+        };
+        let mut pager = row().justify_center().gap(12.0).py(8.0);
+        if picker.page > 0 {
+            pager = pager.child(ghost(
+                "sessions-previous",
+                "Previous sessions",
+                picker.page - 1,
+            ));
+        }
+        if has_next {
+            pager = pager.child(ghost(
+                "sessions-next",
+                if picker.rows.len() == SESSION_PAGE_SIZE {
+                    "Next sessions"
+                } else {
+                    "Load more sessions"
+                },
+                picker.page + 1,
+            ));
+        }
+        list = list.child(pager);
     }
     let mut panel = col()
         .key("sessions-dialog")
@@ -589,6 +847,17 @@ pub fn view(s: &State, t: Tokens) -> El {
                             400.0,
                             t.dim(0.68),
                         )),
+                )
+                .child(
+                    el().key("sessions-refresh")
+                        .role("button")
+                        .label("Refresh sessions")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.05))
+                        .on_press(|s: &mut State| s.sessions.refresh())
+                        .child(icon(&REFRESH, 14.0).color(t.dim(0.62))),
                 )
                 .child(
                     el().key("sessions-close")
@@ -682,7 +951,7 @@ pub fn view(s: &State, t: Tokens) -> El {
             ))
             .child(el().grow(1.0))
             .child({
-                let enabled = selected.is_some() && picker.loading == 0 && picker.opening.is_none();
+                let enabled = selected.is_some() && !picker.loading && picker.opening.is_none();
                 let at = picker.selected;
                 let mut button = row()
                     .key("sessions-resume")
@@ -808,10 +1077,21 @@ mod tests {
                 json!({"provider": "claude-code", "project_id": "p1", "query": "", "cursor": null})
             )
         );
-        let call = picker.outbox[0].clone();
+        let calls: Vec<Call> = std::mem::take(&mut picker.outbox);
         let projects = vec![("koko".to_owned(), "/work/koko".to_owned())];
+        // The page commits once every provider settles
+        // (v1 pager refill waits for the whole round).
+        for call in &calls[1..] {
+            picker.apply(
+                call,
+                Ok(json!({"sessions": [], "next_cursor": null})),
+                &projects,
+            );
+        }
+        assert!(picker.loading);
+        assert!(picker.rows.is_empty());
         picker.apply(
-            &call,
+            &calls[0],
             Ok(json!({"sessions": [{
                 "provider": "claude-code", "id": "a", "title": "Fix",
                 "cwd": "/work/koko/src", "updated_at": "2026-12-23T00:00:00Z",
@@ -819,6 +1099,8 @@ mod tests {
             }], "next_cursor": null})),
             &projects,
         );
+        assert!(!picker.loading);
+        assert!(!picker.has_more());
         assert_eq!(picker.rows.len(), 1);
         assert_eq!(picker.rows[0].folder, "koko");
         picker.resume(0);
@@ -829,5 +1111,125 @@ mod tests {
             Some("t9".to_owned())
         );
         assert!(!picker.open);
+    }
+
+    fn session_json(provider: &str, id: &str, updated_at: &str) -> Value {
+        json!({
+            "provider": provider, "id": id, "title": id,
+            "cwd": "/work/koko", "updated_at": updated_at,
+            "thread_id": null,
+        })
+    }
+
+    /// Settle every queued list call: `answer` for the
+    /// named provider, empty/done for the rest.
+    fn settle(picker: &mut Picker, provider: &str, answer: Value) {
+        let calls: Vec<Call> = std::mem::take(&mut picker.outbox);
+        for call in &calls {
+            let mine = matches!(call, Call::List { provider: kind, .. } if kind == provider);
+            picker.apply(
+                call,
+                Ok(if mine {
+                    answer.clone()
+                } else {
+                    json!({"sessions": [], "next_cursor": null})
+                }),
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn pager_follows_cursors_and_tops_up_the_tail_page() {
+        let mut picker = Picker::default();
+        picker.open(None);
+        settle(
+            &mut picker,
+            "claude-code",
+            json!({"sessions": [session_json("claude-code", "a", "2026-12-23T02:00:00Z")],
+                   "next_cursor": "c1"}),
+        );
+        // The load keeps filling the page (v1): it follows
+        // the cursor at once, asking only that provider.
+        assert!(picker.loading);
+        assert_eq!(picker.outbox.len(), 1);
+        assert_eq!(
+            picker.outbox[0].rpc().1,
+            json!({"provider": "claude-code", "project_id": null, "query": "", "cursor": "c1"})
+        );
+        settle(
+            &mut picker,
+            "claude-code",
+            json!({"sessions": [session_json("claude-code", "b", "2026-12-23T01:00:00Z"),
+                                session_json("claude-code", "a", "2026-12-23T02:00:00Z")],
+                   "next_cursor": null}),
+        );
+        assert_eq!(picker.page, 0);
+        assert_eq!(picker.rows.len(), 2, "duplicate key seen once");
+        assert!(!picker.has_more());
+    }
+
+    #[test]
+    fn pager_pages_past_a_full_page_and_back() {
+        let mut picker = Picker::default();
+        picker.open(None);
+        let sessions: Vec<Value> = (0..=SESSION_PAGE_SIZE)
+            .map(|at| {
+                session_json(
+                    "codex",
+                    &format!("s{at}"),
+                    &format!("2026-12-23T00:{:02}:{:02}Z", at / 60, at % 60),
+                )
+            })
+            .collect();
+        settle(
+            &mut picker,
+            "codex",
+            json!({"sessions": sessions, "next_cursor": null}),
+        );
+        assert_eq!(picker.rows.len(), SESSION_PAGE_SIZE);
+        assert!(picker.has_more(), "one buffered row left");
+        picker.navigate(1);
+        assert!(picker.outbox.is_empty(), "buffered, no refetch");
+        assert_eq!(picker.page, 1);
+        assert_eq!(picker.rows.len(), 1);
+        assert!(!picker.has_more());
+        picker.navigate(0);
+        assert_eq!(picker.page, 0);
+        assert_eq!(picker.rows.len(), SESSION_PAGE_SIZE);
+    }
+
+    #[test]
+    fn pager_repeated_cursor_errors_and_refresh_reasks() {
+        let mut picker = Picker::default();
+        picker.open(None);
+        settle(
+            &mut picker,
+            "pi",
+            json!({"sessions": [], "next_cursor": "same"}),
+        );
+        assert!(picker.rows.is_empty());
+        assert!(picker.has_more());
+        // The filling load already re-asked with the cursor.
+        settle(
+            &mut picker,
+            "pi",
+            json!({"sessions": [], "next_cursor": "same"}),
+        );
+        assert!(!picker.has_more());
+        assert_eq!(
+            picker.errors,
+            [(
+                "pi".to_owned(),
+                "The agent repeated a session page. Refresh to try again.".to_owned()
+            )]
+        );
+        // Refresh drops pages/cursors/errors and re-asks
+        // every provider from a null cursor.
+        picker.refresh();
+        assert!(picker.errors.is_empty());
+        assert!(picker.loading);
+        assert_eq!(picker.outbox.len(), SESSION_PROVIDERS.len());
+        assert_eq!(picker.outbox[0].rpc().1["cursor"], Value::Null);
     }
 }

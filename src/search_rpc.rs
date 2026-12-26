@@ -443,55 +443,134 @@ pub fn first_index_from(hits: &[FindHit], seq: Option<i64>) -> Option<usize> {
     Some(hits.iter().position(|hit| hit.seq >= seq).unwrap_or(last))
 }
 
+/// One decomposed piece of the original text (v1
+/// `Decomposed`): the piece, the original char's byte
+/// range, and whether it is a combining mark.
+struct Decomposed {
+    ch: char,
+    start: usize,
+    end: usize,
+    mark: bool,
+}
+
+/// v1 `decompose`: per original char, lowercase then NFD,
+/// then canonical ordering of each combining-mark run
+/// (stable, by combining class). A mark is a char with a
+/// non-zero combining class, plus U+0345 itself (v1's
+/// `isMark` ordering trick).
+fn decompose(text: &str) -> Vec<Decomposed> {
+    let mut out = Vec::new();
+    for (at, ch) in text.char_indices() {
+        let folded: String = ch.to_lowercase().collect();
+        for part in rune_unicode::to_nfd(&folded).chars() {
+            out.push(Decomposed {
+                ch: part,
+                start: at,
+                end: at + ch.len_utf8(),
+                mark: part == '\u{345}' || rune_unicode::canonical_combining_class(part) != 0,
+            });
+        }
+    }
+    let mut run = 0;
+    while run < out.len() {
+        if !out[run].mark {
+            run += 1;
+            continue;
+        }
+        let mut end = run + 1;
+        while end < out.len() && out[end].mark {
+            end += 1;
+        }
+        out[run..end].sort_by_key(|part| rune_unicode::canonical_combining_class(part.ch));
+        run = end;
+    }
+    out
+}
+
 /// Non-overlapping match ranges of `query` in `text`, in
 /// order, as UTF-8 byte ranges, case-insensitive (v1
-/// `findRanges(text, query, false)`). A query holding a
-/// newline never matches (v1). Deviation: v1 mirrors the
-/// daemon's NFD/grapheme-edge matcher; this folds each
-/// char with `to_lowercase` and matches whole chars, so
-/// composed/decomposed spellings of an accented letter
-/// do not cross-match here (docs/search-r5.md).
+/// `findRanges(text, query, false)`, find/model.ts at
+/// 6b5042c). A query holding a newline never matches.
+/// The daemon's matcher mirrored: both sides decompose
+/// (NFD after per-char lowercasing) so composed and
+/// decomposed spellings cross-match, a match must start
+/// and end where a character ends (a starter plus its
+/// combining marks; a Hangul syllable's jamo are one
+/// character), and each range widens to whole grapheme
+/// clusters (v1 `expandRangesToGraphemes`).
 pub fn find_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
     if query.is_empty() || query.contains(['\n', '\r']) {
         return Vec::new();
     }
-    // Folded haystack + needle with a byte map back to the
-    // original: folding can change a char's byte length.
-    let fold = |src: &str| {
-        let mut folded = String::new();
-        let mut map = Vec::new();
-        for (at, ch) in src.char_indices() {
-            for lower in ch.to_lowercase() {
-                let start = folded.len();
-                folded.push(lower);
-                map.push((start, at, at + ch.len_utf8()));
-            }
-        }
-        (folded, map)
-    };
-    let (haystack, map) = fold(text);
-    let (needle, _) = fold(query);
-    if needle.is_empty() {
+    let needle: String = decompose(query).iter().map(|part| part.ch).collect();
+    let parts = decompose(text);
+    let haystack: String = parts.iter().map(|part| part.ch).collect();
+    if needle.is_empty() || haystack.is_empty() {
         return Vec::new();
     }
-    let mut ranges = Vec::new();
+    // Byte offset in the haystack -> part index.
+    let mut index_at = std::collections::HashMap::new();
+    let mut at = 0;
+    for (index, part) in parts.iter().enumerate() {
+        index_at.insert(at, index);
+        at += part.ch.len_utf8();
+    }
+    let is_lead = |ch: char| {
+        ('\u{1100}'..='\u{115f}').contains(&ch) || ('\u{a960}'..='\u{a97c}').contains(&ch)
+    };
+    let is_vowel = |ch: char| {
+        ('\u{1160}'..='\u{11a7}').contains(&ch) || ('\u{d7b0}'..='\u{d7c6}').contains(&ch)
+    };
+    let is_tail = |ch: char| {
+        ('\u{11a8}'..='\u{11ff}').contains(&ch) || ('\u{d7cb}'..='\u{d7fb}').contains(&ch)
+    };
+    // Whether a match may start/end before part `index`
+    // (v1 `edgeBefore`).
+    let edge_before = |index: usize| {
+        let part = &parts[index];
+        if part.mark {
+            return false;
+        }
+        if is_vowel(part.ch) && index > 0 && is_lead(parts[index - 1].ch) {
+            return false;
+        }
+        !(is_tail(part.ch)
+            && index > 1
+            && is_vowel(parts[index - 1].ch)
+            && is_lead(parts[index - 2].ch))
+    };
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut from = 0;
     while let Some(rel) = haystack[from..].find(&needle) {
         let start = from + rel;
         let end = start + needle.len();
-        // Both ends must land on folded-char boundaries
-        // that map to original chars (a match never starts
-        // or ends inside one char's folding).
-        let first = map.iter().find(|(at, _, _)| *at == start);
-        let past = map.iter().find(|(at, _, _)| *at == end);
-        if let (Some((_, orig_start, _)), Some((_, orig_end, _))) = (first, past) {
-            ranges.push((*orig_start, *orig_end));
-            from = end;
-        } else if end == haystack.len()
-            && let Some((_, orig_start, _)) = first
+        let first = index_at.get(&start).copied();
+        let past = if end == haystack.len() {
+            Some(parts.len())
+        } else {
+            index_at.get(&end).copied()
+        };
+        if let (Some(first), Some(past)) = (first, past)
+            && first < past
+            && (first == 0 || edge_before(first))
+            && (past == parts.len() || edge_before(past))
         {
-            ranges.push((*orig_start, text.len()));
-            break;
+            let covered = &parts[first..past];
+            let range = (
+                covered.iter().map(|part| part.start).min().unwrap_or(0),
+                covered.iter().map(|part| part.end).max().unwrap_or(0),
+            );
+            // Widen to whole graphemes, merging overlaps
+            // the widening creates.
+            let widened = (
+                rune_unicode::floor_grapheme_boundary(text, range.0),
+                rune_unicode::ceil_grapheme_boundary(text, range.1),
+            );
+            match ranges.last_mut() {
+                Some(last) if widened.0 < last.1 => last.1 = last.1.max(widened.1),
+                _ => ranges.push(widened),
+            }
+            from = end;
         } else {
             // A refused candidate may overlap a real match,
             // so step one char, not past it (v1).
@@ -772,6 +851,35 @@ mod tests {
         assert_eq!(nth_match("a swap", "swap", 5), Some(2), "clamps to last");
         assert_eq!(nth_match("none", "swap", 0), None);
         assert_eq!(matches_before("swap swap swap", "swap", 10), 2);
+    }
+
+    #[test]
+    fn find_ranges_nfd_cross_matches_like_v1() {
+        // Composed query, decomposed text and back (v1
+        // find/model.ts decompose): ranges cover the whole
+        // original character(s).
+        assert_eq!(find_ranges("cafe\u{301} x", "caf\u{e9}"), [(0, 6)]);
+        assert_eq!(find_ranges("caf\u{e9} x", "cafe\u{301}"), [(0, 5)]);
+        assert_eq!(find_ranges("CAF\u{c9}", "cafe\u{301}"), [(0, 5)]);
+        // A starter never matches half of a letter carrying
+        // a further mark (character-edge rule).
+        assert!(find_ranges("caf\u{e9}", "e").is_empty());
+        assert!(find_ranges("cafe\u{301}\u{327}", "caf\u{e9}").is_empty());
+        // Canonical ordering: marks typed out of class
+        // order still match the composed query.
+        assert_eq!(find_ranges("a\u{327}\u{301}", "\u{e1}\u{327}"), [(0, 5)]);
+        // Hangul jamo are one character: a lone lead jamo
+        // does not match inside a syllable, the syllable
+        // spelled as jamo does.
+        assert!(find_ranges("\u{ac01}", "\u{1100}").is_empty());
+        assert_eq!(
+            find_ranges("\u{ac01}", "\u{1100}\u{1161}\u{11a8}"),
+            [(0, 3)]
+        );
+        // Grapheme widening: a ZWJ emoji match covers the
+        // whole cluster, never half of it.
+        let family = "x\u{1f468}\u{200d}\u{1f469}y";
+        assert_eq!(find_ranges(family, "\u{1f468}"), [(1, 12)]);
     }
 
     #[test]
