@@ -14869,13 +14869,13 @@ fn sync_stored_drafts(s: &mut State) {
     };
     drafts::keep(&mut s.stored_drafts, drafts::FREE_KEY, &free);
     let pal_open = current_pal(s).map(|pal| pal.id.clone());
-    let mut index = 0;
     let mut visited: Vec<(String, String)> = Vec::new();
-    for th in s
+    for (index, th) in s
         .projects
         .iter()
         .flat_map(|p| p.threads.iter())
         .chain(s.recents.iter())
+        .enumerate()
     {
         if !th.id.is_empty() {
             let live = index == s.selected && !s.new_chat && pal_open.is_none();
@@ -14886,7 +14886,6 @@ fn sync_stored_drafts(s: &mut State) {
             };
             visited.push((drafts::thread_key(&th.id), text));
         }
-        index += 1;
     }
     for (key, text) in visited {
         drafts::keep(&mut s.stored_drafts, &key, &text);
