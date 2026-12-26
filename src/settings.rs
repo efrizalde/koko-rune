@@ -348,6 +348,7 @@ pub const AGENTS_TAB: usize = 5;
 pub const ACCOUNTS_TAB: usize = 6;
 pub const TOOLS_TAB: usize = 8;
 pub const DEVICES_TAB: usize = 14;
+pub const COMPUTER_TAB: usize = 12;
 
 /// Index of the Appearance tab in `TABS` (v1 order); the
 /// theme search entries below land here.
@@ -1458,6 +1459,9 @@ pub enum Call {
     /// `storage.reclaim {}`: start compacting (v1
     /// Reclaim space / Try again press).
     StorageReclaim,
+    /// `computer.status {}`: Computer use driver status
+    /// (v1 Computer.tsx poll on tab entry).
+    ComputerStatus,
     /// Pals saved memories (v1 `pals/memory.ts`):
     /// scopes/list/search/read/update/delete.
     Memory(crate::pals_memory::MemCall),
@@ -1561,6 +1565,7 @@ impl Call {
             Self::ScheduleMarkSeen(id) => ("schedules.mark_seen", json!({ "id": id })),
             Self::StorageStats => ("storage.stats", json!({})),
             Self::StorageReclaim => ("storage.reclaim", json!({})),
+            Self::ComputerStatus => ("computer.status", json!({})),
             Self::Memory(call) => call.rpc(),
         }
     }
@@ -1582,6 +1587,7 @@ impl Call {
                 | Self::ScheduleRuns(_)
                 | Self::SchedulePreview { .. }
                 | Self::StorageStats
+                | Self::ComputerStatus
         )
     }
 }
@@ -2617,6 +2623,11 @@ pub struct Settings {
     /// A `storage.reclaim` press is awaiting its settle
     /// (v1 `starting` busy guard).
     pub storage_starting: bool,
+    /// Last `computer.status` answer; `None` = not read
+    /// yet (v1 "Checking…" Driver row).
+    pub computer: Option<crate::computer_rpc::ComputerStatus>,
+    /// The status read refused with nothing held.
+    pub computer_error: bool,
     /// Pals saved memories + Settings > Memory
     /// (v1 6b5042c; src/pals_memory.rs).
     pub memory: crate::pals_memory::MemoryState,
@@ -2834,6 +2845,8 @@ impl Default for Settings {
             memory: crate::pals_memory::MemoryState::default(),
             storage_error: false,
             storage_starting: false,
+            computer: None,
+            computer_error: false,
             daemon_version: String::new(),
             daemon_protocol: 0,
             daemon_host: String::new(),
@@ -4187,6 +4200,15 @@ impl Settings {
                     stats.reclaim = crate::storage_rpc::Reclaim::Failed;
                 }
                 self.queue_call(Call::StorageStats);
+            }
+            (Call::ComputerStatus, Ok(value)) => {
+                self.computer = Some(crate::computer_rpc::ComputerStatus::parse(&value));
+                self.computer_error = false;
+            }
+            (Call::ComputerStatus, Err(_)) => {
+                // Held status stays painted; the error
+                // word only shows while nothing was read.
+                self.computer_error = true;
             }
             (Call::Registry, Ok(value)) => {
                 self.registry = Some(parse_registry(&value));
@@ -5871,6 +5893,19 @@ fn nav(s: &State, t: Tokens) -> El {
                             .any(|out| matches!(out, Out::Call(Call::StorageStats)));
                         if s.client.is_some() && !stats_asked {
                             s.settings.queue_call(Call::StorageStats);
+                        }
+                    }
+                    if i == COMPUTER_TAB {
+                        // v1 Computer.tsx polls computer.status
+                        // on mount; fresh read on every entry
+                        // (no idle poll once ready here).
+                        let asked = s
+                            .settings
+                            .outbox
+                            .iter()
+                            .any(|out| matches!(out, Out::Call(Call::ComputerStatus)));
+                        if s.client.is_some() && !asked {
+                            s.settings.queue_call(Call::ComputerStatus);
                         }
                     }
                 })
@@ -9374,6 +9409,48 @@ fn about_rows(st: &Settings, t: Tokens) -> Vec<El> {
     rows
 }
 
+/// Computer use > Setup rows: seeded scenes keep the v1
+/// reference seed ("Ready"); live, the Driver row paints
+/// the real `computer.status` answer (asked on tab
+/// entry) and each failing doctor check gets its own
+/// row (v1 CheckRow/problem rows), instead of the old
+/// permanent live "Checking…".
+fn computer_setup_rows(st: &Settings, live: On, t: Tokens) -> Vec<El> {
+    if live == On::No {
+        return vec![value_row(
+            "Driver",
+            "Accessibility and screen recording for agent control.",
+            "Ready",
+            t,
+        )];
+    }
+    let read = match (&st.computer, st.computer_error) {
+        (Some(status), _) => crate::computer_rpc::StatusRead::Held(status),
+        (None, true) => crate::computer_rpc::StatusRead::Failed,
+        (None, false) => crate::computer_rpc::StatusRead::Checking,
+    };
+    let (value, desc) = crate::computer_rpc::driver_row(read);
+    let mut rows = vec![value_row("Driver", &desc, &value, t)];
+    if let Some(status) = &st.computer {
+        for check in status.problems() {
+            let desc = match &check.fix {
+                Some(fix) if !check.message.is_empty() => {
+                    format!("{} {fix}", check.message)
+                }
+                Some(fix) => fix.clone(),
+                None => check.message.clone(),
+            };
+            rows.push(value_row(
+                &crate::computer_rpc::check_title(&check.name),
+                &desc,
+                "Not ready",
+                t,
+            ));
+        }
+    }
+    rows
+}
+
 fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
     let st = &s.settings;
     // Live = a daemon settings document is held. The
@@ -9517,16 +9594,7 @@ fn generic_pane(s: &State, t: Tokens, id: &str) -> Vec<El> {
                 ],
                 t,
             ),
-            section(
-                "Setup",
-                vec![value_row(
-                    "Driver",
-                    "Accessibility and screen recording for agent control.",
-                    if live { "Checking…" } else { "Ready" },
-                    t,
-                )],
-                t,
-            ),
+            section("Setup", computer_setup_rows(st, live.into(), t), t),
         ],
         "background" => vec![section(
             "Background",
@@ -17102,6 +17170,40 @@ mod tests {
             Some(&serde_json::json!(true))
         );
         assert_eq!(st.outbox.last(), Some(&Out::SettingsDoc));
+    }
+
+    #[test]
+    fn computer_status_folds_like_v1() {
+        assert_eq!(TABS[COMPUTER_TAB].id, "computer");
+        assert_eq!(
+            Call::ComputerStatus.rpc(),
+            ("computer.status", serde_json::json!({}))
+        );
+        assert!(!Call::ComputerStatus.is_mutation());
+        let mut st = Settings::default();
+        // Refused with nothing held: error word, no claim.
+        st.apply_call(&Call::ComputerStatus, Err("nope".to_owned()));
+        assert!(st.computer.is_none() && st.computer_error);
+        st.apply_call(
+            &Call::ComputerStatus,
+            Ok(serde_json::json!({
+                "supported": true, "enabled": true, "installed": true,
+                "version": "1.0", "required_version": "1.0", "signed": true,
+                "accessibility": "granted", "screen_recording": "granted",
+                "ready": true, "checks": [], "driver": "cua_driver",
+            })),
+        );
+        assert!(!st.computer_error);
+        assert_eq!(
+            crate::computer_rpc::driver_row(crate::computer_rpc::StatusRead::Held(
+                st.computer.as_ref().unwrap()
+            ))
+            .0,
+            "Ready"
+        );
+        // A later refusal keeps the held status painted.
+        st.apply_call(&Call::ComputerStatus, Err("gone".to_owned()));
+        assert!(st.computer.as_ref().is_some_and(|c| c.ready));
     }
 
     #[test]
