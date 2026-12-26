@@ -7,7 +7,7 @@ use crate::onboarding::{
     HOME_G, Selected, brand, card_bg, finish, go, scene_header, step_bar, step_footer,
     write_setting,
 };
-use crate::rest::{ghost, segmented};
+use crate::rest::segmented;
 use crate::settings::{On, switch};
 use crate::{AGENTS, MARK, State, Tokens, hue, label};
 
@@ -445,6 +445,71 @@ pub(crate) fn connect_scene(s: &State, t: Tokens) -> El {
             .child(label(title, 15.0, 600.0, t.text))
             .child(label(desc, 12.5, 400.0, t.dim(0.62)).wrap())
     };
+    // Live pairing QR (v1 ConnectScene): the invitation
+    // minted on scene entry paints in the 144 tile
+    // (126 QR on white), spinner while it builds, the
+    // placeholder copy when no reachable address settled.
+    let qr_tile = match &s.settings.onboard_invite {
+        Some(link) => crate::settings::qr_tile(link, 144.0).key("onboarding-pair-qr"),
+        None => el()
+            .size(144.0, 144.0)
+            .radius(12.0)
+            .center()
+            .fill(t.wash(0.03))
+            .border(1.0, t.border_light())
+            .child(if s.settings.onboard_invite_busy {
+                crate::spinner(s, t, 18.0)
+            } else {
+                label(
+                    "Open Pairing options below to generate a code.",
+                    11.5,
+                    400.0,
+                    t.dim(0.45),
+                )
+                .w(116.0)
+                .wrap()
+            }),
+    };
+    let mut pair_buttons = row().gap(8.0);
+    if let Some(link) = &s.settings.onboard_invite {
+        let link = link.clone();
+        pair_buttons = pair_buttons.child(
+            row()
+                .key("onboarding-pair-copy")
+                .role("button")
+                .label("Copy link".to_owned())
+                .grow(1.0)
+                .h(28.0)
+                .items_center()
+                .justify_center()
+                .radius(7.0)
+                .fill(t.wash(0.05))
+                .hover(t.wash(0.09))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    tx.copy(link.clone());
+                    s.rest.notice = Some("Pairing link copied.".to_owned());
+                })
+                .child(label("Copy link", 13.0, 500.0, t.text)),
+        );
+    }
+    pair_buttons = pair_buttons.child(
+        row()
+            .key("onboarding-pair-open")
+            .role("button")
+            .label("Pairing options".to_owned())
+            .grow(1.0)
+            .h(28.0)
+            .items_center()
+            .justify_center()
+            .radius(7.0)
+            .hover(t.wash(0.05))
+            .on_press(|s: &mut State| {
+                s.settings.open = true;
+                s.settings.tab = crate::settings::DEVICES_TAB;
+                s.rest.onboard = None;
+            })
+            .child(label("Pairing options", 13.0, 400.0, t.dim(0.8))),
+    );
     let pair = panel(
         "Pair your phone",
         "Approve agent runs, read diffs, and queue follow-ups from Koko on iOS or Android.",
@@ -456,23 +521,7 @@ pub(crate) fn connect_scene(s: &State, t: Tokens) -> El {
             .justify_center()
             .gap(12.0)
             .py(8.0)
-            .child(
-                el().size(144.0, 144.0)
-                    .radius(12.0)
-                    .center()
-                    .fill(t.wash(0.03))
-                    .border(1.0, t.border_light())
-                    .child(
-                        label(
-                            "Open Pairing options below to generate a code.",
-                            11.5,
-                            400.0,
-                            t.dim(0.45),
-                        )
-                        .w(116.0)
-                        .wrap(),
-                    ),
-            )
+            .child(qr_tile)
             .child(label(
                 "Open Koko Mobile › Scan pairing code",
                 12.0,
@@ -486,16 +535,7 @@ pub(crate) fn connect_scene(s: &State, t: Tokens) -> El {
                 t.dim(0.45),
             )),
     )
-    .child(ghost(
-        "onboarding-pair-open",
-        "Pairing options",
-        t,
-        |s: &mut State| {
-            s.settings.open = true;
-            s.settings.tab = crate::settings::DEVICES_TAB;
-            s.rest.onboard = None;
-        },
-    ));
+    .child(pair_buttons);
     let peers = s.rest.machines.iter().filter(|m| !m.local).count();
     let network = panel(
         "Koko network",
