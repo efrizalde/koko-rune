@@ -1,0 +1,23 @@
+{
+  "v1_repo": "efrizalde/koko",
+  "v1_rev": "7d6028db3a54f758dffb2b936c56197fc121367b",
+  "scene": "sidebar-selected",
+  "size": [
+    1280,
+    820
+  ],
+  "seed": "fakedaemon sidebar profile (audit 7.2)",
+  "material": "solid",
+  "files": {
+    "selected-light-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 125493
+    },
+    "selected-dark-1280x820.png": {
+      "width": 1280,
+      "height": 820,
+      "bytes": 127069
+    }
+  }
+}
