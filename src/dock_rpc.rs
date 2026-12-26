@@ -186,6 +186,28 @@ pub enum DockFetch {
         /// Owning project.
         project_id: String,
     },
+    /// Per-thread diff layout choice (v1 DiffPane
+    /// `chooseLayout`: `threads.update{thread_id,
+    /// diff_layout}`, null = follow the device default).
+    /// `prev` rides along so a refused write rolls the
+    /// checked row back (v1 toastProblem leg).
+    DiffLayout {
+        /// Thread whose layout is remembered.
+        thread_id: String,
+        /// "unified" / "split" / `None` for the default.
+        layout: Option<String>,
+        /// Choice before this pick, for rollback.
+        prev: Option<String>,
+    },
+    /// Whole-source patch for Copy patch (v1 `copyPatch`:
+    /// `threads.diff{thread_id, source, include_patch:true}`
+    /// with no path).
+    CopyPatch {
+        /// Thread whose workspace is read.
+        thread_id: String,
+        /// Diff source the patch belongs to.
+        source: DiffSource,
+    },
     /// One file's patch for Find in diff (v1 DiffPane find:
     /// `threads.diff{thread_id, source, path,
     /// include_patch:true}`, loaded one file at a time).
@@ -765,6 +787,21 @@ pub enum DockData {
     },
     /// One full note (`notes.get`/`create`/`update` answer).
     Note(NoteDetail),
+    /// Diff layout write landed (`threads.update`).
+    DiffLayout,
+    /// Whole-source patch for Copy patch: text, truncation,
+    /// binary file paths, and the file count (v1
+    /// `patchCopyVerdict` inputs).
+    CopyPatch {
+        /// Unified patch text (may be empty).
+        patch: String,
+        /// The daemon cut the patch short.
+        truncated: Truncated,
+        /// Binary files in the source, in diff order.
+        binary: Vec<String>,
+        /// Files in the source.
+        files: usize,
+    },
     /// Environment write / publish notice line (v1 toast copy).
     Notice(String),
     /// `github.pr.create` answer: the opened pull request
@@ -779,6 +816,98 @@ pub enum DockData {
         /// State word when reported (`OPEN` follows).
         state: Option<String>,
     },
+}
+
+/// Diff display settings (v1 `dock/diffSettings.ts`):
+/// per-device, applied the moment they change, never
+/// synced; stored under `diff.settings` in the device
+/// prefs. `layout` is only the default: a thread's own
+/// remembered choice (`threads.update diff_layout`) wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffSettings {
+    /// Default layout is side-by-side (else unified).
+    pub layout_split: bool,
+    /// Colorblind-friendly palette (else default).
+    pub palette_colorblind: bool,
+    /// Hide whitespace-only changes.
+    pub hide_whitespace: bool,
+    /// Files open by default.
+    pub default_open: bool,
+    /// Word-level changes inside paired lines.
+    pub word_diff: bool,
+    /// Rich Markdown preview instead of the raw patch.
+    pub rich_markdown: bool,
+}
+
+impl Default for DiffSettings {
+    fn default() -> Self {
+        Self {
+            layout_split: false,
+            palette_colorblind: false,
+            hide_whitespace: false,
+            default_open: true,
+            word_diff: false,
+            rich_markdown: true,
+        }
+    }
+}
+
+impl DiffSettings {
+    /// v1 `normalizeDiffSettings`: known choices survive,
+    /// anything else reads as the defaults, so a
+    /// hand-edited prefs file cannot wedge the pane.
+    pub fn normalize(value: Option<&Value>) -> Self {
+        let get = |key: &str| value.and_then(|v| v.get(key));
+        Self {
+            layout_split: get("layout").and_then(Value::as_str) == Some("split"),
+            palette_colorblind: get("palette").and_then(Value::as_str) == Some("colorblind"),
+            hide_whitespace: get("hideWhitespace").and_then(Value::as_bool) == Some(true),
+            default_open: get("defaultOpen").and_then(Value::as_bool) != Some(false),
+            word_diff: get("wordDiff").and_then(Value::as_bool) == Some(true),
+            rich_markdown: get("richMarkdown").and_then(Value::as_bool) != Some(false),
+        }
+    }
+
+    /// The stored `diff.settings` object (v1 field names).
+    pub fn to_stored(self) -> Value {
+        json!({
+            "layout": if self.layout_split { "split" } else { "unified" },
+            "palette": if self.palette_colorblind { "colorblind" } else { "default" },
+            "hideWhitespace": self.hide_whitespace,
+            "defaultOpen": self.default_open,
+            "wordDiff": self.word_diff,
+            "richMarkdown": self.rich_markdown,
+        })
+    }
+}
+
+/// v1 `patchCopyVerdict`: a partial patch that silently
+/// drops hunks is worse than none, so truncated/binary/
+/// empty sources refuse with v1's exact reason; a copied
+/// patch always ends with a newline.
+pub fn patch_copy_verdict(
+    files: usize,
+    patch: &str,
+    truncated: Truncated,
+    binary: &[String],
+) -> Result<String, String> {
+    if files == 0 || patch.trim().is_empty() {
+        return Err("Nothing to copy: this source has no changes.".to_owned());
+    }
+    if truncated == Truncated::Yes {
+        return Err("This diff is too large to copy in full, so no patch was copied.".to_owned());
+    }
+    if !binary.is_empty() {
+        return Err(format!(
+            "Binary files cannot ride in a copied patch ({}), so no patch was copied.",
+            binary.join(", ")
+        ));
+    }
+    Ok(if patch.ends_with('\n') {
+        patch.to_owned()
+    } else {
+        format!("{patch}\n")
+    })
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -1967,6 +2096,67 @@ pub fn relative_time(iso: &str, now_secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diff_settings_normalize_like_v1() {
+        use serde_json::json;
+        // v1 diffSettings.test.ts cases.
+        let defaults = DiffSettings::default();
+        assert_eq!(DiffSettings::normalize(None), defaults);
+        assert_eq!(DiffSettings::normalize(Some(&json!("split"))), defaults);
+        assert_eq!(
+            DiffSettings::normalize(Some(&json!({
+                "layout": "diagonal", "palette": "neon",
+                "hideWhitespace": "yes", "defaultOpen": "no"
+            }))),
+            defaults
+        );
+        let known = DiffSettings::normalize(Some(&json!({
+            "layout": "split", "palette": "colorblind",
+            "hideWhitespace": true, "defaultOpen": false,
+            "wordDiff": true, "richMarkdown": false
+        })));
+        assert_eq!(
+            known,
+            DiffSettings {
+                layout_split: true,
+                palette_colorblind: true,
+                hide_whitespace: true,
+                default_open: false,
+                word_diff: true,
+                rich_markdown: false,
+            }
+        );
+        assert_eq!(DiffSettings::normalize(Some(&known.to_stored())), known);
+    }
+
+    #[test]
+    fn patch_copy_verdict_matches_v1() {
+        assert_eq!(
+            patch_copy_verdict(0, "diff", Truncated::No, &[]).unwrap_err(),
+            "Nothing to copy: this source has no changes."
+        );
+        assert_eq!(
+            patch_copy_verdict(1, "  ", Truncated::No, &[]).unwrap_err(),
+            "Nothing to copy: this source has no changes."
+        );
+        assert_eq!(
+            patch_copy_verdict(1, "diff", Truncated::Yes, &[]).unwrap_err(),
+            "This diff is too large to copy in full, so no patch was copied."
+        );
+        assert_eq!(
+            patch_copy_verdict(2, "diff", Truncated::No, &["a.png".into(), "b.bin".into()])
+                .unwrap_err(),
+            "Binary files cannot ride in a copied patch (a.png, b.bin), so no patch was copied."
+        );
+        assert_eq!(
+            patch_copy_verdict(1, "diff", Truncated::No, &[]).unwrap(),
+            "diff\n"
+        );
+        assert_eq!(
+            patch_copy_verdict(1, "diff\n", Truncated::No, &[]).unwrap(),
+            "diff\n"
+        );
+    }
     #[test]
     fn note_parse_and_title_from_text() {
         use serde_json::json;

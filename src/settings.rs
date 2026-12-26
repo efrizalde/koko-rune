@@ -2603,6 +2603,10 @@ pub struct Settings {
     pub notify: crate::features::NotifyPrefs,
     /// Last notify-prefs save failure, named in the pane.
     pub notify_error: Option<String>,
+    /// Send-test-notification failure line (v1 toast
+    /// "Check notification access…"); `None` until a
+    /// test post finds no OS backend.
+    pub notification_test_error: Option<String>,
     // Agents
     pub auto_update_harnesses: bool,
     pub check_harness_versions: bool,
@@ -2782,6 +2786,11 @@ pub struct Settings {
     /// scenes/tests, where dismissals stay in memory.
     pub suggestions_path: Option<std::path::PathBuf>,
     pub account_sel: usize,
+    /// Account Projects checklist open (v1 ProjectsDialog);
+    /// checked project paths are the dialog's local set
+    /// until Save writes `project_accounts`.
+    pub account_projects_open: bool,
+    pub account_projects_checked: Vec<String>,
     /// Daemon `update_track` is `dev` (v1 About.tsx;
     /// absent/`stable` paints Stable).
     pub update_track_dev: bool,
@@ -2865,6 +2874,7 @@ impl Default for Settings {
             terminal_notifications: true,
             notify: crate::features::NotifyPrefs::default(),
             notify_error: None,
+            notification_test_error: None,
             auto_update_harnesses: false,
             check_harness_versions: true,
             ask_deadlines: true,
@@ -2944,6 +2954,8 @@ impl Default for Settings {
             dismissed_suggestions: Vec::new(),
             suggestions_path: None,
             account_sel: 0,
+            account_projects_open: false,
+            account_projects_checked: Vec::new(),
             update_track_dev: false,
             device_prefs_path: None,
             release_open: None,
@@ -3008,6 +3020,133 @@ impl Settings {
         {
             eprintln!("device preference {pref_key} not saved: {reason}");
         }
+    }
+
+    /// Edit `providers[kind]` in the held document (v1
+    /// `updateProviderSettings` / makeDefault legacy leg):
+    /// siblings survive, an absent provider starts from
+    /// v1's `{env: {}}`, and a real change queues the
+    /// whole-document `settings.update`. No document
+    /// (seeded) records the patch only.
+    fn edit_provider(
+        &mut self,
+        kind: &str,
+        patch: &str,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) {
+        self.patches.push(patch.to_owned());
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let before = doc.clone();
+        if let Some(obj) = doc.as_object_mut() {
+            let providers = obj
+                .entry("providers".to_owned())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(providers) = providers.as_object_mut() {
+                let provider = providers
+                    .entry(kind.to_owned())
+                    .or_insert_with(|| serde_json::json!({"env": {}}));
+                if let Some(provider) = provider.as_object_mut() {
+                    edit(provider);
+                }
+            }
+        }
+        if *doc != before {
+            self.outbox.push(Out::SettingsDoc);
+        }
+    }
+
+    /// Make the terminal login the provider default (v1
+    /// makeDefault: a terminal presence writes
+    /// `default_account: null`). Already default is v1's
+    /// no-op: there is always one default.
+    pub(crate) fn account_make_default(&mut self, kind: &str) {
+        if account_is_default(self.doc.as_ref(), kind) {
+            return;
+        }
+        self.edit_provider(
+            kind,
+            &format!("account_default:{kind}=default"),
+            |provider| {
+                provider.insert("default_account".to_owned(), serde_json::Value::Null);
+            },
+        );
+    }
+
+    /// Cycle the account's idle-compaction choice (v1
+    /// AccountIdleCompactionSelect menu, house select
+    /// cycle): Use default -> the three modes -> default.
+    /// Default deletes the instance key (v1
+    /// setAccountIdleCompaction null leg).
+    pub(crate) fn account_cycle_idle(&mut self, kind: &str) {
+        let next = match account_idle(self.doc.as_ref(), kind).as_deref() {
+            None => Some("when_you_return"),
+            Some("when_you_return") => Some("before_cache_expires"),
+            Some("before_cache_expires") => Some("never"),
+            _ => None,
+        };
+        self.edit_provider(
+            kind,
+            &format!("account_idle:{kind}={}", next.unwrap_or("default")),
+            |provider| {
+                let idle = provider
+                    .entry("idle_compaction".to_owned())
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(idle) = idle.as_object_mut() {
+                    match next {
+                        Some(mode) => {
+                            idle.insert(
+                                "default".to_owned(),
+                                serde_json::Value::String(mode.to_owned()),
+                            );
+                        }
+                        None => {
+                            idle.remove("default");
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    /// Open the Projects checklist seeded from the stored
+    /// `project_accounts` (v1 ProjectsDialog checked set).
+    pub(crate) fn account_open_projects(&mut self, kind: &str) {
+        self.account_projects_checked = account_project_paths(self.doc.as_ref(), kind);
+        self.account_projects_open = true;
+    }
+
+    /// Save the Projects checklist (v1 save): checked
+    /// paths point at this account, unchecked paths that
+    /// pointed here are removed, other accounts' paths
+    /// survive untouched.
+    pub(crate) fn account_save_projects(&mut self, kind: &str, all_paths: &[String]) {
+        let checked = self.account_projects_checked.clone();
+        self.account_projects_open = false;
+        self.edit_provider(
+            kind,
+            &format!("account_projects:{kind}={}", checked.len()),
+            |provider| {
+                let stored = provider
+                    .entry("project_accounts".to_owned())
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(stored) = stored.as_object_mut() {
+                    for path in all_paths {
+                        if checked.contains(path) {
+                            stored.insert(
+                                path.clone(),
+                                serde_json::Value::String("default".to_owned()),
+                            );
+                        } else if stored.get(path).and_then(serde_json::Value::as_str)
+                            == Some("default")
+                        {
+                            stored.remove(path);
+                        }
+                    }
+                }
+            },
+        );
     }
 
     /// Loads the device-local switches from
@@ -7972,19 +8111,35 @@ fn notifications_pane(s: &State, t: Tokens) -> Vec<El> {
         section("Pull requests", pull_rows, t),
         section(
             "System notifications",
-            vec![setting_row(
-                "Notification access",
-                "Koko can ask the system for permission to notify you.",
-                button(
-                    "settings-notification-access",
-                    "Send test notification",
+            {
+                let mut rows = vec![setting_row(
+                    "Notification access",
+                    "Koko can ask the system for permission to notify you.",
+                    button(
+                        "settings-notification-access",
+                        "Send test notification",
+                        t,
+                        |s: &mut State| {
+                            // v1 test(): request permission,
+                            // post the ready toast; a refused
+                            // post is named, never faked.
+                            s.settings.notification_test_error = if crate::notify::post_test() {
+                                None
+                            } else {
+                                Some(
+                                    "Check notification access in system settings and try again."
+                                        .to_owned(),
+                                )
+                            };
+                        },
+                    ),
                     t,
-                    |s: &mut State| {
-                        s.settings.patch("notification_test", "sent");
-                    },
-                ),
-                t,
-            )],
+                )];
+                if let Some(error) = &st.notification_test_error {
+                    rows.push(setting_row("", error, el().size(0.0, 0.0), t));
+                }
+                rows
+            },
             t,
         ),
     ]
@@ -9479,6 +9634,60 @@ fn devices_pane(s: &State, t: Tokens) -> Vec<El> {
     vec![pair_card, section_trailing(&title, accessory, rows, t)]
 }
 
+/// `providers[kind]` off the held document, when present.
+fn provider_doc<'a>(
+    doc: Option<&'a serde_json::Value>,
+    kind: &str,
+) -> Option<&'a serde_json::Value> {
+    doc.and_then(|doc| doc.pointer(&format!("/providers/{kind}")))
+}
+
+/// The terminal login is the provider default when
+/// `default_account` is absent, null, or the default
+/// instance itself (v1 unified `isDefault` legacy leg).
+fn account_is_default(doc: Option<&serde_json::Value>, kind: &str) -> bool {
+    match provider_doc(doc, kind).and_then(|p| p.get("default_account")) {
+        None | Some(serde_json::Value::Null) => true,
+        Some(value) => value.as_str() == Some("default"),
+    }
+}
+
+/// The account's own idle-compaction mode, when a known
+/// one is stored (v1 `idle_compaction[instance]`).
+fn account_idle(doc: Option<&serde_json::Value>, kind: &str) -> Option<String> {
+    provider_doc(doc, kind)
+        .and_then(|p| p.pointer("/idle_compaction/default"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|mode| matches!(*mode, "when_you_return" | "before_cache_expires" | "never"))
+        .map(str::to_owned)
+}
+
+/// Project paths stored against this account (v1
+/// `project_accounts[path] === instance`).
+fn account_project_paths(doc: Option<&serde_json::Value>, kind: &str) -> Vec<String> {
+    provider_doc(doc, kind)
+        .and_then(|p| p.get("project_accounts"))
+        .and_then(serde_json::Value::as_object)
+        .map(|stored| {
+            stored
+                .iter()
+                .filter(|(_, instance)| instance.as_str() == Some("default"))
+                .map(|(path, _)| path.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// v1 IDLE_COMPACTION_OPTIONS label for a stored mode.
+fn account_idle_label(mode: Option<&str>) -> &'static str {
+    match mode {
+        Some("when_you_return") => "When you return",
+        Some("before_cache_expires") => "Before the cache expires",
+        Some("never") => "Never",
+        _ => "Use default",
+    }
+}
+
 fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
     // Master-detail (v1 Accounts.tsx): provider groups left,
     // selected account right. Seed: Codex Plus + Claude Max
@@ -9609,25 +9818,40 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                     .clip_rounded(12.0)
                     .child(compact_row(
                         &format!("Default for {provider}"),
-                        switch("account-default", On::Yes, t, |s: &mut State| {
-                            s.settings.patch("account_default", "toggle");
-                        }),
+                        switch(
+                            "account-default",
+                            account_is_default(st.doc.as_ref(), kinds[sel]).into(),
+                            t,
+                            move |s: &mut State| {
+                                // v1: turning on makes it the
+                                // default; turning the default
+                                // off does nothing.
+                                s.settings.account_make_default(kinds[sel]);
+                            },
+                        ),
                         t,
                     ))
                     .child(el().h(1.0).mb(-1.0).fill(t.wash(0.07)))
                     .child(compact_row(
                         "Projects",
-                        button("account-projects", "Choose…", t, |s: &mut State| {
-                            s.settings.patch("account_projects", "choose");
+                        button("account-projects", "Choose…", t, move |s: &mut State| {
+                            s.settings.account_open_projects(kinds[sel]);
                         }),
                         t,
                     ))
                     .child(el().h(1.0).mb(-1.0).fill(t.wash(0.07)))
                     .child(compact_row(
                         "Compact idle threads",
-                        select("account-compact", "Use default", t, |s: &mut State| {
-                            s.settings.patch("account_compact", "default");
-                        }),
+                        select(
+                            "account-compact",
+                            account_idle_label(
+                                account_idle(st.doc.as_ref(), kinds[sel]).as_deref(),
+                            ),
+                            t,
+                            move |s: &mut State| {
+                                s.settings.account_cycle_idle(kinds[sel]);
+                            },
+                        ),
                         t,
                     )),
             );
@@ -9660,7 +9884,7 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
                     .child(label("Sign in", 13.0, 500.0, t.content)),
             );
     }
-    vec![
+    let mut panes = vec![
         row()
             .radius(12.0)
             // v1 card is 420 tall in the refs (141..560)
@@ -9672,7 +9896,137 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
             .child(left)
             .child(el().w(1.0).fill(t.wash(0.09)))
             .child(right),
-    ]
+    ];
+    if st.account_projects_open && signed_in {
+        panes.push(account_projects_dialog(s, kinds[sel], name, t));
+    }
+    panes
+}
+
+/// The Projects checklist (v1 ProjectsDialog): local
+/// projects sorted by name, checked = uses this account
+/// instead of the default; Save writes `project_accounts`,
+/// Cancel drops the local set. In-flow card (house shape).
+fn account_projects_dialog(s: &State, kind: &'static str, name: &str, t: Tokens) -> El {
+    let st = &s.settings;
+    let mut projects: Vec<(String, String, String)> = s
+        .projects
+        .iter()
+        .filter(|project| !project.path.is_empty())
+        .map(|project| {
+            (
+                project.id.clone(),
+                project.name.clone(),
+                project.path.clone(),
+            )
+        })
+        .collect();
+    projects.sort_by(|a, b| a.1.cmp(&b.1));
+    let all_paths: Vec<String> = projects.iter().map(|(_, _, path)| path.clone()).collect();
+    let mut card = col()
+        .key("account-projects-dialog")
+        .radius(12.0)
+        .fill(card_fill(t))
+        .border(1.0, t.wash(0.09))
+        .clip_rounded(12.0)
+        .px(18.0)
+        .py(16.0)
+        .gap(10.0)
+        .child(label(
+            &format!("Use {name} for projects"),
+            15.0,
+            600.0,
+            t.text,
+        ))
+        .child(
+            label(
+                &format!(
+                    "These projects use {name} instead of the default. Their worktrees do too."
+                ),
+                13.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .wrap(),
+        );
+    if projects.is_empty() {
+        card = card.child(label(
+            "No projects yet. Add a project from the sidebar.",
+            14.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    for (id, project_name, path) in projects {
+        let checked = st.account_projects_checked.contains(&path);
+        let toggle_path = path.clone();
+        card = card.child(
+            row()
+                .key(format!("account-project-{id}"))
+                .role("checkbox")
+                .label(project_name.clone())
+                .a11y_selected(checked)
+                .items_center()
+                .gap(10.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .hover(t.wash(0.04))
+                .on_press(move |s: &mut State| {
+                    let checked = &mut s.settings.account_projects_checked;
+                    if let Some(index) = checked.iter().position(|p| *p == toggle_path) {
+                        checked.remove(index);
+                    } else {
+                        checked.push(toggle_path.clone());
+                    }
+                })
+                .child(
+                    el().size(16.0, 16.0)
+                        .radius(4.0)
+                        .center()
+                        .fill(if checked {
+                            accent(t)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .border(1.0, t.wash(0.25))
+                        .child(if checked {
+                            icon(&CHECK, 11.0).color(t.on_accent())
+                        } else {
+                            el().size(11.0, 11.0)
+                        }),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .child(label(&project_name, 14.0, 500.0, t.text).truncate())
+                        .child(label(&path, 13.0, 400.0, t.dim(0.62)).truncate()),
+                ),
+        );
+    }
+    card.child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(el().grow(1.0))
+            .child(button(
+                "account-projects-cancel",
+                "Cancel",
+                t,
+                |s: &mut State| {
+                    s.settings.account_projects_open = false;
+                },
+            ))
+            .child(button(
+                "account-projects-save",
+                "Save",
+                t,
+                move |s: &mut State| {
+                    s.settings.account_save_projects(kind, &all_paths);
+                },
+            )),
+    )
 }
 
 /// The daemon document's `computer_use` section (v1
@@ -17484,6 +17838,75 @@ mod tests {
         st.patch("older_after", "eventually");
         assert_eq!(st.doc.as_ref().unwrap()["older_after"], "three_days");
         assert_eq!(st.outbox.len(), 2);
+    }
+
+    #[test]
+    fn account_rows_write_provider_doc_like_v1() {
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({
+            "providers": {"codex": {
+                "env": {"A": "1"},
+                "default_account": "work",
+                "idle_compaction": {"work": "never"},
+                "project_accounts": {"/a": "default", "/b": "work", "/c": "default"},
+            }},
+            "unknown_future_key": {"keep": true},
+        }));
+        // Another account is default: switch paints off,
+        // pressing it writes default_account null (v1
+        // makeDefault terminal leg), siblings survive.
+        assert!(!account_is_default(st.doc.as_ref(), "codex"));
+        st.account_make_default("codex");
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(
+            doc["providers"]["codex"]["default_account"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            doc["providers"]["codex"]["env"],
+            serde_json::json!({"A": "1"})
+        );
+        assert_eq!(doc["unknown_future_key"], serde_json::json!({"keep": true}));
+        assert_eq!(st.outbox, vec![Out::SettingsDoc]);
+        // Already default: v1 no-op, nothing queued.
+        st.account_make_default("codex");
+        assert_eq!(st.outbox.len(), 1);
+        // Idle cycle: default -> when_you_return -> ... ->
+        // never -> default (key deleted, other instance kept).
+        assert_eq!(account_idle(st.doc.as_ref(), "codex"), None);
+        st.account_cycle_idle("codex");
+        assert_eq!(
+            account_idle(st.doc.as_ref(), "codex").as_deref(),
+            Some("when_you_return")
+        );
+        st.account_cycle_idle("codex");
+        st.account_cycle_idle("codex");
+        assert_eq!(
+            account_idle(st.doc.as_ref(), "codex").as_deref(),
+            Some("never")
+        );
+        st.account_cycle_idle("codex");
+        assert_eq!(account_idle(st.doc.as_ref(), "codex"), None);
+        assert_eq!(
+            st.doc.as_ref().unwrap()["providers"]["codex"]["idle_compaction"]["work"],
+            "never"
+        );
+        // Projects: open seeds from stored paths; save
+        // repoints checked, removes unchecked own paths,
+        // keeps another account's path.
+        st.account_open_projects("codex");
+        assert!(st.account_projects_open);
+        assert_eq!(st.account_projects_checked.len(), 2);
+        st.account_projects_checked = vec!["/a".into(), "/d".into()];
+        st.account_save_projects(
+            "codex",
+            &["/a".into(), "/b".into(), "/c".into(), "/d".into()],
+        );
+        assert!(!st.account_projects_open);
+        assert_eq!(
+            st.doc.as_ref().unwrap()["providers"]["codex"]["project_accounts"],
+            serde_json::json!({"/a": "default", "/b": "work", "/d": "default"})
+        );
     }
 
     #[test]
