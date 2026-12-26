@@ -12298,6 +12298,21 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 s.pals_ui.create_open = false;
                 return true;
             }
+            // Card menu + delete/export dialogs: Escape
+            // closes (v1 menu/Dialog), never while busy.
+            if ev.key == Key::Escape && s.pals_ui.card_menu.is_some() {
+                s.pals_ui.card_menu = None;
+                return true;
+            }
+            if ev.key == Key::Escape && s.pals_ui.deleting.as_ref().is_some_and(|form| !form.busy) {
+                s.pals_ui.deleting = None;
+                return true;
+            }
+            if ev.key == Key::Escape && s.pals_ui.exporting.as_ref().is_some_and(|form| !form.busy)
+            {
+                s.pals_ui.exporting = None;
+                return true;
+            }
             rest::key(s, ev, tx)
         })
         .on_window_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
@@ -14051,6 +14066,38 @@ fn main() {
                 s.pals_ui = pals_ui::PalsUi::seeded();
                 s.pals_ui.creating_group = true;
                 s.pals_ui.create_group.picked = vec!["riri".to_owned(), "rhea".to_owned()];
+            }),
+            ("pals-card-menu", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.hover_pal = Some("scout".to_owned());
+                // Layout origin a live frame records.
+                s.pals_ui.section_origin = (52.0, 162.0);
+                s.pals_ui.open_card_menu("scout".to_owned(), 70.5, 104.0);
+            }),
+            ("pals-card-menu-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.hover_pal = Some("scout".to_owned());
+                // Layout origin a live frame records.
+                s.pals_ui.section_origin = (52.0, 162.0);
+                s.pals_ui.open_card_menu("scout".to_owned(), 70.5, 104.0);
+            }),
+            ("pal-delete", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.intent = Some(pals_ui::Intent::DeletePal("scout".to_owned()));
+                let _ = s.pals_ui.take_intent(dock::Link::Offline);
+            }),
+            ("pal-export", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.intent = Some(pals_ui::Intent::ExportPal("scout".to_owned()));
+                let _ = s.pals_ui.take_intent(dock::Link::Offline);
             }),
             ("pal-settings", |s: &mut State| {
                 s.mode = Mode::Light;
