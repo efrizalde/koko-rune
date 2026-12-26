@@ -76,5 +76,10 @@ silent).
 
 ## Gate
 
-Recorded in the lane report (fmt / clippy
-`--all-targets -D warnings` / test / ohmyrust audit).
+fmt clean; clippy `--workspace --all-targets
+-D warnings` clean local + CI; ohmyrust audit
+--changed 0 errors; CI 51923106453 linux green
+(fmt/clippy/test/snaps) at 328d7af, windows in
+progress at record. Seeded `pal-desk` /
+`pal-desk-dark` snaps from that CI run eye-checked
+(expanded card, chips, +1 more, pill, composer).
