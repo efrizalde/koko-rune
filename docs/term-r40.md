@@ -57,9 +57,28 @@ rail glyph shapes, text AA.
 
 ## Measured
 
-After-snaps from CI linux `snaps` on this branch;
-filled in below before merge. Any frame that drops
-gets the change dropped, not explained away.
+After-snaps: CI 51933601195 linux `snaps` at
+`b18036d`, eye-checked light sidebar + pane against
+the refs (Pals/No Pals yet/Pending now at ref
+weight; pane header glyphs at ref darkness).
 
-Gate: CI linux fmt + clippy `-D warnings` + test.
-Not release-ready: unsigned, no device test.
+| frame | whole before -> after | sidebar | centre | pane |
+| --- | --- | --- | --- | --- |
+| terminal light | 95.46 -> 95.48 (+0.02) | 93.31 -> 93.35 | 93.49 -> 93.49 | 98.21 -> 98.23 |
+| terminal dark | 95.15 -> 95.18 (+0.03) | 92.73 -> 92.79 | 93.22 -> 93.22 | 98.04 -> 98.07 |
+
+Small because the fixed ink is a few hundred
+pixels; it is the real residual in this frame
+beside centre-transcript and text AA, not a
+geometry shift. No negatives: every other
+ref-backed frame sharing the sidebar is flat or
+up vs the same baseline snaps (projects
++0.03/+0.04, palette +0.02/+0.02, requests
++0.02/+0.03, tasks/schedules/machines/settings
++0.00/+0.01; find's jump is the r39 find lane
+already on main, not this slice).
+
+Gate: CI 51933601195 linux fmt + clippy
+`-D warnings` + test green (windows still in
+progress at docs time). Not release-ready:
+unsigned, no device test.
