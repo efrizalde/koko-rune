@@ -7092,7 +7092,7 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
     // Light syntax ink a step under the Primer cores:
     // hinted solid stems vs v1 LCD spread (alpha 0.95
     // measured +0.02 editor light, dark neutral).
-    let a = if t.dark { 1.0 } else { 0.90 };
+    let a = if t.dark { 1.0 } else { 0.97 };
     let (keyword, orange, blue, func, comment, string) = (
         keyword.alpha(a),
         orange.alpha(a),
@@ -8814,15 +8814,7 @@ fn code_line(index: usize, line: &str, t: Tokens) -> El {
         .child(
             rich(line.to_owned(), highlight(line, t))
                 .mt(-1.0)
-                // Dark code stems sit a step heavier in
-                // the 3a8730e refs (syntax medians closer
-                // to their literals than ours at 400);
-                // light keeps 400.
-                .font(
-                    font(12.0, if t.dark { 450.0 } else { 400.0 })
-                        .mono()
-                        .lh(20.0),
-                )
+                .font(font(12.0, 400.0).mono().lh(20.0))
                 // Plain code ink is the text token in v1;
                 // ref cores sit a step under it (hinted
                 // solid stems vs v1 LCD spread): dark dim
