@@ -7899,7 +7899,7 @@ fn table_preview(dock: &Dock, source: &str, t: Tokens) -> El {
                 .max()
                 .unwrap_or(0)
                 .max(name.chars().count());
-            #[allow(
+            #[expect(
                 clippy::cast_precision_loss,
                 reason = "cell lengths are small; v1 width formula"
             )]
@@ -8180,7 +8180,7 @@ fn html_preview(source: &str, t: Tokens) -> El {
                 .key(key)
                 .gap(8.0)
                 .pl(
-                    #[allow(clippy::cast_precision_loss, reason = "list depth is tiny")]
+                    #[expect(clippy::cast_precision_loss, reason = "list depth is tiny")]
                     {
                         *depth as f32 * 18.0
                     },

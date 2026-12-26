@@ -403,10 +403,13 @@ pub enum HtmlBlock {
         depth: usize,
     },
     /// Table rows (cells, header flag).
-    Table(Vec<(Vec<String>, bool)>),
+    Table(HtmlTableRows),
     /// Horizontal rule.
     Rule,
 }
+
+/// HTML table rows: (cells, header flag) per row.
+pub type HtmlTableRows = Vec<(Vec<String>, bool)>;
 
 /// Parsed HTML preview (v1 `HtmlParse` ok arm).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -647,7 +650,7 @@ pub fn parse_html_preview(source: &str) -> Result<HtmlPreview, String> {
     let mut quote_depth = 0usize;
     let mut lists: Vec<(bool, usize)> = Vec::new();
     let mut current: Option<Current> = None;
-    let mut table: Option<(Vec<(Vec<String>, bool)>, String)> = None;
+    let mut table: Option<(HtmlTableRows, String)> = None;
     let mut row: Option<(Vec<String>, bool)> = None;
     let mut cell: Option<String> = None;
     let mut cell_header = false;
@@ -881,13 +884,13 @@ pub fn parse_html_preview(source: &str) -> Result<HtmlPreview, String> {
             }
             "tr" | "td" | "th" | "caption" if table.is_some() => match tag.as_str() {
                 "tr" => {
-                    if let (Some(done), Some((rows, _))) = (row.take(), &mut table) {
-                        if !done.0.is_empty() {
-                            if rows.len() < HTML_TABLE_ROW_CAP {
-                                rows.push(done);
-                            } else {
-                                truncated = true;
-                            }
+                    if let (Some(done), Some((rows, _))) = (row.take(), &mut table)
+                        && !done.0.is_empty()
+                    {
+                        if rows.len() < HTML_TABLE_ROW_CAP {
+                            rows.push(done);
+                        } else {
+                            truncated = true;
                         }
                     }
                     row = if closing {
