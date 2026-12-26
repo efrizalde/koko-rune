@@ -914,7 +914,10 @@ fn current_quotes(s: &State) -> Vec<&quote::TerminalQuote> {
 /// every attachment uploaded, and a non-empty draft, a
 /// ready attachment, or a staged quote chip.
 fn can_send(s: &State) -> bool {
-    !s.send_busy
+    // A Pal with no explicit model never sends on a
+    // fallback agent (v1 read-only chat composer).
+    current_pal(s).is_none_or(|pal| pal.model_ready)
+        && !s.send_busy
         && !s.target_busy
         && s.attachments
             .iter()
@@ -1249,9 +1252,22 @@ fn stash_tray(s: &State, t: Tokens) -> El {
 /// a follow-up queues or steers instead of sending.
 fn composer_running(s: &State) -> bool {
     let thread_id = current_thread_id(s);
-    !thread_id.is_empty()
-        && s.thread_at(s.selected)
-            .is_some_and(|th| th.status == Status::Running && th.id == thread_id)
+    if thread_id.is_empty() {
+        return false;
+    }
+    // Pal threads are filtered out of the lists, so
+    // their running state reads the list feed +
+    // streaming transcript + a send still starting.
+    if current_pal(s).is_some() {
+        return s.pals_ui.running_threads.contains(&thread_id)
+            || s.pals_ui.waiting_threads.contains(&thread_id)
+            || s.send_busy
+            || s.transcript
+                .last()
+                .is_some_and(|turn| turn.running && !turn.end);
+    }
+    s.thread_at(s.selected)
+        .is_some_and(|th| th.status == Status::Running && th.id == thread_id)
 }
 
 /// Delivery for a composer send (v1 Composer submit):
@@ -1265,7 +1281,10 @@ fn composer_delivery(s: &mut State, thread_id: &str) -> daemon::Delivery {
     }
     if thread_id.is_empty() || !composer_running(s) {
         daemon::Delivery::Send
-    } else if s.delivery_steer && features::can_steer(agent_kind(s, s.agent)) {
+    } else if current_pal(s).is_none()
+        && s.delivery_steer
+        && features::can_steer(agent_kind(s, s.agent))
+    {
         daemon::Delivery::Steer
     } else {
         daemon::Delivery::Queue
@@ -1287,6 +1306,47 @@ fn selected_thread_id(s: &State) -> String {
 /// surface). Busy until the daemon settles it; the draft and
 /// chips clear only on success, an error keeps both and
 /// names itself. No client = not sent, said plainly.
+/// The Pal whose conversation is open (v1
+/// `usePalForThread`): canonical or side thread.
+fn current_pal(s: &State) -> Option<&pals_ui::Pal> {
+    if s.new_chat {
+        return None;
+    }
+    s.pals_ui.pal_for_thread(&current_thread_id(s))
+}
+
+/// Live mark for the open Pal: list-feed running/
+/// waiting plus this transcript's streaming turn and
+/// pending requests (v1 `usePalMark`).
+fn pal_mark_live(s: &State, pal: &pals_ui::Pal) -> pals_ui::Mark {
+    let base = s.pals_ui.mark_of(pal);
+    let waiting = base == pals_ui::Mark::Waiting
+        || (s.settings.requests_open && !s.settings.requests.is_empty());
+    let working = base == pals_ui::Mark::Working
+        || s.transcript
+            .last()
+            .is_some_and(|turn| turn.running && !turn.end);
+    pal.effective_mark(pals_ui::LiveState {
+        waiting,
+        working,
+        unread: false,
+    })
+}
+
+/// Smart status line for the floating chip / hero.
+fn pal_smart_status(s: &State, pal: &pals_ui::Pal) -> Option<String> {
+    let mark = pal_mark_live(s, pal);
+    let tool = s
+        .transcript
+        .last()
+        .and_then(|turn| turn.tools.iter().rev().find(|tool| !tool.complete))
+        .map_or("", |tool| tool.name.as_str());
+    // Phrase advances every few seconds of poll ticks
+    // while working (v1 3.5s activity tick).
+    let tick = s.events_seen / 8;
+    pals_ui::smart_status(pal, mark, tool, tick)
+}
+
 /// Thread the composer acts on: empty on the new-chat
 /// surface and for seeded rows (no daemon id), else the
 /// open/selected live thread.
@@ -1452,6 +1512,19 @@ fn send(s: &mut State) {
         s.features.queued_editing = None;
         s.draft = TextEdit::default();
         s.send_error = None;
+        return;
+    }
+    if let Some(pal) = current_pal(s)
+        && !pal.model_ready
+    {
+        s.send_error = Some(format!(
+            "Select a model above to wake {} up\u{2026}",
+            if pal.name.is_empty() {
+                "your Pal"
+            } else {
+                &pal.name
+            }
+        ));
         return;
     }
     if !can_send(s) {
@@ -1749,25 +1822,93 @@ fn open_thread_by_id(s: &mut State, thread_id: &str) {
 fn pals_effect(s: &mut State, effect: pals_ui::Effect) {
     match effect {
         pals_ui::Effect::Notice(words) => s.rest.notice = Some(words),
-        pals_ui::Effect::OpenThread { thread_id, .. } => {
-            // A canonical thread already in the lists
-            // selects its row, so a list refresh cannot
-            // yank the view back to the prior selection.
-            if let Some((idx, _, _)) = known_thread(s, &thread_id) {
-                s.select_thread(idx);
+        pals_ui::Effect::OpenThread { pal_id, thread_id } => {
+            // Pal threads live outside the ordinary lists
+            // (v1 `palThreadIds`): open by id, history
+            // loads through the same transcript path, and
+            // a list refresh must not yank it away.
+            if current_pal(s).is_some_and(|pal| pal.id == pal_id)
+                && s.open_thread == thread_id
+                && !s.new_chat
+            {
+                s.rest.page = rest::Page::Home;
                 return;
             }
+            // Per-thread drafts: stash the leaving
+            // thread's, restore this Pal's.
+            if !s.new_chat {
+                let leaving = current_thread_id(s);
+                if let Some(pal) = s
+                    .pals_ui
+                    .pals
+                    .iter_mut()
+                    .find(|pal| pal.owns_thread(&leaving))
+                {
+                    pal.draft = std::mem::take(&mut s.draft.text);
+                } else {
+                    let draft = std::mem::take(&mut s.draft.text);
+                    if let Some(th) = s.thread_at_mut(s.selected) {
+                        th.draft = draft;
+                    }
+                }
+            }
+            s.draft = TextEdit::new(
+                s.pals_ui
+                    .pals
+                    .iter()
+                    .find(|pal| pal.id == pal_id)
+                    .map_or_else(String::new, |pal| pal.draft.clone()),
+            );
             s.record_nav();
             s.rest.page = rest::Page::Home;
             s.settings.open = false;
             s.settings.schedules_open = false;
             s.new_chat = false;
+            s.pals_ui.actions_open = false;
             if thread_id != s.open_thread {
                 s.open_thread = thread_id.clone();
                 s.pending_open = Some(thread_id);
                 s.transcript.clear();
             }
         }
+    }
+}
+
+/// Drop Pal-owned rows from the ordinary lists once
+/// the Pals feed names them (they may have landed
+/// first); selection follows the open ordinary thread.
+fn prune_pal_threads(s: &mut State) {
+    let ids = s.pals_ui.pal_thread_ids();
+    if ids.is_empty() {
+        return;
+    }
+    let open = s.open_thread.clone();
+    let mut removed = false;
+    for project in &mut s.projects {
+        let before = project.threads.len();
+        project.threads.retain(|th| !ids.contains(&th.id));
+        removed |= project.threads.len() != before;
+    }
+    let before = s.recents.len();
+    s.recents.retain(|th| !ids.contains(&th.id));
+    removed |= s.recents.len() != before;
+    if !removed {
+        return;
+    }
+    if let Some((idx, _, _)) = known_thread(s, &open) {
+        s.selected = idx;
+    } else {
+        let count = s.thread_count();
+        s.selected = if count == 0 {
+            0
+        } else {
+            s.selected.min(count - 1)
+        };
+    }
+    if s.rest.panes.iter().any(|&pane| pane >= s.thread_count()) {
+        s.rest.panes.clear();
+        s.rest.split_cache.clear();
+        s.rest.active_pane = 0;
     }
 }
 
@@ -2544,6 +2685,7 @@ impl State {
             return;
         }
         if idx == self.selected
+            && current_pal(self).is_none()
             && !self.new_chat
             && self.rest.page == rest::Page::Home
             && !self.settings.open
@@ -2553,6 +2695,21 @@ impl State {
                 th.unread = false;
             }
             return;
+        }
+        // Leaving a Pal chat stashes its draft on the
+        // Pal and clears the card selection.
+        if current_pal(self).is_some() {
+            let leaving = current_thread_id(self);
+            if let Some(pal) = self
+                .pals_ui
+                .pals
+                .iter_mut()
+                .find(|pal| pal.owns_thread(&leaving))
+            {
+                pal.draft = std::mem::take(&mut self.draft.text);
+            }
+            self.pals_ui.selected_pal = None;
+            self.pals_ui.actions_open = false;
         }
         // Per-thread composer drafts (v1 composerDrafts):
         // stash the leaving thread's unsent text, restore
@@ -3083,6 +3240,7 @@ impl State {
                 if let Some(effect) = self.pals_ui.apply(&action, result) {
                     pals_effect(self, effect);
                 }
+                prune_pal_threads(self);
             }
             daemon::Event::PalsChanged(changed) => {
                 self.pals_ui.pals_changed(&changed);
@@ -3205,7 +3363,24 @@ impl State {
                 provider_kind: t.provider_kind.clone(),
             }
         };
-        let visible = |t: &daemon::ThreadRow| !t.child && !t.archived;
+        // Pal-owned threads stay out of the ordinary
+        // lists (v1 `palThreadIds`); their live state
+        // feeds the Pal marks instead.
+        let pal_ids = self.pals_ui.pal_thread_ids();
+        self.pals_ui.running_threads = lists
+            .threads
+            .iter()
+            .filter(|t| t.running && pal_ids.contains(&t.id))
+            .map(|t| t.id.clone())
+            .collect();
+        self.pals_ui.waiting_threads = lists
+            .threads
+            .iter()
+            .filter(|t| t.pending && pal_ids.contains(&t.id))
+            .map(|t| t.id.clone())
+            .collect();
+        self.pals_ui.refresh_marks();
+        let visible = |t: &daemon::ThreadRow| !t.child && !t.archived && !pal_ids.contains(&t.id);
         self.projects = lists
             .projects
             .iter()
@@ -3259,6 +3434,11 @@ impl State {
     /// Asks the daemon client for the selected thread's
     /// transcript (no-op for seed rows without an id).
     fn request_open(&mut self) {
+        // An open Pal conversation is not in the lists;
+        // a refresh never yanks it to the selection.
+        if !self.new_chat && self.pals_ui.pal_for_thread(&self.open_thread).is_some() {
+            return;
+        }
         let id = self
             .projects
             .iter()
@@ -3276,6 +3456,9 @@ impl State {
 }
 
 fn selected_title(s: &State) -> &str {
+    if let Some(pal) = current_pal(s) {
+        return pal.display_name();
+    }
     s.projects
         .iter()
         .flat_map(|p| p.threads.iter())
@@ -3407,36 +3590,67 @@ fn titlebar(s: &State, t: Tokens) -> El {
         .key("titlebar-divider")
         .size(1.0, 20.0)
         .fill(t.dim(0.10));
-    let title = row()
-        .key("titlebar-title")
-        .items_center()
-        .gap(6.0)
-        .pl(25.0)
-        .child(icon(&MARK, 16.0).color(CLAUDE))
-        // Weight 500 measured worse (+79/+98 bad px in
-        // the title band vs 04b022b); 400 stays.
-        .child(label(selected_title(s), 14.0, 400.0, t.text));
-    let right = row()
-        .key("titlebar-right")
-        .items_center()
-        .gap(8.0)
-        .pr(20.0)
-        .child(
-            row()
-                .items_center()
-                .gap(7.0)
-                .mr(12.0)
-                .child(icon(&SWAP, 16.0).color(t.chrome()))
-                .child(label("Hand off", 13.0, 400.0, t.dim(0.72))),
-        )
-        .child(chrome_button("tb-more", &DOTS, t, t.chrome()))
-        .child(
-            chrome_button("tb-dock", &PANEL_R, t, t.chrome())
-                .role("button")
-                .label("Toggle right sidebar")
-                .on_press(|s: &mut State| s.dock.toggle()),
-        )
-        .child(chrome_button("tb-window", &WINDOW, t, t.chrome()));
+    let title = match current_pal(s) {
+        // A Pal conversation shows the Pal, not the
+        // thread title (v1 TitleBar + PalHeader).
+        Some(pal) => pals_ui::chat_header(pal, pal_mark_live(s, pal), t),
+        None => row()
+            .key("titlebar-title")
+            .items_center()
+            .gap(6.0)
+            .pl(25.0)
+            .child(icon(&MARK, 16.0).color(CLAUDE))
+            // Weight 500 measured worse (+79/+98 bad px in
+            // the title band vs 04b022b); 400 stays.
+            .child(label(selected_title(s), 14.0, 400.0, t.text)),
+    };
+    // Pal chat title actions replace Hand off / the
+    // coding-thread menu (v1 PalTitleActions): actions
+    // menu + Pal details dock toggle.
+    let right = if current_pal(s).is_some() {
+        row()
+            .key("titlebar-right")
+            .items_center()
+            .gap(8.0)
+            .pr(20.0)
+            .child(
+                chrome_button("pal-actions", &DOTS, t, t.chrome())
+                    .role("button")
+                    .label("Pal actions")
+                    .on_press(|s: &mut State| {
+                        s.pals_ui.actions_open = !s.pals_ui.actions_open;
+                    }),
+            )
+            .child(
+                chrome_button("tb-dock", &PANEL_R, t, t.chrome())
+                    .role("button")
+                    .label("Toggle Pal details")
+                    .on_press(|s: &mut State| s.dock.toggle()),
+            )
+            .child(chrome_button("tb-window", &WINDOW, t, t.chrome()))
+    } else {
+        row()
+            .key("titlebar-right")
+            .items_center()
+            .gap(8.0)
+            .pr(20.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(7.0)
+                    .mr(12.0)
+                    .child(icon(&SWAP, 16.0).color(t.chrome()))
+                    .child(label("Hand off", 13.0, 400.0, t.dim(0.72))),
+            )
+            .child(chrome_button("tb-more", &DOTS, t, t.chrome()))
+            .child(
+                chrome_button("tb-dock", &PANEL_R, t, t.chrome())
+                    .role("button")
+                    .label("Toggle right sidebar")
+                    .on_press(|s: &mut State| s.dock.toggle()),
+            )
+            .child(chrome_button("tb-window", &WINDOW, t, t.chrome()))
+    };
     if s.settings.open || s.settings.schedules_open || s.rest.page != rest::Page::Home {
         let crumb = if s.settings.open {
             format!("Settings  /  {}", s.settings.tab_label())
@@ -3563,7 +3777,10 @@ fn titlebar(s: &State, t: Tokens) -> El {
             .ml(19.0)
             .radius(9.0)
             .fill(t.wash(0.05))
-            .child(icon(&MARK, 14.0).color(CLAUDE))
+            .child(match current_pal(s) {
+                Some(pal) => pals_ui::avatar(pal, 18.0, None, t),
+                None => icon(&MARK, 14.0).color(CLAUDE),
+            })
             .child(label(selected_title(s), 13.0, 500.0, t.text));
         let cluster = row()
             .key("titlebar-right")
@@ -5336,7 +5553,8 @@ fn queued_tray(s: &State, t: Tokens) -> El {
     let running = s
         .thread_at(s.selected)
         .is_some_and(|th| th.status == Status::Running);
-    let steerable = running && features::can_steer(agent_kind(s, s.agent));
+    let steerable =
+        running && current_pal(s).is_none() && features::can_steer(agent_kind(s, s.agent));
     let mut card = col()
         .key("composer-tray")
         .w_full()
@@ -5731,20 +5949,71 @@ fn queued_row(
     row_.child(actions)
 }
 
+/// Stop the Pal's running turn (`threads.interrupt`,
+/// v1 composer Stop); failure settles named through
+/// `InterruptSettled`, never faked stopped.
+fn stop_pal_turn(s: &mut State) {
+    let thread_id = current_thread_id(s);
+    if thread_id.is_empty() || s.stopping {
+        return;
+    }
+    let Some(client) = &s.client else {
+        s.send_error = Some("Not connected to kokod \u{2014} turn not stopped.".to_owned());
+        return;
+    };
+    if client
+        .commands
+        .send(daemon::Command::Interrupt { thread_id })
+        .is_err()
+    {
+        s.client = None;
+        s.conn = daemon::Conn::Unavailable {
+            reason: "daemon client stopped".to_owned(),
+        };
+        s.send_error = Some("Daemon client stopped \u{2014} turn not stopped.".to_owned());
+        return;
+    }
+    s.stopping = true;
+}
+
 pub(crate) fn composer(s: &State, t: Tokens) -> El {
+    // Pal chat is chat-only (v1 `chatOnly`): attach +
+    // text + send, no coding footer, queue never steer.
+    let pal = current_pal(s);
+    let pal_needs_model = pal.is_some_and(|pal| !pal.model_ready);
+    let placeholder = if pal_needs_model {
+        format!(
+            "Select a model above to wake {} up\u{2026}",
+            pal.map_or("your Pal", |pal| {
+                if pal.name.is_empty() {
+                    "your Pal"
+                } else {
+                    &pal.name
+                }
+            })
+        )
+    } else if s.settings.requests_open && !s.settings.requests.is_empty() {
+        "Resolve this approval request to continue".to_owned()
+    } else if pal.is_some() && composer_running(s) {
+        "Ask for follow-up changes".to_owned()
+    } else if let Some(pal) = pal {
+        format!(
+            "Message {}\u{2026}",
+            if pal.name.is_empty() {
+                "your Pal"
+            } else {
+                &pal.name
+            }
+        )
+    } else {
+        "Type / for commands".to_owned()
+    };
     let editor = auto_grow(
         text_input(&s.draft, font(14.0, 400.0).lh(19.6))
             .key("composer-editor")
             .label("Message")
             .color(t.text)
-            .placeholder(
-                if s.settings.requests_open && !s.settings.requests.is_empty() {
-                    "Resolve this approval request to continue"
-                } else {
-                    "Type / for commands"
-                },
-                t.dim(0.36),
-            )
+            .placeholder(&placeholder, t.dim(0.36))
             .caret(
                 t.text,
                 // Selection: dark lime, light blue unchanged.
@@ -5767,7 +6036,7 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     // Running-turn delivery pill (v1 #249): Queue rests as
     // the default, Steer when picked and the agent takes
     // steers; press flips the pick for this thread.
-    let delivery_pill = if composer_running(s) {
+    let delivery_pill = if pal.is_none() && composer_running(s) {
         let steering = s.delivery_steer && features::can_steer(agent_kind(s, s.agent));
         let word = if s.send_busy {
             "Sending\u{2026}"
@@ -5804,7 +6073,12 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         .on_drop_files(|s: &mut State, files, _| attach_paths(s, files))
         .w_full()
         .padding(7.0)
-        .corners([14.0, 14.0, 0.0, 14.0])
+        .corners(if pal.is_some() {
+            [14.0, 14.0, 14.0, 14.0]
+        } else {
+            [14.0, 14.0, 0.0, 14.0]
+        })
+        .opacity(if pal_needs_model { 0.5 } else { 1.0 })
         .fill(t.composer)
         .border(1.0, t.wash(0.08))
         .shadow(1.0, 6.0, Color::BLACK.alpha(0.03));
@@ -5846,8 +6120,13 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             )
             .child(editor)
             .child(delivery_pill)
-            .child(
-                el().key("send")
+            .child({
+                // Pal dual send (v1 ComposerSubmit): while
+                // a turn runs, a typed follow-up queues
+                // beside Stop; with nothing typed the one
+                // button is Stop.
+                let send_btn = el()
+                    .key("send")
                     .role("button")
                     .label(if s.send_busy { "Sending" } else { "Send" })
                     .size(30.0, 30.0)
@@ -5860,8 +6139,32 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                         t.composer
                     } else {
                         t.dim(0.55)
-                    })),
-            ),
+                    }));
+                let stop_btn = el()
+                    .key("pal-stop")
+                    .role("button")
+                    .label(if s.stopping { "Stopping" } else { "Stop" })
+                    .size(30.0, 30.0)
+                    .radius(15.0)
+                    .center()
+                    .fill(t.text)
+                    .hover(t.dim(0.85))
+                    .on_press(stop_pal_turn)
+                    .child(el().size(10.0, 10.0).radius(2.0).fill(t.composer));
+                if pal.is_some() && composer_running(s) && !s.send_busy {
+                    if ready {
+                        row()
+                            .items_center()
+                            .gap(4.0)
+                            .child(send_btn)
+                            .child(stop_btn)
+                    } else {
+                        row().child(stop_btn)
+                    }
+                } else {
+                    row().child(send_btn)
+                }
+            }),
     );
     // Narrow (dock open): v1's footer tab keeps only the icons.
     let narrow = s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2;
@@ -6049,6 +6352,10 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     }
     composer_col = composer_col.child(stash_tray(s, t));
     composer_col = composer_col.child(queued_tray(s, t));
+    if pal.is_some() {
+        // Chat-only: no footer strip/tab under the pill.
+        return composer_col.child(pill);
+    }
     composer_col.child(pill).child(
         row()
             .key("composer-strip")
@@ -6732,6 +7039,29 @@ fn content(s: &State, t: Tokens) -> El {
         daemon::Conn::Connected | daemon::Conn::Reconnecting { .. } => {}
     }
     if s.settings.requests_open && !s.settings.requests.is_empty() {
+        if let Some(pal) = current_pal(s)
+            && s.transcript.is_empty()
+        {
+            return col()
+                .key("content")
+                .grow(1.0)
+                .h_full()
+                .min_h(0.0)
+                .px(114.0)
+                .pb(18.0)
+                .fill(t.content)
+                .corners([0.0, 12.0, 12.0, 0.0])
+                .border_sides(content_border(s), t.card_edge)
+                .child(pals_ui::empty_hero(
+                    &s.pals_ui,
+                    pal,
+                    pal_mark_live(s, pal),
+                    pal_smart_status(s, pal),
+                    t,
+                ))
+                .child(settings::requests_view(s, t))
+                .child(composer(s, t));
+        }
         let body = col()
             .key("content")
             .grow(1.0)
@@ -6758,7 +7088,7 @@ fn content(s: &State, t: Tokens) -> El {
         return body;
     }
     if !s.transcript.is_empty() {
-        let body = col()
+        let mut body = col()
             .key("content")
             .grow(1.0)
             .h_full()
@@ -6767,6 +7097,17 @@ fn content(s: &State, t: Tokens) -> El {
             .corners([0.0, 12.0, 12.0, 0.0])
             .border_sides(content_border(s), t.card_edge)
             .child(transcript::view(s, t));
+        // Active Pal chat: floating avatar + name chip
+        // over the transcript (v1 PalFloatingHeader);
+        // the transcript keeps 124px clear at the top.
+        if let Some(pal) = current_pal(s) {
+            body = body.child(pals_ui::floating_header(
+                pal,
+                pal_mark_live(s, pal),
+                pal_smart_status(s, pal),
+                t,
+            ));
+        }
         return body;
     }
     // New chat (b482d8f draft refs): scope headline over the
@@ -6800,6 +7141,19 @@ fn content(s: &State, t: Tokens) -> El {
             .child(el().h(19.0))
             .child(composer(s, t))
             .child(el().grow(1.0));
+    } else if let Some(pal) = current_pal(s) {
+        // Empty Pal chat: welcome hero, not the generic
+        // hint (v1 PalEmptyHero).
+        body = body
+            .child(pals_ui::empty_hero(
+                &s.pals_ui,
+                pal,
+                pal_mark_live(s, pal),
+                pal_smart_status(s, pal),
+                t,
+            ))
+            .child(settings::requests_view(s, t))
+            .child(composer(s, t));
     } else {
         body = body
             .child(
@@ -11033,6 +11387,16 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     {
         root = root.child(shield);
     }
+    if s.pals_ui.actions_open
+        && let Some(pal) = current_pal(s)
+    {
+        root = root.child(pals_ui::actions_menu(
+            &s.pals_ui,
+            pal,
+            &current_thread_id(s),
+            t,
+        ));
+    }
     if s.picker_open {
         root = root.child(model_picker(s, t));
     }
@@ -11537,6 +11901,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 break;
             }
         }
+    }
+    // Pal hero starter: send it into the canonical
+    // thread (v1 `threads.send`), welcome clears.
+    if let Some(prompt) = s.pals_ui.starter.take() {
+        s.pals_ui.welcome = None;
+        s.draft = TextEdit::new(&prompt);
+        send(s);
+        changed = true;
     }
     // Pals shell: consume the press intent (seeded /
     // offline presses refuse named), then drain queued
@@ -12635,6 +13007,36 @@ fn main() {
                 s.conn = daemon::Conn::Connected;
                 s.pals_ui.supported = Some(true);
                 s.pals_ui.groups_supported = Some(true);
+            }),
+            ("pal-chat", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_chat();
+                s.open_thread = "seed-thread".into();
+                seed_transcript(s, Mode::Light, transcript::Slice::Live);
+            }),
+            ("pal-chat-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_chat();
+                s.open_thread = "seed-thread".into();
+                seed_transcript(s, Mode::Dark, transcript::Slice::Live);
+            }),
+            ("pal-chat-empty", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_chat();
+                s.pals_ui.welcome = Some(("riri".into(), "claude-sonnet".into()));
+                s.open_thread = "seed-thread".into();
+            }),
+            ("pal-chat-needs-model", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_chat();
+                if let Some(riri) = s.pals_ui.pals.iter_mut().find(|pal| pal.id == "riri") {
+                    riri.model_ready = false;
+                }
+                s.open_thread = "seed-thread".into();
             }),
             ("sidebar-connecting", |s: &mut State| {
                 s.mode = Mode::Light;
@@ -13864,6 +14266,73 @@ mod tests {
         s.apply(daemon::Event::DaemonSeq { seq: 42 });
         assert_eq!(s.last_seq, 42);
         assert_eq!(s.events_seen, 1);
+    }
+
+    #[test]
+    fn pal_chat_filters_lists_queues_and_gates_model() {
+        let mut s = State {
+            pals_ui: pals_ui::PalsUi::seeded_chat(),
+            open_thread: "seed-thread".into(),
+            new_chat: false,
+            ..State::default()
+        };
+        let row = |id: &str, running: bool| daemon::ThreadRow {
+            id: id.to_owned(),
+            project_id: daemon::FREE_CHAT_PROJECT_ID.to_owned(),
+            title: id.to_owned(),
+            pinned: false,
+            failed: false,
+            pending: false,
+            running,
+            settled: false,
+            snoozed: false,
+            archived: false,
+            child: false,
+            machine_id: None,
+            worktree_branch: None,
+            updated_at: String::new(),
+            provider_kind: "claude-code".to_owned(),
+        };
+        s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
+            projects: Vec::new(),
+            threads: vec![row("seed-thread", true), row("t-ordinary", false)],
+            archived_projects: Vec::new(),
+            head_seq: 7,
+        })));
+        // Pal thread filtered out, open Pal not yanked,
+        // running state feeds the composer + mark.
+        assert_eq!(s.thread_count(), 1);
+        assert_eq!(s.recents[0].id, "t-ordinary");
+        assert_eq!(s.open_thread, "seed-thread");
+        assert_eq!(selected_title(&s), "Riri");
+        assert!(composer_running(&s));
+        assert_eq!(
+            pal_mark_live(&s, current_pal(&s).unwrap()),
+            pals_ui::Mark::Working
+        );
+        // Running Pal follow-up queues, never steers,
+        // even with a steer pick left over.
+        s.delivery_thread = "seed-thread".into();
+        s.delivery_steer = true;
+        assert_eq!(
+            composer_delivery(&mut s, "seed-thread"),
+            daemon::Delivery::Queue
+        );
+        // No explicit model: send gated + named.
+        s.pals_ui.pals[0].model_ready = false;
+        s.draft = TextEdit::new("hello");
+        assert!(!can_send(&s));
+        send(&mut s);
+        assert!(
+            s.send_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Select a model above to wake Riri"))
+        );
+        // Draft stashes on the Pal when leaving.
+        s.pals_ui.pals[0].model_ready = true;
+        s.select_thread(0);
+        assert_eq!(s.pals_ui.pals[0].draft, "hello");
+        assert_eq!(s.pals_ui.selected_pal, None);
     }
 
     #[test]

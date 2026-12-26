@@ -2186,6 +2186,11 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
             if s.slice == Slice::Top {
                 column = column.child(el().h(24.0));
             }
+            // Pal chat keeps the floating header clear
+            // (v1 transcript top 124 for a Pal thread).
+            if s.slice == Slice::Live && s.pals_ui.pal_for_thread(&s.open_thread).is_some() {
+                column = column.child(el().h(124.0));
+            }
             for (i, turn) in s.transcript.iter().enumerate() {
                 if i > 0 {
                     column = column.child(el().h(14.0));
