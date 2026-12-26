@@ -3637,20 +3637,23 @@ fn upload_target(ws_url: &str) -> Result<UploadTarget, String> {
 /// the same trust tungstenite's `wss://` leg uses, HTTP/1.1
 /// ALPN only (this client speaks nothing else, and offering
 /// h2 to a TLS-terminating proxy would strand the request).
-fn upload_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+fn upload_tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     static CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
         std::sync::OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let mut config = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            std::sync::Arc::new(config)
-        })
-        .clone()
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut config = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("upload: TLS setup failed: {e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(CONFIG.get_or_init(|| std::sync::Arc::new(config)).clone())
 }
 
 /// `POST /assets` on the daemon origin: Bearer auth,
@@ -3671,7 +3674,7 @@ fn upload_asset(endpoint: &Endpoint, req: &UploadRequest) -> Result<AssetRow, St
         let name = rustls_pki_types::ServerName::try_from(target.host.as_str())
             .map_err(|_| format!("upload: invalid TLS server name {}", target.host))?
             .to_owned();
-        let conn = rustls::ClientConnection::new(upload_tls_config(), name)
+        let conn = rustls::ClientConnection::new(upload_tls_config()?, name)
             .map_err(|e| format!("upload: TLS setup failed for {}: {e}", target.host))?;
         let mut stream = rustls::StreamOwned::new(conn, tcp);
         // Drive the handshake to completion first: a bad
