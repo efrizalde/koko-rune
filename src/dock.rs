@@ -3914,13 +3914,13 @@ const RECENT_NOTES: [Note; 3] = [
     Note {
         title: "Backfill timings",
         preview: "11 minutes for 2.1M rows at 500 per batch with the 50 ms pause.",
-        when: "2w",
+        when: "3w",
         checklist: None,
     },
     Note {
         title: "Conflict counter watch",
         preview: "orders_cas_conflict_total should stay near zero after rollout.",
-        when: "2w",
+        when: "3w",
         checklist: None,
     },
 ];
@@ -4870,7 +4870,11 @@ fn change_row(
         );
     if !folder.is_empty() {
         row_ = row_.child(
+            // ml1: folder ink sits 1px left of the ref
+            // at gap 8 alone (src/payments x846-921 vs
+            // ref x847-922 in the 9f61367 changes refs).
             label(folder, 12.0, 400.0, t.dim(if t.dark { 0.32 } else { 0.34 }))
+                .ml(1.0)
                 .shrink()
                 .truncate(),
         );
@@ -5385,15 +5389,15 @@ fn commit_row(
                 // pl7/pr6: ref chip rects/text sit 1px
                 // right of px6 (HEAD ink x1088, rect
                 // x1082-1119 in the 49fe014 refs).
-                // mt-1 + label mt1: ref rect y543-558
-                // with text y548-554; centred ours sat
-                // rect y544-559, text y547-553.
+                // mt-1 keeps the rect on the ref row;
+                // label mt2: chip text ink sat y547-553
+                // vs ref y548-554 in the 9f61367 refs.
                 .mt(-1.0)
                 .pl(7.0)
                 .pr(6.0)
                 .radius(8.0)
                 .fill(head_fill)
-                .child(label("HEAD", 10.0, 500.0, head_c).mt(1.0)),
+                .child(label("HEAD", 10.0, 500.0, head_c).mt(2.0)),
         );
     }
     for reference in refs.iter().take(2) {
@@ -5401,7 +5405,7 @@ fn commit_row(
             row()
                 .h(16.0)
                 .items_center()
-                // pl7/pr6 + mt-1/label mt1 as HEAD chip.
+                // pl7/pr6 + mt-1/label mt2 as HEAD chip.
                 .mt(-1.0)
                 .pl(7.0)
                 .pr(6.0)
@@ -5414,7 +5418,7 @@ fn commit_row(
                         400.0,
                         t.dim(if t.dark { 0.53 } else { 0.50 }),
                     )
-                    .mt(1.0),
+                    .mt(2.0),
                 ),
         );
     }
@@ -10771,7 +10775,10 @@ fn note_row(
         NoteSnippet::Stale(text) => (text.clone(), 0.36, true),
         NoteSnippet::Undated(text) => (text.clone(), 0.30, false),
     };
-    let mut second = row().gap(6.0).h(19.5);
+    // gap 7: snippet stems snap 1px left of the ref
+    // past the author (9f61367 notes refs; +1 shift
+    // sim cuts snippet-band fails ~880 dark/959 light).
+    let mut second = row().gap(7.0).h(19.5);
     if stale {
         second = second.child(el().size(6.0, 6.0).mt(6.0).radius(3.0).fill(hue(if t.dark {
             0x00E9_CC20
