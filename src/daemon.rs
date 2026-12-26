@@ -189,6 +189,9 @@ pub struct ModelRow {
     pub description: String,
     /// Effort values this model accepts, preferred order.
     pub efforts: Vec<String>,
+    /// Provider behind the model (`provider`); omp's
+    /// on-device `apple` model proves no setup.
+    pub provider: Option<String>,
     /// Default effort for this model.
     pub default_effort: Option<String>,
     /// The catalog's default model.
@@ -1649,6 +1652,7 @@ fn parse_providers(result: &Value) -> Vec<ProviderRow> {
                                         }
                                     },
                                     description: str_field(m, "description").to_owned(),
+                                    provider: opt_str(m, "provider"),
                                     efforts: str_list(m, "efforts"),
                                     default_effort: opt_str(m, "default_effort"),
                                     is_default: m

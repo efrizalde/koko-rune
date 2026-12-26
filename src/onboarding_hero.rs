@@ -1,41 +1,20 @@
 //! Onboarding hero (v1 `onboarding/Hero.tsx` at
-//! `04b022b`): Gargantua backdrop lockup, radial scrim,
-//! ghost-sm connect/skip row, reduced-motion caption.
+//! `6b5042c`): Gargantua backdrop lockup, radial scrim,
+//! ghost-md skip/connect row. No caption at this pin.
 
 use rune::{Color, El, Icon, col, el, icon, row};
 
 use crate::onboarding::{WIN_H, WIN_W, brand, canvas, finish, go};
-use crate::rest::open_add_machine;
+use crate::rest::{ghost, open_add_machine};
 use crate::{LOGO, State, Tokens, font, glyph, hue, label};
-
-/// v1 kit `Button` ghost sm (kit/controls.ts CONTROL.sm):
-/// h24, padX 8, label 12/500 lh16, radius 8, ink 68/70%.
-/// The shared `ghost` is md-sized; the hero row is sm,
-/// and its 4px height difference shifts the whole
-/// bottom-anchored lockup.
-fn hero_ghost(key: &str, text: &str, t: Tokens, on_press: impl Fn(&mut State) + 'static) -> El {
-    row()
-        .key(key.to_owned())
-        .role("button")
-        .label(text.to_owned())
-        .h(24.0)
-        .items_center()
-        .px(8.0)
-        .radius(8.0)
-        .hover(t.wash(0.06))
-        .on_press(on_press)
-        .child(
-            label(text, 12.0, 500.0, t.dim(if t.dark { 0.70 } else { 0.68 }))
-                .font(font(12.0, 500.0).lh(16.0)),
-        )
-}
 
 static SCRIM_ELLIPSE: Icon = glyph(
     "scrim-ellipse",
     r#"<ellipse cx="12" cy="12" rx="12" ry="12" fill="currentColor"/>"#,
 );
 
-/// v1 Hero radial scrim: 860x390 at left 210 / bottom 22,
+/// v1 Hero radial scrim: 920x410 at left 180 / bottom 12
+/// (padBottom 56 at 820 high, minus 44),
 /// gradient centre (50%, 54%), alpha 0.94 -> 0.72 at 56%
 /// -> 0 at the rim. Rune has no radial gradient fill, so
 /// stacked ellipse layers cumulate to the same profile.
@@ -55,7 +34,7 @@ fn scrim(t: Tokens) -> El {
         };
         (a * 1.15).min(0.97)
     };
-    let (cx, cy) = (WIN_W / 2.0, WIN_H - 22.0 - 390.0 + 0.54 * 390.0);
+    let (cx, cy) = (WIN_W / 2.0, WIN_H - 12.0 - 410.0 + 0.54 * 410.0);
     let mut root = el().size(WIN_W, WIN_H).absolute(0.0, 0.0);
     for i in (1..=N).rev() {
         #[expect(clippy::cast_precision_loss, reason = "layer count is tiny")]
@@ -63,7 +42,7 @@ fn scrim(t: Tokens) -> El {
         #[expect(clippy::cast_precision_loss, reason = "layer count is tiny")]
         let outer = alpha((i + 1) as f32 / N as f32);
         let delta = (alpha(s) - outer) / (1.0 - outer);
-        let (w, h) = (860.0 * s, 390.0 * s);
+        let (w, h) = (920.0 * s, 410.0 * s);
         root = root.child(
             icon(&SCRIM_ELLIPSE, w)
                 .size(w, h)
@@ -74,7 +53,7 @@ fn scrim(t: Tokens) -> El {
     root
 }
 
-pub(crate) fn hero(s: &State, t: Tokens) -> El {
+pub(crate) fn hero(_s: &State, t: Tokens) -> El {
     let dark = t.dark;
     let cta_bg = if dark {
         hue(0x00D8_F795)
@@ -92,16 +71,11 @@ pub(crate) fn hero(s: &State, t: Tokens) -> El {
     } else {
         hue(0x00E5_E5E5)
     };
-    let caption = if s.rest.onboard_still {
-        "ASCII still · Reduce Motion active"
-    } else {
-        "12 fps B-roll ASCII · pauses on Reduce Motion"
-    };
     col()
         .grow(1.0)
         .items_center()
         .justify_end()
-        .pb(64.0)
+        .pb(56.0)
         .px(32.0)
         // Radial scrim behind the lockup (v1 Hero): soft
         // canvas ellipse so ASCII recedes behind copy.
@@ -119,24 +93,16 @@ pub(crate) fn hero(s: &State, t: Tokens) -> El {
         .child(el().h(12.0))
         .child(
             col()
-                .w(600.0)
-                // Subline ink sits 2px right of the ref
-                // (x357-922 vs 355-920); ml(-4) recentres
-                // the centred column by 2.
-                .ml(-4.0)
+                .w(680.0)
                 .items_center()
                 .child(
                     label(
-                        "Claude Code, Codex, OpenCode, Cursor, Antigravity, and ACP agents in one quiet",
+                        "Claude Code, Codex, OpenCode, Cursor, Antigravity, and ACP agents in one workbench.",
                         15.5,
                         400.0,
                         t.dim(0.57),
                     )
                     .font(font(15.5, 400.0).lh(23.0)),
-                )
-                .child(
-                    label("workbench.", 15.5, 400.0, t.dim(0.57))
-                        .font(font(15.5, 400.0).lh(23.0)),
                 ),
         )
         .child(el().h(28.0))
@@ -150,8 +116,8 @@ pub(crate) fn hero(s: &State, t: Tokens) -> El {
                 .gap(14.0)
                 // Pill ink x553-726 vs ref 552-727:
                 // +1 pad each side, contents unmoved.
-                .pl(23.0)
-                .pr(13.0)
+                .pl(22.0)
+                .pr(12.0)
                 .radius(22.0)
                 .fill(cta_bg)
                 .hover(cta_bg.alpha(0.88))
@@ -170,37 +136,22 @@ pub(crate) fn hero(s: &State, t: Tokens) -> El {
         .child(
             row()
                 .items_center()
-                // Ghost ink 1px right of ref; ml(-2)
-                // recentres the centred row by 1.
-                .ml(-2.0)
-                .gap(6.0)
-                .child(hero_ghost(
-                    "onboarding-connect",
-                    "Connect to another machine",
+                .gap(8.0)
+                .child(ghost(
+                    "onboarding-skip-hero",
+                    "Skip to workspace",
                     t,
-                    |s: &mut State| open_add_machine(s),
+                    |s: &mut State| finish(s),
                 ))
                 .child(
                     label("·", 12.0, 400.0, t.dim(0.45))
                         .font(font(12.0, 400.0).lh(16.0)),
                 )
-                .child(hero_ghost(
-                    "onboarding-skip-hero",
-                    "Skip to workspace",
+                .child(ghost(
+                    "onboarding-connect",
+                    "Connect to another machine",
                     t,
-                    |s: &mut State| finish(s),
+                    |s: &mut State| open_add_machine(s),
                 )),
-        )
-        // v1 Hero: caption pinned right 24 / bottom 18,
-        // right-aligned whatever the copy width.
-        .child(
-            row()
-                .w(WIN_W - 48.0)
-                .justify_end()
-                .child(
-                    label(caption, 11.0, 400.0, t.dim(0.38))
-                        .font(font(11.0, 400.0).lh(15.0)),
-                )
-                .absolute(24.0, WIN_H - 18.0 - 15.0),
         )
 }

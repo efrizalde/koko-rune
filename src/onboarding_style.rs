@@ -445,28 +445,28 @@ pub(crate) fn connect_scene(s: &State, t: Tokens) -> El {
             .child(label(title, 15.0, 600.0, t.text))
             .child(label(desc, 12.5, 400.0, t.dim(0.62)).wrap())
     };
-    // Live pairing QR (v1 ConnectScene): the invitation
-    // minted on scene entry paints in the 144 tile
-    // (126 QR on white), spinner while it builds, the
-    // placeholder copy when no reachable address settled.
+    // Live pairing QR (v1 ConnectScene at 6b5042c): the
+    // invitation minted on scene entry paints in the
+    // 112 tile (98 QR on white); while it builds the
+    // checking line, else the generate copy.
     let qr_tile = match &s.settings.onboard_invite {
-        Some(link) => crate::settings::qr_tile(link, 144.0).key("onboarding-pair-qr"),
+        Some(link) => crate::settings::qr_tile(link, 112.0).key("onboarding-pair-qr"),
         None => el()
-            .size(144.0, 144.0)
-            .radius(12.0)
+            .size(112.0, 112.0)
+            .radius(10.0)
             .center()
             .fill(t.wash(0.03))
             .border(1.0, t.border_light())
             .child(if s.settings.onboard_invite_busy {
-                crate::spinner(s, t, 18.0)
+                crate::spinner(s, t, 14.0)
             } else {
                 label(
-                    "Open Pairing options below to generate a code.",
+                    "Generate an encrypted pairing code for iOS or Android over LAN or Tailscale.",
                     11.5,
                     400.0,
                     t.dim(0.45),
                 )
-                .w(116.0)
+                .w(92.0)
                 .wrap()
             }),
     };
@@ -492,11 +492,16 @@ pub(crate) fn connect_scene(s: &State, t: Tokens) -> El {
                 .child(label("Copy link", 13.0, 500.0, t.text)),
         );
     }
+    let pair_label = if s.settings.onboard_invite.is_some() {
+        "Pairing options"
+    } else {
+        "Generate pairing code"
+    };
     pair_buttons = pair_buttons.child(
         row()
             .key("onboarding-pair-open")
             .role("button")
-            .label("Pairing options".to_owned())
+            .label(pair_label.to_owned())
             .grow(1.0)
             .h(28.0)
             .items_center()
@@ -508,34 +513,35 @@ pub(crate) fn connect_scene(s: &State, t: Tokens) -> El {
                 s.settings.tab = crate::settings::DEVICES_TAB;
                 s.rest.onboard = None;
             })
-            .child(label("Pairing options", 13.0, 400.0, t.dim(0.8))),
+            .child(label(pair_label, 13.0, 400.0, t.dim(0.8))),
     );
-    let pair = panel(
-        "Pair your phone",
-        "Approve agent runs, read diffs, and queue follow-ups from Koko on iOS or Android.",
-    )
-    .child(
-        col()
-            .grow(1.0)
-            .items_center()
-            .justify_center()
-            .gap(12.0)
-            .py(8.0)
-            .child(qr_tile)
-            .child(label(
-                "Open Koko Mobile › Scan pairing code",
-                12.0,
-                500.0,
-                t.text,
-            ))
-            .child(label(
-                "End-to-end encrypted via this machine.",
-                11.5,
-                400.0,
-                t.dim(0.45),
-            )),
-    )
-    .child(pair_buttons);
+    let pair = panel("Pair your phone", "Approve runs and read diffs on mobile.")
+        .child(
+            col()
+                .grow(1.0)
+                .items_center()
+                .justify_center()
+                .gap(12.0)
+                .py(8.0)
+                .child(qr_tile)
+                .child(label(
+                    if s.settings.onboard_invite_busy && s.settings.onboard_invite.is_none() {
+                        "Checking pairing address\u{2026}"
+                    } else {
+                        "Scan in Koko Mobile"
+                    },
+                    12.5,
+                    600.0,
+                    t.text,
+                ))
+                .child(label(
+                    "End-to-end encrypted via this machine.",
+                    11.5,
+                    400.0,
+                    t.dim(0.45),
+                )),
+        )
+        .child(pair_buttons);
     let peers = s.rest.machines.iter().filter(|m| !m.local).count();
     let network = panel(
         "Koko network",
