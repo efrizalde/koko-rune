@@ -898,7 +898,12 @@ fn switch_row(
     }
 }
 
-fn profile_page(drawer: &Drawer, form: &Form, problems: &[(&'static str, String)], t: Tokens) -> El {
+fn profile_page(
+    drawer: &Drawer,
+    form: &Form,
+    problems: &[(&'static str, String)],
+    t: Tokens,
+) -> El {
     let hues: [u32; 8] = [352, 20, 45, 120, 160, 210, 265, 300];
     let mut swatches = row().gap(8.0).items_center();
     for hue in hues {
