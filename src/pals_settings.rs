@@ -27,9 +27,11 @@
 //! for this Pal, nightly/weekly switches through
 //! `pals.learning.set`, last review + Run review now
 //! (`pals.learning.run`); a method-not-found daemon
-//! hides the rows, heading stays (v1). Avatar image
-//! upload and Chat apps are their own lanes: those
-//! pages say so named instead of faking a surface.
+//! hides the rows, heading stays (v1). Profile also
+//! uploads a picture (`pals.avatar.set` with the
+//! drawer's version, the create flow's file rules);
+//! Chat apps is its own lane and says so named
+//! instead of faking a surface.
 //! Opened by secondary-pressing a
 //! Pal card (v1 card menu's Settings item; the menu
 //! itself is owed).
@@ -343,6 +345,10 @@ pub struct Drawer {
     /// Run review now pressed, awaiting its settle
     /// (v1 `starting` busy button).
     learning_starting: bool,
+    /// Picture upload in flight (`pals.avatar.set`).
+    avatar_busy: bool,
+    /// Last picture refusal, painted by the button.
+    avatar_error: String,
 }
 
 impl Drawer {
@@ -383,6 +389,8 @@ impl Drawer {
             learning: None,
             learning_unsupported: false,
             learning_starting: false,
+            avatar_busy: false,
+            avatar_error: String::new(),
         }
     }
 
@@ -528,7 +536,8 @@ impl Drawer {
             | PalAction::Delete { pal_id, .. }
             | PalAction::LearningGet { pal_id }
             | PalAction::LearningSet { pal_id, .. }
-            | PalAction::LearningRun { pal_id } => pal_id == &self.pal_id,
+            | PalAction::LearningRun { pal_id }
+            | PalAction::AvatarSet { pal_id, .. } => pal_id == &self.pal_id,
             _ => false,
         }
     }
@@ -689,8 +698,44 @@ impl Drawer {
                     )),
                 )
             }
+            (PalAction::AvatarSet { .. }, Ok(value)) => {
+                self.avatar_busy = false;
+                self.avatar_error.clear();
+                if let Ok(PalOutcome::Pal(pal)) = action.parse_outcome(&value) {
+                    // Adopt the newer copy (version +
+                    // image avatar); edits since base
+                    // stay on top, then re-read the
+                    // list so the card paints it too.
+                    self.adopt(&pal);
+                }
+                (vec![PalAction::List], Settled::None)
+            }
+            (PalAction::AvatarSet { .. }, Err(reason)) => {
+                self.avatar_busy = false;
+                self.avatar_error = format!("Couldn't set the Pal's picture: {reason}");
+                (Vec::new(), Settled::None)
+            }
             _ => (Vec::new(), Settled::None),
         }
+    }
+
+    /// A picked picture (v1 AvatarPicker upload):
+    /// queue `pals.avatar.set` at the drawer's
+    /// version. Busy-guarded; a second pick while
+    /// one is in flight is dropped, not queued
+    /// behind a version that is about to move.
+    pub fn queue_avatar(&mut self, image: crate::pals_create::PickedImage) -> Option<PalAction> {
+        if self.avatar_busy {
+            return None;
+        }
+        self.avatar_busy = true;
+        self.avatar_error.clear();
+        Some(PalAction::AvatarSet {
+            pal_id: self.pal_id.clone(),
+            expected_version: self.version,
+            mime: image.mime,
+            data_base64: image.data_base64,
+        })
     }
 
     /// The Pal's saved name for learning copy (v1
@@ -714,6 +759,7 @@ impl Drawer {
     /// (v1 `finally` on the rejected call).
     pub fn disconnected(&mut self) {
         self.learning_starting = false;
+        self.avatar_busy = false;
     }
 
     /// Whether a `pals.changed` re-reads learning: the
@@ -1115,6 +1161,65 @@ fn switch_row(
     }
 }
 
+/// Picture upload (v1 AvatarPicker): file picker,
+/// the create flow's type/size rules verbatim, then
+/// `pals.avatar.set` at the drawer's version. The
+/// refusal paints in the field's problem line.
+fn avatar_upload(drawer: &Drawer, t: Tokens) -> El {
+    let text = if drawer.avatar_busy {
+        "Uploading\u{2026}"
+    } else if drawer.avatar.is_image() {
+        "Replace image"
+    } else {
+        "Upload image"
+    };
+    let mut upload = row()
+        .key("pal-settings-avatar-upload")
+        .role("button")
+        .label(text.to_owned())
+        .h(30.0)
+        .items_center()
+        .px(12.0)
+        .radius(8.0)
+        .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
+        .opacity(if drawer.avatar_busy { 0.55 } else { 1.0 })
+        .child(label(text, 13.0, 500.0, t.text));
+    if !drawer.avatar_busy {
+        upload = upload
+            .hover(t.wash(0.09))
+            .on_press(|_: &mut State, tx: &mut rune::Tx| {
+                let options = rune::FileDialogOptions {
+                    title: "Choose".into(),
+                    ..Default::default()
+                };
+                tx.open_files(options, |s: &mut State, result, _| {
+                    let Some(drawer) = &mut s.pals_settings else {
+                        return;
+                    };
+                    match result {
+                        Ok(Some(files)) => {
+                            if let Some(path) = files.first() {
+                                match crate::pals_create::read_avatar_image(path) {
+                                    Ok(image) => {
+                                        if let Some(action) = drawer.queue_avatar(image) {
+                                            s.pals_ui.queue(action);
+                                        }
+                                    }
+                                    Err(reason) => drawer.avatar_error = reason,
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            drawer.avatar_error = format!("File picker failed: {err}");
+                        }
+                    }
+                });
+            });
+    }
+    upload
+}
+
 fn profile_page(
     drawer: &Drawer,
     form: &Form,
@@ -1174,7 +1279,7 @@ fn profile_page(
             "Emoji avatar",
             None,
             None,
-            Some("Use an emoji instead of the portrait. Picture upload isn't in this build yet."),
+            Some("Use an emoji instead of the portrait."),
             row()
                 .gap(8.0)
                 .items_center()
@@ -1202,6 +1307,14 @@ fn profile_page(
                         }
                     },
                 )),
+            t,
+        ))
+        .child(field(
+            "Picture",
+            (!drawer.avatar_error.is_empty()).then(|| drawer.avatar_error.clone()),
+            None,
+            Some("PNG, JPEG or WebP, under 5 MB. Images are cropped to a square."),
+            avatar_upload(drawer, t),
             t,
         ))
         .child(field(
@@ -2556,5 +2669,42 @@ mod tests {
         assert_eq!(settled, Settled::Close);
         let (_, settled) = drawer.apply(&delete, Err("nope".into()));
         assert_eq!(settled, Settled::Notice("nope".into()));
+    }
+
+    #[test]
+    fn avatar_upload_queues_settles_and_refusal_paints() {
+        let mut drawer = Drawer::open(&pal(3, "Riri", "be kind"));
+        let image = || crate::pals_create::PickedImage {
+            mime: "image/png".into(),
+            data_base64: "aGk=".into(),
+        };
+        let action = drawer.queue_avatar(image()).expect("queued");
+        assert_eq!(action.method(), "pals.avatar.set");
+        assert_eq!(action.params()["expected_version"], json!(3));
+        assert!(drawer.wants(&action));
+        // Busy: a second pick drops instead of queueing
+        // behind the version about to move.
+        assert!(drawer.queue_avatar(image()).is_none());
+        let answer = json!({
+            "id": "riri",
+            "profile": { "name": "Riri", "description": "hi",
+                "avatar": { "kind": "image", "revision": 1 }, "hue": 352,
+                "soul": "be kind", "capabilities": { "memory": true } },
+            "version": 4, "status": "active"
+        });
+        let (follow, _) = drawer.apply(&action, Ok(answer));
+        assert_eq!(follow, [PalAction::List]);
+        assert_eq!(drawer.version, 4);
+        assert!(drawer.avatar.is_image());
+        assert!(!drawer.avatar_busy);
+        // Refusal names itself in the field, avatar kept.
+        let action = drawer.queue_avatar(image()).expect("queued again");
+        let (follow, _) = drawer.apply(&action, Err("too large".into()));
+        assert!(follow.is_empty());
+        assert_eq!(
+            drawer.avatar_error,
+            "Couldn't set the Pal's picture: too large"
+        );
+        assert!(drawer.avatar.is_image());
     }
 }
