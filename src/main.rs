@@ -8418,6 +8418,13 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
         })
         .on_focus_within_change(|s: &mut State, within, _tx: &mut Tx| {
             s.features.login_term_focused = within;
+            if let Some(session) = &mut s.features.login_term {
+                if within {
+                    session.note_focus();
+                } else {
+                    session.note_blur();
+                }
+            }
         })
         .h(256.0)
         .radius(8.0)
@@ -8433,7 +8440,7 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
     };
     let rows = session.paint_rows();
     let start = rows.len().saturating_sub(12);
-    let cursor = session.cursor_paint();
+    let cursor = session.cursor_paint(s.features.login_term_focused);
     for (offset, paint_row) in rows[start..].iter().enumerate() {
         let i = start + offset;
         let mut text = String::new();
@@ -8519,23 +8526,14 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
             && cursor_row == i
             && session.info.alive
         {
-            #[expect(clippy::cast_precision_loss, reason = "column <= 512")]
-            let x = cursor_col as f32 * 7.0;
-            let (w, h, y) = match shape {
-                terminal::CursorShape::Block => (7.0, 21.0, 0.0),
-                terminal::CursorShape::Underline => (7.0, 1.0, 20.0),
-                _ => (1.0, 21.0, 0.0),
-            };
-            row_el = row_el.child(
-                el().key("account-terminal-cursor")
-                    .size(w, h)
-                    .absolute(x, y)
-                    .fill(if t.dark {
-                        Color::srgb(0x00B4_CBFF)
-                    } else {
-                        Color::srgb(0x0026_384E)
-                    }),
-            );
+            row_el = row_el.child(rest::terminal_cursor_el(
+                session,
+                cursor_col,
+                shape,
+                t,
+                mono,
+                "account-terminal-cursor",
+            ));
         }
         screen = screen.child(row_el);
     }
@@ -12033,6 +12031,21 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         let viewing = s.rest.terminal_open && s.window_visible && s.window_focused;
         s.rest.term.set_viewing(viewing);
+        s.rest.term.set_window_visible(s.window_visible);
+        // Embedded login terminal cursor blink (v1
+        // Screen interval, same 600 ms).
+        if let Some(session) = &mut s.features.login_term
+            && session.tick_blink(now, s.features.login_term_focused, s.window_visible)
+        {
+            clicks_changed = true;
+        }
+        if s.features
+            .login_term
+            .as_ref()
+            .is_some_and(|session| session.cursor_blinking(s.features.login_term_focused))
+        {
+            tx.request_poll();
+        }
         if s.rest.term.needs_attention_tick() {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -5576,6 +5576,7 @@ mod tests {
                 thread_id: Some("t1".into()),
                 cols: crate::terminal::COLS,
                 rows: crate::terminal::ROWS,
+                command: None,
             },
         );
         let In::Created(Ok(created)) = next_term(&handle) else {
