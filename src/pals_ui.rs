@@ -46,6 +46,7 @@ const ICON_GAP: f32 = 4.0;
 /// threads' live state by the feed lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mark {
+    #[expect(dead_code, reason = "constructed by the pals feed lane")]
     Waiting,
     Error,
     Working,
