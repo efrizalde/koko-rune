@@ -1,0 +1,761 @@
+//! Rebindable shortcuts, long tail (v1 `9f61367`
+//! `nav/keybindings.ts` + `settings/Keyboard.tsx`,
+//! delta P2#7): one table drives the Keyboard
+//! settings rows, the recorder, persistence
+//! (`koko.keybindings` in `device-prefs.json`, v1's
+//! UI-state key) and root dispatch in `rest::key`.
+//! A chord reads `mod+shift+q` / `alt+left` /
+//! `mod+shift+enter`; `mod` is ⌘ on macOS and Ctrl
+//! elsewhere, `ctrl` is literal Control. A custom
+//! binding (or explicit unbind, stored `null`)
+//! replaces the shipped default and is the explicit
+//! override that reaches the app from a focused
+//! terminal, where shipped Ctrl/Alt chords stay the
+//! shell's off macOS (v1 `terminalOwns`).
+
+use std::collections::BTreeMap;
+
+use rune::{Key, KeyEvent};
+
+/// One bindable command (v1 `BindableCommand`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Command {
+    /// Stable id, the persisted binding key.
+    pub id: &'static str,
+    /// Row label in Settings › Keyboard.
+    pub label: &'static str,
+    /// Where the command acts, beside the label.
+    pub context: &'static str,
+    /// Shipped chord (macOS spelling).
+    pub default_chord: &'static str,
+    /// Shipped chord off macOS, when it differs.
+    pub default_off_mac: Option<&'static str>,
+}
+
+const fn cmd(
+    id: &'static str,
+    label: &'static str,
+    context: &'static str,
+    default_chord: &'static str,
+) -> Command {
+    Command {
+        id,
+        label,
+        context,
+        default_chord,
+        default_off_mac: None,
+    }
+}
+
+/// The long-tail table (delta P2#7), v1 order by
+/// surface: nav, thread, tabs, composer, history.
+pub const COMMANDS: &[Command] = &[
+    cmd("new-chat", "New chat", "Everywhere", "mod+n"),
+    cmd("snooze-thread", "Snooze thread", "Thread", "mod+shift+z"),
+    cmd("open-search", "Search", "Everywhere", "mod+k"),
+    cmd("find-in-thread", "Find in thread", "Thread", "mod+f"),
+    cmd(
+        "mark-thread-unread",
+        "Mark thread unread",
+        "Thread",
+        "mod+shift+u",
+    ),
+    cmd(
+        "next-attention",
+        "Next thread needing attention",
+        "Everywhere",
+        "mod+shift+a",
+    ),
+    cmd("reopen-tab", "Reopen tab", "Thread tabs", "mod+shift+t"),
+    cmd("close-pane", "Close pane", "Thread tabs", "mod+shift+w"),
+    cmd(
+        "copy-surface",
+        "Copy link or path",
+        "Everywhere",
+        "mod+shift+c",
+    ),
+    cmd("stash-draft", "Stash draft", "Composer", "mod+shift+s"),
+    Command {
+        id: "open-parent-thread",
+        label: "Open parent thread",
+        context: "Thread",
+        default_chord: "mod+up",
+        default_off_mac: Some("alt+up"),
+    },
+    cmd(
+        "edit-newest-queued",
+        "Edit newest queued follow-up",
+        "Composer",
+        "mod+shift+e",
+    ),
+    cmd("split-right", "Split right", "Thread tabs", "mod+\\"),
+    cmd("split-down", "Split down", "Thread tabs", "mod+shift+\\"),
+    cmd(
+        "send-oldest-queued",
+        "Send oldest queued follow-up",
+        "Composer",
+        "mod+shift+enter",
+    ),
+    Command {
+        id: "go-back",
+        label: "Go back",
+        context: "Everywhere",
+        default_chord: "mod+[",
+        default_off_mac: Some("alt+left"),
+    },
+    Command {
+        id: "go-forward",
+        label: "Go forward",
+        context: "Everywhere",
+        default_chord: "mod+]",
+        default_off_mac: Some("alt+right"),
+    },
+];
+
+/// Built-in chords a custom binding can shadow (v1
+/// `BUILTIN_CHORDS`): the recorder warns first.
+pub const BUILTINS: &[(&str, &str)] = &[
+    ("mod+w", "Close tab"),
+    ("mod+enter", "Steer or send and advance"),
+    ("mod+=", "Zoom in"),
+    ("mod+-", "Zoom out"),
+    ("mod+0", "Actual size"),
+    ("mod+1", "Tab 1"),
+    ("mod+2", "Tab 2"),
+    ("mod+3", "Tab 3"),
+    ("mod+4", "Tab 4"),
+    ("mod+5", "Tab 5"),
+    ("mod+6", "Tab 6"),
+    ("mod+7", "Tab 7"),
+    ("mod+8", "Tab 8"),
+    ("mod+9", "Tab 9"),
+];
+
+/// Whether this build uses macOS key conventions.
+pub fn is_mac() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// One chord: a key plus exact modifiers (v1
+/// `Chord`). `primary` is `mod` (⌘/Ctrl), `ctrl`
+/// literal Control (the same key off macOS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chord {
+    /// Key name: `q`, `enter`, `left`, `f6`, `\`, …
+    pub key: String,
+    /// Platform primary held.
+    pub primary: bool,
+    /// Literal Control held.
+    pub ctrl: bool,
+    /// Alt/Option held.
+    pub alt: bool,
+    /// Shift held.
+    pub shift: bool,
+}
+
+/// Shifted `<`/`>` name the comma/period key (v1
+/// `chordKeyName`, the effort-pair spelling rule).
+fn chord_key_name(key: &str, shift: bool) -> String {
+    let name = key.to_lowercase();
+    if !shift {
+        return name;
+    }
+    match name.as_str() {
+        "<" => ",".to_owned(),
+        ">" => ".".to_owned(),
+        _ => name,
+    }
+}
+
+/// Parse `mod+shift+q` / `ctrl+shift+,` / `alt+q`;
+/// `None` when the string names no chord (v1
+/// `parseChord`).
+pub fn parse_chord(text: &str) -> Option<Chord> {
+    let parts: Vec<&str> = text
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let (raw_key, mods) = parts.split_last()?;
+    let is_mod = |part: &str| {
+        matches!(
+            part.to_lowercase().as_str(),
+            "mod" | "cmd" | "ctrl" | "alt" | "shift"
+        )
+    };
+    if mods.iter().any(|part| !is_mod(part)) || is_mod(raw_key) {
+        return None;
+    }
+    let has = |name: &str| mods.iter().any(|part| part.eq_ignore_ascii_case(name));
+    let shift = has("shift");
+    Some(Chord {
+        key: chord_key_name(raw_key, shift),
+        primary: has("mod") || has("cmd"),
+        ctrl: has("ctrl"),
+        alt: has("alt"),
+        shift,
+    })
+}
+
+impl Chord {
+    /// Stored spelling (v1 `formatChord`).
+    pub fn format(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.primary {
+            parts.push("mod");
+        }
+        if self.ctrl {
+            parts.push("ctrl");
+        }
+        if self.alt {
+            parts.push("alt");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        let mut out = parts.join("+");
+        if !out.is_empty() {
+            out.push('+');
+        }
+        out.push_str(&self.key);
+        out
+    }
+
+    /// Same press on this platform: off macOS `mod`
+    /// and `ctrl` are both Control (v1 `sameChord`).
+    pub fn same(&self, other: &Self) -> bool {
+        self.same_on(other, is_mac())
+    }
+
+    fn same_on(&self, other: &Self, mac: bool) -> bool {
+        if self.key != other.key || self.alt != other.alt || self.shift != other.shift {
+            return false;
+        }
+        if mac {
+            self.primary == other.primary && self.ctrl == other.ctrl
+        } else {
+            (self.primary || self.ctrl) == (other.primary || other.ctrl)
+        }
+    }
+
+    /// Whether a key event is exactly this chord:
+    /// modifiers exact, AltGr text off macOS never
+    /// matches (v1 `chordMatches`).
+    pub fn matches(&self, ev: &KeyEvent) -> bool {
+        self.matches_on(ev, is_mac())
+    }
+
+    fn matches_on(&self, ev: &KeyEvent, mac: bool) -> bool {
+        // Windows AltGr arrives as Ctrl+Alt with the
+        // composed character as Text; it types, and
+        // never fires a binding (v1 `isAltGrText`).
+        if !mac && ev.mods.ctrl && ev.mods.alt && matches!(ev.key, Key::Text(_)) {
+            return false;
+        }
+        if ev.mods.alt != self.alt || ev.mods.shift != self.shift {
+            return false;
+        }
+        if mac {
+            // ⌘ reports as cmd+logo, Control as ctrl.
+            if ev.mods.cmd != self.primary || ev.mods.ctrl != self.ctrl {
+                return false;
+            }
+        } else if ev.mods.ctrl != (self.primary || self.ctrl) || ev.mods.logo {
+            return false;
+        }
+        event_key_name(ev).is_some_and(|name| chord_key_name(&name, self.shift) == self.key)
+    }
+
+    /// Row chip text: `Ctrl Shift Z` off macOS,
+    /// `⌘⇧Z` on it (the pane's existing spelling).
+    pub fn label(&self) -> String {
+        self.label_on(is_mac())
+    }
+
+    fn label_on(&self, mac: bool) -> String {
+        let key = match self.key.as_str() {
+            "enter" => "Enter".to_owned(),
+            "escape" => "Esc".to_owned(),
+            "tab" => "Tab".to_owned(),
+            "backspace" => "Backspace".to_owned(),
+            "delete" => "Delete".to_owned(),
+            "up" => "↑".to_owned(),
+            "down" => "↓".to_owned(),
+            "left" => "←".to_owned(),
+            "right" => "→".to_owned(),
+            other if other.chars().count() == 1 => other.to_uppercase(),
+            other => other.to_uppercase(),
+        };
+        if mac {
+            let mut out = String::new();
+            if self.primary {
+                out.push('⌘');
+            }
+            if self.ctrl {
+                out.push('⌃');
+            }
+            if self.alt {
+                out.push('⌥');
+            }
+            if self.shift {
+                out.push('⇧');
+            }
+            out.push_str(&key);
+            out
+        } else {
+            let mut parts: Vec<&str> = Vec::new();
+            if self.primary || self.ctrl {
+                parts.push("Ctrl");
+            }
+            if self.alt {
+                parts.push("Alt");
+            }
+            if self.shift {
+                parts.push("Shift");
+            }
+            parts.push(&key);
+            parts.join(" ")
+        }
+    }
+
+    /// A bare printable chord would steal typing;
+    /// dispatch yields it in editable surfaces and
+    /// the recorder refuses it (v1 `validateChord`).
+    pub fn bare_printable(&self) -> bool {
+        !self.primary && !self.ctrl && !self.alt && self.key.chars().count() == 1
+    }
+}
+
+/// The key name a Rune event carries, v1 spelling.
+fn event_key_name(ev: &KeyEvent) -> Option<String> {
+    Some(match &ev.key {
+        Key::Text(text) => text.to_lowercase(),
+        Key::Command(c) => c.to_string(),
+        Key::Enter => "enter".to_owned(),
+        Key::Escape => "escape".to_owned(),
+        Key::Tab => "tab".to_owned(),
+        Key::Backspace => "backspace".to_owned(),
+        Key::Delete => "delete".to_owned(),
+        Key::Left => "left".to_owned(),
+        Key::Right => "right".to_owned(),
+        Key::Up => "up".to_owned(),
+        Key::Down => "down".to_owned(),
+        Key::Home => "home".to_owned(),
+        Key::End => "end".to_owned(),
+        Key::PageUp => "pageup".to_owned(),
+        Key::PageDown => "pagedown".to_owned(),
+        Key::Function(n) => format!("f{n}"),
+        _ => return None,
+    })
+}
+
+/// Whether the press is a modifier alone (the
+/// recorder keeps waiting, v1 `MODIFIER_KEYS`).
+pub fn is_modifier_press(ev: &KeyEvent) -> bool {
+    matches!(ev.key, Key::Modifier { .. })
+}
+
+/// The chord a press records, or `None` for a
+/// modifier press / a press the matcher could never
+/// match (AltGr, the logo key off macOS), so
+/// recording never saves a dead binding (v1
+/// `chordFromEvent`).
+pub fn chord_from_event(ev: &KeyEvent) -> Option<Chord> {
+    chord_from_event_on(ev, is_mac())
+}
+
+fn chord_from_event_on(ev: &KeyEvent, mac: bool) -> Option<Chord> {
+    if is_modifier_press(ev) {
+        return None;
+    }
+    let name = event_key_name(ev)?;
+    if name.is_empty() {
+        return None;
+    }
+    let chord = Chord {
+        key: chord_key_name(&name, ev.mods.shift),
+        primary: if mac { ev.mods.cmd } else { ev.mods.ctrl },
+        ctrl: mac && ev.mods.ctrl,
+        alt: ev.mods.alt,
+        shift: ev.mods.shift,
+    };
+    chord.matches_on(ev, mac).then_some(chord)
+}
+
+/// Recorder verdict (v1 `validateChord`): a modifier
+/// is required except for function keys; Alt alone
+/// over a printable key warns (layout typing).
+pub enum Verdict {
+    /// Saveable as-is.
+    Ok,
+    /// Saveable after the warning is confirmed.
+    Warn(String),
+    /// Refused, with the row's error copy.
+    Refuse(String),
+}
+
+/// Validate a recorded chord.
+pub fn validate(chord: &Chord) -> Verdict {
+    let function = chord
+        .key
+        .strip_prefix('f')
+        .is_some_and(|n| n.parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)));
+    if !chord.primary && !chord.ctrl && !chord.alt && !function {
+        return Verdict::Refuse(if chord.key.chars().count() == 1 {
+            format!(
+                "That would stop “{}” from typing. Add a modifier, or use a function key.",
+                chord.key.to_uppercase()
+            )
+        } else {
+            "Add a modifier, or use a function key.".to_owned()
+        });
+    }
+    if !chord.primary && !chord.ctrl && chord.alt && chord.key.chars().count() == 1 {
+        return Verdict::Warn(format!(
+            "Alt+{} types a character on some keyboard layouts. This binding would take that keystroke instead.",
+            chord.key.to_uppercase()
+        ));
+    }
+    Verdict::Ok
+}
+
+/// The built-in a chord collides with, if any (v1
+/// `builtinCollision`).
+pub fn builtin_collision(chord: &Chord) -> Option<&'static str> {
+    BUILTINS
+        .iter()
+        .find(|(text, _)| parse_chord(text).is_some_and(|builtin| builtin.same(chord)))
+        .map(|(_, label)| *label)
+}
+
+/// The person's bindings over the table: command id
+/// to chord, or `None` for explicitly unbound.
+/// Absent = shipped default (v1 `koko.keybindings`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bindings {
+    custom: BTreeMap<&'static str, Option<Chord>>,
+    /// Saved entries that did not parse, by id; the
+    /// pane names them, defaults stay in use (v1
+    /// `droppedBindings`). Dismissed per session.
+    pub dropped: Vec<String>,
+}
+
+impl Bindings {
+    /// Fold the persisted `koko.keybindings` value:
+    /// usable entries keep, typos drop by name,
+    /// unknown ids are ignored here (they belong to
+    /// a newer build's table; saving rewrites only
+    /// this table's entries, as v1 keeps the rest of
+    /// the file's siblings untouched).
+    pub fn from_json(value: Option<&serde_json::Value>) -> Self {
+        let mut out = Self::default();
+        let Some(value) = value else { return out };
+        let Some(obj) = value.as_object() else {
+            out.dropped.push("koko.keybindings".to_owned());
+            return out;
+        };
+        for (id, entry) in obj {
+            let Some(command) = COMMANDS.iter().find(|c| c.id == id) else {
+                continue;
+            };
+            match entry {
+                serde_json::Value::Null => {
+                    out.custom.insert(command.id, None);
+                }
+                serde_json::Value::String(text) => match parse_chord(text) {
+                    Some(chord) => {
+                        out.custom.insert(command.id, Some(chord));
+                    }
+                    None => out.dropped.push(id.clone()),
+                },
+                _ => out.dropped.push(id.clone()),
+            }
+        }
+        out
+    }
+
+    /// The persisted shape: id to chord string/null.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        for (id, chord) in &self.custom {
+            obj.insert(
+                (*id).to_owned(),
+                chord.as_ref().map_or(serde_json::Value::Null, |chord| {
+                    serde_json::Value::String(chord.format())
+                }),
+            );
+        }
+        serde_json::Value::Object(obj)
+    }
+
+    /// The chord in force for a command (v1
+    /// `commandChord`): custom, else the shipped
+    /// default for this platform.
+    pub fn chord(&self, command: &Command) -> Option<Chord> {
+        if let Some(custom) = self.custom.get(command.id) {
+            return custom.clone();
+        }
+        let text = if is_mac() {
+            Some(command.default_chord)
+        } else {
+            command.default_off_mac.or(Some(command.default_chord))
+        };
+        text.and_then(parse_chord)
+    }
+
+    /// Whether the person changed this command from
+    /// its shipped default (v1 `isCustomized`).
+    pub fn customized(&self, id: &str) -> bool {
+        self.custom.contains_key(id)
+    }
+
+    /// Any customization (or dropped entry) at all:
+    /// the Reset-all gate (v1 `anyCustom`).
+    pub fn any_custom(&self) -> bool {
+        !self.custom.is_empty() || !self.dropped.is_empty()
+    }
+
+    /// Bind, or with `None` explicitly unbind (v1
+    /// `setCommandBinding`).
+    pub fn set(&mut self, id: &'static str, chord: Option<Chord>) {
+        self.custom.insert(id, chord);
+        self.dropped.retain(|dropped| dropped != id);
+    }
+
+    /// Forget one customization; the default returns
+    /// (v1 `resetCommandBinding`).
+    pub fn reset(&mut self, id: &str) {
+        self.custom.remove(id);
+        self.dropped.retain(|dropped| dropped != id);
+    }
+
+    /// Forget every customization (v1
+    /// `resetAllBindings`).
+    pub fn reset_all(&mut self) {
+        self.custom.clear();
+        self.dropped.clear();
+    }
+
+    /// Another command already holding this chord
+    /// (v1 `conflictingCommand`).
+    pub fn conflict(&self, id: &str, chord: &Chord) -> Option<&'static Command> {
+        COMMANDS.iter().find(|command| {
+            command.id != id && self.chord(command).is_some_and(|held| held.same(chord))
+        })
+    }
+
+    /// Move a chord to `id`: the holder becomes
+    /// unassigned (v1 `moveBinding`).
+    pub fn move_to(&mut self, id: &'static str, chord: Chord) {
+        if let Some(other) = self.conflict(id, &chord) {
+            self.set(other.id, None);
+        }
+        self.set(id, Some(chord));
+    }
+
+    /// The command this press fires, if any. Custom
+    /// bindings win over shipped defaults on the
+    /// same chord (v1 `customChordClaim`): a binding
+    /// made before a default existed keeps its chord.
+    pub fn command_for(&self, ev: &KeyEvent) -> Option<&'static Command> {
+        let hit = |command: &&Command| self.chord(command).is_some_and(|chord| chord.matches(ev));
+        COMMANDS
+            .iter()
+            .find(|command| self.customized(command.id) && hit(command))
+            .or_else(|| COMMANDS.iter().find(hit))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::Mods;
+
+    use super::*;
+
+    fn ev(key: Key, mods: Mods) -> KeyEvent {
+        KeyEvent { key, mods }
+    }
+
+    fn primary_shift() -> Mods {
+        Mods {
+            cmd: true,
+            ctrl: !is_mac(),
+            shift: true,
+            ..Mods::NONE
+        }
+    }
+
+    #[test]
+    fn table_defaults_parse_and_are_unique() {
+        let bindings = Bindings::default();
+        for command in COMMANDS {
+            let chord = bindings.chord(command).expect(command.id);
+            assert_eq!(parse_chord(&chord.format()), Some(chord.clone()));
+            assert_eq!(
+                bindings.conflict(command.id, &chord),
+                None,
+                "{}",
+                command.id
+            );
+        }
+        assert_eq!(COMMANDS.len(), 17);
+    }
+
+    #[test]
+    fn off_mac_defaults_differ_where_v1_says() {
+        let parent = COMMANDS.iter().find(|c| c.id == "open-parent-thread");
+        let parent = parent.expect("parent row");
+        assert_eq!(parent.default_chord, "mod+up");
+        assert_eq!(parent.default_off_mac, Some("alt+up"));
+        let back = COMMANDS.iter().find(|c| c.id == "go-back").expect("back");
+        assert_eq!(back.default_off_mac, Some("alt+left"));
+    }
+
+    #[test]
+    fn match_is_exact_and_altgr_never_fires() {
+        let chord = parse_chord("mod+shift+z").expect("chord");
+        assert!(chord.matches(&ev(Key::Command('z'), primary_shift())));
+        // Extra Alt is a different press.
+        let mut mods = primary_shift();
+        mods.alt = true;
+        assert!(!chord.matches(&ev(Key::Command('z'), mods)));
+        // AltGr text (Ctrl+Alt+@) types off macOS.
+        let alt_q = parse_chord("mod+alt+q").expect("chord");
+        let altgr = ev(
+            Key::Text("@".to_owned()),
+            Mods {
+                cmd: true,
+                ctrl: true,
+                alt: true,
+                ..Mods::NONE
+            },
+        );
+        assert!(!alt_q.matches_on(&altgr, false));
+    }
+
+    #[test]
+    fn custom_binding_replaces_default_and_unbinds() {
+        let mut bindings = Bindings::default();
+        let press = ev(Key::Command('z'), primary_shift());
+        assert_eq!(
+            bindings.command_for(&press).map(|c| c.id),
+            Some("snooze-thread")
+        );
+        bindings.set("snooze-thread", None);
+        assert_eq!(bindings.command_for(&press), None);
+        bindings.set("snooze-thread", parse_chord("alt+s"));
+        assert_eq!(bindings.command_for(&press), None);
+        let alt_s = ev(
+            Key::Text("s".to_owned()),
+            Mods {
+                alt: true,
+                ..Mods::NONE
+            },
+        );
+        assert_eq!(
+            bindings.command_for(&alt_s).map(|c| c.id),
+            Some("snooze-thread")
+        );
+        bindings.reset("snooze-thread");
+        assert_eq!(
+            bindings.command_for(&press).map(|c| c.id),
+            Some("snooze-thread")
+        );
+    }
+
+    #[test]
+    fn custom_claim_beats_a_shipped_default() {
+        // Bind new-chat onto search's shipped chord:
+        // the custom claim wins the press.
+        let mut bindings = Bindings::default();
+        bindings.set("new-chat", parse_chord("mod+k"));
+        let press = ev(
+            Key::Command('k'),
+            Mods {
+                cmd: true,
+                ctrl: !is_mac(),
+                ..Mods::NONE
+            },
+        );
+        assert_eq!(bindings.command_for(&press).map(|c| c.id), Some("new-chat"));
+        // Move semantics: search becomes unassigned.
+        bindings.move_to("new-chat", parse_chord("mod+k").expect("chord"));
+        assert_eq!(
+            bindings.chord(
+                COMMANDS
+                    .iter()
+                    .find(|c| c.id == "open-search")
+                    .expect("row")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn recorder_validation_and_capture() {
+        assert!(matches!(
+            validate(&parse_chord("q").expect("chord")),
+            Verdict::Refuse(_)
+        ));
+        assert!(matches!(
+            validate(&parse_chord("f6").expect("chord")),
+            Verdict::Ok
+        ));
+        assert!(matches!(
+            validate(&parse_chord("alt+q").expect("chord")),
+            Verdict::Warn(_)
+        ));
+        assert_eq!(
+            builtin_collision(&parse_chord("mod+w").expect("chord")),
+            Some("Close tab")
+        );
+        // Capture: Ctrl+Shift+T off macOS records mod.
+        let press = ev(
+            Key::Command('t'),
+            Mods {
+                cmd: true,
+                ctrl: true,
+                shift: true,
+                ..Mods::NONE
+            },
+        );
+        assert_eq!(
+            chord_from_event_on(&press, false).map(|c| c.format()),
+            Some("mod+shift+t".to_owned())
+        );
+        // The logo key off macOS cannot be captured.
+        let logo = ev(
+            Key::Text("t".to_owned()),
+            Mods {
+                logo: true,
+                ..Mods::NONE
+            },
+        );
+        assert_eq!(chord_from_event_on(&logo, false), None);
+    }
+
+    #[test]
+    fn persisted_shape_round_trips_and_drops_typos() {
+        let saved = serde_json::json!({
+            "new-chat": "alt+n",
+            "open-search": null,
+            "snooze-thread": "mod++",
+            "future-command": "mod+q",
+        });
+        let bindings = Bindings::from_json(Some(&saved));
+        assert_eq!(bindings.dropped, vec!["snooze-thread".to_owned()]);
+        assert!(bindings.customized("new-chat"));
+        assert_eq!(
+            bindings.chord(
+                COMMANDS
+                    .iter()
+                    .find(|c| c.id == "open-search")
+                    .expect("row")
+            ),
+            None
+        );
+        let again = Bindings::from_json(Some(&bindings.to_json()));
+        assert_eq!(again.custom, bindings.custom);
+        assert!(again.dropped.is_empty());
+    }
+}
