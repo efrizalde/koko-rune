@@ -19,7 +19,7 @@ use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row};
 
 use crate::pals_rpc::{
     PAL_PACKAGE_MAX_BYTES, PALS_TRANSFER_V1, PalPackageRoutine, PalPackageSummary, PalStatus,
-    PalTransferGap, PalsMoveResult,
+    PalTransferGap, PalsMoveResult, transfer_heartbeat_supported,
 };
 use crate::pals_ui::{Avatar, Mark, Pal};
 use crate::settings::On;
@@ -202,6 +202,10 @@ pub struct MoveTarget {
     pub ready: bool,
     /// Why it is not ready.
     pub reason: Option<String>,
+    /// It imports a moved Pal's heartbeat settings
+    /// (`pals.transfer.heartbeat.v1`, v1 9f61367); false
+    /// still takes the Pal, heartbeat left behind.
+    pub heartbeat_import: bool,
 }
 
 /// What a move needs to know about one computer (v1
@@ -234,6 +238,7 @@ pub fn move_targets(machines: &[MachineFacts], home: &str) -> Vec<MoveTarget> {
                     name: machine.name.clone(),
                     ready: false,
                     reason: Some("Offline".to_owned()),
+                    heartbeat_import: transfer_heartbeat_supported(machine.features.as_deref()),
                 }
             } else if machine
                 .features
@@ -245,6 +250,7 @@ pub fn move_targets(machines: &[MachineFacts], home: &str) -> Vec<MoveTarget> {
                     name: machine.name.clone(),
                     ready: false,
                     reason: Some("Update Koko there first".to_owned()),
+                    heartbeat_import: transfer_heartbeat_supported(machine.features.as_deref()),
                 }
             } else {
                 MoveTarget {
@@ -252,6 +258,7 @@ pub fn move_targets(machines: &[MachineFacts], home: &str) -> Vec<MoveTarget> {
                     name: machine.name.clone(),
                     ready: true,
                     reason: None,
+                    heartbeat_import: transfer_heartbeat_supported(machine.features.as_deref()),
                 }
             }
         })
@@ -1255,7 +1262,16 @@ mod tests {
                 facts("a", "This Mac", false, true, Some(vec![PALS_TRANSFER_V1])),
                 facts("b", "Studio", true, true, None),
                 facts("c", "Laptop", false, true, Some(vec!["network.v1"])),
-                facts("d", "Desk", false, true, Some(vec![PALS_TRANSFER_V1])),
+                facts(
+                    "d",
+                    "Desk",
+                    false,
+                    true,
+                    Some(vec![
+                        PALS_TRANSFER_V1,
+                        crate::pals_rpc::PALS_TRANSFER_HEARTBEAT_V1,
+                    ]),
+                ),
                 facts("e", "Saved", false, false, None),
             ],
             "a",
@@ -1272,6 +1288,10 @@ mod tests {
                 ("Studio", false, "Offline"),
             ]
         );
+        // Heartbeat import rides its own feature string
+        // and never blocks the move (v1 9f61367).
+        assert!(targets[0].heartbeat_import);
+        assert!(!targets[1].heartbeat_import && !targets[2].heartbeat_import);
     }
 
     #[test]

@@ -1,7 +1,8 @@
-//! What's new banner/dialog (v1 `6b5042c` v0.5.0,
+//! What's new banner/dialog (v1 `9f61367` v0.5.1,
 //! `platform/WhatsNew.tsx` + `platform/whatsNew.ts` +
 //! `platform/releaseHistory.ts`): the one-time dialog
-//! after an update — for 0.5.0, the "Koko Pals arrive"
+//! after an update — for 0.5.1, Pals taking a message
+//! at any time (0.5.0 was "Koko Pals arrive")
 //! announcement — over the Gargantua banner artwork
 //! (`platform/UpdateSurface.tsx` `ReleaseArtwork` /
 //! `ArtworkClose`), plus Settings > About release
@@ -63,7 +64,7 @@ static CHEVRON: Icon = glyph(
 pub(crate) const SEEN_KEY: &str = "koko.whatsNew.seenVersion";
 /// The running release (v1 `desktopVersion`): rune
 /// tracks the v1 release it ports; bump with the pin.
-pub(crate) const APP_VERSION: &str = "0.5.0";
+pub(crate) const APP_VERSION: &str = "0.5.1";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReleaseLink {
@@ -821,11 +822,18 @@ mod tests {
         let h = history();
         assert_eq!(h.first().map(|e| e.version.as_str()), Some(APP_VERSION));
         let first = &h[0];
-        assert!(first.summary.starts_with("Koko Pals arrive"));
+        assert!(
+            first
+                .summary
+                .starts_with("Pals can take a message at any time")
+        );
         assert_eq!(
             eyebrow(first),
-            "What\u{2019}s new \u{b7} v0.5.0 \u{b7} Dec 26, 2026"
+            "What\u{2019}s new \u{b7} v0.5.1 \u{b7} Dec 27, 2026"
         );
+        // 0.5.0 stays in history, second.
+        assert_eq!(h.get(1).map(|e| e.version.as_str()), Some("0.5.0"));
+        assert!(h[1].summary.starts_with("Koko Pals arrive"));
         assert_eq!(format_release_date("2026-01-05"), "Jan 5, 2026");
         assert_eq!(format_release_date("junk"), "junk");
     }

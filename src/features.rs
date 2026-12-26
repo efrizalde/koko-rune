@@ -3569,12 +3569,87 @@ pub struct QueueHold {
 }
 
 /// Agents whose running turn accepts steering (v1
-/// `STEERABLE`); others only queue.
+/// 9f61367 `STEERABLE`); others only queue.
 pub fn can_steer(kind: &str) -> bool {
     matches!(
         kind,
-        "claude-code" | "codex" | "cursor" | "pi" | "omp" | "antigravity"
+        "claude-code" | "codex" | "cursor" | "pi" | "omp" | "antigravity" | "grok-build"
     )
+}
+
+/// Daemon feature: a Pal chat's queued message is handed
+/// into the running turn by the daemon itself, so the
+/// client offers no Steer for it (v1 9f61367
+/// `PAL_QUEUE_JOIN_FEATURE`, a daemon feature, not a
+/// network one). An older kokod (remote `KOKO_URL`
+/// override) does not list it; Pal rows then keep the
+/// ordinary Steer affordance.
+pub const PAL_QUEUE_JOIN_FEATURE: &str = "pals.queue.join.v1";
+
+/// Whether `daemon.info.features` carries queue-join
+/// (v1 `supportsPalJoin`).
+pub fn supports_pal_join(features: &[String]) -> bool {
+    features.iter().any(|f| f == PAL_QUEUE_JOIN_FEATURE)
+}
+
+/// Cursor and Grok confirm a steer later, so the daemon
+/// leaves their Pal messages queued (v1 `CONFIRMS_LATER`).
+const CONFIRMS_LATER: [&str; 2] = ["cursor", "grok-build"];
+
+/// `version` at least `floor`, dotted numeric compare
+/// (v1 `versionAtLeast`): missing parts read as 0, a
+/// non-numeric part reads as 0.
+fn version_at_least(version: &str, floor: &str) -> bool {
+    let parts = |v: &str| {
+        v.split('.')
+            .map(|part| {
+                part.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (have, want) = (parts(version), parts(floor));
+    for i in 0..have.len().max(want.len()) {
+        match have
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&want.get(i).copied().unwrap_or(0))
+        {
+            std::cmp::Ordering::Greater => return true,
+            std::cmp::Ordering::Less => return false,
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+    true
+}
+
+/// Why a message queued in a Pal chat is waiting, or
+/// `None` when nothing needs saying: it is about to join
+/// the running turn, or no turn is running (v1 9f61367
+/// `palQueueNote`). `status` is the thread's wire status,
+/// `version` the installed agent's (Antigravity takes
+/// input mid-turn from 1.5).
+pub fn pal_queue_note(
+    name: &str,
+    status: &str,
+    kind: &str,
+    version: Option<&str>,
+) -> Option<String> {
+    let who = if name.is_empty() { "your Pal" } else { name };
+    if status == "awaiting-approval" {
+        return Some(format!("Answer above and {who} reads this"));
+    }
+    if status != "running" {
+        return None;
+    }
+    let too_old = kind == "antigravity"
+        && version.is_some_and(|v| !v.is_empty() && !version_at_least(v, "1.5.0"));
+    let joins = can_steer(kind) && !CONFIRMS_LATER.contains(&kind) && !too_old;
+    (!joins).then(|| format!("{who} reads this next"))
 }
 
 /// "3 queued" / "3 queued \u{b7} 1 paused" / "3 queued
@@ -4828,6 +4903,9 @@ pub struct Features {
     pub queued_editing: Option<String>,
     /// Daemon carries `queue.pause.v1`.
     pub queue_pause_supported: bool,
+    /// Daemon carries `pals.queue.join.v1`: Pal queued
+    /// rows get no Steer and carry the wait note instead.
+    pub pal_queue_join_supported: bool,
     /// Pull-follow poller (records + schedule).
     pub follow: crate::pull_follow::Follow,
     /// Open account sheet, when one is up.
@@ -4922,6 +5000,7 @@ impl Default for Features {
             queue_focus: None,
             queued_editing: None,
             queue_pause_supported: false,
+            pal_queue_join_supported: false,
             follow: crate::pull_follow::Follow::default(),
             account_sheet: None,
             account_name: TextEdit::default(),
@@ -7931,7 +8010,38 @@ mod tests {
         );
         assert!(can_steer("claude-code"));
         assert!(!can_steer("opencode"));
-        assert!(!can_steer("grok-build"));
+        // 9f61367 STEERABLE gains grok-build.
+        assert!(can_steer("grok-build"));
+        // Queue-join gating + palQueueNote (v1 steering.ts).
+        assert!(supports_pal_join(&[PAL_QUEUE_JOIN_FEATURE.into()]));
+        assert!(!supports_pal_join(&["queue.pause.v1".into()]));
+        assert!(!supports_pal_join(&[]));
+        assert_eq!(
+            pal_queue_note("Miso", "awaiting-approval", "codex", None).as_deref(),
+            Some("Answer above and Miso reads this")
+        );
+        assert_eq!(pal_queue_note("Miso", "idle", "codex", None), None);
+        // Joins the running turn: silence.
+        assert_eq!(pal_queue_note("Miso", "running", "codex", None), None);
+        // Confirms later / cannot steer: waits, named.
+        assert_eq!(
+            pal_queue_note("Miso", "running", "cursor", None).as_deref(),
+            Some("Miso reads this next")
+        );
+        assert_eq!(
+            pal_queue_note("", "running", "opencode", None).as_deref(),
+            Some("your Pal reads this next")
+        );
+        // Antigravity joins only from 1.5.
+        assert_eq!(
+            pal_queue_note("Miso", "running", "antigravity", Some("1.4.2")).as_deref(),
+            Some("Miso reads this next")
+        );
+        assert_eq!(
+            pal_queue_note("Miso", "running", "antigravity", Some("1.5.0")),
+            None
+        );
+        assert_eq!(pal_queue_note("Miso", "running", "antigravity", None), None);
         // Wire shapes (v1 store.ts).
         let (method, params) = Call::QueueMove {
             thread_id: "t1".into(),
