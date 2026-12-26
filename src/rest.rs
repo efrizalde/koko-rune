@@ -1272,6 +1272,9 @@ pub struct Rest {
     /// URL queued for the OS opener (v1 `openUrl`, e.g.
     /// Get Tailscale); main drains it each poll.
     pub open_url_pending: Option<String>,
+    /// "What is this?" explainer open (v1 `openIntro(true)`
+    /// from Settings > Machines; closing records nothing).
+    pub machines_intro_open: bool,
     pub renaming_machine: Option<usize>,
     pub machine_name: TextEdit,
     pub terminal_open: bool,
@@ -1505,6 +1508,7 @@ impl Default for Rest {
             clipboard_auto: None,
             clipboard_auto_busy: false,
             open_url_pending: None,
+            machines_intro_open: false,
             renaming_machine: None,
             machine_name: TextEdit::default(),
             terminal_open: false,
@@ -6836,6 +6840,129 @@ fn os_tile(letter: &str, fill: u32, ink: u32) -> El {
         .child(label(letter, 12.0, 600.0, hue(ink)))
 }
 
+/// The network explainer (v1 NetworkIntro intro step,
+/// opened by "What is this?"): what the network unlocks,
+/// the Tailscale requirement, Turn on / Close. In-flow
+/// card in the pane (house shape); the Gargantua hero
+/// dialog host stays owed, the copy and actions are v1's.
+fn machines_intro(rest: &Rest, t: Tokens) -> El {
+    let card_fill = if t.dark { t.card } else { hue(0x00EB_EAE4) };
+    let feature = |title: &str, desc: &str| {
+        col()
+            .gap(2.0)
+            .child(label(title, 13.0, 500.0, t.text))
+            .child(
+                label(desc, 12.0, 400.0, t.dim(0.62))
+                    .wrap()
+                    .w(320.0)
+                    .shrink(),
+            )
+    };
+    let mut actions = row().items_center().gap(8.0);
+    if rest.tailscale_missing {
+        actions = actions.child(blue_pill(
+            "machines-intro-tailscale",
+            "Get Tailscale",
+            Some(&EXT_LINK),
+            t,
+            |s: &mut State| {
+                s.rest.open_url_pending = Some(TAILSCALE_DOWNLOAD.to_owned());
+            },
+        ));
+    }
+    if !rest.network_enabled {
+        actions = actions.child(blue_pill(
+            "machines-intro-on",
+            "Turn on Koko network",
+            None,
+            t,
+            |s: &mut State| {
+                s.rest.machines_intro_open = false;
+                s.rest.queue_machine(MachineAction::SetEnabled(true));
+            },
+        ));
+    }
+    actions = actions.child(ghost(
+        "machines-intro-close",
+        "Close",
+        t,
+        |s: &mut State| {
+            s.rest.machines_intro_open = false;
+        },
+    ));
+    col()
+        .key("machines-intro")
+        .pb(30.0)
+        .child(
+            col()
+                .radius(12.0)
+                .fill(card_fill)
+                .border(1.0, t.wash(0.09))
+                .clip_rounded(12.0)
+                .px(18.0)
+                .py(16.0)
+                .gap(12.0)
+                .child(label("New \u{b7} Machines", 12.0, 500.0, t.dim(0.62)))
+                .child(label(
+                    "Use all your computers from one window",
+                    17.0,
+                    500.0,
+                    t.text,
+                ))
+                .child(
+                    label(
+                        "Tailscale creates a private connection between your computers. Turn on the Koko network to see them together in one sidebar.",
+                        14.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap()
+                    .w(560.0)
+                    .shrink(),
+                )
+                .child(
+                    row()
+                        .gap(18.0)
+                        .child(feature(
+                            "Run agents on any machine",
+                            "Start a chat or hand off a task to whichever machine fits it.",
+                        ))
+                        .child(feature(
+                            "Fork or continue elsewhere",
+                            "Take a thread, with its changes, to another machine.",
+                        )),
+                )
+                .child(
+                    row()
+                        .gap(18.0)
+                        .child(feature(
+                            "Terminals and previews",
+                            "Open a shell or a dev server running on another machine.",
+                        ))
+                        .child(feature(
+                            "Projects, files and sign-ins",
+                            "Add a project to another machine. Env files travel encrypted.",
+                        )),
+                )
+                .child(
+                    label(
+                        if rest.tailscale_missing {
+                            "Koko couldn\u{2019}t find Tailscale. Download and install Tailscale on this computer. Open it and sign in to create a private connection between your computers."
+                        } else {
+                            "Use the same Tailscale account on each computer."
+                        },
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap()
+                    .w(560.0)
+                    .shrink(),
+                )
+                .child(actions),
+        )
+}
+
 /// Machines settings pane (v1 `settings/Machines.tsx`): the
 /// "Your network" card — couldn't-find-Tailscale row when
 /// Tailscale is missing, then the turn-on row (enabled swaps
@@ -7030,7 +7157,7 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
                     .role("button")
                     .label("What is this?".to_owned())
                     .on_press(|s: &mut State| {
-                        s.rest.intent("machines.what_is_this".to_owned());
+                        s.rest.machines_intro_open = true;
                     }),
             );
         if !rest.tailscale_missing {
@@ -7072,6 +7199,9 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
             )
             .child(card),
     ];
+    if rest.machines_intro_open {
+        sections.push(machines_intro(rest, t));
+    }
     // Live states below the card: loading until the first
     // status, problem named without wiping rows. The member
     // list paints once the network is on, or whenever

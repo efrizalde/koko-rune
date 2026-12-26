@@ -26,14 +26,14 @@ use rune::{
 
 use crate::diff_comments::{self, DiffComment, LineKind, Side};
 use crate::dock_rpc::{
-    ArtifactRow, BASE_PAGE_SIZE, BranchRow, ChangeRow, ChangesData, CommitRow, DiffSource,
-    DockData, DockFetch, EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindMatch, GitAction,
-    GitFileStatus, GitRow, LinksData, LinksKind, NoteDetail, NoteRow, ReasonTone, SelectionClick,
-    Truncated, TurnRow, base_matches, batch_verb_label, commit_date, discard_batch_warning,
-    discard_warning, find_count_text, find_in_visible_patches, git_write_blocker,
-    next_file_selection, prune_file_selection, relative_time, repo_label, save_conflicted,
-    save_convert_encoding, selected_batch_paths, selection_blocker_line, staging_blocker,
-    title_from_text,
+    ArtifactRow, BASE_PAGE_SIZE, BranchRow, ChangeRow, ChangesData, CommitRow, DiffSettings,
+    DiffSource, DockData, DockFetch, EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindMatch,
+    GitAction, GitFileStatus, GitRow, LinksData, LinksKind, NoteDetail, NoteRow, ReasonTone,
+    SelectionClick, Truncated, TurnRow, base_matches, batch_verb_label, commit_date,
+    discard_batch_warning, discard_warning, find_count_text, find_in_visible_patches,
+    git_write_blocker, next_file_selection, patch_copy_verdict, prune_file_selection,
+    relative_time, repo_label, save_conflicted, save_convert_encoding, selected_batch_paths,
+    selection_blocker_line, staging_blocker, title_from_text,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -740,6 +740,21 @@ pub struct Dock {
     turns: Vec<TurnRow>,
     turn_id: Option<String>,
     base_picker: Box<BasePicker>,
+    /// Diff display menu open (v1 sliders `Menu`).
+    diff_display_open: bool,
+    /// Device diff display settings (v1 `diff.settings`).
+    diff_settings: DiffSettings,
+    /// Device prefs file, set by the live load; `None`
+    /// in seeded scenes/tests, where picks stay in memory.
+    diff_settings_path: Option<std::path::PathBuf>,
+    /// This thread's remembered layout (v1
+    /// `Thread.diff_layout`): `None` follows the device
+    /// default. The thread record does not carry it into
+    /// the dock yet, so a fresh thread paints Default
+    /// until picked here (named deviation).
+    diff_layout_choice: Option<String>,
+    /// Copy patch in flight (v1 `copying`).
+    diff_copying: bool,
     commit_hash: Option<String>,
     changes: Load<ChangesData>,
     changes_key: Option<(String, DiffSource)>,
@@ -916,6 +931,11 @@ impl Default for Dock {
             turns: Vec::new(),
             turn_id: None,
             base_picker: Box::default(),
+            diff_display_open: false,
+            diff_settings: DiffSettings::default(),
+            diff_settings_path: None,
+            diff_layout_choice: None,
+            diff_copying: false,
             commit_hash: None,
             changes: Load::Idle,
             changes_key: None,
@@ -1434,6 +1454,7 @@ impl Dock {
             return false;
         }
         self.load_comments();
+        self.load_diff_settings();
         let mut changed = false;
         if thread_id != self.thread_id || project_id != self.project_id {
             self.reset_live();
@@ -1469,6 +1490,9 @@ impl Dock {
         self.turns.clear();
         self.turn_id = None;
         *self.base_picker = BasePicker::default();
+        self.diff_display_open = false;
+        self.diff_layout_choice = None;
+        self.diff_copying = false;
         self.commit_hash = None;
         self.changes = Load::Idle;
         self.changes_key = None;
@@ -2230,6 +2254,46 @@ impl Dock {
             // A failed candidate load is silent (v1 catch):
             // the automatic base still works without them.
             (DockFetch::Branches { .. }, Err(_)) => {}
+            (DockFetch::DiffLayout { .. }, Ok(DockData::DiffLayout)) => {}
+            (
+                DockFetch::DiffLayout {
+                    thread_id, prev, ..
+                },
+                Err(reason),
+            ) if *thread_id == self.thread_id => {
+                // v1 toastProblem 'remember the diff layout':
+                // the checked row rolls back, never faked.
+                self.diff_layout_choice = prev.clone();
+                self.notice = Some(format!("Couldn't remember the diff layout. {reason}"));
+            }
+            (
+                DockFetch::CopyPatch { thread_id, .. },
+                Ok(DockData::CopyPatch {
+                    patch,
+                    truncated,
+                    binary,
+                    files,
+                }),
+            ) if *thread_id == self.thread_id => {
+                self.diff_copying = false;
+                self.notice = Some(
+                    match patch_copy_verdict(files, &patch, truncated, &binary) {
+                        Ok(text) => match crate::copy_file::write_clipboard_text(&text) {
+                            Ok(()) => "Patch copied".to_owned(),
+                            Err(reason) => {
+                                format!("Couldn't copy the patch. {reason}")
+                            }
+                        },
+                        Err(reason) => reason,
+                    },
+                );
+            }
+            (DockFetch::CopyPatch { thread_id, .. }, Err(reason))
+                if *thread_id == self.thread_id =>
+            {
+                self.diff_copying = false;
+                self.notice = Some(format!("Couldn't copy the patch. {reason}"));
+            }
             (
                 DockFetch::FindPatch {
                     thread_id,
@@ -3246,6 +3310,95 @@ impl Dock {
         }
         self.base_picker.branch_base = base;
         self.queue_changes(Refresh::Force);
+    }
+
+    /// Read `diff.settings` from the device prefs once,
+    /// live only (v1 platform/prefs readPref at store
+    /// init; seeded scenes keep the defaults).
+    fn load_diff_settings(&mut self) {
+        if self.diff_settings_path.is_some() {
+            return;
+        }
+        let path = crate::bundle::app_root().join("device-prefs.json");
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            self.diff_settings = DiffSettings::normalize(value.get("diff.settings"));
+        }
+        self.diff_settings_path = Some(path);
+    }
+
+    /// Persist `diff.settings`, preserving sibling prefs
+    /// (v1 writePref; temp + rename like settings'
+    /// device-pref writer). A dock that never loaded
+    /// live writes nothing.
+    fn save_diff_settings(&self) {
+        let Some(path) = &self.diff_settings_path else {
+            return;
+        };
+        let mut doc = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("diff.settings".to_owned(), self.diff_settings.to_stored());
+        }
+        if let Some(root) = path.parent()
+            && std::fs::create_dir_all(root).is_ok()
+        {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, doc.to_string()).is_ok() {
+                drop(std::fs::rename(&tmp, path));
+            }
+        }
+    }
+
+    /// One display-menu pick on the device settings (v1
+    /// setDiffSettings): no-op when unchanged, else apply
+    /// + persist immediately.
+    fn set_diff_settings(&mut self, next: DiffSettings) {
+        if next == self.diff_settings {
+            return;
+        }
+        self.diff_settings = next;
+        self.save_diff_settings();
+    }
+
+    /// Layout row pick (v1 chooseLayout): optimistic
+    /// checked row, `threads.update` remembers it on the
+    /// thread; a refused write rolls back in `apply`.
+    fn choose_diff_layout(&mut self, layout: Option<String>) {
+        self.diff_display_open = false;
+        if layout == self.diff_layout_choice || self.thread_id.is_empty() {
+            self.diff_layout_choice = layout;
+            return;
+        }
+        let prev = self.diff_layout_choice.clone();
+        self.diff_layout_choice = layout.clone();
+        self.queue(DockFetch::DiffLayout {
+            thread_id: self.thread_id.clone(),
+            layout,
+            prev,
+        });
+    }
+
+    /// Copy patch row (v1 copyPatch): whole-source patch
+    /// load; the verdict + clipboard write land in
+    /// `apply`. Disabled with no files, like v1.
+    fn copy_patch(&mut self) {
+        self.diff_display_open = false;
+        if self.diff_copying || self.thread_id.is_empty() {
+            return;
+        }
+        let Some(source) = self.source.diff_source(self) else {
+            return;
+        };
+        self.diff_copying = true;
+        self.queue(DockFetch::CopyPatch {
+            thread_id: self.thread_id.clone(),
+            source,
+        });
     }
 
     fn pick_commit(&mut self, hash: String) {
@@ -6142,6 +6295,176 @@ fn comment_bar(dock: &Dock, t: Tokens) -> El {
 /// or page, footer naming the range. Paints in flow under
 /// the header (file-actions menu shape); seeded scenes
 /// never open it. Current branch is never a candidate.
+/// The diff display menu (v1 DiffPane sliders `Menu`,
+/// minWidth 240): layout for this thread, palette, the
+/// four checkbox settings, Copy patch. In-flow under the
+/// header (house shape, like the base menu); picks apply
+/// and persist the moment they change (v1
+/// setDiffSettings). The settings act on the patch body,
+/// which this pane does not render yet: they persist for
+/// it (docs/behava-r42.md), not faked as visible change.
+fn diff_display_menu(dock: &Dock, t: Tokens) -> El {
+    let settings = dock.diff_settings;
+    let label_row = |text: &str| label(text, 13.0, 400.0, t.dim(0.62)).px(8.0).py(4.0);
+    let separator = || el().h(1.0).mx(6.0).my(4.0).fill(t.wash(0.09));
+    type Press = Box<dyn Fn(&mut State)>;
+    let item = |key: &str, text: String, checked: On, press: Option<Press>| {
+        let mut row_ = row()
+            .key(key.to_owned())
+            .role("button")
+            .label(text.clone())
+            .a11y_selected(checked == On::Yes)
+            .h(28.0)
+            .items_center()
+            .gap(6.0)
+            .px(8.0)
+            .radius(6.0)
+            .child(el().size(14.0, 14.0).center().child(if checked == On::Yes {
+                icon(&CHECK, 12.0).color(t.text)
+            } else {
+                el().size(12.0, 12.0)
+            }))
+            .child(
+                label(&text, 13.0, 400.0, t.text)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            );
+        if let Some(press) = press {
+            row_ = row_
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| press(s));
+        }
+        row_
+    };
+    let files = if dock.seeded {
+        changes_for(dock.source).len()
+    } else {
+        dock.changes
+            .data()
+            .and_then(|data| data.files.as_ref().ok())
+            .map_or(0, Vec::len)
+    };
+    let mut menu = col()
+        .key("diff-display-menu")
+        .w(260.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .child(label_row("Layout for this thread"))
+        .child(item(
+            "layout-default",
+            format!(
+                "Default ({})",
+                if settings.layout_split {
+                    "Side by side"
+                } else {
+                    "Unified"
+                }
+            ),
+            dock.diff_layout_choice.is_none().into(),
+            Some(Box::new(|s: &mut State| s.dock.choose_diff_layout(None))),
+        ))
+        .child(item(
+            "layout-unified",
+            "Unified".into(),
+            (dock.diff_layout_choice.as_deref() == Some("unified")).into(),
+            Some(Box::new(|s: &mut State| {
+                s.dock.choose_diff_layout(Some("unified".into()))
+            })),
+        ))
+        .child(item(
+            "layout-split",
+            "Side by side".into(),
+            (dock.diff_layout_choice.as_deref() == Some("split")).into(),
+            Some(Box::new(|s: &mut State| {
+                s.dock.choose_diff_layout(Some("split".into()))
+            })),
+        ))
+        .child(separator())
+        .child(label_row("Palette"))
+        .child(item(
+            "palette-default",
+            "Default".into(),
+            (!settings.palette_colorblind).into(),
+            Some(Box::new(move |s: &mut State| {
+                s.dock.set_diff_settings(DiffSettings {
+                    palette_colorblind: false,
+                    ..settings
+                })
+            })),
+        ))
+        .child(item(
+            "palette-colorblind",
+            "Colorblind-friendly".into(),
+            settings.palette_colorblind.into(),
+            Some(Box::new(move |s: &mut State| {
+                s.dock.set_diff_settings(DiffSettings {
+                    palette_colorblind: true,
+                    ..settings
+                })
+            })),
+        ))
+        .child(separator());
+    type CheckRow = (&'static str, &'static str, bool, fn(&mut DiffSettings));
+    let checks: [CheckRow; 4] = [
+        (
+            "hide-whitespace",
+            "Hide whitespace-only changes",
+            settings.hide_whitespace,
+            |d| d.hide_whitespace = !d.hide_whitespace,
+        ),
+        (
+            "diff-word-diff",
+            "Word-level changes",
+            settings.word_diff,
+            |d| d.word_diff = !d.word_diff,
+        ),
+        (
+            "diff-rich-markdown",
+            "Rich Markdown preview",
+            settings.rich_markdown,
+            |d| d.rich_markdown = !d.rich_markdown,
+        ),
+        (
+            "default-open",
+            "Files open by default",
+            settings.default_open,
+            |d| d.default_open = !d.default_open,
+        ),
+    ];
+    for (key, text, checked, flip) in checks {
+        menu = menu.child(item(
+            key,
+            text.into(),
+            checked.into(),
+            Some(Box::new(move |s: &mut State| {
+                let mut next = s.dock.diff_settings;
+                flip(&mut next);
+                s.dock.set_diff_settings(next);
+            })),
+        ));
+    }
+    let menu = menu.child(separator()).child(item(
+        "diff-copy-patch",
+        if dock.diff_copying {
+            "Copying…".into()
+        } else {
+            "Copy patch".into()
+        },
+        On::No,
+        if dock.diff_copying || files == 0 {
+            None
+        } else {
+            Some(Box::new(|s: &mut State| s.dock.copy_patch()))
+        },
+    ));
+    row().justify_end().px(8.0).py(4.0).child(menu)
+}
+
 fn base_menu(dock: &Dock, t: Tokens) -> El {
     let candidates = base_matches(&dock.base_picker.bases, "");
     let long = candidates.len() > BASE_PAGE_SIZE;
@@ -6401,7 +6724,16 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             move |s: &mut State, i: usize| s.dock.pick_source(sources[i]),
         ))
         .child(el().grow(1.0))
-        .child(icon_btn("diff-display", &SLIDERS, t, t.dim(0.55), |_| {}));
+        .child(icon_btn(
+            "diff-display",
+            &SLIDERS,
+            t,
+            t.dim(0.55),
+            |s: &mut State| {
+                s.dock.diff_display_open = !s.dock.diff_display_open;
+                s.dock.base_picker.base_menu = false;
+            },
+        ));
     let _ = &mut source_row;
     let mut caption = row().items_center().gap(6.0).child(
         label(
@@ -6533,6 +6865,9 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
         header = header.child(find_row);
     }
     pane = pane.child(header);
+    if dock.diff_display_open {
+        pane = pane.child(diff_display_menu(dock, t));
+    }
     if !dock.seeded && dock.base_picker.base_menu && dock.source == Source::Branch {
         pane = pane.child(base_menu(dock, t));
     }
@@ -11267,6 +11602,68 @@ mod tests {
             Ok(DockData::Branches(vec![])),
         );
         assert_eq!(dock.base_picker.bases.len(), 2);
+    }
+
+    #[test]
+    fn diff_display_layout_and_copy_patch_wire_like_v1() {
+        let mut dock = live_dock();
+        // Never write the real device prefs in tests.
+        dock.diff_settings_path = None;
+        dock.choose(Tab::Changes);
+        let _ = dock.take_pending();
+        // Layout pick: optimistic check + threads.update
+        // fetch carrying the rollback choice.
+        dock.diff_display_open = true;
+        dock.choose_diff_layout(Some("split".into()));
+        assert!(!dock.diff_display_open);
+        assert_eq!(dock.diff_layout_choice.as_deref(), Some("split"));
+        let fetch = DockFetch::DiffLayout {
+            thread_id: "t1".into(),
+            layout: Some("split".into()),
+            prev: None,
+        };
+        assert_eq!(dock.take_pending(), vec![fetch.clone()]);
+        // Refused write rolls the checked row back + names it.
+        dock.apply(&fetch, Err("daemon said no".into()));
+        assert_eq!(dock.diff_layout_choice, None);
+        assert!(
+            dock.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("remember the diff layout")),
+            "{:?}",
+            dock.notice
+        );
+        // Device settings pick applies in memory here
+        // (no prefs path in tests, nothing written).
+        dock.set_diff_settings(DiffSettings {
+            hide_whitespace: true,
+            ..dock.diff_settings
+        });
+        assert!(dock.diff_settings.hide_whitespace);
+        // Copy patch queues the whole-source load once;
+        // a truncated answer refuses with v1's reason and
+        // never touches the clipboard.
+        dock.copy_patch();
+        assert!(dock.diff_copying);
+        let fetch = DockFetch::CopyPatch {
+            thread_id: "t1".into(),
+            source: DiffSource::Thread,
+        };
+        assert_eq!(dock.take_pending(), vec![fetch.clone()]);
+        dock.apply(
+            &fetch,
+            Ok(DockData::CopyPatch {
+                patch: "diff".into(),
+                truncated: Truncated::Yes,
+                binary: Vec::new(),
+                files: 1,
+            }),
+        );
+        assert!(!dock.diff_copying);
+        assert_eq!(
+            dock.notice.as_deref(),
+            Some("This diff is too large to copy in full, so no patch was copied.")
+        );
     }
 
     #[test]

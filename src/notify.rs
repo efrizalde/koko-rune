@@ -197,6 +197,29 @@ pub fn post(announce: &Announce) -> bool {
     true
 }
 
+/// The Settings test post (v1 Notifications.tsx `test`):
+/// permission is asked by `post` when undetermined, then
+/// this exact toast; `false` = no backend answered, and
+/// the pane names v1's "Check notification access…".
+pub fn test_announce(now_ms: u128) -> Announce {
+    Announce {
+        notice: String::new(),
+        id: format!("settings-test-{now_ms}"),
+        title: "Koko".to_owned(),
+        body: "Notifications are ready. You'll hear when an agent needs you.".to_owned(),
+        group: String::new(),
+    }
+}
+
+/// Post the test notification now (focused or not: the
+/// user just asked for it, unlike `announce` posts).
+pub fn post_test() -> bool {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    post(&test_announce(now_ms))
+}
+
 /// Withdraw a group of posted notifications (v1
 /// `notifications.dismiss(threadId)` when an approval is
 /// answered or its thread is viewed).
@@ -253,6 +276,18 @@ mod tests {
         assert!(!Announce::plain("Migrated.".into()).posts());
         assert!(announce("#1 t", "Merged").posts());
         assert!(!post(&Announce::plain("Migrated.".into())));
+    }
+
+    #[test]
+    fn test_announce_matches_v1_copy() {
+        let announce = test_announce(42);
+        assert_eq!(announce.id, "settings-test-42");
+        assert_eq!(announce.title, "Koko");
+        assert_eq!(
+            announce.body,
+            "Notifications are ready. You'll hear when an agent needs you."
+        );
+        assert!(announce.posts());
     }
 
     #[test]

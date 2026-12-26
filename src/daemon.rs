@@ -3600,6 +3600,37 @@ impl Client<'_> {
                     json!({ "project_id": project_id, "include_remote": true }),
                 )?
                 .map(|result| DockData::Branches(parse_branches(&result))),
+            DockFetch::DiffLayout {
+                thread_id, layout, ..
+            } => self
+                .call_rpc(
+                    "threads.update",
+                    json!({ "thread_id": thread_id, "diff_layout": layout }),
+                )?
+                .map(|_| DockData::DiffLayout),
+            DockFetch::CopyPatch { thread_id, source } => self
+                .call_rpc(
+                    "threads.diff",
+                    json!({
+                        "thread_id": thread_id,
+                        "source": source.params(),
+                        "include_patch": true,
+                    }),
+                )?
+                .map(|result| {
+                    let (patch, truncated) = parse_find_patch(&result);
+                    let (files, _) = parse_diff(&result);
+                    DockData::CopyPatch {
+                        patch,
+                        truncated,
+                        binary: files
+                            .iter()
+                            .filter(|file| file.binary)
+                            .map(|file| file.path.clone())
+                            .collect(),
+                        files: files.len(),
+                    }
+                }),
             DockFetch::FindPatch {
                 thread_id,
                 source,
