@@ -4077,7 +4077,6 @@ fn checkbox(checked: On, t: Tokens) -> El {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DialogKind {
     Ghost,
-    Primary,
     Destructive,
 }
 
@@ -4090,7 +4089,6 @@ fn dialog_button(
     act: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
     let (fill, ink) = match kind {
-        DialogKind::Primary => (t.text, t.composer),
         DialogKind::Destructive => (t.red, Color::WHITE),
         DialogKind::Ghost => (t.wash(if t.dark { 0.075 } else { 0.05 }), t.text),
     };
@@ -6461,21 +6459,26 @@ mod tests {
         let mut ui = PalsUi::seeded();
         ui.intent = Some(Intent::ExportPal("scout".into()));
         assert_eq!(ui.take_intent(Link::Offline), None);
-        let Some(TransferDialog::Export {
-            pal,
+        assert!(
+            matches!(
+                &ui.transfer.dialog,
+                Some(TransferDialog::Export { pal, .. }) if pal.id == "scout"
+            ),
+            "card-menu Export opens the transfer dialog"
+        );
+        if let Some(TransferDialog::Export {
             machine_id,
             memory,
             about_you,
             busy,
             error,
+            ..
         }) = &mut ui.transfer.dialog
-        else {
-            panic!("card-menu Export opens the transfer dialog");
-        };
-        assert_eq!(pal.id, "scout");
-        assert_eq!(*machine_id, None);
-        assert!(!*memory && !*about_you && !*busy && error.is_none());
-        *memory = true;
+        {
+            assert_eq!(*machine_id, None);
+            assert!(!*memory && !*about_you && !*busy && error.is_none());
+            *memory = true;
+        }
         ui.submit_export();
         let action = ui.outbox.pop().unwrap();
         assert_eq!(
