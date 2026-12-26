@@ -14948,7 +14948,7 @@ fn tools_sheet(s: &State, t: Tokens) -> Option<El> {
 /// the front request paints; answering advances the queue.
 pub fn requests_view(s: &State, t: Tokens) -> El {
     let st = &s.settings;
-    let mut column = col().key("requests-column").w(735.0).items_center();
+    let mut column = col().key("requests-column").w(736.0).items_center();
     let Some(front) = st.requests.first() else {
         // Restore notice (v1 ExpiredNotice, 2454237): a
         // declined/expired draft no composer took back yet.
@@ -14969,7 +14969,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
         return column.child(
             col()
                 .key("request-restore-notice")
-                .w(735.0)
+                .w(736.0)
                 .radius(13.0)
                 .fill(t.popover)
                 .border(1.0, t.wash(0.076))
@@ -15025,14 +15025,14 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
             .border(1.0, t.wash(0.076 * alpha))
     };
     if st.requests.len() > 2 {
-        column = column.child(sliver(735.0 * 0.84, 0.45));
+        column = column.child(sliver(736.0 * 0.84, 0.45));
     }
     if st.requests.len() > 1 {
-        column = column.child(sliver(735.0 * 0.887, 0.7));
+        column = column.child(sliver(736.0 * 0.887, 0.7));
     }
     let mut card = col()
         .key("request-card")
-        .w(735.0)
+        .w(736.0)
         .radius(13.0)
         .fill(t.popover)
         .border(1.0, t.wash(0.076))
@@ -15056,12 +15056,19 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                     .child(label("Hide while I read", 12.0, 500.0, t.dim(0.45))),
             ),
         );
-    // Card geometry off the 49fe014 refs: front card
-    // y451-714, hide ink y463, well y524-559, options
-    // y570/602/634, hint ink y686.
-    let mut body = col().px(16.0).pt(15.0).pb(12.0);
+    // Card geometry off the 6b5042c refs: front card
+    // x422-1157 (736 wide, composer width), y451-714,
+    // hide ink y463, header tile y490-513, well
+    // y524-559, highlighted fill y570-601, option
+    // badges y577/611/647, hint kbd y682-699. Header
+    // and hint rows sit 1px high in the ref than a
+    // plain centred stack paints them; the well and
+    // option pitches below give the pixel back so
+    // every later row stays on its ref row.
+    let mut body = col().px(16.0).pt(15.0).pb(13.0);
     // Header: glyph tile, title, queue badge, folder chip.
     let mut header = row()
+        .mt(-1.0)
         .items_center()
         .gap(10.0)
         .min_h(24.0)
@@ -15142,11 +15149,11 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     body = body.child(
         col()
             .key("request-well")
-            .mt(9.0)
+            .mt(10.0)
             .pl(10.0)
             .pr(12.0)
-            .pt(12.0)
-            .pb(9.0)
+            .pt(11.0)
+            .pb(10.0)
             .radius(9.0)
             .fill(if t.dark {
                 hue(0x0023_2323)
@@ -15186,8 +15193,10 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 ),
         );
     }
-    // Numbered rows, bled 8 into the gutter, gap 2.
-    let mut rows = col().mt(10.0).mx(-8.0).gap(2.0);
+    // Numbered rows, bled 8 into the gutter. Ref pitch:
+    // highlighted fill 32 tall, plain rows 36, no gap —
+    // badges land y577/611/647.
+    let mut rows = col().mt(10.0).mx(-8.0);
     for (i, (name, _kind)) in front.options.iter().enumerate() {
         let highlighted = i == 0;
         let fg = if highlighted { accent_fg(t) } else { t.text };
@@ -15196,10 +15205,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
                 .key(format!("request-option-{i}"))
                 .role("button")
                 .label(name.clone())
-                // Highlighted fill ends y601 in the refs;
-                // mb keeps Allow/Decline on their rows.
-                .min_h(32.0)
-                .mb(if highlighted { 1.0 } else { 0.0 })
+                .min_h(if highlighted { 32.0 } else { 36.0 })
                 .items_center()
                 .gap(10.0)
                 .px(8.0)
@@ -15259,7 +15265,7 @@ pub fn requests_view(s: &State, t: Tokens) -> El {
     let hint = |text: &str| label(text, 12.0, 400.0, t.dim(0.36));
     body = body.child(
         row()
-            .mt(8.0)
+            .mt(4.0)
             .min_h(22.0)
             .items_center()
             .gap(5.0)

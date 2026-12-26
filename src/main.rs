@@ -6101,20 +6101,16 @@ fn action_row(key: &str, glyph: &'static Icon, name: &str, s: &State, t: Tokens,
 }
 
 fn sidebar(s: &State, t: Tokens) -> El {
+    // No unread dot: v1 paints it only with unread
+    // notifications, and no such state reaches the
+    // sidebar yet — the 6b5042c refs carry a bare bell.
     let bell = el()
         .key("bell")
         .size(24.0, 24.0)
         .radius(6.0)
         .center()
         .hover(t.wash(0.037))
-        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)))
-        .child(
-            el().key("bell-dot")
-                .size(7.0, 7.0)
-                .radius(3.5)
-                .fill(hue(if t.dark { 0x00E9_CC20 } else { 0x00F0_B100 }))
-                .absolute(16.0, 1.0),
-        );
+        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)));
     // Audit 2.1 header row: machine filter (flex-grow) + search + bell,
     // padding 8/4/6/8. App-menu lives in the titlebar (see titlebar()).
     // Trigger label (v1 MachineFilter): the chosen machine,
