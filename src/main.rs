@@ -13619,8 +13619,8 @@ fn seed_dock(s: &mut State, mode: Mode, scene: &'static str) {
 /// the Transcript parity fixture background (r5 ref:
 /// bottom-anchored tail, previous card rows 1..4).
 /// v1 6b5042c sidebar always carries the Pals section
-/// ("No Pals yet" in the refs); projects scenes seed it so
-/// the section row and its menus sit on the ref geometry.
+/// ("No Pals yet" in the refs); projects and find scenes
+/// seed it so their rows sit on the ref geometry.
 fn seed_pals_empty(s: &mut State) {
     s.pals_ui.supported = Some(true);
     s.pals_ui.groups_supported = Some(true);
@@ -13774,6 +13774,10 @@ fn seed_rest(s: &mut State, mode: Mode, which: u8) {
             // Find ref background: same bottom-anchored
             // tail as the palette/projects refs (previous
             // card rows 1..4, then the last turn whole).
+            // The 6b5042c ref sidebar carries the empty
+            // Pals section above Projects (r36: its absence
+            // was the whole -2.24 whole-frame drop).
+            seed_pals_empty(s);
             seed_transcript(s, mode, transcript::Slice::Tail);
             s.rest.seed_scene();
             s.slice = transcript::Slice::Palette;
@@ -16074,6 +16078,25 @@ mod tests {
                 .iter()
                 .any(|i| i.starts_with("threads.rename"))
         );
+    }
+
+    #[test]
+    fn seeded_find_scene_carries_empty_pals_section() {
+        // 6b5042c find refs show "Pals / No Pals yet" above
+        // Projects; without it every sidebar row sits a
+        // section-height above the ref (parity-termfind-r36).
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State::default();
+        seed_rest(&mut state, Mode::Light, 1);
+        assert_eq!(state.pals_ui.supported, Some(true));
+        assert!(state.pals_ui.pals.is_empty());
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("pals-header").is_some(), "Pals section paints");
+        assert!(rt.find("project-block-0").is_some());
     }
 
     #[test]
