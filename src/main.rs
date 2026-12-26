@@ -1629,6 +1629,13 @@ fn send(s: &mut State) {
         .flatten();
     s.send_seq += 1;
     let send_seq = s.send_seq;
+    // #111: a new chat starts in the picked mode;
+    // Default omits the field (absent = default, and
+    // an older daemon sees no unknown field). Inside
+    // a thread the mode already persisted via
+    // `threads.update`, so no per-turn override rides.
+    let interaction_mode = (thread_id.is_empty() && s.interaction > 0)
+        .then(|| INTERACTION_WIRE[s.interaction].to_owned());
     let req = daemon::SendRequest {
         thread_id: (!thread_id.is_empty()).then_some(thread_id),
         project_id: None,
@@ -1640,13 +1647,7 @@ fn send(s: &mut State) {
         model: s.model_id.clone(),
         effort: s.effort.clone(),
         permission_mode: Some(PERMISSION_WIRE[s.permission].to_owned()),
-        // #111: a new chat starts in the picked mode;
-        // Default omits the field (absent = default, and
-        // an older daemon sees no unknown field). Inside
-        // a thread the mode already persisted via
-        // `threads.update`, so no per-turn override rides.
-        interaction_mode: (thread_id.is_empty() && s.interaction > 0)
-            .then(|| INTERACTION_WIRE[s.interaction].to_owned()),
+        interaction_mode,
         // Quote chips serialize ahead of the user's
         // words (v1 `quoteParts`).
         text: {
