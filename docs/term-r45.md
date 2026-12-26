@@ -77,7 +77,19 @@ snaps, not assumed.
 
 ## Measured
 
-CI_PLACEHOLDER
+CI `52011868034` linux green at `4174fe7`
+(fmt + clippy `-D warnings` + test + snaps;
+windows still in progress at report). Local
+ohmyrust audit 0 errors / 96 warnings, exactly
+the `cf8b560` baseline. Snaps from that run, Δ8
+vs `reference-9f61367`: terminal light 95.48,
+dark 95.18 — byte-identical PNGs to the r44
+merge snaps, delta 0.00 on both frames, as
+predicted for a behaviour-only slice (seeded
+scene has no box/block glyphs). No parity gain
+claimed; the claim is the glyph behaviour, with
+no regression. Surface mean stays 95.3300,
+4.6700 behind.
 
 ## Left (named, not hidden)
 
