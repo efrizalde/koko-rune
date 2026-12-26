@@ -908,14 +908,14 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
     }
     // Effort + account chips for the chosen model
     // (v1 picker rows, inline).
-    if chosen && let Some(row) = provider_row {
-        let efforts = row
+    if chosen && let Some(provider) = provider_row {
+        let efforts = provider
             .models
             .iter()
             .find(|model| Some(&model.id) == form.model.model.as_ref())
             .map(|model| {
                 if model.efforts.is_empty() {
-                    row.supported_efforts.clone()
+                    provider.supported_efforts.clone()
                 } else {
                     model.efforts.clone()
                 }
@@ -941,13 +941,13 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
             }
             field = field.child(chips);
         }
-        if row.instances.len() > 1 {
+        if provider.instances.len() > 1 {
             let mut chips =
                 row()
                     .gap(6.0)
                     .items_center()
                     .child(label("Account", 12.0, 400.0, t.dim(0.62)));
-            for instance in &row.instances {
+            for instance in &provider.instances {
                 let active = form
                     .model
                     .provider
@@ -1024,25 +1024,25 @@ fn model_list(s: &State, form: &CreateForm, t: Tokens) -> El {
             t.dim(0.62),
         ));
     }
-    for row in available {
+    for provider in available {
         list = list.child(
-            label(&row.display_name, 11.0, 600.0, t.dim(0.55))
+            label(&provider.display_name, 11.0, 600.0, t.dim(0.55))
                 .px(8.0)
                 .pt(6.0)
                 .pb(2.0),
         );
-        if row.models.is_empty() {
+        if provider.models.is_empty() {
             list = list.child(label("No models reported.", 12.5, 400.0, t.dim(0.55)).px(8.0));
         }
-        for model in &row.models {
+        for model in &provider.models {
             let active = form
                 .model
                 .provider
                 .as_ref()
-                .is_some_and(|provider| provider.kind == row.kind)
+                .is_some_and(|picked| picked.kind == provider.kind)
                 && form.model.model.as_deref() == Some(model.id.as_str());
-            let kind = row.kind.clone();
-            let instance = row
+            let kind = provider.kind.clone();
+            let instance = provider
                 .instances
                 .first()
                 .cloned()
@@ -1050,9 +1050,9 @@ fn model_list(s: &State, form: &CreateForm, t: Tokens) -> El {
             let model_id = model.id.clone();
             let effort = model.default_effort.clone();
             let mut item = row()
-                .key(format!("create-pal-model-{}-{}", row.kind, model.id))
+                .key(format!("create-pal-model-{}-{}", provider.kind, model.id))
                 .role("button")
-                .label(format!("{} {}", row.display_name, model.display_name))
+                .label(format!("{} {}", provider.display_name, model.display_name))
                 .items_center()
                 .gap(8.0)
                 .px(8.0)
