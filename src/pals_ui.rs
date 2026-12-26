@@ -114,6 +114,27 @@ static DOTS: Icon = glyph(
     r#"<circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/>"#,
 );
 
+static CHEV_D: Icon = glyph(
+    "pals-chev-d",
+    r#"<path d="m5.5 9.5 6.5 6.5 6.5-6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static CHEV_R: Icon = glyph(
+    "pals-chev-r",
+    r#"<path d="m9.5 5.5 6.5 6.5-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static HOURGLASS: Icon = glyph(
+    "pals-hourglass",
+    r#"<path d="M5 2.5 H19M5 21.5 H19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M7 2.5 V6 C7 9 9.5 10.2 12 12 C14.5 13.8 17 15 17 18 V21.5M17 2.5 V6 C17 9 14.5 10.2 12 12 C9.5 13.8 7 15 7 18 V21.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static ALERT: Icon = glyph(
+    "pals-alert",
+    r#"<path d="M7.76 3.51 A1.75 1.75 0 0 1 9 3 L15 3 A1.75 1.75 0 0 1 16.24 3.51 L20.49 7.76 A1.75 1.75 0 0 1 21 9 L21 15 A1.75 1.75 0 0 1 20.49 16.24 L16.24 20.49 A1.75 1.75 0 0 1 15 21 L9 21 A1.75 1.75 0 0 1 7.76 20.49 L3.51 16.24 A1.75 1.75 0 0 1 3 15 L3 9 A1.75 1.75 0 0 1 3.51 7.76 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 9 L15 15M15 9 L9 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#,
+);
+static WORKING: Icon = glyph(
+    "pals-working",
+    r#"<path d="M12 3a9 9 0 1 0 9 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#,
+);
+
 static ARROW_UP: Icon = glyph(
     "pals-arrow-up",
     r#"<path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -767,6 +788,14 @@ pub struct PalsUi {
     /// paints (v1 `supported !== true` renders null).
     pub supported: Option<bool>,
     pub groups_supported: Option<bool>,
+    /// Folded sidebar sections (v1 9f61367
+    /// `palSectionsCollapsed`): header toggle,
+    /// persisted live in `pal-sections.json`.
+    pub pals_collapsed: bool,
+    pub groups_collapsed: bool,
+    /// Sections file read (live only; seeded scenes
+    /// never read or write the real file).
+    pub sections_loaded: bool,
     pub pals: Vec<Pal>,
     /// Create presets from `pals.list` (v1 store).
     pub presets: Vec<PalPreset>,
@@ -1320,11 +1349,37 @@ impl PalsUi {
             self.order_loaded = true;
             self.order = load_order(&order_path());
         }
+        if !self.sections_loaded {
+            self.sections_loaded = true;
+            (self.pals_collapsed, self.groups_collapsed) = load_sections(&sections_path());
+        }
         self.queue(PalAction::List);
         self.queue(PalAction::GroupsList);
         // v1 re-reads every held timeline on reconnect.
         if let Some(group_id) = self.open_group.clone() {
             self.load_timeline(group_id, None, None);
+        }
+    }
+
+    /// v1 `SectionToggle`: fold/unfold one section,
+    /// independent of the other, persisted live.
+    pub fn toggle_pals_section(&mut self) {
+        self.pals_collapsed = !self.pals_collapsed;
+        self.save_sections();
+    }
+
+    /// Groups half of [`Self::toggle_pals_section`].
+    pub fn toggle_groups_section(&mut self) {
+        self.groups_collapsed = !self.groups_collapsed;
+        self.save_sections();
+    }
+
+    fn save_sections(&self) {
+        if self.sections_loaded {
+            save_sections(
+                &sections_path(),
+                (self.pals_collapsed, self.groups_collapsed),
+            );
         }
     }
 
@@ -3529,6 +3584,143 @@ fn save_order(path: &std::path::Path, order: &[String]) {
     }
 }
 
+/// Folded-sections file (v1 prefs
+/// `palSectionsCollapsed`; ours in the app root).
+fn sections_path() -> std::path::PathBuf {
+    crate::bundle::app_root().join("pal-sections.json")
+}
+
+/// v1 prefs read: `{pals, groups}` booleans, anything
+/// else (missing, torn, wrong shape) reads open.
+fn load_sections(path: &std::path::Path) -> (bool, bool) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (false, false);
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return (false, false);
+    };
+    let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
+    (flag("pals"), flag("groups"))
+}
+
+/// Tmp file + rename, best effort (v1 prefs write).
+fn save_sections(path: &std::path::Path, collapsed: (bool, bool)) {
+    let (pals, groups) = collapsed;
+    if let Some(parent) = path.parent() {
+        drop(std::fs::create_dir_all(parent));
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::json!({ "pals": pals, "groups": groups }).to_string();
+    if std::fs::write(&tmp, body).is_ok() {
+        drop(std::fs::rename(&tmp, path));
+    }
+}
+
+/// v1 `usePalsMark`: the one mark a folded Pals
+/// section shows for every Pal inside it — waiting
+/// beats a problem, work and unread; paused stays
+/// out (a choice, not something asking for them).
+fn folded_mark(marks: impl IntoIterator<Item = Mark>) -> Mark {
+    let mut best = Mark::None;
+    for mark in marks {
+        let rank = |mark: Mark| match mark {
+            Mark::Waiting => 4,
+            Mark::Error => 3,
+            Mark::Working => 2,
+            Mark::Unread => 1,
+            Mark::Paused | Mark::None => 0,
+        };
+        if rank(mark) > rank(best) {
+            best = mark;
+        }
+    }
+    best
+}
+
+/// v1 `PalSectionMark`: 15px summary glyph beside a
+/// folded header; nothing for `none`.
+fn folded_mark_glyph(mark: Mark, t: Tokens) -> Option<El> {
+    let glyph = match mark {
+        Mark::None | Mark::Paused => return None,
+        Mark::Waiting => icon(&HOURGLASS, 13.0).color(Color::srgb(if t.dark {
+            0x00FF_D230
+        } else {
+            0x00E1_7100
+        })),
+        Mark::Error => icon(&ALERT, 13.0).color(t.red),
+        Mark::Working => icon(&WORKING, 13.0).color(t.accent()),
+        Mark::Unread => el().size(6.0, 6.0).radius(3.0).fill(t.accent()),
+    };
+    Some(
+        el().key("pals-collapsed-mark")
+            .role("img")
+            .label(mark.words().to_owned())
+            .size(15.0, 15.0)
+            .center()
+            .child(glyph),
+    )
+}
+
+/// Which sidebar section a toggle folds (v1
+/// `PalSection`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Pals,
+    Groups,
+}
+
+/// v1 `SectionToggle` (9f61367): the section title +
+/// 12px chevron (down open, right folded), the whole
+/// header row its press target here — the action
+/// buttons nested in the row keep their own press.
+/// Enter/Space fold too (v1 keydown).
+fn section_toggle(ui: &PalsUi, section: Section, t: Tokens) -> El {
+    let (key, name, size, color, collapsed) = match section {
+        Section::Pals => (
+            "pals-section-toggle",
+            "Pals",
+            14.0,
+            t.muted(0.58),
+            ui.pals_collapsed,
+        ),
+        Section::Groups => (
+            "groups-section-toggle",
+            "Groups",
+            12.0,
+            t.muted(0.5),
+            ui.groups_collapsed,
+        ),
+    };
+    let toggle = move |s: &mut State| match section {
+        Section::Pals => s.pals_ui.toggle_pals_section(),
+        Section::Groups => s.pals_ui.toggle_groups_section(),
+    };
+    row()
+        .key(key)
+        .role("button")
+        .label(format!(
+            "{} {name}",
+            if collapsed { "Expand" } else { "Collapse" }
+        ))
+        .focusable(true)
+        .h(22.0)
+        .items_center()
+        .gap(4.0)
+        .radius(6.0)
+        .on_press(toggle)
+        .on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+                if ev.key == Key::Enter || ev.key == Key::Text(" ".into()) {
+                    toggle(s);
+                    return true;
+                }
+                false
+            },
+        )
+        .child(label(name, size, 400.0, color))
+        .child(icon(if collapsed { &CHEV_R } else { &CHEV_D }, 12.0).color(t.muted(0.48)))
+}
+
 /// Seeded Riri detail (settings drawer scene + card
 /// secondary-press in seeded scenes).
 pub(crate) fn seeded_pal() -> crate::pals_rpc::Pal {
@@ -4954,10 +5146,11 @@ pub fn section_height(ui: &PalsUi) -> f32 {
     // Another computer selected: its rows + empty line
     // replace the grid/groups (v1 section shape).
     if let Some(machine_id) = &ui.choice().machine_id {
-        if let Some(remote) = ui
-            .remotes
-            .iter()
-            .find(|remote| &remote.machine_id == machine_id)
+        if !ui.pals_collapsed
+            && let Some(remote) = ui
+                .remotes
+                .iter()
+                .find(|remote| &remote.machine_id == machine_id)
         {
             let pals: &[Pal] = remote.pals.as_deref().unwrap_or(&[]);
             let rows = remote_ordered(pals);
@@ -4972,45 +5165,42 @@ pub fn section_height(ui: &PalsUi) -> f32 {
         }
         return height;
     }
-    let cards = ui.ordered();
-    let shown = if ui.expanded {
-        cards.len()
-    } else {
-        cards.len().min(CARD_LIMIT)
-    };
-    if shown > 0 {
-        height += 2.0 + 4.0;
-        for row in 0..shown.div_ceil(COLS) {
-            height += 68.0 + if row > 0 { 6.0 } else { 0.0 };
+    if !ui.pals_collapsed {
+        let cards = ui.ordered();
+        let shown = if ui.expanded {
+            cards.len()
+        } else {
+            cards.len().min(CARD_LIMIT)
+        };
+        if shown > 0 {
+            height += 2.0 + 4.0;
+            for row in 0..shown.div_ceil(COLS) {
+                height += 68.0 + if row > 0 { 6.0 } else { 0.0 };
+            }
+        }
+        if cards.len() > shown || ui.expanded {
+            height += 2.0 + 24.0;
+        }
+        if ui.pals.is_empty() {
+            height += 28.0;
+        } else if ui.groups_supported == Some(true)
+            && crate::pals_transfer::show_computer_filter(&ui.choices())
+            && crate::pals_transfer::pals_empty_state(&ui.pals).is_some()
+        {
+            // Built-in only, with the filter up (v1).
+            height += 28.0;
         }
     }
-    if cards.len() > shown || ui.expanded {
-        height += 2.0 + 24.0;
-    }
-    if ui.pals.is_empty() {
-        height += 28.0;
-    } else if crate::pals_transfer::show_computer_filter(&ui.choices())
-        && crate::pals_transfer::pals_empty_state(&ui.pals).is_some()
-    {
-        // Built-in only, with the filter up (v1).
-        height += 28.0;
-        if ui.groups_supported == Some(true) {
-            height += 4.0 + 24.0;
+    // Groups area stays up while Pals fold.
+    if !ui.pals.is_empty() && ui.groups_supported == Some(true) {
+        height += 4.0 + 24.0;
+        if !ui.groups_collapsed {
             if ui.groups.is_empty() {
                 height += 26.0;
             } else {
                 for _ in &ui.groups {
                     height += 30.0;
                 }
-            }
-        }
-    } else if ui.groups_supported == Some(true) {
-        height += 4.0 + 24.0;
-        if ui.groups.is_empty() {
-            height += 26.0;
-        } else {
-            for _ in &ui.groups {
-                height += 30.0;
             }
         }
     }
@@ -6081,6 +6271,25 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
     });
     let new_label = crate::pals_transfer::new_pal_label(&choice);
 
+    // Folded, the header carries one summary glyph
+    // for the Pals inside (v1 `PalSectionMark`);
+    // another computer's rows only ever say waiting,
+    // so its summary says the same.
+    let folded = if ui.pals_collapsed {
+        let mark = match remote {
+            Some(remote) => folded_mark(remote.pals.as_deref().unwrap_or(&[]).iter().map(|pal| {
+                if pal.mark == Mark::Error {
+                    Mark::Waiting
+                } else {
+                    pal.mark
+                }
+            })),
+            None => folded_mark(cards.iter().map(|pal| ui.mark_of(pal))),
+        };
+        folded_mark_glyph(mark, t)
+    } else {
+        None
+    };
     let mut header = row()
         .key("pals-header")
         .h(28.0)
@@ -6088,7 +6297,13 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
         .gap(ICON_GAP)
         .pl(ROW_INDENT + INSET)
         .pr(6.0 + INSET)
-        .child(label("Pals", 14.0, 400.0, t.muted(0.58)));
+        // Full-header toggle target (#1880): the whole
+        // row folds; nested action buttons keep theirs.
+        .on_press(|s: &mut State| s.pals_ui.toggle_pals_section())
+        .child(section_toggle(ui, Section::Pals, t));
+    if let Some(mark) = folded {
+        header = header.child(mark);
+    }
     if crate::pals_transfer::show_computer_filter(&choices) {
         header = header.child(computer_filter(ui, &choices, t));
     }
@@ -6119,11 +6334,13 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
         })
         .child(header);
 
-    if let Some(remote) = remote {
+    if !ui.pals_collapsed
+        && let Some(remote) = remote
+    {
         out = out.child(remote_pals_list(ui, remote, t));
     }
 
-    if remote.is_none() && shown > 0 {
+    if !ui.pals_collapsed && remote.is_none() && shown > 0 {
         let mut grid = col()
             .key("pals-grid")
             .gap(6.0)
@@ -6143,7 +6360,7 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
         out = out.child(grid);
     }
 
-    if remote.is_none() && (more > 0 || ui.expanded) {
+    if !ui.pals_collapsed && remote.is_none() && (more > 0 || ui.expanded) {
         let text = if ui.expanded {
             "Show fewer".to_owned()
         } else {
@@ -6172,7 +6389,7 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
         );
     }
 
-    if remote.is_none() && ui.pals.is_empty() {
+    if !ui.pals_collapsed && remote.is_none() && ui.pals.is_empty() {
         // With the filter up the empty line names the
         // computer (v1 `PalsEmptyLine`); alone it is
         // the plain "No Pals yet".
@@ -6189,32 +6406,53 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
                     .child(label("No Pals yet", 14.0, 400.0, t.muted(0.48))),
             );
         }
-    } else if remote.is_none() && ui.groups_supported == Some(true) {
-        if crate::pals_transfer::show_computer_filter(&choices)
+    } else if remote.is_none() && !ui.pals.is_empty() && ui.groups_supported == Some(true) {
+        // Groups area stays up while Pals fold (v1
+        // renders `PalGroupsArea` outside the fold).
+        if !ui.pals_collapsed
+            && crate::pals_transfer::show_computer_filter(&choices)
             && let Some(line) = pals_empty_line(&ui.pals, ui.local_name(), t)
         {
             out = out.child(line);
         }
         // Groups area (v1 `PalGroupsArea`): only under a
         // non-empty Pals list, nothing while unsupported.
-        let mut groups = col().key("pal-groups").pt(4.0).child(
-            row()
-                .h(24.0)
-                .items_center()
-                .gap(ICON_GAP)
-                .pl(ROW_INDENT + INSET)
-                .pr(6.0 + INSET)
-                .child(label("Groups", 12.0, 400.0, t.muted(0.5)).grow(1.0))
-                .child(icon_btn("pal-groups-new", &PLUS, "New group", t).on_press(
-                    |s: &mut State| {
-                        s.pals_ui.intent = Some(Intent::NewGroup);
-                    },
-                )),
-        );
-        for (index, group) in ui.groups.iter().enumerate() {
-            groups = groups.child(group_row(ui, group, index, t));
+        let mut groups_header = row()
+            .key("pal-groups-header")
+            .h(24.0)
+            .items_center()
+            .gap(ICON_GAP)
+            .pl(ROW_INDENT + INSET)
+            .pr(6.0 + INSET)
+            .on_press(|s: &mut State| s.pals_ui.toggle_groups_section())
+            .child(section_toggle(ui, Section::Groups, t));
+        // Folded, the talking dot its rows would show
+        // stays on the header (v1 GroupsSection).
+        if ui.groups_collapsed && ui.groups.iter().any(|group| group.talking) {
+            groups_header = groups_header.child(
+                el().key("groups-collapsed-talking")
+                    .role("img")
+                    .label("Pals are talking".to_owned())
+                    .size(15.0, 15.0)
+                    .center()
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(t.accent())),
+            );
         }
-        if ui.groups.is_empty() {
+        let mut groups =
+            col()
+                .key("pal-groups")
+                .pt(4.0)
+                .child(groups_header.child(el().grow(1.0)).child(
+                    icon_btn("pal-groups-new", &PLUS, "New group", t).on_press(|s: &mut State| {
+                        s.pals_ui.intent = Some(Intent::NewGroup);
+                    }),
+                ));
+        if !ui.groups_collapsed {
+            for (index, group) in ui.groups.iter().enumerate() {
+                groups = groups.child(group_row(ui, group, index, t));
+            }
+        }
+        if !ui.groups_collapsed && ui.groups.is_empty() {
             groups = groups.child(
                 row()
                     .h(26.0)
@@ -8104,6 +8342,48 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(load_order(&path).is_empty());
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn sections_fold_independently_and_persist() {
+        // v1 SectionToggle.test: independent folds.
+        let mut ui = PalsUi::seeded();
+        ui.toggle_pals_section();
+        assert!(ui.pals_collapsed && !ui.groups_collapsed);
+        ui.toggle_groups_section();
+        ui.toggle_pals_section();
+        assert!(!ui.pals_collapsed && ui.groups_collapsed);
+        // File shape round-trips; torn reads open.
+        let dir = std::env::temp_dir().join(format!("pal-sections-test-{}", std::process::id()));
+        let path = dir.join("pal-sections.json");
+        save_sections(&path, (true, false));
+        assert_eq!(load_sections(&path), (true, false));
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load_sections(&path), (false, false));
+        drop(std::fs::remove_dir_all(&dir));
+        // Folded height: headers only, groups area
+        // stays up while Pals fold.
+        let open = section_height(&PalsUi::seeded());
+        let mut folded = PalsUi::seeded();
+        folded.pals_collapsed = true;
+        let pals_folded = section_height(&folded);
+        assert!(pals_folded < open);
+        assert_eq!(pals_folded, 6.0 + 28.0 + 2.0 + 4.0 + 24.0 + 30.0);
+        folded.groups_collapsed = true;
+        assert_eq!(section_height(&folded), pals_folded - 30.0);
+    }
+
+    #[test]
+    fn folded_mark_precedence() {
+        // v1 usePalsMark: waiting > problem > work >
+        // unread; paused never folds into the summary.
+        assert_eq!(folded_mark([Mark::Working, Mark::Error]), Mark::Error);
+        assert_eq!(
+            folded_mark([Mark::Error, Mark::Waiting, Mark::Working]),
+            Mark::Waiting
+        );
+        assert_eq!(folded_mark([Mark::Paused, Mark::Unread]), Mark::Unread);
+        assert_eq!(folded_mark([Mark::Paused, Mark::None]), Mark::None);
     }
 
     #[test]

@@ -15898,6 +15898,20 @@ fn main() {
                 s.conn = daemon::Conn::Connected;
                 s.pals_ui = pals_ui::PalsUi::seeded();
             }),
+            ("pals-collapsed", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.pals_collapsed = true;
+                s.pals_ui.groups_collapsed = true;
+            }),
+            ("pals-collapsed-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.pals_collapsed = true;
+                s.pals_ui.groups_collapsed = true;
+            }),
             ("pals-create", |s: &mut State| {
                 s.mode = Mode::Light;
                 s.conn = daemon::Conn::Connected;
@@ -18387,6 +18401,59 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("pals-header").is_some(), "Pals section paints");
         assert!(rt.find("project-block-0").is_some());
+    }
+
+    #[test]
+    fn pals_groups_headers_fold_full_row() {
+        // v1 9f61367 SectionToggle + full-header
+        // target: header press folds, nested action
+        // buttons keep their own press, Groups stays
+        // up while Pals fold, folded Groups keeps the
+        // talking dot.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let state = State {
+            conn: daemon::Conn::Connected,
+            pals_ui: pals_ui::PalsUi::seeded(),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        let mut tick = 0.0;
+        let mut click = |rt: &mut Runtime<State>, key: &str| {
+            tick += 0.5;
+            let (x, y) = rt.find(key).expect("click target present");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(tick);
+        };
+        rt.frame(0.0);
+        assert!(rt.find("pals-grid").is_some());
+        assert!(rt.find("pal-group-row-group-release").is_some());
+        // Nested New Pal press does not fold.
+        click(&mut rt, "pals-new");
+        assert!(!rt.state.pals_ui.pals_collapsed, "plus keeps its press");
+        assert!(rt.find("pals-grid").is_some());
+        // Full header folds Pals; Groups area stays.
+        click(&mut rt, "pals-header");
+        assert!(rt.state.pals_ui.pals_collapsed, "header press folds");
+        assert!(rt.find("pals-grid").is_none(), "cards fold away");
+        assert!(rt.find("pals-collapsed-mark").is_some(), "summary mark");
+        assert!(
+            rt.find("pal-group-row-group-release").is_some(),
+            "groups stay up"
+        );
+        // Groups header folds its rows; talking dot stays.
+        click(&mut rt, "pal-groups-header");
+        assert!(rt.state.pals_ui.groups_collapsed);
+        assert!(rt.find("pal-group-row-group-release").is_none());
+        assert!(rt.find("groups-collapsed-talking").is_some());
+        // Toggle title unfolds again, independently.
+        click(&mut rt, "pals-section-toggle");
+        assert!(!rt.state.pals_ui.pals_collapsed);
+        assert!(rt.state.pals_ui.groups_collapsed);
+        assert!(rt.find("pals-grid").is_some());
     }
 
     #[test]
