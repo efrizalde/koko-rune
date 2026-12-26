@@ -2038,8 +2038,8 @@ impl std::fmt::Debug for HeldSecret {
     }
 }
 
-/// The name form (v1 `SecretNameForm` state): name
-/// + env file, target checked as they change
+/// The name form (v1 `SecretNameForm` state):
+/// name and env file, target checked as they change
 /// (`secrets.target`, no value) so Replace and the
 /// `.gitignore` line say what will happen first.
 #[derive(Clone)]
@@ -2479,7 +2479,7 @@ fn apply_secret_catch_palette(
                 } else {
                     " "
                 };
-                s.draft = TextEdit::new(&format!(
+                s.draft = TextEdit::new(format!(
                     "{}{lead}{token}{trail}{}",
                     &source[..start],
                     &source[end..]
@@ -2725,7 +2725,7 @@ fn secret_catch_tray(s: &State, t: Tokens) -> El {
     }
     let (message, failing) = form
         .message()
-        .map_or((String::new(), false), |(text, red)| (text, red));
+        .unwrap_or((String::new(), false));
     let store_label = if form.busy {
         "Storing…"
     } else if replaces {
@@ -14524,7 +14524,7 @@ mod tests {
         let large = format!("{} {key}", "x".repeat(LARGE_PASTE_BYTES));
         assert!(!paste_into_composer(&mut s, &ClipboardContent::new(large)));
         assert!(s.attachments.is_empty());
-        s.draft = TextEdit::new(&format!("use {key} and {other} please"));
+        s.draft = TextEdit::new(format!("use {key} and {other} please"));
         secret_catch_scan(&mut s);
         assert_eq!(s.secret_queue.len(), 2);
         assert_eq!(s.secret_queue[0].secret_match.name, "OPENAI_API_KEY");
@@ -14547,7 +14547,7 @@ mod tests {
                 if env_key == "OPENAI_API_KEY"
         )));
         assert!(!format!("{:?}", s.rest.palette_outbox).contains(&key));
-        let checks: Vec<_> = s.rest.palette_outbox.drain(..).collect();
+        let checks = std::mem::take(&mut s.rest.palette_outbox);
         // Unchecked: store blocked.
         secret_commit_store(&mut s);
         assert!(s.rest.palette_outbox.is_empty());
@@ -14622,18 +14622,18 @@ mod tests {
         secret_keep(&mut s, SecretKeep::Text);
         assert!(s.secret_queue.is_empty());
         assert!(can_send(&s));
-        s.draft = TextEdit::new(&format!("again {other}"));
+        s.draft = TextEdit::new(format!("again {other}"));
         secret_catch_scan(&mut s);
         assert!(s.secret_queue.is_empty(), "kept value not re-flagged");
         // Deleting a held key drops it alone.
-        s.draft = TextEdit::new(&format!("new {key}"));
+        s.draft = TextEdit::new(format!("new {key}"));
         secret_catch_scan(&mut s);
         assert_eq!(s.secret_queue.len(), 1);
         s.draft = TextEdit::new("new ");
         secret_catch_scan(&mut s);
         assert!(s.secret_queue.is_empty(), "edited-away key drops");
         // No workspace (new chat): form refuses to open.
-        s.draft = TextEdit::new(&format!("x {key}"));
+        s.draft = TextEdit::new(format!("x {key}"));
         secret_catch_scan(&mut s);
         s.new_chat = true;
         secret_open_form(&mut s);
