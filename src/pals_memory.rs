@@ -648,7 +648,7 @@ impl MemoryState {
                 // otherwise search after 250ms quiet.
                 if query.is_empty() {
                     saved.hits = None;
-                    saved.sent_query = query;
+                    saved.sent_query.clone_from(&query);
                     saved.search_due = None;
                 } else if saved.search_due.is_none() {
                     saved.search_due = Some(now + SEARCH_DELAY_SECS);
@@ -817,12 +817,19 @@ impl MemoryState {
                 self.refresh(*slot)
             }
             (MemCall::Delete { slot, name, .. }, Err(reason)) => {
-                let saved = self.slot(*slot);
-                if let Some(editor) = &mut saved.open
-                    && editor.name == *name
-                {
-                    editor.confirm_delete = false;
-                    if is_conflict(&reason) {
+                let conflict = is_conflict(&reason);
+                let scope = {
+                    let saved = self.slot(*slot);
+                    match &mut saved.open {
+                        Some(editor) if editor.name == *name => {
+                            editor.confirm_delete = false;
+                            Some(saved.scope.clone())
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(scope) = scope {
+                    if conflict {
                         self.notice = Some(
                             "This memory changed since you opened it. \
                              Check the latest version, then delete it again."
@@ -830,7 +837,7 @@ impl MemoryState {
                         );
                         return vec![MemCall::Read {
                             slot: *slot,
-                            scope: saved.scope.clone(),
+                            scope,
                             name: name.clone(),
                         }];
                     }
