@@ -7090,9 +7090,11 @@ fn highlight(line: &str, t: Tokens) -> Vec<Span> {
         )
     };
     // Light syntax ink a step under the Primer cores:
-    // hinted solid stems vs v1 LCD spread (alpha 0.95
-    // measured +0.02 editor light, dark neutral).
-    let a = if t.dark { 1.0 } else { 0.97 };
+    // hinted solid stems vs v1 LCD spread. Alpha 0.95
+    // is the optimum vs the 3a8730e refs too (r36:
+    // 0.90 and 0.97 both measured worse, editor light
+    // 94.8879 / 94.8938 vs 94.9383).
+    let a = if t.dark { 1.0 } else { 0.95 };
     let (keyword, orange, blue, func, comment, string) = (
         keyword.alpha(a),
         orange.alpha(a),
