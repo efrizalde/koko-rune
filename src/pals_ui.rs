@@ -488,6 +488,12 @@ pub enum Intent {
     },
     /// Card menu Export\u{2026} (`askExportPal`).
     ExportPal(String),
+    /// Group row menu Settings: v1
+    /// `openGroup(id, 'settings')`.
+    OpenGroupSettings(String),
+    /// Group row menu Delete\u{2026}: ask the v1
+    /// confirm dialog (`askDeleteGroup`).
+    DeleteGroup(String),
 }
 
 /// Open card menu (v1 `PalMenu`): the Pal plus the
@@ -533,6 +539,48 @@ impl MenuItem {
     }
 }
 
+/// Open group row menu (v1 `pal-group-menu`, 190
+/// wide): the group plus the anchor in section
+/// coordinates (right-click point, or below the row
+/// for overflow / Shift+F10).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupMenu {
+    pub group_id: String,
+    pub x: f32,
+    pub y: f32,
+    /// Keyboard-active item index (v1 menu active row).
+    pub active: Option<usize>,
+}
+
+/// One group-menu row (v1 `GroupRow` menu order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupMenuItem {
+    Open,
+    Settings,
+    Delete,
+}
+
+impl GroupMenuItem {
+    /// v1 testId (`pal-group-menu-{id}`).
+    fn key(self) -> &'static str {
+        match self {
+            Self::Open => "pal-group-menu-open",
+            Self::Settings => "pal-group-menu-settings",
+            Self::Delete => "pal-group-menu-delete",
+        }
+    }
+}
+
+/// Delete-group confirm state (v1 `DeleteGroupDialog`):
+/// Cancel is the safe press, a refusal keeps the
+/// dialog up and toasts the daemon's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupDeleteForm {
+    pub group_id: String,
+    pub name: String,
+    pub busy: bool,
+}
+
 /// Delete confirm state (v1 `DeletePalDialog`): keep
 /// defaults on, Cancel is the safe press, a refusal
 /// keeps the dialog up with the daemon's line.
@@ -568,6 +616,14 @@ pub struct PalsUi {
     pub options_open: bool,
     /// Open card menu, if any.
     pub card_menu: Option<CardMenu>,
+    /// Open group row menu, if any.
+    pub group_menu: Option<GroupMenu>,
+    /// Group row under the pointer (overflow shows).
+    pub hover_group: Option<String>,
+    /// Group row with keyboard focus (overflow shows).
+    pub focused_group: Option<String>,
+    /// Delete-group confirm dialog, if asking.
+    pub deleting_group: Option<GroupDeleteForm>,
     /// Section origin in window coordinates (layout),
     /// so the menu panel can paint at root over the
     /// sections below instead of under them.
@@ -709,6 +765,14 @@ pub enum Effect {
     },
     /// Open the Pal settings drawer for this Pal.
     OpenSettings(String),
+    /// Group row menu Settings (v1
+    /// `openGroup(id, 'settings')`): show the group;
+    /// its settings sheet is not built yet, so the
+    /// owner names that instead of faking it.
+    OpenGroupSettings {
+        /// Group that was opened.
+        group_id: String,
+    },
     /// Desk row press: open the background thread as
     /// an ordinary conversation (v1 `openThread`).
     OpenDeskThread {
@@ -1147,6 +1211,9 @@ impl PalsUi {
         if let Some(form) = &mut self.deleting {
             form.busy = false;
         }
+        if let Some(form) = &mut self.deleting_group {
+            form.busy = false;
+        }
     }
 
     /// Create press (v1 `create`): attempted shows all
@@ -1489,6 +1556,59 @@ impl PalsUi {
         }
     }
 
+    /// Open the group row menu at a section point.
+    pub fn open_group_menu(&mut self, group_id: String, x: f32, y: f32) {
+        self.options_open = false;
+        self.card_menu = None;
+        self.group_menu = Some(GroupMenu {
+            group_id,
+            x,
+            y,
+            active: None,
+        });
+    }
+
+    /// Pick one group-menu row (v1 `onSelect`s): the
+    /// menu closes first, then Open/Settings/Delete
+    /// ride the intent path.
+    pub fn pick_group_menu_item(&mut self, group_id: &str, item: GroupMenuItem) {
+        self.group_menu = None;
+        if !self.groups.iter().any(|group| group.id == group_id) {
+            return;
+        }
+        match item {
+            GroupMenuItem::Open => {
+                self.selected_group = Some(group_id.to_owned());
+                self.selected_pal = None;
+                self.intent = Some(Intent::OpenGroup(group_id.to_owned()));
+            }
+            GroupMenuItem::Settings => {
+                self.selected_group = Some(group_id.to_owned());
+                self.selected_pal = None;
+                self.intent = Some(Intent::OpenGroupSettings(group_id.to_owned()));
+            }
+            GroupMenuItem::Delete => {
+                self.intent = Some(Intent::DeleteGroup(group_id.to_owned()));
+            }
+        }
+    }
+
+    /// Confirm the delete-group dialog (v1 `confirm`):
+    /// busy-guarded `pals.groups.delete`.
+    pub fn submit_delete_group(&mut self) {
+        let Some(form) = &mut self.deleting_group else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        form.busy = true;
+        let action = PalAction::GroupsDelete {
+            group_id: form.group_id.clone(),
+        };
+        self.queue(action);
+    }
+
     /// v1 `commitStepPal`: step one Pal in the shown
     /// grid order, keep offscreen saved ids as a tail,
     /// persist (live only).
@@ -1622,6 +1742,30 @@ impl PalsUi {
                         keep_threads: true,
                         busy: false,
                         error: None,
+                    });
+                }
+                None
+            }
+            Intent::OpenGroupSettings(group_id) => {
+                if live == Link::Offline {
+                    self.selected_group = self.open_group.clone();
+                    return refusal("Not connected to kokod \u{2014} this group was not opened.");
+                }
+                // v1 opens the group with its settings
+                // sheet up; the sheet is owed, named by
+                // the owner, never faked.
+                let _ = self.open_group(group_id.clone());
+                Some(Effect::OpenGroupSettings { group_id })
+            }
+            Intent::DeleteGroup(group_id) => {
+                // v1 `askDeleteGroup`: the dialog asks
+                // regardless; only the delete call
+                // needs the daemon.
+                if let Some(group) = self.groups.iter().find(|group| group.id == group_id) {
+                    self.deleting_group = Some(GroupDeleteForm {
+                        group_id: group.id.clone(),
+                        name: group.name.clone(),
+                        busy: false,
                     });
                 }
                 None
@@ -2370,6 +2514,50 @@ impl PalsUi {
                 } else {
                     Some(Effect::Notice(reason))
                 }
+            }
+            (PalAction::GroupsDelete { group_id }, Ok(_)) => {
+                // v1 `deleteGroup`: drop + toast
+                // "Deleted {name}"; an open/selected
+                // group closes with it.
+                let name = self
+                    .groups
+                    .iter()
+                    .find(|group| &group.id == group_id)
+                    .map(|group| group.name.clone())
+                    .or_else(|| {
+                        self.deleting_group
+                            .as_ref()
+                            .filter(|form| &form.group_id == group_id)
+                            .map(|form| form.name.clone())
+                    });
+                self.groups.retain(|group| &group.id != group_id);
+                if self.selected_group.as_deref() == Some(group_id.as_str()) {
+                    self.selected_group = None;
+                }
+                if self.open_group.as_deref() == Some(group_id.as_str()) {
+                    self.open_group = None;
+                    self.timeline.clear();
+                    self.timeline_has_more = false;
+                    self.timeline_loading = false;
+                }
+                if self
+                    .deleting_group
+                    .as_ref()
+                    .is_some_and(|form| &form.group_id == group_id)
+                {
+                    self.deleting_group = None;
+                }
+                name.map(|name| Effect::Notice(format!("Deleted {name}")))
+            }
+            (PalAction::GroupsDelete { group_id }, Err(reason)) => {
+                // v1 toasts the problem and keeps the
+                // dialog up (`deleteGroup` false).
+                if let Some(form) = &mut self.deleting_group
+                    && &form.group_id == group_id
+                {
+                    form.busy = false;
+                }
+                Some(Effect::Notice(reason))
             }
             (other, Err(reason)) if other.is_mutation() => Some(Effect::Notice(reason)),
             _ => None,
@@ -3447,9 +3635,30 @@ fn group_avatars(ui: &PalsUi, group: &Group, t: Tokens) -> El {
     stack
 }
 
-fn group_row(ui: &PalsUi, group: &Group, t: Tokens) -> El {
+fn group_row(ui: &PalsUi, group: &Group, index: usize, t: Tokens) -> El {
     let selected = ui.selected_group.as_deref() == Some(group.id.as_str());
+    let menu_open = ui
+        .group_menu
+        .as_ref()
+        .is_some_and(|menu| menu.group_id == group.id);
+    let reveal = ui.hover_group.as_deref() == Some(group.id.as_str())
+        || ui.focused_group.as_deref() == Some(group.id.as_str())
+        || menu_open;
+    // Section coordinates of this row (v1 `below()`:
+    // menu under the row bounds). Groups area sits at
+    // the section foot: total height less the area,
+    // then its pt 4 + header 24 + 30-pitch rows.
+    #[expect(clippy::cast_precision_loss, reason = "group count is tiny")]
+    let row_y = section_height(ui) - (4.0 + 24.0 + 30.0 * ui.groups.len() as f32)
+        + 4.0
+        + 24.0
+        + 30.0 * index as f32
+        + 2.0;
     let id = group.id.clone();
+    let hover_id = group.id.clone();
+    let focus_id = group.id.clone();
+    let menu_id = group.id.clone();
+    let key_id = group.id.clone();
     let mut row_el = row()
         .key(format!("pal-group-row-{}", group.id))
         .role("button")
@@ -3458,6 +3667,7 @@ fn group_row(ui: &PalsUi, group: &Group, t: Tokens) -> El {
         } else {
             group.name.clone()
         })
+        .focusable(true)
         .h(28.0)
         .items_center()
         .gap(ICON_GAP + 2.0)
@@ -3471,10 +3681,52 @@ fn group_row(ui: &PalsUi, group: &Group, t: Tokens) -> El {
         })
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
+        .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+            if hovered {
+                s.pals_ui.hover_group = Some(hover_id.clone());
+            } else if s.pals_ui.hover_group.as_deref() == Some(hover_id.as_str()) {
+                s.pals_ui.hover_group = None;
+            }
+        })
+        .on_focus_change(move |s: &mut State, focused: bool, _tx: &mut rune::Tx| {
+            if focused {
+                s.pals_ui.focused_group = Some(focus_id.clone());
+            } else if s.pals_ui.focused_group.as_deref() == Some(focus_id.as_str()) {
+                s.pals_ui.focused_group = None;
+            }
+        })
         .on_press(move |s: &mut State| {
+            s.pals_ui.group_menu = None;
             s.pals_ui.selected_group = Some(id.clone());
+            s.pals_ui.selected_pal = None;
             s.pals_ui.intent = Some(Intent::OpenGroup(id.clone()));
         })
+        .on_secondary_press_local(
+            move |s: &mut State, e: rune::PointerEvent, tx: &mut rune::Tx| {
+                s.pals_ui
+                    .open_group_menu(menu_id.clone(), INSET + e.x, row_y + e.y);
+                tx.focus("pal-group-menu", true);
+            },
+        )
+        .on_key(
+            move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+                // v1 GroupRow keys: Shift+F10 / Menu
+                // opens below, Enter/Space opens.
+                if (ev.key == Key::Function(10) && ev.mods.shift) || ev.key == Key::ContextMenu {
+                    s.pals_ui
+                        .open_group_menu(key_id.clone(), INSET, row_y + 28.0);
+                    tx.focus("pal-group-menu", true);
+                    return true;
+                }
+                if ev.key == Key::Enter || ev.key == Key::Text(" ".into()) {
+                    s.pals_ui.selected_group = Some(key_id.clone());
+                    s.pals_ui.selected_pal = None;
+                    s.pals_ui.intent = Some(Intent::OpenGroup(key_id.clone()));
+                    return true;
+                }
+                false
+            },
+        )
         .child(group_avatars(ui, group, t))
         .child(
             label(
@@ -3486,7 +3738,26 @@ fn group_row(ui: &PalsUi, group: &Group, t: Tokens) -> El {
             .grow(1.0)
             .truncate(),
         );
-    if group.talking {
+    if reveal {
+        // v1 overflow replaces the talking dot.
+        let overflow_id = group.id.clone();
+        row_el = row_el.child(
+            el().key(format!("pal-group-row-more-{}", group.id))
+                .role("button")
+                .label(format!("{} actions", group.name))
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(t.wash(0.06))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.pals_ui
+                        .open_group_menu(overflow_id.clone(), INSET, row_y + 28.0);
+                    tx.focus("pal-group-menu", true);
+                })
+                .child(icon(&DOTS, 15.0).color(t.dim(0.72)))
+                .absolute(256.0 - INSET * 2.0 - 26.0, 2.0),
+        );
+    } else if group.talking {
         row_el = row_el.child(
             el().size(24.0, 28.0)
                 .center()
@@ -3495,6 +3766,184 @@ fn group_row(ui: &PalsUi, group: &Group, t: Tokens) -> El {
         );
     }
     col().px(INSET).pt(2.0).child(row_el)
+}
+
+/// The group row menu panel (v1 `pal-group-menu`,
+/// 190 wide) over a full-window scrim: outside press
+/// or Escape closes, arrows move, Enter picks.
+fn group_menu(ui: &PalsUi, t: Tokens) -> Option<El> {
+    let menu = ui.group_menu.as_ref()?;
+    let group = ui.groups.iter().find(|group| group.id == menu.group_id)?;
+    let items = [
+        GroupMenuItem::Open,
+        GroupMenuItem::Settings,
+        GroupMenuItem::Delete,
+    ];
+    let mut panel = col()
+        .key("pal-group-menu")
+        .role("menu")
+        .label(format!("{} actions", group.name))
+        .focusable(true)
+        .w(190.0)
+        .padding(4.0)
+        .radius(10.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.08))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
+        .on_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+            let Some(menu) = &s.pals_ui.group_menu else {
+                return false;
+            };
+            let group_id = menu.group_id.clone();
+            let items = [
+                GroupMenuItem::Open,
+                GroupMenuItem::Settings,
+                GroupMenuItem::Delete,
+            ];
+            match ev.key {
+                Key::Escape => {
+                    s.pals_ui.group_menu = None;
+                    true
+                }
+                Key::Down | Key::Up => {
+                    let down = ev.key == Key::Down;
+                    let next = match (menu.active, down) {
+                        (None, true) => Some(0),
+                        (None, false) => Some(items.len() - 1),
+                        (Some(at), true) => Some((at + 1) % items.len()),
+                        (Some(at), false) => Some((at + items.len() - 1) % items.len()),
+                    };
+                    if let Some(menu) = &mut s.pals_ui.group_menu {
+                        menu.active = next;
+                    }
+                    true
+                }
+                Key::Enter => {
+                    if let Some(item) = menu.active.and_then(|at| items.get(at).copied()) {
+                        s.pals_ui.pick_group_menu_item(&group_id, item);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        });
+    for (at, item) in items.iter().enumerate() {
+        if *item == GroupMenuItem::Delete {
+            panel = panel.child(el().h(1.0).mx(4.0).my(4.0).fill(t.wash(0.08)));
+        }
+        let (text, glyph): (&str, &'static Icon) = match item {
+            GroupMenuItem::Open => ("Open", &ARROW_R),
+            GroupMenuItem::Settings => ("Settings", &GEAR),
+            GroupMenuItem::Delete => ("Delete\u{2026}", &TRASH),
+        };
+        let danger = *item == GroupMenuItem::Delete;
+        let group_id = group.id.clone();
+        let item = *item;
+        panel = panel.child(
+            row()
+                .key(item.key())
+                .role("menuitem")
+                .label(text.to_owned())
+                .min_h(26.0)
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .py(1.0)
+                .radius(8.0)
+                .fill(if menu.active == Some(at) {
+                    t.wash(0.05)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    s.pals_ui.pick_group_menu_item(&group_id, item);
+                })
+                .child(icon(glyph, 16.0).color(if danger { t.red } else { t.dim(0.8) }))
+                .child(
+                    label(text, 13.5, 400.0, if danger { t.red } else { t.text })
+                        .grow(1.0)
+                        .truncate(),
+                ),
+        );
+    }
+    let (origin_x, origin_y) = ui.section_origin;
+    let x = origin_x + menu.x.clamp(4.0, 256.0 - 190.0 - 4.0);
+    let y = origin_y + menu.y.max(0.0);
+    Some(
+        el().key("pal-group-menu-scrim")
+            .w_full()
+            .h_full()
+            .on_press(|s: &mut State| {
+                s.pals_ui.group_menu = None;
+            })
+            .child(panel.absolute(x, y))
+            .absolute(0.0, 0.0),
+    )
+}
+
+/// Delete-group confirm (v1 `DeleteGroupDialog`,
+/// 448 wide): Cancel the safe press.
+fn delete_group_dialog(form: &GroupDeleteForm, t: Tokens) -> El {
+    let panel = col()
+        .key("delete-group")
+        .w(448.0)
+        .child(
+            col()
+                .gap(6.0)
+                .px(16.0)
+                .pt(16.0)
+                .pb(8.0)
+                .child(label(
+                    &format!("Delete \u{201c}{}\u{201d}?", form.name),
+                    18.0,
+                    600.0,
+                    t.text,
+                ))
+                .child(
+                    label(
+                        "The group chat and each Pal\u{2019}s conversation for it are removed. The Pals stay. This can\u{2019}t be undone.",
+                        14.0,
+                        400.0,
+                        t.dim(0.68),
+                    )
+                    .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .items_center()
+                .justify_end()
+                .gap(8.0)
+                .px(16.0)
+                .pt(8.0)
+                .pb(16.0)
+                .child(dialog_button(
+                    "delete-group-cancel",
+                    "Cancel",
+                    DialogKind::Ghost,
+                    On::No,
+                    t,
+                    |s: &mut State, _tx: &mut rune::Tx| {
+                        if s.pals_ui
+                            .deleting_group
+                            .as_ref()
+                            .is_some_and(|form| !form.busy)
+                        {
+                            s.pals_ui.deleting_group = None;
+                        }
+                    },
+                ))
+                .child(dialog_button(
+                    "delete-group-confirm",
+                    "Delete group",
+                    DialogKind::Destructive,
+                    form.busy.into(),
+                    t,
+                    |s: &mut State, _tx: &mut rune::Tx| s.pals_ui.submit_delete_group(),
+                )),
+        );
+    dialog_scrim("delete-group-scrim", panel, t)
 }
 
 /// Section options menu (v1 `pals-options`, 200 wide):
@@ -4248,7 +4697,13 @@ pub fn overlay(ui: &PalsUi, t: Tokens) -> Option<El> {
     if let Some(form) = &ui.deleting {
         return Some(delete_dialog(form, t));
     }
+    if let Some(form) = &ui.deleting_group {
+        return Some(delete_group_dialog(form, t));
+    }
     if let Some(menu) = card_menu(ui, t) {
+        return Some(menu);
+    }
+    if let Some(menu) = group_menu(ui, t) {
         return Some(menu);
     }
     if !ui.creating_group {
@@ -4620,8 +5075,8 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
                     },
                 )),
         );
-        for group in &ui.groups {
-            groups = groups.child(group_row(ui, group, t));
+        for (index, group) in ui.groups.iter().enumerate() {
+            groups = groups.child(group_row(ui, group, index, t));
         }
         if ui.groups.is_empty() {
             groups = groups.child(
@@ -6453,6 +6908,54 @@ mod tests {
         assert_eq!(effect, Some(Effect::Notice("Deleted Scout".into())));
         assert!(ui.deleting.is_none());
         assert!(!ui.pals.iter().any(|pal| pal.id == "scout"));
+    }
+
+    #[test]
+    fn group_menu_picks_and_delete_settles() {
+        let mut ui = PalsUi::seeded();
+        // Settings pick opens the group (sheet owed,
+        // named by the owner effect).
+        ui.open_group_menu("group-release".into(), 6.0, 100.0);
+        ui.pick_group_menu_item("group-release", GroupMenuItem::Settings);
+        assert!(ui.group_menu.is_none());
+        assert_eq!(
+            ui.take_intent(Link::Online),
+            Some(Effect::OpenGroupSettings {
+                group_id: "group-release".into()
+            })
+        );
+        assert_eq!(ui.open_group.as_deref(), Some("group-release"));
+        ui.outbox.clear();
+        // Delete pick asks; confirm queues once.
+        ui.pick_group_menu_item("group-release", GroupMenuItem::Delete);
+        assert_eq!(ui.take_intent(Link::Offline), None);
+        assert_eq!(ui.deleting_group.as_ref().unwrap().name, "Release crew");
+        ui.submit_delete_group();
+        ui.submit_delete_group();
+        assert_eq!(
+            ui.outbox,
+            [PalAction::GroupsDelete {
+                group_id: "group-release".into()
+            }]
+        );
+        // Refusal toasts and keeps the dialog (v1).
+        let action = ui.outbox[0].clone();
+        assert_eq!(
+            ui.apply(&action, Err("daemon busy".into())),
+            Some(Effect::Notice("daemon busy".into()))
+        );
+        assert!(!ui.deleting_group.as_ref().unwrap().busy);
+        // Success drops the group, closes it, toasts.
+        ui.submit_delete_group();
+        let action = ui.outbox[1].clone();
+        assert_eq!(
+            ui.apply(&action, Ok(serde_json::json!({}))),
+            Some(Effect::Notice("Deleted Release crew".into()))
+        );
+        assert!(ui.deleting_group.is_none());
+        assert!(ui.groups.is_empty());
+        assert_eq!(ui.open_group, None);
+        assert_eq!(ui.selected_group, None);
     }
 
     #[test]

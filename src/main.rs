@@ -1956,6 +1956,18 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect, tx: Option<&mut Tx>) {
             s.settings.schedules_open = false;
             s.new_chat = false;
         }
+        pals_ui::Effect::OpenGroupSettings { .. } => {
+            // v1 `openGroup(id, 'settings')`: home page,
+            // settings closed, group settings sheet up.
+            // The sheet is owed; open the group and name
+            // it, never paint a fake sheet.
+            s.record_nav();
+            s.rest.page = rest::Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.new_chat = false;
+            s.rest.notice = Some("Group settings aren't in this build yet.".to_owned());
+        }
         pals_ui::Effect::OpenSettings(pal_id) => {
             if let Some(pal) = s
                 .pals_ui
@@ -12615,6 +12627,19 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 s.pals_ui.card_menu = None;
                 return true;
             }
+            if ev.key == Key::Escape && s.pals_ui.group_menu.is_some() {
+                s.pals_ui.group_menu = None;
+                return true;
+            }
+            if ev.key == Key::Escape
+                && s.pals_ui
+                    .deleting_group
+                    .as_ref()
+                    .is_some_and(|form| !form.busy)
+            {
+                s.pals_ui.deleting_group = None;
+                return true;
+            }
             if ev.key == Key::Escape && s.pals_ui.deleting.as_ref().is_some_and(|form| !form.busy) {
                 s.pals_ui.deleting = None;
                 return true;
@@ -14039,6 +14064,13 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
 /// Seeded transcript scene: full-profile sidebar, fixture
 /// selected, tail framed like the 8e4c057 rich-bottom ref.
 fn seed_transcript(s: &mut State, mode: Mode, slice: transcript::Slice) {
+    // v1 6b5042c sidebar always carries the Pals
+    // section ("No Pals yet" in the refs); every
+    // sidebar-bearing scene seeds it so project rows
+    // sit on the ref geometry instead of ~54px high.
+    // Full-Pals scenes set `pals_ui` after this and
+    // keep their cards (only the flags are set here).
+    seed_pals_empty(s);
     s.mode = mode;
     seed_alpha(s, SeedProfile::Full);
     s.selected = 5;
@@ -14152,9 +14184,9 @@ fn seed_dock(s: &mut State, mode: Mode, scene: &'static str) {
 /// the Transcript parity fixture background (r5 ref:
 /// bottom-anchored tail, previous card rows 1..4).
 /// v1 6b5042c sidebar always carries the Pals section
-/// ("No Pals yet" in the refs); projects, find, terminal,
-/// transcript and composer scenes seed it so their rows
-/// sit on the ref geometry.
+/// ("No Pals yet" in the refs); sidebar-bearing scenes
+/// (projects, find, terminal, transcript, composer) seed
+/// it so their rows sit on the ref geometry.
 fn seed_pals_empty(s: &mut State) {
     s.pals_ui.supported = Some(true);
     s.pals_ui.groups_supported = Some(true);
@@ -14470,6 +14502,7 @@ fn seed_requests(s: &mut State, mode: Mode) {
 /// 5h/Weekly, Codex weekly-heavy, Cursor other-quota
 /// full ring; fresh timestamps so nothing dims.
 fn seed_rail_usage(s: &mut State, mode: Mode) {
+    seed_pals_empty(s);
     s.mode = mode;
     s.selected = SELECTED;
     s.conn = daemon::Conn::Connected;
@@ -14597,11 +14630,13 @@ fn main() {
     App::new(AppSpec::<State> {
         scenes: &[
             ("sidebar-selected", |s: &mut State| {
+                seed_pals_empty(s);
                 s.mode = Mode::Light;
                 s.selected = SELECTED;
                 s.conn = daemon::Conn::Connected;
             }),
             ("sidebar-selected-dark", |s: &mut State| {
+                seed_pals_empty(s);
                 s.mode = Mode::Dark;
                 s.selected = SELECTED;
                 s.conn = daemon::Conn::Connected;
@@ -14687,6 +14722,34 @@ fn main() {
                 // Layout origin a live frame records.
                 s.pals_ui.section_origin = (52.0, 162.0);
                 s.pals_ui.open_card_menu("scout".to_owned(), 70.5, 104.0);
+            }),
+            ("pals-group-menu", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.hover_group = Some("group-release".to_owned());
+                // Layout origin a live frame records.
+                s.pals_ui.section_origin = (52.0, 162.0);
+                let y = pals_ui::section_height(&s.pals_ui) - 2.0;
+                s.pals_ui
+                    .open_group_menu("group-release".to_owned(), 6.0, y);
+            }),
+            ("pals-group-menu-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.hover_group = Some("group-release".to_owned());
+                s.pals_ui.section_origin = (52.0, 162.0);
+                let y = pals_ui::section_height(&s.pals_ui) - 2.0;
+                s.pals_ui
+                    .open_group_menu("group-release".to_owned(), 6.0, y);
+            }),
+            ("pal-group-delete", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.intent = Some(pals_ui::Intent::DeleteGroup("group-release".to_owned()));
+                let _ = s.pals_ui.take_intent(dock::Link::Offline);
             }),
             ("pal-delete", |s: &mut State| {
                 s.mode = Mode::Light;
@@ -14824,6 +14887,7 @@ fn main() {
                 seed_pal_detail(s, Mode::Dark, pals_detail::Tab::Device)
             }),
             ("sidebar-connecting", |s: &mut State| {
+                seed_pals_empty(s);
                 s.mode = Mode::Light;
                 s.selected = SELECTED;
                 s.conn = daemon::Conn::Connecting;
@@ -14831,6 +14895,7 @@ fn main() {
                 s.spinner_angle = 0.8;
             }),
             ("sidebar-reconnecting", |s: &mut State| {
+                seed_pals_empty(s);
                 s.mode = Mode::Light;
                 s.selected = SELECTED;
                 s.conn = daemon::Conn::Reconnecting {
@@ -14860,6 +14925,7 @@ fn main() {
                 seed_transcript_ref(s, Mode::Dark, transcript::Slice::Work);
             }),
             ("sidebar-unavailable", |s: &mut State| {
+                seed_pals_empty(s);
                 s.mode = Mode::Light;
                 s.selected = SELECTED;
                 s.conn = daemon::Conn::Unavailable {
