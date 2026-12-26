@@ -58,6 +58,7 @@ mod onboarding;
 mod onboarding_hero;
 mod onboarding_style;
 mod orbital;
+mod pals_ui;
 mod projects;
 mod pull_follow;
 mod quote;
@@ -2287,6 +2288,9 @@ struct State {
     term_notice_seq: u64,
     /// Agent event toasts (src/agent_toasts.rs).
     toasts: agent_toasts::Toasts,
+    /// Pals sidebar shell (src/pals_ui.rs, v1 6b5042c);
+    /// paints nothing until the daemon feed says supported.
+    pals_ui: pals_ui::PalsUi,
     /// Last poll frame clock (toast timers).
     toast_clock: f64,
 }
@@ -2379,6 +2383,7 @@ impl Default for State {
             window_visible: true,
             term_notice_seq: 0,
             toasts: agent_toasts::Toasts::default(),
+            pals_ui: pals_ui::PalsUi::default(),
             toast_clock: 0.0,
         }
     }
@@ -4689,6 +4694,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .border_sides([0.6, 0.0, 0.6, 0.6], t.card_edge)
         .child(header)
         .child(actions)
+        .child(pals_ui::section(&s.pals_ui, t))
         .child(section)
         .child(match &ui.add_error {
             Some(error) => row()
@@ -12489,6 +12495,22 @@ fn main() {
                 s.mode = Mode::Dark;
                 s.selected = SELECTED;
                 s.conn = daemon::Conn::Connected;
+            }),
+            ("pals", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+            }),
+            ("pals-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+            }),
+            ("pals-empty", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui.supported = Some(true);
+                s.pals_ui.groups_supported = Some(true);
             }),
             ("sidebar-connecting", |s: &mut State| {
                 s.mode = Mode::Light;
