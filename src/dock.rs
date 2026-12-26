@@ -122,8 +122,13 @@ glyphs! {
     // Lucide list-tree (49fe014 tab icon: tree branches
     // left of three bars, no list dots).
     LIST_TREE = r#"<path d="M21 12h-8M21 6H8M21 18h-8M3 6v4c0 1.1.9 2 2 2h3M3 10v6c0 1.1.9 2 2 2h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#;
-    X = r#"<path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#;
-    MORE = r#"<path d="M5 12h.01M12 12h.01M19 12h.01" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>"#;
+    // Close x / header dots stroke steps (r45 vs
+    // 9f61367 editor refs): ref close ink 33px with no
+    // solid core vs ours 22px/6 core, header dots 16px
+    // vs ours 12px in both themes — wider, softer
+    // strokes than 2.2/3 painted.
+    X = r#"<path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>"#;
+    MORE = r#"<path d="M5 12h.01M12 12h.01M19 12h.01" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/>"#;
     CHEV_D = r#"<path d="m6 9.5 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHEV_U = r#"<path d="m6 14.5 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#;
     FEATHER = r#"<path d="M20 4c-6 0-12 6-13.5 13.5L4 20l2.5-2.5C14 16 20 10 20 4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M20 4C14 10 9 15 4 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
@@ -4254,7 +4259,13 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             // in the ref (webhook.rs x880-943) than the
             // upright 13px advance paints it (to x947).
             let size = if preview { 12.5 } else { 13.0 };
-            rich(name, spans).font(font(size, 500.0)).color(if active {
+            // Preview weight 450 (r45 vs 9f61367): the
+            // italic 500 label paints 404 ink / 322 core
+            // px dark vs the ref 370/299 at the same
+            // bbox; ink-scale sim is flat, so the stem
+            // weight is the lever, not alpha.
+            let weight = if preview { 450.0 } else { 500.0 };
+            rich(name, spans).font(font(size, weight)).color(if active {
                 t.text.alpha(if t.dark { 1.0 } else { 0.985 })
             } else {
                 t.dim(0.58)
