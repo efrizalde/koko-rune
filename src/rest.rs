@@ -11471,6 +11471,7 @@ fn term_cli_menu(s: &State, t: Tokens) -> Option<El> {
             let kind = provider.kind.clone();
             let display = provider.display_name.clone();
             let binary = provider.binary_path.clone().unwrap_or_default();
+            let picked = display.clone();
             panel = panel.child(item(
                 format!("terminal-cli-{kind}"),
                 &display,
@@ -11478,7 +11479,7 @@ fn term_cli_menu(s: &State, t: Tokens) -> Option<El> {
                 t,
                 move |s: &mut State, tx: &mut rune::Tx| {
                     s.rest.term_cli_menu = false;
-                    s.rest.term.create_cli(&kind, &display, &binary);
+                    s.rest.term.create_cli(&kind, &picked, &binary);
                     tx.focus("terminal-screen", false);
                 },
             ));
