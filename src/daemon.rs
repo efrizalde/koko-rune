@@ -3564,29 +3564,143 @@ fn filename_header(name: &str) -> String {
     out
 }
 
-/// `POST /assets` on the daemon origin: exactly one trailing
-/// `/ws` segment drops (a mount prefix survives), Bearer
-/// auth, `Content-Type` + `x-koko-filename` headers, raw
-/// bytes body (v1 `uploadAsset`). Plain HTTP only: a `wss://`
-/// daemon needs a TLS HTTP client this build does not carry,
-/// and that failure is named, never faked.
-fn upload_asset(endpoint: &Endpoint, req: &UploadRequest) -> Result<AssetRow, String> {
-    let rest = endpoint.ws_url.strip_prefix("ws://").ok_or_else(|| {
-        "attachment upload needs a plain ws:// daemon (wss:// upload unsupported)".to_owned()
-    })?;
+/// Where one `POST /assets` goes, parsed off the daemon's
+/// WebSocket URL: exactly one trailing `/ws` segment drops
+/// (a mount prefix survives), query/fragment never ride, and
+/// userinfo names neither the connect target nor `Host`.
+#[derive(Debug, PartialEq, Eq)]
+struct UploadTarget {
+    /// `wss://` daemon: the upload is HTTPS, never plain.
+    secure: bool,
+    /// Connect authority, port always present.
+    authority: String,
+    /// `Host` header value (userinfo out, as dialled).
+    host_header: String,
+    /// Bare host for TLS SNI / certificate name.
+    host: String,
+    /// Request target, mount prefix kept.
+    path: String,
+}
+
+fn upload_target(ws_url: &str) -> Result<UploadTarget, String> {
+    let (secure, rest) = if let Some(rest) = ws_url.strip_prefix("wss://") {
+        (true, rest)
+    } else if let Some(rest) = ws_url.strip_prefix("ws://") {
+        (false, rest)
+    } else {
+        return Err(format!("upload: unsupported daemon address {ws_url}"));
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
     let (authority, path) = match rest.split_once('/') {
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, String::new()),
     };
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if authority.is_empty() {
+        return Err(format!("upload: unsupported daemon address {ws_url}"));
+    }
+    // Bare host + whether a port already rides: `[v6]:port`,
+    // `host:port`, or either without one (scheme default).
+    let (host, has_port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((inside, after)) => (inside.to_owned(), after.starts_with(':')),
+            None => return Err(format!("upload: unsupported daemon address {ws_url}")),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((name, port))
+                if !name.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0) =>
+            {
+                (name.to_owned(), true)
+            }
+            _ => (authority.to_owned(), false),
+        }
+    };
+    let authority = if has_port {
+        authority.to_owned()
+    } else {
+        format!("{authority}:{}", if secure { 443 } else { 80 })
+    };
     let prefix = path.strip_suffix("/ws").unwrap_or(&path);
-    let target = format!("{prefix}/assets");
-    let mut stream = TcpStream::connect(authority)
-        .map_err(|e| format!("upload: daemon unreachable at {authority}: {e}"))?;
+    Ok(UploadTarget {
+        secure,
+        host_header: authority.clone(),
+        authority,
+        host,
+        path: format!("{prefix}/assets"),
+    })
+}
+
+/// TLS client config for uploads, built once: webpki roots,
+/// the same trust tungstenite's `wss://` leg uses, HTTP/1.1
+/// ALPN only (this client speaks nothing else, and offering
+/// h2 to a TLS-terminating proxy would strand the request).
+fn upload_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+    static CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
+        std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let mut config = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            std::sync::Arc::new(config)
+        })
+        .clone()
+}
+
+/// `POST /assets` on the daemon origin: Bearer auth,
+/// `Content-Type` + `x-koko-filename` headers, raw bytes
+/// body (v1 `uploadAsset`). A `wss://` daemon gets the same
+/// request over HTTPS (rustls + webpki roots, as the WS leg);
+/// the handshake completes — certificate verified — before
+/// the token is written, and any TLS failure is named,
+/// never downgraded to plain HTTP.
+fn upload_asset(endpoint: &Endpoint, req: &UploadRequest) -> Result<AssetRow, String> {
+    let target = upload_target(&endpoint.ws_url)?;
+    let mut tcp = TcpStream::connect(&target.authority)
+        .map_err(|e| format!("upload: daemon unreachable at {}: {e}", target.authority))?;
     let timeout = Some(Duration::from_secs(30));
-    drop(stream.set_read_timeout(timeout));
-    drop(stream.set_write_timeout(timeout));
+    drop(tcp.set_read_timeout(timeout));
+    drop(tcp.set_write_timeout(timeout));
+    if target.secure {
+        let name = rustls_pki_types::ServerName::try_from(target.host.as_str())
+            .map_err(|_| format!("upload: invalid TLS server name {}", target.host))?
+            .to_owned();
+        let conn = rustls::ClientConnection::new(upload_tls_config(), name)
+            .map_err(|e| format!("upload: TLS setup failed for {}: {e}", target.host))?;
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        // Drive the handshake to completion first: a bad
+        // certificate or a plain-HTTP answer fails here,
+        // before any header (token included) is sent.
+        while stream.conn.is_handshaking() {
+            stream
+                .conn
+                .complete_io(&mut stream.sock)
+                .map_err(|e| format!("upload: TLS handshake failed for {}: {e}", target.host))?;
+        }
+        upload_over(&mut stream, endpoint, req, &target)
+    } else {
+        upload_over(&mut tcp, endpoint, req, &target)
+    }
+}
+
+/// The HTTP/1.1 request/response over an established stream,
+/// plain or TLS.
+fn upload_over<S: Read + Write>(
+    stream: &mut S,
+    endpoint: &Endpoint,
+    req: &UploadRequest,
+    target: &UploadTarget,
+) -> Result<AssetRow, String> {
     let head = format!(
-        "POST {target} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Type: {}\r\nx-koko-filename: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: {}\r\nx-koko-filename: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        target.path,
+        target.host_header,
         endpoint.token,
         req.media_type,
         filename_header(&req.name),
@@ -3595,6 +3709,7 @@ fn upload_asset(endpoint: &Endpoint, req: &UploadRequest) -> Result<AssetRow, St
     stream
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(&req.bytes))
+        .and_then(|()| stream.flush())
         .map_err(|e| format!("upload: write failed: {e}"))?;
     let mut raw = Vec::new();
     stream
@@ -4644,22 +4759,7 @@ mod tests {
         assert_eq!(asset.id, "asset-9");
         assert_eq!(asset.size, 5);
         server.join().unwrap();
-        // wss names its gap; error statuses and blank ids fail.
-        let secure = Endpoint {
-            ws_url: "wss://example.test/ws".to_owned(),
-            token: "t".to_owned(),
-        };
-        let err = upload_asset(
-            &secure,
-            &UploadRequest {
-                key: 2,
-                name: "x.png".to_owned(),
-                media_type: "image/png".to_owned(),
-                bytes: Vec::new(),
-            },
-        )
-        .unwrap_err();
-        assert!(err.contains("wss://"), "{err}");
+        // Error statuses and blank ids fail named.
         assert!(
             parse_asset_response(b"HTTP/1.1 413 Too Large\r\n\r\nnope")
                 .unwrap_err()
@@ -4669,6 +4769,73 @@ mod tests {
         // Header-unsafe bytes encode; printable ASCII stays raw.
         assert_eq!(filename_header("caf\u{e9}.png"), "caf%C3%A9.png");
         assert_eq!(filename_header("a\r\nb.png"), "a%0D%0Ab.png");
+    }
+
+    #[test]
+    fn upload_target_parses_ws_and_wss_origins() {
+        let plain = upload_target("ws://127.0.0.1:4173/ws").unwrap();
+        assert!(!plain.secure);
+        assert_eq!(plain.authority, "127.0.0.1:4173");
+        assert_eq!(plain.host, "127.0.0.1");
+        assert_eq!(plain.path, "/assets");
+        // Mount prefix survives, query never rides, userinfo
+        // names neither target nor Host, bare wss host takes
+        // the HTTPS port (normalize_ws_url normally adds one).
+        let secure = upload_target("wss://user@daemon.example/koko/ws?x=1").unwrap();
+        assert!(secure.secure);
+        assert_eq!(secure.authority, "daemon.example:443");
+        assert_eq!(secure.host_header, "daemon.example:443");
+        assert_eq!(secure.host, "daemon.example");
+        assert_eq!(secure.path, "/koko/assets");
+        let v6 = upload_target("wss://[2001:db8::1]/ws").unwrap();
+        assert_eq!(v6.authority, "[2001:db8::1]:443");
+        assert_eq!(v6.host, "2001:db8::1");
+        assert!(upload_target("https://daemon.example/ws").is_err());
+        assert!(upload_target("wss:///ws").is_err());
+    }
+
+    /// A `wss://` upload to a plain-HTTP socket fails the TLS
+    /// handshake named, and the token never reaches the wire:
+    /// what the server sees is a ClientHello, not headers.
+    #[test]
+    fn wss_upload_never_downgrades_or_leaks_token() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(stream.set_read_timeout(Some(Duration::from_secs(5))));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Read the ClientHello, then answer plain HTTP:
+            // the client must refuse, not fall back.
+            if let Ok(n) = stream.read(&mut buf) {
+                raw.extend_from_slice(&buf[..n]);
+            }
+            drop(stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"));
+            raw
+        });
+        let endpoint = Endpoint {
+            ws_url: format!("wss://{addr}/ws"),
+            token: "tok-secret".to_owned(),
+        };
+        let err = upload_asset(
+            &endpoint,
+            &UploadRequest {
+                key: 3,
+                name: "x.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                bytes: b"PNG".to_vec(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("TLS handshake failed"), "{err}");
+        let seen = server.join().unwrap();
+        assert_eq!(seen.first(), Some(&0x16), "TLS record, not HTTP");
+        assert!(
+            !String::from_utf8_lossy(&seen).contains("tok-secret"),
+            "token never sent before the handshake verifies"
+        );
     }
 
     /// Dock fetches over a real socket: v1 method/params per
