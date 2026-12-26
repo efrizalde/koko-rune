@@ -5591,15 +5591,16 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
                 return false;
             }
             let Some(i) = current else { return false };
-            pick_task(s, i, false);
+            pick_task(s, i, Pick::Toggle);
             true
         }
         "j" | "k" => {
             move_task_focus(s, if text == "j" { Step::Next } else { Step::Prev });
-            if ev.mods.shift && s.rest.task_open.is_none() {
-                if let Some(i) = s.rest.task_focused {
-                    pick_task(s, i, true);
-                }
+            if ev.mods.shift
+                && s.rest.task_open.is_none()
+                && let Some(i) = s.rest.task_focused
+            {
+                pick_task(s, i, Pick::Range);
             }
             true
         }
@@ -5612,10 +5613,11 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
                     Step::Prev
                 },
             );
-            if ev.mods.shift && s.rest.task_open.is_none() {
-                if let Some(i) = s.rest.task_focused {
-                    pick_task(s, i, true);
-                }
+            if ev.mods.shift
+                && s.rest.task_open.is_none()
+                && let Some(i) = s.rest.task_focused
+            {
+                pick_task(s, i, Pick::Range);
             }
             true
         }
@@ -9048,7 +9050,7 @@ fn task_row(s: &State, i: usize, t: Tokens) -> El {
                 .center()
                 .fill(if selected { t.text } else { Color::TRANSPARENT })
                 .border(1.2, t.wash(0.22))
-                .on_press(move |s: &mut State| pick_task(s, i, false))
+                .on_press(move |s: &mut State| pick_task(s, i, Pick::Toggle))
                 .child(if selected {
                     icon(&CHECK, 11.0).color(t.composer)
                 } else {
@@ -9225,7 +9227,14 @@ fn task_targets(s: &State) -> Vec<usize> {
 /// Toggle/range-pick a row (v1 `pick`): plain toggles and
 /// re-anchors; range adds the anchor..row span of the
 /// painted sequence and keeps the anchor. Focus follows.
-fn pick_task(s: &mut State, i: usize, range: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Toggle,
+    Range,
+}
+
+fn pick_task(s: &mut State, i: usize, pick: Pick) {
+    let range = pick == Pick::Range;
     let Some(task) = s.rest.tasks.get(i) else {
         return;
     };
