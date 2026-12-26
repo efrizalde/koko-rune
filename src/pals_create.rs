@@ -449,7 +449,7 @@ fn text_field(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "v1 TextArea props: key, label, value, placeholder, rows, invalid"
+    reason = "the inputs are independent v1 props with no shared invariant; a bundle struct would add a type v1 does not have and churn every call site"
 )]
 fn text_area(
     key: &str,

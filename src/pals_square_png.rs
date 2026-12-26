@@ -201,10 +201,11 @@ pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
     let mut encoder =
         flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::default());
     // In-memory sink: write/finish cannot fail; on
-    // the impossible error the IDAT is simply short
-    // and the daemon refuses it named.
-    let _ = encoder.write_all(&raw);
-    let _ = encoder.finish();
+    // the impossible error return empty and the
+    // caller keeps the picked bytes as-is.
+    if encoder.write_all(&raw).is_err() || encoder.finish().is_err() {
+        return Vec::new();
+    }
     let mut head = [0u8; 13];
     head[0..4].copy_from_slice(&u32::try_from(width).unwrap_or(u32::MAX).to_be_bytes());
     head[4..8].copy_from_slice(&u32::try_from(height).unwrap_or(u32::MAX).to_be_bytes());
