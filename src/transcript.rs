@@ -1934,7 +1934,7 @@ pub fn jump_to_seq(tx: &mut rune::Tx, turns: &[Turn], seq: i64) -> bool {
     else {
         return false;
     };
-    tx.scroll_center_unless_visible_in("transcript-scroll", &format!("turn-{idx}"));
+    tx.scroll_center_unless_visible_in("transcript-scroll", format!("turn-{idx}"));
     true
 }
 

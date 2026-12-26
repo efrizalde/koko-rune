@@ -5618,12 +5618,6 @@ mod tests {
                         assert_eq!(params, &json!({"thread_id": "t1"}));
                         json!({"commit": "b2c3d4e", "message": "Add retry", "ahead": 2})
                     }
-                    "threads.pins.set" => {
-                        assert_eq!(req["params"]["thread_id"], "t1");
-                        assert_eq!(req["params"]["message_id"], "m1");
-                        assert_eq!(req["params"]["pinned"], false);
-                        json!([])
-                    }
                     "spaces.list" => json!({"spaces": []}),
                     other => {
                         assert_eq!(other, "<known method>", "unexpected method");
@@ -6416,6 +6410,12 @@ mod tests {
                             {"role": "assistant", "at": "2026-12-09T09:16:00Z",
                              "text": "hello", "complete": true},
                         ]})
+                    }
+                    "threads.pins.set" => {
+                        assert_eq!(req["params"]["thread_id"], "t1");
+                        assert_eq!(req["params"]["message_id"], "m1");
+                        assert_eq!(req["params"]["pinned"], false);
+                        json!([])
                     }
                     "spaces.list" => json!({"spaces": []}),
                     other => {

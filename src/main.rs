@@ -2262,7 +2262,7 @@ fn pals_detail_action(s: &mut State, action: pals_detail::Action) {
                     .is_ok()
             });
             if !sent {
-                s.pals_detail.unpin_settled(&message_id, false);
+                s.pals_detail.unpin_settled(&message_id, settings::On::No);
                 s.rest.notice =
                     Some("Couldn't unpin this message: not connected to kokod.".to_owned());
             }
@@ -4622,10 +4622,11 @@ impl State {
                 pin,
             } => {
                 self.pals_detail
-                    .apply_pin_event(&thread_id, &message_id, pinned, pin);
+                    .apply_pin_event(&thread_id, &message_id, pinned.into(), pin);
             }
             daemon::Event::UnpinSettled { message_id, result } => {
-                self.pals_detail.unpin_settled(&message_id, result.is_ok());
+                self.pals_detail
+                    .unpin_settled(&message_id, result.is_ok().into());
                 if let Err(reason) = result {
                     // v1 toastProblem action line.
                     self.rest.notice = Some(format!("Couldn't unpin this message: {reason}"));

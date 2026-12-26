@@ -201,10 +201,10 @@ pub fn parse_pins(result: &Value) -> Vec<MessagePin> {
 pub fn apply_pin_event(
     pins: &mut Vec<MessagePin>,
     message_id: &str,
-    pinned: bool,
+    pinned: On,
     pin: Option<MessagePin>,
 ) {
-    if !pinned {
+    if pinned == On::No {
         pins.retain(|held| held.message_id != message_id);
         return;
     }
@@ -913,14 +913,14 @@ impl Detail {
         &mut self,
         thread_id: &str,
         message_id: &str,
-        pinned: bool,
+        pinned: On,
         pin: Option<MessagePin>,
     ) {
         if self.pins_thread != thread_id {
             return;
         }
         apply_pin_event(&mut self.pins, message_id, pinned, pin);
-        if !pinned {
+        if pinned == On::No {
             self.unpin_busy.retain(|id| id != message_id);
         }
     }
@@ -936,9 +936,9 @@ impl Detail {
     /// An unpin settled: success removes the row (the
     /// daemon event would too); failure clears busy so
     /// the press can retry (v1 `useUnpin`).
-    pub fn unpin_settled(&mut self, message_id: &str, ok: bool) {
+    pub fn unpin_settled(&mut self, message_id: &str, ok: On) {
         self.unpin_busy.retain(|id| id != message_id);
-        if ok {
+        if ok == On::Yes {
             self.pins.retain(|pin| pin.message_id != message_id);
         }
     }
@@ -2973,22 +2973,22 @@ mod tests {
         // Event for another thread drops; unpin event
         // removes + clears busy; re-pin folds in order.
         detail.unpin_busy.push("m6".into());
-        detail.apply_pin_event("other", "m6", false, None);
+        detail.apply_pin_event("other", "m6", On::No, None);
         assert_eq!(detail.pins.len(), 6);
-        detail.apply_pin_event("thread", "m6", false, None);
+        detail.apply_pin_event("thread", "m6", On::No, None);
         assert_eq!(detail.pins.len(), 5);
         assert!(detail.unpin_busy.is_empty());
-        detail.apply_pin_event("thread", "m6", true, parse_pin(&pin(6)));
+        detail.apply_pin_event("thread", "m6", On::Yes, parse_pin(&pin(6)));
         assert_eq!(
             detail.pins.last().map(|pin| pin.message_id.as_str()),
             Some("m6")
         );
         // Failed unpin keeps the row and clears busy.
         detail.unpin_busy.push("m1".into());
-        detail.unpin_settled("m1", false);
+        detail.unpin_settled("m1", On::No);
         assert_eq!(detail.pins.len(), 6);
         assert!(detail.unpin_busy.is_empty());
-        detail.unpin_settled("m1", true);
+        detail.unpin_settled("m1", On::Yes);
         assert_eq!(detail.pins.len(), 5);
     }
 }
