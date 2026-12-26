@@ -595,6 +595,30 @@ pub enum Event {
     PalGroupsChanged(crate::pals_rpc::PalGroupsChanged),
     /// `memory.changed`: re-read the named scope.
     PalMemoryChanged(crate::pals_rpc::MemoryChanged),
+    /// A Pals call settled on another computer (relay);
+    /// `action` echoes the request.
+    PalsRemote {
+        /// Computer it ran on.
+        machine_id: String,
+        /// The action that settled.
+        action: Box<crate::pals_rpc::PalAction>,
+        /// Raw daemon result, or its error line.
+        result: Result<Value, String>,
+    },
+    /// Another computer's `pals.changed`: re-read its
+    /// `pals.list` over the relay.
+    RemotePalsChanged {
+        /// Computer whose Pals changed.
+        machine_id: String,
+    },
+    /// A relay connect verified `daemon.info`: its
+    /// feature list (move-target readiness).
+    RemoteFeatures {
+        /// Computer that connected.
+        machine_id: String,
+        /// `daemon.info.features` there.
+        features: Vec<String>,
+    },
     /// A lane-C feature call settled (`crate::features`:
     /// aside/goal/usage/migrate); `call` echoes the request.
     Feature {
@@ -699,6 +723,14 @@ pub enum Command {
     Sessions(Box<crate::sessions::Call>),
     /// Run one Pals/memory call (`crate::pals_rpc::PalAction`).
     Pals(Box<crate::pals_rpc::PalAction>),
+    /// Run one Pals call on another computer (relay
+    /// transport, v1 `clientOfComputer`).
+    PalsRemote {
+        /// Target machine id.
+        machine_id: String,
+        /// The call to run there.
+        action: Box<crate::pals_rpc::PalAction>,
+    },
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -2326,7 +2358,12 @@ impl Client<'_> {
     /// Post one remote notification the account lane
     /// follows; everything else on a relay socket is
     /// that machine's own business and drops.
-    fn on_remote_notification(&mut self, method: &str, params: &Value) -> Result<(), End> {
+    fn on_remote_notification(
+        &mut self,
+        machine: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<(), End> {
         match method {
             "providers.accounts.login.changed" => {
                 self.post(Event::AccountLogin(Box::new(params.clone())))
@@ -2356,6 +2393,9 @@ impl Client<'_> {
                         .and_then(|n| i32::try_from(n).ok()),
                 }))
             }
+            "pals.changed" => self.post(Event::RemotePalsChanged {
+                machine_id: machine.to_owned(),
+            }),
             "terminal.activity" => match parse_activity(params) {
                 Some(incoming) => self.post(Event::Terminal(incoming)),
                 None => Ok(()),
@@ -2453,6 +2493,22 @@ impl Client<'_> {
                         "the relay reached a different machine; sign-in not sent".to_owned(),
                     ));
                 }
+                // Feature list for move-target readiness
+                // (v1 machineHub connection info).
+                let features = info
+                    .get("features")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.post(Event::RemoteFeatures {
+                    machine_id: machine.to_owned(),
+                    features,
+                })?;
                 Ok(Ok(()))
             }
             Err(reason) => {
@@ -2540,7 +2596,7 @@ impl Client<'_> {
                         return Ok(result.map_err(|error| error.message));
                     }
                     Frame::Notification { method, params } => {
-                        self.on_remote_notification(&method, &params)?;
+                        self.on_remote_notification(machine, &method, &params)?;
                     }
                     Frame::Response { .. } | Frame::Ignore => {}
                 },
@@ -2596,7 +2652,7 @@ impl Client<'_> {
                 match remote.ws.read() {
                     Ok(Message::Text(text)) => {
                         if let Frame::Notification { method, params } = parse_frame(&text) {
-                            self.on_remote_notification(&method, &params)?;
+                            self.on_remote_notification(machine, &method, &params)?;
                         }
                     }
                     Ok(Message::Close(_)) => {
@@ -3062,6 +3118,15 @@ impl Client<'_> {
             Command::Pals(action) => {
                 let result = self.call_rpc(action.method(), action.params())?;
                 self.post(Event::Pals { action, result })
+            }
+            Command::PalsRemote { machine_id, action } => {
+                let answered = self.remote_call(&machine_id, action.method(), action.params());
+                let result = answered?;
+                self.post(Event::PalsRemote {
+                    machine_id,
+                    action,
+                    result,
+                })
             }
             Command::Sessions(call) => {
                 let (method, params) = call.rpc();
