@@ -5703,6 +5703,10 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
                     .color(t.text)
                     .placeholder("Thread name", t.dim(0.4))
                     .on_edit(|s: &mut State| &mut s.rest.rename_input)
+                    // Enter commits, as the check button does
+                    // (v1 inline rename submit); Escape
+                    // cancels at the root key handler.
+                    .on_submit(|s: &mut State, _: &mut Tx| rest::commit_rename(s))
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0),
