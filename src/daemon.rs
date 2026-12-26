@@ -6691,6 +6691,26 @@ mod tests {
                         assert_eq!(params, &json!({"found_id": "f1"}));
                         status(true)
                     }
+                    "network.doctor" => {
+                        assert_eq!(params, &json!({"machine_id": null}));
+                        json!({"checks": [
+                            {"id": "tailscale.running", "status": "pass",
+                             "title": "Tailscale is running"},
+                        ], "generated_at": "2026-12-26T00:00:00Z"})
+                    }
+                    "outbox.list" => {
+                        assert_eq!(params, &json!({}));
+                        json!({"items": [
+                            {"id": "o1", "target": "m-studio",
+                             "kind": "thread_send", "state": "queued",
+                             "attempts": 1},
+                        ]})
+                    }
+                    "outbox.retry" => {
+                        assert_eq!(params, &json!({"id": "o1"}));
+                        json!({"id": "o1", "target": "m-studio",
+                               "kind": "thread_send", "state": "sending"})
+                    }
                     "network.remove" => {
                         assert_eq!(
                             params,
@@ -6808,6 +6828,21 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("machine is busy"), "{err}");
         assert!(run(&handle, MachineAction::Refresh).is_ok());
+        // Doctor/outbox answers are not a status; each
+        // settles in its own outcome arm.
+        let MachineOutcome::Doctor(report) = run(&handle, MachineAction::Doctor).unwrap() else {
+            unreachable!("expected doctor outcome");
+        };
+        assert_eq!(report.checks.len(), 1);
+        let MachineOutcome::Outbox(items) = run(&handle, MachineAction::OutboxList).unwrap() else {
+            unreachable!("expected outbox outcome");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].attempts, 1);
+        assert!(matches!(
+            run(&handle, MachineAction::OutboxRetry { id: "o1".into() },).unwrap(),
+            MachineOutcome::OutboxSettled(_)
+        ));
         drop(handle);
         server.join().unwrap();
     }

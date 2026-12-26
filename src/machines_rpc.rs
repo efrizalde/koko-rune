@@ -135,6 +135,26 @@ pub enum MachineAction {
     /// newer version updates itself when idle (v1 Machines
     /// > Updates); answers the fresh status.
     SetFollowUpdates(bool),
+    /// `network.doctor {machine_id: null}`: "Check the
+    /// network" / Run check (v1 Machines > Your network);
+    /// answers a `DoctorReport`, not a status.
+    Doctor,
+    /// `outbox.list {}`: work waiting for another machine
+    /// (v1 `loadOutbox` on pane entry); answers `{items[]}`.
+    /// A silent read: failure paints nothing (v1 catch).
+    OutboxList,
+    /// `outbox.retry {id}`: send stuck work again; answers
+    /// the item, then the list is re-read (v1).
+    OutboxRetry {
+        /// Outbox item id.
+        id: String,
+    },
+    /// `outbox.cancel {id}`: drop queued work; answers the
+    /// item, then the list is re-read (v1).
+    OutboxCancel {
+        /// Outbox item id.
+        id: String,
+    },
 }
 
 impl MachineAction {
@@ -152,6 +172,10 @@ impl MachineAction {
             Self::ShowCode => "network.code.create",
             Self::SetKeepReachable(_) => "network.keep_reachable.set",
             Self::SetFollowUpdates(_) => "network.follow_updates.set",
+            Self::Doctor => "network.doctor",
+            Self::OutboxList => "outbox.list",
+            Self::OutboxRetry { .. } => "outbox.retry",
+            Self::OutboxCancel { .. } => "outbox.cancel",
         }
     }
 
@@ -178,14 +202,65 @@ impl MachineAction {
             Self::SetKeepReachable(enabled) | Self::SetFollowUpdates(enabled) => {
                 json!({ "enabled": enabled })
             }
+            Self::Doctor => json!({ "machine_id": null }),
+            Self::OutboxList => json!({}),
+            Self::OutboxRetry { id } | Self::OutboxCancel { id } => json!({ "id": id }),
         }
     }
 
     /// A write the UI busy-guards until its settle; a refresh
     /// never blocks (or is blocked by) the page.
     pub fn is_mutation(&self) -> bool {
-        !matches!(self, Self::Refresh)
+        !matches!(self, Self::Refresh | Self::OutboxList)
     }
+}
+
+/// One `network.doctor` check (v1 `DoctorCheck`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorCheck {
+    /// Stable id, e.g. `tailscale.running`.
+    pub id: String,
+    /// Raw status: pass / warn / fail (anything else reads
+    /// as fail, v1 `doctorRows` tone fold).
+    pub status: String,
+    /// What was checked, in the daemon's words.
+    pub title: String,
+    /// What to do next; empty on a pass (v1 paints none).
+    pub next_step: String,
+    /// The peer a per-machine check is about.
+    pub machine_id: Option<String>,
+}
+
+/// Parsed `network.doctor` answer (v1 `DoctorReport`;
+/// `generated_at` is not painted, so not kept).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorReport {
+    /// Checks in daemon order; rows sort fail/warn/pass.
+    pub checks: Vec<DoctorCheck>,
+}
+
+/// One queued piece of work for another machine (v1
+/// `OutboxItem` subset the Outbox section paints; the
+/// payload is folded to the recoverable edit text only,
+/// never kept whole).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxItem {
+    /// Item id (canonical).
+    pub id: String,
+    /// Machine the work is for.
+    pub target: String,
+    /// Raw kind (`thread_send`, `item_edit`, …).
+    pub kind: String,
+    /// Raw state: queued/sending/delivered/failed/expired/
+    /// cancelled.
+    pub state: String,
+    /// Delivery attempts so far.
+    pub attempts: u64,
+    /// Why it last failed, when reported.
+    pub last_error: Option<String>,
+    /// Recoverable note/task edit text (v1
+    /// `pendingEditText`), for the Copy edit button.
+    pub edit_text: Option<String>,
 }
 
 /// What a settled machines call carries back.
@@ -200,6 +275,14 @@ pub enum MachineOutcome {
         /// Reachable addresses to enter beside it.
         endpoints: Vec<String>,
     },
+    /// A `network.doctor` report; stays on the page until
+    /// the next check (v1).
+    Doctor(Box<DoctorReport>),
+    /// The `outbox.list` items, daemon order.
+    Outbox(Vec<OutboxItem>),
+    /// The item `outbox.retry`/`outbox.cancel` answered;
+    /// the fold re-reads the list (v1 `loadOutbox`).
+    OutboxSettled(Box<OutboxItem>),
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -371,6 +454,288 @@ pub fn parse_code(result: &Value) -> Result<MachineOutcome, String> {
     })
 }
 
+/// Parses a `network.doctor` answer. No `checks` list is
+/// unreadable, not an all-passed report.
+pub fn parse_doctor(result: &Value) -> Result<MachineOutcome, String> {
+    let Some(checks) = result.get("checks").and_then(Value::as_array) else {
+        return Err("The daemon returned no network check.".to_owned());
+    };
+    let checks = checks
+        .iter()
+        .map(|check| DoctorCheck {
+            id: str_field(check, "id").to_owned(),
+            status: str_field(check, "status").to_owned(),
+            title: str_field(check, "title").to_owned(),
+            next_step: str_field(check, "next_step").to_owned(),
+            machine_id: check
+                .get("machine_id")
+                .and_then(Value::as_str)
+                .and_then(canonical_id),
+        })
+        .collect();
+    Ok(MachineOutcome::Doctor(Box::new(DoctorReport { checks })))
+}
+
+/// Recoverable edit text off an `item_edit` payload (v1
+/// `pendingEditText`): labelled fields, then the body.
+fn pending_edit_text(item: &Value) -> Option<String> {
+    if str_field(item, "kind") != "item_edit" {
+        return None;
+    }
+    let params = item.get("payload")?.get("params")?;
+    let mut fields: Vec<String> = Vec::new();
+    for (key, label) in [
+        ("title", "Title"),
+        ("status", "Status"),
+        ("priority", "Priority"),
+        ("category", "Category"),
+    ] {
+        if let Some(value) = params.get(key) {
+            // v1 interpolates the raw value; strings paint
+            // bare, the rest as their JSON spelling.
+            let text = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            fields.push(format!("{label}: {text}"));
+        }
+    }
+    if bool_field(params, "clear_category") {
+        fields.push("Remove category".to_owned());
+    }
+    if let Some(body) = params.get("body").and_then(Value::as_str) {
+        fields.push(body.to_owned());
+    }
+    Some(fields.join("\n\n"))
+}
+
+/// One outbox item; a blank/padded id names no work and is
+/// dropped, never fired back verbatim.
+fn parse_outbox_item(item: &Value) -> Option<OutboxItem> {
+    Some(OutboxItem {
+        id: canonical_id(str_field(item, "id"))?,
+        target: str_field(item, "target").to_owned(),
+        kind: str_field(item, "kind").to_owned(),
+        state: str_field(item, "state").to_owned(),
+        attempts: item
+            .get("attempts")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+        last_error: item
+            .get("last_error")
+            .and_then(Value::as_str)
+            .filter(|error| !error.is_empty())
+            .map(str::to_owned),
+        edit_text: pending_edit_text(item),
+    })
+}
+
+/// Parses an `outbox.list` answer (`{items[]}`).
+pub fn parse_outbox(result: &Value) -> Result<MachineOutcome, String> {
+    let Some(items) = result.get("items").and_then(Value::as_array) else {
+        return Err("The daemon returned no outbox.".to_owned());
+    };
+    let mut seen = HashSet::new();
+    let items = items
+        .iter()
+        .filter_map(parse_outbox_item)
+        .filter(|item| seen.insert(item.id.clone()))
+        .collect();
+    Ok(MachineOutcome::Outbox(items))
+}
+
+/// Parses an `outbox.retry`/`outbox.cancel` answer (the item).
+pub fn parse_outbox_settled(result: &Value) -> Result<MachineOutcome, String> {
+    parse_outbox_item(result)
+        .map(|item| MachineOutcome::OutboxSettled(Box::new(item)))
+        .ok_or_else(|| "The daemon returned no outbox item.".to_owned())
+}
+
+/// One painted doctor row (v1 `doctorRows`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorRow {
+    /// Row key: `{check id}:{machine id}:{index}` (v1).
+    pub id: String,
+    /// pass = good, warn = warn, anything else = bad.
+    pub tone: DoctorTone,
+    /// Title, prefixed with the machine's name where the
+    /// daemon did not already name it.
+    pub title: String,
+    /// What to do next; empty on a pass.
+    pub next: String,
+}
+
+/// Doctor row tone (v1 `DoctorRow.tone`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorTone {
+    /// Passed.
+    Good,
+    /// Warning.
+    Warn,
+    /// Failed (or an unknown status).
+    Bad,
+}
+
+/// Failures first, then warnings, then passes; each keeps
+/// the daemon's order (v1 `doctorRows`, names by machine id).
+pub fn doctor_rows(report: &DoctorReport, names: &[(&str, &str)]) -> Vec<DoctorRow> {
+    let mut rows: Vec<(u8, usize, DoctorRow)> = report
+        .checks
+        .iter()
+        .enumerate()
+        .map(|(index, check)| {
+            let (rank, tone) = match check.status.as_str() {
+                "pass" => (2, DoctorTone::Good),
+                "warn" => (1, DoctorTone::Warn),
+                _ => (0, DoctorTone::Bad),
+            };
+            let name = check.machine_id.as_deref().and_then(|id| {
+                names
+                    .iter()
+                    .find(|(machine_id, _)| *machine_id == id)
+                    .map(|(_, name)| *name)
+            });
+            let title = match name {
+                Some(name) if !check.title.contains(name) => {
+                    format!("{name}: {}", check.title)
+                }
+                _ => check.title.clone(),
+            };
+            (
+                rank,
+                index,
+                DoctorRow {
+                    id: format!(
+                        "{}:{}:{index}",
+                        check.id,
+                        check.machine_id.as_deref().unwrap_or_default()
+                    ),
+                    tone,
+                    title,
+                    next: if check.status == "pass" {
+                        String::new()
+                    } else {
+                        check.next_step.clone()
+                    },
+                },
+            )
+        })
+        .collect();
+    rows.sort_by_key(|(rank, index, _)| (*rank, *index));
+    rows.into_iter().map(|(_, _, row)| row).collect()
+}
+
+/// "All 9 checks passed" / "2 of 9 checks need a look"
+/// (v1 `doctorSummary`).
+pub fn doctor_summary(report: &DoctorReport) -> String {
+    let total = report.checks.len();
+    let bad = report
+        .checks
+        .iter()
+        .filter(|check| check.status != "pass")
+        .count();
+    if bad == 0 {
+        format!(
+            "All {total} {} passed",
+            if total == 1 { "check" } else { "checks" }
+        )
+    } else {
+        format!(
+            "{bad} of {total} {} a look",
+            if total == 1 {
+                "check needs"
+            } else {
+                "checks need"
+            }
+        )
+    }
+}
+
+/// One painted outbox row (v1 `outboxRows`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxRow {
+    /// Item id.
+    pub id: String,
+    /// Kind in words ("Message", "Delegated task", …).
+    pub title: String,
+    /// Where it stands, naming the target machine.
+    pub detail: String,
+    /// Failed/expired work can be sent again.
+    pub can_retry: bool,
+    /// Queued/failed/expired work can be dropped.
+    pub can_cancel: bool,
+    /// Recoverable edit text for Copy edit, when present.
+    pub edit_text: Option<String>,
+}
+
+/// Work still on its way (or stuck) as rows; delivered and
+/// cancelled are history, except a delivery that left a
+/// note (v1 `outboxRows`, names by machine id).
+pub fn outbox_rows(items: &[OutboxItem], names: &[(&str, &str)]) -> Vec<OutboxRow> {
+    items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.state.as_str(),
+                "queued" | "sending" | "failed" | "expired"
+            ) || (item.state == "delivered" && item.last_error.is_some())
+        })
+        .map(|item| {
+            let target = names
+                .iter()
+                .find(|(id, _)| *id == item.target)
+                .map_or("another machine", |(_, name)| *name);
+            let detail = match item.state.as_str() {
+                "queued" => {
+                    let tried = if item.attempts == 0 {
+                        String::new()
+                    } else {
+                        format!(
+                            " · tried {} {}",
+                            item.attempts,
+                            if item.attempts == 1 { "time" } else { "times" }
+                        )
+                    };
+                    format!("Waiting for {target}{tried}")
+                }
+                "sending" => format!("Sending to {target}"),
+                "expired" => format!("Not delivered to {target} in time"),
+                "delivered" => format!(
+                    "Delivered to {target} · {}",
+                    item.last_error.as_deref().unwrap_or_default()
+                ),
+                _ => match &item.last_error {
+                    Some(error) => format!("Did not reach {target}: {error}"),
+                    None => format!("Did not reach {target}"),
+                },
+            };
+            OutboxRow {
+                id: item.id.clone(),
+                title: match item.kind.as_str() {
+                    "thread_create" => "New thread",
+                    "thread_send" => "Message",
+                    "delegate" => "Delegated task",
+                    "files_push" => "Files",
+                    "item_edit" => "Note or task edit",
+                    "settings_patch" => "Settings change",
+                    "secrets_put" => "Provider keys",
+                    "fork" => "Fork of a thread",
+                    "move" => "Move of a thread",
+                    "provision" => "Project for another machine",
+                    "plugin_install" => "Install plugin",
+                    "skill_copy" => "Skill",
+                    "schedule_report" => "Schedule result",
+                    other => other,
+                }
+                .to_owned(),
+                detail,
+                can_retry: matches!(item.state.as_str(), "failed" | "expired"),
+                can_cancel: matches!(item.state.as_str(), "queued" | "failed" | "expired"),
+                edit_text: item.edit_text.clone(),
+            }
+        })
+        .collect()
+}
+
 /// `follow_updates` off a raw `network.status` answer
 /// ("Keep all machines on the same version"); absent or
 /// non-bool on older daemons, where v1's switch stays
@@ -383,6 +748,11 @@ pub fn follow_updates(result: &Value) -> Option<bool> {
 pub fn parse_outcome(action: &MachineAction, result: &Value) -> Result<MachineOutcome, String> {
     match action {
         MachineAction::ShowCode => parse_code(result),
+        MachineAction::Doctor => parse_doctor(result),
+        MachineAction::OutboxList => parse_outbox(result),
+        MachineAction::OutboxRetry { .. } | MachineAction::OutboxCancel { .. } => {
+            parse_outbox_settled(result)
+        }
         _ => parse_status(result).map(|status| MachineOutcome::Status(Box::new(status))),
     }
 }
@@ -667,5 +1037,112 @@ mod tests {
         };
         assert_eq!(code, "KOKO-9876");
         assert_eq!(endpoints, vec!["100.64.0.2:4173"]);
+    }
+
+    #[test]
+    fn doctor_wire_parse_rows_and_summary_match_v1() {
+        assert_eq!(MachineAction::Doctor.method(), "network.doctor");
+        assert_eq!(MachineAction::Doctor.params(), json!({"machine_id": null}));
+        assert!(MachineAction::Doctor.is_mutation());
+        assert!(parse_doctor(&json!({})).is_err());
+        let MachineOutcome::Doctor(report) = parse_outcome(
+            &MachineAction::Doctor,
+            &json!({"checks": [
+                {"id": "tailscale.running", "status": "pass", "title": "Tailscale is running", "next_step": "ignored"},
+                {"id": "peer.reachable", "status": "fail", "title": "Cannot be reached", "next_step": "Open Koko there.", "machine_id": "vps"},
+                {"id": "peer.version", "status": "warn", "title": "Build server runs an older version", "machine_id": "vps"},
+                {"id": "odd", "status": "mystery", "title": "Odd check"},
+            ], "generated_at": "2026-12-26T00:00:00Z"}),
+        )
+        .unwrap() else {
+            unreachable!("doctor outcome");
+        };
+        let names = [("vps", "Build server")];
+        let rows = doctor_rows(&report, &names);
+        // Failures first (unknown status counts), then warn,
+        // then pass; daemon order inside each band.
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "peer.reachable:vps:1",
+                "odd::3",
+                "peer.version:vps:2",
+                "tailscale.running::0",
+            ]
+        );
+        assert_eq!(rows[0].title, "Build server: Cannot be reached");
+        assert_eq!(rows[0].next, "Open Koko there.");
+        assert_eq!(rows[0].tone, DoctorTone::Bad);
+        // Already named: no doubled prefix; pass paints no next.
+        assert_eq!(rows[2].title, "Build server runs an older version");
+        assert_eq!(rows[3].next, "");
+        assert_eq!(doctor_summary(&report), "3 of 4 checks need a look");
+        let all_pass = DoctorReport {
+            checks: vec![DoctorCheck {
+                id: "a".into(),
+                status: "pass".into(),
+                title: "Fine".into(),
+                next_step: String::new(),
+                machine_id: None,
+            }],
+        };
+        assert_eq!(doctor_summary(&all_pass), "All 1 check passed");
+    }
+
+    #[test]
+    fn outbox_wire_parse_and_rows_match_v1() {
+        assert_eq!(MachineAction::OutboxList.method(), "outbox.list");
+        assert_eq!(MachineAction::OutboxList.params(), json!({}));
+        assert!(!MachineAction::OutboxList.is_mutation());
+        assert_eq!(
+            MachineAction::OutboxRetry { id: "o1".into() }.method(),
+            "outbox.retry"
+        );
+        assert_eq!(
+            MachineAction::OutboxCancel { id: "o1".into() }.params(),
+            json!({"id": "o1"})
+        );
+        assert!(parse_outbox(&json!({})).is_err());
+        let MachineOutcome::Outbox(items) = parse_outcome(
+            &MachineAction::OutboxList,
+            &json!({"items": [
+                {"id": "o1", "target": "vps", "kind": "thread_send", "state": "queued", "attempts": 2},
+                {"id": "o2", "target": "vps", "kind": "item_edit", "state": "failed", "attempts": 1,
+                 "last_error": "peer refused",
+                 "payload": {"params": {"title": "Ship it", "clear_category": true, "body": "Body text"}}},
+                {"id": "o3", "target": "gone", "kind": "delegate", "state": "expired"},
+                {"id": "o4", "target": "vps", "kind": "fork", "state": "delivered"},
+                {"id": "o5", "target": "vps", "kind": "files_push", "state": "delivered", "last_error": "attach again"},
+                {"id": "o6", "target": "vps", "kind": "move", "state": "cancelled"},
+                {"id": " o1 ", "target": "vps", "kind": "move", "state": "queued"},
+                {"id": "o1", "target": "vps", "kind": "move", "state": "queued"},
+            ]}),
+        )
+        .unwrap() else {
+            unreachable!("outbox outcome");
+        };
+        assert_eq!(items.len(), 6, "padded/dupe ids dropped");
+        let rows = outbox_rows(&items, &[("vps", "Build server")]);
+        assert_eq!(rows.len(), 4, "delivered/cancelled are history");
+        assert_eq!(rows[0].title, "Message");
+        assert_eq!(rows[0].detail, "Waiting for Build server · tried 2 times");
+        assert!(!rows[0].can_retry && rows[0].can_cancel);
+        assert_eq!(rows[1].title, "Note or task edit");
+        assert_eq!(rows[1].detail, "Did not reach Build server: peer refused");
+        assert!(rows[1].can_retry && rows[1].can_cancel);
+        assert_eq!(
+            rows[1].edit_text.as_deref(),
+            Some("Title: Ship it\n\nRemove category\n\nBody text")
+        );
+        assert_eq!(rows[2].detail, "Not delivered to another machine in time");
+        assert_eq!(rows[3].detail, "Delivered to Build server · attach again");
+        assert!(!rows[3].can_retry && !rows[3].can_cancel);
+        // Retry/cancel answer the item itself.
+        let settled = parse_outcome(
+            &MachineAction::OutboxRetry { id: "o2".into() },
+            &json!({"id": "o2", "target": "vps", "kind": "item_edit", "state": "queued"}),
+        )
+        .unwrap();
+        assert!(matches!(settled, MachineOutcome::OutboxSettled(_)));
     }
 }

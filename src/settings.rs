@@ -5755,9 +5755,12 @@ fn nav(s: &State, t: Tokens) -> El {
                     }
                     s.settings.query = TextEdit::default();
                     if i == MACHINES_TAB {
-                        // v1 machines-tab fetch on entry.
+                        // v1 machines-tab fetch on entry
+                        // (status + outbox list).
                         s.rest
                             .queue_machine(crate::machines_rpc::MachineAction::Refresh);
+                        s.rest
+                            .queue_machine(crate::machines_rpc::MachineAction::OutboxList);
                     }
                     if i == STORAGE_TAB {
                         // v1 Storage mounts CommandHistory:
@@ -9825,20 +9828,173 @@ fn storage_pane(s: &State, t: Tokens) -> Vec<El> {
     ]
 }
 
+/// Outbox section (v1 Machines `Outbox`): work waiting for
+/// a machine that is away, or stuck — Copy edit / Retry /
+/// Cancel per row, "{n} waiting" accessory. `None` while
+/// nothing waits (v1 paints no section).
+fn machines_outbox_section(s: &State, t: Tokens) -> Option<El> {
+    let names: Vec<(&str, &str)> = s
+        .rest
+        .machines
+        .iter()
+        .map(|m| (m.id.as_str(), m.name.as_str()))
+        .collect();
+    let rows = crate::machines_rpc::outbox_rows(&s.rest.outbox_items, &names);
+    if rows.is_empty() {
+        return None;
+    }
+    let waiting = rows.len();
+    let painted = rows
+        .into_iter()
+        .map(|item| {
+            let busy = s.rest.outbox_busy.as_deref() == Some(item.id.as_str());
+            let mut controls = row().items_center().gap(8.0);
+            if let Some(edit) = item.edit_text.clone() {
+                controls = controls.child(button(
+                    &format!("outbox-copy-{}", item.id),
+                    "Copy edit",
+                    t,
+                    move |s: &mut State| {
+                        s.rest.notice = Some(match crate::copy_file::write_clipboard_text(&edit) {
+                            Ok(()) => "Edit copied".to_owned(),
+                            Err(_) => "Could not copy your edit.".to_owned(),
+                        });
+                    },
+                ));
+            }
+            if item.can_retry {
+                let id = item.id.clone();
+                controls = controls.child(if busy {
+                    disabled_button(&format!("outbox-retry-{id}"), "Retry", t)
+                } else {
+                    button(
+                        &format!("outbox-retry-{id}"),
+                        "Retry",
+                        t,
+                        move |s: &mut State| {
+                            s.rest
+                                .queue_machine(crate::machines_rpc::MachineAction::OutboxRetry {
+                                    id: id.clone(),
+                                });
+                        },
+                    )
+                });
+            }
+            if item.can_cancel {
+                let id = item.id.clone();
+                controls = controls.child(if busy {
+                    disabled_button(&format!("outbox-cancel-{id}"), "Cancel", t)
+                } else {
+                    button(
+                        &format!("outbox-cancel-{id}"),
+                        "Cancel",
+                        t,
+                        move |s: &mut State| {
+                            s.rest.queue_machine(
+                                crate::machines_rpc::MachineAction::OutboxCancel { id: id.clone() },
+                            );
+                        },
+                    )
+                });
+            }
+            setting_row(&item.title, &item.detail, controls, t)
+        })
+        .collect();
+    Some(section_trailing(
+        "Outbox",
+        Some(label(
+            &format!("{waiting} waiting"),
+            13.0,
+            400.0,
+            t.dim(0.62),
+        )),
+        painted,
+        t,
+    ))
+}
+
+/// Doctor results block (v1 `DoctorResults`): summary line,
+/// then failures first, each with what to do next. Stays
+/// until the next check.
+fn machines_doctor_results(s: &State, t: Tokens) -> Option<El> {
+    let report = s.rest.doctor_report.as_ref()?;
+    let names: Vec<(&str, &str)> = s
+        .rest
+        .machines
+        .iter()
+        .map(|m| (m.id.as_str(), m.name.as_str()))
+        .collect();
+    let mut block = col()
+        .key("machines-doctor-results".to_owned())
+        .gap(8.0)
+        .pl(18.0)
+        .pr(18.0)
+        .pt(12.0)
+        .pb(14.0)
+        .child(
+            label(
+                &crate::machines_rpc::doctor_summary(report),
+                13.0,
+                500.0,
+                t.dim(0.62),
+            )
+            .font(font(13.0, 500.0).lh(20.0)),
+        );
+    for check in crate::machines_rpc::doctor_rows(report, &names) {
+        let dot = match check.tone {
+            crate::machines_rpc::DoctorTone::Good => t.green,
+            crate::machines_rpc::DoctorTone::Warn => hue(0x00D9_7706),
+            crate::machines_rpc::DoctorTone::Bad => t.red,
+        };
+        let mut text = col().grow(1.0).shrink().gap(1.0).child(
+            label(&check.title, 13.0, 400.0, t.text)
+                .font(font(13.0, 400.0).lh(20.0))
+                .wrap(),
+        );
+        if !check.next.is_empty() {
+            text = text.child(
+                label(&check.next, 13.0, 400.0, t.dim(0.62))
+                    .font(font(13.0, 400.0).lh(20.0))
+                    .wrap(),
+            );
+        }
+        block = block.child(
+            row()
+                .key(format!("doctor-{}", check.id))
+                .items_start()
+                .gap(8.0)
+                .child(
+                    el().h(20.0)
+                        .items_center()
+                        .child(el().size(8.0, 8.0).radius(4.0).fill(dot)),
+                )
+                .child(text),
+        );
+    }
+    Some(block)
+}
+
 /// Settings > Machines: the network card + member list
 /// (`crate::rest::machines_pane`), then the v1 depth rows
 /// with a daemon call behind them, live-only so the seeded
 /// missing-Tailscale card (the parity ref) is unchanged:
-/// Updates follow row (`network.follow_updates.set`),
-/// Your-network keep-reachable (`network.keep_reachable.set`)
-/// and keep-network-data (whole-document `settings.update`).
-/// Doctor/outbox/update-all/SSH-add stay owed: their
-/// answers are not a status (docs/machines-rpc.md).
+/// Outbox (`outbox.list`/`retry`/`cancel`), Updates follow
+/// row (`network.follow_updates.set`), Your-network
+/// keep-reachable (`network.keep_reachable.set`),
+/// keep-network-data (whole-document `settings.update`)
+/// and Check the network (`network.doctor`).
+/// Update-all/SSH-add/clipboard-auto stay owed
+/// (docs/machines-rpc.md).
 fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
     let mut sections = crate::rest::machines_pane(s, t);
     let st = &s.settings;
     if !s.rest.machines_live {
         return sections;
+    }
+    // Outbox (v1 order: before Updates), only while work
+    // waits; the list is read on pane entry.
+    if let Some(outbox) = machines_outbox_section(s, t) {
+        sections.push(outbox);
     }
     // Updates (v1 settings/Updates.tsx follow row): the
     // switch is disabled until a status answer reports
@@ -9888,9 +10044,6 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
         )],
         t,
     ));
-    if st.keep_reachable.is_none() && st.keep_network_data.is_none() {
-        return sections;
-    }
     let mut rows = Vec::new();
     if let Some(on) = st.keep_reachable {
         rows.push(setting_row(
@@ -9938,6 +10091,26 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
             ),
             t,
         ));
+    }
+    // Check the network (v1 Your-network doctor row): Run
+    // check queues `network.doctor`, busy while it flies;
+    // results stay below the row until the next check. A
+    // refused check settles as the pane problem (v1 toast).
+    rows.push(setting_row(
+        "Check the network",
+        "Looks at Tailscale, the pairing and each machine, and says what to fix.",
+        if s.rest.doctor_busy {
+            disabled_button("machines-doctor", "Run check", t)
+        } else {
+            button("machines-doctor", "Run check", t, |s: &mut State| {
+                s.rest
+                    .queue_machine(crate::machines_rpc::MachineAction::Doctor);
+            })
+        },
+        t,
+    ));
+    if let Some(results) = machines_doctor_results(s, t) {
+        rows.push(results);
     }
     // Filter trigger label as the section accessory when
     // several machines exist (v1 MachineFilter label; the
