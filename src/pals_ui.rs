@@ -3935,7 +3935,6 @@ mod tests {
                 desk_row("idle", Some("pal-thread"), "delegated", "idle"),
                 desk_row("both", Some("pal-thread"), "both", "running"),
             ]),
-            100.0,
         );
         let ids: Vec<String> = ui
             .desk_active("pal-thread")
