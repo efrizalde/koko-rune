@@ -3801,6 +3801,11 @@ fn button(
             accent(t)
         } else if ghost {
             Color::TRANSPARENT
+        } else if disabled && t.dark {
+            // Disabled pill fill #1d1d1d in the 6b5042c
+            // previews-dark ref; wash 0.05 painted
+            // #212121.
+            t.wash(0.036)
         } else {
             t.wash(0.05)
         })
@@ -3814,7 +3819,9 @@ fn button(
             if primary {
                 Color::WHITE
             } else if disabled {
-                t.dim(0.35)
+                // Dark disabled core ~97 in previews-dark
+                // ref; dim 0.35 painted ~106.
+                t.dim(if t.dark { 0.31 } else { 0.35 })
             } else if ghost {
                 t.dim(0.68)
             } else {
@@ -6863,8 +6870,10 @@ fn tree_row(
                 if selected {
                     // Selected ink core ~198 dark / ~76
                     // light in the 6b5042c files refs;
-                    // full text painted ~226 / ~49.
-                    t.dim(0.87)
+                    // full text painted ~226 / ~49, dim
+                    // 0.87 still ~207 dark with fringe
+                    // over the ref (r38 measured).
+                    t.dim(if t.dark { 0.78 } else { 0.82 })
                 } else {
                     // Tree ink core ~186 dark / ~93
                     // light in the 04b022b refs: dim
