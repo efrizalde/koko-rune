@@ -14809,6 +14809,12 @@ fn seed_pal_detail(s: &mut State, mode: Mode, tab: pals_detail::Tab) {
 
 /// Seeded requests scene: three-card queue over the composer.
 fn seed_requests(s: &mut State, mode: Mode) {
+    // 6b5042c requests refs carry the empty Pals section
+    // above Projects; without it every sidebar row sits a
+    // section-height above the ref (r40 merged report:
+    // requests worst surface, sidebar region 84.98/74.05
+    // light/dark vs main pane 97.46/97.33).
+    seed_pals_empty(s);
     s.mode = mode;
     s.selected = SELECTED;
     s.conn = daemon::Conn::Connected;
@@ -17316,8 +17322,8 @@ mod tests {
 
     #[test]
     fn seeded_scenes_carry_empty_pals_section() {
-        // 6b5042c rich-bottom, draft/model-picker and
-        // palette refs show "Pals / No Pals yet" above
+        // 6b5042c rich-bottom, draft/model-picker, palette
+        // and requests refs show "Pals / No Pals yet" above
         // Projects; without it every sidebar row sits a
         // section-height above the ref.
         let env = Env {
@@ -17332,6 +17338,7 @@ mod tests {
             |s: &mut State| seed_picker(s, Mode::Light),
             |s: &mut State| seed_composer(s, Mode::Light),
             |s: &mut State| seed_rest(s, Mode::Light, 0),
+            |s: &mut State| seed_requests(s, Mode::Dark),
         ] {
             let mut state = State::default();
             seed(&mut state);
