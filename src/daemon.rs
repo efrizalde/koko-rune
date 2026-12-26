@@ -149,6 +149,16 @@ pub struct ThreadRow {
     pub archived: bool,
     /// Subagent/delegated child: hidden from top-level lists.
     pub child: bool,
+    /// Parent thread (wire `parent_thread_id`); the Pal
+    /// desk strip reads delegated children of the Pal's
+    /// canonical thread (v1 `PalDeskStrip`).
+    pub parent_thread_id: Option<String>,
+    /// Delegated background task (wire `delegation`
+    /// present): desk-visible even when also a subagent.
+    pub delegation: bool,
+    /// Native subagent child (wire `subagent` present):
+    /// desk-hidden unless delegated (v1 filter).
+    pub subagent: bool,
     /// Owning machine for the sidebar machine filter; `None`
     /// = the local machine (v1 `filterByMachine` owner rule).
     /// Client-side federation tag, not a wire field: v1
@@ -595,6 +605,15 @@ pub enum Event {
     PalGroupsChanged(crate::pals_rpc::PalGroupsChanged),
     /// `memory.changed`: re-read the named scope.
     PalMemoryChanged(crate::pals_rpc::MemoryChanged),
+    /// Pal desk children read settled
+    /// (`threads.list {parent_thread_id}`, v1
+    /// `useChildThreads`); a failure is silent in v1.
+    PalDesk {
+        /// Canonical thread the children belong to.
+        parent_thread_id: String,
+        /// Child rows, or the daemon's error line.
+        result: Result<Vec<ThreadRow>, String>,
+    },
     /// A lane-C feature call settled (`crate::features`:
     /// aside/goal/usage/migrate); `call` echoes the request.
     Feature {
@@ -699,6 +718,12 @@ pub enum Command {
     Sessions(Box<crate::sessions::Call>),
     /// Run one Pals/memory call (`crate::pals_rpc::PalAction`).
     Pals(Box<crate::pals_rpc::PalAction>),
+    /// Read a Pal canonical thread's children for the
+    /// desk strip (`threads.list {parent_thread_id}`).
+    PalDesk {
+        /// Canonical thread whose children to read.
+        parent_thread_id: String,
+    },
 }
 
 /// UI-side handle: drain `events` in `poll`, send `commands`.
@@ -1550,6 +1575,12 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                     archived: str_field(row, "status").trim() == "archived",
                     child: row.get("subagent").is_some_and(|v| !v.is_null())
                         || row.get("delegation").is_some_and(|v| !v.is_null()),
+                    parent_thread_id: {
+                        let parent = str_field(row, "parent_thread_id").trim();
+                        (!parent.is_empty()).then(|| parent.to_owned())
+                    },
+                    delegation: row.get("delegation").is_some_and(|v| !v.is_null()),
+                    subagent: row.get("subagent").is_some_and(|v| !v.is_null()),
                     // No wire machine_id in v1 Thread; the
                     // federation hub tags it client-side.
                     machine_id: None,
@@ -3062,6 +3093,17 @@ impl Client<'_> {
             Command::Pals(action) => {
                 let result = self.call_rpc(action.method(), action.params())?;
                 self.post(Event::Pals { action, result })
+            }
+            Command::PalDesk { parent_thread_id } => {
+                let answered = self.call_rpc(
+                    "threads.list",
+                    json!({ "parent_thread_id": parent_thread_id }),
+                )?;
+                let result = answered.map(|value| parse_lists(&json!({}), &value).threads);
+                self.post(Event::PalDesk {
+                    parent_thread_id,
+                    result,
+                })
             }
             Command::Sessions(call) => {
                 let (method, params) = call.rpc();
@@ -4728,7 +4770,8 @@ mod tests {
                      "updated_at": "2026-11-02T09:00:00Z"},
                     {"id": "t2", "project_id": "p1", "title": "Broke", "status": "failed"},
                     {"id": "t3", "project_id": FREE_CHAT_PROJECT_ID, "title": "Free"},
-                    {"id": "t4", "project_id": "p1", "title": "Kid", "subagent": {"x": 1}},
+                    {"id": "t4", "project_id": "p1", "title": "Kid", "subagent": {"x": 1},
+                     "parent_thread_id": "pal-thread", "delegation": {"x": 1}},
                     {"id": "t5", "project_id": "p1", "title": "Old", "status": "archived"},
                 ],
                 "archived": [{"project_id": "p1", "count": 2}, {"project_id": "p2", "count": 0}],
@@ -4745,6 +4788,12 @@ mod tests {
         assert_eq!(lists.threads[1].worktree_branch, None);
         assert!(lists.threads[1].failed);
         assert!(lists.threads[3].child);
+        assert_eq!(
+            lists.threads[3].parent_thread_id.as_deref(),
+            Some("pal-thread")
+        );
+        assert!(lists.threads[3].delegation && lists.threads[3].subagent);
+        assert_eq!(lists.threads[0].parent_thread_id, None);
         assert!(lists.threads[4].archived);
         assert_eq!(lists.archived_projects, ["p1"]);
         // No wire machine_id/checkout machines in v1 rows:

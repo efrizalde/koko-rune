@@ -1324,6 +1324,17 @@ fn current_pal(s: &State) -> Option<&pals_ui::Pal> {
     s.pals_ui.pal_for_thread(&current_thread_id(s))
 }
 
+/// Pal desk strip for the open Pal chat, hidden
+/// behind a blocking request (v1 ThreadPage
+/// `pal && !blocking`).
+pub(crate) fn pal_desk(s: &State, t: Tokens) -> Option<El> {
+    if s.settings.requests_open && !s.settings.requests.is_empty() {
+        return None;
+    }
+    let pal = current_pal(s)?;
+    pals_ui::desk_strip(&s.pals_ui, pal, t)
+}
+
 /// Live mark for the open Pal: list-feed running/
 /// waiting plus this transcript's streaming turn and
 /// pending requests (v1 `usePalMark`).
@@ -1874,6 +1885,36 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect) {
                 for call in s.settings.memory.open_pal(&pal_id) {
                     s.settings.queue_call(settings::Call::Memory(call));
                 }
+            }
+        }
+        pals_ui::Effect::OpenDeskThread { thread_id } => {
+            // v1 `openThread` on a desk row: the child
+            // opens as an ordinary conversation; it is
+            // in no sidebar list, so a refresh must not
+            // yank it away (`request_open` desk guard).
+            if !s.new_chat {
+                let leaving = current_thread_id(s);
+                if let Some(pal) = s
+                    .pals_ui
+                    .pals
+                    .iter_mut()
+                    .find(|pal| pal.owns_thread(&leaving))
+                {
+                    pal.draft = std::mem::take(&mut s.draft.text);
+                }
+            }
+            s.draft = TextEdit::default();
+            s.record_nav();
+            s.rest.page = rest::Page::Home;
+            s.settings.open = false;
+            s.settings.schedules_open = false;
+            s.new_chat = false;
+            s.pals_ui.selected_pal = None;
+            s.pals_ui.actions_open = false;
+            if thread_id != s.open_thread {
+                s.open_thread = thread_id.clone();
+                s.pending_open = Some(thread_id);
+                s.transcript.clear();
             }
         }
         pals_ui::Effect::OpenThread { pal_id, thread_id } => {
@@ -4145,6 +4186,13 @@ impl State {
             daemon::Event::PalGroupsChanged(changed) => {
                 self.pals_ui.groups_changed(&changed);
             }
+            daemon::Event::PalDesk {
+                parent_thread_id,
+                result,
+            } => {
+                self.pals_ui
+                    .apply_desk(&parent_thread_id, result, daemon::now_unix());
+            }
             daemon::Event::PalMemoryChanged(changed) => {
                 for call in self.settings.memory.changed(changed.scope.as_ref()) {
                     self.settings.queue_call(settings::Call::Memory(call));
@@ -4277,6 +4325,7 @@ impl State {
             .map(|t| t.id.clone())
             .collect();
         self.pals_ui.refresh_marks();
+        self.pals_ui.fold_desk_live(&lists.threads);
         let visible = |t: &daemon::ThreadRow| !t.child && !t.archived && !pal_ids.contains(&t.id);
         // Card fold state is a client signal (v1 nav store):
         // a refresh must not reopen every collapsed card.
@@ -4377,6 +4426,18 @@ impl State {
         if !self.new_chat && self.pals_ui.pal_for_thread(&self.open_thread).is_some() {
             return;
         }
+        // An open desk child is in no list either.
+        if !self.new_chat
+            && !self.open_thread.is_empty()
+            && self
+                .pals_ui
+                .desk_live
+                .iter()
+                .chain(self.pals_ui.desk_fetched.iter())
+                .any(|task| task.id == self.open_thread)
+        {
+            return;
+        }
         let id = self
             .projects
             .iter()
@@ -4396,6 +4457,16 @@ impl State {
 fn selected_title(s: &State) -> &str {
     if let Some(pal) = current_pal(s) {
         return pal.display_name();
+    }
+    if let Some(task) = s
+        .pals_ui
+        .desk_live
+        .iter()
+        .chain(s.pals_ui.desk_fetched.iter())
+        .find(|task| task.id == s.open_thread && !s.new_chat)
+        && !task.title.is_empty()
+    {
+        return &task.title;
     }
     s.projects
         .iter()
@@ -8098,8 +8169,11 @@ fn content(s: &State, t: Tokens) -> El {
                 pal_smart_status(s, pal),
                 t,
             ))
-            .child(settings::requests_view(s, t))
-            .child(composer(s, t));
+            .child(settings::requests_view(s, t));
+        if let Some(desk) = pal_desk(s, t) {
+            body = body.child(desk);
+        }
+        body = body.child(composer(s, t));
     } else {
         body = body
             .child(
@@ -12931,6 +13005,39 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             pals_effect(s, effect);
             changed = true;
         }
+        // Pal desk: read the open Pal's children when
+        // the cached copy is stale (v1 useChildThreads),
+        // and keep polling for the 1.4s pill pulse
+        // while a task is active.
+        if live && let Some(parent) = current_pal(s).and_then(|pal| pal.canonical_thread_id.clone())
+        {
+            if s.pals_ui.desk_want(&parent, now) {
+                let sent = s.client.as_ref().is_some_and(|client| {
+                    client
+                        .commands
+                        .send(daemon::Command::PalDesk {
+                            parent_thread_id: parent.clone(),
+                        })
+                        .is_ok()
+                });
+                if !sent {
+                    s.pals_ui.desk_in_flight = false;
+                    s.client = None;
+                    s.conn = daemon::Conn::Unavailable {
+                        reason: "daemon client stopped".to_owned(),
+                    };
+                    changed = true;
+                }
+            }
+            if !s.pals_ui.desk_active(&parent).is_empty() {
+                if now - s.pals_ui.desk_pulse_at >= 1.4 {
+                    s.pals_ui.desk_pulse_at = now;
+                    s.pals_ui.desk_pulse_on = !s.pals_ui.desk_pulse_on;
+                    changed = true;
+                }
+                tx.request_poll();
+            }
+        }
         if !s.pals_ui.outbox.is_empty() {
             let outbox = std::mem::take(&mut s.pals_ui.outbox);
             for action in outbox {
@@ -14100,6 +14207,20 @@ fn main() {
                 s.mode = Mode::Dark;
                 s.conn = daemon::Conn::Connected;
                 s.pals_ui = pals_ui::PalsUi::seeded_chat();
+                s.open_thread = "seed-thread".into();
+                seed_transcript(s, Mode::Dark, transcript::Slice::Live);
+            }),
+            ("pal-desk", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_desk();
+                s.open_thread = "seed-thread".into();
+                seed_transcript(s, Mode::Light, transcript::Slice::Live);
+            }),
+            ("pal-desk-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_desk();
                 s.open_thread = "seed-thread".into();
                 seed_transcript(s, Mode::Dark, transcript::Slice::Live);
             }),
@@ -15411,6 +15532,9 @@ mod tests {
                     snoozed: false,
                     archived: false,
                     child: false,
+                    parent_thread_id: None,
+                    delegation: false,
+                    subagent: false,
                     machine_id: Some("m-studio".to_owned()),
                     worktree_branch: Some("koko/t1".to_owned()),
                     updated_at: "2026-11-02T09:00:00Z".to_owned(),
@@ -15428,6 +15552,9 @@ mod tests {
                     snoozed: false,
                     archived: false,
                     child: false,
+                    parent_thread_id: None,
+                    delegation: false,
+                    subagent: false,
                     machine_id: None,
                     worktree_branch: None,
                     updated_at: String::new(),
@@ -15445,6 +15572,9 @@ mod tests {
                     snoozed: false,
                     archived: false,
                     child: true,
+                    parent_thread_id: None,
+                    delegation: false,
+                    subagent: false,
                     machine_id: None,
                     worktree_branch: None,
                     updated_at: String::new(),
@@ -15544,6 +15674,9 @@ mod tests {
             snoozed: false,
             archived: false,
             child: false,
+            parent_thread_id: None,
+            delegation: false,
+            subagent: false,
             machine_id: None,
             worktree_branch: None,
             updated_at: String::new(),
