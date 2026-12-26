@@ -943,7 +943,6 @@ fn move_dialog(
     error: &Option<String>,
     t: Tokens,
 ) -> El {
-    let busy = busy == On::Yes;
     let name = pal.display_name();
     let mut inner = col().gap(8.0).px(16.0).pt(8.0).pb(12.0);
     if targets.is_empty() {
