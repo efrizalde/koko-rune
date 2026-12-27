@@ -9402,140 +9402,148 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 t.wash(if t.dark { 0.052 } else { 0.076 }),
             );
     }
-    composer_col.child(pill).child(
-        strip
-            .child(footer_add)
-            .child(
-                // Interaction picker (#111): v1's bare
-                // icon-only chip (message / list-todo /
-                // bug), accent ink off Default. The
-                // resting glyph is the strip's chat icon
-                // in the refs, now pressable.
-                el().key("interaction-picker")
+    // Zero-size placeholders still eat strip gap, which
+    // shifted the attached tab/icons 14px vs the refs;
+    // only add footer controls when they paint (legacy).
+    let mut strip = strip;
+    if in_footer {
+        strip = strip.child(footer_add);
+    }
+    strip = strip
+        .child(
+            // Interaction picker (#111): v1's bare
+            // icon-only chip (message / list-todo /
+            // bug), accent ink off Default. The
+            // resting glyph is the strip's chat icon
+            // in the refs, now pressable.
+            el().key("interaction-picker")
+                .role("button")
+                .label(format!(
+                    "Interaction mode: {}",
+                    INTERACTION_MODES[s.interaction].0
+                ))
+                .size(26.0, 26.0)
+                .radius(7.0)
+                .center()
+                .hover(t.wash(0.05))
+                .press_fill(t.wash(0.08))
+                .on_press(|s: &mut State| {
+                    s.interaction_open = !s.interaction_open;
+                    s.perm_open = false;
+                    s.picker_open = false;
+                })
+                .child(
+                    icon(interaction_glyph(s.interaction), 15.0).color(if s.interaction == 0 {
+                        t.dim(0.62)
+                    } else {
+                        t.pack(0x006C_B4EE)
+                    }),
+                ),
+        )
+        .child({
+            // Goal chip (v1): flag + goal text only
+            // while a goal is set on this thread; the
+            // resting strip is chat + keyboard (refs).
+            // Migrate lives in the palette commands.
+            let goal_text = if s.new_chat || s.features.goal_thread != current_thread_id(s) {
+                None
+            } else {
+                s.features.goal.as_ref().map(|g| {
+                    if g.paused {
+                        format!("Goal paused: {}", g.text)
+                    } else {
+                        format!("Goal: {}", g.text)
+                    }
+                })
+            };
+            match goal_text {
+                Some(text) => row()
+                    .key("goal-chip")
                     .role("button")
-                    .label(format!(
-                        "Interaction mode: {}",
-                        INTERACTION_MODES[s.interaction].0
-                    ))
-                    .size(26.0, 26.0)
+                    .label(text.clone())
+                    .h(26.0)
+                    .items_center()
+                    .gap(5.0)
+                    .px(6.0)
                     .radius(7.0)
-                    .center()
                     .hover(t.wash(0.05))
-                    .press_fill(t.wash(0.08))
                     .on_press(|s: &mut State| {
-                        s.interaction_open = !s.interaction_open;
-                        s.perm_open = false;
-                        s.picker_open = false;
-                    })
-                    .child(icon(interaction_glyph(s.interaction), 15.0).color(
-                        if s.interaction == 0 {
-                            t.dim(0.62)
-                        } else {
-                            t.pack(0x006C_B4EE)
-                        },
-                    )),
-            )
-            .child({
-                // Goal chip (v1): flag + goal text only
-                // while a goal is set on this thread; the
-                // resting strip is chat + keyboard (refs).
-                // Migrate lives in the palette commands.
-                let goal_text = if s.new_chat || s.features.goal_thread != current_thread_id(s) {
-                    None
-                } else {
-                    s.features.goal.as_ref().map(|g| {
-                        if g.paused {
-                            format!("Goal paused: {}", g.text)
-                        } else {
-                            format!("Goal: {}", g.text)
+                        let tid = current_thread_id(s);
+                        if !tid.is_empty() {
+                            open_goal_editor(s, &tid, None);
                         }
                     })
-                };
-                match goal_text {
-                    Some(text) => row()
-                        .key("goal-chip")
-                        .role("button")
-                        .label(text.clone())
-                        .h(26.0)
-                        .items_center()
-                        .gap(5.0)
-                        .px(6.0)
-                        .radius(7.0)
-                        .hover(t.wash(0.05))
-                        .on_press(|s: &mut State| {
-                            let tid = current_thread_id(s);
-                            if !tid.is_empty() {
-                                open_goal_editor(s, &tid, None);
-                            }
-                        })
-                        .child(icon(&crate::rest::FLAG, 15.0).color(t.pack(0x00FC_A3C1)))
-                        .child(if narrow {
-                            el().size(0.0, 0.0)
-                        } else {
-                            label(&text, 12.5, 400.0, t.dim(0.75))
-                                .shrink()
-                                .truncate()
-                                .w(220.0)
-                        }),
-                    // Negative margin cancels the strip gap
-                    // so the resting chat/keyboard pitch
-                    // matches the ref (34px centres).
-                    None => el().size(0.0, 0.0).ml(-14.0),
-                }
-            })
-            .child(if s.draft.text.trim().is_empty() || narrow {
-                el().size(0.0, 0.0).ml(-14.0)
-            } else {
-                // Shareable prompt link for the current draft
-                // (v1 promptLinkHref): copy, never send.
-                row()
-                    .key("copy-prompt-link")
-                    .role("button")
-                    .label("Copy prompt link")
-                    .h(26.0)
-                    .items_center()
-                    .px(6.0)
-                    .radius(7.0)
-                    .hover(t.wash(0.05))
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        let href = features::prompt_link_href(&s.draft.text, None);
-                        tx.copy_then(href, |s: &mut State, result, _| {
-                            s.rest.notice = Some(match result {
-                                Ok(()) => "Copied prompt link".to_owned(),
-                                Err(err) => format!("Copy failed: {err}"),
-                            });
+                    .child(icon(&crate::rest::FLAG, 15.0).color(t.pack(0x00FC_A3C1)))
+                    .child(if narrow {
+                        el().size(0.0, 0.0)
+                    } else {
+                        label(&text, 12.5, 400.0, t.dim(0.75))
+                            .shrink()
+                            .truncate()
+                            .w(220.0)
+                    }),
+                // Negative margin cancels the strip gap
+                // so the resting chat/keyboard pitch
+                // matches the ref (34px centres).
+                None => el().size(0.0, 0.0).ml(-14.0),
+            }
+        })
+        .child(if s.draft.text.trim().is_empty() || narrow {
+            el().size(0.0, 0.0).ml(-14.0)
+        } else {
+            // Shareable prompt link for the current draft
+            // (v1 promptLinkHref): copy, never send.
+            row()
+                .key("copy-prompt-link")
+                .role("button")
+                .label("Copy prompt link")
+                .h(26.0)
+                .items_center()
+                .px(6.0)
+                .radius(7.0)
+                .hover(t.wash(0.05))
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    let href = features::prompt_link_href(&s.draft.text, None);
+                    tx.copy_then(href, |s: &mut State, result, _| {
+                        s.rest.notice = Some(match result {
+                            Ok(()) => "Copied prompt link".to_owned(),
+                            Err(err) => format!("Copy failed: {err}"),
                         });
-                    })
-                    .child(label("Copy prompt link", 12.5, 400.0, t.dim(0.75)))
-            })
-            .child(if s.stashes.is_empty() || narrow {
-                el().size(0.0, 0.0).ml(-14.0)
-            } else {
-                // Stash count (v1 ComposerAdd stashCount):
-                // press toggles the stashed-prompts tray.
-                row()
-                    .key("stash-toggle")
-                    .role("button")
-                    .label(format!("Stashed prompts ({})", s.stashes.len()))
-                    .h(26.0)
-                    .items_center()
-                    .px(6.0)
-                    .radius(7.0)
-                    .hover(t.wash(0.05))
-                    .on_press(|s: &mut State| s.stash_open = !s.stash_open)
-                    .child(label(
-                        &format!("Stashed ({})", s.stashes.len()),
-                        12.5,
-                        400.0,
-                        t.dim(0.75),
-                    ))
-            })
-            .child(icon(&KEYBOARD, 16.0).color(t.dim(0.55)))
-            .child(footer_permission)
-            .child(el().grow(1.0))
-            .child(tab)
-            .child(footer_send),
-    )
+                    });
+                })
+                .child(label("Copy prompt link", 12.5, 400.0, t.dim(0.75)))
+        })
+        .child(if s.stashes.is_empty() || narrow {
+            el().size(0.0, 0.0).ml(-14.0)
+        } else {
+            // Stash count (v1 ComposerAdd stashCount):
+            // press toggles the stashed-prompts tray.
+            row()
+                .key("stash-toggle")
+                .role("button")
+                .label(format!("Stashed prompts ({})", s.stashes.len()))
+                .h(26.0)
+                .items_center()
+                .px(6.0)
+                .radius(7.0)
+                .hover(t.wash(0.05))
+                .on_press(|s: &mut State| s.stash_open = !s.stash_open)
+                .child(label(
+                    &format!("Stashed ({})", s.stashes.len()),
+                    12.5,
+                    400.0,
+                    t.dim(0.75),
+                ))
+        })
+        .child(icon(&KEYBOARD, 16.0).color(t.dim(0.55)));
+    if legacy {
+        strip = strip.child(footer_permission);
+    }
+    strip = strip.child(el().grow(1.0)).child(tab);
+    if in_footer {
+        strip = strip.child(footer_send);
+    }
+    composer_col.child(pill).child(strip)
 }
 
 fn kbd(text: &str, t: Tokens) -> El {
