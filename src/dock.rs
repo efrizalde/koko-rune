@@ -8140,8 +8140,8 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
                         .key(format!(
                             "dock-diff-line-{}-{}-{}",
                             file.path,
-                            old_no.map_or(0, |no| no),
-                            new_no.map_or(0, |no| no)
+                            old_no.unwrap_or(0),
+                            new_no.unwrap_or(0)
                         ))
                         .role("button")
                         .label(format!("Comment on line {line_no} in {}", file.path))
