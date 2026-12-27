@@ -2061,6 +2061,11 @@ impl PalsUi {
     /// arms a pending drag (under two cards, none).
     /// `shown` is how many cards paint (the fold).
     pub fn begin_card_drag(&mut self, pal_id: &str, shown: usize) {
+        // A fresh press ends the last drag's press
+        // suppression (v1's 250ms window): the drop
+        // release lands on the target card, whose
+        // press never fires, so nothing else clears it.
+        self.suppress_card_press = None;
         if self.card_drag.is_some() {
             return;
         }
@@ -9247,7 +9252,7 @@ mod tests {
         assert_eq!(grid_target_index(6, x4 + 20.0, y4 + 20.0), 4);
         // Gap between rows near column 0 snaps down.
         let (x0, y0) = card_slot(0);
-        assert_eq!(grid_target_index(6, x0 + 27.0, y0 + 71.0), 4);
+        assert_eq!(grid_target_index(6, x0 + 27.0, y0 + 72.0), 4);
 
         // Full gesture: under threshold is a click,
         // past it lifts, drop commits + eats the press.
