@@ -18071,6 +18071,18 @@ fn main() {
                 s.pals_ui.pals_collapsed = true;
                 s.pals_ui.groups_collapsed = true;
             }),
+            ("pals-drag", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.seed_card_drag();
+            }),
+            ("pals-drag-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.seed_card_drag();
+            }),
             ("pals-create", |s: &mut State| {
                 s.mode = Mode::Light;
                 s.conn = daemon::Conn::Connected;
@@ -21327,6 +21339,48 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("transcript-scroll").is_some());
         assert!(rt.find("transcript-column").is_some());
+    }
+
+    #[test]
+    fn pal_card_drag_reorders_and_click_still_opens() {
+        // v1 palReorder: drag Scout onto Milo's slot,
+        // drop commits the order and the release press
+        // does not open Scout; a plain click still does.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let state = State {
+            conn: daemon::Conn::Connected,
+            pals_ui: pals_ui::PalsUi::seeded(),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (sx, sy) = rt.find("pal-card-scout").expect("scout card");
+        let (mx, my) = rt.find("pal-card-milo").expect("milo card");
+        rt.pointer_down(sx, sy);
+        rt.pointer_move(mx, my);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("pal-drag-ghost").is_some(), "ghost lifts");
+        rt.pointer_up(mx, my);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.find("pal-drag-ghost").is_none(), "ghost drops");
+        assert_eq!(
+            rt.state.pals_ui.order[..4],
+            ["riri", "rhea", "milo", "scout"].map(str::to_owned)
+        );
+        assert_ne!(
+            rt.state.pals_ui.selected_pal.as_deref(),
+            Some("scout"),
+            "release press eaten"
+        );
+        // Plain click on the moved card opens it.
+        let (sx, sy) = rt.find("pal-card-scout").expect("scout card moved");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(3.0 / 60.0);
+        assert_eq!(rt.state.pals_ui.selected_pal.as_deref(), Some("scout"));
     }
 
     #[test]

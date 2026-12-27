@@ -24,9 +24,13 @@
 //! with no daemon behind it (seeded scenes) settle
 //! as a named refusal notice, never a faked
 //! surface. Settings/detail
-//! surfaces, drag reorder, working/unread marks from
+//! surfaces, working/unread marks from
 //! thread state, and the multi-computer filter land
-//! in their own lanes. Card menu (r39): right-click,
+//! in their own lanes. Card drag reorder (r49, v1
+//! `palReorder.tsx`): 6px threshold, lifted ghost,
+//! drop-target card, drop commits the saved order,
+//! Escape/cancel keeps it, the release press never
+//! opens the Pal. Card menu (r39): right-click,
 //! Shift+F10 / Menu key, or the hover corner overflow
 //! open v1 `PalMenu` (200 wide) — Open, Move up/down
 //! (local `pals-order.json`, v1 `palOrder.ts`), Pin,
@@ -787,6 +791,32 @@ pub struct DeleteForm {
     pub error: Option<String>,
 }
 
+/// Card drag reorder state (v1 `palReorder.tsx`
+/// `PendingDrag`/`PalDrag`): pending until the 6px
+/// threshold, then active with a target slot; the
+/// order itself only changes on drop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardDrag {
+    pub pal_id: String,
+    /// All card ids at press (v1 `allIds`), shown or
+    /// past the fold; slots only cover the shown ones.
+    ids: Vec<String>,
+    from: usize,
+    to: usize,
+    shown: usize,
+    /// Pointer travel since the press (ghost offset).
+    dx: f32,
+    dy: f32,
+    active: bool,
+}
+
+/// How a card drag ended (v1 `release(commit)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragEnd {
+    Commit,
+    Cancel,
+}
+
 #[derive(Debug, Default)]
 pub struct PalsUi {
     /// `None` until the daemon answers; only `Some(true)`
@@ -846,6 +876,11 @@ pub struct PalsUi {
     /// Order file read (live only; seeded scenes
     /// never read or write the real file).
     pub order_loaded: bool,
+    /// Card drag reorder in flight, if any.
+    pub card_drag: Option<CardDrag>,
+    /// Pal whose release press a finished drag eats
+    /// (v1 `consumePalDrag`, one press only).
+    suppress_card_press: Option<String>,
     /// Delete confirm dialog, if asking.
     pub deleting: Option<DeleteForm>,
     /// Pal whose canonical thread is open (selected card).
@@ -1993,7 +2028,20 @@ impl PalsUi {
     /// persist (live only).
     fn step_order(&mut self, pal_id: &str, delta: i32) {
         let ids: Vec<String> = self.ordered().iter().map(|pal| pal.id.clone()).collect();
-        let next = step_in_order(&ids, pal_id, delta);
+        let Some(from) = ids.iter().position(|id| id == pal_id) else {
+            return;
+        };
+        #[expect(clippy::cast_possible_truncation, reason = "grid index is tiny")]
+        let to = from as i32 + delta;
+        self.commit_move(&ids, pal_id, to);
+    }
+
+    /// v1 `commitMovePal`: move one Pal to a grid
+    /// index inside `ids`, keep hidden/offscreen saved
+    /// ids as a tail, persist (live only). A no-op
+    /// move writes nothing.
+    fn commit_move(&mut self, ids: &[String], pal_id: &str, to: i32) {
+        let next = move_in_order(ids, pal_id, to);
         if next == ids {
             return;
         }
@@ -2007,6 +2055,97 @@ impl PalsUi {
         if self.order_loaded {
             save_order(&order_path(), &self.order);
         }
+    }
+
+    /// v1 `beginPalDrag`: a primary press on a card
+    /// arms a pending drag (under two cards, none).
+    /// `shown` is how many cards paint (the fold).
+    pub fn begin_card_drag(&mut self, pal_id: &str, shown: usize) {
+        // A fresh press ends the last drag's press
+        // suppression (v1's 250ms window): the drop
+        // release lands on the target card, whose
+        // press never fires, so nothing else clears it.
+        self.suppress_card_press = None;
+        if self.card_drag.is_some() {
+            return;
+        }
+        let ids: Vec<String> = self.ordered().iter().map(|pal| pal.id.clone()).collect();
+        let Some(from) = ids.iter().position(|id| id == pal_id) else {
+            return;
+        };
+        if ids.len() < 2 || from >= shown {
+            return;
+        }
+        let shown = shown.min(ids.len());
+        self.card_drag = Some(CardDrag {
+            pal_id: pal_id.to_owned(),
+            ids,
+            from,
+            to: from,
+            shown,
+            dx: 0.0,
+            dy: 0.0,
+            active: false,
+        });
+    }
+
+    /// v1 `trackPalDrag`: past the 6px threshold the
+    /// drag lifts; the target slot follows the pointer
+    /// in section coordinates. Returns whether active.
+    pub fn track_card_drag(&mut self, dx: f32, dy: f32, px: f32, py: f32) -> bool {
+        let Some(drag) = &mut self.card_drag else {
+            return false;
+        };
+        drag.dx = dx;
+        drag.dy = dy;
+        if !drag.active && dx.hypot(dy) < 6.0 {
+            return false;
+        }
+        let lifted = !drag.active;
+        drag.active = true;
+        drag.to = grid_target_index(drag.shown, px, py);
+        if lifted {
+            self.card_menu = None;
+        }
+        true
+    }
+
+    /// v1 `release`: drop commits the move, cancel
+    /// (Escape/focus loss) keeps the order; either way
+    /// an active drag eats the release press. A press
+    /// that never lifted is just a click.
+    pub fn end_card_drag(&mut self, end: DragEnd) {
+        let Some(drag) = self.card_drag.take() else {
+            return;
+        };
+        if !drag.active {
+            return;
+        }
+        self.suppress_card_press = Some(drag.pal_id.clone());
+        if end == DragEnd::Commit && drag.to != drag.from {
+            #[expect(clippy::cast_possible_truncation, reason = "grid index is tiny")]
+            let to = drag.to as i32;
+            self.commit_move(&drag.ids, &drag.pal_id, to);
+        }
+    }
+
+    /// v1 `consumePalDrag`: true once for the Pal a
+    /// finished drag just dropped.
+    pub fn consume_card_press(&mut self, pal_id: &str) -> bool {
+        if self.suppress_card_press.as_deref() == Some(pal_id) {
+            self.suppress_card_press = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Seeded drag scene: Scout lifted toward Rhea's
+    /// slot, ghost mid-travel (snap eye-check only).
+    pub fn seed_card_drag(&mut self) {
+        self.begin_card_drag("scout", CARD_LIMIT);
+        let (x, y) = card_slot(2);
+        self.track_card_drag(38.0, 10.0, x + 20.0, y + 30.0);
     }
 
     /// Confirm the delete dialog (v1 `confirm`):
@@ -3847,20 +3986,20 @@ impl PalsUi {
     }
 }
 
-/// v1 `stepPalInOrder` + `movePalInOrder`: move one
-/// id a step inside the shown order, clamped.
-fn step_in_order(ids: &[String], pal_id: &str, delta: i32) -> Vec<String> {
+/// v1 `movePalInOrder`: move one id to `to` inside
+/// the order, clamped to the ends; unknown id, a
+/// lone card, or its own slot returns it unchanged.
+fn move_in_order(ids: &[String], pal_id: &str, to: i32) -> Vec<String> {
     let Some(from) = ids.iter().position(|id| id == pal_id) else {
         return ids.to_vec();
     };
     if ids.len() < 2 {
         return ids.to_vec();
     }
-    let to = if delta < 0 {
-        from.saturating_sub(1)
-    } else {
-        (from + 1).min(ids.len() - 1)
-    };
+    #[expect(clippy::cast_possible_truncation, reason = "grid index is tiny")]
+    let last = ids.len() as i32 - 1;
+    #[expect(clippy::cast_sign_loss, reason = "clamped to 0..=last")]
+    let to = to.clamp(0, last) as usize;
     if to == from {
         return ids.to_vec();
     }
@@ -3868,6 +4007,27 @@ fn step_in_order(ids: &[String], pal_id: &str, delta: i32) -> Vec<String> {
     let id = next.remove(from);
     next.insert(to, id);
     next
+}
+
+/// v1 `gridTargetIndex` over the shown card slots:
+/// the slot under the pointer, else the nearest slot
+/// centre. Slots are the fixed grid geometry
+/// (`card_slot`, 54.5x68 cards).
+fn grid_target_index(shown: usize, x: f32, y: f32) -> usize {
+    let mut best = 0;
+    let mut best_dist = f32::INFINITY;
+    for index in 0..shown {
+        let (sx, sy) = card_slot(index);
+        if x >= sx && x <= sx + 54.5 && y >= sy && y <= sy + 68.0 {
+            return index;
+        }
+        let dist = (x - (sx + 27.25)).hypot(y - (sy + 34.0));
+        if dist < best_dist {
+            best_dist = dist;
+            best = index;
+        }
+    }
+    best
 }
 
 /// Saved-order file (v1 `pals-order.json` in the
@@ -4457,7 +4617,7 @@ fn card_slot(index: usize) -> (f32, f32) {
 /// over an 11px name (v1 `PalCard`), with the quiet
 /// corner overflow on hover/focus/menu-open and the
 /// shared card menu from right-click or Shift+F10.
-fn card(ui: &PalsUi, pal: &Pal, index: usize, t: Tokens) -> El {
+fn card(ui: &PalsUi, pal: &Pal, index: usize, shown: usize, t: Tokens) -> El {
     let selected = ui.selected_pal.as_deref() == Some(pal.id.as_str());
     let name = pal.display_name();
     let mut words = vec![name.to_owned()];
@@ -4475,20 +4635,32 @@ fn card(ui: &PalsUi, pal: &Pal, index: usize, t: Tokens) -> El {
         .card_menu
         .as_ref()
         .is_some_and(|menu| menu.pal_id == pal.id);
-    let show_overflow = ui.hover_pal.as_deref() == Some(pal.id.as_str())
-        || ui.focused_pal.as_deref() == Some(pal.id.as_str())
-        || menu_open;
+    // Drag reorder (v1 `usePalDragState`): the lifted
+    // card dims, the target slot takes the link wash,
+    // the corner overflow hides while dragging.
+    let drag = ui.card_drag.as_ref().filter(|drag| drag.active);
+    let is_dragging = drag.is_some_and(|drag| drag.pal_id == pal.id);
+    let is_target = drag.is_some_and(|drag| drag.to == index && drag.from != index);
+    let show_overflow = drag.is_none()
+        && (ui.hover_pal.as_deref() == Some(pal.id.as_str())
+            || ui.focused_pal.as_deref() == Some(pal.id.as_str())
+            || menu_open);
     let id = pal.id.clone();
     let hover_id = pal.id.clone();
     let focus_id = pal.id.clone();
     let menu_id = pal.id.clone();
     let key_id = pal.id.clone();
-    let fill = if selected {
+    let drag_id = pal.id.clone();
+    let fill = if is_target {
+        t.accent().alpha(if t.dark { 0.16 } else { 0.12 })
+    } else if selected {
         t.wash(0.07)
     } else {
         t.wash(if t.dark { 0.025 } else { 0.02 })
     };
-    let border = if selected {
+    let border = if is_target {
+        t.accent().alpha(if t.dark { 0.72 } else { 0.65 })
+    } else if selected {
         t.accent().alpha(if t.dark { 0.52 } else { 0.44 })
     } else {
         t.wash(0.06)
@@ -4510,9 +4682,15 @@ fn card(ui: &PalsUi, pal: &Pal, index: usize, t: Tokens) -> El {
         .radius(11.0)
         .border(1.0, border)
         .fill(fill)
-        .hover(t.wash(0.037))
-        .press_fill(t.wash(0.06))
-        .opacity(if pal.hidden { 0.55 } else { 1.0 })
+        .hover(if drag.is_some() { fill } else { t.wash(0.037) })
+        .press_fill(if drag.is_some() { fill } else { t.wash(0.06) })
+        .opacity(if is_dragging {
+            0.28
+        } else if pal.hidden {
+            0.55
+        } else {
+            1.0
+        })
         .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
             if hovered {
                 s.pals_ui.hover_pal = Some(hover_id.clone());
@@ -4528,11 +4706,39 @@ fn card(ui: &PalsUi, pal: &Pal, index: usize, t: Tokens) -> El {
             }
         })
         .on_press(move |s: &mut State| {
+            // v1 `consumePalDrag`: the drop's release
+            // press never opens the Pal.
+            if s.pals_ui.consume_card_press(&id) {
+                return;
+            }
             s.pals_ui.card_menu = None;
             s.pals_ui.selected_pal = Some(id.clone());
             s.pals_ui.selected_group = None;
             s.pals_ui.intent = Some(Intent::OpenPal(id.clone()));
         })
+        .on_drag(
+            move |s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                if tx.button() != rune::PointerButton::Primary {
+                    return;
+                }
+                match drag.phase {
+                    rune::Phase::Down => s.pals_ui.begin_card_drag(&drag_id, shown),
+                    rune::Phase::Move => {
+                        s.pals_ui.track_card_drag(
+                            drag.dx,
+                            drag.dy,
+                            slot_x + drag.x,
+                            slot_y + drag.y,
+                        );
+                    }
+                    rune::Phase::Up => s.pals_ui.end_card_drag(if drag.cancelled() {
+                        DragEnd::Cancel
+                    } else {
+                        DragEnd::Commit
+                    }),
+                }
+            },
+        )
         .on_secondary_press_local(
             move |s: &mut State, e: rune::PointerEvent, tx: &mut rune::Tx| {
                 s.pals_ui
@@ -6709,7 +6915,7 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
         for (row_at, chunk) in cards[..shown].chunks(COLS).enumerate() {
             let mut grid_row = row().gap(6.0).w_full();
             for (col_at, pal) in chunk.iter().enumerate() {
-                grid_row = grid_row.child(card(ui, pal, row_at * COLS + col_at, t));
+                grid_row = grid_row.child(card(ui, pal, row_at * COLS + col_at, shown, t));
             }
             for _ in chunk.len()..COLS {
                 grid_row = grid_row.child(el().grow(1.0).min_w(0.0));
@@ -6717,6 +6923,43 @@ pub fn section(ui: &PalsUi, t: Tokens) -> El {
             grid = grid.child(grid_row);
         }
         out = out.child(grid);
+        // Lifted ghost (v1 `PalDragGhostCard`): the
+        // card at its slot plus pointer travel, link
+        // border, popover fill, deep shadow. It rides
+        // the section so it paints over the grid; the
+        // drag itself stays captured by the card.
+        if let Some(drag) = ui.card_drag.as_ref().filter(|drag| drag.active)
+            && let Some(pal) = cards.iter().find(|pal| pal.id == drag.pal_id)
+        {
+            let (slot_x, slot_y) = card_slot(drag.from);
+            out = out.child(
+                col()
+                    .key("pal-drag-ghost")
+                    .w(54.5)
+                    .h(68.0)
+                    .items_center()
+                    .justify_center()
+                    .gap(5.0)
+                    .px(4.0)
+                    .pt(6.0)
+                    .pb(5.0)
+                    .radius(11.0)
+                    .border(1.0, t.accent().alpha(if t.dark { 0.65 } else { 0.55 }))
+                    .fill(t.popover)
+                    .shadow(
+                        10.0,
+                        24.0,
+                        Color::BLACK.alpha(if t.dark { 0.52 } else { 0.18 }),
+                    )
+                    .child(avatar(pal, 28.0, Some(pal.mark), t))
+                    .child(
+                        label(pal.display_name(), 11.0, 600.0, t.text)
+                            .truncate()
+                            .min_w(0.0),
+                    )
+                    .absolute(slot_x + drag.dx, slot_y + drag.dy),
+            );
+        }
     }
 
     if !ui.pals_collapsed && remote.is_none() && (more > 0 || ui.expanded) {
@@ -8987,6 +9230,67 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(load_order(&path).is_empty());
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn card_drag_reorders_like_v1_pal_reorder() {
+        // v1 palOrder.test movePalInOrder cases.
+        let ids: Vec<String> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        assert_eq!(move_in_order(&ids, "a", 2), ["b", "c", "a", "d"]);
+        assert_eq!(move_in_order(&ids, "d", 0), ["d", "a", "b", "c"]);
+        assert_eq!(move_in_order(&ids, "b", 99), ["a", "c", "d", "b"]);
+        assert_eq!(move_in_order(&ids, "b", -5), ["b", "a", "c", "d"]);
+        assert_eq!(move_in_order(&ids, "gone", 1), ids);
+        // v1 gridTargetIndex: hit slot first, nearest
+        // centre in the gaps (our slot geometry).
+        let (x1, y1) = card_slot(1);
+        assert_eq!(grid_target_index(6, x1 + 20.0, y1 + 20.0), 1);
+        let (x4, y4) = card_slot(4);
+        assert_eq!(grid_target_index(6, x4 + 20.0, y4 + 20.0), 4);
+        // Gap between rows near column 0 snaps down.
+        let (x0, y0) = card_slot(0);
+        assert_eq!(grid_target_index(6, x0 + 27.0, y0 + 72.0), 4);
+
+        // Full gesture: under threshold is a click,
+        // past it lifts, drop commits + eats the press.
+        let mut ui = PalsUi::seeded();
+        ui.begin_card_drag("scout", CARD_LIMIT);
+        let (sx, sy) = card_slot(1);
+        assert!(!ui.track_card_drag(3.0, 2.0, sx + 20.0, sy + 20.0));
+        ui.end_card_drag(DragEnd::Commit);
+        assert!(!ui.consume_card_press("scout"));
+        assert_eq!(ui.ordered()[1].id, "scout");
+
+        ui.begin_card_drag("scout", CARD_LIMIT);
+        let (tx, ty) = card_slot(3);
+        assert!(ui.track_card_drag(120.0, 4.0, tx + 20.0, ty + 20.0));
+        ui.end_card_drag(DragEnd::Commit);
+        let ids: Vec<&str> = ui.ordered().iter().map(|pal| pal.id.as_str()).collect();
+        assert_eq!(ids, ["riri", "rhea", "milo", "scout", "juno", "ivy"]);
+        assert!(ui.consume_card_press("scout"));
+        assert!(!ui.consume_card_press("scout"));
+
+        // Cancel (Escape) keeps the order, still eats
+        // the release press (v1 release(false)).
+        ui.begin_card_drag("scout", CARD_LIMIT);
+        let (tx, ty) = card_slot(0);
+        assert!(ui.track_card_drag(-180.0, 0.0, tx + 20.0, ty + 20.0));
+        ui.end_card_drag(DragEnd::Cancel);
+        assert_eq!(ui.ordered()[3].id, "scout");
+        assert!(ui.consume_card_press("scout"));
+
+        // Offscreen saved ids stay as a tail on drop
+        // (v1 commitMovePal); a lone card never drags.
+        ui.order.push("gone".into());
+        ui.begin_card_drag("ivy", CARD_LIMIT);
+        let (tx, ty) = card_slot(0);
+        assert!(ui.track_card_drag(-300.0, 0.0, tx + 20.0, ty + 20.0));
+        ui.end_card_drag(DragEnd::Commit);
+        assert_eq!(ui.order.first().map(String::as_str), Some("ivy"));
+        assert_eq!(ui.order.last().map(String::as_str), Some("gone"));
     }
 
     #[test]
