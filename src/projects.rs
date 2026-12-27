@@ -189,6 +189,28 @@ pub struct Ui {
     /// Bell attention filter (v1 `attentionFilter`): only
     /// threads needing attention paint, in both views.
     pub attention: bool,
+    /// Waved-off attention claims by thread id: the
+    /// `last_seq` at dismissal (v1 `attentionDismissals`);
+    /// newer events bring a blocked/failed claim back.
+    /// Session-only, like the unread signal beside it.
+    pub dismissals: std::collections::HashMap<String, i64>,
+    /// Unsettled `@you` reminders (v1 `mentionReminders`),
+    /// oldest first; the bell menu reads them newest
+    /// first. Session-only for now.
+    pub mentions: Vec<crate::attention::MentionReminder>,
+    /// Bell right-click menu anchor (window points, v1
+    /// `ContextMenu at`); `None` = closed.
+    pub bell_menu: Option<(f32, f32)>,
+    /// Thread the below-fold pill last scrolled to; rows
+    /// up to it count as revealed, so the pill leaves
+    /// like v1's exit once its named row is in view.
+    /// Rune reports no scroll offset, so a manual scroll
+    /// past the fold cannot retire it (named in
+    /// docs/pal-r47.md).
+    pub pill_revealed: Option<String>,
+    /// Row key the pill asked to reveal; poll scrolls it
+    /// into view (v1 `focusRow`).
+    pub pill_scroll: Option<String>,
     pub hide_empty: bool,
     pub menu: Menu,
     pub search_open: bool,
@@ -240,7 +262,13 @@ pub fn thread_visible(status: Status, filter: Filter) -> bool {
 /// `buildRows` `shown` set: both narrow together).
 pub fn shown(th: &crate::Thread, ui: &Ui) -> bool {
     thread_visible(th.status, ui.filter)
-        && (!ui.attention || crate::attention_rank(th, crate::daemon::now_unix()).is_some())
+        && (!ui.attention
+            || crate::attention_rank(
+                th,
+                crate::daemon::now_unix(),
+                ui.dismissals.get(&th.id).copied(),
+            )
+            .is_some())
 }
 
 /// A project card paints when it has a visible thread, or

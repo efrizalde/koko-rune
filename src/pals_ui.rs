@@ -8110,6 +8110,8 @@ mod tests {
             comparison_group_id: None,
             created_at: String::new(),
             inbound: false,
+            last_seq: 0,
+            group_members: false,
         }
     }
 

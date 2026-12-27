@@ -38,6 +38,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod agent_toasts;
+mod attention;
 mod background;
 mod bundle;
 mod computer_rpc;
@@ -549,6 +550,8 @@ glyphs! {
     SEARCH = r##"<circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m20 20-4.3-4.3" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"##;
     TARGET = r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/>"#;
     MAIL = r#"<rect x="3" y="5.5" width="18" height="13" rx="2" fill="currentColor" fill-opacity="0.85" stroke="currentColor" stroke-width="2.1"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    // Lucide at-sign (v1 mentionJump).
+    AT_SIGN = r#"<circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     BELL = r#"<path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 3h-15Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M10 21a2.2 2.2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#;
     // v1 machine icon is a monitor on a stand (6b5042c
     // sidebar refs), not a laptop wedge.
@@ -654,10 +657,12 @@ fn thread_status_label(
 /// thread claims nothing until it wakes, except blocked,
 /// which the daemon wakes it for; a failed claim expires
 /// four hours after `updated_at` (an unreadable stamp
-/// keeps the claim). Dismissals and mention reminders
-/// have no local state yet, so they cannot lift or add a
-/// claim here.
-pub(crate) fn attention_rank(th: &Thread, now: i64) -> Option<u8> {
+/// keeps the claim). A dismissal (the `last_seq` the
+/// reader waved the thread off at) lifts a blocked or
+/// failed claim until newer events pass it; a done
+/// claim is cleared by reading, never by dismissal
+/// (v1 `attentionKind` tail).
+pub(crate) fn attention_rank(th: &Thread, now: i64, dismissed: Option<i64>) -> Option<u8> {
     if th.settled || th.archived || th.subagent || th.parent_thread_id.is_some() {
         return None;
     }
@@ -674,6 +679,9 @@ pub(crate) fn attention_rank(th: &Thread, now: i64) -> Option<u8> {
         && let Some(at) = rest::rfc3339_secs(&th.updated_at)
         && now >= at + 4 * 3600
     {
+        return None;
+    }
+    if rank != 2 && dismissed.is_some_and(|at| th.last_seq <= at) {
         return None;
     }
     Some(rank)
@@ -746,6 +754,15 @@ struct Thread {
     parent_thread_id: Option<String>,
     /// Native subagent child (wire `subagent`).
     subagent: bool,
+    /// Last event sequence (wire `last_seq`); an
+    /// attention dismissal covers claims up to it, newer
+    /// events bring the claim back (v1
+    /// `attentionDismissals`). 0 for seed rows.
+    last_seq: i64,
+    /// Group thread (wire `members` snapshot present);
+    /// only group threads raise mention reminders (v1
+    /// `mentionReminderFromEvent`).
+    group_members: bool,
 }
 
 impl Thread {
@@ -827,6 +844,8 @@ impl From<&SeedThread> for Thread {
             compare_label: None,
             parent_thread_id: None,
             subagent: false,
+            last_seq: 0,
+            group_members: false,
         }
     }
 }
@@ -5009,6 +5028,21 @@ impl State {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                // Personal mention reminder (v1
+                // `noteMentionEvent`): a group thread's
+                // `@you` the reader is not looking at.
+                if current_thread_id(self) != thread_id
+                    && let Some(th) = self
+                        .projects
+                        .iter()
+                        .flat_map(|p| &p.threads)
+                        .chain(&self.recents)
+                        .find(|th| th.id == thread_id)
+                    && let Some(reminder) =
+                        attention::reminder_from_event(&event, th.group_members.into())
+                {
+                    attention::add_reminder(&mut self.projects_ui.mentions, reminder);
+                }
                 let known = known_thread(self, &thread_id);
                 let agent = known
                     .as_ref()
@@ -5169,6 +5203,8 @@ impl State {
                 compare_label: compare_labels.get(&t.id).cloned(),
                 parent_thread_id: t.parent_thread_id.clone(),
                 subagent: t.subagent,
+                last_seq: t.last_seq,
+                group_members: t.group_members,
             }
         };
         // Pal-owned threads stay out of the ordinary
@@ -6663,6 +6699,325 @@ fn action_row(key: &str, glyph: &'static Icon, name: &str, s: &State, t: Tokens,
     ))
 }
 
+/// Threads the bell covers (v1 `NotificationBell`
+/// scope): the active space's project threads plus
+/// recents; Pal threads stay out in v1 and no local row
+/// is one.
+fn bell_threads(s: &State) -> Vec<&Thread> {
+    s.projects
+        .iter()
+        .filter(|p| s.project_in_space(p))
+        .flat_map(|p| &p.threads)
+        .chain(&s.recents)
+        .collect()
+}
+
+/// Strongest live attention claim in bell scope, with
+/// dismissals applied (v1 `attentionItems` head).
+fn bell_top(s: &State) -> Option<u8> {
+    let now = daemon::now_unix();
+    bell_threads(s)
+        .into_iter()
+        .filter_map(|th| attention_rank(th, now, s.projects_ui.dismissals.get(&th.id).copied()))
+        .min()
+}
+
+/// Dismiss every attention claim (v1
+/// `dismissAllAttention`): dismissals cover waiting and
+/// failed threads at their current `last_seq`, and the
+/// unread sweep clears their marks. Mention reminders
+/// survive: only jumping or dismissing them settles one.
+fn dismiss_all_attention(s: &mut State) {
+    let now = daemon::now_unix();
+    let ids: Vec<(String, i64)> = bell_threads(s)
+        .into_iter()
+        .filter(|th| {
+            attention_rank(th, now, s.projects_ui.dismissals.get(&th.id).copied()).is_some()
+        })
+        .map(|th| (th.id.clone(), th.last_seq))
+        .collect();
+    for (id, seq) in &ids {
+        if !id.is_empty() {
+            s.projects_ui.dismissals.insert(id.clone(), *seq);
+        }
+    }
+    for th in s
+        .projects
+        .iter_mut()
+        .flat_map(|p| &mut p.threads)
+        .chain(&mut s.recents)
+    {
+        if ids.iter().any(|(id, _)| id == &th.id) {
+            th.unread = false;
+        }
+    }
+    s.projects_ui.bell_menu = None;
+}
+
+/// Jump to a mention's message and settle its reminder
+/// (v1 `jumpToMention`): open the group thread, reveal
+/// the mentioning turn via the pin-jump landing, draft
+/// untouched (drafts are per-thread).
+fn jump_to_mention(s: &mut State, reminder: &attention::MentionReminder) {
+    attention::settle_reminder(&mut s.projects_ui.mentions, &reminder.id);
+    s.projects_ui.bell_menu = None;
+    if let Some((idx, _, _)) = known_thread(s, &reminder.group_id) {
+        s.select_thread(idx);
+        s.pals_detail.pin_jump = Some((reminder.group_id.clone(), reminder.seq));
+    }
+}
+
+/// One bell-menu row (v1 `MenuItem`): 16px icon, label,
+/// optional muted description line; disabled rows dim
+/// and do not press.
+fn bell_menu_row(
+    key: String,
+    glyph: &'static Icon,
+    text: &str,
+    description: Option<&str>,
+    disabled: settings::On,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let disabled = disabled == settings::On::Yes;
+    let mut row_ = row()
+        .key(key)
+        .role("button")
+        .label(text.to_owned())
+        .min_h(26.0)
+        .items_center()
+        .gap(8.0)
+        .px(8.0)
+        .py(if description.is_some() { 5.0 } else { 1.0 })
+        .radius(8.0);
+    if disabled {
+        row_ = row_.opacity(0.64);
+    } else {
+        row_ = row_.hover(t.wash(0.037)).on_press(on_press);
+    }
+    let mut text_col = col().grow(1.0).shrink().gap(1.0).child(
+        label(
+            text,
+            14.0,
+            400.0,
+            if disabled { t.dim(0.45) } else { t.text },
+        )
+        .truncate(),
+    );
+    if let Some(description) = description {
+        text_col = text_col.child(label(description, 12.0, 400.0, t.dim(0.62)).truncate());
+    }
+    row_.child(icon(glyph, 16.0).color(t.dim(if disabled { 0.4 } else { 0.8 })))
+        .child(text_col)
+}
+
+/// Bell right-click menu (v1 `NotificationBell`
+/// `ContextMenu` at the pointer, 224 wide, 320 with
+/// mentions): mention reminders newest first, per-group
+/// dismissal (keeps the menu open), then Notifications
+/// toggle + Dismiss all.
+fn bell_menu(s: &State, t: Tokens) -> Option<El> {
+    let (x, y) = s.projects_ui.bell_menu?;
+    let mentions = attention::ordered(&s.projects_ui.mentions);
+    let width = if mentions.is_empty() { 224.0 } else { 320.0 };
+    let mut menu = col()
+        .key("bell-menu")
+        .w(width)
+        .padding(4.0)
+        .radius(10.4)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.07))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    let menu_label = |text: &str| {
+        row()
+            .px(8.0)
+            .py(6.0)
+            .child(label(text, 12.0, 400.0, t.dim(0.55)))
+    };
+    if !mentions.is_empty() {
+        menu = menu.child(menu_label("Mentions of you"));
+        for reminder in &mentions {
+            let group_title = bell_threads(s)
+                .into_iter()
+                .find(|th| th.id == reminder.group_id)
+                .map(|th| th.title.clone())
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| "Group thread".to_owned());
+            let jump = reminder.clone();
+            menu = menu.child(bell_menu_row(
+                format!("mention-reminder-{}", reminder.id),
+                &AT_SIGN,
+                &reminder.preview.clone(),
+                Some(&group_title),
+                settings::On::No,
+                t,
+                move |s: &mut State| jump_to_mention(s, &jump),
+            ));
+        }
+        let mut groups: Vec<String> = Vec::new();
+        for reminder in &mentions {
+            if !groups.contains(&reminder.group_id) {
+                groups.push(reminder.group_id.clone());
+            }
+        }
+        for group_id in groups {
+            let title = bell_threads(s)
+                .into_iter()
+                .find(|th| th.id == group_id)
+                .map(|th| th.title.clone())
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| "this group".to_owned());
+            menu = menu.child(bell_menu_row(
+                format!("mention-dismiss-{group_id}"),
+                &CHECKS,
+                &format!("Dismiss mentions in {title}"),
+                None,
+                settings::On::No,
+                t,
+                move |s: &mut State| {
+                    attention::dismiss_group(&mut s.projects_ui.mentions, &group_id);
+                },
+            ));
+        }
+    }
+    menu = menu.child(menu_label("Notifications"));
+    menu = menu.child(bell_menu_row(
+        "bell-menu-toggle".to_owned(),
+        &BELL,
+        if s.projects_ui.attention {
+            "Show all threads"
+        } else {
+            "Show notifications"
+        },
+        None,
+        settings::On::No,
+        t,
+        |s: &mut State| {
+            s.projects_ui.attention = !s.projects_ui.attention;
+            s.projects_ui.bell_menu = None;
+        },
+    ));
+    menu = menu.child(bell_menu_row(
+        "bell-menu-dismiss".to_owned(),
+        &CHECK,
+        "Dismiss all",
+        None,
+        bell_top(s).is_none().into(),
+        t,
+        dismiss_all_attention,
+    ));
+    Some(menu.absolute(x.min(960.0), y.max(0.0)))
+}
+
+/// Below-the-fold pill (v1 #50): waiting threads below
+/// the fold first, else unread ones; press scrolls the
+/// named row into view. Rune reports no scroll offset
+/// or row visibility at this pin, so the fold is the
+/// seeded viewport's estimated list height and rows up
+/// to the last pill-revealed thread count as seen —
+/// the pure rule (`attention::below_fold`) is v1's
+/// whole; the anchor is the named deviation.
+fn below_fold_pill<'a>(s: &'a State, t: Tokens) -> Option<El> {
+    const FOLD: f32 = 560.0;
+    let ui = &s.projects_ui;
+    let mut rows: Vec<(Option<&'a Thread>, bool)> = Vec::new();
+    let mut top = 0.0f32;
+    let mut revealed = ui.pill_revealed.is_none();
+    let mut push = |rows: &mut Vec<(Option<&'a Thread>, bool)>, th: Option<&'a Thread>, h: f32| {
+        let visible = top < FOLD || !revealed;
+        if let Some(th) = th
+            && ui.pill_revealed.as_deref() == Some(th.id.as_str())
+        {
+            revealed = true;
+        }
+        rows.push((th, visible));
+        top += h;
+    };
+    for p in &s.projects {
+        if !(projects::project_visible(p, ui) && s.project_on_machine(p) && s.project_in_space(p)) {
+            continue;
+        }
+        push(&mut rows, None, 40.0);
+        if p.collapsed && !ui.filtering() {
+            continue;
+        }
+        for th in &p.threads {
+            if projects::shown(th, ui) {
+                push(&mut rows, Some(th), 30.0);
+            }
+        }
+    }
+    let recents: Vec<&Thread> = s
+        .recents
+        .iter()
+        .filter(|th| projects::shown(th, ui) && s.thread_on_machine(th))
+        .collect();
+    if !recents.is_empty() {
+        push(&mut rows, None, 41.0);
+        for th in recents {
+            push(&mut rows, Some(th), 30.0);
+        }
+    }
+    let below = attention::below_fold(&rows, &ui.dismissals, daemon::now_unix())?;
+    let title = if below.title.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        below.title.clone()
+    };
+    let text = if below.waiting {
+        format!("{} waiting below \u{00b7} {title}", below.count)
+    } else {
+        format!("{} unread below \u{00b7} {title}", below.count)
+    };
+    let spoken = if below.waiting {
+        format!(
+            "{} waiting for you below, first {title}. Scroll to it",
+            below.count
+        )
+    } else {
+        format!("{} unread below, first {title}. Scroll to it", below.count)
+    };
+    let thread_id = below.thread_id.clone();
+    let pill = row()
+        .key("sidebar-below-fold-pill")
+        .role("button")
+        .label(spoken)
+        .h(26.0)
+        .max_w(248.0)
+        .items_center()
+        .gap(6.0)
+        .px(10.0)
+        .radius(999.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(2.0, 8.0, Color::BLACK.alpha(0.18))
+        .hover(t.wash(0.037))
+        .on_press(move |s: &mut State| {
+            // v1 `focusRow`: scroll the named row into
+            // view; selection does not move.
+            if let Some((idx, _, _)) = known_thread(s, &thread_id) {
+                s.projects_ui.pill_scroll = Some(format!("thread-{idx}"));
+            }
+            s.projects_ui.pill_revealed = Some(thread_id.clone());
+        })
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(attention_dot(if below.waiting { 0 } else { 2 }, t)),
+        )
+        .child(label(&text, 12.0, 500.0, t.text).truncate());
+    Some(
+        row()
+            .key("sidebar-below-fold-wrap")
+            .w_full()
+            .h(26.0)
+            .mt(-36.0)
+            .mb(10.0)
+            .center()
+            .child(pill),
+    )
+}
+
 fn sidebar(s: &State, t: Tokens) -> El {
     // Notification bell (v1 `NotificationBell` at
     // 7d6028d): the dot is the strongest attention claim
@@ -6672,17 +7027,10 @@ fn sidebar(s: &State, t: Tokens) -> El {
     // refs paint the yellow dot wherever the pending
     // Approval fixture is seeded and a bare bell where
     // only the expired failed row remains. Right-click
-    // dismiss-all / mention menu owed: no dismissal or
-    // mention state reaches the sidebar yet.
-    let now = daemon::now_unix();
-    let top = s
-        .projects
-        .iter()
-        .filter(|p| s.project_in_space(p))
-        .flat_map(|p| &p.threads)
-        .chain(&s.recents)
-        .filter_map(|th| attention_rank(th, now))
-        .min();
+    // opens the dismiss/mention menu (`bell_menu`); a
+    // mention alone paints the blue done dot (v1
+    // `top ? KIND_DOT[top] : KIND_DOT.done`).
+    let top = bell_top(s).or_else(|| (!s.projects_ui.mentions.is_empty()).then_some(2));
     let mut bell = el()
         .key("bell")
         .role("button")
@@ -6703,6 +7051,10 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .hover(t.wash(0.037))
         .on_press(|s: &mut State| {
             s.projects_ui.attention = !s.projects_ui.attention;
+            s.projects_ui.bell_menu = None;
+        })
+        .on_secondary_press_local(|s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
+            s.projects_ui.bell_menu = Some((e.window_x, e.window_y));
         })
         .child(icon(&BELL, 15.0).color(t.pack(0x00FA_CE63)));
     if let Some(rank) = top {
@@ -7058,6 +7410,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
             None => el().h(0.0),
         })
         .child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+        .child(below_fold_pill(s, t).unwrap_or_else(|| el().h(0.0)))
 }
 
 pub(crate) fn spinner(s: &State, t: Tokens, size: f32) -> El {
@@ -14891,6 +15244,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             }
             // Thread actions menu / merge dialog: Escape
             // closes (v1 menu/Dialog), never while merging.
+            if ev.key == Key::Escape && s.projects_ui.bell_menu.is_some() {
+                s.projects_ui.bell_menu = None;
+                return true;
+            }
             if ev.key == Key::Escape && s.features.thread_menu_open {
                 s.features.thread_menu_open = false;
                 return true;
@@ -14994,6 +15351,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(menu) = thread_actions_menu(s, t) {
+        root = root.child(menu);
+    }
+    if let Some(menu) = bell_menu(s, t) {
         root = root.child(menu);
     }
     if let Some(overlay) = wt_merge_overlay(s, t) {
@@ -15721,6 +16081,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         } else if s.transcript.is_empty() {
             tx.request_poll();
         }
+    }
+    // The below-fold pill's named row scrolls into the
+    // sidebar list (v1 `focusRow`).
+    if let Some(key) = s.projects_ui.pill_scroll.take() {
+        tx.scroll_into_view_in("row-list", key);
+        changed = true;
     }
     // A pinned-message jump reveals once its turn is
     // loaded (v1 `requestPinJump`); a loaded transcript
@@ -16758,6 +17124,8 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             compare_label: None,
             parent_thread_id: None,
             subagent: false,
+            last_seq: 0,
+            group_members: false,
         })
         .collect();
 }
@@ -18123,28 +18491,93 @@ mod tests {
         let now = daemon::now_unix();
         let failed = &s.projects[1].threads[0];
         assert_eq!(failed.status, Status::Failed);
-        assert_eq!(attention_rank(failed, now), None, "seed failure expired");
+        assert_eq!(
+            attention_rank(failed, now, None),
+            None,
+            "seed failure expired"
+        );
         let mut th = failed.clone();
         th.updated_at = daemon::rfc3339_utc(now - 3600);
-        assert_eq!(attention_rank(&th, now), Some(1), "fresh failure");
+        assert_eq!(attention_rank(&th, now, None), Some(1), "fresh failure");
         th.updated_at = daemon::rfc3339_utc(now - 4 * 3600);
-        assert_eq!(attention_rank(&th, now), None, "four-hour bound");
+        assert_eq!(attention_rank(&th, now, None), None, "four-hour bound");
         th.updated_at = "junk".to_owned();
-        assert_eq!(attention_rank(&th, now), Some(1), "unreadable stamp keeps");
+        assert_eq!(
+            attention_rank(&th, now, None),
+            Some(1),
+            "unreadable stamp keeps"
+        );
         th.snoozed = true;
-        assert_eq!(attention_rank(&th, now), None, "snoozed failed");
+        assert_eq!(attention_rank(&th, now, None), None, "snoozed failed");
         th.status = Status::Pending;
-        assert_eq!(attention_rank(&th, now), Some(0), "blocked wakes");
+        assert_eq!(attention_rank(&th, now, None), Some(0), "blocked wakes");
         th.parent_thread_id = Some("p".to_owned());
-        assert_eq!(attention_rank(&th, now), None, "children never ask");
+        assert_eq!(attention_rank(&th, now, None), None, "children never ask");
         th.parent_thread_id = None;
         th.status = Status::Idle;
         th.unread = true;
-        assert_eq!(attention_rank(&th, now), None, "snoozed unread");
+        assert_eq!(attention_rank(&th, now, None), None, "snoozed unread");
         th.snoozed = false;
-        assert_eq!(attention_rank(&th, now), Some(2), "done");
+        assert_eq!(attention_rank(&th, now, None), Some(2), "done");
         th.archived = true;
-        assert_eq!(attention_rank(&th, now), None, "archived");
+        assert_eq!(attention_rank(&th, now, None), None, "archived");
+        // Dismissal lifts blocked/failed until newer
+        // events pass it; done is cleared by reading.
+        th.archived = false;
+        th.status = Status::Pending;
+        th.unread = false;
+        th.last_seq = 10;
+        assert_eq!(attention_rank(&th, now, Some(10)), None, "dismissed");
+        th.last_seq = 11;
+        assert_eq!(attention_rank(&th, now, Some(10)), Some(0), "newer event");
+        th.status = Status::Idle;
+        th.unread = true;
+        assert_eq!(attention_rank(&th, now, Some(99)), Some(2), "done stands");
+    }
+
+    #[test]
+    fn bell_dismiss_all_and_below_fold_pill() {
+        let mut s = State::default();
+        // Seed pending fixture claims; dismiss-all waves
+        // it off and clears unread, mentions survive.
+        s.projects[0].threads[0].status = Status::Pending;
+        s.projects[0].threads[0].id = "pending".to_owned();
+        s.projects[0].threads[0].last_seq = 5;
+        s.recents[0].id = "recent".to_owned();
+        s.recents[0].unread = true;
+        s.projects_ui.mentions.push(attention::MentionReminder {
+            id: "g:m".to_owned(),
+            group_id: "g".to_owned(),
+            message_id: "m".to_owned(),
+            seq: 1,
+            preview: "@you".to_owned(),
+            at: "2026-12-27T00:00:00Z".to_owned(),
+        });
+        assert_eq!(bell_top(&s), Some(0));
+        dismiss_all_attention(&mut s);
+        assert_eq!(s.projects_ui.dismissals.get("pending"), Some(&5));
+        assert!(!s.recents[0].unread, "unread swept");
+        assert_eq!(s.projects_ui.mentions.len(), 1, "mentions survive");
+        assert_eq!(bell_top(&s), None);
+        // Below-fold: waiting below beats unread below;
+        // no visible anchor names nothing.
+        let now = daemon::now_unix();
+        let mut waiting = s.projects[0].threads[0].clone();
+        waiting.id = "w".to_owned();
+        waiting.title = "Waiting".to_owned();
+        waiting.last_seq = 6;
+        let mut unread = s.recents[0].clone();
+        unread.unread = true;
+        let rows = vec![
+            (Some(&unread), true),
+            (Some(&unread), false),
+            (Some(&waiting), false),
+        ];
+        let below =
+            attention::below_fold(&rows, &s.projects_ui.dismissals, now).expect("waiting below");
+        assert!(below.waiting && below.count == 1 && below.title == "Waiting");
+        let unanchored = vec![(Some(&waiting), false)];
+        assert!(attention::below_fold(&unanchored, &s.projects_ui.dismissals, now).is_none());
     }
 
     #[test]
@@ -19316,6 +19749,8 @@ mod tests {
                     comparison_group_id: None,
                     created_at: String::new(),
                     inbound: false,
+                    last_seq: 0,
+                    group_members: false,
                 },
                 daemon::ThreadRow {
                     id: "t2".to_owned(),
@@ -19341,6 +19776,8 @@ mod tests {
                     comparison_group_id: None,
                     created_at: String::new(),
                     inbound: false,
+                    last_seq: 0,
+                    group_members: false,
                 },
                 daemon::ThreadRow {
                     id: "t3".to_owned(),
@@ -19366,6 +19803,8 @@ mod tests {
                     comparison_group_id: None,
                     created_at: String::new(),
                     inbound: false,
+                    last_seq: 0,
+                    group_members: false,
                 },
             ],
             archived_projects: vec!["p1".to_owned()],
@@ -19495,6 +19934,8 @@ mod tests {
             comparison_group_id: None,
             created_at: String::new(),
             inbound: false,
+            last_seq: 0,
+            group_members: false,
         };
         s.apply(lists(true, vec![row("t1"), row("t2")]));
         s.projects[0].threads[1].draft = "keep me".to_owned();
@@ -19540,6 +19981,8 @@ mod tests {
             comparison_group_id: None,
             created_at: String::new(),
             inbound: false,
+            last_seq: 0,
+            group_members: false,
         };
         s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
             projects: Vec::new(),

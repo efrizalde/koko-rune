@@ -5625,6 +5625,12 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             }
         }
         PaletteAction::MarkUnread => {
+            // Marking unread lifts any dismissal, so a
+            // waved-off thread asks again (v1
+            // `markUnreadSignals`).
+            if let Some(id) = s.thread_at(s.selected).map(|th| th.id.clone()) {
+                s.projects_ui.dismissals.remove(&id);
+            }
             if let Some(th) = s.thread_at_mut(s.selected) {
                 th.unread = true;
                 th.settled = false;
@@ -5644,7 +5650,11 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             for p in &s.projects {
                 for th in &p.threads {
                     if s.project_in_space(p)
-                        && let Some(rank) = crate::attention_rank(th, now)
+                        && let Some(rank) = crate::attention_rank(
+                            th,
+                            now,
+                            s.projects_ui.dismissals.get(&th.id).copied(),
+                        )
                     {
                         items.push((rank, std::cmp::Reverse(th.updated_at.clone()), idx));
                     }
@@ -5652,7 +5662,9 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
                 }
             }
             for th in &s.recents {
-                if let Some(rank) = crate::attention_rank(th, now) {
+                if let Some(rank) =
+                    crate::attention_rank(th, now, s.projects_ui.dismissals.get(&th.id).copied())
+                {
                     items.push((rank, std::cmp::Reverse(th.updated_at.clone()), idx));
                 }
                 idx += 1;
