@@ -461,8 +461,10 @@ impl TaskRun {
 /// as done before its settle (v1 `tasks/store.ts`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskCall {
-    /// `tasks.items.list {}` (retry / refresh).
-    List,
+    /// `tasks.items.list` (retry / refresh); `all_machines`
+    /// asks `machine: "all"` (v1 DisplayMenu "Tasks of all
+    /// machines"), else this machine only.
+    List { all_machines: bool },
     /// `tasks.items.create` from quick-add. Scope is the
     /// chip pick (`task_quick_project`, v1 QuickAdd):
     /// seeded from the filter/selected thread at open,
@@ -562,7 +564,7 @@ impl TaskCall {
     /// create names the title, as v1 `add “{value}”`.
     fn action(&self) -> String {
         match self {
-            Self::List => "load the tasks".to_owned(),
+            Self::List { .. } => "load the tasks".to_owned(),
             Self::Create { title, .. } => format!("add “{title}”"),
             Self::SetStatus { .. }
             | Self::SetPriority { .. }
@@ -1962,6 +1964,16 @@ pub struct Rest {
     /// Stored hints pref folded (or set by hand) already;
     /// arms persistence, dock `md_prefs_loaded` pattern.
     task_hints_loaded: bool,
+    /// v1 `allMachines` (DisplayMenu "Tasks of all
+    /// machines", default off): the list read asks
+    /// `machine: "all"` and merges every online member's
+    /// tasks. Device-local, persisted beside the hints
+    /// pref; only offered with more than one machine.
+    pub task_all_machines: bool,
+    /// Footer of the last merged read naming the machines
+    /// left out (v1 `tasks-federation-footer`); `None`
+    /// when the read was local or left nothing out.
+    pub task_federation_footer: Option<String>,
     /// Run composer open on this task id (v1 `composer:
     /// [id]` from the detail); `None` = closed. The draft
     /// survives close/reopen for the same task (v1 draft
@@ -2246,6 +2258,8 @@ impl Default for Rest {
             task_show_done: true,
             task_show_hints: true,
             task_hints_loaded: false,
+            task_all_machines: false,
+            task_federation_footer: None,
             task_run_open: None,
             task_run_batch: Vec::new(),
             task_run_combined: false,
@@ -3897,7 +3911,9 @@ impl Rest {
             self.task_error = None;
         }
         self.task_loading = true;
-        self.task_outbox.push(TaskCall::List);
+        self.task_outbox.push(TaskCall::List {
+            all_machines: self.task_all_machines,
+        });
     }
 
     /// Folds the stored hints pref once, on first live
@@ -3914,33 +3930,66 @@ impl Rest {
         let path = crate::bundle::app_root().join("task-prefs.json");
         if let Ok(text) = std::fs::read_to_string(path)
             && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-            && let Some(show) = task_hints_pref(&value)
         {
-            self.task_show_hints = show;
+            if let Some(show) = task_hints_pref(&value) {
+                self.task_show_hints = show;
+            }
+            // v1 `koko.tasks.allMachines`, read at startup
+            // there; here the first list answer folds it
+            // and `apply_task_list` re-reads merged.
+            if let Some(all) = value
+                .get("allMachines")
+                .and_then(serde_json::Value::as_bool)
+            {
+                self.task_all_machines = all;
+            }
         }
+    }
+
+    /// v1 `setAllMachines`: persist, close the open task
+    /// and clear the selection (ids are per-machine), and
+    /// re-read the list merged or local.
+    pub fn set_task_all_machines(&mut self, on: crate::settings::On) {
+        let on = on == crate::settings::On::Yes;
+        if self.task_all_machines == on {
+            return;
+        }
+        self.task_all_machines = on;
+        self.task_open = None;
+        self.task_selected.clear();
+        self.task_anchor = None;
+        if !on {
+            self.task_federation_footer = None;
+        }
+        self.persist_task_prefs();
+        // A list already out was read the old way; queue
+        // the re-read behind it rather than deduping away.
+        self.task_loading = false;
+        self.queue_task_list();
     }
 
     /// v1 `prefs({ showHints: false })` (Hide hints).
     pub fn hide_task_hints(&mut self) {
         self.task_show_hints = false;
-        self.persist_task_hints();
+        self.persist_task_prefs();
     }
 
     /// v1 DisplayMenu "Show keyboard hints" toggle.
     pub fn toggle_task_hints(&mut self) {
         self.task_show_hints = !self.task_show_hints;
-        self.persist_task_hints();
+        self.persist_task_prefs();
     }
 
     /// Paint already flipped; persist device-locally
     /// (never a daemon call). A failed write keeps the
     /// choice this run and names itself in the problem
     /// line instead of pretending it stuck.
-    fn persist_task_hints(&mut self) {
+    fn persist_task_prefs(&mut self) {
         if self.tasks_seeded {
             return;
         }
         let show = self.task_show_hints;
+        let all = self.task_all_machines;
         // A hand-set choice wins over a stored one a later
         // list answer would fold.
         self.task_hints_loaded = true;
@@ -3948,11 +3997,11 @@ impl Rest {
         let saved = std::fs::create_dir_all(&root).and_then(|()| {
             std::fs::write(
                 root.join("task-prefs.json"),
-                serde_json::json!({ "showHints": show }).to_string(),
+                serde_json::json!({ "showHints": show, "allMachines": all }).to_string(),
             )
         });
         if let Err(err) = saved {
-            self.task_problem = Some(format!("Couldn’t save the hints preference: {err}"));
+            self.task_problem = Some(format!("Couldn’t save the task preferences: {err}"));
         }
     }
 
@@ -3988,7 +4037,8 @@ impl Rest {
     /// `tasks.items.list` answered: replace (v1), rows in
     /// daemon order — the list view groups by status and
     /// rank order inside a group is the daemon's.
-    pub fn apply_task_list(&mut self, tasks: Vec<Task>) {
+    pub fn apply_task_list(&mut self, tasks: Vec<Task>, footer: Option<String>) {
+        let prefs_were_loaded = self.task_hints_loaded;
         self.load_task_hints_once();
         let open = self.open_task_id();
         self.tasks = tasks;
@@ -3996,7 +4046,15 @@ impl Rest {
         self.task_loaded = true;
         self.task_loading = false;
         self.task_error = None;
+        self.task_federation_footer = if self.task_all_machines { footer } else { None };
         self.reopen(open);
+        // The stored all-machines pref folded on this first
+        // answer, after the connect read already went out
+        // local: re-read merged once (v1 reads the pref
+        // before its first refresh).
+        if !prefs_were_loaded && self.task_all_machines && !self.tasks_seeded {
+            self.queue_task_list();
+        }
     }
 
     /// One task upsert (create/update/restore settle, v1
@@ -4056,7 +4114,7 @@ impl Rest {
         batch: Option<TaskBatchSettle>,
     ) {
         match call {
-            TaskCall::List => {
+            TaskCall::List { .. } => {
                 // Rows arrive via apply_task_list; a bare
                 // settle only clears the busy flag.
                 self.task_loading = false;
@@ -4203,7 +4261,7 @@ impl Rest {
             }
         }
         match call {
-            TaskCall::List => {
+            TaskCall::List { .. } => {
                 self.load_task_hints_once();
                 self.task_loading = false;
                 self.task_error = Some(failure);
@@ -13607,14 +13665,29 @@ fn tasks_content(s: &State, t: Tokens) -> El {
         .corners([0.0, 12.0, 12.0, 0.0])
         .border(0.6, t.card_edge);
     if s.rest.task_display_open {
+        let mut display_row = row()
+            .items_center()
+            .gap(8.0)
+            .px(20.0)
+            .py(8.0)
+            .child(label("Group by Status", 12.5, 400.0, t.dim(0.65)))
+            .child(el().grow(1.0));
+        // v1 DisplayMenu "Tasks of all machines": only
+        // with more than one machine, checked while on.
+        if s.rest.machines.len() > 1 {
+            let on = s.rest.task_all_machines;
+            display_row = display_row.child(
+                button(
+                    "task-all-machines",
+                    "Tasks of all machines",
+                    t,
+                    move |s: &mut State| s.rest.set_task_all_machines((!on).into()),
+                )
+                .a11y_selected(on),
+            );
+        }
         body = body.child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .px(20.0)
-                .py(8.0)
-                .child(label("Group by Status", 12.5, 400.0, t.dim(0.65)))
-                .child(el().grow(1.0))
+            display_row
                 .child(button(
                     "task-show-done",
                     if s.rest.task_show_done {
@@ -13635,6 +13708,24 @@ fn tasks_content(s: &State, t: Tokens) -> El {
                     t,
                     |s: &mut State| s.rest.toggle_task_hints(),
                 )),
+        );
+    }
+    // v1 `tasks-federation-footer`: the machines a merged
+    // read left out, named above the list (12/18 tertiary,
+    // 20 pad, 8 vertical).
+    if s.rest.task_all_machines
+        && let Some(footer) = &s.rest.task_federation_footer
+    {
+        body = body.child(
+            row()
+                .key("tasks-federation-footer".to_owned())
+                .px(20.0)
+                .py(8.0)
+                .child(
+                    label(footer, 12.0, 400.0, t.dim(0.55))
+                        .font(font(12.0, 400.0).lh(18.0))
+                        .wrap(),
+                ),
         );
     }
     if s.rest.task_quick_open {
@@ -17792,7 +17883,9 @@ mod tests {
         let mut rest = Rest::default();
         assert!(!rest.task_loaded && rest.task_error.is_none(), "loading");
         rest.apply_task_failed(
-            &TaskCall::List,
+            &TaskCall::List {
+                all_machines: false,
+            },
             "Too many concurrent requests; retry after pending requests finish".into(),
         );
         assert!(!rest.task_loaded, "first-load failure, not empty");
@@ -17805,12 +17898,17 @@ mod tests {
         rest.queue_task_list();
         assert_eq!(rest.task_outbox.len(), 1);
         assert!(rest.task_loading && rest.task_error.is_some());
-        rest.apply_task_list(vec![live_task("k1", 1, "2026-12-09T10:00:00Z")]);
+        rest.apply_task_list(vec![live_task("k1", 1, "2026-12-09T10:00:00Z")], None);
         assert!(rest.task_loaded && rest.task_error.is_none());
         // Refresh failure keeps rows + problem line state.
         rest.queue_task_list();
         assert!(rest.task_error.is_none(), "loaded retry clears first");
-        rest.apply_task_failed(&TaskCall::List, "boom".into());
+        rest.apply_task_failed(
+            &TaskCall::List {
+                all_machines: false,
+            },
+            "boom".into(),
+        );
         assert_eq!(rest.tasks.len(), 1, "rows stay painted");
         assert!(rest.task_loaded && rest.task_error.is_some());
     }
@@ -17907,7 +18005,7 @@ mod tests {
     #[test]
     fn upsert_and_changed_freshness_guards() {
         let mut rest = Rest::default();
-        rest.apply_task_list(vec![live_task("k1", 3, "2026-12-09T10:00:00Z")]);
+        rest.apply_task_list(vec![live_task("k1", 3, "2026-12-09T10:00:00Z")], None);
         rest.task_open = Some(0);
         // Stale settle never overwrites the fresher row.
         let mut stale = live_task("k1", 2, "2026-12-09T11:00:00Z");
@@ -17927,7 +18025,7 @@ mod tests {
     #[test]
     fn mutation_settles_and_failures() {
         let mut rest = Rest::default();
-        rest.apply_task_list(Vec::new());
+        rest.apply_task_list(Vec::new(), None);
         rest.task_quick_open = true;
         rest.task_quick = TextEdit::new("Loose");
         rest.task_creating = true;
@@ -17989,7 +18087,7 @@ mod tests {
         task.source_note_id = Some("n1".to_owned());
         assert_eq!(task.run_note_ids(), vec!["n1", "n2"], "deduped, order kept");
         assert!(!task.followup_default(), "no run: new run");
-        rest.apply_task_list(vec![task]);
+        rest.apply_task_list(vec![task], None);
         // Send settle: upsert, composer closes, draft clears,
         // v1 toast copy as the notice.
         rest.task_run_open = Some("k1".to_owned());
@@ -18088,6 +18186,47 @@ mod tests {
     }
 
     #[test]
+    fn all_machines_toggle_clears_open_and_queues_merged_read() {
+        let mut rest = Rest {
+            tasks_seeded: true,
+            ..Rest::default()
+        };
+        rest.tasks = vec![live_task("k1", 1, "2026-12-09T10:00:00Z")];
+        rest.task_open = Some(0);
+        rest.task_selected = vec!["k1".to_owned()];
+        // Seeded: flips in memory, queues nothing, writes nothing.
+        rest.set_task_all_machines(crate::settings::On::Yes);
+        assert!(rest.task_all_machines);
+        assert!(rest.task_open.is_none() && rest.task_selected.is_empty());
+        assert!(rest.task_outbox.is_empty() && !rest.task_hints_loaded);
+        // Live: the re-read asks merged; footer folds only
+        // while all-machines is on.
+        rest.tasks_seeded = false;
+        rest.task_hints_loaded = true;
+        rest.set_task_all_machines(crate::settings::On::No);
+        rest.set_task_all_machines(crate::settings::On::Yes);
+        assert_eq!(
+            rest.task_outbox,
+            vec![
+                TaskCall::List {
+                    all_machines: false
+                },
+                TaskCall::List { all_machines: true },
+            ]
+        );
+        rest.apply_task_list(
+            vec![live_task("k9", 1, "2026-12-09T10:00:00Z")],
+            Some("satyamas offline; its tasks are not included.".to_owned()),
+        );
+        assert_eq!(
+            rest.task_federation_footer.as_deref(),
+            Some("satyamas offline; its tasks are not included.")
+        );
+        rest.set_task_all_machines(crate::settings::On::No);
+        assert!(rest.task_federation_footer.is_none());
+    }
+
+    #[test]
     fn criteria_split_and_toggle() {
         let body = "Prose.\n\n- [ ] First\n- [x] Second\nTail.";
         let (prose, criteria) = split_criteria(body);
@@ -18117,7 +18256,7 @@ mod tests {
         let mut task = live_task("k1", 3, "2026-12-09T10:00:00Z");
         task.body = "Old prose.\n\n- [ ] First\n- [x] Second\n".to_owned();
         task.criteria = split_criteria(&task.body).1;
-        rest.apply_task_list(vec![task]);
+        rest.apply_task_list(vec![task], None);
         rest.task_open = Some(0);
         assert!(rest.sync_task_edit(), "open seeds buffers");
         assert_eq!(rest.task_title_edit.text, "Loose");
@@ -19045,10 +19184,13 @@ mod tests {
         // Live batch: one update/delete call per row queued.
         let mut live = State::default();
         live.rest.page = Page::Tasks;
-        live.rest.apply_task_list(vec![
-            live_task("k1", 1, "2026-12-09T10:00:00Z"),
-            live_task("k2", 1, "2026-12-09T10:00:00Z"),
-        ]);
+        live.rest.apply_task_list(
+            vec![
+                live_task("k1", 1, "2026-12-09T10:00:00Z"),
+                live_task("k2", 1, "2026-12-09T10:00:00Z"),
+            ],
+            None,
+        );
         live.rest.task_selected = vec!["k1".to_owned(), "k2".to_owned()];
         let targets = selected_task_indices(&live);
         set_task_priority_many(&mut live, &targets, 2);
@@ -19096,7 +19238,7 @@ mod tests {
         k2.key = "TSK-2".to_owned();
         k2.project_id = "p2".to_owned();
         k2.note_ids = vec!["n1".to_owned(), "n2".to_owned()];
-        s.rest.apply_task_list(vec![k1, k2]);
+        s.rest.apply_task_list(vec![k1, k2], None);
         s.rest.task_selected = vec!["k1".to_owned(), "k2".to_owned()];
         // Open on the selection: batch composer, separate
         // mode, fresh draft. Reopen of the same set keeps
