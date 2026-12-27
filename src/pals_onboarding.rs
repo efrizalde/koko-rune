@@ -26,9 +26,9 @@
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row};
 
-use crate::pals_create::{ModelTarget, button, model_field, text_area, text_field};
+use crate::pals_create::{ModelTarget, button, disc, model_field, text_area, text_field};
 use crate::pals_rpc::{Pal, PalCapabilities, PalModel, PalPreset};
-use crate::pals_ui::{Mark, avatar, avatar_for};
+use crate::pals_ui::{Mark, avatar, avatar_for, ring_color, ring_geometry};
 use crate::settings::{On, switch};
 use crate::{State, Tokens, glyph, label};
 
@@ -343,19 +343,26 @@ fn starter_card(s: &State, choice: &Choice, active: On, t: Tokens) -> El {
             let preset = ui.presets.iter().find(|preset| &preset.id == id);
             let name = preset.map_or_else(String::new, |preset| preset.name.clone());
             let desc = preset.map_or_else(String::new, |preset| preset.description.clone());
+            // v1 `PalAvatarView` with `presetId`: the
+            // bundled portrait paints even for
+            // emoji-backed presets, ringed.
             let face = preset.map_or_else(
                 || el().size(56.0, 56.0),
                 |preset| {
-                    avatar_for(
-                        &preset.name,
-                        &preset.id,
-                        &preset.avatar,
-                        preset.hue,
-                        On::No,
-                        56.0,
-                        Some(ring),
-                        t,
-                    )
+                    let (pad, stroke) = ring_geometry(56.0, ring);
+                    let outer = 56.0 + (pad + stroke) * 2.0;
+                    el().size(outer, outer)
+                        .radius(28.0 + pad + stroke)
+                        .border(stroke, ring_color(t, ring))
+                        .center()
+                        .child(disc(
+                            &preset.name,
+                            Some(&preset.avatar),
+                            Some(&preset.id),
+                            preset.hue,
+                            56.0,
+                            t,
+                        ))
                 },
             );
             (
