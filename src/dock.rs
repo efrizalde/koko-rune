@@ -31,10 +31,11 @@ use crate::dock_rpc::{
     FindMatch, GitAction, GitFileStatus, GitRow, LinksData, LinksKind, NoteDetail, NoteRow,
     PatchRow, ReasonTone, SelectionClick, Truncated, TurnRow, base_matches, batch_verb_label,
     commit_date, diff_file_open, discard_batch_warning, discard_warning, find_count_text,
-    find_in_visible_patches, git_write_blocker, next_file_selection, parse_patch_rows,
-    patch_copy_verdict, prune_file_selection, relative_time, repo_label, save_conflicted,
-    save_convert_encoding, selected_batch_paths, selection_blocker_line, set_all_diff_files_open,
-    staging_blocker, title_from_text, toggle_diff_file_open,
+    find_in_visible_patches, git_write_blocker, hide_whitespace_only, next_file_selection,
+    parse_patch_rows, patch_copy_verdict, prune_file_selection, relative_time, repo_label,
+    save_conflicted, save_convert_encoding, selected_batch_paths, selection_blocker_line,
+    set_all_diff_files_open, staging_blocker, title_from_text, toggle_diff_file_open,
+    whitespace_hidden_label,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -8112,6 +8113,26 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
     if rows.is_empty() {
         return label("No text changes", 11.0, 400.0, t.dim(0.62)).padding(12.0);
     }
+    // Hide whitespace-only changes (v1 FileDiffCard):
+    // the toggle filters the shown patch, a file left
+    // with only whitespace says so, and what folded is
+    // named under the body.
+    let (rows, hidden_label) = if dock.diff_settings.hide_whitespace {
+        let filtered = hide_whitespace_only(rows);
+        if filtered.whitespace_only {
+            return label(
+                "Only whitespace changes in this file.",
+                11.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .padding(12.0);
+        }
+        let label = whitespace_hidden_label(filtered.hidden_hunks, filtered.hidden_lines);
+        (filtered.rows, label)
+    } else {
+        (rows, None)
+    };
     let (add_ink, del_ink) = if dock.diff_settings.palette_colorblind {
         (hue(0x0000_72B2), hue(0x00D5_5E00))
     } else {
@@ -8365,6 +8386,9 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
                 at += 1;
             }
         }
+    }
+    if let Some(hidden) = &hidden_label {
+        body = body.child(label(hidden, 11.0, 400.0, t.dim(0.62)).padding(12.0));
     }
     if !show_all && total > DIFF_ROW_CAP {
         let expand_path = file.path.clone();
