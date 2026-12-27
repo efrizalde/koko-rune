@@ -19620,10 +19620,12 @@ mod tests {
             system_dark: false,
             scale: 1.0,
         };
-        let mut state = State::default();
-        state.mode = Mode::Light;
-        state.conn = daemon::Conn::Connected;
-        state.pals_ui = pals_ui::PalsUi::seeded_group_chat();
+        let mut state = State {
+            mode: Mode::Light,
+            conn: daemon::Conn::Connected,
+            pals_ui: pals_ui::PalsUi::seeded_group_chat(),
+            ..State::default()
+        };
         // One muted member + one who left the roster.
         if let Some(group) = state.pals_ui.groups.first_mut() {
             group.members[2].active = false;
