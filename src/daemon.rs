@@ -4715,6 +4715,18 @@ fn task_call_rpc(call: &TaskCall) -> (&'static str, Value) {
             "tasks.items.update",
             json!({ "id": id, "priority": priority }),
         ),
+        TaskCall::SetTitle {
+            id,
+            title,
+            expected_revision,
+        } => (
+            "tasks.items.update",
+            json!({
+                "id": id,
+                "title": title,
+                "expected_revision": expected_revision,
+            }),
+        ),
         TaskCall::SetBody {
             id,
             body,
@@ -7895,6 +7907,17 @@ mod tests {
         assert_eq!(method, "tasks.items.create");
         assert_eq!(params["scope"], "global");
         assert_eq!(params["project_id"], Value::Null);
+        // In-place title edit wire (v1 autosave patch).
+        let (method, params) = task_call_rpc(&TaskCall::SetTitle {
+            id: "k1".to_owned(),
+            title: "Ship it".to_owned(),
+            expected_revision: 3,
+        });
+        assert_eq!(method, "tasks.items.update");
+        assert_eq!(
+            params,
+            json!({ "id": "k1", "title": "Ship it", "expected_revision": 3 })
+        );
         // Batch send wire: ids + mode ride the single-send
         // common params (v1 RunComposer batch arm).
         let (method, params) = task_call_rpc(&TaskCall::SendBatch {
