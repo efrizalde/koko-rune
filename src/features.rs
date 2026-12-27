@@ -6629,6 +6629,16 @@ impl Features {
                 }
                 true
             }
+            In::Lagged { terminal_id } if *terminal_id == id => {
+                // Dropped output: reset + replay, as the
+                // pane does (v1 Screen `terminal.lagged`);
+                // the sheet keeps its tab either way.
+                session.reset_for_replay();
+                let machine = self.login_term_machine.clone();
+                self.login_term_outbox
+                    .push((machine, crate::terminal::Out::Subscribe { terminal_id: id }));
+                true
+            }
             In::Subscribed { terminal_id, .. }
             | In::InputSettled { terminal_id, .. }
             | In::Resized { terminal_id, .. }

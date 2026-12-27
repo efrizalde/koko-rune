@@ -473,6 +473,13 @@ pub enum In {
         /// Exit code, when reported.
         exit_code: Option<i32>,
     },
+    /// `terminal.lagged`: the daemon dropped output for
+    /// this client; v1 resets the screen and replays
+    /// from a fresh subscribe, never paints the gap.
+    Lagged {
+        /// Terminal whose output was dropped.
+        terminal_id: String,
+    },
 }
 
 /// One `terminal.activity` report kind (v1
@@ -1495,6 +1502,24 @@ impl Session {
         }
     }
 
+    /// Fresh screen for a subscribe replay (v1
+    /// `model.write('\x1bc')` before `attach` on lag /
+    /// reconnect; a first attach starts from a fresh
+    /// model): RIS clears grid, modes and title, and
+    /// the selection/find the replay would orphan go
+    /// with it, so replayed scrollback never doubles
+    /// what the pane already painted.
+    pub fn reset_for_replay(&mut self) {
+        self.carry.clear();
+        self.pending_escape.clear();
+        self.pending_reply.clear();
+        self.held_frame = None;
+        self.selection = None;
+        self.selecting = false;
+        self.find_match = None;
+        self.push_bytes(b"\x1bc");
+    }
+
     /// Resize the grid to the embedded box.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.resize_grid(cols, rows);
@@ -2118,23 +2143,15 @@ impl Session {
         }
     }
 
-    /// Writes the process-exit line into the grid.
+    /// Writes the process-exit line into the grid (v1
+    /// `terminal.exited` handler, verbatim bytes: CRLF,
+    /// dim `[process exited with N]`, reset, CRLF).
     fn exit_line(&mut self, code: Option<i32>) {
-        let row = &self.grid.buf().screen[self.grid.y];
-        if row.has_content() || self.grid.x > 0 {
-            self.grid.control('\r');
-            self.grid.control('\n');
-        }
         let text = match code {
-            Some(code) => format!("[process exited with code {code}]"),
-            None => "[process exited]".to_string(),
+            Some(code) => format!("\r\n\x1b[2m[process exited with {code}]\x1b[0m\r\n"),
+            None => "\r\n\x1b[2m[process exited]\x1b[0m\r\n".to_string(),
         };
-        for ch in text.chars() {
-            self.grid.print_char(ch);
-        }
-        self.grid.control('\r');
-        self.grid.control('\n');
-        self.sync_lines();
+        self.push_bytes(text.as_bytes());
     }
 
     /// Folds decoded output text into the grid: printable
@@ -4158,6 +4175,13 @@ pub struct Terminals {
     /// blink interval skips its toggle (v1
     /// `isWindowVisible` check inside the timer).
     window_hidden: bool,
+    /// Tabs whose program exited, with the epoch-ms
+    /// deadline they close themselves at (v1 Screen
+    /// `closing` timer: 600 ms after `terminal.exited`
+    /// the tab closes, last one reopening a fresh
+    /// shell). Listed-dead tabs never queue here: v1
+    /// only the notification arms the timer.
+    exit_closes: Vec<(String, u64)>,
 }
 
 /// One sustained-output episode (v1 attention
@@ -4176,6 +4200,9 @@ const COMMAND_MIN_MS: u64 = 30_000;
 const SUSTAINED_MS: u64 = 20_000;
 const SUSTAINED_BYTES: u64 = 512;
 const QUIET_MS: u64 = 10_000;
+/// Exited-tab self-close delay (v1 Screen `closing`
+/// timer, 600 ms: long enough to read the exit line).
+const EXIT_CLOSE_MS: u64 = 600;
 
 /// Columns/rows xterm.js picks for a host of this size
 /// (v1 `fitTerminal`, CELL 7 / ROW 21.5): pane padding
@@ -4381,8 +4408,11 @@ impl Terminals {
                 session.grid.cursor_initialized = false;
                 session.restart_blink();
             }
-            self.ensure_subscribed(index);
+            // v1 fits the PTY to the pane before the
+            // replay starts (`attach`), so scrollback
+            // draws at the width it is shown at.
             self.ensure_pane_size(index);
+            self.ensure_subscribed(index);
         }
     }
 
@@ -4503,10 +4533,31 @@ impl Terminals {
             .map(|(_, outcome)| outcome.marker())
     }
 
-    /// An output episode is open: poll must keep
-    /// ticking for the quiet check.
+    /// An output episode is open or an exited tab is
+    /// counting down to its self-close: poll must keep
+    /// ticking for the quiet / exit-close checks.
     pub fn needs_attention_tick(&self) -> bool {
-        !self.episodes.is_empty()
+        !self.episodes.is_empty() || !self.exit_closes.is_empty()
+    }
+
+    /// Exited tabs close themselves at their deadline
+    /// (v1 `onExit` -> `close(id)`, last tab reopening
+    /// a fresh shell through [`Self::close_tab`]).
+    /// True when a tab closed, so the caller repaints.
+    pub fn tick_exit_closes(&mut self, now_ms: u64) -> bool {
+        let mut closed = false;
+        let mut keep = Vec::new();
+        for (id, deadline) in std::mem::take(&mut self.exit_closes) {
+            if now_ms < deadline {
+                keep.push((id, deadline));
+                continue;
+            }
+            if let Some(at) = self.sessions.iter().position(|s| s.info.id == id) {
+                closed |= self.close_tab(at);
+            }
+        }
+        self.exit_closes = keep;
+        closed
     }
 
     /// Quiet check (v1 attention `tick`, 1s timer):
@@ -4988,9 +5039,11 @@ impl Terminals {
 
     /// Per-tab close (v1 tab ✕ / `close(id)`): remove
     /// now, tell the daemon, forget its marker; closing
-    /// the last tab opens a fresh shell (the pane always
-    /// shows a live terminal). A refusal is named and
-    /// the next list restores it.
+    /// the selected tab selects none, so the last
+    /// remaining tab shows (v1 `current` fallback);
+    /// closing the last tab opens a fresh shell (the
+    /// pane always shows a live terminal). A refusal
+    /// is named and the next list restores it.
     pub fn close_tab(&mut self, index: usize) -> bool {
         let Some(session) = self.sessions.get(index) else {
             return false;
@@ -5000,18 +5053,16 @@ impl Terminals {
         self.sessions.remove(index);
         self.unseen.retain(|(seen, _)| *seen != id);
         self.episodes.retain(|(seen, _)| *seen != id);
+        self.exit_closes.retain(|(seen, _)| *seen != id);
         if was_active {
-            self.active = self
-                .sessions
-                .get(index.min(self.sessions.len().saturating_sub(1)))
-                .map(|s| s.info.id.clone());
+            self.active = self.sessions.last().map(|s| s.info.id.clone());
             if let Some(at) = self
                 .active
                 .as_ref()
                 .and_then(|active| self.sessions.iter().position(|s| &s.info.id == active))
             {
-                self.ensure_subscribed(at);
                 self.ensure_pane_size(at);
+                self.ensure_subscribed(at);
             }
         }
         if !id.is_empty() && !self.seeded {
@@ -5107,6 +5158,11 @@ impl Terminals {
             && !session.subscribed
             && !session.info.id.is_empty()
         {
+            // The subscribe replays scrollback: start
+            // from a fresh screen (v1 `attach`), so a
+            // reconnect / lag resubscribe never doubles
+            // the lines already painted.
+            session.reset_for_replay();
             session.subscribed = true;
             self.outbox.push(Out::Subscribe {
                 terminal_id: session.info.id.clone(),
@@ -5178,6 +5234,8 @@ impl Terminals {
                     .retain(|(id, _)| self.sessions.iter().any(|s| &s.info.id == id));
                 self.episodes
                     .retain(|(id, _)| self.sessions.iter().any(|s| &s.info.id == id));
+                self.exit_closes
+                    .retain(|(id, _)| self.sessions.iter().any(|s| &s.info.id == id));
                 if self
                     .active
                     .as_ref()
@@ -5185,15 +5243,18 @@ impl Terminals {
                 {
                     self.active = self.sessions.first().map(|s| s.info.id.clone());
                 }
-                for index in 0..self.sessions.len() {
-                    self.ensure_subscribed(index);
-                }
+                // Fit before replay for the shown tab
+                // (v1 `attach`); background tabs fit on
+                // select, as their screens mount then.
                 if let Some(at) = self
                     .active
                     .as_ref()
                     .and_then(|id| self.sessions.iter().position(|s| &s.info.id == id))
                 {
                     self.ensure_pane_size(at);
+                }
+                for index in 0..self.sessions.len() {
+                    self.ensure_subscribed(index);
                 }
                 None
             }
@@ -5340,12 +5401,35 @@ impl Terminals {
                 terminal_id,
                 exit_code,
             } => {
-                if let Some(session) = self.sessions.iter_mut().find(|s| s.info.id == terminal_id)
-                    && session.info.alive
+                let was_alive = self
+                    .sessions
+                    .iter()
+                    .any(|s| s.info.id == terminal_id && s.info.alive);
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.info.id == terminal_id) {
+                    session.exited(exit_code);
+                }
+                // A tab whose program ended closes itself
+                // after 600 ms (v1 Screen `closing`); the
+                // embedded login terminal keeps its tab,
+                // and seeded scenes never dial or close.
+                if was_alive
+                    && !self.seeded
+                    && !terminal_id.is_empty()
+                    && !self.exit_closes.iter().any(|(id, _)| id == &terminal_id)
                 {
-                    session.info.alive = false;
-                    session.info.exit_code = exit_code;
-                    session.exit_line(exit_code);
+                    self.exit_closes
+                        .push((terminal_id, now_ms.saturating_add(EXIT_CLOSE_MS)));
+                }
+                None
+            }
+            In::Lagged { terminal_id } => {
+                // Output was dropped for this client:
+                // reset and replay from a fresh subscribe
+                // (v1 `terminal.lagged` -> `\x1bc` + attach).
+                if let Some(at) = self.sessions.iter().position(|s| s.info.id == terminal_id) {
+                    self.sessions[at].subscribed = false;
+                    self.ensure_pane_size(at);
+                    self.ensure_subscribed(at);
                 }
                 None
             }
@@ -6242,8 +6326,8 @@ mod tests {
         assert!(!session.info.alive);
         assert_eq!(
             session.lines,
-            ["[process exited with code 2]"],
-            "exit line once"
+            ["", "[process exited with 2]"],
+            "v1 exit line once, CRLF first"
         );
         assert!(!term.send_input("ls"));
         // Close removes locally and queues the daemon close.
@@ -6366,7 +6450,7 @@ mod tests {
     }
 
     #[test]
-    fn relist_preserves_buffers_and_resubscribes() {
+    fn relist_resets_for_replay_and_resubscribes() {
         let mut term = Terminals::default();
         term.open(Some("t1".into()));
         term.outbox.clear();
@@ -6390,20 +6474,23 @@ mod tests {
         resized.rows = 32;
         term.apply(In::Listed(Ok(vec![resized])));
         let session = term.active_session().unwrap();
-        assert_eq!(session.lines, ["hello"], "buffer survives re-list");
+        assert!(
+            session.lines.is_empty(),
+            "screen resets so the replay never doubles it (v1 attach)"
+        );
         assert_eq!(
             term.outbox,
             [
-                Out::Subscribe {
-                    terminal_id: "term-1".into()
-                },
                 Out::Resize {
                     terminal_id: "term-1".into(),
                     cols: COLS,
                     rows: ROWS,
                 },
+                Out::Subscribe {
+                    terminal_id: "term-1".into()
+                },
             ],
-            "resubscribe + pane size wins"
+            "pane size fits before the replay subscribe (v1 attach)"
         );
     }
 
@@ -7185,6 +7272,93 @@ mod tests {
         assert!(matches!(term.outbox[0], Out::Close { .. }));
         assert!(matches!(term.outbox[1], Out::Create { .. }));
         assert!(!term.close_tab(0));
+    }
+
+    #[test]
+    fn lagged_and_reconnect_replay_never_doubles_and_exited_tabs_close() {
+        let mut term = Terminals::default();
+        term.open(Some("t1".into()));
+        term.apply(In::Listed(Ok(vec![
+            info("term-1"),
+            info("term-2"),
+            info("term-3"),
+        ])));
+        term.outbox.clear();
+        let output = |term: &mut Terminals, id: &str| {
+            term.apply(In::Output {
+                terminal_id: id.into(),
+                bytes: b"$ ls\r\nfile\r\n$ ".to_vec(),
+            });
+        };
+        output(&mut term, "term-1");
+        assert_eq!(term.sessions[0].lines, ["$ ls", "file"]);
+        // Lagged: screen resets, fresh subscribe replays,
+        // the replayed bytes paint once (v1 `\x1bc`+attach).
+        term.apply(In::Lagged {
+            terminal_id: "term-1".into(),
+        });
+        assert_eq!(
+            term.outbox,
+            [Out::Subscribe {
+                terminal_id: "term-1".into()
+            }]
+        );
+        assert!(term.sessions[0].lines.is_empty());
+        term.outbox.clear();
+        output(&mut term, "term-1");
+        assert_eq!(term.sessions[0].lines, ["$ ls", "file"]);
+        // Reconnect relist: resubscribe replay also starts
+        // from a fresh screen, never doubles scrollback.
+        term.relist();
+        term.outbox.clear();
+        term.apply(In::Listed(Ok(vec![
+            info("term-1"),
+            info("term-2"),
+            info("term-3"),
+        ])));
+        assert!(term.sessions[0].lines.is_empty());
+        output(&mut term, "term-1");
+        assert_eq!(term.sessions[0].lines, ["$ ls", "file"]);
+        // Closing the selected tab shows the last one
+        // (v1 `select(null)` + `current` fallback).
+        term.outbox.clear();
+        assert_eq!(term.active.as_deref(), Some("term-1"));
+        assert!(term.close_tab(0));
+        assert_eq!(term.active.as_deref(), Some("term-3"));
+        // Exited tab closes itself at +600 ms, not before;
+        // the last exited tab reopens a fresh shell.
+        term.outbox.clear();
+        term.apply_at(
+            In::Exited {
+                terminal_id: "term-3".into(),
+                exit_code: Some(0),
+            },
+            1_000,
+        );
+        assert!(term.needs_attention_tick());
+        assert!(!term.tick_exit_closes(1_599));
+        assert_eq!(term.sessions.len(), 2);
+        assert!(term.tick_exit_closes(1_600));
+        assert_eq!(term.active.as_deref(), Some("term-2"));
+        assert_eq!(
+            term.outbox,
+            [Out::Close {
+                terminal_id: "term-3".into()
+            }]
+        );
+        term.outbox.clear();
+        term.apply_at(
+            In::Exited {
+                terminal_id: "term-2".into(),
+                exit_code: None,
+            },
+            2_000,
+        );
+        assert!(term.tick_exit_closes(2_600));
+        assert!(term.sessions.is_empty());
+        assert!(matches!(term.outbox[0], Out::Close { .. }));
+        assert!(matches!(term.outbox[1], Out::Create { .. }));
+        assert!(!term.needs_attention_tick());
     }
 
     #[test]
