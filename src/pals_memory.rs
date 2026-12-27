@@ -1775,11 +1775,12 @@ pub fn delete_overlay(s: &State, t: Tokens) -> Option<El> {
                     t,
                     move |s: &mut State, _tx: &mut rune::Tx| {
                         let saved = s.settings.memory.slot(slot);
+                        let scope = saved.scope.clone();
                         if let Some(editor) = &mut saved.open {
                             editor.confirm_delete = false;
                             let call = MemCall::Delete {
                                 slot,
-                                scope: saved.scope.clone(),
+                                scope,
                                 name: editor.name.clone(),
                                 expected: editor.expected.clone(),
                                 force: Force::No,

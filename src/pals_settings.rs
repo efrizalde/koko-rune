@@ -2203,7 +2203,7 @@ fn lifecycle_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
                         )
                         .child(button("pal-lifecycle-delete", "Delete…", t, {
                             let (pal_id, name, built_in) =
-                                (drawer.pal_id.clone(), name.clone(), drawer.built_in);
+                                (drawer.pal_id.clone(), name, drawer.built_in);
                             move |s: &mut State| {
                                 // v1 `askDeletePal`: the shared
                                 // AlertDialog, not an inline card.
