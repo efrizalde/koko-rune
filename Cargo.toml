@@ -23,7 +23,10 @@ rune-notify = { git = "https://github.com/efrizalde/rune", rev = "8ed148e25b60bb
 # the tree through rune; direct so src/search_rpc.rs can
 # mirror v1 findRanges without a second Unicode stack).
 rune-unicode = { git = "https://github.com/efrizalde/rune", rev = "8ed148e25b60bba0c476a9b3cb405fe2b9a9c0da" }
-serde_json = "1"
+# preserve_order: persisted JSON objects (space-views)
+# keep first-remembered key order like v1 JS objects,
+# without relying on xtask feature unification.
+serde_json = { version = "1", features = ["preserve_order"] }
 # Editor find/replace regex mode (v1 fileFind.ts RegExp);
 # no hand-rolled pattern engine.
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case", "perf"] }
