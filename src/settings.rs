@@ -6883,13 +6883,14 @@ fn acp_idle_hint(value: &str) -> &'static str {
     }
 }
 
-/// Threads-row pitch by description lines (17+15 pad,
-/// 21 title, 4 gap, 22.4/line, 1 divider): two-line
-/// rows pitch 102.8, the stop-silent hint wraps four
-/// lines (three for Off) at the 451 desc width.
-/// Frame-tested against the popover anchor below.
-fn acp_row_pitch(value: &str) -> f32 {
-    if value == "off" { 125.2 } else { 147.6 }
+/// Stop-silent row pitch (17+15 pad, 21 title, 4
+/// gap, 22.4/line, 1 divider): both hints wrap
+/// three lines at the 451 desc width, so 125.2
+/// either way. Frame-tested against the popover
+/// anchor below (CI measured the four-line guess
+/// one line high).
+fn acp_row_pitch() -> f32 {
+    125.2
 }
 
 /// v1 `OLDER_AFTER_CHOICES` (koko-client older.ts), menu
@@ -8267,7 +8268,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             190.0,
             3,
             -(50.9
-                + acp_row_pitch(&st.acp_idle_limit)
+                + acp_row_pitch()
                 + if st.older_after.is_some() { 102.8 } else { 0.0 }
                 + if st.archive_settled_after.is_some() {
                     102.8
@@ -8282,7 +8283,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<(usize, El)> {
             settle_index(&ACP_IDLE_LIMIT_CHOICES, Some(&st.acp_idle_limit)),
             190.0,
             3,
-            -((acp_row_pitch(&st.acp_idle_limit) - 1.0) / 2.0
+            -((acp_row_pitch() - 1.0) / 2.0
                 + if st.older_after.is_some() { 102.8 } else { 0.0 }
                 + if st.archive_settled_after.is_some() {
                     102.8
