@@ -67,7 +67,8 @@
 //! Live, the tasks page is wired to kokod (R5, docs/
 //! r5-tasks.md): `tasks.items.list` at connect + on retry,
 //! `tasks.items.changed` folds, quick-add creates, detail
-//! status/priority/criteria update, delete + Undo restore —
+//! status/priority/criteria update, in-place title/
+//! description editing (docs/tasks-r50.md), delete + Undo —
 //! all through `task_outbox`, settled by daemon events, no
 //! optimistic paint (v1 `tasks/store.ts` waits, then upserts).
 //! Loading ("Loading tasks…"), first-load failure (v1
@@ -462,8 +463,16 @@ pub enum TaskCall {
     SetStatus { id: String, status: TaskStatus },
     /// `tasks.items.update { id, priority }`.
     SetPriority { id: String, priority: usize },
+    /// `tasks.items.update { id, title, expected_revision }`
+    /// (in-place title edit, v1 autosave patch shape).
+    SetTitle {
+        id: String,
+        title: String,
+        expected_revision: i64,
+    },
     /// `tasks.items.update { id, body, expected_revision }`
-    /// (criterion toggle rewrites the checklist line).
+    /// (criterion toggle rewrites the checklist line;
+    /// in-place description edit recomposes the body).
     SetBody {
         id: String,
         body: String,
@@ -543,9 +552,10 @@ impl TaskCall {
         match self {
             Self::List => "load the tasks".to_owned(),
             Self::Create { title, .. } => format!("add “{title}”"),
-            Self::SetStatus { .. } | Self::SetPriority { .. } | Self::SetBody { .. } => {
-                "save the task".to_owned()
-            }
+            Self::SetStatus { .. }
+            | Self::SetPriority { .. }
+            | Self::SetTitle { .. }
+            | Self::SetBody { .. } => "save the task".to_owned(),
             Self::Delete { .. } => "delete the task".to_owned(),
             Self::Restore { .. } => "restore the task".to_owned(),
             Self::Send { .. } => "send the task to an agent".to_owned(),
@@ -922,6 +932,13 @@ impl TaskFailure {
 pub enum TaskMenu {
     Status,
     Priority,
+}
+
+/// Detail in-place edit field (v1 `Content.tsx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskEditField {
+    Title,
+    Description,
 }
 
 /// Priority labels (v1 `PRIORITY_LABEL`, menu order 0..=4).
@@ -1874,6 +1891,28 @@ pub struct Rest {
     /// A send/followup is out (composer busy; draft kept
     /// until the settle, v1 composer send discipline).
     pub task_run_busy: bool,
+    /// In-place detail edit buffers (v1 `TitleField` +
+    /// `DescriptionEditor`): seeded from the open task by
+    /// `sync_task_edit`, committed on blur/Enter/Escape
+    /// (title Escape reverts). `task_edit_for` is the task
+    /// identity they belong to; `task_edit_saved` is the
+    /// last seeded/committed (title, description), so a
+    /// buffer differing from it is dirty and an external
+    /// change reseeds only a clean buffer (v1 autosave).
+    pub task_title_edit: TextEdit,
+    pub task_desc_edit: TextEdit,
+    pub task_edit_for: Option<String>,
+    pub task_edit_saved: (String, String),
+    /// Which edit field holds focus, if either.
+    pub task_edit_focus: Option<TaskEditField>,
+    /// A content commit waited on an in-flight title/body
+    /// call for the same task (v1 serialized queue): tick
+    /// retries that field once the call settles, never
+    /// per frame after a failure.
+    pub task_edit_deferred: Option<TaskEditField>,
+    /// Task id with a title/body update queued or in
+    /// flight; cleared by its settle/failure.
+    pub task_content_inflight: Option<String>,
     pub dialog: Option<Dialog>,
     pub dialog_input: TextEdit,
     /// Add-secret sheet form; reset on open and close so
@@ -2103,6 +2142,13 @@ impl Default for Rest {
             task_run_combined: false,
             task_run_draft: TextEdit::default(),
             task_run_busy: false,
+            task_title_edit: TextEdit::default(),
+            task_desc_edit: TextEdit::default(),
+            task_edit_for: None,
+            task_edit_saved: (String::new(), String::new()),
+            task_edit_focus: None,
+            task_edit_deferred: None,
+            task_content_inflight: None,
             dialog: None,
             dialog_input: TextEdit::default(),
             secret: SecretForm::default(),
@@ -2620,6 +2666,9 @@ impl Rest {
             });
             find_changed = true;
         }
+        // Detail edit buffers seed/refresh + deferred
+        // content commits flush (v1 autosave queue).
+        let task_edit_changed = self.sync_task_edit();
         let sync_changed = self.term.tick_sync();
         // Cursor blink (v1 600 ms interval): local
         // paint, ticks even offline/seeded-off.
@@ -2628,6 +2677,7 @@ impl Rest {
             || find_closed
             || history_asked
             || find_changed
+            || task_edit_changed
             || sync_changed
             || blink_changed
     }
@@ -3882,8 +3932,10 @@ impl Rest {
             }
             TaskCall::SetStatus { .. }
             | TaskCall::SetPriority { .. }
+            | TaskCall::SetTitle { .. }
             | TaskCall::SetBody { .. }
             | TaskCall::Restore { .. } => {
+                self.clear_content_inflight(call);
                 if let Some(task) = task {
                     self.apply_task(task);
                 }
@@ -3999,6 +4051,16 @@ impl Rest {
     /// state; create keeps the quick-add draft (v1 restores
     /// the title); mutations name the failure inline.
     pub fn apply_task_failed(&mut self, call: &TaskCall, failure: TaskFailure) {
+        // A failed title/body save keeps the typed edits
+        // (v1 autosave): the saved snapshot falls back to
+        // the row's values, so the buffers read dirty again
+        // and the next blur/Enter retries; no auto-retry.
+        if matches!(call, TaskCall::SetTitle { .. } | TaskCall::SetBody { .. }) {
+            self.clear_content_inflight(call);
+            if let Some(task) = self.task_edit_index().and_then(|i| self.tasks.get(i)) {
+                self.task_edit_saved = (task.title.clone(), split_criteria(&task.body).0);
+            }
+        }
         match call {
             TaskCall::List => {
                 self.load_task_hints_once();
@@ -4017,6 +4079,162 @@ impl Rest {
             }
             _ => {
                 self.task_problem = Some(failure.sentence(&call.action()));
+            }
+        }
+    }
+
+    /// Clear the content in-flight mark a settled/failed
+    /// title/body call held.
+    fn clear_content_inflight(&mut self, call: &TaskCall) {
+        let id = match call {
+            TaskCall::SetTitle { id, .. } | TaskCall::SetBody { id, .. } => Some(id.as_str()),
+            _ => None,
+        };
+        if id.is_some() && self.task_content_inflight.as_deref() == id {
+            self.task_content_inflight = None;
+        }
+    }
+
+    /// Seed/refresh the detail edit buffers from the open
+    /// task (tick): a newly opened task seeds both fields,
+    /// an external change reseeds a clean buffer (the
+    /// description not while it is being typed in, v1),
+    /// and a deferred field commits once the in-flight
+    /// content call has settled and focus has left.
+    /// Row the edit buffers belong to, open or not (a
+    /// deferred commit flushes after the detail closes,
+    /// v1 autosave flush on unmount).
+    fn task_edit_index(&self) -> Option<usize> {
+        let ident = self.task_edit_for.as_deref()?;
+        self.tasks.iter().position(|task| task_ident(task) == ident)
+    }
+
+    pub fn sync_task_edit(&mut self) -> bool {
+        let Some(task) = self.task_open.and_then(|i| self.tasks.get(i)) else {
+            self.task_edit_focus = None;
+            if self.task_content_inflight.is_none()
+                && let Some(field) = self.task_edit_deferred.take()
+            {
+                self.commit_task_field(field);
+                return true;
+            }
+            // A dirty buffer is an in-memory draft: it
+            // survives closing and reseeds nothing on
+            // reopen (persisted draft owed, docs/tasks-r50).
+            let dirty = self.task_title_edit.text != self.task_edit_saved.0
+                || self.task_desc_edit.text != self.task_edit_saved.1;
+            if self.task_edit_deferred.is_none() && !dirty && self.task_edit_for.is_some() {
+                self.task_edit_for = None;
+                return true;
+            }
+            return false;
+        };
+        let ident = task_ident(task);
+        let title = task.title.clone();
+        let desc = split_criteria(&task.body).0;
+        if self.task_edit_for.as_deref() != Some(ident.as_str()) {
+            self.task_title_edit = TextEdit::new(&title);
+            self.task_desc_edit = TextEdit::new(&desc);
+            self.task_edit_saved = (title, desc);
+            self.task_edit_for = Some(ident);
+            self.task_edit_focus = None;
+            self.task_edit_deferred = None;
+            return true;
+        }
+        let mut changed = false;
+        if self.task_title_edit.text == self.task_edit_saved.0 && title != self.task_edit_saved.0 {
+            self.task_title_edit = TextEdit::new(&title);
+            self.task_edit_saved.0 = title;
+            changed = true;
+        }
+        if self.task_edit_focus != Some(TaskEditField::Description)
+            && self.task_desc_edit.text == self.task_edit_saved.1
+            && desc != self.task_edit_saved.1
+        {
+            self.task_desc_edit = TextEdit::new(&desc);
+            self.task_edit_saved.1 = desc;
+            changed = true;
+        }
+        if self.task_content_inflight.is_none()
+            && self.task_edit_focus.is_none()
+            && let Some(field) = self.task_edit_deferred.take()
+        {
+            self.commit_task_field(field);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Commit both edit fields (blur / title Enter, v1
+    /// flush): title first, one revision-guarded call at
+    /// a time, the other field deferred behind it.
+    pub fn commit_task_edit(&mut self) {
+        self.commit_task_field(TaskEditField::Title);
+        self.commit_task_field(TaskEditField::Description);
+    }
+
+    /// Title Escape (v1 `TitleField`): the saved title
+    /// comes back, nothing is sent.
+    pub fn revert_task_title(&mut self) {
+        self.task_title_edit = TextEdit::new(&self.task_edit_saved.0);
+    }
+
+    fn commit_task_field(&mut self, field: TaskEditField) {
+        let Some(i) = self.task_edit_index() else {
+            return;
+        };
+        let title = normalize_task_title(&self.task_title_edit.text);
+        if field == TaskEditField::Title && title != self.task_title_edit.text {
+            self.task_title_edit = TextEdit::new(&title);
+        }
+        let desc = self.task_desc_edit.text.clone();
+        let body = compose_task_body(&desc, &self.tasks[i].criteria);
+        let saved_body = compose_task_body(&self.task_edit_saved.1, &self.tasks[i].criteria);
+        let dirty = match field {
+            TaskEditField::Title => title != self.task_edit_saved.0,
+            TaskEditField::Description => body != saved_body,
+        };
+        if !dirty {
+            return;
+        }
+        if self.tasks_seeded || self.tasks[i].id.is_empty() {
+            match field {
+                TaskEditField::Title => {
+                    self.tasks[i].title.clone_from(&title);
+                    self.task_edit_saved.0 = title;
+                }
+                TaskEditField::Description => {
+                    self.tasks[i].criteria = split_criteria(&body).1;
+                    self.tasks[i].body = body;
+                    self.task_edit_saved.1 = desc;
+                }
+            }
+            return;
+        }
+        let id = self.tasks[i].id.clone();
+        if self.task_content_inflight.as_deref() == Some(id.as_str()) {
+            self.task_edit_deferred = Some(field);
+            return;
+        }
+        let expected_revision = self.tasks[i].revision;
+        self.task_problem = None;
+        self.task_content_inflight = Some(id.clone());
+        match field {
+            TaskEditField::Title => {
+                self.task_edit_saved.0.clone_from(&title);
+                self.task_outbox.push(TaskCall::SetTitle {
+                    id,
+                    title,
+                    expected_revision,
+                });
+            }
+            TaskEditField::Description => {
+                self.task_edit_saved.1 = desc;
+                self.task_outbox.push(TaskCall::SetBody {
+                    id,
+                    body,
+                    expected_revision,
+                });
             }
         }
     }
@@ -4055,6 +4273,38 @@ pub fn split_criteria(body: &str) -> (String, Vec<(String, bool)>) {
         }
     }
     (prose.join("\n").trim().to_owned(), criteria)
+}
+
+/// Body recomposed from an edited description + the
+/// criteria (v1 `composeTaskBody`, minus criterion
+/// `extra` lines this client does not model): trimmed
+/// prose, blank line, checklist, trailing newline; empty
+/// criteria drop, an empty body stays empty.
+pub fn compose_task_body(description: &str, criteria: &[(String, bool)]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let text = description.trim();
+    if !text.is_empty() {
+        parts.push(text.to_owned());
+    }
+    let items: Vec<String> = criteria
+        .iter()
+        .filter(|(text, _)| !text.trim().is_empty())
+        .map(|(text, done)| format!("- [{}] {}", if *done { "x" } else { " " }, text.trim()))
+        .collect();
+    if !items.is_empty() {
+        parts.push(items.join("\n"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", parts.join("\n\n"))
+    }
+}
+
+/// Title as committed (v1 `TitleField` commit): every
+/// whitespace run collapses to one space, ends trimmed.
+pub fn normalize_task_title(title: &str) -> String {
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Body with the `index`-th criterion flipped, for the
@@ -7575,6 +7825,11 @@ fn tasks_key(s: &mut State, ev: &KeyEvent) -> bool {
         return true;
     }
     if ev.key == Key::Escape {
+        // In-place title/description editing owns Escape
+        // (revert / commit, v1 `Content.tsx`).
+        if s.rest.task_edit_focus.is_some() {
+            return false;
+        }
         if !s.rest.task_run_batch.is_empty() {
             s.rest.task_run_batch.clear();
         } else if s.rest.task_run_open.is_some() && s.rest.task_open.is_none() {
@@ -11972,6 +12227,9 @@ fn toggle_criterion_at(s: &mut State, i: usize, ci: usize) {
         expected_revision: task.revision,
     };
     s.rest.task_problem = None;
+    // An edit commit behind this toggle defers until it
+    // settles (same revision guard, v1 one queue).
+    s.rest.task_content_inflight = Some(task.id.clone());
     s.rest.task_outbox.push(call);
 }
 
@@ -13019,6 +13277,46 @@ fn task_board(s: &State, visible: &[usize], t: Tokens) -> El {
 
 fn task_detail(s: &State, i: usize, t: Tokens) -> El {
     let task = &s.rest.tasks[i];
+    // In-place editing (v1 `Content.tsx`): title and
+    // description edit where they sit, no edit mode or
+    // boxed field. Buffers seed in tick; until they name
+    // this task the saved text paints as before. The
+    // description is plain text here — v1's rich markdown
+    // editor (images, slash menu) is owed.
+    let editing = s.rest.task_edit_for.as_deref() == Some(task_ident(task).as_str());
+    let title_el = if editing {
+        text_input(&s.rest.task_title_edit, font(24.0, 600.0))
+            .single_line()
+            .key("task-title")
+            .label("Title")
+            .color(t.text)
+            .placeholder("Task title", t.dim(0.4))
+            .on_edit(|s: &mut State| &mut s.rest.task_title_edit)
+            .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                s.rest.task_typing = focused;
+                if focused {
+                    s.rest.task_edit_focus = Some(TaskEditField::Title);
+                } else {
+                    if s.rest.task_edit_focus == Some(TaskEditField::Title) {
+                        s.rest.task_edit_focus = None;
+                    }
+                    s.rest.commit_task_edit();
+                }
+            })
+            .on_submit(|s: &mut State, _: &mut rune::Tx| s.rest.commit_task_edit())
+            .on_key(|s: &mut State, ev: &KeyEvent, _: &mut rune::Tx| {
+                if ev.key == Key::Escape {
+                    s.rest.revert_task_title();
+                    true
+                } else {
+                    false
+                }
+            })
+            .w_full()
+            .shrink()
+    } else {
+        label(&task.title, 24.0, 600.0, t.text).wrap()
+    };
     let mut column = col()
         .w(680.0)
         .pt(26.0)
@@ -13052,7 +13350,7 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
                 })),
         )
         .child(el().h(10.0))
-        .child(label(&task.title, 24.0, 600.0, t.text).wrap())
+        .child(title_el)
         .child(
             row()
                 .items_center()
@@ -13083,12 +13381,49 @@ fn task_detail(s: &State, i: usize, t: Tokens) -> El {
                 )),
         );
     // Live bodies carry criteria as checklist lines; the
-    // prose paints without them (they paint below).
-    let prose = split_criteria(&task.body).0;
-    if !prose.is_empty() {
-        column = column
-            .child(el().h(8.0))
-            .child(label(&prose, 14.0, 400.0, t.dim(0.85)).wrap());
+    // description edits without them (they paint below,
+    // and a commit recomposes the body around them).
+    if editing {
+        column = column.child(el().h(8.0)).child(
+            text_input(&s.rest.task_desc_edit, font(14.0, 400.0).lh(21.0))
+                .key("task-desc")
+                .label("Description")
+                .color(t.dim(0.85))
+                .placeholder("Add a description…", t.dim(0.4))
+                .return_inserts_newline(true)
+                .on_edit(|s: &mut State| &mut s.rest.task_desc_edit)
+                .on_focus_change(|s: &mut State, focused, _: &mut rune::Tx| {
+                    s.rest.task_typing = focused;
+                    if focused {
+                        s.rest.task_edit_focus = Some(TaskEditField::Description);
+                    } else {
+                        if s.rest.task_edit_focus == Some(TaskEditField::Description) {
+                            s.rest.task_edit_focus = None;
+                        }
+                        s.rest.commit_task_edit();
+                    }
+                })
+                .on_key(|s: &mut State, ev: &KeyEvent, _: &mut rune::Tx| {
+                    // v1 Escape commits and exits; focus
+                    // stays here (no blur seam named yet).
+                    if ev.key == Key::Escape {
+                        s.rest.commit_task_edit();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .w_full()
+                .min_h(24.0)
+                .shrink(),
+        );
+    } else {
+        let prose = split_criteria(&task.body).0;
+        if !prose.is_empty() {
+            column = column
+                .child(el().h(8.0))
+                .child(label(&prose, 14.0, 400.0, t.dim(0.85)).wrap());
+        }
     }
     if s.rest.task_problem.is_some() || !s.rest.task_deleted.is_empty() {
         column = column.child(task_notice(s, t));
@@ -15796,6 +16131,117 @@ mod tests {
             "Prose.\n\n- [x] First\n- [x] Second\nTail."
         );
         assert!(toggle_criterion(body, 2).is_none());
+        // v1 composeTaskBody: prose + checklist + trailing
+        // newline; empty criteria/body drop out.
+        assert_eq!(
+            compose_task_body("  Prose. ", &criteria),
+            "Prose.\n\n- [ ] First\n- [x] Second\n"
+        );
+        assert_eq!(compose_task_body("", &[]), "");
+        assert_eq!(normalize_task_title("  a \n b\tc "), "a b c");
+    }
+
+    #[test]
+    fn task_detail_inplace_edit_commits_serialized() {
+        let mut rest = Rest::default();
+        let mut task = live_task("k1", 3, "2026-12-09T10:00:00Z");
+        task.body = "Old prose.\n\n- [ ] First\n- [x] Second\n".to_owned();
+        task.criteria = split_criteria(&task.body).1;
+        rest.apply_task_list(vec![task]);
+        rest.task_open = Some(0);
+        assert!(rest.sync_task_edit(), "open seeds buffers");
+        assert_eq!(rest.task_title_edit.text, "Loose");
+        assert_eq!(rest.task_desc_edit.text, "Old prose.");
+        // Clean commit sends nothing; Escape reverts title.
+        rest.commit_task_edit();
+        assert!(rest.task_outbox.is_empty());
+        rest.task_title_edit = TextEdit::new("Typed over");
+        rest.revert_task_title();
+        assert_eq!(rest.task_title_edit.text, "Loose");
+        // Both fields dirty: title queues normalized, the
+        // description defers behind its revision guard.
+        rest.task_title_edit = TextEdit::new("  Ship   it ");
+        rest.task_desc_edit = TextEdit::new("New prose.");
+        rest.commit_task_edit();
+        assert_eq!(rest.task_title_edit.text, "Ship it");
+        assert_eq!(
+            rest.task_outbox,
+            vec![TaskCall::SetTitle {
+                id: "k1".to_owned(),
+                title: "Ship it".to_owned(),
+                expected_revision: 3,
+            }]
+        );
+        assert_eq!(rest.task_edit_deferred, Some(TaskEditField::Description));
+        // Deferred flush waits for the settle (detail
+        // closed meanwhile, v1 flush on unmount), then
+        // queues the recomposed body at the fresh revision.
+        rest.task_open = None;
+        assert!(!rest.sync_task_edit());
+        let title_call = rest.task_outbox.remove(0);
+        let mut settled = live_task("k1", 4, "2026-12-09T11:00:00Z");
+        settled.title = "Ship it".to_owned();
+        settled.body = "Old prose.\n\n- [ ] First\n- [x] Second\n".to_owned();
+        settled.criteria = split_criteria(&settled.body).1;
+        rest.apply_task_settled(&title_call, Some(settled), None);
+        assert!(rest.sync_task_edit(), "deferred description flushes");
+        assert_eq!(
+            rest.task_outbox,
+            vec![TaskCall::SetBody {
+                id: "k1".to_owned(),
+                body: "New prose.\n\n- [ ] First\n- [x] Second\n".to_owned(),
+                expected_revision: 4,
+            }]
+        );
+        // Failure keeps the typed description dirty for a
+        // manual retry and names the problem; no auto-loop.
+        let body_call = rest.task_outbox.remove(0);
+        rest.apply_task_failed(&body_call, "boom".into());
+        assert_eq!(rest.task_desc_edit.text, "New prose.");
+        assert_eq!(rest.task_edit_saved.1, "Old prose.");
+        assert!(
+            rest.task_problem
+                .as_deref()
+                .unwrap()
+                .contains("save the task")
+        );
+        assert!(!rest.sync_task_edit(), "failure never auto-retries");
+        assert!(rest.task_outbox.is_empty());
+        // Reopening keeps the dirty description draft.
+        rest.task_open = Some(0);
+        assert!(!rest.sync_task_edit());
+        assert_eq!(rest.task_desc_edit.text, "New prose.");
+        // External change reseeds a clean title, never a
+        // dirty description.
+        let mut external = live_task("k1", 5, "2026-12-09T12:00:00Z");
+        external.title = "Renamed elsewhere".to_owned();
+        external.body = "Their prose.\n\n- [ ] First\n- [x] Second\n".to_owned();
+        external.criteria = split_criteria(&external.body).1;
+        rest.apply_task_changed(Some(external), None);
+        assert!(rest.sync_task_edit());
+        assert_eq!(rest.task_title_edit.text, "Renamed elsewhere");
+        assert_eq!(rest.task_desc_edit.text, "New prose.", "dirty wins");
+    }
+
+    #[test]
+    fn task_detail_inplace_edit_seeded_local() {
+        let mut rest = Rest {
+            tasks_seeded: true,
+            ..Rest::default()
+        };
+        let mut task = live_task("", 0, "");
+        task.body = "Seed prose.\n\n- [ ] First\n".to_owned();
+        task.criteria = split_criteria(&task.body).1;
+        rest.tasks = vec![task];
+        rest.task_open = Some(0);
+        assert!(rest.sync_task_edit());
+        rest.task_title_edit = TextEdit::new("Local title");
+        rest.task_desc_edit = TextEdit::new("");
+        rest.commit_task_edit();
+        assert!(rest.task_outbox.is_empty(), "seeded never dials");
+        assert_eq!(rest.tasks[0].title, "Local title");
+        assert_eq!(rest.tasks[0].body, "- [ ] First\n");
+        assert_eq!(rest.tasks[0].criteria, vec![("First".to_owned(), false)]);
     }
 
     #[test]
