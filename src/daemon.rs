@@ -93,6 +93,53 @@ pub enum Conn {
     NeedsPairing,
 }
 
+/// What identifies a repository across machines (v1
+/// `RepoIdentity`, types.ts): root commits are the strong
+/// signal, the normalized `origin` remote the fallback.
+/// Absent until the daemon's first Git refresh.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoIdentity {
+    /// Smallest root commit (`root_commit`).
+    pub root_commit: Option<String>,
+    /// Every root commit (`root_commits`); absent on older
+    /// daemons and shallow clones.
+    pub root_commits: Vec<String>,
+    /// `origin` as `host/owner/repo` (`remote`).
+    pub remote: Option<String>,
+}
+
+impl RepoIdentity {
+    /// Every root commit named, distinct and sorted (v1
+    /// `rootsOf` in machineMerge.ts).
+    pub fn roots(&self) -> Vec<String> {
+        let mut roots: Vec<String> = self
+            .root_commit
+            .iter()
+            .chain(self.root_commits.iter())
+            .cloned()
+            .collect();
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    /// Whether the identity names anything at all (v1
+    /// `identityKey` presence).
+    pub fn named(&self) -> bool {
+        self.root_commit.is_some() || self.remote.is_some()
+    }
+}
+
+/// The thread on another machine that started this one
+/// (v1 `Origin` subset, machineMerge `MachineThread`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadOrigin {
+    /// Machine the delegating thread lives on.
+    pub machine_id: String,
+    /// Delegating thread id there.
+    pub thread_id: String,
+}
+
 /// One project row from `projects.list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRow {
@@ -110,11 +157,16 @@ pub struct ProjectRow {
     /// `Project` (b482d8f `packages/koko-client/src/types.ts`)
     /// carries no machine/checkout-machine field; the v1 hub
     /// merge (`machineMerge.ts`) knows checkouts from each
-    /// machine's own `projects.list`. This client dials one
-    /// daemon, so its projects record no checkout machines
-    /// yet and a remote filter hides them, as v1 does for a
-    /// project with no checkout there.
+    /// machine's own `projects.list`. Filled by
+    /// `crate::merged::merge_lists`; a single-daemon list
+    /// records none yet and a remote filter hides it, as
+    /// v1 does for a project with no checkout there.
     pub checkout_machines: Option<Vec<String>>,
+    /// Repository identity (wire `repo`); a group's is its
+    /// primary member's. The merged-list grouping key.
+    pub repo: Option<RepoIdentity>,
+    /// A group's member identities (wire `repos`).
+    pub repos: Vec<RepoIdentity>,
     /// Space this project belongs to (wire `space_id`,
     /// v1 `Project.space_id`): absent for free chat and
     /// on daemons without spaces.
@@ -221,9 +273,27 @@ pub struct ThreadRow {
     /// v1 hub merge tags threads from other machines'
     /// daemons with `machineId` (`machineMerge.ts`,
     /// `state.ts`: "threads of other machines carry
-    /// `machineId`"). This client dials one daemon, so rows
-    /// stay `None` (local-owned) until federation lands.
+    /// `machineId`"). Filled by `crate::merged::merge_lists`
+    /// for other machines' threads; a single-daemon list
+    /// stays `None` (local-owned).
     pub machine_id: Option<String>,
+    /// The thread's own project on its machine, when the
+    /// merge moved `project_id` to the listed row (v1
+    /// `ownProjectId`); routing back uses this.
+    pub own_project_id: Option<String>,
+    /// Own project's name when it differs from the listed
+    /// row's (v1 `ownProjectName`, subfolder projects).
+    pub own_project_name: Option<String>,
+    /// Owning machine unreachable: last cached copy (v1
+    /// `offline` on the merged row).
+    pub machine_offline: bool,
+    /// When an offline machine's list was last read, ms
+    /// (v1 `lastSeenAt`).
+    pub last_seen_at: Option<i64>,
+    /// Delegating thread on another machine (wire
+    /// `origin`); names a remote child (v1
+    /// `isRemoteChildThread`).
+    pub origin: Option<ThreadOrigin>,
     /// Worktree branch (wire `worktree.branch`), when the
     /// thread runs in its own git worktree.
     pub worktree_branch: Option<String>,
@@ -1465,6 +1535,33 @@ fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
+/// One wire `RepoIdentity`; blank words read as absent,
+/// an identity naming nothing is no identity.
+fn parse_repo_identity(value: Option<&Value>) -> Option<RepoIdentity> {
+    let value = value.filter(|v| v.is_object())?;
+    let word = |key: &str| {
+        let word = str_field(value, key).trim();
+        (!word.is_empty()).then(|| word.to_owned())
+    };
+    let identity = RepoIdentity {
+        root_commit: word("root_commit"),
+        root_commits: value
+            .get("root_commits")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|root| !root.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        remote: word("remote"),
+    };
+    (identity.named() || !identity.root_commits.is_empty()).then_some(identity)
+}
+
 /// One `terminal.activity` notification (v1
 /// `TerminalActivityNotification`): kind + outcome
 /// fields only; a blank id or unknown kind drops.
@@ -1919,6 +2016,16 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         (!space.is_empty()).then(|| space.to_owned())
                     },
                     group: str_field(row, "kind").trim() == "group",
+                    repo: parse_repo_identity(row.get("repo")),
+                    repos: row
+                        .get("repos")
+                        .and_then(Value::as_array)
+                        .map(|rows| {
+                            rows.iter()
+                                .filter_map(|repo| parse_repo_identity(Some(repo)))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 })
                 .collect()
         })
@@ -1953,8 +2060,20 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                     delegation: row.get("delegation").is_some_and(|v| !v.is_null()),
                     subagent: row.get("subagent").is_some_and(|v| !v.is_null()),
                     // No wire machine_id in v1 Thread; the
-                    // federation hub tags it client-side.
+                    // federation merge tags it client-side.
                     machine_id: None,
+                    own_project_id: None,
+                    own_project_name: None,
+                    machine_offline: false,
+                    last_seen_at: None,
+                    origin: row.get("origin").and_then(|origin| {
+                        let machine = str_field(origin, "machine_id").trim();
+                        let thread = str_field(origin, "thread_id").trim();
+                        (!machine.is_empty() && !thread.is_empty()).then(|| ThreadOrigin {
+                            machine_id: machine.to_owned(),
+                            thread_id: thread.to_owned(),
+                        })
+                    }),
                     worktree_branch: row
                         .get("worktree")
                         .and_then(|w| w.get("branch"))
@@ -1976,7 +2095,9 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         (!group.is_empty()).then(|| group.to_owned())
                     },
                     created_at: str_field(row, "created_at").to_owned(),
-                    inbound: row.get("inbound").and_then(Value::as_bool).unwrap_or(false),
+                    // Wire `inbound` is an info object, not
+                    // a bool (v1 `isInboundThread`: presence).
+                    inbound: row.get("inbound").is_some_and(|v| !v.is_null()),
                     last_seq: row.get("last_seq").and_then(Value::as_i64).unwrap_or(0),
                     group_members: row
                         .get("members")
@@ -5681,7 +5802,11 @@ mod tests {
     fn parse_lists_decodes_sidebar_rows_and_head() {
         let lists = parse_lists(
             &json!({"projects": [
-                {"id": "p1", "name": "Alpha", "space_id": "sp-work"},
+                {"id": "p1", "name": "Alpha", "space_id": "sp-work",
+                 "repo": {"root_commit": "r1", "root_commits": ["r2", "r1"],
+                          "remote": "github.com/a/alpha"}},
+                {"id": "g1", "name": "Group", "kind": "group",
+                 "repos": [{"root_commit": "api"}, {"remote": "github.com/a/web"}, {}]},
                 {"id": "p2", "name": "Beta", "space_id": null},
                 {"id": "", "name": "junk"},
             ]}),
@@ -5695,15 +5820,19 @@ mod tests {
                     {"id": "t4", "project_id": "p1", "title": "Kid", "subagent": {"x": 1},
                      "parent_thread_id": "pal-thread", "delegation": {"x": 1}},
                     {"id": "t5", "project_id": "p1", "title": "Old", "status": "archived"},
+                    {"id": "t6", "project_id": "p1", "title": "Remote kid",
+                     "delegation": {"x": 1},
+                     "origin": {"machine_id": "m-mac", "thread_id": "parent-1"},
+                     "inbound": {"machine_id": "m-mac"}},
                 ],
                 "archived": [{"project_id": "p1", "count": 2}, {"project_id": "p2", "count": 0}],
                 "head_seq": 41,
             }),
         );
-        assert_eq!(lists.projects.len(), 2);
+        assert_eq!(lists.projects.len(), 3);
         assert_eq!(lists.projects[0].space_id.as_deref(), Some("sp-work"));
-        assert_eq!(lists.projects[1].space_id, None);
-        assert_eq!(lists.threads.len(), 5);
+        assert_eq!(lists.projects[2].space_id, None);
+        assert_eq!(lists.threads.len(), 6);
         assert!(lists.threads[0].pinned);
         assert_eq!(lists.threads[0].worktree_branch.as_deref(), Some("koko/t1"));
         assert_eq!(lists.threads[0].updated_at, "2026-11-02T09:00:00Z");
@@ -5722,6 +5851,21 @@ mod tests {
         // threads are local-owned, projects record none.
         assert!(lists.threads.iter().all(|t| t.machine_id.is_none()));
         assert_eq!(lists.projects[0].checkout_machines, Some(Vec::new()));
+        // Repo identity rides the row for the merged-list
+        // grouping; blank group members drop.
+        let repo = lists.projects[0].repo.as_ref().expect("repo identity");
+        assert_eq!(repo.roots(), ["r1", "r2"]);
+        assert_eq!(repo.remote.as_deref(), Some("github.com/a/alpha"));
+        assert!(lists.projects[1].group);
+        assert_eq!(lists.projects[1].repos.len(), 2);
+        // Origin + inbound-object presence parse (v1
+        // isRemoteChildThread / isInboundThread).
+        let remote_kid = &lists.threads[5];
+        assert!(remote_kid.inbound);
+        assert_eq!(
+            remote_kid.origin.as_ref().map(|o| o.thread_id.as_str()),
+            Some("parent-1")
+        );
         assert_eq!(lists.head_seq, 41);
         // Absent `complete` (pre-9f61367 kokod) is
         // authoritative; explicit false is honoured.

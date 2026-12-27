@@ -61,6 +61,7 @@ mod gargantua_paint;
 mod keybindings;
 mod machines_rpc;
 mod markdown_preview;
+mod merged;
 mod notify;
 mod onboarding;
 mod onboarding_hero;
@@ -724,6 +725,15 @@ struct Thread {
     /// `daemon::ThreadRow`, never a wire field (v1 Thread
     /// has no `machine_id`; docs/machines-rpc.md).
     machine_id: Option<String>,
+    /// Own project on its machine when merged under
+    /// another row (v1 `ownProjectId`); routing key.
+    own_project_id: Option<String>,
+    /// Own project name when it differs from the row's
+    /// (v1 `ownProjectName`).
+    own_project_name: Option<String>,
+    /// Owning machine unreachable, cached copy (v1
+    /// `offline`).
+    machine_offline: bool,
     /// Unsent composer draft for this thread (v1
     /// `composerDrafts[thread:<id>]`): stashed when the
     /// selection leaves, restored when it returns; the
@@ -836,6 +846,9 @@ impl From<&SeedThread> for Thread {
             settled: false,
             snoozed: false,
             machine_id: None,
+            own_project_id: None,
+            own_project_name: None,
+            machine_offline: false,
             draft: String::new(),
             worktree_branch: None,
             // Fakedaemon seed stamp (xtask seed.rs): old
@@ -5478,6 +5491,9 @@ impl State {
                 settled: t.settled || kept.is_some_and(|(_, _, settled, _)| *settled),
                 snoozed: t.snoozed,
                 machine_id: t.machine_id.clone(),
+                own_project_id: t.own_project_id.clone(),
+                own_project_name: t.own_project_name.clone(),
+                machine_offline: t.machine_offline,
                 draft: {
                     let held = kept.map_or_else(String::new, |(_, _, _, draft)| draft.clone());
                     if held.is_empty() && t.id != live_id {
@@ -5577,8 +5593,19 @@ impl State {
             })
             .cloned()
             .collect();
-        self.projects = lists
-            .projects
+        // Merged-list seam (v1 ListMerger): with the
+        // local machine known, projects record their
+        // checkout machines through the same merge the
+        // per-machine fetch lane will feed remote lists
+        // into; today that is the local checkout alone,
+        // which the machine filter reads exactly like
+        // none-recorded. Before `network.status` lands
+        // there is no local id to record.
+        let project_rows: Vec<daemon::ProjectRow> = match self.local_machine() {
+            Some(local) => merged::merge_lists(local, &lists.projects, &[], None).projects,
+            None => lists.projects.clone(),
+        };
+        self.projects = project_rows
             .iter()
             .map(|p| {
                 let fold = folds.iter().find(|(id, _, _)| id == &p.id);
@@ -6546,6 +6573,59 @@ pub(crate) fn live_draft(s: &State, idx: usize) -> Option<&str> {
     (idx == s.selected && !s.new_chat).then_some(s.draft.text.as_str())
 }
 
+/// Machine glyph badge for a remote thread row (v1
+/// sidebar/MachineBadge.tsx): 14px square, radius 4,
+/// monogram letter tinted `oklch` from the machine id,
+/// full name as the accessible label (v1 also tooltips
+/// it; no tooltip host on rows yet). Letters are
+/// assigned over the current machine set (v1 persists
+/// assignments across renames; that store is owed).
+/// `None` for local rows and lone-machine networks
+/// (v1 `showMachineGlyph`).
+fn machine_badge(s: &State, th: &Thread, t: Tokens) -> Option<El> {
+    let machine_id = th.machine_id.as_deref()?;
+    if !merged::show_machine_glyph(s.rest.machines.len(), machine_id, s.local_machine()) {
+        return None;
+    }
+    let machines: Vec<(&str, &str)> = s
+        .rest
+        .machines
+        .iter()
+        .map(|machine| (machine.id.as_str(), machine.name.as_str()))
+        .collect();
+    let name = machines
+        .iter()
+        .find(|(id, _)| *id == machine_id)
+        .map(|(_, name)| (*name).to_owned())?;
+    let (glyphs, _) = merged::machine_glyphs(&machines, &std::collections::HashMap::new());
+    let glyph = glyphs.get(machine_id)?;
+    let hue = f64::from(glyph.hue);
+    // Two letters set smaller so they stay in the square.
+    let letter_size = if glyph.letter.chars().count() > 1 {
+        7.0
+    } else {
+        9.0
+    };
+    Some(
+        el().key(format!("machine-{}", th.id))
+            .label(name)
+            .size(14.0, 14.0)
+            .radius(4.0)
+            .center()
+            .fill(pals_ui::oklch(
+                if t.dark { 0.36 } else { 0.92 },
+                if t.dark { 0.07 } else { 0.05 },
+                hue,
+            ))
+            .child(label(
+                &glyph.letter,
+                letter_size,
+                600.0,
+                pals_ui::oklch(if t.dark { 0.84 } else { 0.42 }, 0.12, hue),
+            )),
+    )
+}
+
 /// Custom thread row (kit defaults don't match v1): 28 tall, radius 8,
 /// 16 mark slot + 4 gap, 14px truncated title, status glyph trailing.
 fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
@@ -6808,6 +6888,13 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
     }
     if let Some(branch) = &th.worktree_branch {
         row_ = row_.child(worktree_marker(branch, MarkerSide::Top, t));
+    }
+    // Machine glyph on other machines' rows (v1
+    // rows.tsx `MachineBadge` after the worktree
+    // marker): seeded/local rows carry no machine, so
+    // seeded scenes are unchanged.
+    if let Some(badge) = machine_badge(s, th, t) {
+        row_ = row_.child(badge);
     }
     row_.child(el().center().child(trailing))
 }
@@ -17820,6 +17907,9 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             settled: false,
             snoozed: false,
             machine_id: None,
+            own_project_id: None,
+            own_project_name: None,
+            machine_offline: false,
             draft: String::new(),
             worktree_branch: None,
             updated_at: SEED_UPDATED.to_owned(),
@@ -20666,6 +20756,8 @@ mod tests {
                 checkout_machines: Some(vec!["m-studio".to_owned()]),
                 space_id: Some("sp-work".to_owned()),
                 group: true,
+                repo: None,
+                repos: Vec::new(),
             }],
             threads: vec![
                 daemon::ThreadRow {
@@ -20684,6 +20776,11 @@ mod tests {
                     delegation: false,
                     subagent: false,
                     machine_id: Some("m-studio".to_owned()),
+                    own_project_id: None,
+                    own_project_name: None,
+                    machine_offline: false,
+                    last_seen_at: None,
+                    origin: None,
                     worktree_branch: Some("koko/t1".to_owned()),
                     updated_at: "2026-11-02T09:00:00Z".to_owned(),
                     provider_kind: "claude-code".to_owned(),
@@ -20712,6 +20809,11 @@ mod tests {
                     delegation: false,
                     subagent: false,
                     machine_id: None,
+                    own_project_id: None,
+                    own_project_name: None,
+                    machine_offline: false,
+                    last_seen_at: None,
+                    origin: None,
                     worktree_branch: None,
                     updated_at: String::new(),
                     provider_kind: String::new(),
@@ -20740,6 +20842,11 @@ mod tests {
                     delegation: false,
                     subagent: false,
                     machine_id: None,
+                    own_project_id: None,
+                    own_project_name: None,
+                    machine_offline: false,
+                    last_seen_at: None,
+                    origin: None,
                     worktree_branch: None,
                     updated_at: String::new(),
                     provider_kind: String::new(),
@@ -20820,6 +20927,8 @@ mod tests {
                 checkout_machines: Some(Vec::new()),
                 space_id: None,
                 group: true,
+                repo: None,
+                repos: Vec::new(),
             }],
             threads: Vec::new(),
             archived_projects: Vec::new(),
@@ -20849,6 +20958,8 @@ mod tests {
                     checkout_machines: Some(Vec::new()),
                     space_id: None,
                     group: false,
+                    repo: None,
+                    repos: Vec::new(),
                 }],
                 threads,
                 archived_projects: Vec::new(),
@@ -20872,6 +20983,11 @@ mod tests {
             delegation: false,
             subagent: false,
             machine_id: None,
+            own_project_id: None,
+            own_project_name: None,
+            machine_offline: false,
+            last_seen_at: None,
+            origin: None,
             worktree_branch: None,
             updated_at: String::new(),
             provider_kind: String::new(),
@@ -20920,6 +21036,11 @@ mod tests {
             delegation: false,
             subagent: false,
             machine_id: None,
+            own_project_id: None,
+            own_project_name: None,
+            machine_offline: false,
+            last_seen_at: None,
+            origin: None,
             worktree_branch: None,
             updated_at: String::new(),
             provider_kind: "claude-code".to_owned(),
