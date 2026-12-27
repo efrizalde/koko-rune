@@ -2031,7 +2031,7 @@ impl PalsUi {
         let Some(from) = ids.iter().position(|id| id == pal_id) else {
             return;
         };
-        #[expect(clippy::cast_possible_wrap, reason = "grid index is tiny")]
+        #[expect(clippy::cast_possible_truncation, reason = "grid index is tiny")]
         let to = from as i32 + delta;
         self.commit_move(&ids, pal_id, to);
     }
@@ -2118,7 +2118,7 @@ impl PalsUi {
         }
         self.suppress_card_press = Some(drag.pal_id.clone());
         if end == DragEnd::Commit && drag.to != drag.from {
-            #[expect(clippy::cast_possible_wrap, reason = "grid index is tiny")]
+            #[expect(clippy::cast_possible_truncation, reason = "grid index is tiny")]
             let to = drag.to as i32;
             self.commit_move(&drag.ids, &drag.pal_id, to);
         }
@@ -3991,7 +3991,7 @@ fn move_in_order(ids: &[String], pal_id: &str, to: i32) -> Vec<String> {
     if ids.len() < 2 {
         return ids.to_vec();
     }
-    #[expect(clippy::cast_possible_wrap, reason = "grid index is tiny")]
+    #[expect(clippy::cast_possible_truncation, reason = "grid index is tiny")]
     let last = ids.len() as i32 - 1;
     #[expect(clippy::cast_sign_loss, reason = "clamped to 0..=last")]
     let to = to.clamp(0, last) as usize;
@@ -4534,7 +4534,7 @@ pub(crate) fn avatar_sized(pal: &Pal, size: f32, radius: f32, ring: Option<Mark>
 
 /// Hue disc fill for a swatch/avatar (v1 `oklch` disc).
 pub(crate) fn disc_color(hue: u32) -> Color {
-    #[expect(clippy::cast_possible_wrap, reason = "hue is 0..=359")]
+    #[expect(clippy::cast_possible_truncation, reason = "hue is 0..=359")]
     oklch_disc(hue as i32)
 }
 

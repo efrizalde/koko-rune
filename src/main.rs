@@ -21187,9 +21187,11 @@ mod tests {
             system_dark: false,
             scale: 1.0,
         };
-        let mut state = State::default();
-        state.conn = daemon::Conn::Connected;
-        state.pals_ui = pals_ui::PalsUi::seeded();
+        let state = State {
+            conn: daemon::Conn::Connected,
+            pals_ui: pals_ui::PalsUi::seeded(),
+            ..State::default()
+        };
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         let (sx, sy) = rt.find("pal-card-scout").expect("scout card");
