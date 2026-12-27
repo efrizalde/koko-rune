@@ -72,6 +72,13 @@ delete through a 420 AlertDialog.
 
 fmt clean local. Local test memory-starved under
 the swarm (timed out compiling), CI is the gate
-stated plainly. New unit test: memory delete
-confirm Escape keeps the editor; settings
-delete-refusal settle updated to dialog-owned.
+stated plainly: linux success at `dff3477` (run
+52081842907, fmt/clippy `-D warnings`/test/snaps)
+after two recorded fix rounds (memory-delete
+borrow; clippy let-and-return + bool param).
+Seeded delete snaps eye-checked: dialog over the
+Lifecycle drawer light, memory dialog dark, both
+clean. New unit test: memory delete confirm
+Escape keeps the editor; settings delete-refusal
+settle updated to dialog-owned. Windows job in
+progress at report.

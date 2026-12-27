@@ -18347,6 +18347,7 @@ fn main() {
                     .memory
                     .open_entry(pals_memory::Slot::Settings, "works-on-koko");
                 if let Some(editor) = &mut s.settings.memory.settings.open {
+                    editor.title = TextEdit::new("Works on Koko");
                     editor.confirm_delete = true;
                 }
             }),
@@ -18357,6 +18358,7 @@ fn main() {
                     .memory
                     .open_entry(pals_memory::Slot::Settings, "works-on-koko");
                 if let Some(editor) = &mut s.settings.memory.settings.open {
+                    editor.title = TextEdit::new("Works on Koko");
                     editor.confirm_delete = true;
                 }
             }),
