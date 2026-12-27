@@ -309,11 +309,17 @@ pub fn thread_visible(status: Status, filter: Filter) -> bool {
     }
 }
 
+/// Pinned truth: the wire field, or the seeded row's
+/// status word.
+fn is_pinned(th: &crate::Thread) -> bool {
+    th.pinned || th.status == Status::Pinned
+}
+
 /// A row paints under the status filter and, when the
 /// bell is on, only while it needs attention (v1
 /// `buildRows` `shown` set: both narrow together).
 pub fn shown(th: &crate::Thread, ui: &Ui) -> bool {
-    thread_visible(th.status, ui.filter)
+    (thread_visible(th.status, ui.filter) || (ui.filter == Filter::Pinned && is_pinned(th)))
         && ui
             .agent
             .as_deref()
@@ -970,6 +976,11 @@ fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tok
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
         .on_press(move |s: &mut State| s.select_thread(idx))
+        .on_secondary_press_local(
+            move |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                crate::rest::open_thread_menu(s, idx, e.window_x, e.window_y);
+            },
+        )
         .child(
             el().size(16.0, 16.0)
                 .center()
@@ -1001,7 +1012,7 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
             settled.push((idx, th, project));
         } else if th.status == Status::Running {
             working.push((idx, th, project));
-        } else if th.status == Status::Pinned {
+        } else if is_pinned(th) {
             pinned.push((idx, th, project));
         } else {
             active.push((idx, th, project));

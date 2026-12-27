@@ -8878,6 +8878,7 @@ mod tests {
             created_at: String::new(),
             inbound: false,
             last_seq: 0,
+            pinned: false,
             group_members: false,
             tags: Vec::new(),
         }
