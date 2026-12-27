@@ -226,9 +226,9 @@ fn step_pill(num: u8, words: &str, active: On, done: On, t: Tokens) -> El {
     let active = active == On::Yes;
     let done = done == On::Yes;
     let ok = if t.dark {
-        Color::rgb(0x40, 0xc9, 0x77)
+        Color::srgb_u8(0x40, 0xc9, 0x77)
     } else {
-        Color::rgb(0x16, 0xa3, 0x4a)
+        Color::srgb_u8(0x16, 0xa3, 0x4a)
     };
     let fg = if done {
         ok

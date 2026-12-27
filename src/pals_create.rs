@@ -1074,8 +1074,7 @@ pub(crate) fn model_field(
                     .items_center()
                     .child(label("Account", 12.0, 400.0, t.dim(0.62)));
             for instance in &provider.instances {
-                let active = form
-                    .model
+                let active = model
                     .provider
                     .as_ref()
                     .is_some_and(|provider| &provider.instance == instance);

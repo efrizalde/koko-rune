@@ -8354,8 +8354,8 @@ mod tests {
     };
     use crate::pals_rpc::{PalAvatar, PalProfile, PalStatus};
 
-    fn onboarding_pal(id: &str, name: &str) -> crate::pals_rpc::crate::pals_rpc::Pal {
-        Pal {
+    fn onboarding_pal(id: &str, name: &str) -> crate::pals_rpc::Pal {
+        crate::pals_rpc::Pal {
             id: id.to_owned(),
             heartbeat: None,
             profile: PalProfile {
@@ -8383,8 +8383,8 @@ mod tests {
         }
     }
 
-    fn onboarding_preset(id: &str, name: &str) -> crate::pals_rpc::crate::pals_rpc::PalPreset {
-        PalPreset {
+    fn onboarding_preset(id: &str, name: &str) -> crate::pals_rpc::PalPreset {
+        crate::pals_rpc::PalPreset {
             id: id.to_owned(),
             name: name.to_owned(),
             description: format!("{name} desc"),
