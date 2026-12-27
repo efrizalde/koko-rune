@@ -6187,28 +6187,56 @@ fn epoch_ms(at: &str) -> i64 {
     ((days * 24 + hour) * 60 + min) * 60_000 + sec * 1000 + frac_ms - offset_ms
 }
 
-/// ISO timestamp -> footer clock. Seed stamps are UTC and the
-/// refs paint them as-is; live local offset is a later slice.
+/// ISO timestamp -> footer clock (v1 `clockTime`):
+/// the instant on the reader's clock, hour numeric +
+/// 2-digit minute. The OS zone (DST included) comes
+/// from Rune's `LocalTime`; seeded scene turns carry
+/// their clock words as literals, so snaps do not
+/// move. Unparseable paints empty, as v1's NaN guard.
 fn clock(at: Option<&str>) -> String {
     let Some(at) = at else {
         return String::new();
     };
-    let Some(time) = at.split('T').nth(1) else {
+    let secs = epoch_ms(at) / 1000;
+    let offset = rune::LocalTime::at(secs.saturating_mul(1000)).offset;
+    clock_at(Some(at), offset)
+}
+
+/// [`clock`] at a fixed offset east of UTC, for tests
+/// that pin a zone instead of reading the host's.
+fn clock_at(at: Option<&str>, offset: i32) -> String {
+    let Some(at) = at else {
         return String::new();
     };
-    let mut parts = time.split(':');
-    let (Some(h), Some(m)) = (parts.next(), parts.next()) else {
+    // Shape + range guard: `epoch_ms` folds anything
+    // unreadable to 0, which must paint empty, not
+    // the epoch's clock.
+    let bytes = at.as_bytes();
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
+        return String::new();
+    }
+    let num = |range: std::ops::Range<usize>| {
+        at.get(range)
+            .filter(|part| part.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|part| part.parse::<i64>().ok())
+    };
+    let (Some(month), Some(day), Some(hour), Some(minute)) =
+        (num(5..7), num(8..10), num(11..13), num(14..16))
+    else {
         return String::new();
     };
-    let Ok(hour) = h.parse::<u32>() else {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
         return String::new();
+    }
+    let secs = epoch_ms(at) / 1000;
+    let local = rune::LocalTime::at_offset(secs.saturating_mul(1000), offset);
+    let (hour12, suffix) = match local.hour {
+        0 => (12, "AM"),
+        1..=11 => (local.hour, "AM"),
+        12 => (12, "PM"),
+        hour => (hour - 12, "PM"),
     };
-    let suffix = if hour < 12 { "AM" } else { "PM" };
-    let hour12 = match hour % 12 {
-        0 => 12,
-        h => h,
-    };
-    format!("{hour12}:{m} {suffix}")
+    format!("{hour12}:{:02} {suffix}", local.minute)
 }
 
 #[cfg(test)]
@@ -6368,8 +6396,17 @@ mod tests {
         let turns = fold_entries(&entries);
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].user, "hi");
-        assert_eq!(turns[0].user_at, "9:15 AM");
-        assert_eq!(turns[0].at, "9:16 AM");
+        // Footer clocks paint the reader's zone (v1
+        // clockTime); the fold wires the stamp through
+        // `clock`, whose conversion is pinned below.
+        assert_eq!(turns[0].user_at, clock(Some("2026-12-09T09:15:00Z")));
+        assert_eq!(turns[0].at, clock(Some("2026-12-09T09:16:00Z")));
+        assert_eq!(clock_at(Some("2026-12-09T09:15:00Z"), 0), "9:15 AM");
+        assert_eq!(clock_at(Some("2026-12-09T09:15:00Z"), 9 * 3600), "6:15 PM");
+        assert_eq!(clock_at(Some("2026-12-09T09:15:00+09:00"), 0), "12:15 AM");
+        assert_eq!(clock_at(Some("junk"), 0), "");
+        assert_eq!(clock_at(Some("2026-13-09T09:15:00Z"), 0), "");
+        assert_eq!(clock_at(None, 0), "");
         assert_eq!(turns[0].worked, "Worked for 18s");
         assert_eq!(turns[0].work_summary, "Edited 1 file");
         assert_eq!(turns[0].tools.len(), 1);

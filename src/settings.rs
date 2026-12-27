@@ -1123,25 +1123,37 @@ pub fn parse_schedule_runs(value: &serde_json::Value) -> (Vec<ScheduleRun>, bool
     (runs, older)
 }
 
-/// v1 `fullWhen`: "Wed, Dec 23, 9:00 AM" from the wire
-/// stamp as sent (no timezone conversion in this fold yet,
-/// matching the transcript clock). Unparseable paints empty.
+/// v1 `fullWhen`: "Wed, Dec 23, 9:00 AM" on the
+/// reader's clock (the OS zone from Rune's
+/// `LocalTime`, DST included). A schedule's named
+/// `time_zone` conversion is still owed (no tz
+/// database for named zones). Unparseable paints empty.
 pub fn full_when(iso: &str) -> String {
+    let Some(secs) = crate::features::parse_iso_unix(iso) else {
+        return String::new();
+    };
+    let offset = rune::LocalTime::at(secs.saturating_mul(1000)).offset;
+    full_when_at(iso, offset)
+}
+
+/// [`full_when`] at a fixed offset east of UTC, for
+/// tests that pin a zone.
+fn full_when_at(iso: &str, offset: i32) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    let num =
-        |range: std::ops::Range<usize>| iso.get(range).and_then(|part| part.parse::<i64>().ok());
-    let (Some(year), Some(month), Some(day), Some(hour), Some(minute)) =
-        (num(0..4), num(5..7), num(8..10), num(11..13), num(14..16))
-    else {
+    let Some(secs) = crate::features::parse_iso_unix(iso) else {
         return String::new();
     };
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return String::new();
-    }
-    // Days from civil (Howard Hinnant); 1970-01-01 was Thu.
+    let local = rune::LocalTime::at_offset(secs.saturating_mul(1000), offset);
+    // Weekday from the local civil date (Howard
+    // Hinnant; 1970-01-01 was Thu).
+    let (year, month, day) = (
+        i64::from(local.year),
+        i64::from(local.month),
+        i64::from(local.day),
+    );
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -1150,15 +1162,16 @@ pub fn full_when(iso: &str) -> String {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     let weekday = DAYS[usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0)];
-    let (hour12, suffix) = match hour {
+    let (hour12, suffix) = match local.hour {
         0 => (12, "AM"),
-        1..=11 => (hour, "AM"),
+        1..=11 => (local.hour, "AM"),
         12 => (12, "PM"),
-        _ => (hour - 12, "PM"),
+        hour => (hour - 12, "PM"),
     };
     format!(
-        "{weekday}, {} {day}, {hour12}:{minute:02} {suffix}",
-        MONTHS[usize::try_from(month - 1).unwrap_or(0)]
+        "{weekday}, {} {day}, {hour12}:{:02} {suffix}",
+        MONTHS[usize::try_from(month - 1).unwrap_or(0).min(11)],
+        local.minute
     )
 }
 
@@ -2371,18 +2384,91 @@ fn timing_fields(timing: &serde_json::Value) -> (String, String) {
             .to_string()
     };
     match text("kind").as_str() {
-        "once" => {
-            let at = text("at");
-            (
-                at.get(..10).unwrap_or_default().to_owned(),
-                at.get(11..16).unwrap_or("09:00").to_owned(),
-            )
-        }
+        "once" => once_fields(&text("at")),
         "every_hours" => (num("hours", 1), String::new()),
         "after_finish" => (num("minutes", 30), String::new()),
         "cron" => (text("expr"), String::new()),
         _ => (text("time"), String::new()),
     }
+}
+
+/// v1 `localParts`: a once instant as the reader's
+/// local date + HH:MM fields. Unparseable keeps the
+/// empty date / 09:00 stand-ins.
+fn once_fields(at: &str) -> (String, String) {
+    let Some(secs) = crate::features::parse_iso_unix(at) else {
+        return (String::new(), "09:00".to_owned());
+    };
+    let offset = rune::LocalTime::at(secs.saturating_mul(1000)).offset;
+    once_fields_at(at, offset)
+}
+
+/// [`once_fields`] at a fixed offset east of UTC, for
+/// pinned-zone tests.
+fn once_fields_at(at: &str, offset: i32) -> (String, String) {
+    let Some(secs) = crate::features::parse_iso_unix(at) else {
+        return (String::new(), "09:00".to_owned());
+    };
+    let local = rune::LocalTime::at_offset(secs.saturating_mul(1000), offset);
+    (
+        format!("{:04}-{:02}-{:02}", local.year, local.month, local.day),
+        format!("{:02}:{:02}", local.hour, local.minute),
+    )
+}
+
+/// The once instant a typed local date + HH:MM names
+/// (v1 `new Date(\`{date}T{time}:00\`).toISOString()`),
+/// spelled as a UTC stamp; `None` when the fields do
+/// not read as a date/time, so the caller keeps the
+/// old timing as v1's invalid guard does. Overflow
+/// rolls like JS `Date` (Feb 30 -> Mar 2, 24:00 ->
+/// next midnight); a wall time inside a DST gap
+/// resolves to the first instant at or past it.
+fn once_instant(date: &str, time: &str) -> Option<String> {
+    once_instant_at(date, time, |secs| {
+        rune::LocalTime::at(secs.saturating_mul(1000)).offset
+    })
+}
+
+/// [`once_instant`] with the zone offset supplied, for
+/// pinned-zone tests.
+fn once_instant_at(date: &str, time: &str, offset_at: impl Fn(i64) -> i32) -> Option<String> {
+    let mut date_parts = date.trim().split('-');
+    let (year, month, day) = (
+        date_parts.next()?.parse::<i64>().ok()?,
+        date_parts.next()?.parse::<i64>().ok()?,
+        date_parts.next()?.parse::<i64>().ok()?,
+    );
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hour, minute) = time.trim().split_once(':')?;
+    let (hour, minute) = (hour.parse::<i64>().ok()?, minute.parse::<i64>().ok()?);
+    if !(0..=24).contains(&hour) || !(0..=59).contains(&minute) {
+        return None;
+    }
+    // Days from civil (Howard Hinnant); overflow days
+    // roll into the next month as JS `Date` rolls.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let wall = days * 86_400 + hour * 3600 + minute * 60;
+    let mut candidates = [wall; 3];
+    let mut at = wall;
+    for slot in &mut candidates {
+        at = wall - i64::from(offset_at(at));
+        *slot = at;
+    }
+    let at = candidates
+        .into_iter()
+        .filter(|&at| at + i64::from(offset_at(at)) >= wall)
+        .min()
+        .unwrap_or(wall);
+    Some(crate::daemon::rfc3339_utc(at))
 }
 
 /// Folds the timing text fields back into a timing (the
@@ -2396,12 +2482,12 @@ fn timing_from_fields(
     let mut timing = timing.clone();
     match preset {
         "once" => {
-            // Date + time as typed, read as UTC: no zone
-            // conversion in this build yet (residual).
-            timing = serde_json::json!({
-                "kind": "once",
-                "at": format!("{}T{}:00Z", primary.trim(), secondary.trim()),
-            });
+            // Date + time as typed are the reader's
+            // local wall clock (v1 `new Date(...)`);
+            // unreadable fields keep the old timing.
+            if let Some(at) = once_instant(primary, secondary) {
+                timing = serde_json::json!({"kind": "once", "at": at});
+            }
         }
         "every_hours" => {
             let hours: u64 = primary.trim().parse().unwrap_or(1);
@@ -2461,6 +2547,23 @@ fn now_stamp(days: i64) -> String {
     )
 }
 
+/// Tomorrow at a carried HH:MM on the reader's clock
+/// (v1 `timingFor` once arm), as a UTC stamp.
+fn once_tomorrow(now: i64, time: &str) -> Option<String> {
+    once_tomorrow_at(now, time, |secs| {
+        rune::LocalTime::at(secs.saturating_mul(1000)).offset
+    })
+}
+
+/// [`once_tomorrow`] with the zone offset supplied,
+/// for pinned-zone tests.
+fn once_tomorrow_at(now: i64, time: &str, offset_at: impl Fn(i64) -> i32) -> Option<String> {
+    let tomorrow = now + 86_400;
+    let local = rune::LocalTime::at_offset(tomorrow.saturating_mul(1000), offset_at(tomorrow));
+    let date = format!("{:04}-{:02}-{:02}", local.year, local.month, local.day);
+    once_instant_at(&date, time, offset_at)
+}
+
 /// v1 `timingFor`: the timing a When choice starts with,
 /// carrying the time of day over.
 fn timing_for(preset: &str, from: &serde_json::Value) -> serde_json::Value {
@@ -2470,19 +2573,22 @@ fn timing_for(preset: &str, from: &serde_json::Value) -> serde_json::Value {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("09:00")
             .to_owned(),
+        // v1 `timeOf`: the once instant's local clock.
         Some("once") => from
             .get("at")
             .and_then(serde_json::Value::as_str)
-            .and_then(|at| at.get(11..16))
-            .unwrap_or("09:00")
-            .to_owned(),
+            .map(|at| once_fields(at).1)
+            .unwrap_or_else(|| "09:00".to_owned()),
         _ => "09:00".to_owned(),
     };
     match preset {
         "once" => {
-            let tomorrow = now_stamp(1);
-            let date = tomorrow.get(..10).unwrap_or_default();
-            serde_json::json!({"kind": "once", "at": format!("{date}T{time}:00Z")})
+            // v1: tomorrow's local date at the carried
+            // clock (`new Date(now + 86400e3)` then
+            // `setHours`), spelled as a UTC instant.
+            let at =
+                once_tomorrow(crate::daemon::now_unix(), &time).unwrap_or_else(|| now_stamp(1));
+            serde_json::json!({"kind": "once", "at": at})
         }
         "every_hours" => {
             let hours = match from.get("kind").and_then(serde_json::Value::as_str) {
@@ -20347,9 +20453,52 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].outcome_label(), "Didn\u{2019}t start");
         assert_eq!(runs[1].outcome_label(), "Ran late \u{b7} 3 missed runs");
-        assert_eq!(full_when(&runs[0].started_at), "Wed, Dec 23, 9:00 AM");
-        assert_eq!(full_when(&runs[1].started_at), "Tue, Dec 22, 9:05 PM");
+        // fullWhen paints the reader's clock: pinned
+        // UTC keeps the seeded words, Tokyo shifts
+        // both runs nine hours (and the first's day).
+        assert_eq!(full_when_at(&runs[0].started_at, 0), "Wed, Dec 23, 9:00 AM");
+        assert_eq!(full_when_at(&runs[1].started_at, 0), "Tue, Dec 22, 9:05 PM");
+        assert_eq!(
+            full_when_at(&runs[0].started_at, 9 * 3600),
+            "Wed, Dec 23, 6:00 PM"
+        );
+        assert_eq!(
+            full_when_at(&runs[1].started_at, 9 * 3600),
+            "Wed, Dec 23, 6:05 AM"
+        );
         assert_eq!(full_when("junk"), "");
+        // Once fields/instant round-trip on the local
+        // clock (v1 localParts + new Date): 09:00 JST
+        // is 00:00Z, and typed fields read back local.
+        assert_eq!(
+            once_fields_at("2026-12-23T00:00:00Z", 9 * 3600),
+            ("2026-12-23".to_owned(), "09:00".to_owned())
+        );
+        assert_eq!(
+            once_instant_at("2026-12-23", "09:00", |_| 9 * 3600).as_deref(),
+            Some("2026-12-23T00:00:00Z")
+        );
+        assert_eq!(
+            once_instant_at("2026-12-23", "09:00", |_| -5 * 3600).as_deref(),
+            Some("2026-12-23T14:00:00Z")
+        );
+        // Overflow rolls like JS Date; unreadable
+        // fields name nothing (old timing kept).
+        assert_eq!(
+            once_instant_at("2026-02-30", "09:00", |_| 0).as_deref(),
+            Some("2026-03-02T09:00:00Z")
+        );
+        assert_eq!(once_instant_at("2026-13-01", "09:00", |_| 0), None);
+        assert_eq!(once_instant_at("junk", "09:00", |_| 0), None);
+        assert_eq!(once_instant_at("2026-12-23", "9am", |_| 0), None);
+        // timingFor once: tomorrow's local date at the
+        // carried clock. Dec 22 20:00Z is Dec 23 05:00
+        // JST, so tomorrow 09:00 JST is Dec 24 00:00Z.
+        let dec22 = crate::features::parse_iso_unix("2026-12-22T20:00:00Z").expect("instant");
+        assert_eq!(
+            once_tomorrow_at(dec22, "09:00", |_| 9 * 3600).as_deref(),
+            Some("2026-12-24T00:00:00Z")
+        );
         let (_, older) = parse_schedule_runs(&serde_json::json!({"runs": []}));
         assert!(!older);
         // Fold lands only for the schedule asked about; a

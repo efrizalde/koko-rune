@@ -2688,14 +2688,31 @@ pub fn limit_pace(window: &LimitWindow, now_unix: i64) -> Option<(f64, String, b
     ))
 }
 
-/// Reset line (v1 resetLabel): relative within a day,
-/// else a UTC date (v1 paints local time; no tz database
-/// here, so UTC is spelled), else the harness's words.
+/// Reset line (v1 `resetLabel`/`resetIn`): relative
+/// within a day, then the local weekday + clock inside
+/// six days ("Resets Wed 3:04 PM"), then the local
+/// month + day ("Resets Dec 30"); else the harness's
+/// words, trimmed. The OS zone (DST included) comes
+/// from Rune's `LocalTime`.
 pub fn limit_reset_label(window: &LimitWindow, now_unix: i64) -> Option<String> {
+    limit_reset_label_at(window, now_unix, |secs| {
+        rune::LocalTime::at(secs.saturating_mul(1000)).offset
+    })
+}
+
+/// [`limit_reset_label`] with the zone offset (seconds
+/// east of UTC at an epoch second) supplied, so tests
+/// pin a zone instead of reading the host's.
+fn limit_reset_label_at(
+    window: &LimitWindow,
+    now_unix: i64,
+    offset_at: impl Fn(i64) -> i32,
+) -> Option<String> {
     if let Some(at) = window.resets_at {
         if at <= now_unix {
             return Some("Reset since last update".to_owned());
         }
+        // v1 rounds the minute count (Math.round).
         let minutes = (at - now_unix + 30) / 60;
         if minutes <= 0 {
             return Some("Resets now".to_owned());
@@ -2706,22 +2723,42 @@ pub fn limit_reset_label(window: &LimitWindow, now_unix: i64) -> Option<String> 
         if minutes < 24 * 60 {
             return Some(format!("Resets in {}h {}m", minutes / 60, minutes % 60));
         }
-        let stamp = since_rfc3339(at, 0);
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        let month: usize = stamp[5..7].parse().unwrap_or(1);
+        let local = rune::LocalTime::at_offset(at.saturating_mul(1000), offset_at(at));
+        if minutes >= 6 * 24 * 60 {
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let month = MONTHS
+                .get(usize::try_from(local.month).unwrap_or(0).saturating_sub(1))
+                .copied()
+                .unwrap_or("");
+            return Some(format!("Resets {month} {}", local.day));
+        }
+        // Weekday from the local civil date (1970-01-01
+        // was a Thursday).
+        let days = days_from_civil(
+            i64::from(local.year),
+            i64::from(local.month),
+            i64::from(local.day),
+        );
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let weekday = DAYS[usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0)];
+        let (hour12, suffix) = match local.hour {
+            0 => (12, "AM"),
+            1..=11 => (local.hour, "AM"),
+            12 => (12, "PM"),
+            hour => (hour - 12, "PM"),
+        };
         return Some(format!(
-            "Resets {} {} {}, {} UTC",
-            MONTHS[(month - 1).min(11)],
-            stamp[8..10].trim_start_matches('0'),
-            &stamp[11..16],
-            &stamp[..4]
+            "Resets {weekday} {hour12}:{:02} {suffix}",
+            local.minute
         ));
     }
     window
         .resets_text
-        .as_ref()
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
         .map(|text| format!("Resets {text}"))
 }
 
@@ -9217,6 +9254,53 @@ mod tests {
             limit_reset_label(&windows[2], now).as_deref(),
             Some("Resets Jan 1")
         );
+        // v1 resetIn past a day, on the reader's clock:
+        // weekday + clock inside six days, month + day
+        // beyond, both shifting with the zone. Reset
+        // 2026-12-30T15:04Z is Wed 3:04 PM UTC, Thu
+        // 12:04 AM in Tokyo; 2027-01-05T20:00Z is Jan 5
+        // UTC, Jan 6 in Tokyo.
+        let window = |resets_at: i64| LimitWindow {
+            name: String::new(),
+            used_percent: 0.0,
+            window_minutes: None,
+            resets_at: Some(resets_at),
+            resets_text: None,
+        };
+        let reset = parse_iso_unix("2026-12-30T15:04:00Z").expect("instant");
+        let two_days_before = reset - 2 * 86_400;
+        assert_eq!(
+            limit_reset_label_at(&window(reset), two_days_before, |_| 0).as_deref(),
+            Some("Resets Wed 3:04 PM")
+        );
+        assert_eq!(
+            limit_reset_label_at(&window(reset), two_days_before, |_| 9 * 3600).as_deref(),
+            Some("Resets Thu 12:04 AM")
+        );
+        let far = parse_iso_unix("2027-01-05T20:00:00Z").expect("instant");
+        assert_eq!(
+            limit_reset_label_at(&window(far), far - 7 * 86_400, |_| 0).as_deref(),
+            Some("Resets Jan 5")
+        );
+        assert_eq!(
+            limit_reset_label_at(&window(far), far - 7 * 86_400, |_| 9 * 3600).as_deref(),
+            Some("Resets Jan 6")
+        );
+        // Harness words are trimmed; blank paints nothing.
+        let words = LimitWindow {
+            resets_at: None,
+            resets_text: Some("  Dec 19, 3:10am (Asia/Jakarta)  ".to_owned()),
+            ..window(0)
+        };
+        assert_eq!(
+            limit_reset_label_at(&words, now, |_| 0).as_deref(),
+            Some("Resets Dec 19, 3:10am (Asia/Jakarta)")
+        );
+        let blank = LimitWindow {
+            resets_text: Some("   ".to_owned()),
+            ..words
+        };
+        assert_eq!(limit_reset_label_at(&blank, now, |_| 0), None);
         // Reset since reading: number unknown, named.
         assert_eq!(
             limit_usage_label(&windows[0], 1_800_000_001),
