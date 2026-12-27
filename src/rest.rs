@@ -14537,7 +14537,9 @@ mod tests {
             }]
         );
         // Seeded submit carries the pick's id + name and
-        // closes row and menu.
+        // closes row and menu. The live create above
+        // settles first (task_creating clears on settle).
+        s.rest.task_creating = false;
         s.rest.tasks_seeded = true;
         s.rest.task_quick = TextEdit::new("Local");
         submit_quick(&mut s);
