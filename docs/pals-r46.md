@@ -88,5 +88,12 @@ flow, memory feed/popover depth.
 
 ## Gates
 
-See lane report: fmt, clippy/test (local or CI
-named plainly), ohmyrust audit.
+fmt clean local; ohmyrust audit 0 errors / 96
+warnings (normalized 96, unchanged); local
+clippy/test memory-starved under the 12-worker
+swarm, CI gates plainly: run 52030950912 linux
+success at f7bd5ba (fmt/clippy -D warnings/test/
+snaps), seeded chat-apps snaps eye-checked
+light+dark (connected Telegram card, chip, token
+box, radios all paint clean). Windows job still
+in progress at report.
