@@ -3012,6 +3012,9 @@ pub struct AccountLogin {
     pub previous_email: Option<String>,
     /// Daemon failure words, when failed.
     pub error: Option<String>,
+    /// Technical problem detail behind the disclosure
+    /// (v1 `login.problem.detail`); never the headline.
+    pub problem_detail: Option<String>,
     /// The harness waits for a loopback redirect another
     /// machine's daemon can catch (v1 `handoff`).
     pub handoff: bool,
@@ -3050,6 +3053,12 @@ pub fn parse_login(value: &Value) -> Option<AccountLogin> {
         duplicate_of: opt_str(value, "duplicate_of"),
         previous_email: opt_str(value, "previous_email"),
         error: opt_str(value, "error"),
+        problem_detail: value
+            .pointer("/problem/detail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty())
+            .map(str::to_owned),
         handoff: value.get("handoff").is_some_and(|h| !h.is_null()),
         terminal: value.get("terminal").and_then(crate::terminal::parse_info),
     })
@@ -3562,6 +3571,8 @@ pub struct AccountSheet {
     pub wrong_codes: u32,
     /// Code field shown in plain text.
     pub code_shown: bool,
+    /// Problem-detail disclosure open (v1 `useDetails`).
+    pub details_open: bool,
     /// A code is on its way: `sent`, or `unsure` when the
     /// connection dropped while sending it.
     pub submitted: Option<&'static str>,
@@ -3672,6 +3683,7 @@ impl AccountSheet {
             code_state: "idle",
             wrong_codes: 0,
             code_shown: false,
+            details_open: false,
             submitted: None,
             opened_id: None,
             replaced_id: None,
@@ -9783,6 +9795,14 @@ mod tests {
         .expect("login");
         assert!(!accept_login_update(Some(&signed), &waiting));
         assert_eq!(login_step(Some(&signed)), Some("success"));
+        // Problem detail rides the login for the sheet
+        // disclosure; blank/absent never paints a toggle.
+        let failed = parse_login(&json!({ "id": "l7", "kind": "claude-code",
+            "mode": "paste", "phase": "failed", "error": "refused",
+            "problem": { "kind": "permission", "detail": "  scope missing  " } }))
+        .expect("login");
+        assert_eq!(failed.problem_detail.as_deref(), Some("scope missing"));
+        assert_eq!(signed.problem_detail, None);
         assert_eq!(login_step(None), Some("pick"));
     }
 
