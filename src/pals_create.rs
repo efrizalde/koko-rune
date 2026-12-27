@@ -20,11 +20,16 @@
 //! uploads its portrait bytes after create (v1
 //! `readPresetPortrait`); Riri's preset avatar travels
 //! in create. A picked PNG is centre-square cropped
-//! (`pals_square_png`, v1 `readAvatarImage`). Owed,
-//! named: the
-//! multi-computer create target, and the full model
-//! picker popover (this is an inline provider/model/
-//! effort/account list over the same catalog).
+//! (`pals_square_png`, v1 `readAvatarImage`), and the
+//! picked bytes preview in the picker disc (v1
+//! `PickedImage.preview`); the disc itself presses
+//! and takes file drops (v1 `AvatarPicker`, shared
+//! with Pal settings Profile). Creating targets the
+//! selected computer (title names it, v1
+//! `useSelectedComputer`). Owed, named: the full
+//! model picker popover (this is an inline
+//! provider/model/effort/account list over the same
+//! catalog).
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, auto_grow, col, el, icon, row, text_input};
 
@@ -97,13 +102,18 @@ pub struct Touched {
     pub soul: bool,
 }
 
-/// An uploaded picture ready for `pals.avatar.set`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An uploaded picture ready for `pals.avatar.set`,
+/// with the decoded preview the picker paints (v1
+/// `PickedImage.preview`).
+#[derive(Debug, Clone)]
 pub struct PickedImage {
     /// `image/png`, `image/jpeg` or `image/webp`.
     pub mime: String,
     /// Standard base64 bytes.
     pub data_base64: String,
+    /// Decoded preview pixels; `None` when the bytes
+    /// do not decode (the hue initial paints).
+    pub preview: Option<rune::Pixels>,
 }
 
 /// The create form (v1 `CreatePalForm` state).
@@ -323,8 +333,13 @@ pub fn take_create_upload(form: &mut CreateForm) -> Option<PickedImage> {
     if preset == "riri" {
         return None;
     }
-    crate::pals_portraits::read_preset_portrait(Some(preset))
-        .map(|(mime, data_base64)| PickedImage { mime, data_base64 })
+    crate::pals_portraits::read_preset_portrait(Some(preset)).map(|(mime, data_base64)| {
+        PickedImage {
+            mime,
+            data_base64,
+            preview: None,
+        }
+    })
 }
 
 /// First emoji of a typed value: v1 `firstGrapheme`
@@ -386,6 +401,7 @@ pub fn read_avatar_image(path: &std::path::Path) -> Result<PickedImage, String> 
     }
     Ok(PickedImage {
         mime: mime.to_owned(),
+        preview: crate::pals_portraits::decode_pixels(&bytes),
         data_base64: crate::terminal::base64_encode(&bytes),
     })
 }
@@ -1243,178 +1259,256 @@ fn model_list(s: &State, picked_model: &PalModel, target: ModelTarget, t: Tokens
     list.scroll(ScrollSpec::default()).max_h(320.0)
 }
 
+/// The shared avatar picker (v1 `AvatarPicker`):
+/// 56 preview disc that presses to upload and takes
+/// a file drop, the PAL_EMOJI grid, another-emoji
+/// field, Upload/Replace button, refusal or the
+/// type/size hint. `prefix` is v1's testId
+/// (`create-pal-avatar` / `pal-settings-avatar`).
+/// Handlers are the surface's own writes: emoji pick
+/// (v1 `onEmoji`), image pick (`onImage`), and the
+/// refusal line (`avatarProblem`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the inputs are v1 AvatarPicker's own props plus its three callbacks; a bundle struct would add a type v1 does not have"
+)]
+pub(crate) fn avatar_picker(
+    prefix: &str,
+    preview: El,
+    current_emoji: Option<&str>,
+    custom: &TextEdit,
+    error: &str,
+    busy: On,
+    has_image: On,
+    t: Tokens,
+    on_emoji: fn(&mut State, &str),
+    on_custom: fn(&mut State) -> &mut TextEdit,
+    on_image: fn(&mut State, PickedImage),
+    on_error: fn(&mut State, String),
+) -> El {
+    let busy = busy == On::Yes;
+    let mut grid = row().flex_wrap().gap(2.0);
+    for emoji in PAL_EMOJI {
+        grid = grid.child(
+            el().key(format!("{prefix}-emoji-{emoji}"))
+                .role("radio")
+                .label(emoji.to_owned())
+                .a11y_selected(current_emoji == Some(emoji))
+                .size(28.0, 28.0)
+                .radius(7.0)
+                .center()
+                .fill(if current_emoji == Some(emoji) {
+                    t.wash(0.12)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.wash(0.08))
+                .on_press(move |s: &mut State| on_emoji(s, emoji))
+                .child(label(emoji, 17.0, 400.0, t.text)),
+        );
+    }
+    // v1: the preview itself is the upload target —
+    // press opens the picker, a dropped file reads
+    // the same way. Busy drops both (v1 `choose`
+    // guard + busy button).
+    let mut disc = el()
+        .key(format!("{prefix}-preview"))
+        .role("button")
+        .label("Upload an image")
+        .radius(30.0)
+        .shrink()
+        .child(preview);
+    if !busy {
+        disc = disc
+            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                open_avatar_files(tx, on_image, on_error);
+            })
+            .on_drop_files(move |s: &mut State, files, _| {
+                if let Some(path) = files.first() {
+                    match read_avatar_image(path) {
+                        Ok(image) => on_image(s, image),
+                        Err(reason) => on_error(s, reason),
+                    }
+                }
+            });
+    }
+    let upload_text = if has_image == On::Yes {
+        "Replace image"
+    } else {
+        "Upload image"
+    };
+    let mut upload = row()
+        .key(format!("{prefix}-upload"))
+        .role("button")
+        .label(upload_text.to_owned())
+        .h(30.0)
+        .items_center()
+        .shrink()
+        .px(12.0)
+        .radius(8.0)
+        .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
+        .opacity(if busy { 0.55 } else { 1.0 })
+        .child(label(upload_text, 13.0, 500.0, t.text));
+    if !busy {
+        upload = upload
+            .hover(t.wash(0.09))
+            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                open_avatar_files(tx, on_image, on_error);
+            });
+    }
+    row().gap(14.0).child(disc).child(
+        col()
+            .gap(8.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .child(grid)
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text_field(
+                            &format!("{prefix}-custom"),
+                            "Another emoji",
+                            custom,
+                            "Another emoji",
+                            On::No,
+                            t,
+                            on_custom,
+                        )
+                        .w(150.0),
+                    )
+                    .child(upload),
+            )
+            .child(if error.is_empty() {
+                label(
+                    "PNG, JPEG or WebP, under 5 MB. Images are cropped to a square.",
+                    12.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .wrap()
+            } else {
+                label(error, 12.0, 400.0, t.red).wrap()
+            }),
+    )
+}
+
+/// The native picker half of v1 `choose`: one file,
+/// read by the avatar rules, refusal to the line.
+fn open_avatar_files(
+    tx: &mut rune::Tx,
+    on_image: fn(&mut State, PickedImage),
+    on_error: fn(&mut State, String),
+) {
+    let options = rune::FileDialogOptions {
+        title: "Choose".into(),
+        ..Default::default()
+    };
+    tx.open_files(options, move |s: &mut State, result, _| match result {
+        Ok(Some(files)) => {
+            if let Some(path) = files.first() {
+                match read_avatar_image(path) {
+                    Ok(image) => on_image(s, image),
+                    Err(reason) => on_error(s, reason),
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => on_error(s, format!("File picker failed: {err}")),
+    });
+}
+
+/// Create form emoji pick (v1 `onEmoji`): clears a
+/// picked image, marks the avatar touched.
+fn create_pick_emoji(s: &mut State, emoji: &str) {
+    let form = &mut s.pals_ui.create;
+    form.image = None;
+    form.image_error.clear();
+    form.avatar = Some(PalAvatar::Emoji {
+        emoji: emoji.to_owned(),
+    });
+    form.touched.avatar = true;
+}
+
+/// Create form another-emoji edit: pick the first
+/// emoji as typed (v1 `onChange`).
+fn create_custom_emoji(s: &mut State) -> &mut TextEdit {
+    let text = s.pals_ui.create.custom_emoji.text.clone();
+    if let Some(emoji) = first_emoji(&text) {
+        create_pick_emoji(s, &emoji);
+    }
+    &mut s.pals_ui.create.custom_emoji
+}
+
+/// Create form image pick (v1 `onImage`).
+fn create_pick_image(s: &mut State, image: PickedImage) {
+    let form = &mut s.pals_ui.create;
+    form.image = Some(image);
+    form.avatar = Some(PalAvatar::Image { revision: 0 });
+    form.touched.avatar = true;
+    form.image_error.clear();
+}
+
+fn create_avatar_error(s: &mut State, reason: String) {
+    s.pals_ui.create.image_error = reason;
+}
+
 fn avatar_field(form: &CreateForm, t: Tokens) -> El {
     let current = match &form.avatar {
         Some(PalAvatar::Emoji { emoji }) => Some(emoji.as_str()),
         _ => None,
     };
-    let mut grid = col().gap(2.0);
-    for chunk in PAL_EMOJI.chunks(12) {
-        let mut line = row().gap(2.0);
-        for emoji in chunk {
-            let emoji = *emoji;
-            line = line.child(
-                el().key(format!("create-pal-avatar-emoji-{emoji}"))
-                    .role("button")
-                    .label(emoji.to_owned())
-                    .size(28.0, 28.0)
-                    .radius(7.0)
-                    .center()
-                    .fill(if current == Some(emoji) {
-                        t.wash(0.12)
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover(t.wash(0.08))
-                    .on_press(move |s: &mut State| {
-                        let form = &mut s.pals_ui.create;
-                        form.image = None;
-                        form.image_error.clear();
-                        form.avatar = Some(PalAvatar::Emoji {
-                            emoji: emoji.to_owned(),
-                        });
-                        form.touched.avatar = true;
-                    })
-                    .child(label(emoji, 17.0, 400.0, t.text)),
-            );
+    // v1 AvatarPicker image: the picked bytes
+    // preview until an emoji/preset replaces them;
+    // undecodable bytes keep the hue initial.
+    let preview = match form.image.as_ref().and_then(|image| image.preview.as_ref()) {
+        Some(pixels) => crate::pals_portraits::pixels_el(pixels, 56.0, 28.0, t),
+        None => {
+            let preview_avatar = if form.image.is_some() {
+                None
+            } else {
+                form.avatar.as_ref()
+            };
+            // v1 AvatarPicker presetId: the selected
+            // preset's portrait shows until a custom
+            // emoji/image pick.
+            let preview_preset = if form.image.is_none() && !form.touched.avatar {
+                form.selected_preset.as_deref()
+            } else {
+                None
+            };
+            disc(
+                if form.name.text.trim().is_empty() {
+                    "Pal"
+                } else {
+                    &form.name.text
+                },
+                preview_avatar,
+                preview_preset,
+                form.hue,
+                56.0,
+                t,
+            )
         }
-        grid = grid.child(line);
-    }
-    let preview_avatar = if form.image.is_some() {
-        None
-    } else {
-        form.avatar.as_ref()
-    };
-    // v1 AvatarPicker presetId: the selected preset's
-    // portrait shows until a custom emoji/image pick.
-    let preview_preset = if form.image.is_none() && !form.touched.avatar {
-        form.selected_preset.as_deref()
-    } else {
-        None
     };
     col()
         .gap(6.0)
         .child(field_head("Avatar", None, None, On::No, t))
-        .child(
-            row()
-                .gap(14.0)
-                .child(
-                    col()
-                        .gap(4.0)
-                        .items_center()
-                        .child(disc(
-                            if form.name.text.trim().is_empty() {
-                                "Pal"
-                            } else {
-                                &form.name.text
-                            },
-                            preview_avatar,
-                            preview_preset,
-                            form.hue,
-                            56.0,
-                            t,
-                        ))
-                        .child(if form.image.is_some() {
-                            label("Image picked", 11.0, 400.0, t.dim(0.62))
-                        } else {
-                            el().size(0.0, 0.0)
-                        }),
-                )
-                .child(
-                    col()
-                        .gap(8.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(grid)
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(8.0)
-                                .child(
-                                    text_field(
-                                        "create-pal-avatar-custom",
-                                        "Another emoji",
-                                        &form.custom_emoji,
-                                        "Another emoji",
-                                        On::No,
-                                        t,
-                                        |s: &mut State| {
-                                            // Pick the first emoji as
-                                            // typed (v1 onChange).
-                                            let text = s.pals_ui.create.custom_emoji.text.clone();
-                                            if let Some(emoji) = first_emoji(&text) {
-                                                let form = &mut s.pals_ui.create;
-                                                form.image = None;
-                                                form.avatar = Some(PalAvatar::Emoji { emoji });
-                                                form.touched.avatar = true;
-                                            }
-                                            &mut s.pals_ui.create.custom_emoji
-                                        },
-                                    )
-                                    .w(150.0),
-                                )
-                                .child(upload_button(form, t)),
-                        )
-                        .child(if form.image_error.is_empty() {
-                            label(
-                                "PNG, JPEG or WebP, under 5 MB. Images are cropped to a square.",
-                                12.0,
-                                400.0,
-                                t.dim(0.62),
-                            )
-                            .wrap()
-                        } else {
-                            label(&form.image_error, 12.0, 400.0, t.red).wrap()
-                        }),
-                ),
-        )
-}
-
-fn upload_button(form: &CreateForm, t: Tokens) -> El {
-    let text = if form.image.is_some() {
-        "Replace image"
-    } else {
-        "Upload image"
-    };
-    row()
-        .key("create-pal-avatar-upload")
-        .role("button")
-        .label(text.to_owned())
-        .h(30.0)
-        .items_center()
-        .px(12.0)
-        .radius(8.0)
-        .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
-        .hover(t.wash(0.09))
-        .on_press(|_: &mut State, tx: &mut rune::Tx| {
-            let options = rune::FileDialogOptions {
-                title: "Choose".into(),
-                ..Default::default()
-            };
-            tx.open_files(options, |s: &mut State, result, _| {
-                let form = &mut s.pals_ui.create;
-                match result {
-                    Ok(Some(files)) => {
-                        if let Some(path) = files.first() {
-                            match read_avatar_image(path) {
-                                Ok(image) => {
-                                    form.image = Some(image);
-                                    form.avatar = Some(PalAvatar::Image { revision: 0 });
-                                    form.touched.avatar = true;
-                                    form.image_error.clear();
-                                }
-                                Err(reason) => form.image_error = reason,
-                            }
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        form.image_error = format!("File picker failed: {err}");
-                    }
-                }
-            });
-        })
-        .child(label(text, 13.0, 500.0, t.text))
+        .child(avatar_picker(
+            "create-pal-avatar",
+            preview,
+            current,
+            &form.custom_emoji,
+            &form.image_error,
+            On::No,
+            form.image.is_some().into(),
+            t,
+            create_pick_emoji,
+            create_custom_emoji,
+            create_pick_image,
+            create_avatar_error,
+        ))
 }
 
 /// The dialog, or `None` while closed.
@@ -1566,7 +1660,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                         .gap(2.0)
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(label("New Pal", 15.0, 600.0, t.text))
+                        .child(label(&s.pals_ui.create_title(), 15.0, 600.0, t.text))
                         .child(
                             label(
                                 "Start from a preset or describe your own, then choose a model.",
@@ -1764,6 +1858,7 @@ mod tests {
         form.image = Some(PickedImage {
             mime: "image/png".into(),
             data_base64: "AAAA".into(),
+            preview: None,
         });
         form.touched.avatar = true;
         let upload = take_create_upload(&mut form).expect("picked");
@@ -1817,5 +1912,8 @@ mod tests {
         let (width, height, pixels) = crate::pals_square_png::decode_png(&bytes).expect("decoded");
         assert_eq!((width, height), (2, 2));
         assert_eq!(&pixels[0..4], &[2, 0, 7, 255]);
+        // The picker preview decodes the same bytes.
+        let preview = picked.preview.expect("preview");
+        assert_eq!(preview.size(), (2, 2));
     }
 }
