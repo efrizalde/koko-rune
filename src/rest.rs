@@ -5331,21 +5331,6 @@ fn surface_copy_text(s: &State) -> String {
     format!("koko://thread/{}", crate::selected_title(s))
 }
 
-/// Attention rank (v1 `attention_kind`): blocked/pending
-/// first, then failed, then unread (done). Settled and
-/// running threads never ask.
-fn attention_rank(th: &crate::Thread) -> Option<u8> {
-    if th.settled {
-        return None;
-    }
-    match th.status {
-        Status::Pending => Some(0),
-        Status::Failed => Some(1),
-        Status::Idle | Status::Pinned if th.unread => Some(2),
-        Status::Idle | Status::Pinned | Status::Running => None,
-    }
-}
-
 /// Snooze presets (v1 SNOOZE_PRESETS): elapsed minutes,
 /// then tomorrow / next week at 9am, then indefinitely.
 /// No local-timezone source in this build, so the 9am
@@ -5508,40 +5493,42 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             }
         }
         PaletteAction::NextAttention => {
-            // v1 order: blocked > failed > unread, cycling
-            // after the current thread in that list, wrapping
-            // (within a rank, sidebar order — no updated_at
-            // in the local row yet).
+            // v1 order (`attentionItems`): blocked >
+            // failed > unread, newest `updated_at` first
+            // within a rank, cycling after the current
+            // thread in that list, wrapping.
             // Attention scopes to the active space (v1
             // `attention.ts` `inSpace`); recents (free
             // chat) always count. Flat indices are kept.
-            let mut items: Vec<(u8, usize)> = Vec::new();
+            let now = crate::daemon::now_unix();
+            let mut items: Vec<(u8, std::cmp::Reverse<String>, usize)> = Vec::new();
             let mut idx = 0;
             for p in &s.projects {
                 for th in &p.threads {
                     if s.project_in_space(p)
-                        && let Some(rank) = attention_rank(th)
+                        && let Some(rank) = crate::attention_rank(th, now)
                     {
-                        items.push((rank, idx));
+                        items.push((rank, std::cmp::Reverse(th.updated_at.clone()), idx));
                     }
                     idx += 1;
                 }
             }
             for th in &s.recents {
-                if let Some(rank) = attention_rank(th) {
-                    items.push((rank, idx));
+                if let Some(rank) = crate::attention_rank(th, now) {
+                    items.push((rank, std::cmp::Reverse(th.updated_at.clone()), idx));
                 }
                 idx += 1;
             }
             items.sort();
+            let items: Vec<usize> = items.into_iter().map(|(_, _, idx)| idx).collect();
             if items.is_empty() {
                 s.rest.notice = Some("Nothing needs attention.".to_owned());
                 return None;
             }
-            let at = items.iter().position(|&(_, i)| i == s.selected);
+            let at = items.iter().position(|&i| i == s.selected);
             let next = match at {
-                Some(pos) => items[(pos + 1) % items.len()].1,
-                None => items[0].1,
+                Some(pos) => items[(pos + 1) % items.len()],
+                None => items[0],
             };
             // Selecting clears its unread (v1); a lone
             // unread current thread cycles to itself.
@@ -16235,6 +16222,9 @@ mod tests {
         assert!(!s.thread_at(2).is_some_and(|th| th.unread));
         // Order: pending (5) > failed (3) > unread (8),
         // cycling after current in that list, wrapping.
+        // The seed failure is stamped 2026-12-09, past
+        // v1's four-hour claim; a fresh stamp claims.
+        s.projects[1].threads[0].updated_at = crate::daemon::rfc3339_utc(crate::daemon::now_unix());
         s.projects[1].threads[2].status = Status::Pending; // flat 5
         s.recents[0].unread = true; // flat 8
         run_palette(&mut s, PaletteAction::NextAttention);
