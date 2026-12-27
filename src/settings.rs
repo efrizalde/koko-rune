@@ -3656,9 +3656,9 @@ impl Settings {
             SelectMenu::TitleAgent => {
                 let next = (index > 0).then(|| AGENT_KINDS[index - 1].to_owned());
                 if next != self.title_provider {
+                    let wire = next.clone().unwrap_or_default();
                     self.title_provider = next;
-                    let wire = self.title_provider.as_deref().unwrap_or("");
-                    self.patch("title_provider", wire);
+                    self.patch("title_provider", &wire);
                 }
             }
             SelectMenu::AcpIdleLimit
