@@ -15680,6 +15680,30 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         });
     }
+    // Onboarding backdrop Image... (v1 StyleScene
+    // `promptForPaths`, "Choose background image"):
+    // one file, imported into the background store;
+    // dismissed keeps the current backdrop.
+    if std::mem::take(&mut s.rest.onboard_backdrop_image_pending) {
+        let options = rune::FileDialogOptions {
+            title: "Choose background image".into(),
+            ..Default::default()
+        }
+        .filter("Image", &["png", "jpg", "jpeg", "webp", "bmp", "svg"]);
+        tx.open_files(options, |s: &mut State, result, _| match result {
+            Ok(Some(files)) => {
+                if let Some(path) = files.first() {
+                    onboarding_style::apply_backdrop_image(s, std::path::Path::new(path));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                s.rest.notice = Some(format!(
+                    "Couldn't update the backdrop. File picker failed: {err} Change it anytime in Settings \u{203a} Appearance."
+                ));
+            }
+        });
+    }
     // Artifact Open in Claude / Share (v1 `openUrl`).
     if let Some(url) = s.dock.open_url_pending.take() {
         let _ = tx.open_url_then(&url, |s: &mut State, result, _| {
