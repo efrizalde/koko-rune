@@ -367,6 +367,25 @@ pub enum DockFetch {
         /// Every selected path, visible order.
         paths: Vec<String>,
     },
+    /// Per-hunk write: stage/unstage one hunk fragment
+    /// of one file (v1 `actOnHunk`, #109): `git.stage`/
+    /// `git.unstage` with `{thread_id, paths:[path],
+    /// patch}`; the daemon validates the fragment and
+    /// applies it to the index only.
+    GitHunk {
+        /// Thread whose workspace is written.
+        thread_id: String,
+        /// Stage (uncommitted source) or unstage
+        /// (staged source); never discard.
+        verb: FileVerb,
+        /// File the hunk belongs to.
+        path: String,
+        /// Self-contained fragment (file header + hunk,
+        /// v1 `hunkPatch`).
+        patch: String,
+        /// Hunk position, for the done notice.
+        index: usize,
+    },
     /// Environment write (commit/push/create PR).
     Git {
         /// Thread whose workspace is written.
@@ -457,6 +476,10 @@ pub struct ChangeRow {
     pub generated: bool,
     /// Binary change (no line counts).
     pub binary: bool,
+    /// Change kind (`modified`/`added`/`deleted`/…,
+    /// v1 `FileChange.status`): hunk staging only
+    /// applies to modified/added files.
+    pub status: String,
 }
 
 /// One branch base candidate (v1 `BranchInfo` subset the
@@ -1471,6 +1494,108 @@ fn parse_hunk_header(raw: &str) -> Option<PatchRow> {
     })
 }
 
+/// One hunk of a single-file patch as a self-contained
+/// fragment: the file header plus that hunk, bounded by
+/// the `@@` header counts so a deleted line whose text
+/// starts with `--` cannot pose as a file header (v1
+/// `hunkPatch`, diffPatch.ts). `None` when the patch is
+/// not one file or the hunk is missing or incomplete.
+/// Binary, rename and mode patches return `None` and
+/// stage by file instead.
+pub fn hunk_patch(patch: &str, hunk_index: usize) -> Option<String> {
+    let lines: Vec<&str> = patch.split('\n').collect();
+    let mut header: Vec<&str> = Vec::new();
+    let mut index: Option<usize> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let Some(PatchRow::Hunk {
+            old_count,
+            new_count,
+            ..
+        }) = parse_hunk_header(line)
+        else {
+            if index.is_some() {
+                return None;
+            }
+            if line.starts_with("diff --git ") && !header.is_empty() {
+                return None;
+            }
+            if [
+                "rename",
+                "copy",
+                "old mode",
+                "new mode",
+                "Binary files",
+                "GIT binary patch",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+            {
+                return None;
+            }
+            if !line.is_empty() {
+                header.push(line);
+            }
+            i += 1;
+            continue;
+        };
+        let at = index.map_or(0, |seen| seen + 1);
+        index = Some(at);
+        let mut old_left = i64::try_from(old_count).ok()?;
+        let mut new_left = i64::try_from(new_count).ok()?;
+        let mut body = vec![line];
+        let mut j = i + 1;
+        while j < lines.len() && (old_left > 0 || new_left > 0) {
+            let body_line = lines[j];
+            if body_line.starts_with('\\') {
+                body.push(body_line);
+                j += 1;
+                continue;
+            }
+            if body_line.starts_with('-') {
+                old_left -= 1;
+            } else if body_line.starts_with('+') {
+                new_left -= 1;
+            } else if body_line.starts_with(' ') || body_line.is_empty() {
+                old_left -= 1;
+                new_left -= 1;
+            } else {
+                return None;
+            }
+            if old_left < 0 || new_left < 0 {
+                return None;
+            }
+            body.push(body_line);
+            j += 1;
+        }
+        if old_left != 0 || new_left != 0 {
+            return None;
+        }
+        // A no-newline marker after the counted body
+        // belongs to this hunk.
+        if lines.get(j).is_some_and(|next| next.starts_with('\\')) {
+            body.push(lines[j]);
+            j += 1;
+        }
+        if at == hunk_index {
+            let mut fragment = header.join("\n");
+            fragment.push('\n');
+            fragment.push_str(&body.join("\n"));
+            fragment.push('\n');
+            return Some(fragment);
+        }
+        i = j;
+    }
+    None
+}
+
+/// Whether a file stages by hunk (v1 `hunkAction` gate):
+/// binary, renamed and deleted files stage by file.
+pub fn hunk_stageable(file: &ChangeRow) -> bool {
+    !file.binary && file.old_path.is_none() && matches!(file.status.as_str(), "modified" | "added")
+}
+
 /// Paint rows with whitespace-only changes ignored (v1
 /// `hideWhitespaceOnly`, diffPatch.ts): whole
 /// whitespace-only hunks fold away, and inside a mixed
@@ -1896,6 +2021,7 @@ pub fn parse_diff(result: &Value) -> (Vec<ChangeRow>, Option<String>) {
                     deletions: u64_field(row, "deletions"),
                     generated: bool_field(row, "generated"),
                     binary: bool_field(row, "binary"),
+                    status: str_field(row, "status").to_owned(),
                 })
                 .collect()
         })
@@ -3391,6 +3517,72 @@ mod tests {
         );
         assert!(parse_patch_rows("").is_empty());
         assert!(parse_patch_rows("Binary files a/x and b/x differ").is_empty());
+    }
+
+    #[test]
+    fn hunk_patch_matches_v1() {
+        // v1 diffPatch.test.ts hunkPatch cases: header
+        // plus one hunk, bounded by the @@ counts; a
+        // deleted line that looks like a header stays
+        // body; rename/binary fall back to whole-file.
+        let patch = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,3 +1,3 @@\n const a = 1\n-const b = 2\n+const b = 3\n const c = 4\n@@ -10,2 +10,2 @@\n-  indented()\n+    indented()\n const d = 5\n";
+        let first = hunk_patch(patch, 0).expect("first hunk");
+        assert!(first.contains("diff --git a/a.ts b/a.ts"));
+        assert!(first.contains("const b = 3"));
+        assert!(!first.contains("indented()"));
+        assert!(first.ends_with("\n"));
+        let second = hunk_patch(patch, 1).expect("second hunk");
+        assert!(second.contains("@@ -10,2 +10,2 @@"));
+        assert!(!second.contains("const b"));
+        assert_eq!(hunk_patch(patch, 2), None);
+        let tricky = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,2 +1,1 @@\n--- comment\n keep\n";
+        assert!(
+            hunk_patch(tricky, 0)
+                .expect("tricky hunk")
+                .contains("--- comment")
+        );
+        assert_eq!(
+            hunk_patch(
+                "diff --git a/a.ts b/b.ts\nrename from a.ts\nrename to b.ts\n@@ -1,1 +1,1 @@\n-x\n+y\n",
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            hunk_patch(
+                "diff --git a/a.bin b/a.bin\nBinary files a/a.bin and b/a.bin differ\n",
+                0
+            ),
+            None
+        );
+        // Incomplete body (counts unmet) stages by file.
+        assert_eq!(
+            hunk_patch("diff --git a/a.ts b/a.ts\n@@ -1,3 +1,3 @@\n-x\n", 0),
+            None
+        );
+        // No-newline marker rides its hunk.
+        let marker = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-x\n\\ No newline at end of file\n+y\n\\ No newline at end of file\n";
+        assert!(
+            hunk_patch(marker, 0)
+                .expect("marker hunk")
+                .contains("\\ No newline at end of file\n")
+        );
+        // Stageable gate (v1 hunkAction): modified/added
+        // only, never binary or renamed.
+        let row = |status: &str, binary: bool, old: Option<&str>| ChangeRow {
+            path: "a.ts".into(),
+            old_path: old.map(str::to_owned),
+            additions: 1,
+            deletions: 1,
+            generated: false,
+            binary,
+            status: status.into(),
+        };
+        assert!(hunk_stageable(&row("modified", false, None)));
+        assert!(hunk_stageable(&row("added", false, None)));
+        assert!(!hunk_stageable(&row("deleted", false, None)));
+        assert!(!hunk_stageable(&row("modified", true, None)));
+        assert!(!hunk_stageable(&row("modified", false, Some("b.ts"))));
     }
 
     #[test]

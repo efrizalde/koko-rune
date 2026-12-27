@@ -31,11 +31,11 @@ use crate::dock_rpc::{
     FindMatch, GitAction, GitFileStatus, GitRow, LinksData, LinksKind, NoteDetail, NoteRow,
     PatchRow, ReasonTone, SelectionClick, Truncated, TurnRow, base_matches, batch_verb_label,
     commit_date, diff_file_open, discard_batch_warning, discard_warning, find_count_text,
-    find_in_visible_patches, git_write_blocker, hide_whitespace_only, next_file_selection,
-    parse_patch_rows, patch_copy_verdict, prune_file_selection, relative_time, repo_label,
-    save_conflicted, save_convert_encoding, selected_batch_paths, selection_blocker_line,
-    set_all_diff_files_open, staging_blocker, title_from_text, toggle_diff_file_open,
-    whitespace_hidden_label,
+    find_in_visible_patches, git_write_blocker, hide_whitespace_only, hunk_patch, hunk_stageable,
+    next_file_selection, parse_patch_rows, patch_copy_verdict, prune_file_selection, relative_time,
+    repo_label, save_conflicted, save_convert_encoding, selected_batch_paths,
+    selection_blocker_line, set_all_diff_files_open, staging_blocker, title_from_text,
+    toggle_diff_file_open, whitespace_hidden_label,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -3191,6 +3191,18 @@ impl Dock {
                 self.file_busy = None;
                 self.action_error = Some(reason);
             }
+            (DockFetch::GitHunk { thread_id, .. }, Ok(DockData::Notice(text)))
+                if *thread_id == self.thread_id =>
+            {
+                self.file_busy = None;
+                self.notice = Some(text);
+                self.action_error = None;
+                self.queue_changes(Refresh::Force);
+            }
+            (DockFetch::GitHunk { thread_id, .. }, Err(reason)) if *thread_id == self.thread_id => {
+                self.file_busy = None;
+                self.action_error = Some(reason);
+            }
             (DockFetch::Publish { thread_id, .. }, Ok(DockData::Notice(text)))
                 if *thread_id == self.thread_id =>
             {
@@ -3547,6 +3559,43 @@ impl Dock {
             verb,
             paths,
         });
+    }
+
+    /// Stage/unstage one hunk fragment (v1 `actOnHunk`):
+    /// the uncommitted source stages, the staged source
+    /// unstages; the daemon validates the fragment and
+    /// applies it to the index only. Busy/blocked is a
+    /// silent no-op, as v1 (the control paints disabled).
+    fn act_on_hunk(&mut self, verb: FileVerb, path: String, patch: String, index: usize) {
+        if self.seeded || self.thread_id.is_empty() {
+            return;
+        }
+        if self.file_busy.is_some() || self.busy.is_some() || self.file_blocked(verb).is_some() {
+            return;
+        }
+        self.file_busy = Some(verb);
+        self.action_error = None;
+        self.queue(DockFetch::GitHunk {
+            thread_id: self.thread_id.clone(),
+            verb,
+            path,
+            patch,
+            index,
+        });
+    }
+
+    /// Which way hunks move in this source (v1
+    /// `hunkKind`): stage from uncommitted, unstage from
+    /// staged; `None` where staging does not apply.
+    fn hunk_verb(&self) -> Option<FileVerb> {
+        if !self.staging() {
+            return None;
+        }
+        Some(if self.source == Source::Staged {
+            FileVerb::Unstage
+        } else {
+            FileVerb::Stage
+        })
     }
 
     // --- Diff line comments (v1 #105) --------------------
@@ -5487,10 +5536,24 @@ fn verb_button(
     kind: VerbKind,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
+    verb_button_labelled(key, text, text.to_owned(), t, kind, on_press)
+}
+
+/// `verb_button` with a spoken label wider than its
+/// text (v1 hunk control: "Stage hunk" paints,
+/// "Stage hunk 1 in path" speaks).
+fn verb_button_labelled(
+    key: String,
+    text: &str,
+    a11y: String,
+    t: Tokens,
+    kind: VerbKind,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
     let mut row_ = row()
         .key(key)
         .role("button")
-        .label(text.to_owned())
+        .label(a11y)
         .h(24.0)
         .items_center()
         .px(8.0)
@@ -5522,7 +5585,11 @@ fn verb_button(
 /// confirmation naming what is lost (v1 `FileGitActionRow`:
 /// padL 10 padR 6 padY 4, state label 11 tertiary, gap 4;
 /// confirming pad 10/6, gap 6, warning 12).
-fn file_action_row(dock: &Dock, status: &GitFileStatus, t: Tokens) -> El {
+fn file_action_row(dock: &Dock, status: &GitFileStatus, in_card: On, t: Tokens) -> El {
+    // Changes list rows sit in a 6px gutter; the diff
+    // card already carries its own padding (v1 mounts
+    // the same row in both, margin only in the list).
+    let margin = if in_card == On::Yes { 0.0 } else { 6.0 };
     let path = status.path.clone();
     let busy = dock.file_busy.is_some() || dock.busy.is_some();
     let blocked = dock.file_blocked(FileVerb::Stage);
@@ -5531,7 +5598,7 @@ fn file_action_row(dock: &Dock, status: &GitFileStatus, t: Tokens) -> El {
         let mut col_ = col()
             .key(format!("discard-confirm-{path}"))
             .gap(6.0)
-            .mx(6.0)
+            .mx(margin)
             .pl(10.0)
             .pr(10.0)
             .py(6.0)
@@ -5597,7 +5664,7 @@ fn file_action_row(dock: &Dock, status: &GitFileStatus, t: Tokens) -> El {
         .key(format!("file-actions-{path}"))
         .items_center()
         .gap(4.0)
-        .mx(6.0)
+        .mx(margin)
         .pl(10.0)
         .pr(6.0)
         .py(4.0)
@@ -7662,7 +7729,7 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                     && !multi_selected
                     && let Some(status) = status_of(&change.path)
                 {
-                    list = list.child(file_action_row(dock, status, t));
+                    list = list.child(file_action_row(dock, status, On::No, t));
                 }
                 // Matches unfold their file (v1): the summary
                 // block under the row, first five lines.
@@ -7937,10 +8004,13 @@ fn diff_pane(dock: &Dock, t: Tokens) -> El {
 }
 
 /// One changed file's patch card (v1 FileDiff): bordered
-/// card, header row toggles, open body paints the unified
-/// patch with both gutters; a line click starts/extends
-/// a comment draft. Stage/discard verbs stay on the
-/// Changes list rows (v1 mounts them here too; owed).
+/// card, header row toggles, the per-file
+/// stage/unstage/discard row under it where staging
+/// applies (even closed, v1), open body paints the
+/// patch; a line click starts/extends a comment draft.
+/// Hunk stage/unstage rides the hunk headers in
+/// split/word layouts and labelled rows above the body
+/// otherwise (v1 `HunkActionRows`).
 fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
     let open = dock.diff_card_open(file);
     let (name, folder) = match file.path.rsplit_once('/') {
@@ -8006,6 +8076,20 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
         .border(1.0, t.wash(0.10))
         .clip_rounded(6.0)
         .child(header);
+    // File verbs in the card (v1 `fileActions`): only
+    // where the source describes the index truthfully
+    // and the daemon reported this file's state.
+    let status = if dock.staging() {
+        dock.changes
+            .data()
+            .and_then(|data| data.git.as_ref().ok())
+            .and_then(|git| git.files.iter().find(|row| row.path == file.path))
+    } else {
+        None
+    };
+    if let Some(status) = status {
+        card = card.child(file_action_row(dock, status, On::Yes, t));
+    }
     if !open {
         return card;
     }
@@ -8049,7 +8133,26 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
             );
         }
         Some(DiffPatchState::Ready { patch, truncated }) => {
-            card = card.child(diff_patch_body(dock, file, patch, t));
+            // Split/word layouts render their own hunk
+            // headers, so the hunk control sits there; a
+            // whitespace-filtered patch renumbers hunks,
+            // so it keeps the labelled rows, indexed
+            // against the raw patch staging uses (v1
+            // `headerHunks`).
+            let (split, word) = diff_layout(dock);
+            let header_hunks = status.is_some()
+                && hunk_stageable(file)
+                && *truncated == Truncated::No
+                && !dock.diff_settings.hide_whitespace
+                && (split || word);
+            if status.is_some()
+                && hunk_stageable(file)
+                && *truncated == Truncated::No
+                && !header_hunks
+            {
+                card = card.child(hunk_action_rows(dock, file, patch, t));
+            }
+            card = card.child(diff_patch_body(dock, file, patch, header_hunks.into(), t));
             if *truncated == Truncated::Yes {
                 card = card.child(
                     label(
@@ -8108,7 +8211,101 @@ fn diff_line_text(
         .truncate()
 }
 
-fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El {
+/// Effective diff layout (v1 `effectiveDiffLayout`):
+/// the thread choice wins over the device default;
+/// word segments pair like split.
+fn diff_layout(dock: &Dock) -> (bool, bool) {
+    let split = match dock.diff_layout_choice.as_deref() {
+        Some("split") => true,
+        Some("unified") => false,
+        _ => dock.diff_settings.layout_split,
+    };
+    (split, dock.diff_settings.word_diff)
+}
+
+/// The stage/unstage control for one hunk (v1
+/// `hunkAction`): disabled while a write runs or the
+/// fragment cannot be cut (that file stages by file).
+fn hunk_button(dock: &Dock, file: &ChangeRow, patch: &str, index: usize, t: Tokens) -> El {
+    let verb = dock.hunk_verb().unwrap_or(FileVerb::Stage);
+    let fragment = hunk_patch(patch, index);
+    let busy = dock.file_busy.is_some() || dock.busy.is_some();
+    let path = file.path.clone();
+    verb_button_labelled(
+        format!("{}-hunk-{}-{index}", verb.label().to_lowercase(), file.path),
+        &format!("{} hunk", verb.label()),
+        format!("{} hunk {} in {}", verb.label(), index + 1, file.path),
+        t,
+        if busy || fragment.is_none() {
+            VerbKind::Disabled
+        } else {
+            VerbKind::Ghost
+        },
+        move |s: &mut State| {
+            if let Some(fragment) = &fragment {
+                s.dock
+                    .act_on_hunk(verb, path.clone(), fragment.clone(), index);
+            }
+        },
+    )
+}
+
+/// One row per hunk with its stage/unstage control
+/// (v1 `HunkActionRows`), for layouts whose hunk
+/// headers cannot carry it: each row names its hunk by
+/// number and line range so it maps to the header
+/// below it. Pad 10/6/2, label 12 secondary, gap 4.
+fn hunk_action_rows(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El {
+    let rows = parse_patch_rows(patch);
+    let mut hunks: Vec<(u64, u64, usize, usize)> = Vec::new();
+    for row in &rows {
+        match row {
+            PatchRow::Hunk {
+                new_start,
+                new_count,
+                ..
+            } => hunks.push((*new_start, new_start + new_count.saturating_sub(1), 0, 0)),
+            PatchRow::Line { kind, .. } => {
+                if let Some(hunk) = hunks.last_mut() {
+                    match kind {
+                        FindLineKind::Add => hunk.2 += 1,
+                        FindLineKind::Del => hunk.3 += 1,
+                        FindLineKind::Ctx => {}
+                    }
+                }
+            }
+        }
+    }
+    if hunks.is_empty() {
+        return el().size(0.0, 0.0);
+    }
+    let mut col_ = col().pl(10.0).pr(6.0).py(2.0);
+    for (index, (start, end, adds, dels)) in hunks.iter().enumerate() {
+        col_ = col_.child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    label(
+                        &format!(
+                            "Hunk {} \u{b7} Lines {start}-{end} \u{b7} +{adds} \u{2212}{dels}",
+                            index + 1
+                        ),
+                        12.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+                )
+                .child(hunk_button(dock, file, patch, index, t)),
+        );
+    }
+    col_
+}
+
+fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On, t: Tokens) -> El {
     let rows = parse_patch_rows(patch);
     if rows.is_empty() {
         return label("No text changes", 11.0, 400.0, t.dim(0.62)).padding(12.0);
@@ -8138,14 +8335,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
     } else {
         (t.green, t.red)
     };
-    // Thread choice wins over the device default (v1
-    // `effectiveDiffLayout`); word segments pair like split.
-    let split = match dock.diff_layout_choice.as_deref() {
-        Some("split") => true,
-        Some("unified") => false,
-        _ => dock.diff_settings.layout_split,
-    };
-    let word = dock.diff_settings.word_diff;
+    let (split, word) = diff_layout(dock);
     // Segments per line-row index, from each hunk's pairs.
     let mut segments: HashMap<usize, Vec<crate::dock_rpc::WordSegment>> = HashMap::new();
     if word {
@@ -8220,6 +8410,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
     let mut budget = if show_all { usize::MAX } else { DIFF_ROW_CAP };
     let mut body = col().key(format!("dock-diff-body-{}", file.path)).w_full();
     let mut at = 0;
+    let mut hunk_index = 0;
     while at < rows.len() {
         match &rows[at] {
             PatchRow::Hunk {
@@ -8237,14 +8428,22 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
                 } else {
                     format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@ {header}")
                 };
-                body = body.child(
-                    row()
-                        .items_center()
-                        .px(8.0)
-                        .py(3.0)
-                        .fill(t.wash(0.04))
-                        .child(label(&text, 11.0, 400.0, t.dim(0.45)).shrink().truncate()),
-                );
+                let mut head = row()
+                    .items_center()
+                    .px(8.0)
+                    .py(3.0)
+                    .fill(t.wash(0.04))
+                    .child(
+                        label(&text, 11.0, 400.0, t.dim(0.45))
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    );
+                if header_hunks == On::Yes {
+                    head = head.child(hunk_button(dock, file, patch, hunk_index, t));
+                }
+                body = body.child(head);
+                hunk_index += 1;
                 at += 1;
             }
             PatchRow::Line { .. } if split => {
@@ -13074,6 +13273,7 @@ mod tests {
             deletions: 1,
             generated,
             binary: false,
+            status: "modified".into(),
         };
         dock.changes_key = Some(("t1".into(), DiffSource::Thread));
         dock.apply(
@@ -13532,6 +13732,7 @@ mod tests {
             deletions: 0,
             generated: false,
             binary: false,
+            status: "modified".into(),
         };
         dock.apply(
             &fetch,
@@ -13587,6 +13788,51 @@ mod tests {
     }
 
     #[test]
+    fn hunk_stage_queues_fragment_and_settles() {
+        // v1 actOnHunk: uncommitted stages, staged
+        // unstages, one daemon call carries the fragment;
+        // busy is a silent no-op; settle notices and
+        // refreshes (which clears loaded card patches).
+        let mut dock = live_dock();
+        dock.choose(Tab::Diff);
+        dock.pick_source(Source::Uncommitted);
+        let _ = dock.take_pending();
+        assert_eq!(dock.hunk_verb(), Some(FileVerb::Stage));
+        let fragment = crate::dock_rpc::hunk_patch(COMMENT_PATCH, 0).expect("fragment");
+        dock.act_on_hunk(FileVerb::Stage, "src/a.ts".into(), fragment.clone(), 0);
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::GitHunk {
+                thread_id: "t1".into(),
+                verb: FileVerb::Stage,
+                path: "src/a.ts".into(),
+                patch: fragment.clone(),
+                index: 0,
+            }]
+        );
+        // Second hunk while one runs: nothing queued.
+        dock.act_on_hunk(FileVerb::Stage, "src/a.ts".into(), fragment, 0);
+        assert!(dock.take_pending().is_empty());
+        dock.apply(
+            &DockFetch::GitHunk {
+                thread_id: "t1".into(),
+                verb: FileVerb::Stage,
+                path: "src/a.ts".into(),
+                patch: String::new(),
+                index: 0,
+            },
+            Ok(DockData::Notice("Staged hunk 1 in src/a.ts".into())),
+        );
+        assert_eq!(dock.notice.as_deref(), Some("Staged hunk 1 in src/a.ts"));
+        assert!(dock.file_busy.is_none());
+        let _ = dock.take_pending();
+        dock.pick_source(Source::Staged);
+        assert_eq!(dock.hunk_verb(), Some(FileVerb::Unstage));
+        dock.pick_source(Source::Branch);
+        assert_eq!(dock.hunk_verb(), None);
+    }
+
+    #[test]
     fn find_in_diff_loads_patches_and_counts_visible_only() {
         use crate::dock_rpc::{ChangeRow, ChangesData, DockData, DockFetch, GitRow};
 
@@ -13600,6 +13846,7 @@ mod tests {
             deletions: 0,
             generated: false,
             binary,
+            status: "modified".into(),
         };
         dock.apply(
             &DockFetch::Changes {
