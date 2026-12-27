@@ -522,6 +522,180 @@ pub fn friendly_machine_name(name: &str, ts_name: Option<&str>) -> String {
     own
 }
 
+/// One SSH destination (v1 `parseSshTarget`): the
+/// target ssh itself wants, plus an optional port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshTarget {
+    /// `user@host`, `host`, or `user@[ipv6]`.
+    pub target: String,
+    /// SSH port, when spelled `host:port`.
+    pub port: Option<u16>,
+}
+
+fn ssh_part_ok(part: &str) -> bool {
+    let mut chars = part.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Parse an SSH machine as typed (v1 `parseSshTarget`,
+/// rule for rule): `ssh://` and trailing slashes drop,
+/// bracketed IPv6 with optional user/port, `host:port`,
+/// else letters/digits/dots/dashes/underscores only.
+pub fn parse_ssh_target(input: &str) -> Result<SshTarget, String> {
+    let mut target = input.trim().strip_prefix("ssh://").unwrap_or(input.trim());
+    while let Some(stripped) = target.strip_suffix('/') {
+        target = stripped;
+    }
+    if target.is_empty() {
+        return Err("Enter the machine as user@host".to_owned());
+    }
+    if target.contains('[') || target.contains(']') {
+        let (user, rest) = match target.split_once("@[") {
+            Some((user, rest)) => (Some(user), rest),
+            None => (None, target.strip_prefix('[').unwrap_or(target)),
+        };
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return Err(
+                "Enter the machine as user@host, or user@[ipv6-address] for an IPv6 literal"
+                    .to_owned(),
+            );
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err()
+            || user.is_some_and(|user| !ssh_part_ok(user))
+        {
+            return Err(
+                "Enter the machine as user@host, or user@[ipv6-address] for an IPv6 literal"
+                    .to_owned(),
+            );
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(digits) = tail.strip_prefix(':') {
+            match digits.parse::<u16>() {
+                Ok(port) if port >= 1 => Some(port),
+                _ => return Err("Enter an SSH port between 1 and 65535".to_owned()),
+            }
+        } else {
+            return Err(
+                "Enter the machine as user@host, or user@[ipv6-address] for an IPv6 literal"
+                    .to_owned(),
+            );
+        };
+        return Ok(SshTarget {
+            target: match user {
+                Some(user) => format!("{user}@[{}]", addr.to_lowercase()),
+                None => format!("[{}]", addr.to_lowercase()),
+            },
+            port,
+        });
+    }
+    let mut host = target;
+    let mut port = None;
+    if let Some((head, digits)) = target.rsplit_once(':')
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+    {
+        match digits.parse::<u16>() {
+            Ok(value) if value >= 1 => {
+                host = head;
+                port = Some(value);
+            }
+            _ => return Err("Enter an SSH port between 1 and 65535".to_owned()),
+        }
+    }
+    let parts: Vec<&str> = host.split('@').collect();
+    if host.is_empty() || parts.len() > 2 || !parts.iter().all(|part| ssh_part_ok(part)) {
+        return Err(
+            "Enter the machine as user@host, using only letters, digits, dots, dashes and underscores"
+                .to_owned(),
+        );
+    }
+    Ok(SshTarget {
+        target: host.to_owned(),
+        port,
+    })
+}
+
+/// Host aliases from an ssh config (v1 `sshConfigHosts`):
+/// `Host` lines, comments dropped, wildcard/negated
+/// patterns skipped, first-seen order.
+pub fn ssh_config_hosts(text: &str) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("Host") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = rest.split('#').next().unwrap_or_default();
+        for host in rest.split_whitespace() {
+            if let Ok(parsed) = parse_ssh_target(host)
+                && !hosts.contains(&parsed.target)
+            {
+                hosts.push(parsed.target);
+            }
+        }
+    }
+    hosts
+}
+
+/// Why an ssh run failed, in words (v1 `explain` in
+/// environments/ssh.ts, word for word on the arms this
+/// client can reach).
+pub fn explain_ssh_failure(target: &str, code: Option<i32>, stderr: &str) -> String {
+    let host = target.rsplit('@').next().unwrap_or(target);
+    let detail = stderr.trim();
+    if detail.contains("Permission denied") {
+        return format!(
+            "SSH could not sign in to {target} without a password. Copy your key there with `ssh-copy-id {target}` or load it in ssh-agent, then try again"
+        );
+    }
+    if detail.contains("Could not resolve hostname") || detail.contains("Name or service not known")
+    {
+        return format!("Unable to resolve {host}. Check the address");
+    }
+    if detail.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+        || detail.contains("Host key verification failed")
+    {
+        return format!(
+            "The SSH host key for {host} changed. Verify the machine, then remove its old entry from ~/.ssh/known_hosts"
+        );
+    }
+    if detail.contains("Connection refused") || detail.contains("timed out") {
+        return format!(
+            "Unable to reach {target} over SSH. Check that the machine is on and its SSH port is open"
+        );
+    }
+    let last = detail
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or_default();
+    if code == Some(255) {
+        return if last.is_empty() {
+            format!("SSH to {target} failed")
+        } else {
+            format!("SSH to {target} failed: {last}")
+        };
+    }
+    if last.is_empty() {
+        return match code {
+            None => format!("The command on {target} was killed by a signal"),
+            Some(code) => {
+                format!("The command on {target} exited with status {code} and no output")
+            }
+        };
+    }
+    format!("{target}: {last}")
+}
+
 /// Whether `version` is older than `latest` (v1
 /// `isBehind`, machinesModel): numeric parts only; a
 /// missing/odd version is never behind.
@@ -1839,6 +2013,49 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(settled, MachineOutcome::OutboxSettled(_)));
+    }
+
+    #[test]
+    fn ssh_target_hosts_and_explain_match_v1() {
+        assert_eq!(
+            parse_ssh_target(" ssh://user@dev-box:2222/ ").unwrap(),
+            SshTarget {
+                target: "user@dev-box".into(),
+                port: Some(2222),
+            }
+        );
+        assert_eq!(
+            parse_ssh_target("user@[2001:DB8::1]:22").unwrap().target,
+            "user@[2001:db8::1]"
+        );
+        assert_eq!(
+            parse_ssh_target("").unwrap_err(),
+            "Enter the machine as user@host"
+        );
+        assert_eq!(
+            parse_ssh_target("host:70000").unwrap_err(),
+            "Enter an SSH port between 1 and 65535"
+        );
+        assert!(parse_ssh_target("a@b@c").is_err());
+        assert!(parse_ssh_target("*.example.com").is_err());
+        assert_eq!(
+            ssh_config_hosts(
+                "Host dev *.example.com # work\nHostName x\n  Host vps dev\nHost !bad\n"
+            ),
+            ["dev", "vps"]
+        );
+        assert!(
+            explain_ssh_failure("user@dev", Some(255), "Permission denied (publickey).")
+                .contains("ssh-copy-id user@dev")
+        );
+        assert!(
+            explain_ssh_failure("dev", Some(255), "Could not resolve hostname dev")
+                .contains("Unable to resolve dev")
+        );
+        assert_eq!(
+            explain_ssh_failure("dev", Some(255), "boom"),
+            "SSH to dev failed: boom"
+        );
     }
 
     #[test]

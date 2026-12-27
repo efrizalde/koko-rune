@@ -3152,6 +3152,9 @@ pub struct SheetMachine {
     pub providers: Option<Vec<(String, bool)>>,
     /// Its accounts as last read.
     pub accounts: Vec<LimitAccount>,
+    /// An account list has landed (empty then means
+    /// none, not unread; offers never guess).
+    pub accounts_read: bool,
 }
 
 impl SheetMachine {
@@ -3172,6 +3175,7 @@ impl SheetMachine {
             scopes: Vec::new(),
             providers: None,
             accounts: Vec::new(),
+            accounts_read: false,
         }
     }
 }
@@ -3345,13 +3349,6 @@ pub type SharingMachine<'a> = (
     &'a [(String, String, Option<String>)],
 );
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "borrow planning for the owed unified-accounts surface; tested"
-    )
-)]
 pub fn lender_for(
     kind: &str,
     email: Option<&str>,
@@ -3367,6 +3364,156 @@ pub fn lender_for(
         .iter()
         .find(|(k, _, e)| k == kind && e.as_deref().is_some_and(|e| e.to_lowercase() == wanted))
         .map(|(_, account, _)| (machine.to_owned(), account.clone()))
+}
+
+/// One "Set up" offer (v1 `new_machine` offer leg,
+/// client-computed fallback): the queue items for one
+/// target machine, borrowed where a lending machine
+/// can lend, else signed in (v1 `planSetup` order:
+/// borrows first, no clicks; browser steps last).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountOffer {
+    /// Target machine id.
+    pub machine_id: String,
+    /// Target machine name.
+    pub machine: String,
+    /// Items `open_account_queue` runs on accept.
+    pub items: Vec<SignInItem>,
+}
+
+/// Agents an offer can set up (v1 `OFFER_KINDS`).
+pub const OFFER_KINDS: [&str; 4] = ["claude-code", "codex", "cursor", "antigravity"];
+
+/// Setup offers from per-machine account reads: an
+/// account signed in on one machine and missing (no
+/// signed-in account of that email) on another online
+/// machine is offered there. Unknown is never
+/// missing: both machines' lists must have landed,
+/// the target must not be paused, and an agent the
+/// target reports not installed is skipped (v1
+/// `installed`: unknown providers also skip when the
+/// target read them; unread providers do not block,
+/// the sheet's own blocker names it at start).
+/// A lender is a machine holding a `lending` account;
+/// its signed-in lendable accounts lend by email
+/// (v1 `lenderFor`). Daemon-computed offers, answers
+/// (Not now/Never), always-on and terminal-login
+/// offers stay owed; this is the new-machine leg.
+pub fn account_offers(machines: &[SheetMachine]) -> Vec<AccountOffer> {
+    let mut offers = Vec::new();
+    for target in machines {
+        if !target.online || target.paused || !target.accounts_read {
+            continue;
+        }
+        let mut items: Vec<SignInItem> = Vec::new();
+        for source in machines {
+            if source.id == target.id || !source.online || source.paused || !source.accounts_read {
+                continue;
+            }
+            let lendable: Vec<(String, String, Option<String>)> = source
+                .accounts
+                .iter()
+                .filter(|a| {
+                    a.status == "signed_in"
+                        && a.broker_state.as_deref() == Some("lending")
+                        && LENDABLE_KINDS.contains(&a.kind.as_str())
+                })
+                .filter_map(|a| {
+                    a.instance
+                        .clone()
+                        .map(|instance| (a.kind.clone(), instance, a.email.clone()))
+                })
+                .collect();
+            for account in &source.accounts {
+                if account.status != "signed_in" || !OFFER_KINDS.contains(&account.kind.as_str()) {
+                    continue;
+                }
+                let Some(email) = account.email.clone() else {
+                    continue;
+                };
+                if let Some(providers) = &target.providers
+                    && providers
+                        .iter()
+                        .any(|(kind, available)| kind == &account.kind && !available)
+                {
+                    continue;
+                }
+                let has = target.accounts.iter().any(|a| {
+                    a.kind == account.kind
+                        && a.status == "signed_in"
+                        && a.email
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(&email))
+                });
+                if has {
+                    continue;
+                }
+                let lender = lender_for(
+                    &account.kind,
+                    Some(&email),
+                    Some((&source.id, &source.name, true, &lendable)),
+                    &target.id,
+                );
+                let existing = items.iter_mut().find(|item| {
+                    item.kind == account.kind
+                        && item
+                            .email
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(&email))
+                });
+                match existing {
+                    // A later lending source upgrades a
+                    // plain sign-in to a borrow.
+                    Some(item) if item.method != "borrow" && lender.is_some() => {
+                        item.method = "borrow";
+                        item.lender = lender;
+                    }
+                    Some(_) => {}
+                    None => items.push(SignInItem {
+                        id: format!(
+                            "{}:{}:offer:{}",
+                            target.id,
+                            account.kind,
+                            email.to_lowercase()
+                        ),
+                        machine_id: target.id.clone(),
+                        machine: target.name.clone(),
+                        kind: account.kind.clone(),
+                        method: if lender.is_some() {
+                            "borrow"
+                        } else {
+                            "sign_in"
+                        },
+                        instance: None,
+                        own_login: false,
+                        named: account.kind == "antigravity",
+                        name: (!account.name.is_empty() && account.name != email)
+                            .then(|| account.name.clone()),
+                        email: Some(email),
+                        color: account.color.clone(),
+                        lender,
+                        directory: None,
+                    }),
+                }
+            }
+        }
+        if items.is_empty() {
+            continue;
+        }
+        items.sort_by(|a, b| {
+            (a.method != "borrow", &a.kind, &a.email).cmp(&(
+                b.method != "borrow",
+                &b.kind,
+                &b.email,
+            ))
+        });
+        offers.push(AccountOffer {
+            machine_id: target.id.clone(),
+            machine: target.name.clone(),
+            items,
+        });
+    }
+    offers
 }
 
 /// What an update ask came to (v1 `updateLine`).
@@ -5879,17 +6026,29 @@ impl Features {
         }
     }
 
+    /// Reads every machine's accounts for the setup
+    /// offers (Accounts tab entry, live multi-machine
+    /// only by construction: a single local machine
+    /// offers nothing and reads nothing extra).
+    pub fn read_account_offers(&mut self) {
+        if self.account_machines.len() < 2 {
+            return;
+        }
+        let targets: Vec<Option<String>> = self
+            .account_machines
+            .iter()
+            .filter(|m| m.online && !m.paused)
+            .map(|m| if m.local { None } else { Some(m.id.clone()) })
+            .collect();
+        for machine in targets {
+            self.outbox.push(Call::AccountList { machine });
+        }
+    }
+
     /// Opens the queue directly (v1 `signIn(items)`:
     /// set-up / sign-in-on-a-machine, borrow items
     /// included). Antigravity's own login is kept safe:
     /// an unnamed item becomes a named account.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "borrow/setup opener is the owed unified-accounts surface; queue engine is tested"
-        )
-    )]
     pub fn open_account_queue(&mut self, items: Vec<SignInItem>) {
         if items.is_empty() {
             return;
@@ -7545,6 +7704,17 @@ impl Features {
                     .unwrap_or_default();
                 let accounts: Vec<LimitAccount> =
                     rows.iter().filter_map(parse_limit_account).collect();
+                for row in &mut self.account_machines {
+                    let row_target = if row.local {
+                        None
+                    } else {
+                        Some(row.id.clone())
+                    };
+                    if row_target == *machine {
+                        row.accounts.clone_from(&accounts);
+                        row.accounts_read = true;
+                    }
+                }
                 let mut borrow = None;
                 if let Some(sheet) = &mut self.account_sheet {
                     for row in &mut sheet.machines {
@@ -7555,6 +7725,7 @@ impl Features {
                         };
                         if row_target == *machine {
                             row.accounts.clone_from(&accounts);
+                            row.accounts_read = true;
                         }
                     }
                     if sheet.target_machine() == *machine {
@@ -9547,6 +9718,7 @@ mod tests {
                 ("antigravity".into(), true),
             ]),
             accounts: Vec::new(),
+            accounts_read: false,
         }
     }
 
@@ -9566,6 +9738,55 @@ mod tests {
             lender: None,
             directory: None,
         }
+    }
+
+    #[test]
+    fn account_offers_borrow_first_and_never_guess() {
+        let account = |kind: &str, email: &str, broker: Option<&str>| LimitAccount {
+            key: Some(format!("{kind}:{email}")),
+            kind: kind.into(),
+            instance: Some(format!("{kind}-1")),
+            name: "Work".into(),
+            plan: None,
+            color: Some("blue".into()),
+            email: Some(email.into()),
+            is_default: true,
+            status: "signed_in".into(),
+            managed: false,
+            broker_account: None,
+            broker_state: broker.map(str::to_owned),
+            projects: 0,
+        };
+        let mut here = sheet_machine("m-here", "Here", true);
+        here.accounts_read = true;
+        here.accounts = vec![
+            account("codex", "a@example.com", Some("lending")),
+            account("claude-code", "a@example.com", None),
+        ];
+        let mut there = sheet_machine("m-there", "There", false);
+        there.accounts_read = true;
+        // Unread target: unknown is never missing.
+        let mut unread = there.clone();
+        unread.accounts_read = false;
+        assert!(account_offers(&[here.clone(), unread]).is_empty());
+        let offers = account_offers(&[here.clone(), there.clone()]);
+        // Only There is missing accounts; Here has both.
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].machine, "There");
+        // Borrow first (codex lends), Claude signs in.
+        assert_eq!(offers[0].items.len(), 2);
+        assert_eq!(offers[0].items[0].method, "borrow");
+        assert_eq!(
+            offers[0].items[0].lender,
+            Some(("Here".into(), "codex-1".into()))
+        );
+        assert_eq!(offers[0].items[1].method, "sign_in");
+        assert_eq!(offers[0].items[1].kind, "claude-code");
+        // Already signed in there: no offer for it.
+        there.accounts = vec![account("codex", "A@Example.com", None)];
+        let offers = account_offers(&[here, there]);
+        assert_eq!(offers[0].items.len(), 1);
+        assert_eq!(offers[0].items[0].kind, "claude-code");
     }
 
     #[test]

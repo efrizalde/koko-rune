@@ -7189,6 +7189,12 @@ fn nav(s: &State, t: Tokens) -> El {
                         s.settings.open_section(id);
                     }
                     s.settings.query = TextEdit::default();
+                    if i == ACCOUNTS_TAB {
+                        // Setup offers read each machine's
+                        // accounts on entry (live only in
+                        // effect: one machine reads nothing).
+                        s.features.read_account_offers();
+                    }
                     if i == MACHINES_TAB {
                         // v1 machines-tab fetch on entry
                         // (status + outbox list).
@@ -11537,6 +11543,50 @@ fn accounts_pane(s: &State, t: Tokens) -> Vec<El> {
     ];
     if st.account_projects_open && signed_in {
         panes.push(account_projects_dialog(s, kinds[sel], name, t));
+    }
+    // Setup offers (v1 `new_machine` offer card, listed
+    // on the Accounts page): live multi-machine only, so
+    // the seeded pane is unchanged. Accept runs the
+    // queue (borrow first, then sign-ins) through
+    // `open_account_queue`.
+    if s.rest.machines_live {
+        let offers = crate::features::account_offers(&s.features.account_machines);
+        if !offers.is_empty() {
+            let rows: Vec<El> = offers
+                .into_iter()
+                .map(|offer| {
+                    let detail = offer
+                        .items
+                        .iter()
+                        .map(|item| {
+                            let agent = crate::features::provider_name(&item.kind);
+                            match &item.lender {
+                                Some((lender, _)) => {
+                                    format!("{agent} uses {lender}\u{2019}s sign-in")
+                                }
+                                None => format!("{agent} signs in"),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" \u{00b7} ");
+                    let items = offer.items.clone();
+                    setting_row(
+                        &format!("Use your accounts on {}?", offer.machine),
+                        &detail,
+                        button(
+                            &format!("account-offer-{}", offer.machine_id),
+                            "Set up",
+                            t,
+                            move |s: &mut State| {
+                                s.features.open_account_queue(items.clone());
+                            },
+                        ),
+                        t,
+                    )
+                })
+                .collect();
+            panes.push(section("Set up on your machines", rows, t));
+        }
     }
     panes
 }

@@ -1040,6 +1040,13 @@ pub enum Dialog {
     },
     /// Add a machine by code (`environments/Dialogs.tsx`).
     AddMachine,
+    /// Add a machine over SSH (v1 `SshForm`): name +
+    /// machine + advanced data directory; submit runs
+    /// the connect step, install/pair legs stay owed.
+    AddSshMachine {
+        /// Advanced (data directory) section open.
+        advanced: bool,
+    },
     /// Snooze the selected thread (`dialogs/Snooze.tsx`).
     Snooze,
     /// Name a new space (v1 new-space entry; commit sends
@@ -1959,6 +1966,16 @@ pub struct Rest {
     pub dialog_address: TextEdit,
     /// Add-machine failure, painted inside the dialog.
     pub dialog_error: Option<String>,
+    /// SSH-add data-directory field (advanced).
+    pub dialog_data_dir: TextEdit,
+    /// `~/.ssh/config` host aliases for suggestions.
+    pub ssh_hosts: Vec<String>,
+    /// An SSH connect probe is running.
+    pub ssh_busy: bool,
+    /// The connect step passed for the typed target.
+    pub ssh_connected: bool,
+    /// Probe settle slot the tick folds.
+    pub ssh_result: std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>,
     /// Flat thread index being renamed inline (v1 F2 row).
     pub rename_thread: Option<usize>,
     /// Daemon id of the rename target, captured at entry so
@@ -2201,6 +2218,11 @@ impl Default for Rest {
             secret: SecretForm::default(),
             dialog_address: TextEdit::default(),
             dialog_error: None,
+            dialog_data_dir: TextEdit::default(),
+            ssh_hosts: Vec::new(),
+            ssh_busy: false,
+            ssh_connected: false,
+            ssh_result: std::sync::Arc::default(),
             rename_thread: None,
             rename_id: None,
             rename_input: TextEdit::default(),
@@ -2567,6 +2589,29 @@ impl Rest {
     /// `thread_id` is the open thread find searches.
     pub fn tick(&mut self, now: f64, live: Link, thread_id: &str) -> bool {
         let live = live == Link::Online;
+        // SSH connect probe settle (v1 bootstrap
+        // `connect` step): success paints the step and
+        // names the owed install/pair legs, failure
+        // paints v1's explain words inside the dialog.
+        if self.ssh_busy {
+            let settled = self.ssh_result.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(result) = settled {
+                self.ssh_busy = false;
+                match result {
+                    Ok(()) => {
+                        self.ssh_connected = true;
+                        self.dialog_error = Some(
+                            "Connected over SSH. Installing and pairing kokod over SSH is not in this build yet; add the machine by code instead."
+                                .to_owned(),
+                        );
+                    }
+                    Err(reason) => {
+                        self.ssh_connected = false;
+                        self.dialog_error = Some(reason);
+                    }
+                }
+            }
+        }
         let before = self.pending.len();
         // Palette: query edits reset the highlight (v1
         // onChange) even seeded, so ↑↓/Enter stay honest.
@@ -2796,7 +2841,7 @@ impl Rest {
         // The add-secret sheet ticks while open even
         // offline: name uppercasing rides `tick` (the
         // target check itself queues only when live).
-        if matches!(self.dialog, Some(Dialog::AddSecret { .. })) {
+        if matches!(self.dialog, Some(Dialog::AddSecret { .. })) || self.ssh_busy {
             return true;
         }
         // Local paint timers tick even offline: the
@@ -5976,6 +6021,7 @@ pub(crate) fn close_dialog(s: &mut State) -> bool {
     let busy = match &s.rest.dialog {
         None => return false,
         Some(Dialog::AddMachine) => s.rest.join_busy,
+        Some(Dialog::AddSshMachine { .. }) => s.rest.ssh_busy,
         Some(Dialog::NewSpace | Dialog::EditSpace { .. } | Dialog::DeleteSpace { .. }) => {
             s.rest.space_busy
         }
@@ -8914,6 +8960,102 @@ pub fn open_add_machine(s: &mut State) {
     s.rest.dialog = Some(Dialog::AddMachine);
 }
 
+/// Opens the SSH-add dialog (v1 `showEnvironmentDialog
+/// {kind:'add'}`, SSH tab first): clean fields, host
+/// suggestions from `~/.ssh/config` (v1 `listSshHosts`;
+/// unreadable config is no suggestions, never an error).
+pub fn open_add_ssh(s: &mut State) {
+    s.rest.dialog_error = None;
+    s.rest.dialog_input = TextEdit::default();
+    s.rest.dialog_address = TextEdit::default();
+    s.rest.dialog_data_dir = TextEdit::default();
+    s.rest.ssh_connected = false;
+    s.rest.ssh_hosts = std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join(".ssh/config"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| crate::machines_rpc::ssh_config_hosts(&text))
+        .unwrap_or_default();
+    s.rest.dialog = Some(Dialog::AddSshMachine { advanced: false });
+}
+
+/// SSH-add submit (v1 `SshForm.submit`, connect step):
+/// name 1-80, target parsed rule-for-rule, then a real
+/// key-only ssh probe (`BatchMode`, v1 ssh arguments)
+/// on a thread; the tick folds its settle. Install /
+/// start / pair bootstrap legs stay owed and are named
+/// on success, never faked as added.
+pub fn submit_add_ssh(s: &mut State) {
+    if s.rest.ssh_busy {
+        return;
+    }
+    let name = s.rest.dialog_input.text.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 80 {
+        s.rest.dialog_error = Some("Enter a machine name of 1\u{2013}80 characters".to_owned());
+        return;
+    }
+    let typed = s.rest.dialog_address.text.trim().to_owned();
+    let parsed = match crate::machines_rpc::parse_ssh_target(&typed) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            s.rest.dialog_error = Some(reason);
+            return;
+        }
+    };
+    s.rest.dialog_error = None;
+    s.rest.ssh_connected = false;
+    s.rest.ssh_busy = true;
+    let slot = s.rest.ssh_result.clone();
+    std::thread::spawn(move || {
+        let destination = parsed
+            .target
+            .strip_suffix(']')
+            .and_then(|head| {
+                head.rsplit_once('[').map(|(user, addr)| {
+                    if user.is_empty() {
+                        addr.to_owned()
+                    } else {
+                        format!("{user}{addr}")
+                    }
+                })
+            })
+            .unwrap_or_else(|| parsed.target.clone());
+        let mut command = std::process::Command::new("ssh");
+        command.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "LogLevel=ERROR",
+        ]);
+        if let Some(port) = parsed.port {
+            command.args(["-p", &port.to_string()]);
+        }
+        let result = command
+            .arg(&destination)
+            .arg("true")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|_| "Start ssh; install OpenSSH and make sure `ssh` is on PATH".to_owned())
+            .and_then(|output| {
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(crate::machines_rpc::explain_ssh_failure(
+                        &destination,
+                        output.status.code(),
+                        &String::from_utf8_lossy(&output.stderr),
+                    ))
+                }
+            });
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(result);
+        }
+    });
+}
+
 /// Accent pill (v1 machines card actions): tinted fill,
 /// accent 13/600 label, 24 tall. Light measured off the
 /// b482d8f machines refs; dark is lime ink on a 16% lime
@@ -9362,6 +9504,12 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
                     "Add a machine",
                     t,
                     |s: &mut State| open_add_machine(s),
+                ))
+                .child(button(
+                    "machines-add-ssh",
+                    "Add over SSH",
+                    t,
+                    |s: &mut State| open_add_ssh(s),
                 ))
                 .child(ghost(
                     "machines-network-off",
@@ -14174,6 +14322,171 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                 t,
             )
         }
+        Some(Dialog::AddSshMachine { advanced }) => {
+            // v1 SshForm: Name + Machine (user@host) +
+            // hint + Advanced data directory; host
+            // suggestions from ~/.ssh/config under the
+            // machine field; connect step paints busy /
+            // done, refusal inside the dialog.
+            let advanced = *advanced;
+            let field = |key: &'static str,
+                         label_text: &'static str,
+                         placeholder: &'static str,
+                         edit: &TextEdit,
+                         on_edit: fn(&mut State) -> &mut TextEdit| {
+                col()
+                    .gap(6.0)
+                    .child(label(label_text, 12.0, 500.0, t.dim(0.62)))
+                    .child(
+                        row()
+                            .h(38.0)
+                            .items_center()
+                            .px(12.0)
+                            .radius(9.0)
+                            .fill(t.popover_field)
+                            .border(1.0, t.wash(0.08))
+                            .child(
+                                text_input(edit, font(15.0, 500.0))
+                                    .single_line()
+                                    .key(key)
+                                    .label(label_text)
+                                    .color(t.text)
+                                    .placeholder(placeholder, t.dim(0.4))
+                                    .on_edit(on_edit)
+                                    .grow(1.0)
+                                    .shrink(),
+                            ),
+                    )
+            };
+            let typed = s.rest.dialog_address.text.trim().to_owned();
+            let suggestions: Vec<String> = if typed.is_empty() {
+                Vec::new()
+            } else {
+                s.rest
+                    .ssh_hosts
+                    .iter()
+                    .filter(|host| host.starts_with(&typed) && *host != &typed)
+                    .take(4)
+                    .cloned()
+                    .collect()
+            };
+            let mut body = col()
+                .px(16.0)
+                .pb(4.0)
+                .gap(12.0)
+                .child(field(
+                    "environment-name",
+                    "Name",
+                    "Dev server",
+                    &s.rest.dialog_input,
+                    |s: &mut State| &mut s.rest.dialog_input,
+                ))
+                .child(field(
+                    "environment-machine",
+                    "Machine",
+                    "user@host",
+                    &s.rest.dialog_address,
+                    |s: &mut State| &mut s.rest.dialog_address,
+                ));
+            if !suggestions.is_empty() {
+                let mut chips = row().gap(4.0);
+                for host in suggestions {
+                    let pick = host.clone();
+                    chips = chips.child(button(
+                        &format!("ssh-host-{host}"),
+                        &host,
+                        t,
+                        move |s: &mut State| {
+                            s.rest.dialog_address = TextEdit::new(&pick);
+                        },
+                    ));
+                }
+                body = body.child(chips);
+            }
+            body = body
+                .child(
+                    label(
+                        "Koko signs in with your SSH keys, never a password, installs and starts the daemon there, and pairs this device through a tunnel it keeps open. Aliases from ~/.ssh/config and host:port work too.",
+                        13.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .wrap(),
+                )
+                .child(
+                    label("Advanced", 13.0, 500.0, t.text)
+                        .key("environment-advanced")
+                        .role("button")
+                        .label("Advanced".to_owned())
+                        .a11y_selected(advanced)
+                        .on_press(move |s: &mut State| {
+                            if let Some(Dialog::AddSshMachine { advanced }) =
+                                &mut s.rest.dialog
+                            {
+                                *advanced = !*advanced;
+                            }
+                        }),
+                );
+            if advanced {
+                body = body.child(field(
+                    "environment-data-dir",
+                    "Data directory on that machine (optional)",
+                    "~/.koko",
+                    &s.rest.dialog_data_dir,
+                    |s: &mut State| &mut s.rest.dialog_data_dir,
+                ));
+            }
+            if s.rest.ssh_busy || s.rest.ssh_connected {
+                body = body.child(
+                    label(
+                        if s.rest.ssh_busy {
+                            "Connect over SSH\u{2026}"
+                        } else {
+                            "Connect over SSH \u{2713}"
+                        },
+                        13.0,
+                        500.0,
+                        t.text,
+                    )
+                    .key("environment-setup-progress"),
+                );
+            }
+            if let Some(error) = &s.rest.dialog_error {
+                body = body.child(
+                    label(error, 13.0, 400.0, t.red)
+                        .key("environment-error")
+                        .wrap(),
+                );
+            }
+            dialog_shell(
+                "Add a machine",
+                "It joins your list of machines. Each keeps its own projects and threads, and you see them all together.",
+                body,
+                row()
+                    .gap(8.0)
+                    .child(dialog_button(
+                        "dialog-cancel",
+                        "Cancel",
+                        DialogButton::Secondary,
+                        t,
+                        |s: &mut State| {
+                            close_dialog(s);
+                        },
+                    ))
+                    .child(dialog_button(
+                        "environment-save",
+                        if s.rest.ssh_busy {
+                            "Setting up"
+                        } else {
+                            "Set up and connect"
+                        },
+                        DialogButton::Primary,
+                        t,
+                        |s: &mut State| submit_add_ssh(s),
+                    )),
+                t,
+            )
+        }
         Some(Dialog::Snooze) => {
             let mut options = col().px(8.0).pb(4.0);
             for (i, name) in SNOOZE_PRESETS.iter().enumerate() {
@@ -18539,6 +18852,50 @@ mod tests {
         assert!(rest.machines_problem.is_none());
         // Get Tailscale queues the v1 download URL.
         assert_eq!(TAILSCALE_DOWNLOAD, "https://tailscale.com/download");
+    }
+
+    #[test]
+    fn ssh_add_validates_and_settle_folds() {
+        let mut s = State::default();
+        open_add_ssh(&mut s);
+        assert!(matches!(
+            s.rest.dialog,
+            Some(Dialog::AddSshMachine { advanced: false })
+        ));
+        // Blank name, then a bad target: named inside the
+        // dialog, no probe spawned.
+        submit_add_ssh(&mut s);
+        assert!(!s.rest.ssh_busy);
+        assert!(
+            s.rest
+                .dialog_error
+                .as_deref()
+                .is_some_and(|e| e.contains("1\u{2013}80"))
+        );
+        s.rest.dialog_input = TextEdit::new("Dev server");
+        s.rest.dialog_address = TextEdit::new("a@b@c");
+        submit_add_ssh(&mut s);
+        assert!(!s.rest.ssh_busy);
+        assert!(
+            s.rest
+                .dialog_error
+                .as_deref()
+                .is_some_and(|e| e.contains("user@host"))
+        );
+        // Busy refuses close; the tick folds the settle.
+        s.rest.ssh_busy = true;
+        assert!(close_dialog(&mut s));
+        assert!(s.rest.dialog.is_some(), "probe in flight keeps dialog");
+        *s.rest.ssh_result.lock().unwrap() = Some(Ok(()));
+        s.rest.tick(0.0, Link::Offline, "");
+        assert!(!s.rest.ssh_busy && s.rest.ssh_connected);
+        assert!(
+            s.rest
+                .dialog_error
+                .as_deref()
+                .is_some_and(|e| e.contains("not in this build yet")),
+            "install/pair legs named, never faked as added"
+        );
     }
 
     #[test]
