@@ -26,7 +26,7 @@ static ACTIVITY: Icon = glyph(
     "activity",
     r#"<path d="M3 12h4l2.5-6 4 12L16 12h5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
-static TAG: Icon = glyph(
+pub static TAG: Icon = glyph(
     "tag",
     r#"<path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9-9-9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="7.5" cy="7.5" r="1.6" fill="currentColor"/>"#,
 );
