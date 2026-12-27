@@ -418,7 +418,7 @@ fn field_head(
     head
 }
 
-fn text_field(
+pub(crate) fn text_field(
     key: &str,
     name: &str,
     edit: &TextEdit,
@@ -451,7 +451,7 @@ fn text_field(
     clippy::too_many_arguments,
     reason = "the inputs are independent v1 props with no shared invariant; a bundle struct would add a type v1 does not have and churn every call site"
 )]
-fn text_area(
+pub(crate) fn text_area(
     key: &str,
     name: &str,
     edit: &TextEdit,
@@ -484,7 +484,7 @@ fn text_area(
     )
 }
 
-fn button(
+pub(crate) fn button(
     key: &str,
     text: &str,
     primary: On,
@@ -531,7 +531,7 @@ fn button(
 /// `PalAvatarView` with `presetId`): bundled preset
 /// portrait first (emoji-backed presets included),
 /// else emoji on a quiet disc, else the hue initial.
-fn disc(
+pub(crate) fn disc(
     name: &str,
     avatar: Option<&PalAvatar>,
     preset_id: Option<&str>,
@@ -868,16 +868,54 @@ fn describe_panel(form: &CreateForm, t: Tokens) -> El {
     panel
 }
 
-fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
-    let chosen = has_explicit_model(&form.model);
-    let problem =
-        (form.attempted && !chosen).then_some("Choose a model for this Pal before creating it.");
-    let provider_row = form
-        .model
+/// Which form the shared model picker edits: the
+/// New Pal dialog (v1 `CreatePal`) or Pals onboarding
+/// (v1 `PalModelControl` in `Onboarding.tsx`). Keys
+/// carry each surface's v1 testId prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelTarget {
+    Create,
+    Onboarding,
+}
+
+impl ModelTarget {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Create => "create-pal",
+            Self::Onboarding => "onboarding",
+        }
+    }
+
+    /// The model slot this picker writes.
+    fn slot(self, s: &mut State) -> Option<&mut PalModel> {
+        match self {
+            Self::Create => Some(&mut s.pals_ui.create.model),
+            Self::Onboarding => s
+                .pals_ui
+                .onboarding
+                .as_deref_mut()
+                .map(|form| &mut form.model),
+        }
+    }
+}
+
+pub(crate) fn model_field(
+    s: &State,
+    model: &PalModel,
+    open: On,
+    attempted: On,
+    target: ModelTarget,
+    t: Tokens,
+) -> El {
+    let chosen = has_explicit_model(model);
+    let open = open == On::Yes;
+    let problem = (attempted == On::Yes && !chosen)
+        .then_some("Choose a model for this Pal before creating it.");
+    let provider_row = model
         .provider
         .as_ref()
         .and_then(|provider| s.catalog.iter().find(|row| row.kind == provider.kind));
-    let model_name = form.model.model.as_deref().map(|id| {
+    let model_name = model.model.as_deref().map(|id| {
         provider_row
             .and_then(|row| row.models.iter().find(|model| model.id == id))
             .map_or_else(|| id.to_owned(), |model| model.display_name.clone())
@@ -885,19 +923,19 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
     let sub = if chosen {
         let mut parts = vec![provider_row.map_or_else(
             || {
-                form.model
+                model
                     .provider
                     .as_ref()
                     .map_or_else(String::new, |provider| provider.kind.clone())
             },
             |row| row.display_name.clone(),
         )];
-        if let Some(provider) = &form.model.provider
+        if let Some(provider) = &model.provider
             && provider.instance != "default"
         {
             parts.push(provider.instance.clone());
         }
-        if let Some(effort) = &form.model.effort {
+        if let Some(effort) = &model.effort {
             parts.push(crate::effort_label(effort));
         }
         parts.join(" \u{b7} ")
@@ -906,82 +944,90 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
     } else {
         "Pals always run on a model you explicitly pick".to_owned()
     };
-    let mut field = col()
-        .gap(6.0)
-        .child(field_head("Model", problem, None, On::No, t))
-        .child(
-            row()
-                .key("create-pal-model-picker")
-                .role("button")
-                .label("Choose a model")
-                .items_center()
-                .gap(12.0)
-                .px(12.0)
-                .py(10.0)
-                .radius(12.0)
-                .border(
-                    1.0,
-                    if form.model_open || problem.is_some() {
-                        t.accent()
-                    } else if chosen {
-                        t.wash(0.10)
-                    } else {
-                        t.accent().alpha(if t.dark { 0.36 } else { 0.32 })
-                    },
-                )
-                .fill(if chosen {
-                    t.settings_card
+    let mut field = col().gap(6.0);
+    if target == ModelTarget::Create {
+        field = field.child(field_head("Model", problem, None, On::No, t));
+    }
+    let mut field = field.child(
+        row()
+            .key(format!("{}-model-picker", target.prefix()))
+            .role("button")
+            .label("Choose a model")
+            .items_center()
+            .gap(12.0)
+            .px(12.0)
+            .py(10.0)
+            .radius(12.0)
+            .border(
+                1.0,
+                if open || problem.is_some() {
+                    t.accent()
+                } else if chosen {
+                    t.wash(0.10)
                 } else {
-                    t.accent().alpha(if t.dark { 0.08 } else { 0.045 })
-                })
-                .hover(t.wash(0.05))
-                .on_press(|s: &mut State| {
+                    t.accent().alpha(if t.dark { 0.36 } else { 0.32 })
+                },
+            )
+            .fill(if chosen {
+                t.settings_card
+            } else {
+                t.accent().alpha(if t.dark { 0.08 } else { 0.045 })
+            })
+            .hover(t.wash(0.05))
+            .on_press(move |s: &mut State| match target {
+                ModelTarget::Create => {
                     s.pals_ui.create.model_open = !s.pals_ui.create.model_open;
-                })
-                .child(
-                    col()
-                        .gap(1.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            label(
-                                model_name.as_deref().unwrap_or("Choose a model"),
-                                13.0,
-                                600.0,
-                                t.text,
-                            )
-                            .truncate(),
-                        )
-                        .child(label(&sub, 11.5, 400.0, t.dim(0.62)).truncate()),
-                )
-                .child(
-                    row()
-                        .items_center()
-                        .gap(5.0)
-                        .h(26.0)
-                        .pl(9.0)
-                        .pr(8.0)
-                        .radius(13.0)
-                        .fill(if chosen {
-                            t.wash(0.05)
-                        } else {
-                            t.accent().alpha(if t.dark { 0.2 } else { 0.12 })
-                        })
-                        .child(label(
-                            if chosen { "Change" } else { "Select" },
-                            11.5,
+                }
+                ModelTarget::Onboarding => {
+                    if let Some(form) = &mut s.pals_ui.onboarding {
+                        form.model_open = !form.model_open;
+                    }
+                }
+            })
+            .child(
+                col()
+                    .gap(1.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        label(
+                            model_name.as_deref().unwrap_or("Choose a model"),
+                            13.0,
                             600.0,
-                            if chosen { t.dim(0.62) } else { t.accent_fg() },
-                        ))
-                        .child(icon(&CHEVRON, 11.0).color(if chosen {
-                            t.dim(0.62)
-                        } else {
-                            t.accent_fg()
-                        })),
-                ),
-        );
-    if form.model_open {
-        field = field.child(model_list(s, form, t));
+                            t.text,
+                        )
+                        .truncate(),
+                    )
+                    .child(label(&sub, 11.5, 400.0, t.dim(0.62)).truncate()),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(5.0)
+                    .h(26.0)
+                    .pl(9.0)
+                    .pr(8.0)
+                    .radius(13.0)
+                    .fill(if chosen {
+                        t.wash(0.05)
+                    } else {
+                        t.accent().alpha(if t.dark { 0.2 } else { 0.12 })
+                    })
+                    .child(label(
+                        if chosen { "Change" } else { "Select" },
+                        11.5,
+                        600.0,
+                        if chosen { t.dim(0.62) } else { t.accent_fg() },
+                    ))
+                    .child(icon(&CHEVRON, 11.0).color(if chosen {
+                        t.dim(0.62)
+                    } else {
+                        t.accent_fg()
+                    })),
+            ),
+    );
+    if open {
+        field = field.child(model_list(s, model, target, t));
     }
     // Effort + account chips for the chosen model
     // (v1 picker rows, inline).
@@ -989,7 +1035,7 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
         let efforts = provider
             .models
             .iter()
-            .find(|model| Some(&model.id) == form.model.model.as_ref())
+            .find(|row| Some(&row.id) == model.model.as_ref())
             .map(|model| {
                 if model.efforts.is_empty() {
                     provider.supported_efforts.clone()
@@ -1005,15 +1051,17 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
                     .items_center()
                     .child(label("Effort", 12.0, 400.0, t.dim(0.62)));
             for effort in efforts {
-                let active = form.model.effort.as_deref() == Some(effort.as_str());
+                let active = model.effort.as_deref() == Some(effort.as_str());
                 let picked = effort.clone();
                 chips = chips.child(chip(
-                    &format!("create-pal-effort-{effort}"),
+                    &format!("{}-effort-{effort}", target.prefix()),
                     &crate::effort_label(&effort),
                     active.into(),
                     t,
                     move |s: &mut State| {
-                        s.pals_ui.create.model.effort = Some(picked.clone());
+                        if let Some(slot) = target.slot(s) {
+                            slot.effort = Some(picked.clone());
+                        }
                     },
                 ));
             }
@@ -1026,20 +1074,21 @@ fn model_field(s: &State, form: &CreateForm, t: Tokens) -> El {
                     .items_center()
                     .child(label("Account", 12.0, 400.0, t.dim(0.62)));
             for instance in &provider.instances {
-                let active = form
-                    .model
+                let active = model
                     .provider
                     .as_ref()
                     .is_some_and(|provider| &provider.instance == instance);
                 let instance = instance.clone();
                 let picked = instance.clone();
                 chips = chips.child(chip(
-                    &format!("create-pal-account-{instance}"),
+                    &format!("{}-account-{instance}", target.prefix()),
                     &instance,
                     active.into(),
                     t,
                     move |s: &mut State| {
-                        if let Some(provider) = &mut s.pals_ui.create.model.provider {
+                        if let Some(provider) =
+                            target.slot(s).and_then(|slot| slot.provider.as_mut())
+                        {
                             provider.instance.clone_from(&picked);
                         }
                     },
@@ -1078,7 +1127,7 @@ fn chip(
         .child(label(text, 12.0, 500.0, t.text))
 }
 
-fn model_list(s: &State, form: &CreateForm, t: Tokens) -> El {
+fn model_list(s: &State, picked_model: &PalModel, target: ModelTarget, t: Tokens) -> El {
     // v1: available providers, ACP excluded.
     let available: Vec<_> = s
         .catalog
@@ -1086,7 +1135,7 @@ fn model_list(s: &State, form: &CreateForm, t: Tokens) -> El {
         .filter(|row| row.available && row.kind != "acp")
         .collect();
     let mut list = col()
-        .key("create-pal-model-list")
+        .key(format!("{}-model-list", target.prefix()))
         .gap(2.0)
         .padding(6.0)
         .radius(12.0)
@@ -1115,12 +1164,11 @@ fn model_list(s: &State, form: &CreateForm, t: Tokens) -> El {
             list = list.child(label("No models reported.", 12.5, 400.0, t.dim(0.55)).px(8.0));
         }
         for model in &provider.models {
-            let active = form
-                .model
+            let active = picked_model
                 .provider
                 .as_ref()
                 .is_some_and(|picked| picked.kind == provider.kind)
-                && form.model.model.as_deref() == Some(model.id.as_str());
+                && picked_model.model.as_deref() == Some(model.id.as_str());
             let kind = provider.kind.clone();
             let instance = provider
                 .instances
@@ -1130,7 +1178,12 @@ fn model_list(s: &State, form: &CreateForm, t: Tokens) -> El {
             let model_id = model.id.clone();
             let effort = model.default_effort.clone();
             let mut item = row()
-                .key(format!("create-pal-model-{}-{}", provider.kind, model.id))
+                .key(format!(
+                    "{}-model-{}-{}",
+                    target.prefix(),
+                    provider.kind,
+                    model.id
+                ))
                 .role("button")
                 .label(format!("{} {}", provider.display_name, model.display_name))
                 .items_center()
@@ -1145,16 +1198,26 @@ fn model_list(s: &State, form: &CreateForm, t: Tokens) -> El {
                 })
                 .hover(t.wash(0.05))
                 .on_press(move |s: &mut State| {
-                    let form = &mut s.pals_ui.create;
-                    form.model = PalModel {
-                        provider: Some(ProviderInstance {
-                            kind: kind.clone(),
-                            instance: instance.clone(),
-                        }),
-                        model: Some(model_id.clone()),
-                        effort: effort.clone(),
-                    };
-                    form.model_open = false;
+                    if let Some(slot) = target.slot(s) {
+                        *slot = PalModel {
+                            provider: Some(ProviderInstance {
+                                kind: kind.clone(),
+                                instance: instance.clone(),
+                            }),
+                            model: Some(model_id.clone()),
+                            effort: effort.clone(),
+                        };
+                    }
+                    match target {
+                        ModelTarget::Create => s.pals_ui.create.model_open = false,
+                        ModelTarget::Onboarding => {
+                            if let Some(form) = &mut s.pals_ui.onboarding {
+                                form.model_open = false;
+                                // v1 `onChange` clears the error.
+                                form.error.clear();
+                            }
+                        }
+                    }
                 })
                 .child(
                     col()
@@ -1405,7 +1468,7 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
         body = body.child(describe_panel(form, t));
     }
     body = body
-        .child(model_field(s, form, t))
+        .child(model_field(s, &form.model, form.model_open.into(), form.attempted.into(), ModelTarget::Create, t))
         .child(avatar_field(form, t))
         .child(
             col()

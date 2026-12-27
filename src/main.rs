@@ -70,6 +70,7 @@ mod pals_create;
 mod pals_detail;
 mod pals_group_chat;
 mod pals_memory;
+mod pals_onboarding;
 mod pals_portraits;
 mod pals_receipts;
 mod pals_settings;
@@ -2191,6 +2192,27 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect, tx: Option<&mut Tx>) {
             s.settings.open = false;
             s.settings.schedules_open = false;
             s.new_chat = false;
+        }
+        pals_ui::Effect::OpenThreadChatApps { pal_id, thread_id } => {
+            // v1 onboarding finish: open the Pal, then
+            // its settings drawer on Chat apps.
+            pals_effect(
+                s,
+                pals_ui::Effect::OpenThread {
+                    pal_id: pal_id.clone(),
+                    thread_id,
+                },
+                None,
+            );
+            pals_effect(s, pals_ui::Effect::OpenSettings(pal_id), None);
+            if let Some(drawer) = &mut s.pals_settings {
+                drawer.page = pals_settings::Page::ChatApps;
+            }
+            if let Some(drawer) = &mut s.pals_settings
+                && let Some(read) = drawer.channels_read()
+            {
+                s.pals_ui.queue(read);
+            }
         }
         pals_ui::Effect::OpenSettings(pal_id) => {
             if let Some(pal) = s
@@ -15212,6 +15234,11 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 s.pals_ui.create_open = false;
                 return true;
             }
+            if ev.key == Key::Escape && s.pals_ui.onboarding.as_ref().is_some_and(|form| !form.busy)
+            {
+                s.pals_ui.dismiss_onboarding();
+                return true;
+            }
             // Receipt entry sheet: Escape closes it
             // (v1 Sheet onOpenChange).
             if ev.key == Key::Escape && s.settings.memory.receipt_open {
@@ -15378,6 +15405,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = pals_create::overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = pals_onboarding::overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(overlay) = pals_transfer::overlay(s, t) {
@@ -17790,6 +17820,38 @@ fn main() {
                 s.conn = daemon::Conn::Connected;
                 s.pals_ui = pals_ui::PalsUi::seeded();
                 s.pals_ui.create_open = true;
+            }),
+            ("pals-onboarding", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.open_onboarding();
+            }),
+            ("pals-onboarding-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.pals_ui.open_onboarding();
+            }),
+            ("pals-onboarding-setup", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.catalog = seed_catalog();
+                s.pals_ui.open_onboarding();
+                if let Some(form) = &mut s.pals_ui.onboarding {
+                    form.step = 2;
+                }
+            }),
+            ("pals-onboarding-setup-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                s.catalog = seed_catalog();
+                s.pals_ui.open_onboarding();
+                if let Some(form) = &mut s.pals_ui.onboarding {
+                    form.step = 2;
+                }
             }),
             ("pals-group-create", |s: &mut State| {
                 s.mode = Mode::Light;
