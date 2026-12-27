@@ -101,7 +101,15 @@ this build yet.").
 fmt clean local; ohmyrust audit 0 errors / 100
 warnings (base 99; the +1 is clone-density on
 the new file). Local check/test memory-starved
-under the swarm, CI is the gate stated plainly
-in the lane report (fmt/clippy `-D warnings`/
-test/snaps), seeded onboarding snaps
-eye-checked there.
+under the swarm, CI is the gate stated plainly:
+linux success at `14e59f4` (run 52054671099,
+fmt/clippy `-D warnings`/test/snaps) after three
+recorded fix rounds (compile, clippy, moved
+clone). Seeded onboarding snaps eye-checked
+light+dark, both steps (starter cards, pills,
+model card, switches all paint clean); the
+eye-check caught preset cards painting emoji
+instead of bundled portraits, fixed in
+`fa8b113`, whose CI was still queued behind the
+swarm at report. Windows job in progress at
+report.
