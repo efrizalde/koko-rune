@@ -1487,6 +1487,10 @@ pub enum Call {
     /// `schedules.approve {id, content_hash}`: let a
     /// shared/proposed schedule run (v1 approveSchedule).
     ScheduleApprove { id: String, content_hash: String },
+    /// `providers.accounts.list {}`: composer account list
+    /// for the schedule editor's Agent account pick (v1
+    /// `ensureLoaded` -> `readAccounts` on editor open).
+    ScheduleAccounts,
     /// `schedules.mark_seen {id}`: opening clears the
     /// unseen-failed count (v1 markScheduleSeen).
     ScheduleMarkSeen(String),
@@ -1599,6 +1603,7 @@ impl Call {
                 "schedules.approve",
                 json!({ "id": id, "content_hash": content_hash }),
             ),
+            Self::ScheduleAccounts => ("providers.accounts.list", json!({})),
             Self::ScheduleMarkSeen(id) => ("schedules.mark_seen", json!({ "id": id })),
             Self::StorageStats => ("storage.stats", json!({})),
             Self::StorageReclaim => ("storage.reclaim", json!({})),
@@ -1623,6 +1628,7 @@ impl Call {
                 | Self::ToolsOperations(_)
                 | Self::ScheduleRuns(_)
                 | Self::SchedulePreview { .. }
+                | Self::ScheduleAccounts
                 | Self::StorageStats
                 | Self::ComputerStatus
         )
@@ -2182,6 +2188,83 @@ pub fn next_schedule_machine(
             }
         }
         _ => serde_json::json!({"kind": "home"}),
+    }
+}
+
+/// One account choice for the schedule editor's Agent
+/// row (v1 `pickerTabs` account tab, narrowed to the
+/// draft's agent): wire instance, painted name, and
+/// whether picking it would open sign-in instead
+/// (v1 `accountNeedsSignIn`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleAccount {
+    pub instance: String,
+    pub name: String,
+    pub needs_sign_in: bool,
+}
+
+/// The draft agent's accounts in v1 `accountsOfKind`
+/// order: the CLI account (`default`) first, then named
+/// accounts in list order. No listed account still
+/// offers the implicit CLI account (v1 `pickerTabs`
+/// fallback entry, "CLI account").
+#[must_use]
+pub fn schedule_account_choices(
+    accounts: &[crate::features::LimitAccount],
+    kind: &str,
+) -> Vec<ScheduleAccount> {
+    let own: Vec<&crate::features::LimitAccount> =
+        accounts.iter().filter(|a| a.kind == kind).collect();
+    if own.is_empty() {
+        return vec![ScheduleAccount {
+            instance: "default".to_owned(),
+            name: "CLI account".to_owned(),
+            needs_sign_in: false,
+        }];
+    }
+    let cli =
+        |a: &crate::features::LimitAccount| a.instance.as_deref().is_none_or(|i| i == "default");
+    own.iter()
+        .filter(|a| cli(a))
+        .chain(own.iter().filter(|a| !cli(a)))
+        .map(|a| {
+            let instance = a.instance.clone().unwrap_or_else(|| "default".to_owned());
+            let name = if instance == "default" {
+                "CLI account".to_owned()
+            } else if a.name.trim().is_empty() {
+                "Account unavailable".to_owned()
+            } else {
+                a.name.clone()
+            };
+            ScheduleAccount {
+                needs_sign_in: instance != "default"
+                    && crate::features::has_sign_in(kind)
+                    && matches!(a.status.as_str(), "needs_sign_in" | "signed_out"),
+                instance,
+                name,
+            }
+        })
+        .collect()
+}
+
+/// Next account on a cycle press: v1 picking a
+/// needs-sign-in tab opens its sign-in sheet instead of
+/// picking it (`selectAccountTab`), so the cycle skips
+/// those; a current instance the list no longer names
+/// (removed account) cycles to the first pickable one,
+/// never silently staying on the stale instance. `None`
+/// when nothing else is pickable.
+#[must_use]
+pub fn next_schedule_account(choices: &[ScheduleAccount], current: &str) -> Option<String> {
+    let pickable: Vec<&ScheduleAccount> = choices.iter().filter(|c| !c.needs_sign_in).collect();
+    if pickable.len() < 2 && pickable.iter().any(|c| c.instance == current) {
+        return None;
+    }
+    match pickable.iter().position(|c| c.instance == current) {
+        Some(index) => pickable
+            .get((index + 1) % pickable.len())
+            .map(|c| c.instance.clone()),
+        None => pickable.first().map(|c| c.instance.clone()),
     }
 }
 
@@ -3018,6 +3101,11 @@ pub struct Settings {
     /// Home daemon time zone from `schedules.list`, for new
     /// schedules (v1 store `timeZone`).
     pub schedules_time_zone: String,
+    /// Composer accounts as last read for the schedule
+    /// editor (v1 composer store `accounts`); empty until
+    /// `providers.accounts.list` lands, and a refused read
+    /// keeps the held list (v1 `readAccounts` catch).
+    pub schedule_accounts: Vec<crate::features::LimitAccount>,
     /// Suggested automations hidden by "Not now" for this
     /// run only (v1 store.ts `suggestionsHidden`).
     pub suggestions_hidden: bool,
@@ -3227,6 +3315,7 @@ impl Default for Settings {
             schedule_notice: None,
             schedule_edits: vec![TextEdit::default(); 4],
             schedules_time_zone: String::new(),
+            schedule_accounts: Vec::new(),
             suggestions_hidden: false,
             dismissed_suggestions: Vec::new(),
             suggestions_path: None,
@@ -4369,6 +4458,7 @@ impl Settings {
             self.schedule_runs_for = Some(id.clone());
             self.queue_call(Call::ScheduleRuns(id));
         }
+        self.queue_call(Call::ScheduleAccounts);
         self.queue_schedule_preview();
     }
 
@@ -4415,6 +4505,7 @@ impl Settings {
             time_picker_open: false,
         });
         self.seed_schedule_edits();
+        self.queue_call(Call::ScheduleAccounts);
         self.queue_schedule_preview();
     }
 
@@ -5135,6 +5226,20 @@ impl Settings {
                     editor.preview = None;
                 }
             }
+            (Call::ScheduleAccounts, Ok(value)) => {
+                self.schedule_accounts = value
+                    .get("accounts")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(crate::features::parse_limit_account)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+            // A refused account read keeps the held list
+            // (v1 `readAccounts(...).catch(() => {})`).
+            (Call::ScheduleAccounts, Err(_)) => {}
             (Call::ScheduleRunNow(id), Ok(_)) => {
                 // The run lands via schedules.changed ->
                 // list -> last_run reload; ask now too so
@@ -19677,6 +19782,78 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
             On::Yes,
             t,
         ));
+    // Account pick (v1 ModelPicker account tabs +
+    // `onAccountChange`: instance only, model/effort
+    // untouched; cycle select here, popover owed). The
+    // row paints only when the agent has more than one
+    // account (v1 `multi`) or the draft already names a
+    // non-CLI instance, so a saved account stays visible
+    // even before the list lands.
+    let account_instance = draft
+        .pointer("/provider/instance")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("default")
+        .to_owned();
+    let account_choices = schedule_account_choices(&s.settings.schedule_accounts, &provider_kind);
+    let own_accounts = s
+        .settings
+        .schedule_accounts
+        .iter()
+        .filter(|a| a.kind == provider_kind)
+        .count();
+    if own_accounts > 1 || account_instance != "default" {
+        let current = account_choices
+            .iter()
+            .find(|c| c.instance == account_instance);
+        let account_label = match current {
+            Some(choice) if choice.needs_sign_in => {
+                format!("{} \u{b7} needs sign-in", choice.name)
+            }
+            Some(choice) => choice.name.clone(),
+            None => "Account unavailable".to_owned(),
+        };
+        runs_with = runs_with.child(schedule_card_row(
+            "Account",
+            select(
+                "schedule-account",
+                &account_label,
+                t,
+                move |s: &mut State| {
+                    let (kind, instance) = s
+                        .settings
+                        .schedule_editor
+                        .as_ref()
+                        .map(|editor| {
+                            (
+                                editor
+                                    .draft
+                                    .pointer("/provider/kind")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                editor
+                                    .draft
+                                    .pointer("/provider/instance")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("default")
+                                    .to_owned(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    let choices = schedule_account_choices(&s.settings.schedule_accounts, &kind);
+                    if let Some(next) = next_schedule_account(&choices, &instance) {
+                        schedule_patch(
+                            s,
+                            "provider",
+                            serde_json::json!({"kind": kind, "instance": next}),
+                        );
+                    }
+                },
+            ),
+            On::Yes,
+            t,
+        ));
+    }
     if !sched_efforts.is_empty() || !effort_name.is_empty() {
         runs_with = runs_with.child(schedule_card_row(
             "Effort",
@@ -22228,6 +22405,84 @@ mod tests {
             "preview re-asked: {:?}",
             st.outbox.len()
         );
+    }
+
+    #[test]
+    fn schedule_account_choices_cycle_and_read_settle() {
+        // v1 accountsOfKind/pickerTabs/accountNeedsSignIn
+        // (7d6028d shared/lib/{accountUi,accounts}.ts) +
+        // ScheduleEditor onAccountChange.
+        let acct = |kind: &str, instance: &str, name: &str, status: &str| {
+            crate::features::parse_limit_account(&serde_json::json!({
+                "provider": {"kind": kind, "instance": instance},
+                "name": name, "status": status,
+            }))
+            .unwrap()
+        };
+        let accounts = vec![
+            acct("claude-code", "work", "Work", "signed_in"),
+            acct("codex", "default", "Codex CLI", "signed_in"),
+            acct("claude-code", "default", "ignored", "signed_in"),
+            acct("claude-code", "old", "Old", "signed_out"),
+        ];
+        let choices = schedule_account_choices(&accounts, "claude-code");
+        let names: Vec<(&str, &str, bool)> = choices
+            .iter()
+            .map(|c| (c.instance.as_str(), c.name.as_str(), c.needs_sign_in))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("default", "CLI account", false),
+                ("work", "Work", false),
+                ("old", "Old", true),
+            ],
+            "CLI first, named in list order, other kinds out"
+        );
+        // Cycle skips the needs-sign-in account and wraps.
+        assert_eq!(
+            next_schedule_account(&choices, "default").as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            next_schedule_account(&choices, "work").as_deref(),
+            Some("default")
+        );
+        // A removed current instance cycles to the first
+        // pickable account, never staying stale.
+        assert_eq!(
+            next_schedule_account(&choices, "gone").as_deref(),
+            Some("default")
+        );
+        // No listed account: implicit CLI only, no cycle.
+        let bare = schedule_account_choices(&accounts, "grok-build");
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].name, "CLI account");
+        assert_eq!(next_schedule_account(&bare, "default"), None);
+
+        // Editor open queues the account read; the settle
+        // holds the parsed list and a refusal keeps it.
+        let mut st = Settings::default();
+        st.new_schedule_editor("proj-1", "claude-code", None);
+        assert!(
+            st.outbox
+                .iter()
+                .any(|out| matches!(out, Out::Call(Call::ScheduleAccounts))),
+            "account read queued on editor open"
+        );
+        assert_eq!(Call::ScheduleAccounts.rpc().0, "providers.accounts.list");
+        assert!(!Call::ScheduleAccounts.is_mutation());
+        st.apply_call(
+            &Call::ScheduleAccounts,
+            Ok(serde_json::json!({"accounts": [
+                {"provider": {"kind": "claude-code", "instance": "work"},
+                 "name": "Work", "status": "signed_in"},
+            ]})),
+        );
+        assert_eq!(st.schedule_accounts.len(), 1);
+        assert_eq!(st.schedule_accounts[0].name, "Work");
+        st.apply_call(&Call::ScheduleAccounts, Err("offline".to_owned()));
+        assert_eq!(st.schedule_accounts.len(), 1, "refusal keeps held list");
     }
 
     #[test]
