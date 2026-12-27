@@ -4530,7 +4530,7 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             // 0.32/0.38 painted #5f5f5f / #9a9a96 (r19).
             // Light text alpha 0.985: solid stems a step
             // over the LCD-spread ref cores.
-            icon(tab.icon(), 15.0).color(if active {
+            icon(tab.icon(), 14.0).color(if active {
                 t.text.alpha(if t.dark { 1.0 } else { 0.985 })
             } else {
                 t.dim(0.58)
