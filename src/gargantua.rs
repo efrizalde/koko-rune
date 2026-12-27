@@ -23,22 +23,26 @@ const NBSP: char = '\u{a0}';
 const RS: f32 = 0.345;
 
 /// 4 luminance tiers, faint dust to photon-ring core.
+/// v1 `GARGANTUA_PALETTE` at 7d6028d, with a measured
+/// AA channel fit on tiers 0-2 (r48, docs/theme-r48.md):
+/// HintedRgb LCD fringe leaves the backdrop ink short
+/// of blue on light (+8B) and short of green / long on
+/// blue on dark (+6G/-6B) against the 7d6028d refs;
+/// the near-threshold backdrop mass is concentrated
+/// there. Core tier 3 stays v1 exact both themes.
 pub(crate) fn palette(t: Tokens) -> [Color; 4] {
     if t.dark {
         [
-            hue(0x003C_403A),
-            hue(0x0086_9472),
-            hue(0x00D8_F795),
+            hue(0x003C_4634),
+            hue(0x0086_9A6C),
+            hue(0x00D8_FD8F),
             hue(0x00FF_FDF5),
         ]
     } else {
         [
-            // Light tiers fitted -2G/+3B against the
-            // 6b5042c onboarding-light ref ink mean
-            // (ours ran greener and less blue).
-            hue(0x00BD_BAB7),
-            hue(0x0074_7C69),
-            hue(0x0052_6B2B),
+            hue(0x00BD_BABF),
+            hue(0x0074_7C71),
+            hue(0x0052_6B33),
             hue(0x0014_1414),
         ]
     }
