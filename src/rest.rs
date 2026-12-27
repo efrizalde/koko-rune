@@ -9850,12 +9850,13 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 // sim on the 7d6028d refs optima at
                 // k~1.06, past the alpha ceiling.
                 // JetBrains Mono's ascent sits the
-                // baseline 1px lower in the 21px row
-                // than Geist Mono's did (shift sim on
-                // the 7d6028d terminal refs: dy=-1
-                // saves ~1.0-1.6k bad px/theme).
+                // baseline 1px higher in the 21px row
+                // than Geist Mono's did (first-row ink
+                // y112 vs ref y113 on the 7d6028d
+                // terminal refs; shift sim saves
+                // ~1.0-1.6k bad px/theme).
                 let mut line_el = rich(text, spans)
-                    .mt(-1.0)
+                    .mt(1.0)
                     .font(mono)
                     .color(if t.dark {
                         Color::srgb(0x00ED_F1F7)

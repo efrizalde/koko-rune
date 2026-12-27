@@ -11098,10 +11098,10 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
             }
             spans.push(span);
         }
-        // Baseline 1px up, as the pane screen
+        // Baseline 1px down, as the pane screen
         // (JetBrains Mono ascent, rest.rs).
         let mut line_el = rich(text, spans)
-            .mt(-1.0)
+            .mt(1.0)
             .font(mono)
             .color(if t.dark {
                 Color::srgb(0x00ED_F1F7)
