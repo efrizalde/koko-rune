@@ -54,9 +54,11 @@
 //! only non-empty trimmed boxes travel, cleared on
 //! success), Check tokens (`pals.channels.test`),
 //! owner/people/allowed-chat id boxes (v1 `parseIds`,
-//! commit on Enter), audience/group-reply/guest
+//! commit on Enter and blur, as the guest limit),
+//! audience/group-reply/guest
 //! radios, guest memory + reply limit (1..=50), and
-//! two-press Remove (`pals.channels.delete`).
+//! two-press Remove (`pals.channels.delete`; the
+//! armed "Remove for good" lapses after 4s, v1).
 //! Refusals paint where they happened (v1
 //! ProblemLine shape, daemon words kept).
 //! Opened by secondary-pressing a
@@ -407,6 +409,9 @@ pub struct Drawer {
     channel_busy: Option<String>,
     /// Add-connection refusal (v1 page ProblemLine).
     channels_error: String,
+    /// Last poll clock (seconds); press handlers arm
+    /// the Remove confirm against it.
+    clock: f64,
 }
 
 /// One connection card's local state (v1
@@ -428,7 +433,9 @@ struct ChannelDraft {
     saved_chats: String,
     saved_limit: String,
     steps: bool,
-    confirm_delete: bool,
+    /// Armed two-press Remove deadline on the
+    /// drawer clock (v1 4s `confirmDelete` timer).
+    confirm_until: Option<f64>,
     error: String,
     test_problem: String,
 }
@@ -450,7 +457,7 @@ impl ChannelDraft {
             // v1: steps start open for a fresh,
             // tokenless, turned-off connection.
             steps: !channel.enabled && channel.secrets.bot_token != PalChannelSecretState::Set,
-            confirm_delete: false,
+            confirm_until: None,
             error: String::new(),
             test_problem: String::new(),
         }
@@ -536,6 +543,7 @@ impl Drawer {
             channel_drafts: Vec::new(),
             channel_busy: None,
             channels_error: String::new(),
+            clock: 0.0,
         }
     }
 
@@ -619,6 +627,17 @@ impl Drawer {
     /// `pals.update` to queue when the form has been
     /// quiet long enough, unblocked and not in flight.
     pub fn tick(&mut self, now: f64) -> Option<PalAction> {
+        // `retry` ticks at f64::MAX/2 to force the
+        // debounce; that synthetic clock must not move
+        // the real one or lapse a Remove confirm.
+        if now < 1e12 {
+            self.clock = now;
+            for draft in &mut self.channel_drafts {
+                if draft.confirm_until.is_some_and(|until| now >= until) {
+                    draft.confirm_until = None;
+                }
+            }
+        }
         let form = self.form();
         if form != self.last_form {
             self.last_form = form;
@@ -1070,7 +1089,7 @@ impl Drawer {
                 self.channel_busy = None;
                 let id = channel_id.clone();
                 if let Some(draft) = self.channel_drafts.iter_mut().find(|draft| draft.id == id) {
-                    draft.confirm_delete = false;
+                    draft.confirm_until = None;
                 }
                 self.channel_error(&id, format!("Couldn't remove the connection. {reason}"));
                 (Vec::new(), Settled::None)
@@ -2906,6 +2925,8 @@ fn setup_steps(provider: &PalChannelProvider) -> &'static [&'static str] {
     }
 }
 
+/// v1 `confirmDelete` timer: 4000ms.
+const CONFIRM_DELETE_SECS: f64 = 4.0;
 const NO_SERVER_NOTE: &str = "Koko connects out to the chat app from the computer this Pal lives on. You do not need a server, a public address or a webhook.";
 const GUEST_NOTE: &str = "Guests never see what the Pal knows about you, and cannot read or change its memory unless you allow it below.";
 
@@ -3077,7 +3098,9 @@ fn channel_button(
 }
 
 /// One single-line box on a channel card; Enter
-/// commits (v1 `onSubmit`; blur-commit is owed).
+/// commits, and blur too where v1 does (`IdField` /
+/// `NumberField` `onBlur`; token boxes never save
+/// on blur, v1 `TokenFields` has no blur save).
 #[expect(
     clippy::too_many_arguments,
     reason = "one box: identity, paint and commit travel together"
@@ -3088,6 +3111,7 @@ fn channel_input(
     title: &str,
     placeholder: &str,
     secure: On,
+    blur_commit: On,
     channel_id: String,
     pick: fn(&mut ChannelDraft) -> &mut TextEdit,
     commit: fn(&mut State, &str),
@@ -3125,7 +3149,7 @@ fn channel_input(
                     saved_chats: String::new(),
                     saved_limit: String::new(),
                     steps: false,
-                    confirm_delete: false,
+                    confirm_until: None,
                     error: String::new(),
                     test_problem: String::new(),
                 });
@@ -3137,7 +3161,15 @@ fn channel_input(
                 .unwrap_or(0);
             pick(&mut drawer.channel_drafts[index])
         })
-        .on_submit(move |s: &mut State, _: &mut rune::Tx| commit(s, &channel_id))
+        .on_submit({
+            let channel_id = channel_id.clone();
+            move |s: &mut State, _: &mut rune::Tx| commit(s, &channel_id)
+        })
+        .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
+            if !focused && blur_commit == On::Yes {
+                commit(s, &channel_id);
+            }
+        })
         .grow(1.0)
         .shrink();
     if secure == On::Yes {
@@ -3342,6 +3374,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
             "Paste the bot token"
         },
         On::Yes,
+        On::No,
         channel.id.clone(),
         |draft| &mut draft.bot,
         save_tokens,
@@ -3358,6 +3391,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
                 "App-level token (xapp-)"
             },
             On::Yes,
+            On::No,
             channel.id.clone(),
             |draft| &mut draft.app,
             save_tokens,
@@ -3426,6 +3460,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
             "Your user id",
             "",
             On::No,
+            On::Yes,
             channel.id.clone(),
             |draft| &mut draft.owner,
             |s, id| commit_ids(s, id, IdKind::Owner),
@@ -3491,6 +3526,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
                 "People who may talk",
                 "",
                 On::No,
+                On::Yes,
                 channel.id.clone(),
                 |draft| &mut draft.people,
                 |s, id| commit_ids(s, id, IdKind::People),
@@ -3515,6 +3551,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
             "Allowed chats",
             "",
             On::No,
+            On::Yes,
             channel.id.clone(),
             |draft| &mut draft.chats,
             |s, id| commit_ids(s, id, IdKind::Chats),
@@ -3672,6 +3709,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
                         "Guest replies in a row",
                         "",
                         On::No,
+                        On::Yes,
                         channel.id.clone(),
                         |draft| &mut draft.limit,
                         commit_limit,
@@ -3698,7 +3736,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
 
     // Footer: Reconnect (error) + two-press Remove.
     let remove_id = channel.id.clone();
-    let confirm = draft.confirm_delete;
+    let confirm = draft.confirm_until.is_some();
     let mut footer = row().items_center().gap(8.0);
     if channel.enabled && channel.status == PalChannelStatus::Error {
         let reconnect_id = channel.id.clone();
@@ -3726,6 +3764,7 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
             if drawer.channel_busy.is_some() {
                 return;
             }
+            let clock = drawer.clock;
             let Some(draft) = drawer
                 .channel_drafts
                 .iter_mut()
@@ -3733,8 +3772,9 @@ fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
             else {
                 return;
             };
-            if !draft.confirm_delete {
-                draft.confirm_delete = true;
+            if draft.confirm_until.is_none() {
+                // v1: the armed confirm lapses in 4s.
+                draft.confirm_until = Some(clock + CONFIRM_DELETE_SECS);
                 return;
             }
             drawer.channel_busy = Some(remove_id.clone());
@@ -4201,6 +4241,25 @@ mod tests {
             "created_at": "2026-11-01T09:00:00Z", "updated_at": "2026-12-20T09:00:00Z"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn remove_confirm_lapses_after_four_seconds() {
+        let mut drawer = Drawer::seeded();
+        assert!(!drawer.channel_drafts.is_empty());
+        drawer.tick(100.0);
+        assert_eq!(drawer.clock, 100.0);
+        drawer.channel_drafts[0].confirm_until = Some(drawer.clock + CONFIRM_DELETE_SECS);
+        drawer.tick(103.9);
+        assert!(drawer.channel_drafts[0].confirm_until.is_some());
+        drawer.tick(104.0);
+        assert!(drawer.channel_drafts[0].confirm_until.is_none());
+        // The retry synthetic clock neither moves the
+        // real clock nor lapses an armed confirm.
+        drawer.channel_drafts[0].confirm_until = Some(200.0);
+        drawer.tick(f64::MAX / 2.0);
+        assert_eq!(drawer.clock, 104.0);
+        assert_eq!(drawer.channel_drafts[0].confirm_until, Some(200.0));
     }
 
     #[test]
