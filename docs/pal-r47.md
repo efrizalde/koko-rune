@@ -77,10 +77,27 @@ and the below-fold attention pill.
 
 Seeded scenes carry no mentions, no dismissals, a
 closed bell menu and a sidebar list that fits the
-fold, so seeded frames are unchanged by construction;
-CI snaps verify. Numbers recorded after CI below.
+fold, so seeded frames are unchanged — verified, not
+assumed: CI 52041860641 linux `snaps` (109 frames)
+against the r46 CI 52031584094 snaps (107), every
+sidebar-bearing frame byte-identical (projects,
+palette, requests, transcript, picker included), so
+the r46 Δ8 numbers stand exactly (projects
+95.7628/95.4816, palette 96.4676/96.1834, requests
+96.6672/96.4272, transcript 95.8112/95.5412, picker
+96.3355/96.1125). The only differing frames are the
+clock-ageing dock-notes/pal-detail rows (136-156 px,
+the class r46 already named) plus two pal-settings
+frames new since r46 from other lanes.
 
-Gate: pending CI. New unit tests: mention preview
+Gate: CI 52041860641 linux success at `f5aac57`
+(fmt + clippy `-D warnings` + test + snaps; windows
+still building at measure). First push failed the
+clippy gate (pill closure lifetimes, two raw-bool
+params); fixed with named lifetimes and the crate
+`settings::On` seam, then local clippy clean and the
+new tests green locally (attention 9, bell 2) before
+the CI rerun. New unit tests: mention preview
 code/address rules, event reminder gating, caps/
 coalesce/settle/order, dismissal rank tail,
 dismiss-all sweep + mention survival, below-fold
