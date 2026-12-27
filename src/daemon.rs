@@ -1587,6 +1587,25 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
             "threads.update",
             json!({ "thread_id": thread_id, "tags": tags }),
         ),
+        PaletteCall::Pin {
+            thread_id, pinned, ..
+        } => (
+            "threads.update",
+            json!({ "thread_id": thread_id, "pinned": pinned }),
+        ),
+        PaletteCall::Reopen { thread_id } => (
+            "threads.update",
+            json!({ "thread_id": thread_id, "move_out_of_older": true }),
+        ),
+        PaletteCall::RenameProject {
+            project_id, name, ..
+        } => (
+            "projects.update",
+            json!({ "project_id": project_id, "name": name }),
+        ),
+        PaletteCall::RemoveProject { project_id, .. } => {
+            ("projects.remove", json!({ "project_id": project_id }))
+        }
         PaletteCall::CreateSpace { name, .. } => ("spaces.create", json!({ "name": name })),
         PaletteCall::ListSpaces => ("spaces.list", json!({})),
         PaletteCall::UpdateSpace {
@@ -1731,7 +1750,11 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<PaletteOutc
         | PaletteCall::Wake { .. }
         | PaletteCall::Archive { .. }
         | PaletteCall::Rename { .. }
-        | PaletteCall::Tags { .. } => Ok(PaletteOutcome::default()),
+        | PaletteCall::Tags { .. }
+        | PaletteCall::Pin { .. }
+        | PaletteCall::Reopen { .. }
+        | PaletteCall::RenameProject { .. }
+        | PaletteCall::RemoveProject { .. } => Ok(PaletteOutcome::default()),
         PaletteCall::CreateSpace { .. } | PaletteCall::UpdateSpace { .. } => {
             let space = parse_space(value)
                 .or_else(|| value.get("space").and_then(parse_space))

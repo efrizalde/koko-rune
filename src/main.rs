@@ -709,6 +709,10 @@ struct Thread {
     /// Marked unread locally (v1 read-state signal; selecting
     /// the thread clears it, palette Mark unread sets it).
     unread: bool,
+    /// Pinned (wire `pinned`, v1 togglePin): the truth
+    /// behind the pin glyph/filter; `Status::Pinned`
+    /// remains only as the seeded row's status word.
+    pinned: bool,
     /// Settled into Older/Settled (daemon `older_at`, or the
     /// palette Settle command before its RPC settles).
     settled: bool,
@@ -849,6 +853,7 @@ impl From<&SeedThread> for Thread {
             parent_thread_id: None,
             subagent: false,
             last_seq: 0,
+            pinned: seed.status == Status::Pinned,
             group_members: false,
             tags: Vec::new(),
         }
@@ -1939,8 +1944,13 @@ fn send(s: &mut State) {
     let interaction_mode = (thread_id.is_empty() && s.interaction > 0)
         .then(|| INTERACTION_WIRE[s.interaction].to_owned());
     let req = daemon::SendRequest {
-        thread_id: (!thread_id.is_empty()).then_some(thread_id),
-        project_id: None,
+        thread_id: (!thread_id.is_empty()).then_some(thread_id.clone()),
+        // Project-scoped new chat (v1 draft project):
+        // only a create carries it, never a follow-up.
+        project_id: thread_id
+            .is_empty()
+            .then(|| s.draft_project.clone())
+            .flatten(),
         provider_kind: agent_kind(s, s.agent).to_owned(),
         provider_instance: s
             .instance
@@ -2648,13 +2658,16 @@ fn prune_pal_threads(s: &mut State) {
 
 fn open_prompt_link(s: &mut State, link: features::PromptLink) {
     let mut notice = None;
+    let mut link_project = None;
     if let Some(repo) = &link.repo {
         let wanted = repo.to_lowercase();
-        let found = s
+        link_project = s
             .projects
             .iter()
-            .any(|p| p.id.to_lowercase() == wanted || p.name.to_lowercase() == wanted);
-        if !found {
+            .find(|p| p.id.to_lowercase() == wanted || p.name.to_lowercase() == wanted)
+            .map(|p| p.id.clone())
+            .filter(|id| !id.is_empty());
+        if link_project.is_none() {
             notice = Some(format!(
                 "Project {repo} is not added here. Draft opened without it."
             ));
@@ -2674,6 +2687,7 @@ fn open_prompt_link(s: &mut State, link: features::PromptLink) {
     s.settings.schedules_open = false;
     s.rest.page = rest::Page::Home;
     enter_new_chat(s);
+    s.draft_project = link_project;
     let text = match &link.pull_request {
         Some(pr) => format!("{}\n\nPull request: {pr}", link.text),
         None => link.text.clone(),
@@ -4155,6 +4169,11 @@ struct State {
     add_menu_open: bool,
     /// New-chat surface (Free chat headline + centred composer).
     new_chat: bool,
+    /// Project the new-chat draft belongs to (v1 draft
+    /// project from `newThread(project.id)`): the send
+    /// rides `threads.create {project_id}`, the scope
+    /// headline names it. `None` = free chat.
+    draft_project: Option<String>,
     /// Sends the daemon settled ok (draft text, in order).
     sent: Vec<String>,
     /// R3 right dock (src/dock.rs). The six surface
@@ -4297,6 +4316,7 @@ impl Default for State {
             interaction_open: false,
             add_menu_open: false,
             new_chat: false,
+            draft_project: None,
             sent: Vec::new(),
             dock: Box::default(),
             projects_ui: Box::default(),
@@ -5043,6 +5063,33 @@ impl State {
                     th.title = previous.clone();
                 }
                 if result.is_err()
+                    && let rest::PaletteCall::Pin {
+                        thread_id,
+                        previous,
+                        ..
+                    } = &*call
+                    && let Some(idx) = rest::flat_thread_index(self, thread_id)
+                    && let Some(th) = self.thread_at_mut(idx)
+                {
+                    th.pinned = *previous;
+                }
+                if result.is_err()
+                    && let rest::PaletteCall::RenameProject {
+                        project_id,
+                        previous,
+                        ..
+                    } = &*call
+                    && let Some(p) = self.projects.iter_mut().find(|p| &p.id == project_id)
+                {
+                    p.name = previous.clone();
+                }
+                if result.is_ok()
+                    && let rest::PaletteCall::RemoveProject { project_id, .. } = &*call
+                    && let Some(pi) = self.projects.iter().position(|p| &p.id == project_id)
+                {
+                    rest::drop_project(self, pi);
+                }
+                if result.is_err()
                     && let rest::PaletteCall::Tags {
                         thread_id,
                         previous,
@@ -5067,6 +5114,9 @@ impl State {
                         }
                         rest::PaletteCall::Wake { thread_id } => {
                             (Some(thread_id), None, Some(true))
+                        }
+                        rest::PaletteCall::Reopen { thread_id } => {
+                            (Some(thread_id), Some(true), None)
                         }
                         _ => (None, None, None),
                     };
@@ -5418,9 +5468,10 @@ impl State {
                     Status::Running
                 } else if t.failed {
                     Status::Failed
-                } else if t.pinned {
-                    Status::Pinned
                 } else {
+                    // Pinned is its own field now; the
+                    // status word stays Idle so a running
+                    // pinned thread keeps both truths.
                     Status::Idle
                 },
                 unread: kept.is_some_and(|(_, unread, _, _)| *unread),
@@ -5447,6 +5498,7 @@ impl State {
                 parent_thread_id: t.parent_thread_id.clone(),
                 subagent: t.subagent,
                 last_seq: t.last_seq,
+                pinned: t.pinned,
                 group_members: t.group_members,
                 tags: t.tags.clone(),
             }
@@ -6657,6 +6709,7 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
             icon(&MAIL, 13.0).color(hue(if t.dark { 0x00E0_F9AA } else { 0x0052_6D28 }))
         }
         Status::Pinned => icon(&PIN, 12.0).color(t.dim(0.20)),
+        Status::Idle if th.pinned => icon(&PIN, 12.0).color(t.dim(0.20)),
         Status::Idle => el().size(0.0, 0.0),
     };
     let mut row_ = row()
@@ -6704,6 +6757,13 @@ fn thread_row(idx: usize, th: &Thread, depth: f32, s: &State, t: Tokens) -> El {
         .hover(t.wash(0.037))
         .press_fill(t.wash(0.06))
         .on_press(move |s: &mut State| s.select_thread(idx))
+        // v1 thread context menu at the pointer; the
+        // row is not selected first.
+        .on_secondary_press_local(
+            move |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                rest::open_thread_menu(s, idx, e.window_x, e.window_y);
+            },
+        )
         .child(
             el().size(16.0, 16.0).center().child(
                 pals_ui::thread_avatar(&s.pals_ui, &th.id, 14.0, t)
@@ -6778,19 +6838,12 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 p.collapsed = !p.collapsed;
             }
         })
-        // v1 project context menu's Move to space, as a
-        // dialog (no context-menu surface yet): secondary
-        // press on the header, only once spaces exist.
+        // v1 project context menu at the pointer
+        // (New thread / Rename / Move to space… /
+        // Remove project).
         .on_secondary_press_local(
-            move |s: &mut State, _e: rune::PointerEvent, _tx: &mut rune::Tx| {
-                if s.rest.spaces.len() >= 2
-                    && let Some(p) = s.projects.get(pi)
-                    && !p.id.is_empty()
-                    && p.id != daemon::FREE_CHAT_PROJECT_ID
-                {
-                    let project_id = p.id.clone();
-                    s.rest.dialog = Some(rest::Dialog::MoveProject { project_id });
-                }
+            move |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
+                rest::open_project_menu(s, pi, e.window_x, e.window_y);
             },
         )
         .child(
@@ -6810,12 +6863,61 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                 .color(if t.dark { t.dim(0.95) } else { t.text }),
             ),
         )
-        .child(
-            label(&p.name, 14.0, 600.0, t.text)
+        .child(if s.rest.rename_project == Some(pi) {
+            // Inline project rename (v1 header edit):
+            // Enter/check commits, Escape cancels at the
+            // root key handler.
+            row()
+                .items_center()
+                .gap(4.0)
                 .grow(1.0)
                 .shrink()
-                .truncate(),
-        )
+                .child(
+                    text_input(&s.rest.rename_project_input, font(14.0, 600.0))
+                        .single_line()
+                        .key("project-rename-input")
+                        .label("Project name")
+                        .color(t.text)
+                        .placeholder("Project name", t.dim(0.4))
+                        .on_edit(|s: &mut State| &mut s.rest.rename_project_input)
+                        .on_submit(|s: &mut State, _: &mut Tx| rest::commit_rename_project(s))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    el().key("project-rename-commit")
+                        .role("button")
+                        .label("Rename project")
+                        .size(24.0, 24.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.wash(0.05))
+                        .on_press(rest::commit_rename_project)
+                        .child(icon(&CHECK, 14.0).color(t.green)),
+                )
+                .child(
+                    el().key("project-rename-cancel")
+                        .role("button")
+                        .label("Cancel rename")
+                        .size(24.0, 24.0)
+                        .radius(6.0)
+                        .center()
+                        .hover(t.wash(0.05))
+                        .on_press(|s: &mut State| {
+                            s.rest.rename_project = None;
+                            s.rest.rename_project_id = None;
+                        })
+                        .child(icon(&X, 13.0).color(t.dim(0.65))),
+                )
+        } else {
+            row().grow(1.0).shrink().child(
+                label(&p.name, 14.0, 600.0, t.text)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+        })
         // Trailing cluster: 24px buttons at 24px pitch
         // (62b5248 ref ink centres 24 apart); the header
         // row's 4px gap is folder-to-name only.
@@ -6829,12 +6931,17 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
                     t,
                     t.pack(0x00F8_9FBE),
                 ))
-                .child(icon_button(
-                    &format!("project-{pi}-new"),
-                    &CHAT_PLUS,
-                    t,
-                    t.pack(0x006C_B4EE),
-                ))
+                .child(
+                    icon_button(
+                        &format!("project-{pi}-new"),
+                        &CHAT_PLUS,
+                        t,
+                        t.pack(0x006C_B4EE),
+                    )
+                    .role("button")
+                    .label(format!("New thread in {}", p.name))
+                    .on_press(move |s: &mut State| rest::new_thread_in_project(s, pi)),
+                )
                 .child(icon_button_glyph(
                     &format!("project-{pi}-open"),
                     if p.collapsed { &CHEV_R } else { &CHEV_D },
@@ -10504,18 +10611,25 @@ fn content(s: &State, t: Tokens) -> El {
         .corners([0.0, 12.0, 12.0, 0.0])
         .border_sides(content_border(s), t.card_edge);
     if s.new_chat {
+        // Scope headline: the draft project's name, or
+        // Free chat for an unscoped draft (v1).
+        let scope = s
+            .draft_project
+            .as_ref()
+            .and_then(|id| s.projects.iter().find(|p| &p.id == id))
+            .map_or_else(|| "Free chat".to_owned(), |p| p.name.clone());
         body = body
             .child(el().grow(0.59))
             .child(
                 row()
                     .key("new-chat-scope")
                     .role("button")
-                    .label("Free chat")
+                    .label(scope.clone())
                     .h(30.0)
                     .mt(3.0)
                     .items_center()
                     .gap(6.0)
-                    .child(label("Free chat", 24.0, 500.0, t.text))
+                    .child(label(&scope, 24.0, 500.0, t.text))
                     .child(icon(&CHEV_D, 14.0).color(t.dim(0.45))),
             )
             .child(el().h(19.0))
@@ -16109,6 +16223,9 @@ fn dock_context(s: &State) -> (String, String, String, String) {
 /// the composer. A held secret is dropped, never
 /// saved as a draft (v1).
 pub(crate) fn enter_new_chat(s: &mut State) {
+    // A plain new-chat entry is a free chat; the
+    // project-scoped entry sets `draft_project` after.
+    s.draft_project = None;
     if s.new_chat {
         return;
     }
@@ -17714,6 +17831,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             parent_thread_id: None,
             subagent: false,
             last_seq: 0,
+            pinned: false,
             group_members: false,
             tags: Vec::new(),
         })

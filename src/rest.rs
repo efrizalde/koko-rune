@@ -142,9 +142,9 @@ use crate::search_rpc::{
     step_index, target_of,
 };
 use crate::{
-    ARCHIVE, CALENDAR, CHAT_PLUS, CHECK, CHEV_D, CHEV_R, FEATHER, FOLDER, GEAR, HISTORY, LAPTOP,
-    MARK, PANEL_R, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue, label,
-    reconnect, term_font,
+    ARCHIVE, CALENDAR, CHAT_PLUS, CHECK, CHEV_D, CHEV_R, DOWNLOAD, FEATHER, FOLDER, GEAR, HISTORY,
+    LAPTOP, MARK, PANEL_R, PIN, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue,
+    label, reconnect, term_font,
 };
 
 static TERM: Icon = glyph(
@@ -1366,6 +1366,43 @@ pub enum PaletteCall {
         /// Tags before the edit, restored on refusal.
         previous: Vec<String>,
     },
+    /// `threads.update {thread_id, pinned}` (v1
+    /// togglePin); painted optimistically, refusal
+    /// restores `previous`.
+    Pin {
+        /// Thread being pinned/unpinned.
+        thread_id: String,
+        /// New pinned state, already painted.
+        pinned: bool,
+        /// Pinned state before the toggle.
+        previous: bool,
+    },
+    /// `threads.update {thread_id, move_out_of_older:
+    /// true}` (v1 setThreadSettled reopen).
+    Reopen {
+        /// Thread leaving Settled.
+        thread_id: String,
+    },
+    /// `projects.update {project_id, name}` (v1
+    /// renameProject); optimistic, refusal restores
+    /// `previous`.
+    RenameProject {
+        /// Project being renamed.
+        project_id: String,
+        /// New name, already painted.
+        name: String,
+        /// Name before the edit.
+        previous: String,
+    },
+    /// `projects.remove {project_id}` (v1
+    /// removeProject); the card drops on its settle,
+    /// a refusal keeps it and names itself.
+    RemoveProject {
+        /// Project being removed.
+        project_id: String,
+        /// Its name, for the removed/refused notice.
+        name: String,
+    },
     /// `spaces.create {name}`.
     CreateSpace {
         /// Trimmed space name.
@@ -1936,6 +1973,16 @@ pub struct Rest {
     pub tag_thread: Option<usize>,
     pub tag_id: Option<String>,
     pub tag_input: TextEdit,
+    /// Open sidebar context menu (v1 thread/project
+    /// `ContextMenu` at the pointer), when raised.
+    pub sidebar_menu: Option<SidebarMenu>,
+    /// Project index being renamed inline in its card
+    /// header (v1 renameProject row edit).
+    pub rename_project: Option<usize>,
+    /// Daemon id of the project rename target, captured
+    /// at entry like the thread rename's.
+    pub rename_project_id: Option<String>,
+    pub rename_project_input: TextEdit,
     /// Daemon-shaped intents recorded, in order. No daemon
     /// write is claimed for any of these.
     pub intents: Vec<String>,
@@ -2160,6 +2207,10 @@ impl Default for Rest {
             tag_thread: None,
             tag_id: None,
             tag_input: TextEdit::default(),
+            sidebar_menu: None,
+            rename_project: None,
+            rename_project_id: None,
+            rename_project_input: TextEdit::default(),
             intents: Vec::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
@@ -5608,6 +5659,40 @@ impl Rest {
             (PaletteCall::Tags { .. }, Err(reason)) => {
                 self.notice = Some(format!("Tags failed: {reason}"));
             }
+            // v1 pin/unpin toasts with Undo; the notice
+            // pill names it, Undo owed with toast actions.
+            (PaletteCall::Pin { pinned, .. }, Ok(_)) => {
+                self.notice = Some(
+                    if *pinned {
+                        "Thread pinned"
+                    } else {
+                        "Thread unpinned"
+                    }
+                    .to_owned(),
+                );
+            }
+            (PaletteCall::Pin { pinned, .. }, Err(reason)) => {
+                self.notice = Some(format!(
+                    "{} failed: {reason}",
+                    if *pinned { "Pin" } else { "Unpin" }
+                ));
+            }
+            (PaletteCall::Reopen { .. }, Ok(_)) => {
+                self.notice = Some("Thread reopened.".to_owned());
+            }
+            (PaletteCall::Reopen { .. }, Err(reason)) => {
+                self.notice = Some(format!("Reopen failed: {reason}"));
+            }
+            (PaletteCall::RenameProject { .. }, Ok(_)) => {}
+            (PaletteCall::RenameProject { .. }, Err(reason)) => {
+                self.notice = Some(format!("Rename project failed: {reason}"));
+            }
+            (PaletteCall::RemoveProject { name, .. }, Ok(_)) => {
+                self.notice = Some(format!("Removed {name}"));
+            }
+            (PaletteCall::RemoveProject { name, .. }, Err(reason)) => {
+                self.notice = Some(format!("Remove {name} failed: {reason}"));
+            }
             (PaletteCall::CreateSpace { name, move_project }, Ok(outcome)) => {
                 self.space_busy = false;
                 let created = outcome.spaces.into_iter().next().unwrap_or(Space {
@@ -6805,45 +6890,8 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
             let thread_id = crate::current_thread_id(s);
             s.rest.open_find(&thread_id);
         }
-        PaletteAction::RenameThread => {
-            s.rest.tag_thread = None;
-            s.rest.tag_id = None;
-            // Beginning a rename already open keeps the
-            // in-progress text (v1 `InlineRename`); a fresh
-            // one seeds the title, selected whole.
-            if s.rest.rename_thread != Some(s.selected) {
-                let title = crate::selected_title(s).to_owned();
-                s.rest.rename_thread = Some(s.selected);
-                s.rest.rename_id = s
-                    .thread_at(s.selected)
-                    .map(|th| th.id.clone())
-                    .filter(|id| !id.is_empty());
-                s.rest.rename_input = TextEdit::new(&title);
-            }
-            s.rest.rename_input.anchor = 0;
-            s.rest.rename_input.focus = s.rest.rename_input.text.len();
-        }
-        PaletteAction::TagThread => {
-            s.rest.rename_thread = None;
-            s.rest.rename_id = None;
-            // v1 `startTagging`: seed the comma field
-            // from the thread's tags, selected whole;
-            // reopening keeps the in-progress text.
-            if s.rest.tag_thread != Some(s.selected) {
-                let tags = s
-                    .thread_at(s.selected)
-                    .map(|th| th.tags.join(", "))
-                    .unwrap_or_default();
-                s.rest.tag_thread = Some(s.selected);
-                s.rest.tag_id = s
-                    .thread_at(s.selected)
-                    .map(|th| th.id.clone())
-                    .filter(|id| !id.is_empty());
-                s.rest.tag_input = TextEdit::new(&tags);
-            }
-            s.rest.tag_input.anchor = 0;
-            s.rest.tag_input.focus = s.rest.tag_input.text.len();
-        }
+        PaletteAction::RenameThread => start_rename_at(s, s.selected),
+        PaletteAction::TagThread => start_tags_at(s, s.selected),
         PaletteAction::ArchiveThread => {
             let title = crate::selected_title(s).to_owned();
             let thread_id = s
@@ -7552,6 +7600,13 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         run_palette_tx(s, PaletteAction::RenameThread, tx);
         return true;
     }
+    if ev.key == Key::Escape && s.rest.sidebar_menu.is_some() {
+        s.rest.sidebar_menu = None;
+        return true;
+    }
+    if sidebar_menu_key(s, ev, tx) {
+        return true;
+    }
     if ev.key == Key::Escape && (s.rest.term_cli_menu || s.rest.term_menu.is_some()) {
         // v1 menus close on Escape; an open submenu
         // closes first, the root keeps the keys.
@@ -7686,6 +7741,10 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         // Inline rename: Escape cancels (v1 InlineRename).
         s.rest.rename_thread = None;
         s.rest.rename_id = None;
+        true
+    } else if s.rest.rename_project.is_some() && ev.key == Key::Escape {
+        s.rest.rename_project = None;
+        s.rest.rename_project_id = None;
         true
     } else if s.rest.tag_thread.is_some() && ev.key == Key::Escape {
         // Inline tag edit: Escape cancels (v1 rows.tsx).
@@ -15429,6 +15488,9 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     if s.rest.find_open {
         return Some(find_bar(s, t));
     }
+    if let Some(menu) = sidebar_menu_view(s, t) {
+        return Some(menu);
+    }
     if let Some(menu) = term_cli_menu(s, t) {
         return Some(menu);
     }
@@ -15515,6 +15577,653 @@ pub(crate) fn flat_thread_index(s: &State, thread_id: &str) -> Option<usize> {
         .flat_map(|p| p.threads.iter())
         .chain(s.recents.iter())
         .position(|th| th.id == thread_id)
+}
+
+/// Which sidebar row a context menu was raised on
+/// (v1 `ThreadRowContextMenu` / project `ContextMenu`).
+/// The daemon id rides along so a list refresh under
+/// the open menu cannot retarget the pick; empty id =
+/// seeded row, the index is the identity.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SidebarMenuKind {
+    Thread { idx: usize, id: String },
+    Project { pi: usize, id: String },
+}
+
+/// Open sidebar context menu at a window point.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidebarMenu {
+    pub kind: SidebarMenuKind,
+    pub x: f32,
+    pub y: f32,
+    /// Highlighted row; none until pointer/key moves.
+    pub active: Option<usize>,
+}
+
+/// Raise the thread context menu (v1 aux-click on a
+/// thread row). The row is not selected first: v1
+/// menus act on the row under the pointer.
+pub fn open_thread_menu(s: &mut State, idx: usize, x: f32, y: f32) {
+    let Some(th) = s.thread_at(idx) else { return };
+    let id = th.id.clone();
+    s.rest.sidebar_menu = Some(SidebarMenu {
+        kind: SidebarMenuKind::Thread { idx, id },
+        x,
+        y,
+        active: None,
+    });
+}
+
+/// Raise the project context menu (v1 aux-click on a
+/// project card header).
+pub fn open_project_menu(s: &mut State, pi: usize, x: f32, y: f32) {
+    let Some(p) = s.projects.get(pi) else { return };
+    let id = p.id.clone();
+    s.rest.sidebar_menu = Some(SidebarMenu {
+        kind: SidebarMenuKind::Project { pi, id },
+        x,
+        y,
+        active: None,
+    });
+}
+
+/// One painted menu row; `action` is the pick key.
+struct SidebarMenuRow {
+    key: &'static str,
+    label: String,
+    glyph: &'static Icon,
+    enabled: bool,
+    destructive: bool,
+    separator_before: bool,
+    shortcut: &'static str,
+}
+
+fn menu_row(key: &'static str, label: &str, glyph: &'static Icon) -> SidebarMenuRow {
+    SidebarMenuRow {
+        key,
+        label: label.to_owned(),
+        glyph,
+        enabled: true,
+        destructive: false,
+        separator_before: false,
+        shortcut: "",
+    }
+}
+
+/// Rows for the open menu, in v1 order. Only rows with
+/// a real backing action paint — snooze submenu,
+/// copy-reference, handoff, split-open and the rest of
+/// v1's long menu stay owed rather than inert.
+fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
+    let Some(menu) = &s.rest.sidebar_menu else {
+        return Vec::new();
+    };
+    match &menu.kind {
+        SidebarMenuKind::Thread { idx, id } => {
+            let idx = if id.is_empty() {
+                Some(*idx)
+            } else {
+                flat_thread_index(s, id)
+            };
+            let Some(th) = idx.and_then(|at| s.thread_at(at)) else {
+                return Vec::new();
+            };
+            let mut rows = vec![
+                menu_row("thread-menu-rename", "Rename thread", &PENCIL),
+                SidebarMenuRow {
+                    shortcut: "T",
+                    ..menu_row("thread-menu-tags", "Tags…", &crate::projects::TAG)
+                },
+            ];
+            // v1 settleAction: settled rows reopen, idle
+            // rows settle; running/waiting rows carry no
+            // settle row at all.
+            if th.settled {
+                rows.push(menu_row("thread-menu-settlement", "Reopen thread", &UNDO));
+            } else if !matches!(th.status, Status::Running | Status::Pending) {
+                rows.push(menu_row(
+                    "thread-menu-settlement",
+                    "Settle thread",
+                    &CHECK_CIRCLE,
+                ));
+            }
+            rows.push(menu_row(
+                "thread-menu-pin",
+                if th.pinned { "Unpin" } else { "Pin" },
+                &PIN,
+            ));
+            rows.push(SidebarMenuRow {
+                enabled: !th.unread,
+                ..menu_row("thread-menu-mark-unread", "Mark unread", &MAIL)
+            });
+            if !th.id.is_empty() {
+                rows.push(menu_row("thread-menu-export", "Export thread…", &DOWNLOAD));
+            }
+            rows.push(SidebarMenuRow {
+                destructive: true,
+                separator_before: true,
+                ..menu_row("thread-menu-archive", "Archive", &ARCHIVE)
+            });
+            rows
+        }
+        SidebarMenuKind::Project { pi, id } => {
+            let pi = if id.is_empty() {
+                Some(*pi)
+            } else {
+                s.projects.iter().position(|p| &p.id == id)
+            };
+            let Some(p) = pi.and_then(|at| s.projects.get(at)) else {
+                return Vec::new();
+            };
+            let mut rows = vec![
+                menu_row("project-menu-new", "New thread", &CHAT_PLUS),
+                menu_row("project-menu-rename", "Rename project", &PENCIL),
+            ];
+            if s.rest.spaces.len() >= 2
+                && !p.id.is_empty()
+                && p.id != crate::daemon::FREE_CHAT_PROJECT_ID
+            {
+                rows.push(menu_row("project-menu-move", "Move to space…", &FOLDER));
+            }
+            rows.push(SidebarMenuRow {
+                destructive: true,
+                separator_before: true,
+                ..menu_row("project-menu-remove", "Remove project", &ARCHIVE)
+            });
+            rows
+        }
+    }
+}
+
+/// Resolve a menu target thread to its current flat
+/// index (by daemon id when it has one).
+fn menu_thread_idx(s: &State, idx: usize, id: &str) -> Option<usize> {
+    if id.is_empty() {
+        s.thread_at(idx).map(|_| idx)
+    } else {
+        flat_thread_index(s, id)
+    }
+}
+
+/// Begin the inline rename on a specific row (v1
+/// `rename.begin`); the palette/F2 entry is this on
+/// the selected row.
+pub fn start_rename_at(s: &mut State, idx: usize) {
+    let Some(th) = s.thread_at(idx) else { return };
+    let (title, id) = (th.title.clone(), th.id.clone());
+    s.rest.tag_thread = None;
+    s.rest.tag_id = None;
+    if s.rest.rename_thread != Some(idx) {
+        s.rest.rename_thread = Some(idx);
+        s.rest.rename_id = (!id.is_empty()).then_some(id);
+        s.rest.rename_input = TextEdit::new(&title);
+    }
+    s.rest.rename_input.anchor = 0;
+    s.rest.rename_input.focus = s.rest.rename_input.text.len();
+}
+
+/// Begin the inline tag edit on a specific row (v1
+/// `startTagging`).
+pub fn start_tags_at(s: &mut State, idx: usize) {
+    let Some(th) = s.thread_at(idx) else { return };
+    let (tags, id) = (th.tags.join(", "), th.id.clone());
+    s.rest.rename_thread = None;
+    s.rest.rename_id = None;
+    if s.rest.tag_thread != Some(idx) {
+        s.rest.tag_thread = Some(idx);
+        s.rest.tag_id = (!id.is_empty()).then_some(id);
+        s.rest.tag_input = TextEdit::new(&tags);
+    }
+    s.rest.tag_input.anchor = 0;
+    s.rest.tag_input.focus = s.rest.tag_input.text.len();
+}
+
+/// Settle or reopen a specific row (v1
+/// `setThreadSettled`): optimistic flag, live
+/// `threads.update {settle|move_out_of_older}` queued,
+/// refusal rolls back in main's Palette fold. Settling
+/// also unpins, as v1's settle patch does.
+fn settle_at(s: &mut State, idx: usize) {
+    let Some(th) = s.thread_at(idx) else { return };
+    let (settled, id, title, pinned) = (th.settled, th.id.clone(), th.title.clone(), th.pinned);
+    if s.client.is_some() && id.is_empty() {
+        s.rest.notice = Some("Settle failed: this thread is not on the daemon.".to_owned());
+        return;
+    }
+    if let Some(th) = s.thread_at_mut(idx) {
+        th.settled = !settled;
+        if !settled {
+            th.unread = false;
+            th.pinned = false;
+            if th.status == Status::Pinned {
+                th.status = Status::Idle;
+            }
+        }
+    }
+    if s.client.is_some() {
+        if settled {
+            s.rest
+                .palette_outbox
+                .push(PaletteCall::Reopen { thread_id: id });
+        } else {
+            if pinned {
+                s.rest.palette_outbox.push(PaletteCall::Pin {
+                    thread_id: id.clone(),
+                    pinned: false,
+                    previous: true,
+                });
+            }
+            s.rest
+                .palette_outbox
+                .push(PaletteCall::Settle { thread_id: id });
+        }
+    } else {
+        s.rest.notice = Some(if settled {
+            format!("“{title}” reopened.")
+        } else {
+            format!("“{title}” settled.")
+        });
+    }
+}
+
+/// Pin/unpin a specific row (v1 `togglePin`):
+/// optimistic, live `threads.update {pinned}` queued
+/// (coalesced), refusal restores the prior state.
+fn toggle_pin_at(s: &mut State, idx: usize) {
+    let Some(th) = s.thread_at(idx) else { return };
+    let (id, previous) = (th.id.clone(), th.pinned);
+    let pinned = !previous;
+    if s.client.is_some() && id.is_empty() {
+        s.rest.notice = Some(format!(
+            "{} failed: this thread is not on the daemon.",
+            if pinned { "Pin" } else { "Unpin" }
+        ));
+        return;
+    }
+    if let Some(th) = s.thread_at_mut(idx) {
+        th.pinned = pinned;
+        if !pinned && th.status == Status::Pinned {
+            th.status = Status::Idle;
+        }
+    }
+    if s.client.is_some() {
+        let queued = s
+            .rest
+            .palette_outbox
+            .iter_mut()
+            .find_map(|call| match call {
+                PaletteCall::Pin {
+                    thread_id: queued,
+                    pinned: queued_pinned,
+                    ..
+                } if *queued == id => Some(queued_pinned),
+                _ => None,
+            });
+        match queued {
+            Some(queued_pinned) => *queued_pinned = pinned,
+            None => s.rest.palette_outbox.push(PaletteCall::Pin {
+                thread_id: id,
+                pinned,
+                previous,
+            }),
+        }
+    } else {
+        s.rest.notice = Some(
+            if pinned {
+                "Thread pinned"
+            } else {
+                "Thread unpinned"
+            }
+            .to_owned(),
+        );
+    }
+}
+
+/// Mark a specific row unread (v1 `markThreadUnread`):
+/// lifts any attention dismissal, un-settles.
+fn mark_unread_at(s: &mut State, idx: usize) {
+    if let Some(id) = s.thread_at(idx).map(|th| th.id.clone()) {
+        s.projects_ui.dismissals.remove(&id);
+    }
+    if let Some(th) = s.thread_at_mut(idx) {
+        th.unread = true;
+        th.settled = false;
+    }
+}
+
+/// Begin a new chat scoped to a project (v1
+/// `newThread(project.id)`): the draft project rides
+/// the send as `threads.create {project_id}` and the
+/// scope headline names the project. A seeded project
+/// (no daemon id) still scopes locally; its send is a
+/// free chat, as seeded sends never dial.
+pub fn new_thread_in_project(s: &mut State, pi: usize) {
+    let Some(p) = s.projects.get(pi) else { return };
+    let project_id = p.id.clone();
+    s.record_nav();
+    s.rest.page = Page::Home;
+    s.settings.open = false;
+    s.settings.schedules_open = false;
+    crate::enter_new_chat(s);
+    s.draft_project = (!project_id.is_empty()).then_some(project_id);
+    s.pals_ui.close_group();
+    s.interaction = s.draft_interaction;
+    s.transcript.clear();
+    s.picker_open = false;
+    s.perm_open = false;
+    s.interaction_open = false;
+}
+
+/// Begin the inline project rename in the card header
+/// (v1 `startProjectRename`): name seeded selected
+/// whole.
+pub fn start_rename_project(s: &mut State, pi: usize) {
+    let Some(p) = s.projects.get(pi) else { return };
+    let (name, id) = (p.name.clone(), p.id.clone());
+    if s.rest.rename_project != Some(pi) {
+        s.rest.rename_project = Some(pi);
+        s.rest.rename_project_id = (!id.is_empty()).then_some(id);
+        s.rest.rename_project_input = TextEdit::new(&name);
+    }
+    s.rest.rename_project_input.anchor = 0;
+    s.rest.rename_project_input.focus = s.rest.rename_project_input.text.len();
+}
+
+/// Commit the inline project rename (v1
+/// `renameProject`): optimistic name, live
+/// `projects.update {name}` queued (refusal restores
+/// the prior name, named); seeded cards rename
+/// locally; empty/unchanged sends nothing.
+pub fn commit_rename_project(s: &mut State) {
+    let Some(pi) = s.rest.rename_project.take() else {
+        return;
+    };
+    let rename_id = s.rest.rename_project_id.take();
+    let name = s.rest.rename_project_input.text.trim().to_owned();
+    if name.is_empty() {
+        return;
+    }
+    let pi = match &rename_id {
+        Some(id) => match s.projects.iter().position(|p| &p.id == id) {
+            Some(at) => at,
+            None => {
+                s.rest.notice =
+                    Some("Rename project failed: this project is no longer listed.".to_owned());
+                return;
+            }
+        },
+        None => pi,
+    };
+    let Some(p) = s.projects.get(pi) else { return };
+    let (project_id, previous) = (p.id.clone(), p.name.clone());
+    if name == previous {
+        return;
+    }
+    if s.client.is_some() && project_id.is_empty() {
+        s.rest.notice =
+            Some("Rename project failed: this project is not on the daemon.".to_owned());
+        return;
+    }
+    if let Some(p) = s.projects.get_mut(pi) {
+        p.name.clone_from(&name);
+    }
+    if s.client.is_some() {
+        let queued = s
+            .rest
+            .palette_outbox
+            .iter_mut()
+            .find_map(|call| match call {
+                PaletteCall::RenameProject {
+                    project_id: queued,
+                    name: queued_name,
+                    ..
+                } if *queued == project_id => Some(queued_name),
+                _ => None,
+            });
+        match queued {
+            Some(queued_name) => *queued_name = name,
+            None => s.rest.palette_outbox.push(PaletteCall::RenameProject {
+                project_id,
+                name,
+                previous,
+            }),
+        }
+    }
+}
+
+/// Remove a project (v1 `removeProject`, no confirm):
+/// live queues `projects.remove` and the card drops
+/// on its settle (refusal keeps it, named); a seeded
+/// card drops locally. Selection clamps onto the
+/// remaining rows.
+fn remove_project_at(s: &mut State, pi: usize) {
+    let Some(p) = s.projects.get(pi) else { return };
+    let (project_id, name) = (p.id.clone(), p.name.clone());
+    if s.client.is_some() {
+        if project_id.is_empty() {
+            s.rest.notice = Some(
+                "Remove project failed: this project is not on the daemon."
+                    .to_owned(),
+            );
+        } else if !s.rest.palette_outbox.iter().any(|call| {
+            matches!(call, PaletteCall::RemoveProject { project_id: queued, .. } if queued == &project_id)
+        }) {
+            s.rest.palette_outbox.push(PaletteCall::RemoveProject {
+                project_id,
+                name,
+            });
+        }
+        return;
+    }
+    drop_project(s, pi);
+    s.rest.notice = Some(format!("Removed {name}"));
+}
+
+/// Drop the project card at `pi`, clamping selection
+/// onto the rows that remain.
+pub(crate) fn drop_project(s: &mut State, pi: usize) {
+    if pi >= s.projects.len() {
+        return;
+    }
+    let first: usize = s.projects[..pi].iter().map(|p| p.threads.len()).sum();
+    let removed = s.projects.remove(pi).threads.len();
+    if s.selected >= first + removed {
+        s.selected -= removed;
+    } else if s.selected >= first {
+        s.selected = first;
+    }
+    s.selected = s.selected.min(s.thread_count().saturating_sub(1));
+    if s.rest.rename_project == Some(pi) {
+        s.rest.rename_project = None;
+        s.rest.rename_project_id = None;
+    }
+}
+
+/// Pick a sidebar-menu row by index (pointer and
+/// keyboard share it; v1 overlay `pick` closes first,
+/// then runs the row).
+fn pick_sidebar_menu(s: &mut State, tx: &mut rune::Tx, at: usize) {
+    let rows = sidebar_menu_rows(s);
+    let Some(row) = rows.get(at) else { return };
+    if !row.enabled {
+        return;
+    }
+    let key = row.key;
+    let Some(menu) = s.rest.sidebar_menu.take() else {
+        return;
+    };
+    match menu.kind {
+        SidebarMenuKind::Thread { idx, id } => {
+            let Some(idx) = menu_thread_idx(s, idx, &id) else {
+                return;
+            };
+            match key {
+                "thread-menu-rename" => {
+                    start_rename_at(s, idx);
+                    tx.focus("thread-rename-input", false);
+                }
+                "thread-menu-tags" => {
+                    start_tags_at(s, idx);
+                    tx.focus("thread-tags-input", false);
+                }
+                "thread-menu-settlement" => settle_at(s, idx),
+                "thread-menu-pin" => toggle_pin_at(s, idx),
+                "thread-menu-mark-unread" => mark_unread_at(s, idx),
+                "thread-menu-export" => {
+                    if let Some(th) = s.thread_at(idx) {
+                        let (thread_id, machine, title) =
+                            (th.id.clone(), th.machine_id.clone(), th.title.clone());
+                        s.features.open_export(thread_id, machine, title);
+                    }
+                }
+                // v1 menu Archive is direct (no confirm);
+                // the palette entry keeps its confirm.
+                "thread-menu-archive" => confirm_archive(s, idx, &id),
+                _ => {}
+            }
+        }
+        SidebarMenuKind::Project { pi, id } => {
+            let pi = if id.is_empty() {
+                s.projects.get(pi).map(|_| pi)
+            } else {
+                s.projects.iter().position(|p| p.id == id)
+            };
+            let Some(pi) = pi else { return };
+            match key {
+                "project-menu-new" => new_thread_in_project(s, pi),
+                "project-menu-rename" => {
+                    start_rename_project(s, pi);
+                    tx.focus("project-rename-input", false);
+                }
+                "project-menu-move" => {
+                    s.rest.dialog = Some(Dialog::MoveProject { project_id: id });
+                }
+                "project-menu-remove" => remove_project_at(s, pi),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Sidebar-menu keys (v1 overlay `onKeyDown`):
+/// up/down move the highlight, Enter/Space pick it.
+/// Escape closes in `key` above.
+fn sidebar_menu_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    if s.rest.sidebar_menu.is_none() {
+        return false;
+    }
+    let bare = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+    let step = match &ev.key {
+        Key::Down if bare => Some(1),
+        Key::Up if bare => Some(-1),
+        _ => None,
+    };
+    if let Some(step) = step {
+        let enabled: Vec<bool> = sidebar_menu_rows(s).iter().map(|row| row.enabled).collect();
+        if let Some(menu) = &mut s.rest.sidebar_menu {
+            menu.active = menu_move(menu.active, &enabled, step);
+        }
+        return true;
+    }
+    let pick = bare && (ev.key == Key::Enter || matches!(&ev.key, Key::Text(text) if text == " "));
+    if pick {
+        if let Some(at) = s.rest.sidebar_menu.as_ref().and_then(|m| m.active) {
+            pick_sidebar_menu(s, tx, at);
+        }
+        return true;
+    }
+    false
+}
+
+/// Sidebar context menu paint (v1 `ContextMenu` +
+/// `MenuItem` at the pointer, 224 wide): glyph +
+/// label rows, shortcut at the right, destructive
+/// row in red under a separator.
+fn sidebar_menu_view(s: &State, t: Tokens) -> Option<El> {
+    let menu = s.rest.sidebar_menu.as_ref()?;
+    let rows = sidebar_menu_rows(s);
+    if rows.is_empty() {
+        return None;
+    }
+    let active = menu.active;
+    let mut panel = col()
+        .key(match menu.kind {
+            SidebarMenuKind::Thread { .. } => "thread-menu",
+            SidebarMenuKind::Project { .. } => "project-menu",
+        })
+        .w(224.0)
+        .padding(4.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (at, row) in rows.iter().enumerate() {
+        if row.separator_before {
+            panel = panel.child(el().h(1.0).mx(8.0).my(4.0).fill(t.wash(0.08)));
+        }
+        let ink = if !row.enabled {
+            t.dim(0.45)
+        } else if row.destructive {
+            t.red
+        } else {
+            t.text
+        };
+        let mut item = rune::row()
+            .key(row.key.to_owned())
+            .role("menuitem")
+            .label(row.label.clone())
+            .min_h(26.0)
+            .items_center()
+            .gap(8.0)
+            .px(8.0)
+            .py(1.0)
+            .radius(8.0)
+            .child(icon(row.glyph, 16.0).color(if row.enabled { t.dim(0.65) } else { t.dim(0.4) }))
+            .child(
+                label(&row.label, 13.5, 400.0, ink)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            );
+        if !row.shortcut.is_empty() {
+            item = item.child(label(row.shortcut, 12.0, 500.0, t.dim(0.55)));
+        }
+        if row.enabled {
+            item = item
+                .hover(t.wash(0.05))
+                .on_hover_change(move |s: &mut State, hovered: bool, _tx: &mut rune::Tx| {
+                    if let Some(menu) = &mut s.rest.sidebar_menu {
+                        if hovered {
+                            menu.active = Some(at);
+                        } else if menu.active == Some(at) {
+                            menu.active = None;
+                        }
+                    }
+                })
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| pick_sidebar_menu(s, tx, at));
+            if active == Some(at) {
+                item = item.fill(t.wash(0.05));
+            }
+        }
+        panel = panel.child(item);
+    }
+    // Opens down-right from the pointer, kept inside
+    // the seeded window size like the terminal menu.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "menu row count is a handful of rows; f32 paint precision is enough"
+    )]
+    let rows_h = rows.len() as f32 * 28.0 + 16.0;
+    let x = menu.x.clamp(0.0, 1280.0 - 224.0 - 8.0);
+    let y = menu.y.clamp(0.0, (820.0 - rows_h - 8.0).max(0.0));
+    Some(
+        el().key("sidebar-menu-scrim")
+            .w_full()
+            .h_full()
+            .on_press(|s: &mut State| s.rest.sidebar_menu = None)
+            .child(panel.absolute(x, y))
+            .absolute(0.0, 0.0),
+    )
 }
 
 /// Commit the inline thread rename (v1 row rename):
@@ -18338,6 +19047,113 @@ mod tests {
         // did not): query the project name alone.
         state.rest.palette_query.text = "zed".to_owned();
         assert_eq!(threads(&state).len(), 3);
+    }
+
+    #[test]
+    fn sidebar_thread_menu_acts_on_the_row_not_the_selection() {
+        // Seeded: selected is flat 2; the menu raised on
+        // flat 1 (idle) pins/settles/archives that row.
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        let labels: Vec<String> = sidebar_menu_rows(&s)
+            .iter()
+            .map(|row| row.label.clone())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Rename thread",
+                "Tags\u{2026}",
+                "Settle thread",
+                "Pin",
+                "Mark unread",
+                "Archive"
+            ],
+            "seeded row: no export without a daemon id"
+        );
+        pick_sidebar_menu(&mut s, &mut tx, 3);
+        assert!(s.thread_at(1).is_some_and(|th| th.pinned), "pin lands");
+        assert_eq!(s.selected, 2, "selection untouched");
+        assert!(s.rest.sidebar_menu.is_none(), "pick closes");
+        // Settling unpins (v1 settle patch) and the row
+        // then offers Reopen.
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        pick_sidebar_menu(&mut s, &mut tx, 2);
+        let th = s.thread_at(1).expect("row stays listed");
+        assert!(th.settled && !th.pinned, "settle unpins");
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        assert!(
+            sidebar_menu_rows(&s)
+                .iter()
+                .any(|row| row.label == "Reopen thread")
+        );
+        // Mark unread un-settles; a second menu disables
+        // the row while unread (v1).
+        let at = sidebar_menu_rows(&s)
+            .iter()
+            .position(|row| row.label == "Mark unread")
+            .expect("mark unread row");
+        pick_sidebar_menu(&mut s, &mut tx, at);
+        let th = s.thread_at(1).expect("row stays listed");
+        assert!(th.unread && !th.settled);
+        open_thread_menu(&mut s, 1, 40.0, 40.0);
+        assert!(
+            sidebar_menu_rows(&s)
+                .iter()
+                .any(|row| row.label == "Mark unread" && !row.enabled)
+        );
+        // Archive is direct from the menu (v1): the
+        // seeded row drops, no confirm dialog.
+        let before = s.thread_count();
+        let at = sidebar_menu_rows(&s)
+            .iter()
+            .position(|row| row.label == "Archive")
+            .expect("archive row");
+        pick_sidebar_menu(&mut s, &mut tx, at);
+        assert_eq!(s.thread_count(), before - 1);
+        assert!(s.rest.dialog.is_none());
+    }
+
+    #[test]
+    fn sidebar_project_menu_rename_remove_and_scoped_new_thread() {
+        let mut s = State::default();
+        let mut tx = rune::Tx::default();
+        // New thread scopes the draft to the project;
+        // a plain new-chat entry clears the scope.
+        s.projects[0].id = "p-alpha".to_owned();
+        open_project_menu(&mut s, 0, 40.0, 40.0);
+        let labels: Vec<String> = sidebar_menu_rows(&s)
+            .iter()
+            .map(|row| row.label.clone())
+            .collect();
+        assert_eq!(
+            labels,
+            ["New thread", "Rename project", "Remove project"],
+            "no Move row without spaces"
+        );
+        pick_sidebar_menu(&mut s, &mut tx, 0);
+        assert!(s.new_chat);
+        assert_eq!(s.draft_project.as_deref(), Some("p-alpha"));
+        crate::enter_new_chat(&mut s);
+        assert_eq!(s.draft_project, None, "free entry clears scope");
+        // Inline rename commits locally on a seeded card.
+        open_project_menu(&mut s, 0, 40.0, 40.0);
+        pick_sidebar_menu(&mut s, &mut tx, 1);
+        assert_eq!(s.rest.rename_project, Some(0));
+        s.rest.rename_project_input = TextEdit::new("Alpha Prime");
+        commit_rename_project(&mut s);
+        assert_eq!(s.projects[0].name, "Alpha Prime");
+        // Remove drops the card and clamps selection.
+        let before = s.projects.len();
+        open_project_menu(&mut s, 0, 40.0, 40.0);
+        let at = sidebar_menu_rows(&s)
+            .iter()
+            .position(|row| row.label == "Remove project")
+            .expect("remove row");
+        pick_sidebar_menu(&mut s, &mut tx, at);
+        assert_eq!(s.projects.len(), before - 1);
+        assert!(s.selected < s.thread_count());
     }
 
     #[test]
