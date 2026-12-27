@@ -1615,21 +1615,54 @@ fn composer_running(s: &State) -> bool {
 /// idle sends; running queues by default, steers only
 /// when picked and the agent takes steers. The pick
 /// resets to Queue on another thread (v1 draftKey).
-fn composer_delivery(s: &mut State, thread_id: &str) -> daemon::Delivery {
+fn composer_delivery(s: &mut State, thread_id: &str, steer_once: bool) -> daemon::Delivery {
     if s.delivery_thread != thread_id {
         s.delivery_thread = thread_id.to_owned();
         s.delivery_steer = false;
     }
+    // v1 `effectiveSteer`: the picked mode, overridden
+    // to steer for one send by the ⌘↵ chord, and never
+    // without steering support or in Pal chat.
     if thread_id.is_empty() || !composer_running(s) {
         daemon::Delivery::Send
     } else if current_pal(s).is_none()
-        && s.delivery_steer
+        && (steer_once || s.delivery_steer)
         && features::can_steer(agent_kind(s, s.agent))
     {
         daemon::Delivery::Steer
     } else {
         daemon::Delivery::Queue
     }
+}
+
+/// Pick Queue/Steer from the delivery menu (v1
+/// `onModeChange`): the pick belongs to this thread
+/// and Enter follows it until changed; the menu
+/// closes on the pick.
+fn pick_delivery(s: &mut State, steer: bool) {
+    s.delivery_thread = current_thread_id(s);
+    s.delivery_steer = steer;
+    s.delivery_menu_open = false;
+}
+
+/// ⌘↵ / Ctrl+Enter in the composer (v1
+/// `isAdvanceKey`): while a turn runs it steers this
+/// one send without changing the picked mode, even
+/// with a completion menu open. Idle it is
+/// send-and-advance in v1; the advance half (move to
+/// the next thread after the send settles) is not
+/// ported yet, so idle the chord sends in place —
+/// named delta, docs/comp-r52.md. A held secret is
+/// never sent by habit: the chord is not claimed
+/// while one is held (v1 keeps it as text first).
+/// True = key consumed.
+fn send_chord(s: &mut State) -> bool {
+    if !s.secret_queue.is_empty() {
+        return false;
+    }
+    s.delivery_menu_open = false;
+    send_with(s, true);
+    true
 }
 
 /// Plain Escape stops the running turn (v1 #735
@@ -1650,6 +1683,7 @@ pub(crate) fn escape_stops_turn(s: &State) -> bool {
         && !s.perm_open
         && !s.interaction_open
         && !s.add_menu_open
+        && !s.delivery_menu_open
         && s.secret_queue.is_empty()
         && s.features.queued_editing.is_none()
         && !(s.settings.requests_open && !s.settings.requests.is_empty())
@@ -1887,6 +1921,12 @@ fn apply_declined_return(
 }
 
 fn send(s: &mut State) {
+    send_with(s, false);
+}
+
+/// Composer submit; `steer_once` is the ⌘↵ override
+/// (v1 `submit('steer')` while running).
+fn send_with(s: &mut State, steer_once: bool) {
     // A caught key must not go out by habit (v1:
     // send disabled while held, Enter opens the
     // name form instead).
@@ -2020,7 +2060,7 @@ fn send(s: &mut State) {
     let thread_id = current_thread_id(s);
     // Running turn: Queue by default (`queue.add`), Steer
     // only when picked (#249/#1587); idle/new sends.
-    let delivery = composer_delivery(s, &thread_id);
+    let delivery = composer_delivery(s, &thread_id, steer_once);
     // A steer names the running turn from the transcript
     // tail (v1 runningTurnId): if it ended in flight the
     // daemon refuses and the send queues in line.
@@ -4212,6 +4252,8 @@ struct State {
     delivery_steer: bool,
     /// Thread the delivery pick belongs to.
     delivery_thread: String,
+    /// Queue/Steer menu open (v1 `delivery-menu`).
+    delivery_menu_open: bool,
     /// Sends minted this session; salts the client
     /// message id so same-second sends never collide.
     send_seq: u64,
@@ -4396,6 +4438,7 @@ impl Default for State {
             send_busy: false,
             delivery_steer: false,
             delivery_thread: String::new(),
+            delivery_menu_open: false,
             send_seq: 0,
             send_text: String::new(),
             send_keys: Vec::new(),
@@ -9268,6 +9311,16 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             // move lives on the tray rows, Shift+↑
             // selection) pass through untouched.
             .on_key_preview(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
+                // ⌘↵ / Ctrl+Enter (AltGr-safe: Alt
+                // excluded): steer one send while
+                // running, send in place while idle.
+                if ev.key == Key::Enter
+                    && (ev.mods.cmd || ev.mods.ctrl)
+                    && !ev.mods.alt
+                    && !ev.mods.shift
+                {
+                    return send_chord(s);
+                }
                 if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
                     return false;
                 }
@@ -9286,11 +9339,19 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     .shrink()
     .mb(if legacy { 0.0 } else { 5.0 });
     let ready = can_send(s);
-    // Running-turn delivery pill (v1 #249): Queue rests as
-    // the default, Steer when picked and the agent takes
-    // steers; press flips the pick for this thread.
+    // Running-turn delivery pill (v1 #249
+    // `DeliveryPicker.tsx`): rests as the mode icon
+    // alone (clock Queue, pointer Steer) in a 28px
+    // circle beside Stop; the word + chevron show
+    // while the menu is open or a send is in flight
+    // (v1 also expands on hover/focus/held modifier —
+    // rune exposes no hover/focus state here, named
+    // delta). Press opens the Queue/Steer menu; with
+    // no steering support there is nothing to pick,
+    // so the icon alone queues the follow-up.
     let delivery_pill = if pal.is_none() && composer_running(s) {
-        let steering = s.delivery_steer && features::can_steer(agent_kind(s, s.agent));
+        let can_steer = features::can_steer(agent_kind(s, s.agent));
+        let steering = can_steer && s.delivery_thread == current_thread_id(s) && s.delivery_steer;
         let word = if s.send_busy {
             "Sending\u{2026}"
         } else if steering {
@@ -9298,26 +9359,53 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         } else {
             "Queue"
         };
-        row()
-            .key("delivery-pill")
+        let expanded = can_steer && (s.delivery_menu_open || s.send_busy);
+        let mut pill = row()
+            .key(if can_steer { "delivery-pill" } else { "queue" })
             .role("button")
-            .label(format!("Choose delivery mode: {word}"))
+            .label(if can_steer {
+                format!("Choose delivery mode: {word}")
+            } else {
+                "Queue follow-up \u{00b7} \u{21b5}".to_owned()
+            })
             .h(28.0)
             .items_center()
-            .gap(5.0)
-            .px(9.0)
+            .justify_end()
             .radius(14.0)
-            .border(1.0, t.wash(0.1))
+            .fill(if steering || expanded {
+                t.wash(0.08)
+            } else {
+                Color::TRANSPARENT
+            })
             .hover(t.wash(0.05))
             .press_fill(t.wash(0.08))
-            .on_press(|s: &mut State| {
-                if features::can_steer(agent_kind(s, s.agent)) {
-                    s.delivery_thread = current_thread_id(s);
-                    s.delivery_steer = !s.delivery_steer;
+            .on_press(move |s: &mut State| {
+                if can_steer {
+                    s.delivery_menu_open = !s.delivery_menu_open;
+                    s.picker_open = false;
+                    s.perm_open = false;
+                    s.interaction_open = false;
+                    s.add_menu_open = false;
+                } else if can_send(s) {
+                    send(s);
                 }
-            })
-            .child(icon(if steering { &STEER_Q } else { &CLOCK_Q }, 14.0).color(t.dim(0.62)))
-            .child(label(word, 13.0, 500.0, t.dim(0.85)))
+            });
+        if expanded {
+            pill = pill
+                .pl(10.0)
+                .gap(6.0)
+                .child(label(word, 13.0, 500.0, t.text))
+                .child(icon(&CHEV_D, 11.0).color(t.dim(0.62)));
+        }
+        pill.child(el().size(28.0, 28.0).center().child(
+            icon(if steering { &STEER_Q } else { &CLOCK_Q }, 14.0).color(
+                if steering || expanded || !can_steer {
+                    t.text
+                } else {
+                    t.dim(0.62)
+                },
+            ),
+        ))
     } else {
         row().size(0.0, 0.0)
     };
@@ -10610,6 +10698,74 @@ fn permission_menu(s: &State, t: Tokens) -> El {
         );
     }
     menu.absolute(742.0, 553.0)
+}
+
+/// Delivery menu (v1 `delivery-menu`, 316px,
+/// side top / align end): Queue follow-up ↵ and
+/// Steer now ⌘↵ rows with descriptions and the
+/// picked row checked. Anchored above the pill at
+/// the seeded composer right edge, like the
+/// permission menu's fixed anchor.
+fn delivery_menu(s: &State, t: Tokens) -> El {
+    let steering = s.delivery_thread == current_thread_id(s) && s.delivery_steer;
+    let mut menu = col()
+        .key("delivery-menu")
+        .w(316.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    for (steer, key, glyph, name, desc, keys) in [
+        (
+            false,
+            "delivery-queue",
+            &CLOCK_Q,
+            "Queue follow-up",
+            "After the current work finishes",
+            "\u{21b5}",
+        ),
+        (
+            true,
+            "delivery-steer",
+            &STEER_Q,
+            "Steer now",
+            "Guide the current turn now",
+            "\u{2318}\u{21b5}",
+        ),
+    ] {
+        menu = menu.child(
+            row()
+                .key(key)
+                .role("button")
+                .label(name)
+                .a11y_selected(steering == steer)
+                .h(44.0)
+                .items_center()
+                .gap(10.0)
+                .px(10.0)
+                .radius(8.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| pick_delivery(s, steer))
+                .child(icon(glyph, 14.0).color(t.dim(0.62)))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(1.0)
+                        .child(label(name, 13.0, 500.0, t.text).truncate())
+                        .child(label(desc, 12.0, 400.0, t.dim(0.6)).truncate()),
+                )
+                .child(kbd(keys, t))
+                .child(if steering == steer {
+                    icon(&CHECK, 15.0).color(t.text)
+                } else {
+                    el().size(15.0, 15.0)
+                }),
+        );
+    }
+    menu.absolute(842.0, 618.0)
 }
 
 /// Interaction menu (#111): v1 416px wide, 44px two-line
@@ -16450,6 +16606,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if s.perm_open {
         root = root.child(permission_menu(s, t));
     }
+    if s.delivery_menu_open {
+        root = root.child(delivery_menu(s, t));
+    }
     if s.interaction_open {
         root = root.child(interaction_menu(s, t));
     }
@@ -20322,6 +20481,25 @@ mod tests {
         let req = sent_req(&mut s);
         assert_eq!(req.delivery, daemon::Delivery::Queue);
         assert!(!s.delivery_steer);
+        // ⌘↵ chord steers one send without changing
+        // the Queue pick (v1 effectiveSteer override).
+        s.draft = TextEdit::new("steer this");
+        assert!(send_chord(&mut s));
+        s.send_busy = false;
+        let daemon::Command::Send(req) = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected send command");
+        };
+        assert_eq!(req.delivery, daemon::Delivery::Steer);
+        assert!(!s.delivery_steer, "chord leaves the pick");
+        // Menu pick: Steer sticks for Enter, menu closes.
+        s.delivery_menu_open = true;
+        pick_delivery(&mut s, true);
+        assert!(s.delivery_steer && !s.delivery_menu_open);
+        let req = sent_req(&mut s);
+        assert_eq!(req.delivery, daemon::Delivery::Steer);
+        pick_delivery(&mut s, false);
+        let req = sent_req(&mut s);
+        assert_eq!(req.delivery, daemon::Delivery::Queue);
         // Queued settle re-reads the tray and clears draft.
         s.features.queue_requested = true;
         s.draft = TextEdit::new("follow up");

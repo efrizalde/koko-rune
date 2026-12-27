@@ -7936,6 +7936,11 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         s.rest.tag_thread = None;
         s.rest.tag_id = None;
         true
+    } else if s.delivery_menu_open && ev.key == Key::Escape {
+        // The delivery menu is the nearer claim:
+        // Escape closes it, never stops the turn.
+        s.delivery_menu_open = false;
+        true
     } else if ev.key == Key::Escape
         && !ev.mods.cmd
         && !ev.mods.ctrl
