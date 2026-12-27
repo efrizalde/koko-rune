@@ -6168,35 +6168,7 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                         .then(|| s.features.queued.last().cloned())
                         .flatten();
                     match newest {
-                        Some(item)
-                            if s.features
-                                .queued_editing
-                                .as_ref()
-                                .is_some_and(|edit| edit.id == item.id) =>
-                        {
-                            s.rest.notice = Some(
-                                "Already editing this follow-up: Enter saves it in place, Esc cancels"
-                                    .to_owned(),
-                            );
-                        }
-                        Some(item) => match crate::features::queued_text(&item.message) {
-                            Some(text) => {
-                                s.draft = TextEdit::new(&text);
-                                s.features.queued_editing =
-                                    Some(crate::drafts::queued_edit_ref(&item.id, &item.message));
-                                s.send_error = None;
-                                s.rest.notice = Some(
-                                    "Editing queued follow-up: Enter saves it in place, Esc cancels"
-                                        .to_owned(),
-                                );
-                            }
-                            None => {
-                                s.features.queue_error = Some(
-                                    "This follow-up carries attachments and cannot be edited as text here."
-                                        .to_owned(),
-                                );
-                            }
-                        },
+                        Some(item) => crate::edit_queued(s, &item.id, &item.message),
                         None => {
                             s.rest.notice = Some("No queued follow-up to edit".to_owned());
                         }
