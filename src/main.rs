@@ -19660,22 +19660,22 @@ mod tests {
             "member press queues pals.open"
         );
         rt.state.pals_ui.intent = None;
-        let (x, y) = rt.find("group-detail-close").expect("close");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0);
-        assert!(!rt.state.dock.open, "close shuts the dock");
-        assert!(rt.find("group-detail-pane").is_none(), "pane gone");
-        rt.state.dock.open = true;
-        rt.frame(1.5);
         let (x, y) = rt.find("group-detail-settings").expect("edit settings");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        rt.frame(2.0);
+        rt.frame(1.0);
         assert!(
             rt.state.pals_ui.group_settings.is_some(),
             "Edit opens the group settings sheet"
         );
+        rt.state.pals_ui.group_settings = None;
+        rt.frame(1.5);
+        let (x, y) = rt.find("group-detail-close").expect("close");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0);
+        assert!(!rt.state.dock.open, "close shuts the dock");
+        assert!(rt.find("group-detail-pane").is_none(), "pane gone");
     }
 
     #[test]
