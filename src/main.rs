@@ -17128,6 +17128,228 @@ fn usage_chart(s: &State, t: Tokens, summary: &features::UsageSummary) -> El {
         .child(right)
 }
 
+/// Heatmap greens (v1 ActiveHours `GREENS`, shared
+/// with the Profile calendar).
+fn usage_greens(t: Tokens) -> [u32; 5] {
+    if t.dark {
+        [
+            0x0020_252C,
+            0x000E_4429,
+            0x0000_6D32,
+            0x0026_A641,
+            0x0039_D353,
+        ]
+    } else {
+        [
+            0x00EB_EDF0,
+            0x009B_E9A8,
+            0x0040_C463,
+            0x0030_A14E,
+            0x0021_6E39,
+        ]
+    }
+}
+
+/// Profile (v1 usage/UsageProfile at a29d4c6):
+/// most-worked project / top agent / top model tiles
+/// for the period + 26-week tokens-by-day calendar.
+/// Unknown days are outlined, never filled as zero.
+fn usage_profile_view(s: &State, t: Tokens) -> El {
+    let f = &s.features;
+    let now = if f.usage_now > 0 {
+        f.usage_now
+    } else {
+        daemon::now_unix()
+    };
+    let offset_at = |secs: i64| rune::LocalTime::at(secs.saturating_mul(1000)).offset;
+    let provider = &f.usage_provider;
+    let tiles = match (&f.usage_profile_projects, &f.usage_profile_models) {
+        (Some(projects), Some(models)) => {
+            // Top agent: model rows recombined by
+            // provider, unnamed as `unknown` (v1).
+            let named: Vec<features::UsageRow> = models
+                .iter()
+                .cloned()
+                .map(|mut row| {
+                    if row.provider.is_none() {
+                        row.provider = Some("unknown".to_owned());
+                    }
+                    row
+                })
+                .collect();
+            Some(features::usage_highlights(
+                &features::combine_usage(projects, provider, 0),
+                &features::combine_usage(&named, provider, 1),
+                &features::combine_usage(models, provider, 0),
+            ))
+        }
+        _ => None,
+    };
+    let calendar = f.usage_profile_days.as_ref().map(|days| {
+        let combined = features::combine_usage(days, provider, 0);
+        features::token_calendar(
+            &combined,
+            26,
+            features::local_week_start(now, 25, offset_at),
+            features::local_today_days(now, offset_at),
+        )
+    });
+    let day_name = |day: &str| {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        let month: usize = day[5..7].parse().unwrap_or(1);
+        // Weekday from the civil date: days since epoch,
+        // 1970-01-01 Thursday (Mon = 0 offset +3).
+        let (y, m, d): (i64, i64, i64) = (
+            day[..4].parse().unwrap_or(1970),
+            day[5..7].parse().unwrap_or(1),
+            day[8..10].parse().unwrap_or(1),
+        );
+        let z = y - i64::from(m <= 2);
+        let era = z.div_euclid(400);
+        let yoe = z - era * 400;
+        let mp = if m > 2 { m - 3 } else { m + 9 };
+        let days = era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + d - 1)
+            - 719_468;
+        format!(
+            "{}, {} {}",
+            WEEKDAYS[usize::try_from((days + 3).rem_euclid(7)).unwrap_or(0)],
+            MONTHS[(month - 1).min(11)],
+            day[8..10].trim_start_matches('0')
+        )
+    };
+    let greens = usage_greens(t);
+    let mut section = col().key("usage-profile").gap(14.0);
+    match &tiles {
+        Some(tiles) => {
+            let mut line = row().gap(12.0);
+            for tile in tiles {
+                line = line.child(
+                    col()
+                        .key(format!("usage-highlight-{}", tile.key))
+                        .label(format!("{}: {}, {}", tile.title, tile.value, tile.detail))
+                        .grow(1.0)
+                        .min_w(160.0)
+                        .gap(3.0)
+                        .px(14.0)
+                        .py(10.0)
+                        .radius(10.0)
+                        .border(1.0, t.card_edge)
+                        .child(label(tile.title, 11.0, 400.0, t.dim(0.62)))
+                        .child(label(&tile.value, 14.0, 600.0, t.text).truncate())
+                        .child(label(&tile.detail, 11.0, 400.0, t.dim(0.62))),
+                );
+            }
+            section = section.child(line);
+        }
+        None if f.usage_profile_failed => {}
+        None => {
+            section = section.child(el().h(64.0).radius(8.0).fill(t.wash(0.04)));
+        }
+    }
+    let mut head = row()
+        .items_center()
+        .gap(8.0)
+        .child(label("Tokens by day", 14.0, 600.0, t.text))
+        .child(label("Last 26 weeks · Local time", 12.0, 400.0, t.dim(0.62)).grow(1.0));
+    if let Some(calendar) = &calendar {
+        head = head.child(label(
+            &features::calendar_caption(calendar),
+            12.0,
+            400.0,
+            t.dim(0.62),
+        ));
+    }
+    let mut block = col().gap(8.0).child(head);
+    match &calendar {
+        Some(calendar) => {
+            let mut grid = row().key("usage-calendar").gap(2.0);
+            let mut weekdays = col().gap(2.0).w(28.0);
+            for name in ["Mon", "", "Wed", "", "Fri", "", ""] {
+                weekdays = weekdays.child(el().h(11.0).child(label(name, 9.0, 400.0, t.dim(0.62))));
+            }
+            grid = grid.child(weekdays);
+            for week in &calendar.weeks {
+                let mut column = col().gap(2.0);
+                for cell in week {
+                    let level = features::day_level(cell, calendar.max_tokens);
+                    let mut box_el = el()
+                        .key(format!("usage-day-{}", cell.day))
+                        .label(features::day_summary(cell, &day_name(&cell.day)))
+                        .size(11.0, 11.0)
+                        .radius(2.0)
+                        .fill(if cell.future {
+                            Color::TRANSPARENT
+                        } else {
+                            hue(greens[level])
+                        });
+                    if f.usage_profile_hover.as_deref() == Some(cell.day.as_str()) {
+                        box_el = box_el.border(1.0, t.text);
+                    } else if features::day_unknown(cell) {
+                        box_el = box_el.border(1.0, t.dim(0.62));
+                    }
+                    let day = cell.day.clone();
+                    column = column.child(box_el.on_hover_change(
+                        move |s: &mut State, hovered: bool, _tx: &mut Tx| {
+                            if hovered {
+                                s.features.usage_profile_hover = Some(day.clone());
+                            } else if s.features.usage_profile_hover.as_deref()
+                                == Some(day.as_str())
+                            {
+                                s.features.usage_profile_hover = None;
+                            }
+                        },
+                    ));
+                }
+                grid = grid.child(column);
+            }
+            block = block.child(grid);
+        }
+        None if f.usage_profile_failed => {
+            block = block.child(label(
+                "Could not load daily usage. Refresh to try again.",
+                12.0,
+                400.0,
+                t.dim(0.62),
+            ));
+        }
+        None => {
+            block = block.child(el().h(89.0).radius(8.0).fill(t.wash(0.04)));
+        }
+    }
+    let hovered = calendar.as_ref().and_then(|calendar| {
+        let hover = f.usage_profile_hover.as_deref()?;
+        calendar
+            .weeks
+            .iter()
+            .flatten()
+            .find(|cell| cell.day == hover)
+            .map(|cell| features::day_summary(cell, &day_name(&cell.day)))
+    });
+    let mut foot = row()
+        .items_center()
+        .gap(5.0)
+        .child(
+            label(
+                hovered
+                    .as_deref()
+                    .unwrap_or("Outlined days had turns that reported no usage."),
+                11.0,
+                400.0,
+                t.dim(0.62),
+            )
+            .grow(1.0),
+        )
+        .child(label("Fewer tokens", 11.0, 400.0, t.dim(0.62)));
+    for color in greens {
+        foot = foot.child(el().size(11.0, 11.0).radius(2.0).fill(hue(color)));
+    }
+    block = block.child(foot.child(label("More", 11.0, 400.0, t.dim(0.62))));
+    section.child(block)
+}
+
 /// Active hours (v1 usage/ActiveHours): Mon-Sun x 24h
 /// local-time heatmap under the breakdown, week nav
 /// expanding the cached `day_hour` window in four-week
@@ -17286,23 +17508,7 @@ fn usage_hours_view(s: &State, t: Tokens) -> El {
                 .truncate(),
         );
     }
-    let greens: [u32; 5] = if t.dark {
-        [
-            0x0020_252C,
-            0x000E_4429,
-            0x0000_6D32,
-            0x0026_A641,
-            0x0039_D353,
-        ]
-    } else {
-        [
-            0x00EB_EDF0,
-            0x009B_E9A8,
-            0x0040_C463,
-            0x0030_A14E,
-            0x0021_6E39,
-        ]
-    };
+    let greens = usage_greens(t);
     match &grid {
         Some(grid) => {
             let mut rows = col().gap(2.0).pt(6.0);
@@ -17675,6 +17881,7 @@ fn usage_view(s: &State, t: Tokens) -> El {
                     }
                 }
                 body = body.child(table.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+                body = body.child(usage_profile_view(s, t));
                 body = body.child(usage_hours_view(s, t));
             }
         }
@@ -19365,10 +19572,30 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.features.outbox.push(features::Call::Usage {
                     period: s.features.usage_period,
                     group: s.features.usage_group,
-                    since,
+                    since: since.clone(),
                     timeline: true,
                 });
             }
+            // Profile (v1 UsageProfile): project + model
+            // breakdowns for the period, day_hour over
+            // the last 26 local weeks for the calendar.
+            for group_by in ["project", "model"] {
+                s.features.outbox.push(features::Call::UsageProfile {
+                    group_by,
+                    since: since.clone(),
+                    offset_minutes: None,
+                });
+            }
+            let calendar_since = features::usage_hours_since(now, 25, |secs| {
+                rune::LocalTime::at(secs.saturating_mul(1000)).offset
+            });
+            s.features.outbox.push(features::Call::UsageProfile {
+                group_by: "day_hour",
+                since: Some(calendar_since),
+                offset_minutes: Some(
+                    i64::from(rune::LocalTime::at(now.saturating_mul(1000)).offset) / 60,
+                ),
+            });
         }
         // Active hours (v1): mounts with breakdown rows;
         // the cached window re-asks only when its since

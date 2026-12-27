@@ -1084,6 +1084,285 @@ pub fn hour_cell_summary(cell: &HourCell, day_label: &str) -> String {
     )
 }
 
+// ---------------------------------------------------------------- usage profile
+//
+// v1 usage/profile.ts + UsageProfile.tsx at a29d4c6
+// (37015bfb, post-7d6028d): most-worked project / top
+// agent / top model tiles for the chosen period, and a
+// 26-week calendar of tokens by local day, all from
+// `usage.summary`. Unknown stays unknown: an unnamed
+// project or a day whose turns reported no usage is
+// never shown as zero.
+
+/// One highlight tile (v1 `Highlight`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageHighlight {
+    /// Tile key (`project`/`provider`/`model`).
+    pub key: &'static str,
+    /// Tile title.
+    pub title: &'static str,
+    /// Winner's display name.
+    pub value: String,
+    /// `42% of 318 turns`.
+    pub detail: String,
+}
+
+fn turns_text(n: u64) -> String {
+    if n == 1 {
+        "1 turn".to_owned()
+    } else {
+        format!("{n} turns")
+    }
+}
+
+/// Row with the most turns + the breakdown total (v1
+/// `mostWorked`): turns are always counted, so the
+/// winner never depends on token telemetry; ties go to
+/// the smaller key.
+pub fn most_worked(rows: &[UsageRow]) -> Option<(&UsageRow, u64)> {
+    let total: u64 = rows.iter().map(|r| r.turns).sum();
+    let mut best: Option<&UsageRow> = None;
+    for row in rows {
+        if row.turns > 0
+            && best.is_none_or(|b| row.turns > b.turns || (row.turns == b.turns && row.key < b.key))
+        {
+            best = Some(row);
+        }
+    }
+    best.map(|row| (row, total))
+}
+
+/// One highlight per breakdown (v1 `highlights`);
+/// empty breakdowns are left out. Provider rows are
+/// already combined by provider by the caller.
+pub fn usage_highlights(
+    projects: &[UsageRow],
+    providers: &[UsageRow],
+    models: &[UsageRow],
+) -> Vec<UsageHighlight> {
+    let mut out = Vec::new();
+    let mut add = |key, title, rows: &[UsageRow], name: &dyn Fn(&str) -> String| {
+        if let Some((row, total)) = most_worked(rows) {
+            #[expect(clippy::cast_precision_loss, reason = "share display")]
+            let share = (row.turns as f64 / total as f64 * 100.0).round();
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "share is 0..=100"
+            )]
+            let share = share as u64;
+            out.push(UsageHighlight {
+                key,
+                title,
+                value: name(&row.key),
+                detail: format!("{share}% of {}", turns_text(total)),
+            });
+        }
+    };
+    add("project", "Most-worked project", projects, &|key| {
+        if key == "unknown" {
+            "Unknown project".to_owned()
+        } else {
+            key.to_owned()
+        }
+    });
+    add("provider", "Top agent", providers, &|key| {
+        provider_name(key).to_owned()
+    });
+    add("model", "Top model", models, &|key| match key {
+        "(default)" => "Default model".to_owned(),
+        "unknown" => "Unknown model".to_owned(),
+        other => other.to_owned(),
+    });
+    out
+}
+
+/// One calendar day (v1 `DayCell`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DayCell {
+    /// `YYYY-MM-DD`, local.
+    pub day: String,
+    /// Turns that day.
+    pub turns: u64,
+    /// Input + output tokens of turns that reported.
+    pub tokens: u64,
+    /// Turns with no usage reported.
+    pub unmeasured: u64,
+    /// After today: drawn empty, never counted.
+    pub future: bool,
+}
+
+/// Token calendar (v1 `Calendar`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenCalendar {
+    /// Columns of seven days, Monday first.
+    pub weeks: Vec<Vec<DayCell>>,
+    /// Largest day token count (fill scale).
+    pub max_tokens: u64,
+    /// Tokens over the calendar, reported turns only.
+    pub tokens: u64,
+    /// Turns in the calendar's days.
+    pub turns: u64,
+    /// Unmeasured turns in range + undated turns.
+    pub unknown_turns: u64,
+    /// Days with turns.
+    pub active_days: u64,
+}
+
+/// Local today (days since epoch) on the reader's clock.
+pub fn local_today_days(now_unix: i64, offset_at: impl Fn(i64) -> i32) -> i64 {
+    let local = rune::LocalTime::at_offset(now_unix.saturating_mul(1000), offset_at(now_unix));
+    days_from_civil(
+        i64::from(local.year),
+        i64::from(local.month),
+        i64::from(local.day),
+    )
+}
+
+/// `day_hour` rows folded into local days over `weeks`
+/// Monday-first columns starting at `first_monday`
+/// (days since epoch); days after `today` are future
+/// (v1 `tokenCalendar`).
+pub fn token_calendar(
+    rows: &[UsageRow],
+    weeks: usize,
+    first_monday: i64,
+    today: i64,
+) -> TokenCalendar {
+    let mut by_day: Vec<(String, u64, u64, u64)> = Vec::new();
+    let mut undated = 0u64;
+    for row in rows {
+        if row.key == "unknown" {
+            undated += row.turns;
+            continue;
+        }
+        let day = row.key.get(..10).unwrap_or_default().to_owned();
+        let tokens = row.input + row.output;
+        let unmeasured = row.unmeasured_turns.min(row.turns);
+        if let Some(entry) = by_day.iter_mut().find(|(d, ..)| *d == day) {
+            entry.1 += row.turns;
+            entry.2 += tokens;
+            entry.3 += unmeasured;
+        } else {
+            by_day.push((day, row.turns, tokens, unmeasured));
+        }
+    }
+    let mut columns = Vec::new();
+    let (mut max_tokens, mut tokens, mut turns, mut active_days) = (0, 0, 0, 0);
+    let mut unknown_turns = undated;
+    for w in 0..weeks {
+        let mut column = Vec::new();
+        for d in 0..7i64 {
+            #[expect(clippy::cast_possible_wrap, reason = "week count is small")]
+            let days = first_monday + (w as i64) * 7 + d;
+            let day = since_rfc3339(days * 86_400, 0)[..10].to_owned();
+            let future = days > today;
+            let entry = if future {
+                None
+            } else {
+                by_day.iter().find(|(key, ..)| *key == day)
+            };
+            let cell = DayCell {
+                day,
+                turns: entry.map_or(0, |e| e.1),
+                tokens: entry.map_or(0, |e| e.2),
+                unmeasured: entry.map_or(0, |e| e.3),
+                future,
+            };
+            if cell.turns > 0 {
+                active_days += 1;
+            }
+            max_tokens = max_tokens.max(cell.tokens);
+            tokens += cell.tokens;
+            turns += cell.turns;
+            unknown_turns += cell.unmeasured;
+            column.push(cell);
+        }
+        columns.push(column);
+    }
+    TokenCalendar {
+        weeks: columns,
+        max_tokens,
+        tokens,
+        turns,
+        unknown_turns,
+        active_days,
+    }
+}
+
+/// Fill strength 0-4, GitHub-style (v1 `dayLevel`); 0
+/// for no turns and for all-unknown days (outlined).
+#[expect(clippy::cast_precision_loss, reason = "fill scale only")]
+pub fn day_level(cell: &DayCell, max_tokens: u64) -> usize {
+    if cell.turns == 0 || cell.tokens == 0 || max_tokens == 0 {
+        return 0;
+    }
+    let ratio = (cell.tokens as f64 / max_tokens as f64).sqrt();
+    if ratio > 0.75 {
+        4
+    } else if ratio > 0.5 {
+        3
+    } else if ratio > 0.25 {
+        2
+    } else {
+        1
+    }
+}
+
+/// A day all of whose turns reported no usage (v1
+/// `dayUnknown`): active, amount unknown.
+pub fn day_unknown(cell: &DayCell) -> bool {
+    cell.turns > 0 && cell.unmeasured >= cell.turns
+}
+
+/// Hover/a11y words for one day (v1 `daySummary`).
+pub fn day_summary(cell: &DayCell, label: &str) -> String {
+    if cell.future {
+        return format!("{label}: not yet");
+    }
+    if cell.turns == 0 {
+        return format!("{label}: no turns");
+    }
+    let turns = turns_text(cell.turns);
+    if day_unknown(cell) {
+        return format!("{label}: {turns}, tokens unknown");
+    }
+    let unknown = if cell.unmeasured > 0 {
+        format!(", {} without usage", cell.unmeasured)
+    } else {
+        String::new()
+    };
+    format!(
+        "{label}: {turns}, {} tokens{unknown}",
+        format_tokens(cell.tokens)
+    )
+}
+
+/// Calendar caption (v1 `calendarCaption`): totals,
+/// with unknown turns named, never folded into tokens.
+pub fn calendar_caption(calendar: &TokenCalendar) -> String {
+    if calendar.turns == 0 && calendar.unknown_turns == 0 {
+        return "No turns in the last 26 weeks".to_owned();
+    }
+    let days = if calendar.active_days == 1 {
+        "1 active day".to_owned()
+    } else {
+        format!("{} active days", calendar.active_days)
+    };
+    let unknown = if calendar.unknown_turns > 0 {
+        format!(
+            " · {} with unknown usage",
+            turns_text(calendar.unknown_turns)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{} tokens · {days}{unknown}",
+        format_tokens(calendar.tokens)
+    )
+}
+
 // ---------------------------------------------------------------- limits
 //
 // v1 usage Limits tab at 62b5248: `usage.limits {cached,
@@ -4628,6 +4907,18 @@ pub enum Call {
         /// call): `day_hour` for 24h, else `day`.
         timeline: bool,
     },
+    /// `usage.summary` for the Profile tiles/calendar
+    /// (v1 UsageProfile): `project`/`model` breakdowns
+    /// for the period, or `day_hour` over 26 weeks
+    /// (`offset_minutes` set only for the calendar).
+    UsageProfile {
+        /// Wire `group_by`.
+        group_by: &'static str,
+        /// `since` bound, omitted for all time.
+        since: Option<String>,
+        /// Minutes east of UTC (calendar only).
+        offset_minutes: Option<i64>,
+    },
     /// `usage.summary {group_by: day_hour, since,
     /// utc_offset_minutes}` for Active hours (v1).
     UsageHours {
@@ -5032,6 +5323,25 @@ impl Call {
                 });
                 if let (Some(since), Some(obj)) = (since, params.as_object_mut()) {
                     obj.insert("since".into(), json!(since));
+                }
+                ("usage.summary", params)
+            }
+            Self::UsageProfile {
+                group_by,
+                since,
+                offset_minutes,
+            } => {
+                let mut params = json!({
+                    "group_by": group_by,
+                    "pooled": true,
+                    "split_by_provider": true,
+                    "api_equivalent": true,
+                });
+                if let (Some(since), Some(obj)) = (since, params.as_object_mut()) {
+                    obj.insert("since".into(), json!(since));
+                }
+                if let (Some(offset), Some(obj)) = (offset_minutes, params.as_object_mut()) {
+                    obj.insert("utc_offset_minutes".into(), json!(offset));
                 }
                 ("usage.summary", params)
             }
@@ -5466,6 +5776,16 @@ pub struct Features {
     pub usage_hours_requested: Option<String>,
     /// Hovered hour cell key (v1 HourRow active).
     pub usage_hours_hover: Option<String>,
+    /// Profile project breakdown; `None` = not loaded.
+    pub usage_profile_projects: Option<Vec<UsageRow>>,
+    /// Profile model breakdown (also feeds Top agent).
+    pub usage_profile_models: Option<Vec<UsageRow>>,
+    /// Profile calendar `day_hour` rows (26 weeks).
+    pub usage_profile_days: Option<Vec<UsageRow>>,
+    /// A profile read failed (v1 `failed`).
+    pub usage_profile_failed: bool,
+    /// Hovered calendar day (v1 `hovered`).
+    pub usage_profile_hover: Option<String>,
     /// Limits tab selected (v1 TABS; default Usage).
     pub limits_tab: bool,
     /// Limits page data; `None` = not loaded yet.
@@ -5638,6 +5958,11 @@ impl Default for Features {
             usage_hours_oldest: 3,
             usage_hours_requested: None,
             usage_hours_hover: None,
+            usage_profile_projects: None,
+            usage_profile_models: None,
+            usage_profile_days: None,
+            usage_profile_failed: false,
+            usage_profile_hover: None,
             limits_tab: false,
             limits: None,
             limits_loading: false,
@@ -7753,6 +8078,24 @@ impl Features {
                 self.usage_error = Some(format!("Couldn't load usage. {reason}"));
                 None
             }
+            (Call::UsageProfile { group_by, .. }, Ok(value)) => {
+                match parse_usage(&value) {
+                    Some(summary) => {
+                        match *group_by {
+                            "project" => self.usage_profile_projects = Some(summary.rows),
+                            "model" => self.usage_profile_models = Some(summary.rows),
+                            _ => self.usage_profile_days = Some(summary.rows),
+                        }
+                        self.usage_profile_failed = false;
+                    }
+                    None => self.usage_profile_failed = true,
+                }
+                None
+            }
+            (Call::UsageProfile { .. }, Err(_)) => {
+                self.usage_profile_failed = true;
+                None
+            }
             (Call::UsageHours { since, .. }, Ok(value)) => {
                 if let Some(summary) = parse_usage(&value) {
                     self.usage_hours = Some((since.clone(), summary.rows));
@@ -9685,6 +10028,130 @@ mod tests {
             f.move_usage_hours(1);
         }
         assert_eq!(f.usage_hours_back, 0);
+    }
+
+    #[test]
+    fn usage_profile_highlights_and_calendar() {
+        // Mirrors v1 usage/profile.test.ts at a29d4c6.
+        let row = |key: &str, turns: u64, tokens: u64, unmeasured: u64| UsageRow {
+            key: key.into(),
+            turns,
+            input: tokens,
+            output: 0,
+            cached: 0,
+            cost_usd: 0.0,
+            cache_saved_usd: None,
+            estimated: false,
+            unpriced: false,
+            provider: None,
+            unmeasured_turns: unmeasured,
+            partial_turns: 0,
+        };
+        // Most worked is by turns, never token telemetry.
+        let rows = [row("api", 3, 10, 0), row("web", 5, 0, 5)];
+        assert_eq!(most_worked(&rows).map(|(r, _)| r.key.as_str()), Some("web"));
+        assert!(most_worked(&[]).is_none());
+        let tiles = usage_highlights(
+            &[row("unknown", 6, 0, 0), row("api", 4, 0, 0)],
+            &[row("codex", 1, 0, 0), row("claude-code", 9, 0, 0)],
+            &[],
+        );
+        let got: Vec<(&str, &str, &str)> = tiles
+            .iter()
+            .map(|t| (t.title, t.value.as_str(), t.detail.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Most-worked project", "Unknown project", "60% of 10 turns"),
+                ("Top agent", "Claude Code", "90% of 10 turns"),
+            ]
+        );
+        // Sunday 2026-12-27, Tokyo: two Monday-first
+        // weeks fold local hours into days.
+        let now = parse_iso_unix("2026-12-27T03:00:00Z").expect("iso");
+        let tokyo = |_: i64| 9 * 3600;
+        let calendar = token_calendar(
+            &[
+                row("2026-12-21T09", 2, 100, 0),
+                row("2026-12-21T22", 1, 50, 0),
+                row("2026-12-27T08", 1, 0, 1),
+                row("unknown", 4, 0, 0),
+            ],
+            2,
+            local_week_start(now, 1, tokyo),
+            local_today_days(now, tokyo),
+        );
+        assert_eq!(calendar.weeks.len(), 2);
+        assert_eq!(calendar.weeks[0][0].day, "2026-12-14");
+        let monday = &calendar.weeks[1][0];
+        assert_eq!(
+            (monday.day.as_str(), monday.turns, monday.tokens),
+            ("2026-12-21", 3, 150)
+        );
+        assert!(day_unknown(&calendar.weeks[1][6]));
+        assert_eq!(
+            (
+                calendar.tokens,
+                calendar.turns,
+                calendar.unknown_turns,
+                calendar.active_days,
+                calendar.max_tokens
+            ),
+            (150, 4, 5, 2, 150)
+        );
+        assert_eq!(
+            calendar_caption(&calendar),
+            "150 tokens · 2 active days · 5 turns with unknown usage"
+        );
+        // A week running past today marks the rest future.
+        let wed = parse_iso_unix("2026-12-23T00:00:00Z").expect("iso");
+        let calendar = token_calendar(
+            &[],
+            1,
+            local_week_start(wed, 0, tokyo),
+            local_today_days(wed, tokyo),
+        );
+        let future: Vec<bool> = calendar.weeks[0].iter().map(|c| c.future).collect();
+        assert_eq!(future, [false, false, false, true, true, true, true]);
+        assert_eq!(calendar_caption(&calendar), "No turns in the last 26 weeks");
+        // Levels grow with tokens; unknown days unfilled.
+        let cell = |turns: u64, tokens: u64, unmeasured: u64| DayCell {
+            day: "d".into(),
+            turns,
+            tokens,
+            unmeasured,
+            future: false,
+        };
+        assert_eq!(day_level(&cell(0, 0, 0), 100), 0);
+        assert_eq!(day_level(&cell(2, 0, 2), 100), 0);
+        assert_eq!(day_level(&cell(1, 1, 0), 100), 1);
+        assert_eq!(day_level(&cell(1, 100, 0), 100), 4);
+        assert_eq!(
+            day_summary(&cell(2, 0, 2), "Dec 27"),
+            "Dec 27: 2 turns, tokens unknown"
+        );
+        assert_eq!(
+            day_summary(&cell(3, 90, 1), "Dec 27"),
+            "Dec 27: 3 turns, 90 tokens, 1 without usage"
+        );
+        // RPC shapes (v1 UsageProfile calls).
+        let (method, params) = Call::UsageProfile {
+            group_by: "project",
+            since: Some("2026-12-20T00:00:00Z".into()),
+            offset_minutes: None,
+        }
+        .rpc();
+        assert_eq!(method, "usage.summary");
+        assert_eq!(params["group_by"], json!("project"));
+        assert!(params.get("utc_offset_minutes").is_none());
+        let (_, params) = Call::UsageProfile {
+            group_by: "day_hour",
+            since: Some("2026-06-28T15:00:00Z".into()),
+            offset_minutes: Some(540),
+        }
+        .rpc();
+        assert_eq!(params["utc_offset_minutes"], json!(540));
     }
 
     #[test]
