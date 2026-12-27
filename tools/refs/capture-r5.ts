@@ -1,5 +1,5 @@
 /**
- * Capture the v1 (`7d6028d`) R5 reference scenes, light +
+ * Capture the v1 (`a29d4c6`) R5 reference scenes, light +
  * dark: projects (add-project menu), palette, find in
  * thread, terminal dock pane, tasks page, machines
  * (settings tab), onboarding hero.
@@ -116,7 +116,7 @@ async function cleanFrame(app: App, theme: string) {
 }
 
 /** Select the seeded thread, retrying the row click until
- * `probe` holds. At v1 7d6028d the sidebar Pals section
+ * `probe` holds. At v1 a29d4c6 the sidebar Pals section
  * loads async and shifts every project row down ~54px; a
  * click dispatched at pre-shift bounds lands on the row
  * above (r5 dark capture 51849331395 selected Approval
@@ -155,7 +155,7 @@ async function shot(
   // corner instead: its dot grid lights around the pointer.
   await app.mouse.move(park)
   await sleep(1500)
-  const dir = path.join(out, 'r5', 'reference-7d6028d')
+  const dir = path.join(out, 'r5', 'reference-a29d4c6')
   mkdirSync(dir, { recursive: true })
   const file = path.join(dir, `${scene}-${theme}-1280x820.png`)
   await app.screenshot({ path: file })
