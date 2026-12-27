@@ -86,6 +86,7 @@ mod projects;
 mod pull_follow;
 mod quote;
 mod recall;
+mod report_dialog;
 mod rest;
 mod search_rpc;
 mod secret;
@@ -11832,6 +11833,245 @@ fn export_overlay(s: &State, t: Tokens) -> Option<El> {
     )
 }
 
+/// Crash offer + report sheet (v1 dialogs/CrashOffer
+/// 440 wide, dialogs/ReportProblem 560 wide): the offer
+/// only asks; the sheet is the exact redacted issue
+/// text, editable, with the diagnostics offer and
+/// Copy report / Cancel / Open on GitHub. Nothing
+/// leaves the computer until Copy or Open.
+fn report_overlay(s: &State, t: Tokens) -> Option<El> {
+    let dialog = s.features.report.as_ref()?;
+    let body = match dialog {
+        report_dialog::Dialog::Crash { .. } => col()
+            .key("crash-offer")
+            .w(440.0)
+            .gap(12.0)
+            .padding(20.0)
+            .radius(14.0)
+            .fill(t.content)
+            .border(1.0, t.wash(0.10))
+            .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+            .child(label("Koko closed unexpectedly", 17.0, 600.0, t.text))
+            .child(
+                label(
+                    "Last time, Koko hit a problem and had to close. A report with the crash details and the end of the app log attached would help fix it. You can read exactly what would be sent, with anything personal already removed, before deciding.",
+                    13.0,
+                    400.0,
+                    t.dim(0.62),
+                )
+                .font(font(13.0, 400.0).lh(19.0))
+                .wrap(),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .justify_end()
+                    .gap(8.0)
+                    .child(dialog_button(
+                        "crash-dismiss",
+                        "Not now",
+                        DialogButton::Secondary,
+                        settings::On::Yes,
+                        t,
+                        |s: &mut State| s.features.close_report(),
+                    ))
+                    .child(dialog_button(
+                        "crash-report",
+                        "Report a bug",
+                        DialogButton::Primary,
+                        settings::On::Yes,
+                        t,
+                        |s: &mut State| s.features.report_from_crash(),
+                    )),
+            ),
+        report_dialog::Dialog::Sheet(sheet) => {
+            let report_dialog::Sheet {
+                title,
+                body: draft_body,
+                diagnostics,
+                diagnostics_added,
+                ..
+            } = &**sheet;
+            let can_submit = dialog.can_submit();
+            let mut sheet = col()
+                .key("report-problem")
+                .role("status")
+                .label(dialog.spoken())
+                .w(560.0)
+                .gap(16.0)
+                .padding(20.0)
+                .radius(14.0)
+                .fill(t.content)
+                .border(1.0, t.wash(0.10))
+                .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+                .child(label("Report a problem", 17.0, 600.0, t.text))
+                .child(
+                    col()
+                        .gap(6.0)
+                        .child(label("Title", 13.0, 500.0, t.text))
+                        .child(
+                            text_input(title, font(14.0, 400.0).lh(19.6))
+                                .single_line()
+                                .key("report-title")
+                                .label("Title")
+                                .color(t.text)
+                                .on_edit(report_title_edit)
+                                .padding(10.0)
+                                .radius(10.0)
+                                .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+                                .border(1.0, t.wash(0.10)),
+                        ),
+                )
+                .child(
+                    col()
+                        .gap(6.0)
+                        .child(label("Details", 13.0, 500.0, t.text))
+                        .child(
+                            auto_grow(
+                                text_input(draft_body, font(12.0, 400.0).lh(17.0))
+                                    .key("report-body")
+                                    .label("Details")
+                                    .color(t.text)
+                                    .on_edit(report_body_edit),
+                                8,
+                                20,
+                            )
+                            .padding(10.0)
+                            .radius(10.0)
+                            .fill(t.wash(if t.dark { 0.05 } else { 0.03 }))
+                            .border(1.0, t.wash(0.10)),
+                        ),
+                );
+            if !diagnostics.is_empty() {
+                let added = *diagnostics_added;
+                sheet = sheet.child(
+                    col()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .child(
+                                    label(
+                                        &format!(
+                                            "Unrecognized provider events ({})",
+                                            diagnostics.len()
+                                        ),
+                                        13.0,
+                                        600.0,
+                                        t.text,
+                                    )
+                                    .grow(1.0),
+                                )
+                                .child(dialog_button(
+                                    "report-add-diagnostics",
+                                    if added { "Added" } else { "Add to report" },
+                                    DialogButton::Secondary,
+                                    (!added).into(),
+                                    t,
+                                    |s: &mut State| {
+                                        if let Some(dialog) = &mut s.features.report {
+                                            dialog.add_diagnostics();
+                                        }
+                                    },
+                                )),
+                        )
+                        .child(
+                            label(
+                                "Event types your harnesses sent that Koko does not map yet, with redacted samples. They are not included unless you add them, and you can edit or remove the added text above before sending.",
+                                12.0,
+                                400.0,
+                                t.dim(0.62),
+                            )
+                            .font(font(12.0, 400.0).lh(16.0))
+                            .wrap(),
+                        ),
+                );
+            }
+            sheet.child(
+                row()
+                    .items_center()
+                    .justify_end()
+                    .gap(8.0)
+                    .child(dialog_button(
+                        "report-copy",
+                        "Copy report",
+                        DialogButton::Secondary,
+                        can_submit.into(),
+                        t,
+                        |s: &mut State| {
+                            let Some(draft) =
+                                s.features.report.as_ref().and_then(|d| d.composed())
+                            else {
+                                return;
+                            };
+                            s.rest.notice = Some(
+                                match copy_file::write_clipboard_text(
+                                    &report_dialog::clipboard_text(&draft),
+                                ) {
+                                    Ok(()) => "Report copied".to_owned(),
+                                    Err(reason) => {
+                                        format!("Couldn\u{2019}t copy the report. {reason}")
+                                    }
+                                },
+                            );
+                        },
+                    ))
+                    .child(dialog_button(
+                        "report-cancel",
+                        "Cancel",
+                        DialogButton::Secondary,
+                        settings::On::Yes,
+                        t,
+                        |s: &mut State| s.features.close_report(),
+                    ))
+                    .child(dialog_button(
+                        "report-open",
+                        "Open on GitHub",
+                        DialogButton::Primary,
+                        can_submit.into(),
+                        t,
+                        |s: &mut State| {
+                            if let Some(draft) =
+                                s.features.report.as_ref().and_then(|d| d.composed())
+                            {
+                                s.features.report_open_url_pending =
+                                    Some(report_dialog::report_issue_url(&draft));
+                            }
+                        },
+                    )),
+            )
+        }
+    };
+    Some(
+        col()
+            .key("report-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(body)
+            .absolute(0.0, 0.0),
+    )
+}
+
+/// Report field editors: the fields only paint on the
+/// sheet; an edit landing after close writes the
+/// scratch field rather than panic.
+fn report_title_edit(s: &mut State) -> &mut TextEdit {
+    match &mut s.features.report {
+        Some(report_dialog::Dialog::Sheet(sheet)) => &mut sheet.title,
+        _ => &mut s.features.report_scratch,
+    }
+}
+
+fn report_body_edit(s: &mut State) -> &mut TextEdit {
+    match &mut s.features.report {
+        Some(report_dialog::Dialog::Sheet(sheet)) => &mut sheet.body,
+        _ => &mut s.features.report_scratch,
+    }
+}
+
 /// Worktree merge dialog (v1 dialogs/MergeBranch,
 /// 512 wide): target picker, capped commit list,
 /// verdict line, confirm gated on the previewed
@@ -16067,6 +16307,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .fill(t.frame)
         .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
             // New Pal dialog: Escape closes it (v1 Dialog).
+            if ev.key == Key::Escape && s.features.report.is_some() {
+                s.features.close_report();
+                return true;
+            }
             if ev.key == Key::Escape && s.whats_new.open.is_some() {
                 s.whats_new.dismiss();
                 return true;
@@ -16239,6 +16483,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(overlay) = export_overlay(s, t) {
         root = root.child(overlay);
     }
+    if let Some(overlay) = report_overlay(s, t) {
+        root = root.child(overlay);
+    }
     if let Some(overlay) = usage_dialog_overlay(s, t) {
         root = root.child(overlay);
     }
@@ -16388,6 +16635,15 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // recordFirstInstall + WhatsNewSurface).
     whats_new::record_first_install(&mut s.whats_new);
     s.whats_new.arm();
+    // Crash offer: consume the previous run's crash
+    // file exactly once and offer the redacted report
+    // (v1 offerCrashReport; live runs only, setup is
+    // never headless).
+    if let Some(draft) =
+        report_dialog::offer_draft(&bundle::app_root(), whats_new::APP_VERSION, None)
+    {
+        s.features.open_crash(draft);
+    }
     s.client = Some(daemon::start(waker));
 }
 
@@ -16936,6 +17192,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if result.is_err() {
                 s.rest.notice =
                     Some("Could not open the sign-in page. Use Open browser again.".to_owned());
+            }
+        });
+    }
+    // Report sheet Open on GitHub (v1 openExternal):
+    // the sheet closes only once the browser took it.
+    if let Some(url) = s.features.report_open_url_pending.take() {
+        let _ = tx.open_url_then(&url, |s: &mut State, result, _| {
+            if result.is_ok() {
+                s.features.close_report();
+            } else {
+                s.rest.notice = Some("Could not open GitHub. Copy the report instead.".to_owned());
             }
         });
     }
@@ -18623,6 +18890,10 @@ fn main() {
     // registers first so taskbar grouping + toasts carry
     // it from the first window.
     if !args.iter().any(|a| a == "--snap") {
+        // Crash recorder first (v1 installCrashRecorder
+        // early in main): a panic writes the crash file
+        // the next start offers to report.
+        report_dialog::install_crash_recorder(bundle::app_root(), whats_new::APP_VERSION);
         rune::url_schemes(["koko"]);
         notify::register();
         if !rune::single_instance(notify::app_id()) {
