@@ -14771,6 +14771,9 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // live only; seeded scenes keep no active space. It
     // scopes already while spaces.list is in flight (v1).
     s.rest.load_active_space();
+    // "Name your machines" dismissal (machine-names-hint.json)
+    // loads live only; seeded scenes never paint the hint.
+    s.rest.load_names_hint();
     // Agent toasts: nothing predating this window announces.
     s.toasts.started_unix = daemon::now_unix();
     s.settings.load_question_drafts();

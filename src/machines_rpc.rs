@@ -377,6 +377,85 @@ pub enum MachineOutcome {
     ClipboardText(String),
 }
 
+/// A host name as people say it (v1 `shortMachineName`,
+/// forkMachine.ts at 7d6028d): "Treshnandas-Macbook.local"
+/// -> "Treshnandas-Macbook", tailnet suffix dropped too.
+pub fn short_machine_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_lowercase();
+    // `\.[a-z0-9-]+\.ts\.net$` (case-insensitive).
+    if let Some(stripped) = lower.strip_suffix(".ts.net")
+        && let Some(dot) = stripped.rfind('.')
+    {
+        let label = &stripped[dot + 1..];
+        if !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            // Slice by the ASCII tail length, not the
+            // lowercased index (case folding can move
+            // byte offsets in the head).
+            let tail = label.len() + ".ts.net".len() + 1;
+            return trimmed[..trimmed.len() - tail].to_owned();
+        }
+    }
+    for suffix in [".local", ".lan", ".home", ".localdomain"] {
+        if lower.ends_with(suffix) {
+            return trimmed[..trimmed.len() - suffix.len()].to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// A name a provider or installer made up (v1
+/// `looksGeneratedName`): `srv1544252`, `VM-3-60-ubuntu`,
+/// `ip-10-0-0-1`, `3f9a1c07`, rather than one a person
+/// chose. Drives the "Name your machines" hint.
+pub fn looks_generated_name(name: &str) -> bool {
+    let short = short_machine_name(name);
+    let short = short.split('.').next().unwrap_or_default();
+    if short.is_empty() {
+        return false;
+    }
+    if short.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if short.len() >= 6
+        && short.chars().all(|c| c.is_ascii_hexdigit())
+        && short.chars().any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    let lower = short.to_lowercase();
+    const PREFIXES: [&str; 14] = [
+        "vm", "ip", "srv", "vps", "ec2", "instance", "host", "server", "node", "ubuntu", "debian",
+        "centos", "lin", "win",
+    ];
+    // `^(?:vm|ip|...) [-_]? \d`
+    let prefixed = PREFIXES.iter().any(|prefix| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            let rest = rest.strip_prefix(['-', '_']).unwrap_or(rest);
+            rest.starts_with(|c: char| c.is_ascii_digit())
+        })
+    });
+    if prefixed {
+        return true;
+    }
+    // `^(?:ubuntu|debian|centos)-s-`
+    if ["ubuntu-s-", "debian-s-", "centos-s-"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    // `\d{5,}` anywhere.
+    let mut run = 0usize;
+    for c in short.chars() {
+        run = if c.is_ascii_digit() { run + 1 } else { 0 };
+        if run >= 5 {
+            return true;
+        }
+    }
+    false
+}
+
 fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
@@ -455,6 +534,10 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
                 status_word(str_field(member, "status"))
             };
             let name = str_field(member, "name").trim();
+            // v1 card name: `shortMachineName(row.name) ||
+            // row.name` (machinesModel buildCards).
+            let short = short_machine_name(name);
+            let name = if short.is_empty() { name } else { &short };
             let spec = spec_line(member, "Running Koko");
             Some(MachineRow {
                 name: if name.is_empty() && local {
@@ -1061,6 +1144,54 @@ mod tests {
         // No member list is unreadable, never an empty network.
         assert!(parse_status(&json!({})).is_err());
         assert!(parse_status(&json!({"machines": []})).is_err());
+    }
+
+    #[test]
+    fn generated_names_match_v1_fork_machine() {
+        // v1 shortMachineName: suffixes people don't say.
+        assert_eq!(
+            short_machine_name("Treshnandas-Macbook.local"),
+            "Treshnandas-Macbook"
+        );
+        assert_eq!(short_machine_name(" studio.tail1234.ts.net "), "studio");
+        assert_eq!(short_machine_name("box.LAN"), "box");
+        assert_eq!(short_machine_name("Studio PC"), "Studio PC");
+        assert_eq!(short_machine_name(""), "");
+        // v1 looksGeneratedName examples + each rule.
+        for name in [
+            "srv1544252",
+            "VM-3-60-ubuntu",
+            "ip-10-0-0-1",
+            "3f9a1c07",
+            "12345",
+            "ubuntu-s-2vcpu-4gb",
+            "desktop-12345",
+            "srv1544252.local",
+            "WIN-9X8Y7",
+        ] {
+            assert!(looks_generated_name(name), "{name}");
+        }
+        for name in [
+            "Studio PC",
+            "Desk",
+            "This computer",
+            "macbook-pro",
+            "",
+            "winnie",
+        ] {
+            assert!(!looks_generated_name(name), "{name}");
+        }
+        // Card name folds short at parse (v1 buildCards).
+        let status = parse_status(&json!({
+            "enabled": true,
+            "members": [
+                {"machine_id": "m1", "name": "srv1544252.local", "is_self": true},
+                {"machine_id": "m2", "name": "studio.tail1234.ts.net"},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(status.machines[0].name, "srv1544252");
+        assert_eq!(status.machines[1].name, "studio");
     }
 
     #[test]
