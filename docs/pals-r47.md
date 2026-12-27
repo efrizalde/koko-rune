@@ -66,5 +66,15 @@ a wrong surface, not just a missing one.
 
 ## Gates
 
-Filled in at lane end (fmt/clippy/test/CI/ohmyrust
-+ seeded snap eye-check).
+fmt clean local; ohmyrust audit 0 errors / 98
+warnings (normalized 96; touched files carry only
+their pre-existing large-file/clone-density
+warnings). Local test/clippy memory-starved under
+the swarm, CI is the gate stated plainly: linux
+success at `1f433dd` (run 52043072356,
+fmt/clippy `-D warnings`/test/snaps), after two
+recorded fixes (unknown group modes take v1's
+default label arm; frame-test init/press order).
+The two detail snap lines join CI after that run;
+seeded snap eye-check is in the lane report.
+Windows job still in progress at report.
