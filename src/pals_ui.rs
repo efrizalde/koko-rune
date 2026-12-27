@@ -4408,14 +4408,18 @@ pub(crate) fn pal_hue(seed: &str, hue: Option<i32>) -> i32 {
 }
 
 /// `oklch(0.62 0.12 hue)` as sRGB (v1 initial disc).
+pub(crate) fn oklch_disc(hue_deg: i32) -> Color {
+    oklch(0.62, 0.12, f64::from(hue_deg))
+}
+
+/// `oklch(l c hue)` as sRGB (v1 machine badge tints).
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "channels are clamped to 0..=1 before scaling"
 )]
-pub(crate) fn oklch_disc(hue_deg: i32) -> Color {
-    let (l, c) = (0.62_f64, 0.12_f64);
-    let h = f64::from(hue_deg).to_radians();
+pub(crate) fn oklch(l: f64, c: f64, hue_deg: f64) -> Color {
+    let h = hue_deg.to_radians();
     let (a, b) = (c * h.cos(), c * h.sin());
     let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
     let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
@@ -8879,6 +8883,11 @@ mod tests {
             delegation,
             subagent,
             machine_id: None,
+            own_project_id: None,
+            own_project_name: None,
+            machine_offline: false,
+            last_seen_at: None,
+            origin: None,
             worktree_branch: None,
             updated_at: String::new(),
             provider_kind: "claude-code".to_owned(),
