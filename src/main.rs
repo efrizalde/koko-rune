@@ -84,6 +84,14 @@ mod pals_square_png;
 pub mod pals_rpc;
 mod pals_transfer;
 mod pals_ui;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "pin spoken rekey/register/release land tested ahead of transcript PinAction, environment pinned list, and move-observer wiring; unpin press wired, docs/tt-r54.md"
+    )
+)]
+mod pin_spoken;
 mod projects;
 // Protocol delta recognition (a29d4c6); pub keeps the
 // not-yet-surfaced shapes out of the dead-code gate
