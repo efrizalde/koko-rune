@@ -20850,8 +20850,10 @@ mod tests {
             complete: true,
         })));
         assert_eq!(s.projects.len(), 2);
-        assert!(s.projects[0].collapsed, "fold survives refresh");
-        assert_eq!(s.projects[1].name, "delta", "optimistic card survives");
+        // Unmentioned projects paint alphabetically
+        // (v1 orderProjects): delta before Live.
+        assert_eq!(s.projects[0].name, "delta", "optimistic card survives");
+        assert!(s.projects[1].collapsed, "fold survives refresh");
         s.apply(daemon::Event::DaemonSeq { seq: 42 });
         assert_eq!(s.last_seq, 42);
         assert_eq!(s.events_seen, 1);
@@ -21653,13 +21655,16 @@ mod tests {
             .expect("panel answer lands");
         rt.frame(50.0);
         assert_eq!(rt.state.projects.len(), 4);
-        assert_eq!(rt.state.projects[3].name, "delta-api");
+        assert_eq!(
+            rt.state.projects[2].name, "delta-api",
+            "unmentioned alphabetical, before Gamma"
+        );
         assert_eq!(rt.state.projects_ui.pending_adds.len(), 1);
         assert_eq!(
             rt.state.projects_ui.pending_adds[0].path,
             "/home/grope/delta-api"
         );
-        assert!(rt.find("project-block-3").is_some(), "new card paints");
+        assert!(rt.find("project-block-2").is_some(), "new card paints");
         // Command palette: query narrows, thread result selects.
         click(&mut rt, "search");
         assert!(rt.find("palette").is_some());

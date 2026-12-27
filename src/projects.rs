@@ -1902,7 +1902,10 @@ mod tests {
         submit_new_project(&mut s);
         assert!(s.projects_ui.new_project.is_none());
         assert_eq!(s.projects.len(), 4);
-        assert_eq!(s.projects[3].name, "docs", "Main names the project");
+        assert_eq!(
+            s.projects[2].name, "docs",
+            "Main names the project, unmentioned alphabetical"
+        );
         let req = s.projects_ui.pending_adds[0].clone();
         assert_eq!(req.extra_folders, ["/home/grope/api"]);
         settle_add(&mut s, &req, Ok(Outcome::Added("p-docs".to_owned())));
