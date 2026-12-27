@@ -12704,10 +12704,10 @@ fn account_terminal_el(s: &State, t: Tokens) -> El {
         return screen
             .child(label("Starting terminal\u{2026}", 12.0, 400.0, t.dim(0.55)).font(mono));
     };
-    let rows = session.paint_rows();
-    let start = rows.len().saturating_sub(12);
+    let start = session.paint_row_count().saturating_sub(12);
+    let rows = session.paint_window(start..usize::MAX);
     let cursor = session.cursor_paint(s.features.login_term_focused);
-    for (offset, paint_row) in rows[start..].iter().enumerate() {
+    for (offset, paint_row) in rows.iter().enumerate() {
         let i = start + offset;
         let mut text = String::new();
         let mut spans: Vec<Span> = Vec::new();
