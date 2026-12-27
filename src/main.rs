@@ -1242,6 +1242,10 @@ pub(crate) fn stash_current(s: &mut State) -> bool {
     }
     s.next_stash_key += 1;
     s.stash_deleted = None;
+    // Stashing ends any queued edit (v1
+    // `stashCurrent`): the words now live in the
+    // stash, not in an in-place edit.
+    s.features.queued_editing = None;
     s.draft = TextEdit::default();
     s.attachments.clear();
     s.quotes.retain(|quote| quote.thread_id != thread_id);
@@ -1250,6 +1254,59 @@ pub(crate) fn stash_current(s: &mut State) -> bool {
     }
     persist_stashes(s, "Prompt stashed");
     true
+}
+
+/// Load a queued follow-up for editing (v1
+/// `editQueuedItem`): a draft in the way is stashed
+/// first so nothing is overwritten, attachment parts
+/// seed borrowed chips, and submitting saves back in
+/// place. Edit again on the row already being edited
+/// (incl. a remembered edit restored after a restart)
+/// never reloads the queued copy over the saved text.
+pub(crate) fn edit_queued(s: &mut State, id: &str, message: &str) {
+    if s.features
+        .queued_editing
+        .as_ref()
+        .is_some_and(|edit| edit.id == id)
+    {
+        s.rest.notice =
+            Some("Already editing this follow-up: Enter saves it in place, Esc cancels".to_owned());
+        return;
+    }
+    // Parse before stashing: a row that cannot
+    // round-trip refuses with the draft untouched.
+    let Some(draft) = features::queued_draft(message) else {
+        s.features.queue_error =
+            Some("This follow-up carries parts that cannot be edited here yet.".to_owned());
+        return;
+    };
+    if !composer_empty(s) && !stash_current(s) {
+        return;
+    }
+    s.draft = TextEdit::new(&draft.text);
+    s.attachments = draft
+        .attachments
+        .into_iter()
+        .map(|seed| {
+            let key = s.next_attach_key;
+            s.next_attach_key += 1;
+            Attachment {
+                key,
+                image: seed.media_type.starts_with("image/"),
+                name: seed.name,
+                state: AttachState::Ready {
+                    asset_id: seed.asset_id,
+                    media_type: seed.media_type,
+                    size: seed.size,
+                },
+                borrowed: true,
+            }
+        })
+        .collect();
+    s.features.queued_editing = Some(drafts::queued_edit_ref(id, message));
+    s.send_error = None;
+    s.rest.notice =
+        Some("Editing queued follow-up: Enter saves it in place, Esc cancels".to_owned());
 }
 
 /// Restore a stash entry; it leaves the stash (v1
@@ -1704,7 +1761,9 @@ fn send(s: &mut State) {
     // that never reaches the agent or transcript; `/goal`
     // edits/sets the thread's persistent goal. Neither is a
     // message send.
-    if let Some(question) = features::parse_aside(&s.draft.text) {
+    if s.features.queued_editing.is_none()
+        && let Some(question) = features::parse_aside(&s.draft.text)
+    {
         let thread_id = current_thread_id(s);
         if thread_id.is_empty() {
             s.send_error =
@@ -1759,25 +1818,63 @@ fn send(s: &mut State) {
         return;
     }
     if let Some(edit) = s.features.queued_editing.clone() {
-        let id = edit.id;
         // Editing a queued follow-up saves in place
-        // (v1 queue.update), keeping its queue position.
-        let text = s.draft.text.trim().to_owned();
-        if text.is_empty() {
+        // (v1 `queue.update` over `buildParts`),
+        // keeping its queue position: quote chips
+        // lead the words, ready attachments ride as
+        // parts, an attachment-only edit still saves.
+        // An upload still in flight (or failed) holds
+        // the save, as v1's `canSend` gate does —
+        // saving would silently drop the chip.
+        if composer_empty(s)
+            || s.attachments
+                .iter()
+                .any(|a| !matches!(a.state, AttachState::Ready { .. }))
+        {
             return;
         }
         let thread_id = current_thread_id(s);
+        let quoted = quote::serialize_all(&current_quotes(s));
+        let draft = s.draft.text.trim();
+        let text = match (quoted.is_empty(), draft.is_empty()) {
+            (true, _) => draft.to_owned(),
+            (false, true) => quoted,
+            (false, false) => format!("{quoted}\n\n{draft}"),
+        };
+        let mut parts: Vec<serde_json::Value> = Vec::new();
+        if !text.is_empty() {
+            parts.push(serde_json::json!({ "type": "text", "text": text }));
+        }
+        for attachment in &s.attachments {
+            if let AttachState::Ready {
+                asset_id,
+                media_type,
+                size,
+            } = &attachment.state
+            {
+                parts.push(serde_json::json!({
+                    "type": "attachment",
+                    "asset_id": asset_id,
+                    "name": attachment.name,
+                    "media_type": media_type,
+                    "size": size,
+                }));
+            }
+        }
         s.features.outbox.push(features::Call::QueueUpdate {
-            thread_id,
-            id,
-            message: format!(
-                "{{\"parts\":[{{\"type\":\"text\",\"text\":{}}}]}}",
-                serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_owned())
-            ),
+            thread_id: thread_id.clone(),
+            id: edit.id,
+            message: serde_json::json!({ "parts": parts }).to_string(),
         });
         s.features.queued_editing = None;
         s.draft = TextEdit::default();
+        s.attachments.clear();
+        s.quotes.retain(|quote| quote.thread_id != thread_id);
+        if s.quote_editing.is_some() {
+            s.quote_editing = None;
+        }
         s.send_error = None;
+        s.rest.notice = Some("Queued follow-up updated".to_owned());
         return;
     }
     if !can_send(s) {
@@ -8317,42 +8414,7 @@ fn queued_row(
                 &PENCIL_Q,
                 13.0,
                 false,
-                Box::new(move |s: &mut State| {
-                    // Already editing this row (incl. a
-                    // remembered edit restored after a
-                    // restart): Edit again must not
-                    // reload the queued copy over the
-                    // saved text (v1 `editQueuedItem`).
-                    if s.features
-                        .queued_editing
-                        .as_ref()
-                        .is_some_and(|edit| edit.id == qid)
-                    {
-                        s.rest.notice = Some(
-                            "Already editing this follow-up: Enter saves it in place, Esc cancels"
-                                .to_owned(),
-                        );
-                        return;
-                    }
-                    match features::queued_text(&message) {
-                        Some(text) => {
-                            s.draft = TextEdit::new(&text);
-                            s.features.queued_editing =
-                                Some(drafts::queued_edit_ref(&qid, &message));
-                            s.send_error = None;
-                            s.rest.notice = Some(
-                                "Editing queued follow-up: Enter saves it in place, Esc cancels"
-                                    .to_owned(),
-                            );
-                        }
-                        None => {
-                            s.features.queue_error = Some(
-                                "This follow-up carries attachments and cannot be edited as text here."
-                                    .to_owned(),
-                            );
-                        }
-                    }
-                }),
+                Box::new(move |s: &mut State| edit_queued(s, &qid, &message)),
             ),
             false,
         ));
@@ -8913,6 +8975,28 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         );
     }
     if s.features.queued_editing.is_some() {
+        // v1 banner: pencil + label, ghost Cancel,
+        // primary Save (`queued-edit-save`, disabled
+        // while `!canSend`, submits like Enter).
+        let save_enabled = can_send(s);
+        let mut save = el()
+            .key("queued-edit-save")
+            .role("button")
+            .label("Save".to_owned())
+            .h(24.0)
+            .items_center()
+            .px(10.0)
+            .radius(6.0)
+            .fill(if save_enabled { t.text } else { t.wash(0.035) })
+            .child(label(
+                "Save",
+                13.0,
+                500.0,
+                if save_enabled { t.content } else { t.dim(0.45) },
+            ));
+        if save_enabled {
+            save = save.on_press(|s: &mut State| send(s));
+        }
         composer_col = composer_col.child(
             row()
                 .key("queued-editing")
@@ -8920,11 +9004,12 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 .gap(8.0)
                 .pl(14.0)
                 .pb(6.0)
+                .child(icon(&DRAFT_PENCIL, 13.0).color(t.dim(0.62)))
                 .child(
                     label(
                         "Editing queued follow-up: Enter saves it in place",
-                        12.5,
-                        500.0,
+                        12.0,
+                        400.0,
                         t.dim(0.62),
                     )
                     .grow(1.0),
@@ -8947,7 +9032,8 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                                 Some("Edit cancelled, the text stays as a draft".to_owned());
                         })
                         .child(label("Cancel", 13.0, 500.0, t.text)),
-                ),
+                )
+                .child(save),
         );
     }
     composer_col = composer_col.child(secret_catch_tray(s, t));
@@ -20468,6 +20554,61 @@ mod tests {
         assert_eq!(s.stashes.len(), 1, "the way draft was stashed");
         assert_eq!(s.stashes.list()[0].text, "in the way");
         assert_eq!(s.rest.notice.as_deref(), Some("Stashed prompt restored"));
+    }
+
+    #[test]
+    fn queued_edit_stashes_draft_seeds_attachments_and_saves_parts() {
+        // v1 editQueuedItem + submit: the draft in the
+        // way is stashed, attachment parts seed borrowed
+        // chips, Save/Enter updates in place with the
+        // attachment part riding, composer clears whole.
+        let mut s = State {
+            open_thread: "thread-1".to_owned(),
+            draft: TextEdit::new("in the way"),
+            ..State::default()
+        };
+        let message = r#"{"parts":[{"type":"text","text":"later "},{"type":"attachment","asset_id":"a1","name":"shot.png","media_type":"image/png","size":42}]}"#;
+        edit_queued(&mut s, "q1", message);
+        assert_eq!(s.stashes.len(), 1, "draft in the way stashed");
+        assert_eq!(s.stashes.list()[0].text, "in the way");
+        assert_eq!(s.draft.text, "later ");
+        assert_eq!(s.attachments.len(), 1);
+        assert!(s.attachments[0].borrowed, "seeded chip is borrowed");
+        assert!(s.features.queued_editing.is_some());
+        // Edit again never reloads over typed words.
+        s.draft = TextEdit::new("edited words");
+        edit_queued(&mut s, "q1", message);
+        assert_eq!(s.draft.text, "edited words");
+        send(&mut s);
+        assert!(s.features.queued_editing.is_none());
+        assert_eq!(s.draft.text, "");
+        assert!(s.attachments.is_empty(), "chips clear with the save");
+        assert_eq!(s.rest.notice.as_deref(), Some("Queued follow-up updated"));
+        let update = s
+            .features
+            .outbox
+            .iter()
+            .find_map(|call| match call {
+                features::Call::QueueUpdate { id, message, .. } => Some((id, message)),
+                _ => None,
+            })
+            .expect("queue.update queued");
+        assert_eq!(update.0, "q1");
+        let parts: serde_json::Value = serde_json::from_str(update.1).expect("parts json");
+        assert_eq!(parts["parts"][0]["text"], "edited words");
+        assert_eq!(parts["parts"][1]["type"], "attachment");
+        assert_eq!(parts["parts"][1]["asset_id"], "a1");
+        // A row that cannot round-trip refuses with the
+        // current draft untouched (no stash, no lock).
+        s.draft = TextEdit::new("keep me");
+        edit_queued(
+            &mut s,
+            "q2",
+            r#"{"parts":[{"type":"image","media_type":"image/png","data":"x"}]}"#,
+        );
+        assert_eq!(s.draft.text, "keep me");
+        assert!(s.features.queued_editing.is_none());
+        assert!(s.features.queue_error.is_some());
     }
 
     #[test]

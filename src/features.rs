@@ -3769,24 +3769,82 @@ pub fn queued_preview(message_json: &str) -> (String, Option<String>, usize, boo
     ("Queued follow-up".to_owned(), None, 0, false)
 }
 
-/// Plain text of a queued message when it is text-only
-/// (the editable shape here); `None` otherwise.
-pub fn queued_text(message_json: &str) -> Option<String> {
+/// One attachment a queued edit seeds back into the
+/// composer (v1 `AttachmentSeed`, borrowed: the upload
+/// is the queued row's, removing the chip drops only
+/// the reference).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedSeed {
+    pub asset_id: String,
+    pub name: String,
+    pub media_type: String,
+    pub size: u64,
+}
+
+/// A queued message as an editable draft (v1
+/// `partsToDraft`): text concatenates, file mentions
+/// and skills return as their `@path` / `$name` words,
+/// attachments seed chips (deduped by asset). `None`
+/// when a part cannot round-trip here yet — inline
+/// image/media bytes (v1 re-uploads them) and
+/// mention/thread/pull references (v1 rebuilds them
+/// from completion references rune does not model) —
+/// so editing refuses instead of silently dropping
+/// the part on save. Unknown parts drop, as in v1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedDraft {
+    pub text: String,
+    pub attachments: Vec<QueuedSeed>,
+}
+
+pub fn queued_draft(message_json: &str) -> Option<QueuedDraft> {
     let value: Value = serde_json::from_str(message_json).ok()?;
     let parts = value.get("parts")?.as_array()?;
-    if parts
-        .iter()
-        .any(|p| p.get("type").and_then(Value::as_str) != Some("text"))
-    {
-        return None;
+    let mut draft = QueuedDraft {
+        text: String::new(),
+        attachments: Vec::new(),
+    };
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    draft.text.push_str(text);
+                }
+            }
+            Some("file_mention") => {
+                if let Some(path) = part.get("path").and_then(Value::as_str) {
+                    draft.text.push('@');
+                    draft.text.push_str(path);
+                }
+            }
+            Some("skill") => {
+                if let Some(name) = part.get("name").and_then(Value::as_str) {
+                    draft.text.push('$');
+                    draft.text.push_str(name);
+                }
+            }
+            Some("attachment") => {
+                let seed = QueuedSeed {
+                    asset_id: opt_str(part, "asset_id")?,
+                    name: opt_str(part, "name").unwrap_or_default(),
+                    media_type: opt_str(part, "media_type").unwrap_or_default(),
+                    size: part.get("size").and_then(Value::as_u64).unwrap_or(0),
+                };
+                if !draft
+                    .attachments
+                    .iter()
+                    .any(|held| held.asset_id == seed.asset_id)
+                {
+                    draft.attachments.push(seed);
+                }
+            }
+            Some("image" | "media" | "mention" | "thread_reference" | "pull_request_reference") => {
+                return None;
+            }
+            _ => {}
+        }
     }
-    Some(
-        parts
-            .iter()
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    Some(draft)
 }
 
 /// Parses `queue.list` for one thread: (rows, hold).
@@ -8487,10 +8545,34 @@ mod tests {
             )
         );
         assert_eq!(
-            queued_text(&rows[0].message).as_deref(),
+            queued_draft(&rows[0].message).map(|d| d.text).as_deref(),
             Some("first  follow-up")
         );
-        assert_eq!(queued_text(&rows[1].message), None);
+        // Inline image bytes cannot round-trip yet.
+        assert_eq!(queued_draft(&rows[1].message), None);
+        // Attachment rows seed borrowed chips (deduped
+        // by asset); mentions/skills return as words.
+        let with_file = json!({ "parts": [
+            { "type": "text", "text": "see " },
+            { "type": "file_mention", "path": "src/a.ts" },
+            { "type": "text", "text": " " },
+            { "type": "skill", "name": "review" },
+            { "type": "attachment", "asset_id": "a1", "name": "shot.png",
+              "media_type": "image/png", "size": 42 },
+            { "type": "attachment", "asset_id": "a1", "name": "shot.png",
+              "media_type": "image/png", "size": 42 },
+        ] });
+        let draft = queued_draft(&with_file.to_string()).expect("editable");
+        assert_eq!(draft.text, "see @src/a.ts $review");
+        assert_eq!(
+            draft.attachments,
+            vec![QueuedSeed {
+                asset_id: "a1".into(),
+                name: "shot.png".into(),
+                media_type: "image/png".into(),
+                size: 42,
+            }]
+        );
         assert_eq!(queued_summary(3, 0, None), "3 queued");
         assert_eq!(queued_summary(3, 1, None), "3 queued \u{b7} 1 paused");
         assert_eq!(queued_summary(3, 3, None), "3 queued \u{b7} paused");
