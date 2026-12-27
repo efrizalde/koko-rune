@@ -5014,9 +5014,13 @@ impl Terminals {
         self.send_raw(&bytes)
     }
 
-    /// Close button: close the active session (removed now,
-    /// v2 behaviour; a refusal is named and the next list
-    /// restores it). False = no session, caller closes pane.
+    /// Header ✕ (v1 dock-tab close, `closeTab` +
+    /// `closeTerminal`): the active session's shell is
+    /// closed with its tab — removed now, daemon told,
+    /// markers forgotten, the last remaining tab is the
+    /// fallback selection. Unlike the per-tab ✕
+    /// (`close_tab`) no fresh shell opens: the caller
+    /// hides the pane. False = no session to close.
     pub fn close_active(&mut self) -> bool {
         let Some(active) = self.active.clone() else {
             return false;
@@ -5025,10 +5029,10 @@ impl Terminals {
             return false;
         };
         self.sessions.remove(at);
-        self.active = self
-            .sessions
-            .get(at.min(self.sessions.len().saturating_sub(1)))
-            .map(|s| s.info.id.clone());
+        self.unseen.retain(|(seen, _)| *seen != active);
+        self.episodes.retain(|(seen, _)| *seen != active);
+        self.exit_closes.retain(|(seen, _)| *seen != active);
+        self.active = self.sessions.last().map(|s| s.info.id.clone());
         if !active.is_empty() && !self.seeded {
             self.outbox.push(Out::Close {
                 terminal_id: active,
