@@ -1245,10 +1245,11 @@ pub struct Rest {
     /// "Open files in" pick (v1 `koko.files.editor`);
     /// None resolves the detected default at paint.
     pub onboard_editor: Option<String>,
-    pub onboard_backdrop: usize,
-    pub onboard_icon_anim: bool,
-    pub onboard_density: usize,
-    pub onboard_diff: usize,
+    /// Onboarding backdrop Image… pick awaiting the
+    /// file panel (v1 StyleScene `promptForPaths`);
+    /// consumed by the shell loop, which imports the
+    /// image into the background store.
+    pub onboard_backdrop_image_pending: bool,
     /// Agent detection probed this run (v1
     /// `startDetection` once per run).
     pub onboard_detected: bool,
@@ -1549,10 +1550,7 @@ impl Default for Rest {
             onboard_import_mode: 0,
             onboard_writing: 0,
             onboard_editor: None,
-            onboard_backdrop: 0,
-            onboard_icon_anim: true,
-            onboard_density: 0,
-            onboard_diff: 0,
+            onboard_backdrop_image_pending: false,
             onboard_detected: false,
             onboard_gate_done: false,
             machines: Vec::new(),

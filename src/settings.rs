@@ -2679,6 +2679,20 @@ pub struct Settings {
     /// (v1 `advancedOpen`, session-only).
     pub material_advanced_open: [bool; 2],
     pub icon_pack: usize,
+    /// Animated icons (v1 `motion.iconAnimation` device
+    /// pref, on unless literally false; the icon-motion
+    /// paint itself is still owed, the choice persists).
+    pub icon_animation: bool,
+    /// Transcript density (v1 `transcript.density`):
+    /// 0 all, 1 hide-successful, 2 hide-all, 3 minimal.
+    /// The transcript filter consumer is still owed;
+    /// the choice persists and paints in onboarding.
+    pub transcript_density: usize,
+    /// Default diff layout is side-by-side (v1
+    /// `diff.settings.layout`); the dock store owns the
+    /// whole object, this mirrors the layout for paint
+    /// before the dock loads live.
+    pub diff_layout_split: bool,
     pub mask_sensitive: bool,
     pub typeset_math: bool,
     pub autosave: bool,
@@ -2985,6 +2999,9 @@ impl Default for Settings {
             window_material: [VariantMaterial::SEEDED; 2],
             material_advanced_open: [false; 2],
             icon_pack: 0,
+            icon_animation: true,
+            transcript_density: 0,
+            diff_layout_split: false,
             mask_sensitive: false,
             typeset_math: true,
             autosave: false,
@@ -3380,18 +3397,49 @@ impl Settings {
             // v1 shell/osBadge.ts normalizeBadgeEnabled:
             // non-boolean reads as on.
             self.badge_count = get("badge.enabled").unwrap_or(true);
-            // v1 composer/surface.ts `composer.shape`;
-            // rune's control has Attached/Flat only, so
-            // v1 `legacy` paints Flat until re-picked.
             self.keybindings = crate::keybindings::Bindings::from_json(doc.get("koko.keybindings"));
+            // v1 composer/surface.ts `composer.shape`
+            // (attached/flat/legacy; unknown reads
+            // attached, the onboarding segmented shows
+            // all three, Settings paints legacy as Flat).
             match doc
                 .get("composer.shape")
                 .and_then(serde_json::Value::as_str)
             {
-                Some("flat" | "legacy") => self.composer_style = 1,
+                Some("flat") => self.composer_style = 1,
+                Some("legacy") => self.composer_style = 2,
                 Some("attached") => self.composer_style = 0,
                 _ => {}
             }
+            // v1 icons/iconSets.ts `koko.iconSet` (the
+            // three packs this build paints; unknown or
+            // downloadable ids read as the default set).
+            match doc.get("koko.iconSet").and_then(serde_json::Value::as_str) {
+                Some("kubai") => self.icon_pack = 1,
+                Some("more") => self.icon_pack = 2,
+                Some("anime") => self.icon_pack = 0,
+                _ => {}
+            }
+            // v1 motion/iconMotion.ts: on unless the
+            // saved choice is literally false.
+            self.icon_animation = get("motion.iconAnimation") != Some(false);
+            // v1 transcript/density.ts normalizeDensity.
+            self.transcript_density = match doc
+                .get("transcript.density")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("hide-successful") => 1,
+                Some("hide-all") => 2,
+                Some("minimal") => 3,
+                _ => 0,
+            };
+            // v1 dock/diffSettings.ts layout half; the
+            // dock store normalizes the whole object.
+            self.diff_layout_split = doc
+                .get("diff.settings")
+                .and_then(|v| v.get("layout"))
+                .and_then(serde_json::Value::as_str)
+                == Some("split");
         }
         self.device_prefs_path = Some(path);
     }
@@ -5929,6 +5977,12 @@ fn device_pref(key: &str, value: &str) -> Option<(&'static str, serde_json::Valu
         "badge_count" => ("badge.enabled", boolean),
         "composer_style" => (
             "composer.shape",
+            serde_json::Value::String(value.to_owned()),
+        ),
+        "icon_set" => ("koko.iconSet", serde_json::Value::String(value.to_owned())),
+        "icon_animation" => ("motion.iconAnimation", boolean),
+        "transcript_density" => (
+            "transcript.density",
             serde_json::Value::String(value.to_owned()),
         ),
         _ => return None,
@@ -8706,7 +8760,7 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
                     segmented(
                         "settings-composer-style",
                         &["Attached", "Flat"],
-                        st.composer_style,
+                        st.composer_style.min(1),
                         t,
                         |s, i| {
                             s.settings.composer_style = i;
@@ -19530,6 +19584,10 @@ mod tests {
                 "editor.autosave": "yes",
                 "badge.enabled": "sometimes",
                 "composer.shape": "legacy",
+                "koko.iconSet": "kubai",
+                "motion.iconAnimation": false,
+                "transcript.density": "hide-all",
+                "diff.settings": {"layout": "split", "wordDiff": true},
                 "sibling": 1,
             })
             .to_string(),
@@ -19541,7 +19599,27 @@ mod tests {
         assert!(st.mask_sensitive);
         assert!(!st.autosave, "only literal true is on");
         assert!(st.badge_count, "non-boolean badge reads on");
-        assert_eq!(st.composer_style, 1, "legacy paints Flat");
+        assert_eq!(st.composer_style, 2, "legacy kept; Settings paints Flat");
+        assert_eq!(st.icon_pack, 1, "koko.iconSet kubai");
+        assert!(!st.icon_animation, "motion.iconAnimation false");
+        assert_eq!(st.transcript_density, 2, "hide-all kept exact");
+        assert!(st.diff_layout_split, "diff.settings layout split");
+        // Onboarding picks write the same v1 pref keys.
+        st.patch("icon_set", "anime");
+        st.patch("icon_animation", "true");
+        st.patch("transcript_density", "minimal");
+        st.patch("composer_style", "flat");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["koko.iconSet"], serde_json::json!("anime"));
+        assert_eq!(saved["motion.iconAnimation"], serde_json::json!(true));
+        assert_eq!(saved["transcript.density"], serde_json::json!("minimal"));
+        assert_eq!(saved["composer.shape"], serde_json::json!("flat"));
+        assert_eq!(
+            saved["diff.settings"]["wordDiff"],
+            serde_json::json!(true),
+            "diff siblings survive pref writes"
+        );
         apply_toggle(&mut st, "wrap_lines");
         apply_toggle(&mut st, "mask_sensitive");
         let saved: serde_json::Value =

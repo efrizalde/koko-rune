@@ -3682,6 +3682,21 @@ impl Dock {
         self.save_diff_settings();
     }
 
+    /// Onboarding default-layout pick (v1 StyleScene
+    /// `setDiffSettings({ layout })`): loads the device
+    /// object first so sibling choices survive, then
+    /// applies + persists through the same store the
+    /// display menu writes.
+    pub(crate) fn set_diff_layout_default(&mut self, split: bool) {
+        if !self.seeded {
+            self.load_diff_settings();
+        }
+        self.set_diff_settings(DiffSettings {
+            layout_split: split,
+            ..self.diff_settings
+        });
+    }
+
     /// Layout row pick (v1 chooseLayout): optimistic
     /// checked row, `threads.update` remembers it on the
     /// thread; a refused write rolls back in `apply`.
@@ -12367,6 +12382,25 @@ mod tests {
             Ok(DockData::Branches(vec![])),
         );
         assert_eq!(dock.base_picker.bases.len(), 2);
+    }
+
+    #[test]
+    fn onboarding_diff_default_writes_device_store() {
+        let mut dock = live_dock();
+        // Seeded + no path: picks stay in memory, the
+        // real device prefs are never read or written.
+        dock.seeded = true;
+        dock.diff_settings_path = None;
+        dock.set_diff_layout_default(true);
+        assert!(dock.diff_settings.layout_split);
+        // Sibling choices survive the layout-only pick.
+        dock.set_diff_settings(DiffSettings {
+            word_diff: true,
+            ..dock.diff_settings
+        });
+        dock.set_diff_layout_default(false);
+        assert!(!dock.diff_settings.layout_split);
+        assert!(dock.diff_settings.word_diff);
     }
 
     #[test]

@@ -1,4 +1,9 @@
-//! Style + connect scenes (v1 StyleScene.tsx + ConnectScene.tsx at 04b022b).
+//! Style + connect scenes (v1 StyleScene.tsx +
+//! ConnectScene.tsx; paint at 04b022b, pick stores at
+//! 7d6028d: every style pick writes the real v1 store
+//! live — background config, `koko.iconSet`,
+//! `motion.iconAnimation`, `composer.shape`,
+//! `transcript.density`, `diff.settings.layout`).
 use crate::orbital::agent_ready;
 
 use rune::{El, col, el, icon, row};
@@ -162,6 +167,14 @@ pub(crate) fn style_scene(s: &State, t: Tokens) -> El {
         "Live aurora",
         "Image…",
     ];
+    // Selected chip derives from the resolved background
+    // (v1 `backdropChoice`): kind wins, none is Solid.
+    let backdrop_choice = match s.settings.backgrounds.get(variant).kind {
+        crate::background::Kind::Gradient => 1,
+        crate::background::Kind::Live => 2,
+        crate::background::Kind::Image => 3,
+        crate::background::Kind::None => 0,
+    };
     let mut backdrops = row().gap(6.0);
     for (i, name) in backdrop_labels.iter().enumerate() {
         backdrops = backdrops.child(chip(
@@ -170,19 +183,13 @@ pub(crate) fn style_scene(s: &State, t: Tokens) -> El {
                 ["solid", "gradient", "live", "image"][i]
             ),
             name,
-            if s.rest.onboard_backdrop == i {
+            if backdrop_choice == i {
                 Selected::Yes
             } else {
                 Selected::No
             },
             t,
-            move |s: &mut State| {
-                s.rest.onboard_backdrop = i;
-                s.rest.intent(format!(
-                    "appearance.backdrop = {}",
-                    ["solid", "gradient", "live", "image"][i]
-                ));
-            },
+            move |s: &mut State| apply_backdrop(s, i),
         ));
     }
     let icon_sets = ["Anime", "Kubai", "More icon packs"];
@@ -200,7 +207,7 @@ pub(crate) fn style_scene(s: &State, t: Tokens) -> El {
                 t,
                 move |s: &mut State| {
                     s.settings.icon_pack = i;
-                    s.rest.intent(format!("appearance.icon_set = {i}"));
+                    s.settings.patch("icon_set", ["anime", "kubai", "more"][i]);
                 },
             )
             .child(icon(&HOME_G, 13.0).color(t.dim(0.62))),
@@ -227,11 +234,9 @@ pub(crate) fn style_scene(s: &State, t: Tokens) -> El {
                     s.settings.composer_style.min(2),
                     t,
                     |s: &mut State, i: usize| {
-                        s.settings.composer_style = i;
-                        s.rest.intent(format!(
-                            "appearance.composer_style = {}",
-                            ["attached", "flat", "legacy"][i.min(2)]
-                        ));
+                        s.settings.composer_style = i.min(2);
+                        s.settings
+                            .patch("composer_style", ["attached", "flat", "legacy"][i.min(2)]);
                     },
                 )),
         )
@@ -248,14 +253,14 @@ pub(crate) fn style_scene(s: &State, t: Tokens) -> El {
                         "Hide done".to_owned(),
                         "Minimal".to_owned(),
                     ],
-                    s.rest.onboard_density.min(2),
+                    [0, 1, 2, 2][s.settings.transcript_density.min(3)],
                     t,
                     |s: &mut State, i: usize| {
-                        s.rest.onboard_density = i;
-                        s.rest.intent(format!(
-                            "appearance.tool_density = {}",
-                            ["all", "hide-successful", "minimal"][i.min(2)]
-                        ));
+                        s.settings.transcript_density = [0, 1, 3][i.min(2)];
+                        s.settings.patch(
+                            "transcript_density",
+                            ["all", "hide-successful", "minimal"][i.min(2)],
+                        );
                     },
                 )),
         )
@@ -268,14 +273,11 @@ pub(crate) fn style_scene(s: &State, t: Tokens) -> El {
                 .child(segmented(
                     "onboarding-diff-layout",
                     &["Unified".to_owned(), "Side by side".to_owned()],
-                    s.rest.onboard_diff.min(1),
+                    usize::from(s.settings.diff_layout_split),
                     t,
                     |s: &mut State, i: usize| {
-                        s.rest.onboard_diff = i;
-                        s.rest.intent(format!(
-                            "appearance.diff_layout = {}",
-                            ["unified", "split"][i.min(1)]
-                        ));
+                        s.settings.diff_layout_split = i.min(1) == 1;
+                        s.dock.set_diff_layout_default(s.settings.diff_layout_split);
                     },
                 )),
         );
@@ -318,17 +320,25 @@ pub(crate) fn style_scene(s: &State, t: Tokens) -> El {
                         .child(label("Animate", 11.5, 400.0, t.dim(0.62)))
                         .child(switch(
                             "onboarding-icon-anim",
-                            On::from(s.rest.onboard_icon_anim),
+                            On::from(s.settings.icon_animation),
                             t,
                             |s: &mut State| {
-                                s.rest.onboard_icon_anim = !s.rest.onboard_icon_anim;
+                                s.settings.icon_animation = !s.settings.icon_animation;
+                                s.settings.patch(
+                                    "icon_animation",
+                                    if s.settings.icon_animation {
+                                        "true"
+                                    } else {
+                                        "false"
+                                    },
+                                );
                             },
                         )),
                 )
                 .child(icons),
         )
         .child(comfort);
-    let backdrop_name = backdrop_labels[s.rest.onboard_backdrop.min(3)];
+    let backdrop_name = backdrop_labels[backdrop_choice];
     col()
         .grow(1.0)
         .child(step_bar(s, t, 3))
@@ -375,6 +385,88 @@ pub(crate) fn style_scene(s: &State, t: Tokens) -> El {
             |s: &mut State| go(s, 4),
             t,
         ))
+}
+
+/// One backdrop chip press (v1 `applyBackdrop`):
+/// Solid resets the background and the window material,
+/// Gradient/Live write the first preset at window scope,
+/// Image… queues the file panel for the shell loop.
+/// Persists through the background store live; seeded
+/// scenes (no device prefs loaded) edit in memory only.
+pub(crate) fn apply_backdrop(s: &mut State, choice: usize) {
+    use crate::background::{Kind, Scope};
+    let variant = if s.mode == crate::Mode::Dark {
+        crate::theme::Variant::Dark
+    } else {
+        crate::theme::Variant::Light
+    };
+    match choice {
+        0 => {
+            *s.settings.backgrounds.get_mut(variant) =
+                crate::background::Config::default_for(variant);
+            s.settings
+                .set_window_material(variant, |m| m.translucent = false);
+        }
+        1 => {
+            let preset = crate::background::gradient_presets(variant)[0];
+            let config = s.settings.backgrounds.get_mut(variant);
+            config.kind = Kind::Gradient;
+            config.scope = Scope::Window;
+            config.gradient_id = preset.0.to_owned();
+            config.gradient_label = preset.1.to_owned();
+            config.angle = preset.2;
+            config.stops = preset.3.to_vec();
+        }
+        2 => {
+            let config = s.settings.backgrounds.get_mut(variant);
+            config.kind = Kind::Live;
+            config.scope = Scope::Window;
+            config.live_preset = "lime-aurora".to_owned();
+        }
+        _ => {
+            s.rest.onboard_backdrop_image_pending = true;
+            return;
+        }
+    }
+    if s.settings.device_prefs_path.is_some() {
+        s.settings.backgrounds.save();
+        if let Some(error) = &s.settings.backgrounds.error {
+            s.rest.notice = Some(format!(
+                "Couldn't update the backdrop. {error} Change it anytime in Settings \u{203a} Appearance."
+            ));
+        }
+    }
+}
+
+/// The Image… panel settled on a file (v1
+/// `importBackgroundImage` + `setBackground`): import
+/// under the quota, then kind Image at window scope,
+/// keeping the saved fit. Failure is v1's toast words
+/// on the notice pill; nothing half-applies.
+pub(crate) fn apply_backdrop_image(s: &mut State, source: &std::path::Path) {
+    use crate::background::{Kind, Scope};
+    let variant = if s.mode == crate::Mode::Dark {
+        crate::theme::Variant::Dark
+    } else {
+        crate::theme::Variant::Light
+    };
+    match crate::background::import_image(source) {
+        Ok((path, label)) => {
+            let config = s.settings.backgrounds.get_mut(variant);
+            config.kind = Kind::Image;
+            config.scope = Scope::Window;
+            config.image_path = Some(path);
+            config.image_label = label;
+            if s.settings.device_prefs_path.is_some() {
+                s.settings.backgrounds.save();
+            }
+        }
+        Err(error) => {
+            s.rest.notice = Some(format!(
+                "Couldn't update the backdrop. {error} Change it anytime in Settings \u{203a} Appearance."
+            ));
+        }
+    }
 }
 
 /// Miniature workbench preview (v1 LiveWorkbenchPreview,
@@ -795,4 +887,41 @@ pub(crate) fn connect_scene(s: &State, t: Tokens) -> El {
             |s: &mut State| finish(s),
             t,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::background::{Kind, Scope};
+    use crate::theme::Variant;
+
+    #[test]
+    fn backdrop_picks_write_the_background_store() {
+        let mut s = State::default();
+        s.mode = crate::Mode::Dark;
+        // Gradient: first dark preset at window scope.
+        apply_backdrop(&mut s, 1);
+        let bg = s.settings.backgrounds.get(Variant::Dark);
+        assert_eq!(bg.kind, Kind::Gradient);
+        assert_eq!(bg.scope, Scope::Window);
+        assert_eq!(bg.gradient_id, "koko-lime-glow");
+        // Live aurora keeps the other live fields.
+        apply_backdrop(&mut s, 2);
+        let bg = s.settings.backgrounds.get(Variant::Dark);
+        assert_eq!(bg.kind, Kind::Live);
+        assert_eq!(bg.live_preset, "lime-aurora");
+        // Image queues the panel, changes nothing yet.
+        apply_backdrop(&mut s, 3);
+        assert!(s.rest.onboard_backdrop_image_pending);
+        assert_eq!(s.settings.backgrounds.get(Variant::Dark).kind, Kind::Live);
+        // Solid resets the variant and the material.
+        s.settings.window_material[0].translucent = true;
+        apply_backdrop(&mut s, 0);
+        let bg = s.settings.backgrounds.get(Variant::Dark);
+        assert_eq!(bg.kind, Kind::None);
+        assert!(!s.settings.window_material[0].translucent);
+        // The other variant is untouched throughout.
+        assert_eq!(s.settings.backgrounds.get(Variant::Light).kind, Kind::None);
+        assert!(s.rest.intents.is_empty(), "no intent-only picks left");
+    }
 }
