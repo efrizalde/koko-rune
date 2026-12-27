@@ -2779,6 +2779,9 @@ pub struct Settings {
     pub mask_sensitive: bool,
     pub typeset_math: bool,
     pub autosave: bool,
+    /// Autosave idle delay ms (v1
+    /// `editor.autosaveDelayMs`, normalized 500..=10000).
+    pub autosave_delay_ms: u32,
     pub composer_style: usize,
     /// Translucent composer (v1 `composer.translucent`
     /// pref, default on; row lives in Composer style).
@@ -3125,6 +3128,7 @@ impl Default for Settings {
             mask_sensitive: false,
             typeset_math: true,
             autosave: false,
+            autosave_delay_ms: crate::dock::AUTOSAVE_DEFAULT_MS,
             composer_style: 0,
             composer_translucent: true,
             notifications: false,
@@ -3705,6 +3709,10 @@ impl Settings {
             }
             // v1 dock/autosave.ts: only literal true is on.
             self.autosave = get("editor.autosave") == Some(true);
+            self.autosave_delay_ms = crate::dock::normalize_autosave_delay(
+                doc.get("editor.autosaveDelayMs")
+                    .and_then(serde_json::Value::as_f64),
+            );
             if let Some(v) = get("composer.translucent") {
                 self.composer_translucent = v;
             }
@@ -6422,6 +6430,12 @@ fn device_pref(key: &str, value: &str) -> Option<(&'static str, serde_json::Valu
         "mask_sensitive" => ("privacy.maskSensitive", boolean),
         "typeset_math" => ("markdown.math", boolean),
         "autosave" => ("editor.autosave", boolean),
+        "autosave_delay" => (
+            "editor.autosaveDelayMs",
+            serde_json::json!(crate::dock::normalize_autosave_delay(
+                value.parse::<f64>().ok()
+            )),
+        ),
         "composer_translucent" => ("composer.translucent", boolean),
         "badge_count" => ("badge.enabled", boolean),
         "composer_style" => (
@@ -9500,13 +9514,44 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
         ),
         section(
             "Editor",
-            vec![switch_row(
-                "Autosave",
-                "Save a file after you stop typing, on this device. A file that changed on disk is never overwritten.",
-                "autosave",
-                st,
-                t,
-            )],
+            vec![
+                switch_row(
+                    "Autosave",
+                    "Save a file after you stop typing, on this device. A file that changed on disk is never overwritten.",
+                    "autosave",
+                    st,
+                    t,
+                ),
+                setting_row(
+                    "Delay",
+                    "How long typing must pause before autosave writes.",
+                    theme_slider(
+                        "settings-autosave-delay",
+                        "Autosave delay",
+                        // theme_slider is 0-based; offset
+                        // by the v1 minimum.
+                        autosave_slider_value(st.autosave_delay_ms),
+                        autosave_slider_value(crate::dock::AUTOSAVE_MAX_MS),
+                        autosave_delay_label(st.autosave_delay_ms),
+                        t,
+                        move |s: &mut State, value: f32| {
+                            // v1 disables the slider while
+                            // autosave is off.
+                            if !s.settings.autosave {
+                                return;
+                            }
+                            let ms = crate::dock::normalize_autosave_delay(Some(
+                                f64::from(value) + f64::from(crate::dock::AUTOSAVE_MIN_MS),
+                            ));
+                            if ms != s.settings.autosave_delay_ms {
+                                s.settings.autosave_delay_ms = ms;
+                                s.settings.patch("autosave_delay", &ms.to_string());
+                            }
+                        },
+                    ),
+                    t,
+                ),
+            ],
             t,
         ),
     ];
@@ -14332,6 +14377,26 @@ fn slider_u8(value: f32) -> u8 {
     )]
     let clamped = value.round().clamp(0.0, 200.0) as u8;
     clamped
+}
+
+/// Delay as a 0-based slider value (offset by the v1
+/// minimum, exact in f32 at these magnitudes).
+fn autosave_slider_value(ms: u32) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "delay is at most 10000, exact in f32"
+    )]
+    let value = (ms - crate::dock::AUTOSAVE_MIN_MS) as f32;
+    value
+}
+
+/// v1 EditorSection value label: `2 s`, `0.5 s`, `10 s`.
+fn autosave_delay_label(ms: u32) -> String {
+    if ms.is_multiple_of(1000) {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{}.5 s", ms / 1000)
+    }
 }
 
 /// Slider (v1 kit Slider): 220 track, accent fill, thumb,

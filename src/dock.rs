@@ -49,6 +49,31 @@ use crate::{ALERT, CHECK, State, Tokens, font, glyph, hue, label};
 /// geometry clamp in `dockGeometry`).
 pub const WIDTH: f32 = 538.0;
 
+/// Editor autosave delay (v1 `dock/autosave.ts`):
+/// default 2s, clamped 0.5-10s in half-second steps.
+pub const AUTOSAVE_DEFAULT_MS: u32 = 2000;
+pub const AUTOSAVE_MIN_MS: u32 = 500;
+pub const AUTOSAVE_MAX_MS: u32 = 10_000;
+
+/// v1 `normalizeAutosaveDelay`: a finite number clamps
+/// and rounds to the step; anything else defaults.
+pub fn normalize_autosave_delay(value: Option<f64>) -> u32 {
+    match value {
+        Some(ms) if ms.is_finite() => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped to 500..=10000 before the cast"
+            )]
+            let stepped =
+                (ms.clamp(f64::from(AUTOSAVE_MIN_MS), f64::from(AUTOSAVE_MAX_MS)) / 500.0).round()
+                    * 500.0;
+            stepped as u32
+        }
+        _ => AUTOSAVE_DEFAULT_MS,
+    }
+}
+
 /// Row flag (clippy: no raw bool params in this crate, same
 /// shape as settings' switch `On`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -867,6 +892,9 @@ pub struct Dock {
     /// Editor autosave pref (v1 `editor.autosave`, default
     /// off): mirrored from settings by the main poll.
     pub autosave: bool,
+    /// Autosave idle delay (v1 `editor.autosaveDelayMs`,
+    /// normalized); mirrored from settings by main poll.
+    pub autosave_delay_ms: u32,
     /// The open file vanished from disk (2s poll read
     /// failed not-found): gone bar over the kept buffer.
     file_gone: bool,
@@ -1044,6 +1072,7 @@ impl Default for Dock {
             file_goto: None,
             conflict_read: false,
             autosave: false,
+            autosave_delay_ms: AUTOSAVE_DEFAULT_MS,
             file_gone: false,
             confirm_close: false,
             close_after_save: false,
@@ -2506,7 +2535,7 @@ impl Dock {
     /// Editor timers (v1): re-read the open file every 2s
     /// so a clean buffer follows the disk and a dirty one
     /// raises the conflict/gone bar (`adopt_read` folds
-    /// the answer), and autosave 1s after typing stops
+    /// the answer), and autosave after the idle delay
     /// when the device pref is on. Autosave never writes
     /// over a conflict, a convert choice, or a deleted
     /// file (settings copy: a file that changed on disk
@@ -2545,7 +2574,7 @@ impl Dock {
             self.autosave_armed = true;
         } else if self.autosave
             && self.autosave_armed
-            && now - self.autosave_at >= 1.0
+            && now - self.autosave_at >= f64::from(self.autosave_delay_ms) / 1000.0
             && !self.file_gone
             && self
                 .buffer
@@ -14665,12 +14694,12 @@ mod tests {
                 .any(|fetch| matches!(fetch, DockFetch::FileSave { .. })),
             "autosave off"
         );
-        // Pref on: 1s after the last edit, once.
+        // Pref on: the default 2s after the last edit, once.
         dock.autosave = true;
         dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine2\n");
         dock.tick(6.0);
         dock.take_pending();
-        dock.tick(6.9);
+        dock.tick(7.9);
         assert!(
             !dock
                 .take_pending()
@@ -14678,7 +14707,7 @@ mod tests {
                 .any(|fetch| matches!(fetch, DockFetch::FileSave { .. })),
             "still typing pause"
         );
-        dock.tick(7.0);
+        dock.tick(8.0);
         assert!(dock.take_pending().iter().any(|fetch| matches!(
             fetch,
             DockFetch::FileSave { content, .. } if content == "mine2\n"
@@ -14712,6 +14741,39 @@ mod tests {
                 .any(|fetch| matches!(fetch, DockFetch::FileSave { .. })),
             "gone waits for the bar"
         );
+    }
+
+    #[test]
+    fn autosave_delay_normalizes_and_gates_the_save() {
+        // v1 autosave.test.ts delay cases.
+        assert_eq!(normalize_autosave_delay(Some(2000.0)), 2000);
+        assert_eq!(normalize_autosave_delay(Some(100.0)), 500);
+        assert_eq!(normalize_autosave_delay(Some(99_000.0)), 10_000);
+        assert_eq!(normalize_autosave_delay(Some(1300.0)), 1500);
+        assert_eq!(normalize_autosave_delay(None), 2000);
+        assert_eq!(normalize_autosave_delay(Some(f64::NAN)), 2000);
+        // A 5s delay holds the save past the old 1s mark.
+        let mut dock = live_dock();
+        dock.autosave = true;
+        dock.autosave_delay_ms = 5000;
+        open_live_file(&mut dock, "src/lib.rs", "base\n", "v1");
+        dock.tick(0.0);
+        dock.take_pending();
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\n");
+        dock.tick(0.1);
+        dock.tick(4.9);
+        assert!(
+            !dock
+                .take_pending()
+                .iter()
+                .any(|fetch| matches!(fetch, DockFetch::FileSave { .. })),
+            "delay not yet idle"
+        );
+        dock.tick(5.1);
+        assert!(dock.take_pending().iter().any(|fetch| matches!(
+            fetch,
+            DockFetch::FileSave { content, .. } if content == "mine\n"
+        )));
     }
 
     #[test]
