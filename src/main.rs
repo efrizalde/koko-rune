@@ -5206,14 +5206,19 @@ impl State {
                 }
             }
             daemon::Event::TasksList(result) => match result {
-                Ok(mut tasks) => {
+                Ok((mut tasks, footer)) => {
                     for task in &mut tasks {
                         self.name_task(task);
                     }
-                    self.rest.apply_task_list(tasks);
+                    self.rest.apply_task_list(tasks, footer);
                 }
                 Err(reason) => {
-                    self.rest.apply_task_failed(&rest::TaskCall::List, reason);
+                    self.rest.apply_task_failed(
+                        &rest::TaskCall::List {
+                            all_machines: false,
+                        },
+                        reason,
+                    );
                 }
             },
             daemon::Event::TaskSettled {

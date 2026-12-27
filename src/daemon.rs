@@ -825,7 +825,7 @@ pub enum Event {
     /// `tasks.items.list` settled (bootstrap or retry):
     /// rows replace, or the failure line (v1 LoadFailure /
     /// problem line; prior rows stay on a refresh failure).
-    TasksList(Result<Vec<Task>, TaskFailure>),
+    TasksList(Result<(Vec<Task>, Option<String>), TaskFailure>),
     /// One queued tasks mutation settled; `call` echoes the
     /// request so the page folds the right settle. `Ok`
     /// carries the daemon's task (create/update/restore),
@@ -2674,6 +2674,12 @@ struct Client<'a> {
     /// Machines whose own event stream said their lists
     /// moved; refetch just those.
     remote_dirty: HashSet<String>,
+    /// Foreign task owners from the last merged
+    /// (`machine: "all"`) list read (v1 `recordFederation`):
+    /// `(task id, machine id, machine name)`. Writes to
+    /// these tasks route to their owner over the relay;
+    /// a local-only read clears it.
+    task_owners: Vec<(String, String, String)>,
 }
 
 /// One relay connection to another machine's daemon
@@ -3632,17 +3638,47 @@ impl Client<'_> {
         Ok(())
     }
 
-    /// `tasks.items.list {}` (v1 `refreshTasks`, local
-    /// machine only; federation is owed): rows or the
-    /// failure line settle into the page, session stands.
-    fn fetch_tasks(&mut self) -> Result<(), End> {
-        self.tasks_in_flight = Some(TaskCall::List);
-        let answered = self.call_rpc_full("tasks.items.list", json!({}));
+    /// `tasks.items.list` (v1 `refreshTasks`): local only,
+    /// or merged (`machine: "all"`, the daemon folds the
+    /// online members in and names each id's owner) when
+    /// all-machines is on and more than one machine is
+    /// known (v1 `machineCount > 1`; unknown membership
+    /// still asks merged — the toggle only paints with
+    /// two machines, and a lone daemon answers its own
+    /// section). Rows + federation footer settle into the
+    /// page, session stands; owners are held for write
+    /// routing, cleared by a local-only read.
+    fn fetch_tasks(&mut self, all_machines: crate::settings::On) -> Result<(), End> {
+        let all_machines = all_machines == crate::settings::On::Yes;
+        let all = all_machines
+            && self
+                .network
+                .as_ref()
+                .is_none_or(|status| status.machines.len() > 1);
+        self.tasks_in_flight = Some(TaskCall::List { all_machines });
+        let params = if all {
+            json!({ "machine": "all" })
+        } else {
+            json!({})
+        };
+        let answered = self.call_rpc_full("tasks.items.list", params);
         self.tasks_in_flight = None;
-        let result = answered?
-            .map(|value| parse_tasks(&value, now_secs()))
-            .map_err(TaskFailure::from);
-        self.post(Event::TasksList(result))
+        let result = answered?.map(|value| {
+            let federation = if all {
+                crate::machines_rpc::parse_federation(&value)
+            } else {
+                None
+            };
+            self.task_owners = federation
+                .as_ref()
+                .map(crate::machines_rpc::federation_owners)
+                .unwrap_or_default();
+            let footer = federation
+                .as_ref()
+                .and_then(|fed| crate::machines_rpc::federation_footer(fed, "tasks"));
+            (parse_tasks(&value, now_secs()), footer)
+        });
+        self.post(Event::TasksList(result.map_err(TaskFailure::from)))
     }
 
     /// Runs one queued tasks call. RPC errors settle named
@@ -3650,15 +3686,29 @@ impl Client<'_> {
     /// the session and `session` posts the connection-lost
     /// settle via `tasks_in_flight`.
     fn run_tasks(&mut self, call: TaskCall) -> Result<(), End> {
-        if matches!(call, TaskCall::List) {
-            return self.fetch_tasks();
+        if let TaskCall::List { all_machines } = call {
+            return self.fetch_tasks(all_machines.into());
         }
         let (method, params) = task_call_rpc(&call);
         self.tasks_in_flight = Some(call.clone());
-        let answered = self.call_rpc_full(method, params);
+        // A task of another machine is written where it
+        // lives (v1 `ownerClient`): update/delete/restore
+        // route to the owner over the relay. Send/follow-up
+        // start a run with this machine's composer picks,
+        // so a foreign task refuses by name instead of
+        // sending its id to the wrong daemon.
+        let answered = match task_route(&call, &self.task_owners) {
+            TaskRoute::Local => self
+                .call_rpc_full(method, params)
+                .map(|result| result.map_err(TaskFailure::from)),
+            TaskRoute::Owner(machine) => self
+                .remote_call(&machine, method, params)
+                .map(|result| result.map_err(TaskFailure::from)),
+            TaskRoute::Refuse(reason) => Ok(Err(TaskFailure::from(reason))),
+        };
         self.tasks_in_flight = None;
         let mut batch = None;
-        let result = answered?.map_err(TaskFailure::from).and_then(|value| {
+        let result = answered?.and_then(|value| {
             if matches!(call, TaskCall::Delete { .. }) {
                 return Ok(None);
             }
@@ -5272,11 +5322,53 @@ fn now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// Where one queued tasks call runs under a merged read.
+enum TaskRoute {
+    /// This machine's daemon (local tasks, creates).
+    Local,
+    /// The owning machine, over the relay (v1
+    /// `ownerClient` for update/delete/restore).
+    Owner(String),
+    /// Named refusal: a run-starting call on another
+    /// machine's task never sends its id to this daemon.
+    Refuse(String),
+}
+
+/// Routes a tasks call by the last merged read's owners
+/// (`(task id, machine id, machine name)`).
+fn task_route(call: &TaskCall, owners: &[(String, String, String)]) -> TaskRoute {
+    let owner_of = |id: &str| owners.iter().find(|(task, _, _)| task == id);
+    match call {
+        TaskCall::SetStatus { id, .. }
+        | TaskCall::SetPriority { id, .. }
+        | TaskCall::SetTitle { id, .. }
+        | TaskCall::SetBody { id, .. }
+        | TaskCall::Delete { id }
+        | TaskCall::Restore { id } => match owner_of(id) {
+            Some((_, machine, _)) => TaskRoute::Owner(machine.clone()),
+            None => TaskRoute::Local,
+        },
+        TaskCall::Send { id, .. } | TaskCall::Followup { id, .. } => match owner_of(id) {
+            Some((_, _, name)) => TaskRoute::Refuse(format!(
+                "This task lives on {name}; sending it to an agent from here isn't wired yet."
+            )),
+            None => TaskRoute::Local,
+        },
+        TaskCall::SendBatch { ids, .. } => match ids.iter().find_map(|id| owner_of(id)) {
+            Some((_, _, name)) => TaskRoute::Refuse(format!(
+                "Some of these tasks live on {name}; sending them to an agent from here isn't wired yet."
+            )),
+            None => TaskRoute::Local,
+        },
+        TaskCall::List { .. } | TaskCall::Create { .. } => TaskRoute::Local,
+    }
+}
+
 /// Wire call for one queued tasks mutation (v1
 /// `tasks/store.ts` params; list is `fetch_tasks`).
 fn task_call_rpc(call: &TaskCall) -> (&'static str, Value) {
     match call {
-        TaskCall::List => ("tasks.items.list", json!({})),
+        TaskCall::List { .. } => ("tasks.items.list", json!({})),
         TaskCall::Create { title, project_id } => (
             "tasks.items.create",
             json!({
@@ -5721,6 +5813,7 @@ fn session(
         remote_sync: false,
         network_reread: false,
         remote_dirty: HashSet::new(),
+        task_owners: Vec::new(),
     };
     let end = serve_session(&mut client, ever_connected);
     // The busy-waited RPC never answered: it may or may not
@@ -5767,7 +5860,7 @@ fn session(
         // May or may not have landed; the settle says so and
         // the draft/row stays for the user to decide.
         let event = match call {
-            TaskCall::List => Event::TasksList(Err("connection lost while loading".into())),
+            TaskCall::List { .. } => Event::TasksList(Err("connection lost while loading".into())),
             call => Event::TaskSettled {
                 call: Box::new(call),
                 result: Err("connection lost \u{2014} the change may not have applied".into()),
@@ -5933,7 +6026,7 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
     // Tasks feed (v1 useTasksFeed at workspace mount): the
     // page and palette read it; failure settles into the
     // page's LoadFailure state, never ends the session.
-    client.fetch_tasks()?;
+    client.fetch_tasks(crate::settings::On::No)?;
     // Before machines: bootstrap event order stays stable
     // for the fake-daemon sessions that drain to Machines.
     client.fetch_spaces()?;
@@ -7856,7 +7949,7 @@ mod tests {
         let Event::TasksList(tasks) = next(&handle) else {
             unreachable!("expected tasks list");
         };
-        assert!(tasks.unwrap().is_empty());
+        assert!(tasks.unwrap().0.is_empty());
         // Spaces bootstrap: spaces.list settles (empty
         // here) before machines.
         let Event::Palette { call, result } = next(&handle) else {
@@ -8458,18 +8551,27 @@ mod tests {
             loop {
                 match next(handle) {
                     Event::TaskSettled { call, result, .. } => return (*call, result),
-                    Event::TasksList(result) => return (TaskCall::List, result.map(|_| None)),
+                    Event::TasksList(result) => {
+                        return (
+                            TaskCall::List {
+                                all_machines: false,
+                            },
+                            result.map(|_| None),
+                        );
+                    }
                     _ => {}
                 }
             }
         };
         handle
             .commands
-            .send(Command::Tasks(Box::new(TaskCall::List)))
+            .send(Command::Tasks(Box::new(TaskCall::List {
+                all_machines: false,
+            })))
             .unwrap();
         loop {
             if let Event::TasksList(result) = next(&handle) {
-                let tasks = result.unwrap();
+                let (tasks, _) = result.unwrap();
                 assert_eq!(tasks.len(), 1);
                 assert_eq!(tasks[0].key, "ALP-1");
                 assert_eq!(tasks[0].status, TaskStatus::Todo);
@@ -10460,5 +10562,53 @@ mod tests {
         }
         drop(handle);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn foreign_tasks_route_to_owner_and_refuse_send() {
+        let owners = vec![("k9".to_owned(), "vps".to_owned(), "VPS".to_owned())];
+        let delete = TaskCall::Delete {
+            id: "k9".to_owned(),
+        };
+        assert!(matches!(
+            task_route(&delete, &owners),
+            TaskRoute::Owner(machine) if machine == "vps"
+        ));
+        let local = TaskCall::Delete {
+            id: "k1".to_owned(),
+        };
+        assert!(matches!(task_route(&local, &owners), TaskRoute::Local));
+        let send = TaskCall::Send {
+            id: "k9".to_owned(),
+            key: "K-9".to_owned(),
+            provider_kind: "claude-code".to_owned(),
+            provider_instance: String::new(),
+            model: None,
+            effort: None,
+            permission_mode: "auto".to_owned(),
+            project_id: None,
+            prompt: "go".to_owned(),
+            note_ids: Vec::new(),
+        };
+        assert!(matches!(
+            task_route(&send, &owners),
+            TaskRoute::Refuse(reason) if reason.contains("lives on VPS")
+        ));
+        let batch = TaskCall::SendBatch {
+            ids: vec!["k1".to_owned(), "k9".to_owned()],
+            combined: false,
+            provider_kind: "claude-code".to_owned(),
+            provider_instance: String::new(),
+            model: None,
+            effort: None,
+            permission_mode: "auto".to_owned(),
+            project_id: None,
+            prompt: "go".to_owned(),
+            note_ids: Vec::new(),
+        };
+        assert!(matches!(
+            task_route(&batch, &owners),
+            TaskRoute::Refuse(reason) if reason.contains("live on VPS")
+        ));
     }
 }

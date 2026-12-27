@@ -86,6 +86,159 @@ pub struct NetworkStatus {
     pub follow_updates: Option<bool>,
 }
 
+/// One machine's contribution to a merged (`machine: "all"`)
+/// notes/tasks read (v1 `FederationSection`): the ids it
+/// returned, in its order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederationSection {
+    /// Contributing machine id.
+    pub machine_id: String,
+    /// Contributing machine display name.
+    pub machine_name: String,
+    /// This machine's own section.
+    pub is_self: bool,
+    /// Item ids this machine contributed.
+    pub ids: Vec<String>,
+}
+
+/// One machine a merged read left out (v1
+/// `FederationSkipped`); `reason` is the wire word
+/// (`offline|paused|unsupported|refused|timed_out|failed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederationSkipped {
+    /// Skipped machine display name.
+    pub machine_name: String,
+    /// Wire skip reason.
+    pub reason: String,
+}
+
+/// The `federation` block of a merged notes/tasks answer
+/// (v1 `Federation`, types.ts at 7d6028d): which machine
+/// each id came from and which were left out. Only present
+/// when `machine` was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Federation {
+    /// Per-machine contributions, daemon order.
+    pub sections: Vec<FederationSection>,
+    /// Machines left out of the merged read.
+    pub skipped: Vec<FederationSkipped>,
+    /// The daemon's own footer sentence, when it sends one.
+    pub footer: Option<String>,
+}
+
+/// Parses a result's `federation` block; absent or
+/// unreadable is `None` (a local-only answer), never an
+/// invented merge. Sections naming no canonical machine
+/// drop; blank ids drop.
+pub fn parse_federation(result: &Value) -> Option<Federation> {
+    let block = result.get("federation")?;
+    let sections = block
+        .get("sections")?
+        .as_array()?
+        .iter()
+        .filter_map(|section| {
+            Some(FederationSection {
+                machine_id: canonical_id(str_field(section, "machine_id"))?,
+                machine_name: str_field(section, "machine_name").to_owned(),
+                is_self: bool_field(section, "is_self"),
+                ids: section
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+        })
+        .collect();
+    let skipped = block
+        .get("skipped")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let name = str_field(row, "machine_name");
+                    (!name.is_empty()).then(|| FederationSkipped {
+                        machine_name: name.to_owned(),
+                        reason: str_field(row, "reason").to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let footer = block
+        .get("footer")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    Some(Federation {
+        sections,
+        skipped,
+        footer,
+    })
+}
+
+/// Item owners from a merged read (v1 `recordFederation`):
+/// `(item id, machine id, machine name)` for every id a
+/// non-self section contributed; this machine's ids are
+/// not tracked (they are written as always).
+pub fn federation_owners(federation: &Federation) -> Vec<(String, String, String)> {
+    federation
+        .sections
+        .iter()
+        .filter(|section| !section.is_self)
+        .flat_map(|section| {
+            section.ids.iter().map(|id| {
+                (
+                    id.clone(),
+                    section.machine_id.clone(),
+                    section.machine_name.clone(),
+                )
+            })
+        })
+        .collect()
+}
+
+/// The footer to show for a merged read (v1 `footerOf` +
+/// `federationFooter`, sharedState.ts): the daemon's own
+/// text, else "satyamas offline; its tasks are not
+/// included." built from the skipped rows. `None` when
+/// nothing was left out.
+pub fn federation_footer(federation: &Federation, noun: &str) -> Option<String> {
+    if let Some(footer) = &federation.footer {
+        return Some(footer.clone());
+    }
+    if federation.skipped.is_empty() {
+        return None;
+    }
+    let list = federation
+        .skipped
+        .iter()
+        .map(|item| {
+            let word = match item.reason.as_str() {
+                "offline" => "offline",
+                "paused" => "paused",
+                "unsupported" => "needs a newer Koko",
+                "refused" => "has sharing turned off",
+                "timed_out" => "did not answer in time",
+                _ => "could not be read",
+            };
+            format!("{} {word}", item.machine_name)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pronoun = if federation.skipped.len() == 1 {
+        "its"
+    } else {
+        "their"
+    };
+    Some(format!("{list}; {pronoun} {noun} are not included."))
+}
+
 /// One machines call the UI asks the daemon client to run.
 /// The settle event echoes it back so a join answer settles
 /// only the join guard and a status answer never clears a
@@ -2269,6 +2422,58 @@ mod tests {
         assert_eq!(
             balance_prefs_json(On::Yes, &weights),
             json!({"enabled": true, "weights": {"studio": "prefer", "vps": "manual"}})
+        );
+    }
+
+    #[test]
+    fn federation_parse_owners_and_footer_match_v1() {
+        let result = json!({
+            "tasks": [],
+            "federation": {
+                "sections": [
+                    {"machine_id": "mac", "machine_name": "Studio", "is_self": true, "ids": ["t1"]},
+                    {"machine_id": "vps", "machine_name": "VPS", "is_self": false, "ids": ["t2", ""]},
+                    {"machine_id": " padded ", "machine_name": "Bad", "is_self": false, "ids": ["t3"]},
+                ],
+                "skipped": [
+                    {"machine_id": "lap", "machine_name": "satyamas", "reason": "offline"},
+                ],
+                "footer": null,
+            },
+        });
+        let fed = parse_federation(&result).expect("federation block");
+        assert_eq!(fed.sections.len(), 2, "padded machine id drops");
+        assert_eq!(
+            federation_owners(&fed),
+            [("t2".to_owned(), "vps".to_owned(), "VPS".to_owned())],
+            "self ids untracked, blank ids drop"
+        );
+        assert_eq!(
+            federation_footer(&fed, "tasks").as_deref(),
+            Some("satyamas offline; its tasks are not included.")
+        );
+        // Daemon footer wins; several skipped take "their".
+        let mut fed = fed;
+        fed.skipped.push(FederationSkipped {
+            machine_name: "oldbox".to_owned(),
+            reason: "unsupported".to_owned(),
+        });
+        assert_eq!(
+            federation_footer(&fed, "notes").as_deref(),
+            Some("satyamas offline, oldbox needs a newer Koko; their notes are not included.")
+        );
+        fed.footer = Some("daemon words".to_owned());
+        assert_eq!(
+            federation_footer(&fed, "tasks").as_deref(),
+            Some("daemon words")
+        );
+        fed.footer = None;
+        fed.skipped.clear();
+        assert_eq!(federation_footer(&fed, "tasks"), None);
+        assert_eq!(parse_federation(&json!({"tasks": []})), None);
+        assert_eq!(
+            parse_federation(&json!({"federation": {"skipped": []}})),
+            None
         );
     }
 }
