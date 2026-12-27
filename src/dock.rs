@@ -1449,6 +1449,7 @@ impl Dock {
     }
 
     /// Any unsaved editor edits (open or stashed).
+    #[cfg(test)]
     fn file_dirty(&self) -> bool {
         self.buffer.as_ref().is_some_and(FileBuffer::dirty)
             || self.stash.values().any(FileBuffer::dirty)
