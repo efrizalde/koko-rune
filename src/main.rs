@@ -1615,7 +1615,18 @@ fn composer_running(s: &State) -> bool {
 /// idle sends; running queues by default, steers only
 /// when picked and the agent takes steers. The pick
 /// resets to Queue on another thread (v1 draftKey).
-fn composer_delivery(s: &mut State, thread_id: &str, steer_once: bool) -> daemon::Delivery {
+/// Picked delivery mode (v1 `DeliveryMode`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeliveryPick {
+    Queue,
+    Steer,
+}
+
+fn composer_delivery(
+    s: &mut State,
+    thread_id: &str,
+    steer_once: Option<DeliveryPick>,
+) -> daemon::Delivery {
     if s.delivery_thread != thread_id {
         s.delivery_thread = thread_id.to_owned();
         s.delivery_steer = false;
@@ -1626,7 +1637,7 @@ fn composer_delivery(s: &mut State, thread_id: &str, steer_once: bool) -> daemon
     if thread_id.is_empty() || !composer_running(s) {
         daemon::Delivery::Send
     } else if current_pal(s).is_none()
-        && (steer_once || s.delivery_steer)
+        && (steer_once == Some(DeliveryPick::Steer) || s.delivery_steer)
         && features::can_steer(agent_kind(s, s.agent))
     {
         daemon::Delivery::Steer
@@ -1639,9 +1650,9 @@ fn composer_delivery(s: &mut State, thread_id: &str, steer_once: bool) -> daemon
 /// `onModeChange`): the pick belongs to this thread
 /// and Enter follows it until changed; the menu
 /// closes on the pick.
-fn pick_delivery(s: &mut State, steer: bool) {
+fn pick_delivery(s: &mut State, pick: DeliveryPick) {
     s.delivery_thread = current_thread_id(s);
-    s.delivery_steer = steer;
+    s.delivery_steer = pick == DeliveryPick::Steer;
     s.delivery_menu_open = false;
 }
 
@@ -1661,7 +1672,7 @@ fn send_chord(s: &mut State) -> bool {
         return false;
     }
     s.delivery_menu_open = false;
-    send_with(s, true);
+    send_with(s, Some(DeliveryPick::Steer));
     true
 }
 
@@ -1921,12 +1932,12 @@ fn apply_declined_return(
 }
 
 fn send(s: &mut State) {
-    send_with(s, false);
+    send_with(s, None);
 }
 
 /// Composer submit; `steer_once` is the ⌘↵ override
 /// (v1 `submit('steer')` while running).
-fn send_with(s: &mut State, steer_once: bool) {
+fn send_with(s: &mut State, steer_once: Option<DeliveryPick>) {
     // A caught key must not go out by habit (v1:
     // send disabled while held, Enter opens the
     // name form instead).
@@ -10717,9 +10728,9 @@ fn delivery_menu(s: &State, t: Tokens) -> El {
         .fill(t.popover)
         .border(1.0, t.wash(0.10))
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
-    for (steer, key, glyph, name, desc, keys) in [
+    for (pick, key, glyph, name, desc, keys) in [
         (
-            false,
+            DeliveryPick::Queue,
             "delivery-queue",
             &CLOCK_Q,
             "Queue follow-up",
@@ -10727,7 +10738,7 @@ fn delivery_menu(s: &State, t: Tokens) -> El {
             "\u{21b5}",
         ),
         (
-            true,
+            DeliveryPick::Steer,
             "delivery-steer",
             &STEER_Q,
             "Steer now",
@@ -10740,14 +10751,14 @@ fn delivery_menu(s: &State, t: Tokens) -> El {
                 .key(key)
                 .role("button")
                 .label(name)
-                .a11y_selected(steering == steer)
+                .a11y_selected(steering == (pick == DeliveryPick::Steer))
                 .h(44.0)
                 .items_center()
                 .gap(10.0)
                 .px(10.0)
                 .radius(8.0)
                 .hover(t.wash(0.05))
-                .on_press(move |s: &mut State| pick_delivery(s, steer))
+                .on_press(move |s: &mut State| pick_delivery(s, pick))
                 .child(icon(glyph, 14.0).color(t.dim(0.62)))
                 .child(
                     col()
@@ -10758,7 +10769,7 @@ fn delivery_menu(s: &State, t: Tokens) -> El {
                         .child(label(desc, 12.0, 400.0, t.dim(0.6)).truncate()),
                 )
                 .child(kbd(keys, t))
-                .child(if steering == steer {
+                .child(if steering == (pick == DeliveryPick::Steer) {
                     icon(&CHECK, 15.0).color(t.text)
                 } else {
                     el().size(15.0, 15.0)
@@ -20493,11 +20504,11 @@ mod tests {
         assert!(!s.delivery_steer, "chord leaves the pick");
         // Menu pick: Steer sticks for Enter, menu closes.
         s.delivery_menu_open = true;
-        pick_delivery(&mut s, true);
+        pick_delivery(&mut s, DeliveryPick::Steer);
         assert!(s.delivery_steer && !s.delivery_menu_open);
         let req = sent_req(&mut s);
         assert_eq!(req.delivery, daemon::Delivery::Steer);
-        pick_delivery(&mut s, false);
+        pick_delivery(&mut s, DeliveryPick::Queue);
         let req = sent_req(&mut s);
         assert_eq!(req.delivery, daemon::Delivery::Queue);
         // Queued settle re-reads the tray and clears draft.
@@ -21797,7 +21808,7 @@ mod tests {
         s.delivery_thread = "seed-thread".into();
         s.delivery_steer = true;
         assert_eq!(
-            composer_delivery(&mut s, "seed-thread"),
+            composer_delivery(&mut s, "seed-thread", None),
             daemon::Delivery::Queue
         );
         // No explicit model: runs on the computer
