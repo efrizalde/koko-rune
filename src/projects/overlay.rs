@@ -1377,11 +1377,15 @@ fn search_palette(s: &State, t: Tokens) -> El {
                 ),
         )
         .child(separator(t));
+    // Search scopes like the sidebar it searches:
+    // the active space and machine filter bound
+    // both sections, so a pick never lands on a
+    // row the sidebar is hiding.
     let projects: Vec<usize> = s
         .projects
         .iter()
         .enumerate()
-        .filter(|(_, p)| hits(&p.name))
+        .filter(|(_, p)| hits(&p.name) && s.project_in_space(p) && s.project_on_machine(p))
         .map(|(i, _)| i)
         .collect();
     if !projects.is_empty() {
@@ -1413,9 +1417,13 @@ fn search_palette(s: &State, t: Tokens) -> El {
                         }
                         let first: usize = s.projects[..pi].iter().map(|p| p.threads.len()).sum();
                         if s.projects.get(pi).is_some_and(|p| !p.threads.is_empty()) {
-                            s.selected = first;
-                            s.new_chat = false;
-                            s.request_open();
+                            s.select_thread(first);
+                        } else {
+                            // An empty project has no row
+                            // to open: start its scoped
+                            // new chat (v1 header press
+                            // on an inactive project).
+                            crate::rest::new_thread_in_project(s, pi);
                         }
                     })
                     .child(
@@ -1449,15 +1457,21 @@ fn search_palette(s: &State, t: Tokens) -> El {
     let mut thread_rows: Vec<El> = Vec::new();
     // Project threads, then free chats (Recents): a search
     // that cannot find a free chat is a fake surface.
-    let groups: Vec<(&str, &[crate::Thread])> = s
+    let groups: Vec<(&str, &[crate::Thread], bool)> = s
         .projects
         .iter()
-        .map(|p| (p.name.as_str(), p.threads.as_slice()))
-        .chain(std::iter::once(("Free chat", s.recents.as_slice())))
+        .map(|p| {
+            (
+                p.name.as_str(),
+                p.threads.as_slice(),
+                s.project_in_space(p) && s.project_on_machine(p),
+            )
+        })
+        .chain(std::iter::once(("Free chat", s.recents.as_slice(), true)))
         .collect();
-    for (name, threads) in groups {
+    for (name, threads, in_scope) in groups {
         for th in threads {
-            if hits(&th.title) && thread_rows.len() < 6 {
+            if in_scope && s.thread_on_machine(th) && hits(&th.title) && thread_rows.len() < 6 {
                 let at = idx;
                 thread_rows.push(
                     row()
@@ -1471,10 +1485,8 @@ fn search_palette(s: &State, t: Tokens) -> El {
                         .radius(8.0)
                         .hover(t.wash(0.05))
                         .on_press(move |s: &mut State| {
-                            s.selected = at;
-                            s.new_chat = false;
                             s.projects_ui.search_open = false;
-                            s.request_open();
+                            s.select_thread(at);
                         })
                         .child(icon(&MARK, 13.0).color(crate::CLAUDE))
                         .child(
@@ -1513,15 +1525,17 @@ fn search_palette(s: &State, t: Tokens) -> El {
 fn panel_is_empty(s: &State, query: &str) -> bool {
     !query.is_empty()
         && !s.projects.iter().any(|p| {
-            p.name.to_lowercase().contains(query)
-                || p.threads
-                    .iter()
-                    .any(|th| th.title.to_lowercase().contains(query))
+            s.project_in_space(p)
+                && s.project_on_machine(p)
+                && (p.name.to_lowercase().contains(query)
+                    || p.threads.iter().any(|th| {
+                        s.thread_on_machine(th) && th.title.to_lowercase().contains(query)
+                    }))
         })
         && !s
             .recents
             .iter()
-            .any(|th| th.title.to_lowercase().contains(query))
+            .any(|th| s.thread_on_machine(th) && th.title.to_lowercase().contains(query))
 }
 
 /// Root overlay: group sheet > folders review > new

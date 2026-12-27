@@ -1716,6 +1716,9 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
         PaletteCall::DeleteSpace { space_id, .. } => {
             ("spaces.delete", json!({ "space_id": space_id }))
         }
+        PaletteCall::ReorderSpaces { space_ids, .. } => {
+            ("spaces.reorder", json!({ "space_ids": space_ids }))
+        }
         // v1 `moveProjectToSpace`: `spaces.place` with the
         // project descriptor when the instance is known,
         // else `projects.update {space_id}`. Repo identity
@@ -1926,7 +1929,9 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<PaletteOutc
         PaletteCall::PlaceProject { .. } if value.get("spaces").is_none() => {
             Ok(PaletteOutcome::default())
         }
-        PaletteCall::ListSpaces | PaletteCall::PlaceProject { .. } => {
+        PaletteCall::ListSpaces
+        | PaletteCall::PlaceProject { .. }
+        | PaletteCall::ReorderSpaces { .. } => {
             let rows = value
                 .get("spaces")
                 .and_then(Value::as_array)
@@ -8836,6 +8841,32 @@ mod tests {
         let parsed =
             parse_palette_result(&fallback, &json!({"id": "p1", "space_id": "sp0"})).unwrap();
         assert!(parsed.spaces.is_empty());
+        // v1 moveSpace: spaces.reorder {space_ids},
+        // answers the whole list by position.
+        let reorder = PaletteCall::ReorderSpaces {
+            space_ids: vec!["sp1".into(), "sp0".into()],
+            previous: vec!["sp0".into(), "sp1".into()],
+        };
+        assert_eq!(
+            palette_call_rpc(&reorder),
+            ("spaces.reorder", json!({"space_ids": ["sp1", "sp0"]}))
+        );
+        let parsed = parse_palette_result(
+            &reorder,
+            &json!({"spaces": [
+                {"id": "sp0", "name": "Personal", "color": "blue", "position": 1},
+                {"id": "sp1", "name": "Job", "color": "pink", "position": 0},
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed
+                .spaces
+                .iter()
+                .map(|sp| sp.id.as_str())
+                .collect::<Vec<_>>(),
+            ["sp1", "sp0"]
+        );
     }
 
     /// Add-secret calls carry v1 shapes: target checks
