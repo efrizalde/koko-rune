@@ -8783,6 +8783,44 @@ fn stop_pal_turn(s: &mut State) {
     s.stopping = true;
 }
 
+/// What can show through the composer (v1
+/// `composer/surface.ts` `useComposerSurface` at
+/// 7d6028d): solid unless the translucent pref is on and
+/// something is underneath (window material translucent
+/// or a window backdrop; Rune has no backdrop-blur
+/// substrate, so the alpha tint paints over what is
+/// under it instead of blurring it). Whole-window glass
+/// takes the frostMenu recipe (dark rgb(46,46,46) 0.66,
+/// light white 0.72, scaled by the Surface opacity over
+/// its 55/70 default, cap 1); other translucent takes
+/// v1's tint (dark rgba(49,49,50,0.82), light
+/// rgba(255,255,255,0.86)). Seeded scenes (solid
+/// material, no backdrop) keep the solid fill exactly.
+#[derive(Clone, Copy)]
+enum ComposerUnderlay {
+    Solid,
+    Tint,
+    Glass(Option<u8>),
+}
+
+fn composer_fill(underlay: ComposerUnderlay, t: Tokens) -> Color {
+    match underlay {
+        ComposerUnderlay::Solid => t.composer,
+        ComposerUnderlay::Glass(surface_opacity) => {
+            let (base, default) = if t.dark { (0.66, 55.0) } else { (0.72, 70.0) };
+            let scale = surface_opacity.map_or(1.0, |v| f32::from(v) / default);
+            let alpha = (base * scale).min(1.0);
+            if t.dark {
+                hue(0x002E_2E2E).alpha(alpha)
+            } else {
+                Color::WHITE.alpha(alpha)
+            }
+        }
+        ComposerUnderlay::Tint if t.dark => hue(0x0031_3132).alpha(0.82),
+        ComposerUnderlay::Tint => Color::WHITE.alpha(0.86),
+    }
+}
+
 pub(crate) fn composer(s: &State, t: Tokens) -> El {
     // Damaged thread (v1 9f61367 ThreadPage): the problem
     // row stands where the composer was; no composer, so
@@ -8820,6 +8858,34 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     // turn runs or an approval waits; the queued row
     // names any wait. Older daemon: follow-up wording.
     let pal_joins = pal.is_some() && s.features.pal_queue_join_supported;
+    // Composer shape (v1 `composer.shape`): 0 attached
+    // (default, parity-tuned), 1 flat, 2 legacy. The pick
+    // persisted since the theme-studio port but painted
+    // nothing; flat/legacy now paint v1's geometry.
+    let shape = s.settings.composer_style.min(2);
+    let legacy = shape == 2;
+    let flat = shape == 1;
+    // Narrow (dock open): v1's footer tab keeps only the
+    // icons; legacy radius drops to 14 compact (v1
+    // `usePaneCompact` ? COMPOSER_RADIUS : LEGACY_RADIUS).
+    let narrow = s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2;
+    let legacy_radius = if narrow { 14.0 } else { 19.2 };
+    let material = s.settings.window_material[usize::from(!t.dark)];
+    let variant = if t.dark {
+        theme::Variant::Dark
+    } else {
+        theme::Variant::Light
+    };
+    let underlay = if !s.settings.composer_translucent
+        || (!material.translucent && !s.settings.backgrounds.get(variant).active())
+    {
+        ComposerUnderlay::Solid
+    } else if material.translucent && !material.sidebar_only() {
+        ComposerUnderlay::Glass(material.surface_opacity)
+    } else {
+        ComposerUnderlay::Tint
+    };
+    let fill = composer_fill(underlay, t);
     let placeholder = if pal_joins {
         format!(
             "Message {}\u{2026}",
@@ -8844,6 +8910,8 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 &pal.name
             }
         )
+    } else if legacy {
+        "Ask anything, @ to mention, $ skills, or / commands".to_owned()
     } else {
         "Type / for commands".to_owned()
     };
@@ -8852,7 +8920,10 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .key("composer-editor")
             .label("Message")
             .color(t.text)
-            .placeholder(&placeholder, t.dim(0.36))
+            .placeholder(
+                &placeholder,
+                if legacy { t.muted(0.4) } else { t.dim(0.36) },
+            )
             .caret(
                 t.text,
                 // Selection: dark lime, light blue unchanged.
@@ -8865,12 +8936,12 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .on_edit(|s: &mut State| &mut s.draft)
             .on_input_paste(|s: &mut State, content, _| paste_into_composer(s, content))
             .on_submit(|s: &mut State, _: &mut Tx| send(s)),
-        1,
+        if legacy { 2 } else { 1 },
         6,
     )
     .grow(1.0)
     .shrink()
-    .mb(5.0);
+    .mb(if legacy { 0.0 } else { 5.0 });
     let ready = can_send(s);
     // Running-turn delivery pill (v1 #249): Queue rests as
     // the default, Steer when picked and the agent takes
@@ -8907,116 +8978,169 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     } else {
         row().size(0.0, 0.0)
     };
+    // Legacy is one card (v1 drop-zone): editor area on
+    // top, footer inside the same border below; the pill
+    // paints the card top, the strip its bottom. Flat is
+    // the attached pill with all corners rounded and a
+    // plain footer (no hanging tab).
     let mut pill = col()
         .key("composer-pill")
         .on_drop_files(|s: &mut State, files, _| attach_paths(s, files))
-        .w_full()
-        .padding(7.0)
-        .corners(if pal.is_some() {
+        .w_full();
+    pill = if legacy {
+        pill.pt(14.0).pb(8.0).px(16.0)
+    } else {
+        pill.padding(7.0)
+    };
+    pill = pill
+        .corners(if legacy && pal.is_some() {
+            [legacy_radius; 4]
+        } else if legacy {
+            [legacy_radius, legacy_radius, 0.0, 0.0]
+        } else if pal.is_some() || flat {
             [14.0, 14.0, 14.0, 14.0]
         } else {
             [14.0, 14.0, 0.0, 14.0]
         })
         .opacity(1.0)
-        .fill(t.composer)
-        .border(1.0, t.wash(0.08))
-        .shadow(1.0, 6.0, Color::BLACK.alpha(0.03));
+        .fill(fill);
+    pill = if legacy && pal.is_none() {
+        pill.border_sides(
+            [1.0, 1.0, 0.0, 1.0],
+            t.wash(if t.dark { 0.052 } else { 0.076 }),
+        )
+    } else if legacy {
+        pill.border(1.0, t.wash(if t.dark { 0.052 } else { 0.076 }))
+    } else {
+        pill.border(1.0, t.wash(0.08))
+            .shadow(1.0, 6.0, Color::BLACK.alpha(0.03))
+    };
     if !current_quotes(s).is_empty() {
         pill = pill.child(quote_chips(s, t));
     }
     if !s.attachments.is_empty() {
         pill = pill.child(attachments_row(s, t));
     }
+    // Legacy moves add + send into the footer inside the
+    // card (v1 `legacyControls`); chat-only keeps them in
+    // the editor row. Build once, place by shape.
+    let add_btn = el()
+        .key("composer-add")
+        .role("button")
+        .label("Add attachment")
+        .size(30.0, 30.0)
+        .radius(15.0)
+        .center()
+        .hover(t.wash(0.05))
+        .press_fill(t.wash(0.08))
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            // v1 + opens the add menu; with no
+            // other machine to share a clipboard
+            // with it stays the file picker.
+            if clipboard_targets_of(s).is_empty() {
+                let options = rune::FileDialogOptions {
+                    title: "Add attachment".into(),
+                    ..Default::default()
+                };
+                tx.open_files(options, |s: &mut State, result, _| match result {
+                    Ok(Some(files)) => attach_paths(s, &files),
+                    Ok(None) => {}
+                    Err(err) => {
+                        s.send_error = Some(format!("File picker failed: {err}"));
+                    }
+                });
+            } else {
+                s.add_menu_open = !s.add_menu_open;
+                s.picker_open = false;
+                s.perm_open = false;
+                s.interaction_open = false;
+            }
+        })
+        .child(icon(&PLUS, 16.0).color(t.pack(0x0073_BBF7)));
+    let send_cluster = {
+        // Pal dual send (v1 ComposerSubmit): while
+        // a turn runs, a typed follow-up queues
+        // beside Stop; with nothing typed the one
+        // button is Stop.
+        let send_btn = el()
+            .key("send")
+            .role("button")
+            .label(if s.send_busy { "Sending" } else { "Send" })
+            .size(30.0, 30.0)
+            .radius(15.0)
+            .center()
+            .fill(if ready { t.text } else { t.wash(0.037) })
+            .hover(if ready { t.dim(0.85) } else { t.wash(0.06) })
+            .on_press(send)
+            .child(icon(&ARROW_UP, 16.0).color(if ready { t.composer } else { t.dim(0.55) }));
+        let stop_btn = el()
+            .key("pal-stop")
+            .role("button")
+            .label(if s.stopping { "Stopping" } else { "Stop" })
+            .size(30.0, 30.0)
+            .radius(15.0)
+            .center()
+            .fill(t.text)
+            .hover(t.dim(0.85))
+            .on_press(stop_pal_turn)
+            .child(el().size(10.0, 10.0).radius(2.0).fill(t.composer));
+        if pal.is_some() && composer_running(s) && !s.send_busy {
+            if ready {
+                row()
+                    .items_center()
+                    .gap(4.0)
+                    .child(send_btn)
+                    .child(stop_btn)
+            } else {
+                row().child(stop_btn)
+            }
+        } else {
+            row().child(send_btn)
+        }
+    };
+    let in_footer = legacy && pal.is_none();
+    let (pill_add, footer_add) = if in_footer {
+        (el().size(0.0, 0.0), add_btn)
+    } else {
+        (add_btn, el().size(0.0, 0.0))
+    };
+    let (pill_send, footer_send) = if in_footer {
+        (el().size(0.0, 0.0), send_cluster)
+    } else {
+        (send_cluster, el().size(0.0, 0.0))
+    };
     let pill = pill.child(
         row()
             .key("composer-editor-row")
             .w_full()
             .items_end()
             .gap(6.0)
-            .child(
-                el().key("composer-add")
-                    .role("button")
-                    .label("Add attachment")
-                    .size(30.0, 30.0)
-                    .radius(15.0)
-                    .center()
-                    .hover(t.wash(0.05))
-                    .press_fill(t.wash(0.08))
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        // v1 + opens the add menu; with no
-                        // other machine to share a clipboard
-                        // with it stays the file picker.
-                        if clipboard_targets_of(s).is_empty() {
-                            let options = rune::FileDialogOptions {
-                                title: "Add attachment".into(),
-                                ..Default::default()
-                            };
-                            tx.open_files(options, |s: &mut State, result, _| match result {
-                                Ok(Some(files)) => attach_paths(s, &files),
-                                Ok(None) => {}
-                                Err(err) => {
-                                    s.send_error = Some(format!("File picker failed: {err}"));
-                                }
-                            });
-                        } else {
-                            s.add_menu_open = !s.add_menu_open;
-                            s.picker_open = false;
-                            s.perm_open = false;
-                            s.interaction_open = false;
-                        }
-                    })
-                    .child(icon(&PLUS, 16.0).color(t.pack(0x0073_BBF7))),
-            )
+            .child(pill_add)
             .child(editor)
             .child(delivery_pill)
-            .child({
-                // Pal dual send (v1 ComposerSubmit): while
-                // a turn runs, a typed follow-up queues
-                // beside Stop; with nothing typed the one
-                // button is Stop.
-                let send_btn = el()
-                    .key("send")
-                    .role("button")
-                    .label(if s.send_busy { "Sending" } else { "Send" })
-                    .size(30.0, 30.0)
-                    .radius(15.0)
-                    .center()
-                    .fill(if ready { t.text } else { t.wash(0.037) })
-                    .hover(if ready { t.dim(0.85) } else { t.wash(0.06) })
-                    .on_press(send)
-                    .child(icon(&ARROW_UP, 16.0).color(if ready {
-                        t.composer
-                    } else {
-                        t.dim(0.55)
-                    }));
-                let stop_btn = el()
-                    .key("pal-stop")
-                    .role("button")
-                    .label(if s.stopping { "Stopping" } else { "Stop" })
-                    .size(30.0, 30.0)
-                    .radius(15.0)
-                    .center()
-                    .fill(t.text)
-                    .hover(t.dim(0.85))
-                    .on_press(stop_pal_turn)
-                    .child(el().size(10.0, 10.0).radius(2.0).fill(t.composer));
-                if pal.is_some() && composer_running(s) && !s.send_busy {
-                    if ready {
-                        row()
-                            .items_center()
-                            .gap(4.0)
-                            .child(send_btn)
-                            .child(stop_btn)
-                    } else {
-                        row().child(stop_btn)
-                    }
-                } else {
-                    row().child(send_btn)
-                }
-            }),
+            .child(pill_send),
     );
-    // Narrow (dock open): v1's footer tab keeps only the icons.
-    let narrow = s.dock.open || s.rest.terminal_open || s.rest.panes.len() == 2;
+    let permission_chip = chip(
+        "permission-chip",
+        if s.permission == 0 { &LOCK } else { &SHIELD },
+        t.pack(0x0082_DAA5),
+        if narrow {
+            ""
+        } else {
+            PERMISSION_MODES[s.permission].0
+        },
+        t,
+        |s: &mut State| {
+            s.perm_open = !s.perm_open;
+            s.picker_open = false;
+            s.interaction_open = false;
+        },
+    );
+    let (tab_permission, footer_permission) = if legacy {
+        (el().size(0.0, 0.0), permission_chip)
+    } else {
+        (permission_chip, el().size(0.0, 0.0))
+    };
     let mut tab = row()
         .key("composer-modes")
         // Bottom border y406 in the centred draft
@@ -9029,31 +9153,41 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         // x558 narrow) with a square top-left under the
         // pill; the extra left padding widens the tab
         // leftwards without moving its contents.
-        .pl(if narrow { 18.0 } else { 30.0 })
-        .pr(8.0)
-        .corners([0.0, 0.0, 10.0, 10.0])
-        .fill(t.composer)
+        // Attached widens the tab leftwards (pl above);
+        // flat/legacy footer tab is plain (v1 paddingLeft
+        // 4, no fill/border, radius 14): the strip paints
+        // the legacy card bottom, flat paints nothing.
+        .pl(if legacy || flat {
+            10.0
+        } else if narrow {
+            18.0
+        } else {
+            30.0
+        })
+        .pr(if legacy || flat { 6.0 } else { 8.0 })
+        .corners(if legacy || flat {
+            [14.0, 14.0, 14.0, 14.0]
+        } else {
+            [0.0, 0.0, 10.0, 10.0]
+        })
+        .fill(if legacy || flat {
+            Color::TRANSPARENT
+        } else {
+            fill
+        })
         // No top border: the tab hangs off the pill
         // (refs paint white straight through y758).
-        .border_sides([0.0, 1.0, 1.0, 1.0], t.wash(0.08))
+        .border_sides(
+            if legacy || flat {
+                [0.0, 0.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 1.0, 1.0]
+            },
+            t.wash(0.08),
+        )
         .child(el().size(13.0, 13.0).radius(6.5).border(1.5, t.dim(0.25)))
         .child(el().w(4.0))
-        .child(chip(
-            "permission-chip",
-            if s.permission == 0 { &LOCK } else { &SHIELD },
-            t.pack(0x0082_DAA5),
-            if narrow {
-                ""
-            } else {
-                PERMISSION_MODES[s.permission].0
-            },
-            t,
-            |s: &mut State| {
-                s.perm_open = !s.perm_open;
-                s.picker_open = false;
-                s.interaction_open = false;
-            },
-        ));
+        .child(tab_permission);
     let model_label = s.model.as_deref().unwrap_or_else(|| agent_name(s, s.agent));
     let mut model_chip = row()
         .key("model-chip")
@@ -9097,7 +9231,11 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
     // The pill's bottom border paints straight across
     // the tab top (y758); refs paint composer white
     // through it where the tab hangs. Overlay 1px.
-    tab = tab.child(el().h(1.0).w_full().fill(t.composer).absolute(0.0, -1.0));
+    tab = tab.child(if legacy || flat {
+        el().size(0.0, 0.0)
+    } else {
+        el().h(1.0).w_full().fill(fill).absolute(0.0, -1.0)
+    });
     let mut composer_col = col().key("composer").w_full();
     // /btw cards above the composer (v1 AsideStack): this
     // thread's side questions, oldest first, dismissible.
@@ -9244,13 +9382,29 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
         // Chat-only: no footer strip/tab under the pill.
         return composer_col.child(pill);
     }
+    // Legacy strip is the card bottom (v1 footer inside
+    // the drop-zone: padding 6/6/10, minHeight 36): same
+    // fill/border as the pill top, bottom corners only.
+    let mut strip = row()
+        .key("composer-strip")
+        .h(if legacy { 46.0 } else { 35.0 })
+        .items_center()
+        .gap(if legacy { 4.0 } else { 14.0 })
+        .pl(if legacy { 6.0 } else { 14.0 });
+    if legacy {
+        strip = strip
+            .pr(6.0)
+            .pb(10.0)
+            .corners([0.0, 0.0, legacy_radius, legacy_radius])
+            .fill(fill)
+            .border_sides(
+                [0.0, 1.0, 1.0, 1.0],
+                t.wash(if t.dark { 0.052 } else { 0.076 }),
+            );
+    }
     composer_col.child(pill).child(
-        row()
-            .key("composer-strip")
-            .h(35.0)
-            .items_center()
-            .gap(14.0)
-            .pl(14.0)
+        strip
+            .child(footer_add)
             .child(
                 // Interaction picker (#111): v1's bare
                 // icon-only chip (message / list-todo /
@@ -9377,8 +9531,10 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                     ))
             })
             .child(icon(&KEYBOARD, 16.0).color(t.dim(0.55)))
+            .child(footer_permission)
             .child(el().grow(1.0))
-            .child(tab),
+            .child(tab)
+            .child(footer_send),
     )
 }
 
@@ -18579,6 +18735,22 @@ fn main() {
             ("composer-typed-dark", |s: &mut State| {
                 seed_composer(s, Mode::Dark);
             }),
+            ("composer-flat", |s: &mut State| {
+                seed_composer(s, Mode::Light);
+                s.settings.composer_style = 1;
+            }),
+            ("composer-flat-dark", |s: &mut State| {
+                seed_composer(s, Mode::Dark);
+                s.settings.composer_style = 1;
+            }),
+            ("composer-legacy", |s: &mut State| {
+                seed_composer(s, Mode::Light);
+                s.settings.composer_style = 2;
+            }),
+            ("composer-legacy-dark", |s: &mut State| {
+                seed_composer(s, Mode::Dark);
+                s.settings.composer_style = 2;
+            }),
             ("picker-open", |s: &mut State| seed_picker(s, Mode::Light)),
             ("picker-open-dark", |s: &mut State| {
                 seed_picker(s, Mode::Dark)
@@ -19080,6 +19252,72 @@ mod tests {
         s.thread_at_mut(idx).unwrap().machine_id = None;
         s.new_chat = true;
         assert!(wt_merge_target(&s).is_none());
+    }
+
+    #[test]
+    fn composer_fill_translucent_gates() {
+        let light = Tokens::of(Mode::Light);
+        let dark = Tokens::of(Mode::Dark);
+        // Solid underlay: the solid token, both variants.
+        assert_eq!(
+            composer_fill(ComposerUnderlay::Solid, light),
+            light.composer
+        );
+        assert_eq!(composer_fill(ComposerUnderlay::Solid, dark), dark.composer);
+        // Backdrop/sidebar-only tint alphas.
+        assert_eq!(composer_fill(ComposerUnderlay::Tint, light).a, 0.86);
+        assert_eq!(composer_fill(ComposerUnderlay::Tint, dark).a, 0.82);
+        // Whole-window glass: frostMenu recipe, surface
+        // opacity scales over the 55/70 default, cap 1.
+        assert_eq!(composer_fill(ComposerUnderlay::Glass(None), dark).a, 0.66);
+        assert_eq!(
+            composer_fill(ComposerUnderlay::Glass(Some(35)), light).a,
+            0.36
+        );
+        assert_eq!(
+            composer_fill(ComposerUnderlay::Glass(Some(100)), dark).a,
+            1.0
+        );
+    }
+
+    #[test]
+    fn composer_shapes_place_footer_controls() {
+        // Attached/flat: add + send in the editor row.
+        // Legacy: both move into the footer inside the
+        // card, below the editor (v1 legacyControls).
+        for (style, in_footer) in [(0, false), (1, false), (2, true)] {
+            let mut state = State::default();
+            seed_composer(&mut state, Mode::Light);
+            state.settings.composer_style = style;
+            let env = Env {
+                system_dark: false,
+                scale: 1.0,
+            };
+            let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+            rt.frame(0.0);
+            let (_, editor_y) = rt.find("composer-editor").expect("editor");
+            let (_, add_y) = rt.find("composer-add").expect("add");
+            let (_, send_y) = rt.find("send").expect("send");
+            let (_, perm_y) = rt.find("permission-chip").expect("permission");
+            if in_footer {
+                assert!(
+                    add_y > editor_y + 20.0,
+                    "legacy add in footer: {add_y} vs {editor_y}"
+                );
+                assert!(send_y > editor_y + 20.0, "legacy send in footer");
+                assert!((perm_y - add_y).abs() < 20.0, "legacy permission with add");
+            } else {
+                assert!(
+                    (add_y - editor_y).abs() < 20.0,
+                    "style {style} add in editor row"
+                );
+                assert!(
+                    (send_y - editor_y).abs() < 20.0,
+                    "style {style} send in editor row"
+                );
+                assert!(perm_y > editor_y + 20.0, "style {style} permission in tab");
+            }
+        }
     }
 
     #[test]
