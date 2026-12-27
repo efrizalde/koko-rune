@@ -8112,6 +8112,7 @@ mod tests {
             inbound: false,
             last_seq: 0,
             group_members: false,
+            tags: Vec::new(),
         }
     }
 

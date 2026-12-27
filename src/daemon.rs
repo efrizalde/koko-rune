@@ -252,6 +252,35 @@ pub struct ThreadRow {
     /// Group thread (wire `members` snapshot non-empty);
     /// only group threads raise mention reminders.
     pub group_members: bool,
+    /// Person's own labels (wire `tags`, #307), normalized
+    /// like v1 `normalizeThreadTags`.
+    pub tags: Vec<String>,
+}
+
+/// v1 `normalizeThreadTags` (#307): trimmed, inner
+/// whitespace collapsed, empties and case-insensitive
+/// duplicates dropped (first spelling wins), each tag cut
+/// to 24 chars, list cut to 8.
+pub fn normalize_tags(tags: Vec<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let cleaned: String = tag
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(24)
+            .collect();
+        let cleaned = cleaned.trim_end().to_owned();
+        if cleaned.is_empty() || out.iter().any(|kept| kept.eq_ignore_ascii_case(&cleaned)) {
+            continue;
+        }
+        out.push(cleaned);
+        if out.len() == 8 {
+            break;
+        }
+    }
+    out
 }
 
 /// "Compare 1 of 3" per live comparison run, oldest first
@@ -1854,6 +1883,12 @@ fn parse_lists(projects: &Value, threads: &Value) -> Lists {
                         .get("members")
                         .and_then(Value::as_array)
                         .is_some_and(|members| !members.is_empty()),
+                    tags: normalize_tags(
+                        row.get("tags")
+                            .and_then(Value::as_array)
+                            .map(|tags| tags.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                            .unwrap_or_default(),
+                    ),
                 })
                 .collect()
         })
@@ -5277,6 +5312,24 @@ fn serve_session(client: &mut Client<'_>, ever_connected: &mut bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_tags_matches_v1_bounds() {
+        assert_eq!(
+            normalize_tags(vec!["  Urgent  now ", "urgent now", "", "beta"]),
+            vec!["Urgent now", "beta"]
+        );
+        assert_eq!(normalize_tags(vec!["x".repeat(30).as_str()])[0].len(), 24);
+        assert_eq!(
+            normalize_tags(
+                (0..10)
+                    .map(|i| ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"][i])
+                    .collect()
+            )
+            .len(),
+            8
+        );
+    }
 
     #[test]
     fn normalizes_addresses() {

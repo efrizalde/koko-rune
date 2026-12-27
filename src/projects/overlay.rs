@@ -5,9 +5,10 @@
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text, text_input};
 
 use super::{
-    Candidate, Create, Filter, Menu, Sheet, View, derive_name, folder_panel_failed,
-    picked_group_folder, picked_repository_folders, roots_supported, selection_helper,
-    submit_create, submit_folders_review, submit_new_project, submit_sheet, toggle_candidate,
+    Candidate, Create, Filter, Menu, Sheet, View, all_tags, derive_name, folder_panel_failed,
+    picked_group_folder, picked_repository_folders, provider_label, roots_supported,
+    selection_helper, submit_create, submit_folders_review, submit_new_project, submit_sheet,
+    thread_agents, toggle_candidate,
 };
 use crate::{CHECK, MARK, SEARCH, State, Tokens, font, glyph, label};
 
@@ -24,6 +25,10 @@ fn accent(t: Tokens) -> Color {
 static ACTIVITY: Icon = glyph(
     "activity",
     r#"<path d="M3 12h4l2.5-6 4 12L16 12h5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static TAG: Icon = glyph(
+    "tag",
+    r#"<path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9-9-9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="7.5" cy="7.5" r="1.6" fill="currentColor"/>"#,
 );
 pub static FOLDERS: Icon = glyph(
     "folders",
@@ -173,7 +178,76 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
             },
         ));
     }
-    if ui.filtering() {
+    // v1 Agent/Tag dimensions (`rows.tsx` SectionLabel):
+    // Agent lists only past one kind, Tag only with tags
+    // in use; picking keeps the menu open so dimensions
+    // compose, like v1's checkbox-style menu.
+    let threads = || {
+        s.projects
+            .iter()
+            .flat_map(|p| p.threads.iter())
+            .chain(s.recents.iter())
+    };
+    let agents = thread_agents(
+        threads().map(|th| th.provider_kind.as_str()),
+        ui.agent.as_deref(),
+    );
+    if agents.len() > 1 {
+        menu = menu.child(separator(t)).child(
+            label("Agent", 12.0, 500.0, t.dim(0.55))
+                .px(8.0)
+                .pt(6.0)
+                .pb(2.0),
+        );
+        menu = menu.child(menu_item(
+            "filter-agent-all",
+            None,
+            "All agents",
+            Some(ui.agent.is_none()),
+            t,
+            |s: &mut State| s.projects_ui.agent = None,
+        ));
+        for kind in agents {
+            let checked = ui.agent.as_deref() == Some(kind.as_str());
+            menu = menu.child(menu_item(
+                &format!("filter-agent-{kind}"),
+                None,
+                provider_label(&kind),
+                Some(checked),
+                t,
+                move |s: &mut State| s.projects_ui.agent = Some(kind.clone()),
+            ));
+        }
+    }
+    let tags = all_tags(threads().flat_map(|th| th.tags.iter().map(String::as_str)));
+    if !tags.is_empty() {
+        menu = menu.child(separator(t)).child(
+            label("Tag", 12.0, 500.0, t.dim(0.55))
+                .px(8.0)
+                .pt(6.0)
+                .pb(2.0),
+        );
+        menu = menu.child(menu_item(
+            "filter-tag-all",
+            None,
+            "All tags",
+            Some(ui.tag.is_none()),
+            t,
+            |s: &mut State| s.projects_ui.tag = None,
+        ));
+        for tag in tags {
+            let checked = ui.tag.as_deref() == Some(tag.as_str());
+            menu = menu.child(menu_item(
+                &format!("filter-tag-{tag}"),
+                Some(&TAG),
+                &tag,
+                Some(checked),
+                t,
+                move |s: &mut State| s.projects_ui.tag = Some(tag.clone()),
+            ));
+        }
+    }
+    if ui.dimensions() {
         menu = menu.child(separator(t)).child(menu_item(
             "filter-clear",
             None,
@@ -181,7 +255,7 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
             None,
             t,
             |s: &mut State| {
-                s.projects_ui.filter = Filter::All;
+                s.projects_ui.clear_filters();
                 s.projects_ui.menu = Menu::None;
             },
         ));

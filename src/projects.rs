@@ -186,6 +186,12 @@ pub struct Create {
 pub struct Ui {
     pub view: View,
     pub filter: Filter,
+    /// Agent dimension (v1 `SidebarFilter.agent`): only
+    /// threads of this provider kind paint.
+    pub agent: Option<String>,
+    /// Tag dimension (v1 `SidebarFilter.tag`): only
+    /// threads carrying this tag paint (case-insensitive).
+    pub tag: Option<String>,
     /// Bell attention filter (v1 `attentionFilter`): only
     /// threads needing attention paint, in both views.
     pub attention: bool,
@@ -234,16 +240,62 @@ pub struct Ui {
 
 impl Ui {
     pub fn filtering(&self) -> bool {
-        self.filter != Filter::All || self.attention
+        self.filter != Filter::All || self.agent.is_some() || self.tag.is_some() || self.attention
     }
 
-    /// Header summary while filtering (v1 `filterSummary`).
-    pub fn summary(&self) -> Option<&'static str> {
-        match self.filter {
+    /// v1 `isFiltering` (the bell is separate there): the
+    /// three filter dimensions, for summary/empty copy.
+    pub fn dimensions(&self) -> bool {
+        self.filter != Filter::All || self.agent.is_some() || self.tag.is_some()
+    }
+
+    /// Header summary while filtering (v1 `filterSummary`):
+    /// "Pinned", "Codex", "urgent", "Pinned Codex · urgent".
+    pub fn summary(&self) -> Option<String> {
+        if !self.dimensions() {
+            return None;
+        }
+        let threads = match self.filter {
             Filter::All => None,
             Filter::Pinned => Some("Pinned"),
             Filter::Working => Some("Working"),
+        };
+        let head = [threads, self.agent.as_deref().map(provider_label)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let parts = [(!head.is_empty()).then_some(head), self.tag.clone()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        Some(parts.join(" \u{b7} "))
+    }
+
+    /// Empty-list copy (v1 `filterEmptyText`); the bell
+    /// alone keeps its caught-up line at the call site.
+    pub fn empty_text(&self) -> String {
+        let agent = self
+            .agent
+            .as_deref()
+            .map(|kind| format!("{} ", provider_label(kind)))
+            .unwrap_or_default();
+        if let Some(tag) = &self.tag {
+            return format!("No {agent}threads tagged {tag}");
         }
+        match self.filter {
+            Filter::Pinned => format!("No pinned {agent}threads"),
+            Filter::Working => format!("No {agent}threads are working"),
+            Filter::All => format!("No {agent}threads"),
+        }
+    }
+
+    /// v1 Clear filters (`DEFAULT_FILTER`): all three
+    /// dimensions reset; the bell is not a dimension.
+    pub fn clear_filters(&mut self) {
+        self.filter = Filter::All;
+        self.agent = None;
+        self.tag = None;
     }
 }
 
@@ -262,6 +314,14 @@ pub fn thread_visible(status: Status, filter: Filter) -> bool {
 /// `buildRows` `shown` set: both narrow together).
 pub fn shown(th: &crate::Thread, ui: &Ui) -> bool {
     thread_visible(th.status, ui.filter)
+        && ui
+            .agent
+            .as_deref()
+            .is_none_or(|kind| th.provider_kind == kind)
+        && ui
+            .tag
+            .as_deref()
+            .is_none_or(|tag| th.tags.iter().any(|kept| kept.eq_ignore_ascii_case(tag)))
         && (!ui.attention
             || crate::attention_rank(
                 th,
@@ -281,6 +341,51 @@ pub fn project_visible(p: &crate::Project, ui: &Ui) -> bool {
         return true;
     }
     !ui.filtering() && !ui.hide_empty && p.threads.is_empty()
+}
+
+/// v1 `providerLabel` (`sidebar/model.ts`).
+pub fn provider_label(kind: &str) -> &str {
+    match kind {
+        "claude-code" => "Claude Code",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        "pi" => "pi",
+        "omp" => "Oh My Pi",
+        "cursor" => "Cursor",
+        "grok-build" => "Grok Build",
+        "muse" => "Muse Code",
+        other => other,
+    }
+}
+
+/// Agents to filter by (v1 `threadAgents`): kinds that
+/// have threads, plus the chosen one, label-sorted.
+/// Seed rows carry no kind and never list.
+pub fn thread_agents<'a>(
+    kinds: impl Iterator<Item = &'a str>,
+    chosen: Option<&str>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for kind in kinds.chain(chosen) {
+        if !kind.is_empty() && !out.iter().any(|kept| kept == kind) {
+            out.push(kind.to_owned());
+        }
+    }
+    out.sort_by(|a, b| provider_label(a).cmp(provider_label(b)));
+    out
+}
+
+/// Every tag in use (v1 `allThreadTags`): first spelling
+/// wins, sorted for the filter menu.
+pub fn all_tags<'a>(tags: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        if !out.iter().any(|kept| kept.eq_ignore_ascii_case(tag)) {
+            out.push(tag.to_owned());
+        }
+    }
+    out.sort_by_key(|tag| tag.to_lowercase());
+    out
 }
 
 /// Folder basename as the default project name (v1 daemon
@@ -969,12 +1074,12 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
             );
         return Some(block);
     }
-    let (text, action): (&str, EmptyAction) =
+    let (text, action): (String, EmptyAction) =
         if s.active_machine().is_some() && !s.projects.is_empty() && !ui.filtering() {
             // Machine filter hid every project (none has a
             // checkout there yet); clearing it is the way back.
             (
-                "No projects on this machine",
+                "No projects on this machine".to_owned(),
                 Some((
                     "All machines",
                     (|s: &mut State| s.settings.machine_filter = None) as fn(&mut State),
@@ -982,30 +1087,30 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
             )
         } else if ui.filtering() {
             (
-                match ui.filter {
-                    Filter::Pinned => "No pinned threads",
-                    Filter::Working => "No threads are working",
+                if ui.dimensions() {
+                    ui.empty_text()
+                } else {
                     // Bell alone (v1 `__caught-up` row).
-                    Filter::All => "You're all caught up. No threads need attention.",
+                    "You're all caught up. No threads need attention.".to_owned()
                 },
                 Some((
                     "Show all threads",
                     (|s: &mut State| {
-                        s.projects_ui.filter = Filter::All;
+                        s.projects_ui.clear_filters();
                         s.projects_ui.attention = false;
                     }) as fn(&mut State),
                 )),
             )
         } else if ui.hide_empty && !s.projects.is_empty() {
             (
-                "All projects are empty",
+                "All projects are empty".to_owned(),
                 Some((
                     "Show empty projects",
                     (|s: &mut State| s.projects_ui.hide_empty = false) as fn(&mut State),
                 )),
             )
         } else {
-            ("No projects yet", None)
+            ("No projects yet".to_owned(), None)
         };
     let mut row_ = row()
         .key("projects-empty")
@@ -1013,7 +1118,7 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
         .gap(6.0)
         .px(14.0)
         .py(8.0)
-        .child(label(text, 14.0, 400.0, t.dim(0.6)));
+        .child(label(&text, 14.0, 400.0, t.dim(0.6)));
     if let Some((name, run)) = action {
         row_ = row_.child(
             row()
@@ -1081,6 +1186,53 @@ mod tests {
         assert!(project_visible(empty, &s.projects_ui));
         s.projects_ui.hide_empty = true;
         assert!(!project_visible(empty, &s.projects_ui));
+    }
+
+    #[test]
+    fn agent_and_tag_dimensions_narrow_and_summarize() {
+        let mut s = State::default();
+        s.projects[0].threads[0].provider_kind = "codex".to_owned();
+        s.projects[0].threads[0].tags = vec!["Urgent".to_owned()];
+        s.projects[1].threads[0].provider_kind = "claude-code".to_owned();
+        // Agent alone: only Alpha paints; summary/empty copy
+        // are v1 filterSummary/filterEmptyText.
+        s.projects_ui.agent = Some("codex".to_owned());
+        assert!(s.projects_ui.filtering() && s.projects_ui.dimensions());
+        assert!(project_visible(&s.projects[0], &s.projects_ui));
+        assert!(!project_visible(&s.projects[1], &s.projects_ui));
+        assert_eq!(s.projects_ui.summary().as_deref(), Some("Codex"));
+        assert_eq!(s.projects_ui.empty_text(), "No Codex threads");
+        // Tag matches case-insensitively and composes.
+        s.projects_ui.tag = Some("urgent".to_owned());
+        s.projects_ui.filter = Filter::Pinned;
+        assert_eq!(
+            s.projects_ui.summary().as_deref(),
+            Some("Pinned Codex \u{b7} urgent")
+        );
+        assert_eq!(s.projects_ui.empty_text(), "No Codex threads tagged urgent");
+        s.projects_ui.agent = Some("claude-code".to_owned());
+        assert!(!project_visible(&s.projects[0], &s.projects_ui));
+        // Clear resets all three dimensions, not the bell.
+        s.projects_ui.attention = true;
+        s.projects_ui.clear_filters();
+        assert!(!s.projects_ui.dimensions());
+        assert!(s.projects_ui.summary().is_none());
+        assert!(s.projects_ui.attention);
+        // Menu lists: label-sorted agents (+chosen), tags
+        // first-spelling sorted; seed kinds never list.
+        assert_eq!(
+            thread_agents(
+                ["codex", "", "claude-code", "codex"].into_iter(),
+                Some("pi")
+            ),
+            vec!["claude-code", "codex", "pi"]
+        );
+        assert_eq!(
+            all_tags(["Urgent", "urgent", "beta"].into_iter()),
+            vec!["beta", "Urgent"]
+        );
+        assert_eq!(provider_label("omp"), "Oh My Pi");
+        assert_eq!(provider_label("custom"), "custom");
     }
 
     #[test]
