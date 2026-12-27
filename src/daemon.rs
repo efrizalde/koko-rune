@@ -1935,7 +1935,7 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<PaletteOutc
             let rows = value
                 .get("spaces")
                 .and_then(Value::as_array)
-                .ok_or_else(|| "spaces.list answered without spaces".to_owned())?;
+                .ok_or_else(|| "spaces call answered without spaces".to_owned())?;
             let mut spaces: Vec<(i64, Space)> = rows
                 .iter()
                 .filter_map(|row| {
