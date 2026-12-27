@@ -37,8 +37,8 @@ use crate::dock_rpc::{
 };
 use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
 use crate::rest::{
-    PaletteCall, PaletteOutcome, SecretTarget, Space, Task, TaskBatchSettle, TaskCall, TaskRun,
-    TaskStatus, relative_when, split_criteria,
+    PaletteCall, PaletteOutcome, SecretTarget, Space, Task, TaskBatchSettle, TaskCall, TaskFailure,
+    TaskProblem, TaskRun, TaskStatus, relative_when, split_criteria,
 };
 use crate::search_rpc::{SearchData, SearchFetch, parse_archived, parse_find};
 use tungstenite::client::IntoClientRequest;
@@ -709,7 +709,7 @@ pub enum Event {
     /// `tasks.items.list` settled (bootstrap or retry):
     /// rows replace, or the failure line (v1 LoadFailure /
     /// problem line; prior rows stay on a refresh failure).
-    TasksList(Result<Vec<Task>, String>),
+    TasksList(Result<Vec<Task>, TaskFailure>),
     /// One queued tasks mutation settled; `call` echoes the
     /// request so the page folds the right settle. `Ok`
     /// carries the daemon's task (create/update/restore),
@@ -718,7 +718,7 @@ pub enum Event {
         /// The call that settled.
         call: Box<TaskCall>,
         /// Daemon task / deleted, or the failure line.
-        result: Result<Option<Task>, String>,
+        result: Result<Option<Task>, TaskFailure>,
         /// `send_batch` started/skipped payload; `None`
         /// for every other call.
         batch: Option<TaskBatchSettle>,
@@ -1300,13 +1300,24 @@ fn jitter_unit() -> f64 {
 // ------------------------------------------------------------------- frames
 
 /// One RPC error answer: the message every surface names,
-/// plus the daemon `data.problem` (kind, subject) when it
-/// sent one — v1 `problemOf`; a steer refused because its
-/// turn ended is conflict/`steer_turn_ended`.
+/// its code, plus the daemon `data.problem` when it sent
+/// one this client knows — v1 `problemOf`; a steer refused
+/// because its turn ended is conflict/`steer_turn_ended`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RpcError {
     message: String,
-    problem: Option<(String, String)>,
+    code: Option<i64>,
+    problem: Option<Box<TaskProblem>>,
+}
+
+impl From<RpcError> for TaskFailure {
+    fn from(error: RpcError) -> Self {
+        Self {
+            message: error.message,
+            code: error.code,
+            problem: error.problem,
+        }
+    }
 }
 
 /// One inbound JSON-RPC frame, classified.
@@ -1357,20 +1368,49 @@ fn parse_frame(text: &str) -> Frame {
             .and_then(Value::as_str)
             .unwrap_or("daemon error")
             .to_owned();
+        let code = error.get("code").and_then(Value::as_i64);
         let problem = error
             .get("data")
             .and_then(|data| data.get("problem"))
             .and_then(|problem| {
                 let kind = problem.get("kind").and_then(Value::as_str)?;
-                let subject = problem
-                    .get("subject")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                Some((kind.to_owned(), subject.to_owned()))
+                // v1 `problemOf`: an unknown kind is no
+                // problem; legacy sorting words it instead.
+                if !matches!(
+                    kind,
+                    "tool_missing"
+                        | "signed_out"
+                        | "permission"
+                        | "offline"
+                        | "conflict"
+                        | "invalid_input"
+                        | "not_found"
+                        | "update_needed"
+                        | "internal"
+                ) {
+                    return None;
+                }
+                let field = |key: &str| {
+                    problem
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                };
+                Some(Box::new(TaskProblem {
+                    kind: kind.to_owned(),
+                    subject: field("subject"),
+                    title: field("title"),
+                    hint: field("hint"),
+                }))
             });
         return Frame::Response {
             id,
-            result: Err(RpcError { message, problem }),
+            result: Err(RpcError {
+                message,
+                code,
+                problem,
+            }),
         };
     }
     Frame::Response {
@@ -3123,9 +3163,11 @@ impl Client<'_> {
     /// failure line settle into the page, session stands.
     fn fetch_tasks(&mut self) -> Result<(), End> {
         self.tasks_in_flight = Some(TaskCall::List);
-        let answered = self.call_rpc("tasks.items.list", json!({}));
+        let answered = self.call_rpc_full("tasks.items.list", json!({}));
         self.tasks_in_flight = None;
-        let result = answered?.map(|value| parse_tasks(&value, now_secs()));
+        let result = answered?
+            .map(|value| parse_tasks(&value, now_secs()))
+            .map_err(TaskFailure::from);
         self.post(Event::TasksList(result))
     }
 
@@ -3139,10 +3181,10 @@ impl Client<'_> {
         }
         let (method, params) = task_call_rpc(&call);
         self.tasks_in_flight = Some(call.clone());
-        let answered = self.call_rpc(method, params);
+        let answered = self.call_rpc_full(method, params);
         self.tasks_in_flight = None;
         let mut batch = None;
-        let result = answered?.and_then(|value| {
+        let result = answered?.map_err(TaskFailure::from).and_then(|value| {
             if matches!(call, TaskCall::Delete { .. }) {
                 return Ok(None);
             }
@@ -3157,11 +3199,11 @@ impl Client<'_> {
                         .iter()
                         .map(|(id, reason)| format!("{id}: {reason}"))
                         .collect();
-                    return Err(if lines.is_empty() {
+                    return Err(TaskFailure::from(if lines.is_empty() {
                         "No tasks started.".to_owned()
                     } else {
                         lines.join("\n")
-                    });
+                    }));
                 }
                 batch = Some(settle);
                 return Ok(None);
@@ -3177,7 +3219,7 @@ impl Client<'_> {
             };
             parse_task(row, now_secs())
                 .map(Some)
-                .ok_or_else(|| format!("{method} answered without a task"))
+                .ok_or_else(|| TaskFailure::from(format!("{method} answered without a task")))
         });
         self.post(Event::TaskSettled {
             call: Box::new(call),
@@ -3251,7 +3293,7 @@ impl Client<'_> {
                 // settles named — never faked queued.
                 let mut requeued = false;
                 if req.delivery == Delivery::Steer
-                    && matches!(&answered, Err(error) if error.problem.as_ref().is_some_and(|(kind, subject)| kind == "conflict" && subject == "steer_turn_ended"))
+                    && matches!(&answered, Err(error) if error.problem.as_ref().is_some_and(|problem| problem.kind == "conflict" && problem.subject.as_deref() == Some("steer_turn_ended")))
                     && let Some(thread_id) = &req.thread_id
                 {
                     answered = self.call_rpc_full(
@@ -5076,10 +5118,10 @@ fn session(
         // May or may not have landed; the settle says so and
         // the draft/row stays for the user to decide.
         let event = match call {
-            TaskCall::List => Event::TasksList(Err("connection lost while loading".to_owned())),
+            TaskCall::List => Event::TasksList(Err("connection lost while loading".into())),
             call => Event::TaskSettled {
                 call: Box::new(call),
-                result: Err("connection lost \u{2014} the change may not have applied".to_owned()),
+                result: Err("connection lost \u{2014} the change may not have applied".into()),
                 batch: None,
             },
         };
@@ -5472,6 +5514,7 @@ mod tests {
                 id: 3,
                 result: Err(RpcError {
                     message: "busy".into(),
+                    code: None,
                     problem: None,
                 }),
             }
@@ -5482,6 +5525,39 @@ mod tests {
             Frame::Notification {
                 method: "event".into(),
                 params: json!({"event": {"seq": 1}}),
+            }
+        );
+        // Structured `data.problem` + code survive (v1
+        // `problemOf`); an unknown kind drops to legacy.
+        assert_eq!(
+            parse_frame(
+                r#"{"id":4,"error":{"code":-32014,"message":"Too many calls in flight","data":{"problem":{"kind":"conflict","subject":"busy","retryable":true}}}}"#
+            ),
+            Frame::Response {
+                id: 4,
+                result: Err(RpcError {
+                    message: "Too many calls in flight".into(),
+                    code: Some(-32014),
+                    problem: Some(Box::new(TaskProblem {
+                        kind: "conflict".into(),
+                        subject: Some("busy".into()),
+                        title: None,
+                        hint: None,
+                    })),
+                }),
+            }
+        );
+        assert_eq!(
+            parse_frame(
+                r#"{"id":5,"error":{"code":-32603,"message":"boom","data":{"problem":{"kind":"wat"}}}}"#
+            ),
+            Frame::Response {
+                id: 5,
+                result: Err(RpcError {
+                    message: "boom".into(),
+                    code: Some(-32603),
+                    problem: None,
+                }),
             }
         );
         for junk in ["", "nope", "[]", r#"{"id":"3","result":1}"#, "{}"] {
@@ -7610,7 +7686,7 @@ mod tests {
         // Bootstrap list failure settles named; retry lists.
         loop {
             if let Event::TasksList(result) = next(&handle) {
-                assert_eq!(result.unwrap_err(), "busy");
+                assert_eq!(result.unwrap_err().message, "busy");
                 break;
             }
         }
@@ -7666,7 +7742,7 @@ mod tests {
                 priority: 1,
             },
         );
-        assert_eq!(failed.unwrap_err(), "nope");
+        assert_eq!(failed.unwrap_err().message, "nope");
         let (_, bodied) = settle(
             &handle,
             TaskCall::SetBody {
