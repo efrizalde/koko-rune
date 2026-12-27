@@ -56,8 +56,15 @@ find session, pane thread is `current_thread_id`.
 Behaviour slice; no paint gain claimed. Find
 stays 95.5400 vs `reference-7d6028d` by
 construction (seeded scene untouched); merge
-re-measure is the check. Gate results recorded
-below once CI lands.
+re-measure is the check. CI 52070504548 linux
+green at `f87106b` (fmt + clippy `-D warnings` +
+test incl. the new switch test + snaps); windows
+still in progress at record time, no windows
+claim. Local cargo test was killed before
+completion (12-lane CPU contention); CI is the
+gate of record. ohmyrust audit --changed:
+0 errors, 3 pre-existing warnings (rest.rs size/
+clone density/raw-bool elsewhere).
 
 ## Left (named, not hidden)
 
