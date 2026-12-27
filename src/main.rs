@@ -63,6 +63,7 @@ mod keybindings;
 mod machines_rpc;
 mod markdown_preview;
 mod merged;
+mod network_intro;
 mod notify;
 mod onboarding;
 mod onboarding_hero;
@@ -4451,6 +4452,9 @@ struct State {
     toast_clock: f64,
     /// What's new dialog (src/whats_new.rs).
     whats_new: whats_new::WhatsNew,
+    /// Machine-network intro dialog
+    /// (src/network_intro.rs).
+    network_intro: network_intro::Intro,
 }
 
 impl Default for State {
@@ -4566,11 +4570,31 @@ impl Default for State {
             pals_detail: Box::default(),
             toast_clock: 0.0,
             whats_new: whats_new::WhatsNew::default(),
+            network_intro: network_intro::Intro::default(),
         }
     }
 }
 
 impl State {
+    /// Fold one settled machines call, then the
+    /// network intro's own turn-on settle (v1
+    /// `setNetworkEnabled` then/catch).
+    fn apply_machines(
+        &mut self,
+        action: &machines_rpc::MachineAction,
+        result: Result<machines_rpc::MachineOutcome, String>,
+    ) {
+        let settle = match &result {
+            Ok(_) => Ok(()),
+            Err(reason) => Err(reason.as_str()),
+        };
+        let notice = self.network_intro.on_settle(action, settle);
+        self.rest.apply_machines(action, result);
+        if let Some(notice) = notice {
+            self.rest.notice = Some(notice);
+        }
+    }
+
     fn thread_count(&self) -> usize {
         self.projects.iter().map(|p| p.threads.len()).sum::<usize>() + self.recents.len()
     }
@@ -5289,7 +5313,7 @@ impl State {
                 if let Ok(machines_rpc::MachineOutcome::Status(status)) = &result {
                     self.settings.follow_updates = status.follow_updates;
                 }
-                self.rest.apply_machines(&action, result);
+                self.apply_machines(&action, result);
             }
             daemon::Event::NetworkChanged(status) => {
                 // v1 useNetwork: whole-status push applies
@@ -16919,6 +16943,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 s.whats_new.dismiss();
                 return true;
             }
+            if ev.key == Key::Escape && s.network_intro.is_open() {
+                s.network_intro.dismiss();
+                return true;
+            }
             if ev.key == Key::Escape && s.pals_ui.create_open && !s.pals_ui.create.busy {
                 s.pals_ui.create_open = false;
                 return true;
@@ -17130,6 +17158,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(overlay) = image_viewer::overlay(s, t) {
         root = root.child(overlay);
     }
+    if let Some(overlay) = network_intro::overlay(s, t) {
+        root = root.child(overlay);
+    }
     if let Some(notice) = notice_pill(s, t) {
         root = root.child(notice);
     }
@@ -17245,6 +17276,10 @@ fn setup(s: &mut State, waker: rune::Waker) {
     // recordFirstInstall + WhatsNewSurface).
     whats_new::record_first_install(&mut s.whats_new);
     s.whats_new.arm();
+    // Network intro: launch decision armed (v1
+    // NetworkIntroSurface); the answer persists beside
+    // the other device prefs.
+    s.network_intro.arm(bundle::app_root());
     // Crash offer: consume the previous run's crash
     // file exactly once and offer the redacted report
     // (v1 offerCrashReport; live runs only, setup is
@@ -17628,6 +17663,42 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         {
             clicks_changed = true;
             tx.request_poll();
+        }
+        // Network intro decision (1200ms settle after
+        // connect, never over onboarding) + Tailscale
+        // re-read while open.
+        {
+            let status = if s.rest.machines_live {
+                network_intro::NetStatus::Enabled(s.rest.network_enabled)
+            } else if s.rest.network_unavailable {
+                network_intro::NetStatus::Unavailable
+            } else {
+                network_intro::NetStatus::Unknown
+            };
+            let running = s
+                .rest
+                .tailscale_state
+                .as_ref()
+                .is_some_and(|state| state.running);
+            let paused =
+                s.rest.network_unavailable || s.rest.network_status_failed || s.rest.machines_busy;
+            #[expect(clippy::cast_possible_truncation, reason = "frame dt clamped to 1s")]
+            let tick = s.network_intro.tick(
+                now,
+                (s.conn == daemon::Conn::Connected).into(),
+                s.rest.onboard.is_some().into(),
+                status,
+                running.into(),
+                paused.into(),
+                dt as f32,
+            );
+            if tick.refresh {
+                s.rest.queue_machine(machines_rpc::MachineAction::Refresh);
+            }
+            if tick.changed {
+                clicks_changed = true;
+                tx.request_poll();
+            }
         }
         if s.toasts.needs_tick() {
             let before = s.toasts.visible.len();
@@ -18654,7 +18725,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if s.conn != daemon::Conn::Connected {
                 s.rest.drop_machine_call(&action);
                 if action.is_mutation() {
-                    s.rest.apply_machines(
+                    s.apply_machines(
                         &action,
                         Err("Not connected to kokod — change not sent.".to_owned()),
                     );
@@ -18675,7 +18746,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     reason: "daemon client stopped".to_owned(),
                 };
                 if action.is_mutation() {
-                    s.rest.apply_machines(
+                    s.apply_machines(
                         &action,
                         Err("Daemon client stopped — change not sent.".to_owned()),
                     );
@@ -19920,6 +19991,18 @@ fn main() {
                 s.mode = Mode::Dark;
                 s.conn = daemon::Conn::Connected;
                 s.whats_new = whats_new::WhatsNew::seeded();
+            }),
+            ("network-intro", |s: &mut State| {
+                seed_pals_empty(s);
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.network_intro = network_intro::Intro::seeded();
+            }),
+            ("network-intro-dark", |s: &mut State| {
+                seed_pals_empty(s);
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.network_intro = network_intro::Intro::seeded();
             }),
             ("pal-chat", |s: &mut State| {
                 s.mode = Mode::Light;

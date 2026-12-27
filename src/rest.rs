@@ -133,7 +133,7 @@ use std::collections::VecDeque;
 
 use crate::machines_rpc::{
     DoctorReport, FoundRow, MachineAction, MachineOutcome, NetworkStatus, OutboxItem,
-    UpdateAllResult,
+    TailscaleState, UpdateAllResult,
 };
 use crate::search_rpc::{
     ArchivedRow, FIND_DEBOUNCE, FIND_LIMIT, FIND_RENDER_PAGE, FindHit, FindPage, FindStep,
@@ -1821,6 +1821,16 @@ pub struct Rest {
     /// Tailscale is not installed: the pane paints v1's
     /// couldn't-find-Tailscale card row (seeded scene state).
     pub tailscale_missing: bool,
+    /// Raw Tailscale state from the last status (v1
+    /// `status.tailscale`): the network-intro guide.
+    pub tailscale_state: Option<TailscaleState>,
+    /// The last `network.status` read failed (v1
+    /// `statusFailed`): previous status may still show.
+    pub network_status_failed: bool,
+    /// This daemon has no network (method-not-found on
+    /// the status read, v1 `unavailable`): the intro
+    /// never shows for it.
+    pub network_unavailable: bool,
     /// Shown pairing code for this machine + its endpoints.
     pub machine_code: Option<String>,
     pub machine_code_endpoints: Vec<String>,
@@ -1872,9 +1882,6 @@ pub struct Rest {
     /// URL queued for the OS opener (v1 `openUrl`, e.g.
     /// Get Tailscale); main drains it each poll.
     pub open_url_pending: Option<String>,
-    /// "What is this?" explainer open (v1 `openIntro(true)`
-    /// from Settings > Machines; closing records nothing).
-    pub machines_intro_open: bool,
     pub renaming_machine: Option<usize>,
     pub machine_name: TextEdit,
     /// "Name your machines" hint dismissed (v1
@@ -2229,6 +2236,9 @@ impl Default for Rest {
             found_machines: Vec::new(),
             tailscale_note: None,
             tailscale_missing: false,
+            tailscale_state: None,
+            network_status_failed: false,
+            network_unavailable: false,
             machine_code: None,
             machine_code_endpoints: Vec::new(),
             machines_busy: false,
@@ -2247,7 +2257,6 @@ impl Default for Rest {
             clipboard_auto_busy: false,
             clipboard_paste_pending: None,
             open_url_pending: None,
-            machines_intro_open: false,
             renaming_machine: None,
             machine_name: TextEdit::default(),
             names_hint_dismissed: false,
@@ -3468,6 +3477,9 @@ impl Rest {
         self.found_machines = status.found;
         self.tailscale_note = status.tailscale_note;
         self.tailscale_missing = status.tailscale_missing;
+        self.tailscale_state = status.tailscale;
+        self.network_status_failed = false;
+        self.network_unavailable = false;
         self.network_enabled = status.enabled;
         self.machines_loaded = true;
         self.machines_live = true;
@@ -3751,6 +3763,17 @@ impl Rest {
                 self.machines_outbox.push(MachineAction::OutboxList);
             }
             Err(reason) => {
+                if matches!(action, MachineAction::Refresh) {
+                    // v1 `refreshNetwork` catch: previous
+                    // status may still show; method-not-
+                    // found is a daemon without the
+                    // network (`unavailable`).
+                    self.network_status_failed = true;
+                    let lower = reason.to_lowercase();
+                    if lower.starts_with("method not found") || lower.contains("-32601") {
+                        self.network_unavailable = true;
+                    }
+                }
                 if matches!(action, MachineAction::Join { .. })
                     || (matches!(action, MachineAction::Remove { .. })
                         && matches!(self.dialog, Some(Dialog::RemoveMachine { .. })))
@@ -10006,129 +10029,6 @@ fn os_tile(letter: &str, fill: u32, ink: u32) -> El {
         .child(label(letter, 12.0, 600.0, hue(ink)))
 }
 
-/// The network explainer (v1 NetworkIntro intro step,
-/// opened by "What is this?"): what the network unlocks,
-/// the Tailscale requirement, Turn on / Close. In-flow
-/// card in the pane (house shape); the Gargantua hero
-/// dialog host stays owed, the copy and actions are v1's.
-fn machines_intro(rest: &Rest, t: Tokens) -> El {
-    let card_fill = if t.dark { t.card } else { hue(0x00EB_EAE4) };
-    let feature = |title: &str, desc: &str| {
-        col()
-            .gap(2.0)
-            .child(label(title, 13.0, 500.0, t.text))
-            .child(
-                label(desc, 12.0, 400.0, t.dim(0.62))
-                    .wrap()
-                    .w(320.0)
-                    .shrink(),
-            )
-    };
-    let mut actions = row().items_center().gap(8.0);
-    if rest.tailscale_missing {
-        actions = actions.child(blue_pill(
-            "machines-intro-tailscale",
-            "Get Tailscale",
-            Some(&EXT_LINK),
-            t,
-            |s: &mut State| {
-                s.rest.open_url_pending = Some(TAILSCALE_DOWNLOAD.to_owned());
-            },
-        ));
-    }
-    if !rest.network_enabled {
-        actions = actions.child(blue_pill(
-            "machines-intro-on",
-            "Turn on Koko network",
-            None,
-            t,
-            |s: &mut State| {
-                s.rest.machines_intro_open = false;
-                s.rest.queue_machine(MachineAction::SetEnabled(true));
-            },
-        ));
-    }
-    actions = actions.child(ghost(
-        "machines-intro-close",
-        "Close",
-        t,
-        |s: &mut State| {
-            s.rest.machines_intro_open = false;
-        },
-    ));
-    col()
-        .key("machines-intro")
-        .pb(30.0)
-        .child(
-            col()
-                .radius(12.0)
-                .fill(card_fill)
-                .border(1.0, t.wash(0.09))
-                .clip_rounded(12.0)
-                .px(18.0)
-                .py(16.0)
-                .gap(12.0)
-                .child(label("New \u{b7} Machines", 12.0, 500.0, t.dim(0.62)))
-                .child(label(
-                    "Use all your computers from one window",
-                    17.0,
-                    500.0,
-                    t.text,
-                ))
-                .child(
-                    label(
-                        "Tailscale creates a private connection between your computers. Turn on the Koko network to see them together in one sidebar.",
-                        14.0,
-                        400.0,
-                        t.dim(0.62),
-                    )
-                    .wrap()
-                    .w(560.0)
-                    .shrink(),
-                )
-                .child(
-                    row()
-                        .gap(18.0)
-                        .child(feature(
-                            "Run agents on any machine",
-                            "Start a chat or hand off a task to whichever machine fits it.",
-                        ))
-                        .child(feature(
-                            "Fork or continue elsewhere",
-                            "Take a thread, with its changes, to another machine.",
-                        )),
-                )
-                .child(
-                    row()
-                        .gap(18.0)
-                        .child(feature(
-                            "Terminals and previews",
-                            "Open a shell or a dev server running on another machine.",
-                        ))
-                        .child(feature(
-                            "Projects, files and sign-ins",
-                            "Add a project to another machine. Env files travel encrypted.",
-                        )),
-                )
-                .child(
-                    label(
-                        if rest.tailscale_missing {
-                            "Koko couldn\u{2019}t find Tailscale. Download and install Tailscale on this computer. Open it and sign in to create a private connection between your computers."
-                        } else {
-                            "Use the same Tailscale account on each computer."
-                        },
-                        13.0,
-                        400.0,
-                        t.dim(0.62),
-                    )
-                    .wrap()
-                    .w(560.0)
-                    .shrink(),
-                )
-                .child(actions),
-        )
-}
-
 /// Machines settings pane (v1 `settings/Machines.tsx`): the
 /// "Your network" card — couldn't-find-Tailscale row when
 /// Tailscale is missing, then the turn-on row (enabled swaps
@@ -10472,7 +10372,7 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
                     .role("button")
                     .label("What is this?".to_owned())
                     .on_press(|s: &mut State| {
-                        s.rest.machines_intro_open = true;
+                        s.network_intro.open_from_settings();
                     }),
             );
         if !rest.tailscale_missing {
@@ -10516,9 +10416,6 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
     ];
     if let Some(hint) = machines_names_hint(s, t) {
         sections.insert(0, hint);
-    }
-    if rest.machines_intro_open {
-        sections.push(machines_intro(rest, t));
     }
     // Live states below the card: loading until the first
     // status, problem named without wiping rows. The member
@@ -20152,6 +20049,7 @@ mod tests {
             tailscale_note: None,
             tailscale_missing: false,
             follow_updates: Some(true),
+            tailscale: None,
         };
         let mut rest = Rest {
             machine_code: Some("KOKO-9876".into()),
@@ -20265,6 +20163,7 @@ mod tests {
                 tailscale_note: None,
                 tailscale_missing: false,
                 follow_updates: None,
+                tailscale: None,
             }))),
         );
         assert!(rest.dialog.is_none() && rest.dialog_error.is_none());
@@ -20535,6 +20434,7 @@ mod tests {
                 tailscale_note: None,
                 tailscale_missing: false,
                 follow_updates: None,
+                tailscale: None,
             }))),
         );
         assert!(rest.dialog.is_none() && rest.dialog_error.is_none());
