@@ -6375,11 +6375,19 @@ mod tests {
         // VT(40, 4): 2J blanks the screen rows. The fold
         // collapses them; history above the screen is v1's
         // untouched scrollback.
+        // Marks read off paint rows (the surface that
+        // paints them, history included); the legacy
+        // lines view no longer copies history.
         let marked = |session: &Session| {
             session
-                .lines
+                .paint_rows()
                 .iter()
-                .filter_map(|line| line.exit_code.map(|code| (line.text.clone(), code)))
+                .filter_map(|row| {
+                    row.exit_code.map(|code| {
+                        let text: String = row.runs.iter().map(|run| run.text.as_str()).collect();
+                        (text.trim_end().to_owned(), code)
+                    })
+                })
                 .collect::<Vec<_>>()
         };
         let mut session = Session::new(Info {
@@ -6425,7 +6433,7 @@ mod tests {
         assert_eq!(marked(&session), [("$ make".to_owned(), 0)]);
         let mut session = Session::new(info("term-1"));
         session.push_bytes(b"$ true\x1b]133;C\x07\x1b]133;D;0\x07\x1b[2K$ \r\n");
-        assert_eq!(marked(&session), [("$ ".to_owned(), 0)]);
+        assert_eq!(marked(&session), [("$".to_owned(), 0)]);
         // A pending command erased by 2J stamps nothing
         // when its finish arrives after the clear.
         let mut session = Session::new(Info {
