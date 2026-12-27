@@ -4395,6 +4395,16 @@ pub enum Call {
     /// target_branch, expected_source_head,
     /// expected_target_head}`: confirm carries the
     /// previewed heads, the daemon refuses on a move.
+    /// `threads.export {thread_id}` (v1 ExportThread):
+    /// build the ZIP on the thread's own machine.
+    ExportThread {
+        /// Owning machine; `None` = local daemon.
+        machine: Option<String>,
+        /// Thread being exported.
+        thread_id: String,
+        /// Dialog request id; stale settles drop.
+        request: u64,
+    },
     WtMerge {
         /// Owning machine; `None` = local daemon.
         machine: Option<String>,
@@ -4426,6 +4436,7 @@ impl Call {
             | Self::BrokerBind { machine, .. }
             | Self::LegacySignIn { machine, .. }
             | Self::WtMergePreview { machine, .. }
+            | Self::ExportThread { machine, .. }
             | Self::WtMerge { machine, .. } => machine.as_deref(),
             Self::MachineInfo { machine }
             | Self::MachineProviders { machine }
@@ -4694,6 +4705,9 @@ impl Call {
                     obj.insert("target_branch".into(), json!(target));
                 }
                 ("threads.worktree.merge_preview", params)
+            }
+            Self::ExportThread { thread_id, .. } => {
+                ("threads.export", json!({ "thread_id": thread_id }))
             }
             Self::WtMerge {
                 thread_id,
@@ -5011,6 +5025,13 @@ pub struct Features {
     /// Open worktree-merge dialog, when one is up
     /// (v1 MergeBranch; `crate::wt_merge`).
     pub wt_merge: Option<crate::wt_merge::Dialog>,
+    /// Open export-thread dialog, when one is up
+    /// (v1 ExportThread; `crate::export_thread`).
+    pub export: Option<crate::export_thread::Dialog>,
+    /// Archive fetches for poll to drain (Save press).
+    pub export_fetch_outbox: Vec<crate::export_thread::Fetch>,
+    /// Fetched archive waiting for the save panel.
+    pub export_pending_save: Option<crate::export_thread::PendingSave>,
     /// Thread header actions menu open (the dots
     /// button; merge row gated in main).
     pub thread_menu_open: bool,
@@ -5089,6 +5110,9 @@ impl Default for Features {
             login_term_focus_id: None,
             unfinished_borrows: Vec::new(),
             wt_merge: None,
+            export: None,
+            export_fetch_outbox: Vec::new(),
+            export_pending_save: None,
             thread_menu_open: false,
             outbox: Vec::new(),
         }
@@ -5171,6 +5195,92 @@ impl Features {
     pub fn close_wt_merge(&mut self) {
         if self.wt_merge.as_ref().is_some_and(|d| d.dismissible()) {
             self.wt_merge = None;
+        }
+    }
+
+    /// Opens the export dialog for a thread and queues
+    /// its build (v1 ExportThread mount effect).
+    pub fn open_export(&mut self, thread_id: String, machine: Option<String>, title: String) {
+        self.thread_menu_open = false;
+        self.export = Some(crate::export_thread::Dialog::new(thread_id, machine, title));
+        self.export_build();
+    }
+
+    /// Queues a build for the open dialog (open / Try
+    /// again after a refusal, v1 `attempt`).
+    pub fn export_build(&mut self) {
+        let Some(dialog) = &mut self.export else {
+            return;
+        };
+        let request = dialog.begin();
+        self.outbox.push(Call::ExportThread {
+            machine: dialog.machine.clone(),
+            thread_id: dialog.thread_id.clone(),
+            request,
+        });
+    }
+
+    /// Save ZIP: fetch the built archive (v1 `save`);
+    /// the save panel follows the fetch in poll.
+    pub fn export_save(&mut self) {
+        let Some(dialog) = &mut self.export else {
+            return;
+        };
+        if !dialog.can_save() {
+            return;
+        }
+        let Some(built) = &dialog.built else {
+            return;
+        };
+        dialog.busy = true;
+        self.export_fetch_outbox.push(crate::export_thread::Fetch {
+            thread_id: dialog.thread_id.clone(),
+            machine: dialog.machine.clone(),
+            export_id: built.export_id.clone(),
+        });
+    }
+
+    /// Folds one archive fetch: bytes wait for the save
+    /// panel; a refusal returns the toast line (v1
+    /// `toast.error('Unable to save export', …)`) and
+    /// the dialog stands ready again. A settle naming
+    /// another dialog drops silently.
+    pub fn apply_export_fetch(
+        &mut self,
+        thread_id: &str,
+        export_id: &str,
+        result: Result<Vec<u8>, String>,
+    ) -> Option<String> {
+        let dialog = self.export.as_mut()?;
+        let current = dialog
+            .built
+            .as_ref()
+            .is_some_and(|built| built.export_id == export_id);
+        if dialog.thread_id != thread_id || !current || !dialog.busy {
+            return None;
+        }
+        match result {
+            Ok(bytes) => {
+                let file_name = dialog
+                    .built
+                    .as_ref()
+                    .map(|built| built.file_name.clone())
+                    .unwrap_or_default();
+                self.export_pending_save =
+                    Some(crate::export_thread::PendingSave { file_name, bytes });
+                None
+            }
+            Err(reason) => {
+                dialog.busy = false;
+                Some(format!("Unable to save export: {reason}"))
+            }
+        }
+    }
+
+    /// Closes the export dialog; never while saving.
+    pub fn close_export(&mut self) {
+        if self.export.as_ref().is_some_and(|d| d.dismissible()) {
+            self.export = None;
         }
     }
 
@@ -7863,6 +7973,25 @@ impl Features {
                 None
             }
             (
+                Call::ExportThread {
+                    thread_id, request, ..
+                },
+                result,
+            ) => {
+                if let Some(dialog) = &mut self.export
+                    && dialog.thread_id == *thread_id
+                {
+                    let parsed = result.and_then(|value| {
+                        crate::export_thread::parse_built(&value).ok_or_else(|| {
+                            "The daemon answered the export in a shape this build cannot read."
+                                .to_owned()
+                        })
+                    });
+                    dialog.apply(*request, parsed);
+                }
+                None
+            }
+            (
                 Call::WtMergePreview {
                     thread_id, request, ..
                 },
@@ -8200,6 +8329,56 @@ mod tests {
         assert_eq!(f.wt_merge.as_ref().unwrap().error, None);
         f.close_wt_merge();
         assert!(f.wt_merge.is_none());
+    }
+
+    #[test]
+    fn export_dialog_flow_fetch_and_refusal() {
+        let mut f = Features::default();
+        f.open_export("t1".into(), Some("m2".into()), "Fix login".into());
+        assert_eq!(f.outbox.len(), 1);
+        let call = f.outbox.remove(0);
+        assert_eq!(call.machine(), Some("m2"), "builds on its machine");
+        assert_eq!(call.rpc(), ("threads.export", json!({ "thread_id": "t1" })));
+        f.apply(
+            &call,
+            Ok(json!({
+                "export_id": "exp-1", "file_name": "fix-login.zip",
+                "size_bytes": 2048, "entries": 4,
+                "attachments_included": 1, "attachments_listed": 0,
+                "through_seq": 9
+            })),
+            &NotifyPrefs::default(),
+        );
+        assert!(f.export.as_ref().unwrap().can_save());
+        f.export_save();
+        assert_eq!(f.export_fetch_outbox.len(), 1);
+        assert_eq!(f.export_fetch_outbox[0].export_id, "exp-1");
+        assert_eq!(f.export_fetch_outbox[0].machine.as_deref(), Some("m2"));
+        f.export_save();
+        assert_eq!(f.export_fetch_outbox.len(), 1, "busy save is one fetch");
+        // Refused fetch: toast line, dialog ready again.
+        let notice = f.apply_export_fetch(
+            "t1",
+            "exp-1",
+            Err("The export expired. Build it again.".into()),
+        );
+        assert_eq!(
+            notice.as_deref(),
+            Some("Unable to save export: The export expired. Build it again.")
+        );
+        assert!(f.export.as_ref().unwrap().can_save());
+        assert!(f.export_pending_save.is_none());
+        // A settle for another archive drops.
+        f.export_save();
+        assert_eq!(f.apply_export_fetch("t1", "exp-other", Ok(vec![1])), None);
+        assert!(f.export_pending_save.is_none());
+        // Bytes wait for the save panel, busy throughout.
+        assert_eq!(f.apply_export_fetch("t1", "exp-1", Ok(vec![80, 75])), None);
+        let pending = f.export_pending_save.as_ref().unwrap();
+        assert_eq!(pending.file_name, "fix-login.zip");
+        assert_eq!(pending.bytes, vec![80, 75]);
+        f.close_export();
+        assert!(f.export.is_some(), "never closes while saving");
     }
 
     #[test]

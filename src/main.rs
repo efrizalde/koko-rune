@@ -49,6 +49,7 @@ mod dock_rpc;
 mod drafts;
 mod edit_menu;
 mod editors;
+mod export_thread;
 mod features;
 mod file_find;
 mod file_icons;
@@ -574,6 +575,8 @@ glyphs! {
     BOLT = r#"<path d="M13 2.5 4.5 13.5H11L9.5 21.5 19 10h-6.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     SPARKLE = r#"<path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M19 16.5l.8 2.2 2.2.8-2.2.8L19 22.5l-.8-2.2-2.2-.8 2.2-.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>"#;
     REFRESH = r#"<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    // Lucide download (v1 menu `N.download`).
+    DOWNLOAD = r#"<path d="M12 3v12M6.5 10.5 12 16l5.5-5.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
     X = r#"<path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>"#;
     HAND = r#"<path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-6.5v-1a1.5 1.5 0 0 1 3 0V11m0-7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-1.6a7 7 0 0 1-5.8-3.2L3 13.6a1.6 1.6 0 0 1 2.7-1.7L8 14.5" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#;
     CHECK = r#"<path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
@@ -4969,6 +4972,18 @@ impl State {
                     for delivery in deliveries {
                         deliver_agent(self, delivery);
                     }
+                }
+            }
+            daemon::Event::ExportFetched {
+                thread_id,
+                export_id,
+                result,
+            } => {
+                if let Some(notice) = self
+                    .features
+                    .apply_export_fetch(&thread_id, &export_id, result)
+                {
+                    self.rest.notice = Some(notice);
                 }
             }
             daemon::Event::UploadSettled { key, result } => {
@@ -10265,12 +10280,31 @@ fn wt_merge_target(s: &State) -> Option<(String, Option<String>, Option<String>)
     ))
 }
 
+/// Export target for the header menu (v1 TitleBar
+/// `header-export`): any real selected thread, local
+/// or remote; seeded rows (empty id) and new chat
+/// paint no menu, so seeded scenes are unchanged.
+fn export_target(s: &State) -> Option<(String, Option<String>, String)> {
+    if s.new_chat {
+        return None;
+    }
+    let thread = s.thread_at(s.selected)?;
+    if thread.id.is_empty() {
+        return None;
+    }
+    Some((
+        thread.id.clone(),
+        thread.machine_id.clone(),
+        thread.title.clone(),
+    ))
+}
+
 /// Header dots button: opens the thread actions menu
-/// only while a merge row can paint (v1 header menu);
-/// otherwise the inert chrome it was before.
+/// while a row can paint (v1 header menu); otherwise
+/// the inert chrome it was before.
 fn thread_actions_button(key: &str, s: &State, t: Tokens) -> El {
     let button = chrome_button(key, &DOTS, t, t.chrome());
-    if wt_merge_target(s).is_none() {
+    if export_target(s).is_none() && wt_merge_target(s).is_none() {
         return button;
     }
     button
@@ -10281,45 +10315,195 @@ fn thread_actions_button(key: &str, s: &State, t: Tokens) -> El {
         })
 }
 
-/// Thread header actions menu (v1 TitleBar menu):
-/// "Merge branch…" while eligible; other v1 rows
-/// (cleanup/fork/export/…) are still owed surfaces.
+/// One header-menu row (v1 MenuItem, 28px).
+fn thread_menu_row(
+    key: &str,
+    glyph: &'static Icon,
+    text: &str,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .gap(8.0)
+        .px(8.0)
+        .radius(6.0)
+        .hover(t.wash(0.037))
+        .on_press(on_press)
+        .child(icon(glyph, 14.0).color(t.dim(0.62)))
+        .child(label(text, 13.0, 400.0, t.text))
+}
+
+/// Thread header actions menu (v1 TitleBar menu,
+/// minWidth 208): "Merge branch…" while eligible,
+/// "Export thread…" for any real thread; other v1
+/// rows (cleanup/fork/…) are still owed surfaces.
 fn thread_actions_menu(s: &State, t: Tokens) -> Option<El> {
     if !s.features.thread_menu_open {
         return None;
     }
-    let (thread_id, machine, branch) = wt_merge_target(s)?;
+    let merge = wt_merge_target(s);
+    let export = export_target(s);
+    if merge.is_none() && export.is_none() {
+        return None;
+    }
+    let mut menu = col()
+        .key("thread-actions-menu")
+        .w(208.0)
+        .padding(4.0)
+        .radius(10.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.08))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
+    if let Some((thread_id, machine, branch)) = merge {
+        menu = menu.child(thread_menu_row(
+            "header-worktree-merge",
+            &BRANCH,
+            "Merge branch…",
+            t,
+            move |s: &mut State| {
+                s.features
+                    .open_wt_merge(thread_id.clone(), machine.clone(), branch.clone());
+            },
+        ));
+    }
+    if let Some((thread_id, machine, title)) = export {
+        menu = menu.child(thread_menu_row(
+            "header-export",
+            &DOWNLOAD,
+            "Export thread…",
+            t,
+            move |s: &mut State| {
+                s.features
+                    .open_export(thread_id.clone(), machine.clone(), title.clone());
+            },
+        ));
+    }
+    Some(menu.absolute(1040.0, 40.0))
+}
+
+/// Export thread dialog (v1 dialogs/ExportThread, 512
+/// wide): preparing line, built file + summary, or the
+/// problem line with Try again; Close / Save ZIP
+/// (Saving… while the fetch / panel runs, close
+/// refused then).
+fn export_overlay(s: &State, t: Tokens) -> Option<El> {
+    let dialog = s.features.export.as_ref()?;
+    let mut body = col()
+        .key("export-thread")
+        .role("status")
+        .label(dialog.spoken())
+        .w(512.0)
+        .gap(12.0)
+        .padding(16.0)
+        .radius(14.0)
+        .fill(t.content)
+        .border(1.0, t.wash(0.10))
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.18))
+        .child(
+            row()
+                .items_center()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(label("Export thread", 15.0, 600.0, t.text))
+                        .child(
+                            label(&dialog.description(), 13.0, 400.0, t.dim(0.62))
+                                .font(font(13.0, 400.0).lh(18.0))
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    el().key("export-thread-close")
+                        .role("button")
+                        .label("Close")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(t.wash(0.06))
+                        .on_press(|s: &mut State| s.features.close_export())
+                        .child(label("×", 16.0, 400.0, t.dim(0.62))),
+                ),
+        );
+    if let Some(error) = &dialog.error {
+        body = body.child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    label(
+                        &format!("Couldn\u{2019}t export the thread. {error}"),
+                        13.0,
+                        400.0,
+                        t.red,
+                    )
+                    .font(font(13.0, 400.0).lh(18.0))
+                    .wrap()
+                    .grow(1.0)
+                    .shrink(),
+                )
+                .child(dialog_button(
+                    "export-thread-retry",
+                    "Try again",
+                    DialogButton::Secondary,
+                    settings::On::Yes,
+                    t,
+                    |s: &mut State| s.features.export_build(),
+                )),
+        );
+    } else if let Some(built) = &dialog.built {
+        body = body
+            .child(
+                label(&built.file_name, 14.0, 400.0, t.text)
+                    .font(font(14.0, 400.0).lh(22.0))
+                    .truncate(),
+            )
+            .child(
+                label(&built.summary(), 14.0, 400.0, t.dim(0.62))
+                    .font(font(14.0, 400.0).lh(22.0))
+                    .wrap(),
+            );
+    } else {
+        body = body.child(label("Preparing export…", 14.0, 400.0, t.dim(0.62)));
+    }
+    body = body.child(
+        row()
+            .items_center()
+            .justify_end()
+            .gap(8.0)
+            .child(dialog_button(
+                "export-thread-dismiss",
+                "Close",
+                DialogButton::Secondary,
+                dialog.dismissible().into(),
+                t,
+                |s: &mut State| s.features.close_export(),
+            ))
+            .child(dialog_button(
+                "export-thread-save",
+                if dialog.busy { "Saving…" } else { "Save ZIP" },
+                DialogButton::Primary,
+                dialog.can_save().into(),
+                t,
+                |s: &mut State| s.features.export_save(),
+            )),
+    );
     Some(
         col()
-            .key("thread-actions-menu")
-            .w(216.0)
-            .padding(4.0)
-            .radius(10.0)
-            .fill(t.popover)
-            .border(1.0, t.wash(0.08))
-            .shadow(4.0, 24.0, Color::BLACK.alpha(0.14))
-            .child(
-                row()
-                    .key("header-worktree-merge")
-                    .role("button")
-                    .label("Merge branch…")
-                    .h(28.0)
-                    .items_center()
-                    .gap(8.0)
-                    .px(8.0)
-                    .radius(6.0)
-                    .hover(t.wash(0.037))
-                    .on_press(move |s: &mut State| {
-                        s.features.open_wt_merge(
-                            thread_id.clone(),
-                            machine.clone(),
-                            branch.clone(),
-                        );
-                    })
-                    .child(icon(&BRANCH, 14.0).color(t.dim(0.62)))
-                    .child(label("Merge branch…", 13.0, 400.0, t.text)),
-            )
-            .absolute(1040.0, 40.0),
+            .key("export-thread-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .items_center()
+            .fill(Color::BLACK.alpha(0.32))
+            .child(body)
+            .absolute(0.0, 0.0),
     )
 }
 
@@ -14611,6 +14795,15 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 s.features.wt_merge = None;
                 return true;
             }
+            if ev.key == Key::Escape
+                && s.features
+                    .export
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.dismissible())
+            {
+                s.features.export = None;
+                return true;
+            }
             rest::key(s, ev, tx)
         })
         .on_window_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
@@ -14695,6 +14888,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(menu);
     }
     if let Some(overlay) = wt_merge_overlay(s, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = export_overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(overlay) = usage_dialog_overlay(s, t) {
@@ -16040,6 +16236,77 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
         }
+    }
+    // Export Save fetches (v1 ExportThread): offline /
+    // stopped settles as the save toast, dialog ready
+    // again; never a faked archive.
+    if !s.features.export_fetch_outbox.is_empty() {
+        let outbox = std::mem::take(&mut s.features.export_fetch_outbox);
+        for fetch in outbox {
+            let refused = if s.conn != daemon::Conn::Connected {
+                Some("Not connected to kokod — change not sent.".to_owned())
+            } else {
+                let sent = s.client.as_ref().is_some_and(|client| {
+                    client
+                        .commands
+                        .send(daemon::Command::ExportFetch(Box::new(fetch.clone())))
+                        .is_ok()
+                });
+                if sent {
+                    None
+                } else {
+                    s.client = None;
+                    s.conn = daemon::Conn::Unavailable {
+                        reason: "daemon client stopped".to_owned(),
+                    };
+                    Some("daemon client stopped".to_owned())
+                }
+            };
+            if let Some(reason) = refused
+                && let Some(notice) =
+                    s.features
+                        .apply_export_fetch(&fetch.thread_id, &fetch.export_id, Err(reason))
+            {
+                s.rest.notice = Some(notice);
+            }
+            changed = true;
+        }
+    }
+    // Fetched export: the save panel (v1
+    // `saveExportFile` choose half). Dismissed keeps
+    // the dialog ready; saved closes it; a write /
+    // picker failure is the save toast, dialog stands.
+    if let Some(save) = s.features.export_pending_save.take() {
+        let options = rune::FileDialogOptions {
+            title: "Export thread".into(),
+            file_name: Some(save.file_name.clone()),
+            ..Default::default()
+        }
+        .filter("ZIP archive", &["zip"]);
+        tx.save_file(options, move |s: &mut State, result, _| {
+            let settle = |s: &mut State, notice: Option<String>| {
+                if let Some(dialog) = &mut s.features.export {
+                    dialog.busy = false;
+                }
+                if let Some(notice) = notice {
+                    s.rest.notice = Some(notice);
+                }
+            };
+            match result {
+                Ok(Some(path)) => match std::fs::write(&path, &save.bytes) {
+                    Ok(()) => s.features.export = None,
+                    Err(err) => {
+                        settle(s, Some(format!("Unable to save export: write file: {err}")))
+                    }
+                },
+                Ok(None) => settle(s, None),
+                Err(err) => settle(
+                    s,
+                    Some(format!("Unable to save export: File picker failed: {err}")),
+                ),
+            }
+        });
+        changed = true;
     }
     // Embedded login-terminal requests (subscribe/input/
     // resize/close), routed to their machine. Offline
