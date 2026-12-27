@@ -66,12 +66,19 @@ impl Built {
 /// v1 `formatBytes` (`machineUtilities.ts`): GiB/MiB at
 /// one decimal, KiB rounded, else raw bytes.
 pub fn format_bytes(bytes: u64) -> String {
+    // Integer tenths, half-up like v1 `toFixed(1)` /
+    // `Math.round`; u128 so the scaling cannot overflow.
+    let tenths = |unit: u64| {
+        let scaled = u128::from(bytes) * 10 + u128::from(unit / 2);
+        let whole = scaled / u128::from(unit);
+        format!("{}.{}", whole / 10, whole % 10)
+    };
     if bytes >= 1 << 30 {
-        format!("{:.1} GiB", bytes as f64 / f64::from(1 << 30))
+        format!("{} GiB", tenths(1 << 30))
     } else if bytes >= 1 << 20 {
-        format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20))
+        format!("{} MiB", tenths(1 << 20))
     } else if bytes >= 1 << 10 {
-        format!("{} KiB", (bytes as f64 / 1024.0).round() as u64)
+        format!("{} KiB", (bytes + 512) / 1024)
     } else {
         format!("{bytes} B")
     }

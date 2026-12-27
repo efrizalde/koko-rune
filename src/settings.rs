@@ -20631,17 +20631,19 @@ mod tests {
         }
 
         // Queue + wire: schedules.create with the copy draft.
-        let mut st = Settings::default();
-        st.schedules = vec![ScheduleRow {
-            id: "s1".to_owned(),
-            name: "Nightly".to_owned(),
-            line: String::new(),
-            enabled: true,
-            project_id: "proj-1".to_owned(),
-            raw: stored.to_string(),
-            last_run_key: String::new(),
-            next_run_at: "2026-12-28T09:00:00Z".to_owned(),
-        }];
+        let mut st = Settings {
+            schedules: vec![ScheduleRow {
+                id: "s1".to_owned(),
+                name: "Nightly".to_owned(),
+                line: String::new(),
+                enabled: true,
+                project_id: "proj-1".to_owned(),
+                raw: stored.to_string(),
+                last_run_key: String::new(),
+                next_run_at: "2026-12-28T09:00:00Z".to_owned(),
+            }],
+            ..Settings::default()
+        };
         st.open_schedule_editor(0);
         st.outbox.clear();
         st.duplicate_schedule("s1");
@@ -20660,7 +20662,7 @@ mod tests {
 
         // Settle: copy joins + opens clean, notice waits
         // for the shell pill.
-        let mut copy = stored.clone();
+        let mut copy = stored;
         copy["id"] = serde_json::json!("s2");
         copy["name"] = serde_json::json!("Nightly copy");
         copy["enabled"] = serde_json::json!(false);

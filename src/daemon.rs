@@ -5771,7 +5771,7 @@ mod tests {
         );
         let remote = crate::export_thread::Fetch {
             machine: Some("m 2".into()),
-            ..local.clone()
+            ..local
         };
         assert_eq!(
             fetch_export(&endpoint, &remote, Some("grant-9")).unwrap(),

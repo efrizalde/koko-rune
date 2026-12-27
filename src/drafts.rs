@@ -62,11 +62,16 @@ pub fn fingerprint_message(message_json: &str) -> String {
         h1 = (h1 ^ ch).wrapping_mul(2_654_435_761u32 as i32);
         h2 = (h2 ^ ch).wrapping_mul(1_597_334_677);
     }
-    h1 = (h1 ^ ((h1 as u32 >> 16) as i32)).wrapping_mul(2_246_822_507u32 as i32)
-        ^ ((h2 as u32 >> 13) as i32).wrapping_mul(3_266_489_909u32 as i32);
-    h2 = (h2 ^ ((h2 as u32 >> 16) as i32)).wrapping_mul(2_246_822_507u32 as i32)
-        ^ ((h1 as u32 >> 13) as i32).wrapping_mul(3_266_489_909u32 as i32);
-    format!("{:x}-{:x}-{}", h2 as u32, h1 as u32, units.len())
+    h1 = (h1 ^ ((h1.cast_unsigned() >> 16) as i32)).wrapping_mul(2_246_822_507u32 as i32)
+        ^ ((h2.cast_unsigned() >> 13) as i32).wrapping_mul(3_266_489_909u32 as i32);
+    h2 = (h2 ^ ((h2.cast_unsigned() >> 16) as i32)).wrapping_mul(2_246_822_507u32 as i32)
+        ^ ((h1.cast_unsigned() >> 13) as i32).wrapping_mul(3_266_489_909u32 as i32);
+    format!(
+        "{:x}-{:x}-{}",
+        h2.cast_unsigned(),
+        h1.cast_unsigned(),
+        units.len()
+    )
 }
 
 /// The edit ref for a queued row (v1

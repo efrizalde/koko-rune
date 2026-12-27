@@ -6248,6 +6248,10 @@ fn space_key(s: &mut State, ev: &KeyEvent) -> bool {
     space_key_on(s, ev, crate::keybindings::is_mac())
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "single platform seam so tests can drive both modifier maps"
+)]
 fn space_key_on(s: &mut State, ev: &KeyEvent, mac: bool) -> bool {
     let m = &ev.mods;
     let modifier = if mac {
