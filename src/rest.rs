@@ -975,6 +975,11 @@ pub enum PaletteCall {
     CreateSpace {
         /// Trimmed space name.
         name: String,
+        /// Project to move into the new space once it
+        /// exists (v1 editor `moveProject`, from
+        /// MoveToSpace "New space…"); the move itself
+        /// rides a follow-up `PlaceProject`.
+        move_project: Option<String>,
     },
     /// `spaces.list {}` (rail refresh on dialog open).
     ListSpaces,
@@ -1018,6 +1023,11 @@ pub enum PaletteCall {
         space_name: String,
         /// Space before the move, restored on refusal.
         previous: Option<String>,
+        /// Offer Undo on the moved notice (v1
+        /// `moveProjectToSpace` `undo` option; the Undo
+        /// move itself and the create-then-move pass
+        /// false, so no Undo chains).
+        offer_undo: bool,
     },
     /// `secrets.target` (v1 add-secret target check, no
     /// value): exactly one workspace id rides.
@@ -1509,6 +1519,27 @@ pub struct Rest {
     /// Toast-equivalent notice pill (copy/settle/space
     /// outcomes); press dismisses. No toast surface yet.
     pub notice: Option<String>,
+    /// Undo offered on the moved notice (v1 toast
+    /// action); paints only while `notice` still reads
+    /// as the move it belongs to.
+    pub notice_undo: Option<NoticeUndo>,
+    /// Project the open new-space entry moves into the
+    /// created space (v1 editor `moveProject`); cleared
+    /// when the entry opens plain or the create settles.
+    pub new_space_move: Option<String>,
+}
+
+/// The moved notice's Undo (v1 `SPACE_COPY.undo`):
+/// pressing it moves the project back to its origin
+/// space, with no Undo of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeUndo {
+    /// Project that was moved.
+    pub project_id: String,
+    /// Space it came from (still known at settle).
+    pub origin_space_id: String,
+    /// The notice text this Undo belongs to.
+    pub notice: String,
 }
 
 impl Default for Rest {
@@ -1668,6 +1699,8 @@ impl Default for Rest {
             palette_outbox: Vec::new(),
             quick_scope_open: false,
             notice: None,
+            notice_undo: None,
+            new_space_move: None,
         }
     }
 }
@@ -4690,7 +4723,7 @@ impl Rest {
             (PaletteCall::Rename { .. }, Err(reason)) => {
                 self.notice = Some(format!("Rename failed: {reason}"));
             }
-            (PaletteCall::CreateSpace { name }, Ok(outcome)) => {
+            (PaletteCall::CreateSpace { name, move_project }, Ok(outcome)) => {
                 self.space_busy = false;
                 let created = outcome.spaces.into_iter().next().unwrap_or(Space {
                     id: format!("space-{}", self.spaces.len() + 1),
@@ -4708,7 +4741,13 @@ impl Rest {
                     self.dialog = None;
                     self.dialog_error = None;
                 }
-                self.notice = Some(format!("Space “{name}” created."));
+                self.new_space_move = None;
+                // v1 create-then-move toasts only the move
+                // (the follow-up place settle); a plain
+                // create keeps this client's created line.
+                if move_project.is_none() {
+                    self.notice = Some(format!("Space “{name}” created."));
+                }
             }
             (PaletteCall::CreateSpace { .. }, Err(reason)) => {
                 self.space_busy = false;
@@ -4789,8 +4828,11 @@ impl Rest {
             }
             (
                 PaletteCall::PlaceProject {
+                    project_id,
                     project_name,
                     space_name,
+                    previous,
+                    offer_undo,
                     ..
                 },
                 Ok(outcome),
@@ -4802,11 +4844,23 @@ impl Rest {
                 if !outcome.spaces.is_empty() {
                     self.spaces = outcome.spaces;
                 }
-                self.notice = Some(format!("Moved {project_name} to {space_name}"));
+                let notice = format!("Moved {project_name} to {space_name}");
+                // v1 offers Undo only when the origin space
+                // still exists to move back to.
+                self.notice_undo = previous
+                    .clone()
+                    .filter(|origin| *offer_undo && self.spaces.iter().any(|sp| &sp.id == origin))
+                    .map(|origin_space_id| NoticeUndo {
+                        project_id: project_id.clone(),
+                        origin_space_id,
+                        notice: notice.clone(),
+                    });
+                self.notice = Some(notice);
             }
             (PaletteCall::PlaceProject { project_name, .. }, Err(_reason)) => {
                 // v1 `moveFailure` toast; main's fold rolls
                 // the optimistic placement back.
+                self.notice_undo = None;
                 self.notice = Some(format!(
                     "Unable to move {project_name}. Check the connection and try again."
                 ));
@@ -4971,12 +5025,22 @@ pub(crate) fn commit_add_secret(s: &mut State) {
 /// Open the new-space name entry (palette + rail plus).
 /// Live, the rail list refreshes from `spaces.list` first.
 pub(crate) fn open_new_space(s: &mut State) {
+    s.rest.new_space_move = None;
     s.rest.dialog = Some(Dialog::NewSpace);
     s.rest.dialog_input = TextEdit::default();
     s.rest.dialog_error = None;
     if s.client.is_some() {
         s.rest.palette_outbox.push(PaletteCall::ListSpaces);
     }
+}
+
+/// Open the new-space entry from MoveToSpace
+/// "New space…" (v1 `openSpaceEditor` with
+/// `moveProject`): creating moves the project in and
+/// switches to the new space.
+pub(crate) fn open_new_space_for_move(s: &mut State, project_id: &str) {
+    open_new_space(s);
+    s.rest.new_space_move = Some(project_id.to_owned());
 }
 
 /// Commit the new-space entry: empty name is a no-op with
@@ -4995,9 +5059,10 @@ pub(crate) fn commit_new_space(s: &mut State) {
     s.rest.dialog_error = None;
     if s.client.is_some() {
         s.rest.space_busy = true;
+        let move_project = s.rest.new_space_move.clone();
         s.rest
             .palette_outbox
-            .push(PaletteCall::CreateSpace { name });
+            .push(PaletteCall::CreateSpace { name, move_project });
         return;
     }
     let mut n = s.rest.spaces.len() + 1;
@@ -5017,9 +5082,20 @@ pub(crate) fn commit_new_space(s: &mut State) {
     };
     let id = space.id.clone();
     s.rest.spaces.push(space);
-    s.rest.set_active_space(Some(id));
+    s.rest.set_active_space(Some(id.clone()));
     s.rest.dialog = None;
-    s.rest.notice = Some(format!("Space “{name}” created."));
+    // Seeded create-then-move (v1 editor): the project
+    // lands in the new space, notice is the move's.
+    let moved = s.rest.new_space_move.take().and_then(|pid| {
+        s.projects.iter_mut().find(|p| p.id == pid).map(|p| {
+            p.space_id = Some(id);
+            p.name.clone()
+        })
+    });
+    s.rest.notice = Some(match moved {
+        Some(project) => format!("Moved {project} to {name}"),
+        None => format!("Space “{name}” created."),
+    });
 }
 
 /// Device-local active-space file (`space-prefs.json`
@@ -5174,6 +5250,44 @@ pub(crate) fn commit_delete_space(s: &mut State) {
 /// main's fold. Seeded/no-client and already-there refuse
 /// named / no-op; free chat is never in a space.
 pub(crate) fn move_project_to_space(s: &mut State, project_id: &str, space_id: &str) {
+    move_project_to_space_undo(s, project_id, space_id, MoveUndo::Offer);
+}
+
+/// Press the moved notice's Undo (v1 toast action):
+/// move back to the origin space, no Undo offered on
+/// that move. A stale Undo (notice replaced) is inert.
+pub(crate) fn undo_notice_move(s: &mut State) {
+    let Some(undo) = s.rest.notice_undo.take() else {
+        return;
+    };
+    if s.rest.notice.as_deref() != Some(undo.notice.as_str()) {
+        return;
+    }
+    s.rest.notice = None;
+    move_project_to_space_undo(
+        s,
+        &undo.project_id,
+        &undo.origin_space_id,
+        MoveUndo::Suppress,
+    );
+}
+
+/// v1 `moveProjectToSpace` `undo` option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveUndo {
+    /// Offer Undo on the moved notice.
+    Offer,
+    /// No Undo (the Undo move, create-then-move).
+    Suppress,
+}
+
+/// `move_project_to_space` with v1's `undo` option.
+pub(crate) fn move_project_to_space_undo(
+    s: &mut State,
+    project_id: &str,
+    space_id: &str,
+    undo: MoveUndo,
+) {
     let Some(space) = s.rest.spaces.iter().find(|sp| sp.id == space_id) else {
         return;
     };
@@ -5213,6 +5327,7 @@ pub(crate) fn move_project_to_space(s: &mut State, project_id: &str, space_id: &
         space_id: space_id.to_owned(),
         space_name,
         previous,
+        offer_undo: undo == MoveUndo::Offer,
     });
 }
 
@@ -13240,7 +13355,8 @@ fn dialog_view(s: &State, t: Tokens) -> El {
         }
         Some(Dialog::MoveProject { project_id }) => {
             // v1 MoveToSpace rows: every other space, tile
-            // initials on its swatch. "New space…" owed.
+            // initials on its swatch, then "New space…"
+            // (separator when 2+ spaces, v1).
             let project = s.projects.iter().find(|p| &p.id == project_id);
             let mut rows = col().px(8.0).pb(4.0);
             for space in
@@ -13281,6 +13397,31 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         .child(label(&space.name, 14.0, 400.0, t.text)),
                 );
             }
+            if s.rest.spaces.len() > 1 {
+                rows = rows.child(el().h(1.0).mx(10.0).my(4.0).fill(t.wash(0.08)));
+            }
+            let pid = project_id.clone();
+            rows = rows.child(
+                row()
+                    .key("move-to-new-space")
+                    .role("button")
+                    .label("New space…")
+                    .h(36.0)
+                    .items_center()
+                    .gap(10.0)
+                    .px(10.0)
+                    .radius(9.0)
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State| {
+                        open_new_space_for_move(s, &pid);
+                    })
+                    .child(
+                        el().size(20.0, 20.0)
+                            .center()
+                            .child(icon(&PLUS, 14.0).color(t.dim(0.7))),
+                    )
+                    .child(label("New space…", 14.0, 400.0, t.text)),
+            );
             dialog_shell(
                 "Move to space",
                 &project.map_or_else(String::new, |p| p.name.clone()),
@@ -17573,6 +17714,7 @@ mod tests {
         s.rest.apply_palette(
             &PaletteCall::CreateSpace {
                 name: "Play".to_owned(),
+                move_project: None,
             },
             Ok(vec![Space {
                 id: "sp2".to_owned(),
@@ -17821,6 +17963,101 @@ mod tests {
         assert_eq!(s.rest.active_space.as_deref(), Some("sp-home"));
         assert_eq!(s.rest.notice.as_deref(), Some("Deleted Job"));
         assert!(s.rest.dialog.is_none());
+    }
+
+    #[test]
+    fn move_to_new_space_and_undo_notice() {
+        let mut s = State::default();
+        s.rest.spaces = vec![
+            default_space("sp-home", "Personal", "blue"),
+            space("sp-work", "Work", "green"),
+        ];
+        s.rest.active_space = Some("sp-work".to_owned());
+        s.projects[0].id = "p-alpha".to_owned();
+        s.projects[0].space_id = Some("sp-work".to_owned());
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+        s.client = Some(crate::daemon::Handle {
+            events: ev_rx,
+            commands: cmd_tx,
+        });
+        // Move settles with Undo offered (origin exists);
+        // pressing it moves back, offering no Undo itself.
+        move_project_to_space(&mut s, "p-alpha", "sp-home");
+        let call = s.rest.palette_outbox.remove(0);
+        s.rest.apply_palette(&call, Ok(PaletteOutcome::default()));
+        assert_eq!(
+            s.rest
+                .notice_undo
+                .as_ref()
+                .map(|u| u.origin_space_id.as_str()),
+            Some("sp-work")
+        );
+        undo_notice_move(&mut s);
+        assert_eq!(s.projects[0].space_id.as_deref(), Some("sp-work"));
+        assert!(s.rest.notice.is_none() && s.rest.notice_undo.is_none());
+        let call = s.rest.palette_outbox.remove(0);
+        assert!(matches!(
+            call,
+            PaletteCall::PlaceProject {
+                offer_undo: false,
+                ..
+            }
+        ));
+        s.rest.apply_palette(&call, Ok(PaletteOutcome::default()));
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("Moved Alpha Service to Work")
+        );
+        assert!(s.rest.notice_undo.is_none(), "no Undo chain");
+        // A stale Undo (notice replaced) is inert.
+        s.rest.notice_undo = Some(NoticeUndo {
+            project_id: "p-alpha".to_owned(),
+            origin_space_id: "sp-home".to_owned(),
+            notice: "Moved Alpha Service to Work".to_owned(),
+        });
+        s.rest.notice = Some("something else".to_owned());
+        undo_notice_move(&mut s);
+        assert_eq!(s.projects[0].space_id.as_deref(), Some("sp-work"));
+        assert!(s.rest.palette_outbox.is_empty());
+        // "New space…" opens the entry carrying the move;
+        // live commit queues create with it, settle folds
+        // the space active with no created notice (the
+        // follow-up move toasts in main's fold).
+        open_new_space_for_move(&mut s, "p-alpha");
+        assert_eq!(s.rest.dialog, Some(Dialog::NewSpace));
+        s.rest.palette_outbox.clear();
+        s.rest.dialog_input = TextEdit::new("Play");
+        commit_new_space(&mut s);
+        assert_eq!(
+            s.rest.palette_outbox,
+            vec![PaletteCall::CreateSpace {
+                name: "Play".to_owned(),
+                move_project: Some("p-alpha".to_owned()),
+            }]
+        );
+        let call = s.rest.palette_outbox.remove(0);
+        s.rest
+            .apply_palette(&call, Ok(vec![space("sp-play", "Play", "purple")].into()));
+        assert_eq!(s.rest.active_space.as_deref(), Some("sp-play"));
+        assert!(s.rest.new_space_move.is_none());
+        assert_eq!(s.rest.notice.as_deref(), Some("something else"));
+        // Seeded create-then-move lands the project in the
+        // new active space; notice is the move's.
+        s.client = None;
+        open_new_space_for_move(&mut s, "p-alpha");
+        s.rest.dialog_input = TextEdit::new("Side");
+        commit_new_space(&mut s);
+        let created = s.rest.active_space.clone().unwrap();
+        assert_eq!(s.projects[0].space_id.as_deref(), Some(created.as_str()));
+        assert_eq!(
+            s.rest.notice.as_deref(),
+            Some("Moved Alpha Service to Side")
+        );
+        // Plain open clears a pending move.
+        open_new_space_for_move(&mut s, "p-alpha");
+        open_new_space(&mut s);
+        assert!(s.rest.new_space_move.is_none());
     }
 
     #[test]

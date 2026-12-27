@@ -4892,6 +4892,19 @@ impl State {
                 {
                     p.space_id = previous.clone();
                 }
+                // Create-then-move (v1 editor `moveProject`):
+                // a settled create moves the project into
+                // the new space (now active), no Undo on it.
+                let move_into = match (&*call, &result) {
+                    (
+                        rest::PaletteCall::CreateSpace {
+                            move_project: Some(pid),
+                            ..
+                        },
+                        Ok(_),
+                    ) => Some(pid.clone()),
+                    _ => None,
+                };
                 if matches!(
                     &*call,
                     rest::PaletteCall::SecretCatchTarget { .. }
@@ -4900,6 +4913,16 @@ impl State {
                     apply_secret_catch_palette(self, &call, result);
                 } else {
                     self.rest.apply_palette(&call, result);
+                }
+                if let Some(pid) = move_into
+                    && let Some(space_id) = self.rest.active_space.clone()
+                {
+                    rest::move_project_to_space_undo(
+                        self,
+                        &pid,
+                        &space_id,
+                        rest::MoveUndo::Suppress,
+                    );
                 }
             }
             daemon::Event::SettingsCall { call, result } => {
@@ -10144,28 +10167,54 @@ fn split_pane(s: &State, t: Tokens) -> El {
 /// outcomes, press dismisses.
 fn notice_pill(s: &State, t: Tokens) -> Option<El> {
     let notice = s.rest.notice.as_ref()?;
+    // v1 moved-toast Undo action, while this notice is
+    // still the move it belongs to.
+    let undo = s
+        .rest
+        .notice_undo
+        .as_ref()
+        .is_some_and(|undo| &undo.notice == notice);
+    let mut pill = row()
+        .key("notice")
+        .role("button")
+        .label(notice.clone())
+        .h(36.0)
+        .px(16.0)
+        .items_center()
+        .gap(12.0)
+        .radius(18.0)
+        .fill(t.composer)
+        .border(1.0, t.wash(0.10))
+        .shadow(2.0, 12.0, Color::BLACK.alpha(0.08))
+        .hover(t.wash(0.04))
+        .on_press(|s: &mut State| {
+            s.rest.notice = None;
+            s.rest.notice_undo = None;
+        })
+        .child(label(notice, 13.5, 400.0, t.dim(0.9)).truncate());
+    if undo {
+        pill = pill.child(
+            row()
+                .key("notice-undo")
+                .role("button")
+                .label("Undo")
+                .h(24.0)
+                .items_center()
+                .px(10.0)
+                .radius(12.0)
+                .fill(t.wash(0.08))
+                .hover(t.wash(0.14))
+                .on_press(|s: &mut State| rest::undo_notice_move(s))
+                .child(label("Undo", 13.0, 500.0, t.text)),
+        );
+    }
     Some(
         row()
             .key("notice-row")
             .w_full()
             .center()
             .absolute(0.0, 54.0)
-            .child(
-                row()
-                    .key("notice")
-                    .role("button")
-                    .label(notice.clone())
-                    .h(36.0)
-                    .px(16.0)
-                    .items_center()
-                    .radius(18.0)
-                    .fill(t.composer)
-                    .border(1.0, t.wash(0.10))
-                    .shadow(2.0, 12.0, Color::BLACK.alpha(0.08))
-                    .hover(t.wash(0.04))
-                    .on_press(|s: &mut State| s.rest.notice = None)
-                    .child(label(notice, 13.5, 400.0, t.dim(0.9)).truncate()),
-            ),
+            .child(pill),
     )
 }
 
