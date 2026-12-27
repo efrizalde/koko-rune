@@ -471,11 +471,10 @@ impl Ui {
         }
         self.prefs_saved = json.clone();
         let path = prefs_path()?;
-        let saved = path
-            .parent()
-            .map(|root| std::fs::create_dir_all(root))
-            .transpose()
-            .and_then(|()| std::fs::write(&path, json));
+        let saved = match path.parent() {
+            Some(root) => std::fs::create_dir_all(root).and_then(|()| std::fs::write(&path, json)),
+            None => std::fs::write(&path, json),
+        };
         saved
             .err()
             .map(|reason| format!("Sidebar order not saved: {reason}"))
