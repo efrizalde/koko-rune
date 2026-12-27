@@ -1471,6 +1471,180 @@ fn parse_hunk_header(raw: &str) -> Option<PatchRow> {
     })
 }
 
+/// Paint rows with whitespace-only changes ignored (v1
+/// `hideWhitespaceOnly`, diffPatch.ts): whole
+/// whitespace-only hunks fold away, and inside a mixed
+/// hunk a removed line paired positionally with the
+/// added line carrying the same squeezed text reads as
+/// one context line in the added spelling, so line
+/// numbers stay exact. `whitespace_only` says every
+/// hunk folded, so the pane can say so instead of
+/// showing an empty body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenWhitespace {
+    /// Rows left to paint.
+    pub rows: Vec<PatchRow>,
+    /// Whole hunks folded away.
+    pub hidden_hunks: usize,
+    /// Line pairs read as context inside mixed hunks.
+    pub hidden_lines: usize,
+    /// Every hunk was whitespace-only.
+    pub whitespace_only: bool,
+}
+
+fn squeeze(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+/// v1 `hunkIsWhitespaceOnly`: removed and added lines
+/// carry the same text once whitespace is squeezed out.
+fn hunk_is_whitespace_only(lines: &[PatchRow]) -> bool {
+    let side = |want: FindLineKind| {
+        lines
+            .iter()
+            .filter_map(|row| match row {
+                PatchRow::Line { kind, text, .. } if *kind == want => Some(squeeze(text)),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+    let removed = side(FindLineKind::Del);
+    removed == side(FindLineKind::Add)
+        && (!removed.is_empty()
+            || lines.iter().any(|row| {
+                matches!(
+                    row,
+                    PatchRow::Line {
+                        kind: FindLineKind::Add | FindLineKind::Del,
+                        ..
+                    }
+                )
+            }))
+}
+
+pub fn hide_whitespace_only(rows: Vec<PatchRow>) -> HiddenWhitespace {
+    // Group into hunks; any preamble rows paint as-is.
+    let mut hunks: Vec<(Option<PatchRow>, Vec<PatchRow>)> = Vec::new();
+    for row in rows {
+        match row {
+            PatchRow::Hunk { .. } => hunks.push((Some(row), Vec::new())),
+            line => match hunks.last_mut() {
+                Some((_, lines)) => lines.push(line),
+                None => hunks.push((None, vec![line])),
+            },
+        }
+    }
+    let real_hunks = hunks.iter().filter(|(head, _)| head.is_some()).count();
+    let mut out = HiddenWhitespace {
+        rows: Vec::new(),
+        hidden_hunks: 0,
+        hidden_lines: 0,
+        whitespace_only: real_hunks > 0,
+    };
+    for (head, lines) in hunks {
+        if head.is_some() && hunk_is_whitespace_only(&lines) {
+            out.hidden_hunks += 1;
+            continue;
+        }
+        if head.is_some() {
+            out.whitespace_only = false;
+        }
+        if let Some(head) = head {
+            out.rows.push(head);
+        }
+        // Mixed hunk: pair each removal run positionally
+        // with the additions after it (v1
+        // `ignoreWhitespaceLines`).
+        let mut at = 0;
+        while at < lines.len() {
+            let is_del = matches!(
+                lines[at],
+                PatchRow::Line {
+                    kind: FindLineKind::Del,
+                    ..
+                }
+            );
+            if !is_del {
+                out.rows.push(lines[at].clone());
+                at += 1;
+                continue;
+            }
+            let del_start = at;
+            while at < lines.len()
+                && matches!(
+                    lines[at],
+                    PatchRow::Line {
+                        kind: FindLineKind::Del,
+                        ..
+                    }
+                )
+            {
+                at += 1;
+            }
+            let dels = &lines[del_start..at];
+            let add_start = at;
+            while at < lines.len()
+                && matches!(
+                    lines[at],
+                    PatchRow::Line {
+                        kind: FindLineKind::Add,
+                        ..
+                    }
+                )
+            {
+                at += 1;
+            }
+            let adds = &lines[add_start..at];
+            let paired = |n: usize| match (dels.get(n), adds.get(n)) {
+                (
+                    Some(PatchRow::Line { text: del, .. }),
+                    Some(PatchRow::Line { text: add, .. }),
+                ) => squeeze(del) == squeeze(add),
+                _ => false,
+            };
+            for (n, del) in dels.iter().enumerate() {
+                if paired(n) {
+                    out.hidden_lines += 1;
+                    if let (PatchRow::Line { old_no, .. }, PatchRow::Line { text, new_no, .. }) =
+                        (del, &adds[n])
+                    {
+                        out.rows.push(PatchRow::Line {
+                            kind: FindLineKind::Ctx,
+                            text: text.clone(),
+                            old_no: *old_no,
+                            new_no: *new_no,
+                        });
+                    }
+                } else {
+                    out.rows.push(del.clone());
+                }
+            }
+            for (n, add) in adds.iter().enumerate() {
+                if !paired(n) {
+                    out.rows.push(add.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One line naming what the whitespace filter hid, or
+/// `None` when it hid nothing (v1
+/// `whitespaceHiddenLabel`).
+pub fn whitespace_hidden_label(hidden_hunks: usize, hidden_lines: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if hidden_hunks > 0 {
+        let noun = if hidden_hunks == 1 { "hunk" } else { "hunks" };
+        parts.push(format!("{hidden_hunks} whitespace-only {noun}"));
+    }
+    if hidden_lines > 0 {
+        let noun = if hidden_lines == 1 { "line" } else { "lines" };
+        parts.push(format!("{hidden_lines} whitespace-only {noun}"));
+    }
+    (!parts.is_empty()).then(|| format!("{} hidden.", parts.join(" and ")))
+}
+
 /// One run of a word-diffed line (v1 `WordSegment`):
 /// changed runs paint stronger tint + semibold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3217,6 +3391,86 @@ mod tests {
         );
         assert!(parse_patch_rows("").is_empty());
         assert!(parse_patch_rows("Binary files a/x and b/x differ").is_empty());
+    }
+
+    #[test]
+    fn hide_whitespace_only_matches_v1() {
+        // v1 diffPatch.test.ts: whitespace-only hunks
+        // fold, real changes stay, a whitespace-only
+        // patch says so, mixed-hunk pairs read as
+        // context in the added spelling with exact
+        // numbers, and the hidden label pluralizes.
+        let patch = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,3 +1,3 @@\n const a = 1\n-const b = 2\n+const b = 3\n const c = 4\n@@ -10,2 +10,2 @@\n-  indented()\n+    indented()\n const d = 5\n";
+        let result = hide_whitespace_only(parse_patch_rows(patch));
+        assert_eq!(result.hidden_hunks, 1);
+        assert_eq!(result.hidden_lines, 0);
+        assert!(!result.whitespace_only);
+        let texts: Vec<&str> = result
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                PatchRow::Line { text, .. } => Some(text.as_str()),
+                PatchRow::Hunk { .. } => None,
+            })
+            .collect();
+        assert!(texts.contains(&"const b = 3"));
+        assert!(!texts.iter().any(|text| text.contains("indented()")));
+
+        let only =
+            "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,1 +1,1 @@\n-  x()\n+    x()\n";
+        let result = hide_whitespace_only(parse_patch_rows(only));
+        assert!(result.whitespace_only);
+        assert_eq!(result.hidden_hunks, 1);
+        assert!(result.rows.is_empty());
+
+        let mixed = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,4 +1,4 @@\n const a = 1\n-  indented()\n-const b = 2\n+    indented()\n+const b = 3\n const c = 4\n";
+        let result = hide_whitespace_only(parse_patch_rows(mixed));
+        assert_eq!(result.hidden_hunks, 0);
+        assert_eq!(result.hidden_lines, 1);
+        assert!(!result.whitespace_only);
+        let lines: Vec<(FindLineKind, Option<u64>, Option<u64>)> = result
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                PatchRow::Line {
+                    kind,
+                    old_no,
+                    new_no,
+                    ..
+                } => Some((*kind, *old_no, *new_no)),
+                PatchRow::Hunk { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                (FindLineKind::Ctx, Some(1), Some(1)),
+                (FindLineKind::Ctx, Some(2), Some(2)),
+                (FindLineKind::Del, Some(3), None),
+                (FindLineKind::Add, None, Some(3)),
+                (FindLineKind::Ctx, Some(4), Some(4)),
+            ]
+        );
+        assert!(result.rows.iter().any(|row| matches!(
+            row,
+            PatchRow::Line { kind: FindLineKind::Ctx, text, .. } if text == "    indented()"
+        )));
+        assert_eq!(
+            whitespace_hidden_label(0, 1).as_deref(),
+            Some("1 whitespace-only line hidden.")
+        );
+        assert_eq!(
+            whitespace_hidden_label(1, 2).as_deref(),
+            Some("1 whitespace-only hunk and 2 whitespace-only lines hidden.")
+        );
+        assert_eq!(whitespace_hidden_label(0, 0), None);
+        // Blank-line-only change still folds (v1: empty
+        // squeeze with a non-context line).
+        let blank = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,1 +1,1 @@\n-   \n+\n";
+        assert!(hide_whitespace_only(parse_patch_rows(blank)).whitespace_only);
+        // No hunks: nothing hidden, not whitespace-only.
+        let none = hide_whitespace_only(parse_patch_rows(""));
+        assert!(!none.whitespace_only && none.hidden_hunks == 0);
     }
 
     #[test]
