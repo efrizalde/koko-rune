@@ -635,6 +635,51 @@ fn thread_status_label(
     }
 }
 
+/// Attention rank (v1 `threadAttention.ts`
+/// `attentionKind` at 7d6028d): blocked/pending first,
+/// then failed, then unread (done). Children, subagents,
+/// archived and settled threads never ask; a snoozed
+/// thread claims nothing until it wakes, except blocked,
+/// which the daemon wakes it for; a failed claim expires
+/// four hours after `updated_at` (an unreadable stamp
+/// keeps the claim). Dismissals and mention reminders
+/// have no local state yet, so they cannot lift or add a
+/// claim here.
+pub(crate) fn attention_rank(th: &Thread, now: i64) -> Option<u8> {
+    if th.settled || th.archived || th.subagent || th.parent_thread_id.is_some() {
+        return None;
+    }
+    let rank = match th.status {
+        Status::Pending => 0,
+        Status::Failed => 1,
+        Status::Idle | Status::Pinned if th.unread => 2,
+        Status::Idle | Status::Pinned | Status::Running => return None,
+    };
+    if rank != 0 && th.snoozed {
+        return None;
+    }
+    if rank == 1
+        && let Some(at) = rest::rfc3339_secs(&th.updated_at)
+        && now >= at + 4 * 3600
+    {
+        return None;
+    }
+    Some(rank)
+}
+
+/// Bell dot ink (v1 `NotificationBell` `KIND_DOT`):
+/// yellow waiting, red failed, blue finished.
+fn attention_dot(rank: u8, t: Tokens) -> Color {
+    match (rank, t.dark) {
+        (0, true) => hue(0x00FF_DF20).alpha(0.9),
+        (0, false) => hue(0x00F0_B100),
+        (1, true) => hue(0x00FF_6467).alpha(0.9),
+        (1, false) => hue(0x00FB_2C36),
+        (_, true) => hue(0x0051_A2FF).alpha(0.9),
+        (_, false) => hue(0x002B_7FFF),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Thread {
     id: String,
@@ -756,7 +801,13 @@ impl From<&SeedThread> for Thread {
             machine_id: None,
             draft: String::new(),
             worktree_branch: None,
-            updated_at: String::new(),
+            // Fakedaemon seed stamp (xtask seed.rs): old
+            // enough that the failed row's attention claim
+            // has expired, like the v1 refs' bare bell in
+            // scenes with no pending row. Equal on every
+            // seed row, so palette order stays sidebar
+            // order.
+            updated_at: SEED_UPDATED.to_owned(),
             provider_kind: String::new(),
             interaction: 0,
             problem: None,
@@ -767,6 +818,9 @@ impl From<&SeedThread> for Thread {
         }
     }
 }
+
+/// Seed rows' `updated_at`, the fakedaemon stamp.
+const SEED_UPDATED: &str = "2026-12-09T12:00:00Z";
 
 /// Audit §7.2 seed: 3 projects, 8 project threads + 2 recents.
 const SEED_PROJECTS: &[SeedProject] = &[
@@ -6462,9 +6516,7 @@ fn project_block(pi: usize, p: &Project, first_idx: usize, s: &State, t: Tokens)
     // behind a "Settled" row in the Projects view (the
     // owed Older disclosure, with v1's new name). Filtering
     // or a settled selection paints them inline.
-    let visible = |th: &Thread| {
-        projects::thread_visible(th.status, s.projects_ui.filter) && s.thread_on_machine(th)
-    };
+    let visible = |th: &Thread| projects::shown(th, &s.projects_ui) && s.thread_on_machine(th);
     let settled_count = p
         .threads
         .iter()
@@ -6600,16 +6652,58 @@ fn action_row(key: &str, glyph: &'static Icon, name: &str, s: &State, t: Tokens,
 }
 
 fn sidebar(s: &State, t: Tokens) -> El {
-    // No unread dot: v1 paints it only with unread
-    // notifications, and no such state reaches the
-    // sidebar yet — the 6b5042c refs carry a bare bell.
-    let bell = el()
+    // Notification bell (v1 `NotificationBell` at
+    // 7d6028d): the dot is the strongest attention claim
+    // in the active space (recents always count; Pal
+    // threads stay out in v1, and no local row is one),
+    // press toggles the attention filter. The 7d6028d
+    // refs paint the yellow dot wherever the pending
+    // Approval fixture is seeded and a bare bell where
+    // only the expired failed row remains. Right-click
+    // dismiss-all / mention menu owed: no dismissal or
+    // mention state reaches the sidebar yet.
+    let now = daemon::now_unix();
+    let top = s
+        .projects
+        .iter()
+        .filter(|p| s.project_in_space(p))
+        .flat_map(|p| &p.threads)
+        .chain(&s.recents)
+        .filter_map(|th| attention_rank(th, now))
+        .min();
+    let mut bell = el()
         .key("bell")
+        .role("button")
+        .label(if s.projects_ui.attention {
+            "Show all threads"
+        } else {
+            "Show threads that need attention"
+        })
+        .a11y_selected(s.projects_ui.attention)
         .size(24.0, 24.0)
         .radius(6.0)
         .center()
+        .fill(if s.projects_ui.attention {
+            t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
+        } else {
+            Color::TRANSPARENT
+        })
         .hover(t.wash(0.037))
-        .child(icon(&BELL, 17.0).color(t.pack(0x00FA_CE63)));
+        .on_press(|s: &mut State| {
+            s.projects_ui.attention = !s.projects_ui.attention;
+        })
+        .child(icon(&BELL, 15.0).color(t.pack(0x00FA_CE63)));
+    if let Some(rank) = top {
+        // Ref dot ink x292-297 y61-66: 6px at the
+        // button's top-right (v1 top/right 2).
+        bell = bell.child(
+            el().key("bell-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(attention_dot(rank, t))
+                .absolute(16.0, 3.0),
+        );
+    }
     // Audit 2.1 header row: machine filter (flex-grow) + search + bell,
     // padding 8/4/6/8. App-menu lives in the titlebar (see titlebar()).
     // Trigger label (v1 MachineFilter): the chosen machine,
@@ -6888,7 +6982,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
         let recents: Vec<&Thread> = s
             .recents
             .iter()
-            .filter(|th| projects::thread_visible(th.status, ui.filter) && s.thread_on_machine(th))
+            .filter(|th| projects::shown(th, ui) && s.thread_on_machine(th))
             .collect();
         if !recents.is_empty() {
             list = list.child(
@@ -6912,7 +7006,7 @@ fn sidebar(s: &State, t: Tokens) -> El {
                     .child(icon(&CHEV_D, 12.0).color(t.dim(if t.dark { 0.30 } else { 0.22 }))),
             );
             for th in &s.recents {
-                if projects::thread_visible(th.status, ui.filter) && s.thread_on_machine(th) {
+                if projects::shown(th, ui) && s.thread_on_machine(th) {
                     list = list
                         .child(el().h(2.0).key(format!("recent-gap-{idx}")))
                         .child(
@@ -16617,7 +16711,7 @@ fn seed_alpha(s: &mut State, profile: SeedProfile) {
             machine_id: None,
             draft: String::new(),
             worktree_branch: None,
-            updated_at: String::new(),
+            updated_at: SEED_UPDATED.to_owned(),
             provider_kind: String::new(),
             interaction: 0,
             problem: None,
@@ -16790,6 +16884,17 @@ fn seed_projects(s: &mut State, mode: Mode, which: u8) {
         }
         1 => {
             s.projects_ui.view = projects::View::Activity;
+            // Only the marker rows below carry a stamp;
+            // the rest keep the blank relative label this
+            // scene has always painted.
+            for th in s
+                .projects
+                .iter_mut()
+                .flat_map(|p| &mut p.threads)
+                .chain(&mut s.recents)
+            {
+                th.updated_at.clear();
+            }
             // Marker seed (fc51519): an unsent draft and a
             // worktree thread, timestamps old enough that
             // the relative label is a stable short date.
@@ -17958,6 +18063,39 @@ mod tests {
             thread_status_label(Status::Running, ReadState::Read, damaged),
             Some("Working")
         );
+    }
+
+    #[test]
+    fn attention_rank_matches_v1_expiry_and_snooze() {
+        // Seed state: only the expired failed row claims
+        // nothing, so the bell is bare (requests/sidebar
+        // refs); the pending fixture claims blocked.
+        let s = State::default();
+        let now = daemon::now_unix();
+        let failed = &s.projects[1].threads[0];
+        assert_eq!(failed.status, Status::Failed);
+        assert_eq!(attention_rank(failed, now), None, "seed failure expired");
+        let mut th = failed.clone();
+        th.updated_at = daemon::rfc3339_utc(now - 3600);
+        assert_eq!(attention_rank(&th, now), Some(1), "fresh failure");
+        th.updated_at = daemon::rfc3339_utc(now - 4 * 3600);
+        assert_eq!(attention_rank(&th, now), None, "four-hour bound");
+        th.updated_at = "junk".to_owned();
+        assert_eq!(attention_rank(&th, now), Some(1), "unreadable stamp keeps");
+        th.snoozed = true;
+        assert_eq!(attention_rank(&th, now), None, "snoozed failed");
+        th.status = Status::Pending;
+        assert_eq!(attention_rank(&th, now), Some(0), "blocked wakes");
+        th.parent_thread_id = Some("p".to_owned());
+        assert_eq!(attention_rank(&th, now), None, "children never ask");
+        th.parent_thread_id = None;
+        th.status = Status::Idle;
+        th.unread = true;
+        assert_eq!(attention_rank(&th, now), None, "snoozed unread");
+        th.snoozed = false;
+        assert_eq!(attention_rank(&th, now), Some(2), "done");
+        th.archived = true;
+        assert_eq!(attention_rank(&th, now), None, "archived");
     }
 
     #[test]

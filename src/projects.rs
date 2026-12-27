@@ -186,6 +186,9 @@ pub struct Create {
 pub struct Ui {
     pub view: View,
     pub filter: Filter,
+    /// Bell attention filter (v1 `attentionFilter`): only
+    /// threads needing attention paint, in both views.
+    pub attention: bool,
     pub hide_empty: bool,
     pub menu: Menu,
     pub search_open: bool,
@@ -209,7 +212,7 @@ pub struct Ui {
 
 impl Ui {
     pub fn filtering(&self) -> bool {
-        self.filter != Filter::All
+        self.filter != Filter::All || self.attention
     }
 
     /// Header summary while filtering (v1 `filterSummary`).
@@ -232,15 +235,20 @@ pub fn thread_visible(status: Status, filter: Filter) -> bool {
     }
 }
 
+/// A row paints under the status filter and, when the
+/// bell is on, only while it needs attention (v1
+/// `buildRows` `shown` set: both narrow together).
+pub fn shown(th: &crate::Thread, ui: &Ui) -> bool {
+    thread_visible(th.status, ui.filter)
+        && (!ui.attention || crate::attention_rank(th, crate::daemon::now_unix()).is_some())
+}
+
 /// A project card paints when it has a visible thread, or
 /// (unfiltered, hide-empty off) even when empty. The Archived
 /// row keeps Alpha visible under filters it matches nothing in
 /// only when unfiltered — v1 hides filtered-out groups.
 pub fn project_visible(p: &crate::Project, ui: &Ui) -> bool {
-    let any = p
-        .threads
-        .iter()
-        .any(|th| thread_visible(th.status, ui.filter));
+    let any = p.threads.iter().any(|th| shown(th, ui));
     if any {
         return true;
     }
@@ -821,17 +829,14 @@ pub fn activity_list<'a>(s: &'a State, t: Tokens) -> El {
     };
     for p in &s.projects {
         for th in &p.threads {
-            if s.project_in_space(p)
-                && thread_visible(th.status, s.projects_ui.filter)
-                && s.thread_on_machine(th)
-            {
+            if s.project_in_space(p) && shown(th, &s.projects_ui) && s.thread_on_machine(th) {
                 push(idx, th, &p.name);
             }
             idx += 1;
         }
     }
     for th in &s.recents {
-        if thread_visible(th.status, s.projects_ui.filter) && s.thread_on_machine(th) {
+        if shown(th, &s.projects_ui) && s.thread_on_machine(th) {
             push(idx, th, "Free chat");
         }
         idx += 1;
@@ -877,7 +882,10 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
     let any_visible = s
         .projects
         .iter()
-        .any(|p| project_visible(p, ui) && s.project_on_machine(p) && s.project_in_space(p));
+        .any(|p| project_visible(p, ui) && s.project_on_machine(p) && s.project_in_space(p))
+        || s.recents
+            .iter()
+            .any(|th| shown(th, ui) && s.thread_on_machine(th));
     if any_visible {
         return None;
     }
@@ -949,11 +957,15 @@ pub fn empty_message(s: &State, t: Tokens) -> Option<El> {
                 match ui.filter {
                     Filter::Pinned => "No pinned threads",
                     Filter::Working => "No threads are working",
-                    Filter::All => "No threads",
+                    // Bell alone (v1 `__caught-up` row).
+                    Filter::All => "You're all caught up. No threads need attention.",
                 },
                 Some((
                     "Show all threads",
-                    (|s: &mut State| s.projects_ui.filter = Filter::All) as fn(&mut State),
+                    (|s: &mut State| {
+                        s.projects_ui.filter = Filter::All;
+                        s.projects_ui.attention = false;
+                    }) as fn(&mut State),
                 )),
             )
         } else if ui.hide_empty && !s.projects.is_empty() {
@@ -1041,6 +1053,31 @@ mod tests {
         assert!(project_visible(empty, &s.projects_ui));
         s.projects_ui.hide_empty = true;
         assert!(!project_visible(empty, &s.projects_ui));
+    }
+
+    #[test]
+    fn bell_attention_filter_narrows_both_views() {
+        let mut s = State::default();
+        // Seed: expired failure only, nothing claims.
+        s.projects_ui.attention = true;
+        assert!(s.projects_ui.filtering());
+        assert!(
+            s.projects
+                .iter()
+                .all(|p| !project_visible(p, &s.projects_ui)),
+            "caught up"
+        );
+        // A pending row claims; its project paints, the
+        // status filter still narrows on top.
+        s.projects[1].threads[1].status = Status::Pending;
+        assert!(project_visible(&s.projects[1], &s.projects_ui));
+        assert!(!project_visible(&s.projects[0], &s.projects_ui));
+        s.projects_ui.filter = Filter::Pinned;
+        assert!(!project_visible(&s.projects[1], &s.projects_ui));
+        s.projects_ui.filter = Filter::All;
+        s.projects_ui.attention = false;
+        assert!(!s.projects_ui.filtering());
+        assert!(project_visible(&s.projects[0], &s.projects_ui));
     }
 
     #[test]
