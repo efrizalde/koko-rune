@@ -84,8 +84,14 @@ Wash-step attempt (CI 52027175080 linux snaps at
 find light 95.6420 (-0.0089), panel 96.0036
 (-0.1287), dark unchanged 95.3465 / 95.6654.
 Negative, reverted as above; the shipped lane is
-behaviour-only, seeded find frames back at the
-before numbers (re-measured on the revert CI).
+behaviour-only. Final (CI 52028168800 linux
+snaps at `573057e`, linux fmt/clippy/test/snaps
+green, eye-checked light): find 95.6509 /
+95.3465, panel 96.1323 / 95.6654 — exactly the
+before numbers, no regression. ohmyrust audit
+0 errors / 96 warnings, same as the r45 merged
+baseline. Windows job still in progress at
+record time, no windows claim.
 
 ## Left (named, not hidden)
 
