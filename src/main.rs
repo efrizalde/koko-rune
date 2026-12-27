@@ -4619,6 +4619,24 @@ impl State {
         if idx >= self.thread_count() {
             return;
         }
+        // Another machine's thread: opening it here
+        // (transcript/send routing over its relay) is
+        // not wired yet, and sending its id to the local
+        // daemon would open the wrong thing or nothing.
+        // Refuse named, selection unmoved.
+        if let Some(machine_id) = self.thread_at(idx).and_then(|th| th.machine_id.clone()) {
+            let name = self
+                .rest
+                .machines
+                .iter()
+                .find(|m| m.id == machine_id)
+                .map(|m| m.name.clone())
+                .unwrap_or(machine_id);
+            self.rest.notice = Some(format!(
+                "That thread lives on {name}; opening it from here isn't wired yet"
+            ));
+            return;
+        }
         if idx == self.selected
             && current_pal(self).is_none()
             && self.pals_ui.open_group.is_none()
@@ -5649,7 +5667,7 @@ impl State {
                 machine_offline: t.machine_offline,
                 draft: {
                     let held = kept.map_or_else(String::new, |(_, _, _, draft)| draft.clone());
-                    if held.is_empty() && t.id != live_id {
+                    if held.is_empty() && t.id != live_id && t.machine_id.is_none() {
                         drafts::text_for(&stored_drafts, &drafts::thread_key(&t.id))
                             .unwrap_or_default()
                             .to_owned()
@@ -5746,18 +5764,42 @@ impl State {
             })
             .cloned()
             .collect();
-        // Merged-list seam (v1 ListMerger): with the
-        // local machine known, projects record their
-        // checkout machines through the same merge the
-        // per-machine fetch lane will feed remote lists
-        // into; today that is the local checkout alone,
-        // which the machine filter reads exactly like
-        // none-recorded. Before `network.status` lands
-        // there is no local id to record.
-        let project_rows: Vec<daemon::ProjectRow> = match self.local_machine() {
-            Some(local) => merged::merge_lists(local, &lists.projects, &[], None).projects,
-            None => lists.projects.clone(),
+        // Merged lists (v1 ListMerger): other machines'
+        // lists arrive in `lists.remote` (relay-fetched,
+        // cached offline) and fold through the seam —
+        // one row per logical project, remote threads
+        // under it tagged with their machine, glyphs
+        // paint from the tag. Remote-only projects land
+        // in the default space (replicated placements
+        // owed). Before `network.status` lands there is
+        // no local id to merge under, and no remote
+        // lists either. Delegated remote children stay
+        // unlisted until nesting lands (merged.children
+        // dropped here, named in docs/mach-r52.md).
+        let default_space = self
+            .rest
+            .spaces
+            .iter()
+            .find(|space| space.is_default)
+            .map(|space| space.id.clone());
+        let (project_rows, remote_threads) = match self.local_machine() {
+            Some(local) => {
+                let merged = merged::merge_lists(
+                    local,
+                    &lists.projects,
+                    &lists.remote,
+                    default_space.as_deref(),
+                );
+                (merged.projects, merged.threads)
+            }
+            None => (lists.projects.clone(), Vec::new()),
         };
+        let all_threads: Vec<daemon::ThreadRow> = lists
+            .threads
+            .iter()
+            .cloned()
+            .chain(remote_threads)
+            .collect();
         self.projects = project_rows
             .iter()
             .map(|p| {
@@ -5766,8 +5808,7 @@ impl State {
                     id: p.id.clone(),
                     name: p.name.clone(),
                     path: p.path.clone(),
-                    threads: lists
-                        .threads
+                    threads: all_threads
                         .iter()
                         .filter(|t| visible(t) && t.project_id == p.id)
                         .map(row)
@@ -5783,8 +5824,7 @@ impl State {
             .chain(optimistic)
             .collect();
         projects::sort_projects(&mut self.projects, &self.projects_ui.project_order);
-        self.recents = lists
-            .threads
+        self.recents = all_threads
             .iter()
             .filter(|t| visible(t) && t.project_id == daemon::FREE_CHAT_PROJECT_ID)
             .map(row)
@@ -5796,7 +5836,7 @@ impl State {
         // so deletions propagate.
         if !lists.complete {
             for (project_id, th) in prior_rows {
-                if lists.threads.iter().any(|t| t.id == th.id) {
+                if all_threads.iter().any(|t| t.id == th.id) {
                     continue;
                 }
                 match project_id {
@@ -5890,14 +5930,16 @@ impl State {
         {
             return;
         }
-        let id = self
+        let selected = self
             .projects
             .iter()
             .flat_map(|p| p.threads.iter())
             .chain(self.recents.iter())
-            .nth(self.selected)
-            .map(|t| t.id.clone())
-            .unwrap_or_default();
+            .nth(self.selected);
+        if selected.is_some_and(|t| t.machine_id.is_some()) {
+            return;
+        }
+        let id = selected.map(|t| t.id.clone()).unwrap_or_default();
         if !id.is_empty() && id != self.open_thread {
             self.open_thread = id.clone();
             self.pending_open = Some(id);
@@ -21643,6 +21685,7 @@ mod tests {
             archived_projects: vec!["p1".to_owned()],
             head_seq: 41,
             complete: true,
+            remote: Vec::new(),
         })));
         assert_eq!(s.projects.len(), 1);
         assert!(s.projects[0].archived);
@@ -21671,6 +21714,11 @@ mod tests {
             s.projects[0].threads[0].interaction, 1,
             "wire mode rides row"
         );
+        // The m-studio row refuses named (remote open not
+        // wired); untagged, arriving names the chip.
+        s.select_thread(0);
+        assert_eq!(s.selected, 1, "remote refusal leaves selection");
+        s.projects[0].threads[0].machine_id = None;
         s.select_thread(0);
         assert_eq!(s.interaction, 1, "arriving thread names the chip");
         assert_eq!(s.last_seq, 41);
@@ -21714,6 +21762,7 @@ mod tests {
             archived_projects: Vec::new(),
             head_seq: 42,
             complete: true,
+            remote: Vec::new(),
         })));
         assert_eq!(s.projects.len(), 2);
         // Unmentioned projects paint alphabetically
@@ -21747,6 +21796,7 @@ mod tests {
                 archived_projects: Vec::new(),
                 head_seq: 1,
                 complete,
+                remote: Vec::new(),
             }))
         };
         let row = |id: &str| daemon::ThreadRow {
@@ -21792,6 +21842,116 @@ mod tests {
         assert!(s.projects[0].threads[1].unread);
         s.apply(lists(true, vec![row("t1")]));
         assert_eq!(s.projects[0].threads.len(), 1, "complete list prunes");
+    }
+
+    #[test]
+    fn remote_lists_merge_and_remote_open_refuses_named() {
+        let mut s = State::default();
+        let machine = |id: &str, local: bool| rest::Machine {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            detail: String::new(),
+            status: "Online".to_owned(),
+            online: true,
+            local,
+            paused: false,
+            version: None,
+        };
+        s.rest.machines = vec![machine("m-self", true), machine("m-studio", false)];
+        let project = |id: &str, root: &str| daemon::ProjectRow {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            path: format!("/{id}"),
+            checkout_machines: None,
+            repo: Some(daemon::RepoIdentity {
+                root_commit: Some(root.to_owned()),
+                root_commits: Vec::new(),
+                remote: None,
+            }),
+            repos: Vec::new(),
+            space_id: None,
+            group: false,
+        };
+        let thread = |id: &str, project_id: &str| daemon::ThreadRow {
+            id: id.to_owned(),
+            project_id: project_id.to_owned(),
+            title: id.to_owned(),
+            pinned: false,
+            failed: false,
+            pending: false,
+            running: false,
+            settled: false,
+            snoozed: false,
+            archived: false,
+            child: false,
+            parent_thread_id: None,
+            delegation: false,
+            subagent: false,
+            machine_id: None,
+            own_project_id: None,
+            own_project_name: None,
+            machine_offline: false,
+            last_seen_at: None,
+            origin: None,
+            worktree_branch: None,
+            updated_at: "2026-12-27T00:00:00Z".to_owned(),
+            provider_kind: String::new(),
+            interaction_mode: String::new(),
+            problem: None,
+            comparison_group_id: None,
+            created_at: String::new(),
+            inbound: false,
+            last_seq: 0,
+            group_members: false,
+            tags: Vec::new(),
+        };
+        s.apply(daemon::Event::Lists(Box::new(daemon::Lists {
+            projects: vec![project("p-local", "root-1")],
+            threads: vec![thread("t-local", "p-local")],
+            archived_projects: Vec::new(),
+            head_seq: 3,
+            complete: true,
+            remote: vec![merged::MachineLists {
+                machine_id: "m-studio".to_owned(),
+                // Same repo as p-local (one row, two
+                // checkouts) + a remote-only project.
+                projects: vec![project("p-there", "root-1"), project("p-only", "root-2")],
+                threads: vec![thread("t-remote", "p-there"), thread("t-only", "p-only")],
+                offline: false,
+                last_seen_at: None,
+            }],
+        })));
+        assert_eq!(s.projects.len(), 2, "same repo merges to one row");
+        assert_eq!(
+            s.projects[0].checkout_machines,
+            Some(vec!["m-self".to_owned(), "m-studio".to_owned()])
+        );
+        let remote = s.projects[0]
+            .threads
+            .iter()
+            .find(|th| th.id == "t-remote")
+            .expect("remote thread under the merged row");
+        assert_eq!(remote.machine_id.as_deref(), Some("m-studio"));
+        assert_eq!(remote.own_project_id.as_deref(), Some("p-there"));
+        assert_eq!(s.projects[1].threads[0].id, "t-only");
+        // Opening a remote row refuses named; selection
+        // stays on the local thread.
+        let idx = rest::flat_thread_index(&s, "t-remote").unwrap();
+        s.selected = rest::flat_thread_index(&s, "t-local").unwrap();
+        s.select_thread(idx);
+        assert_eq!(
+            s.thread_at(s.selected).map(|th| th.id.as_str()),
+            Some("t-local")
+        );
+        assert!(
+            s.rest
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("m-studio")),
+            "{:?}",
+            s.rest.notice
+        );
+        assert!(s.pending_open.is_none());
     }
 
     #[test]
@@ -21841,6 +22001,7 @@ mod tests {
             archived_projects: Vec::new(),
             head_seq: 7,
             complete: true,
+            remote: Vec::new(),
         })));
         // Pal thread filtered out, open Pal not yanked,
         // running state feeds the composer + mark.
