@@ -47,9 +47,9 @@
 use rune::{Color, El, Icon, LiveRegion, ScrollSpec, TextEdit, col, el, icon, row, text_input};
 
 use crate::{
-    AGENT_KINDS, AGENTS, ALERT, BELL, CALENDAR, CHECK, CHEV_D, CHEV_R, FOLDER, GEAR, Mode,
-    PERMISSION_MODES, PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State, Tokens, font, glyph, hue,
-    label,
+    AGENT_KINDS, AGENTS, ALERT, ARROW_UP, BELL, CALENDAR, CHECK, CHEV_D, CHEV_R, FOLDER, GEAR,
+    LOCK, Mode, PERMISSION_MODES, PERMISSION_WIRE, PLUS, SEARCH, SHIELD, State, Tokens, font,
+    glyph, hue, label,
 };
 
 static SUN: Icon = glyph(
@@ -6300,13 +6300,30 @@ fn save_window_material(
             "theme".to_owned(),
             serde_json::Value::String(["light", "dark", "system"][theme.min(2)].to_owned()),
         );
-        obj.insert(
-            "window".to_owned(),
-            serde_json::json!({
-                "dark": window[0].to_json(),
-                "light": window[1].to_json(),
-            }),
-        );
+        // Merge into the stored variants instead of
+        // replacing them: unknown keys a newer v1 wrote
+        // inside `window.dark` / `window.light` (and
+        // beside them) survive a material save here,
+        // the same sibling rule as the top level.
+        let mut stored = obj
+            .get("window")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for (name, variant) in [("dark", window[0]), ("light", window[1])] {
+            let mut merged = stored
+                .get(name)
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(fields) = variant.to_json().as_object() {
+                for (key, value) in fields {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            stored.insert(name.to_owned(), serde_json::Value::Object(merged));
+        }
+        obj.insert("window".to_owned(), serde_json::Value::Object(stored));
     }
     let root = path.parent().ok_or("no app data directory")?;
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
@@ -8695,6 +8712,190 @@ fn background_page(s: &State, t: Tokens) -> Vec<El> {
     vec![section("Background", rows, t)]
 }
 
+/// v1 `settings/ComposerStyle.tsx`: three shape preview
+/// cards (Attached/Flat/Legacy) over the translucent
+/// row's own card. The old 2-way segmented painted a
+/// saved Legacy as Flat and could never pick it; the
+/// shape itself paints in the composer since r49, so
+/// the pick now takes effect from Settings too.
+/// Preview geometry is v1's thumbnail: editor bar 30
+/// high radius 9 (attached square bottom-right, flat
+/// bordered, legacy one radius-12 card), footer 26,
+/// send disc in the editor row except legacy, where
+/// add/send/lock sit in the footer.
+fn composer_style_section(s: &State, t: Tokens) -> El {
+    let st = &s.settings;
+    let fill = if t.dark {
+        hue(0x0041_4142)
+    } else {
+        Color::WHITE
+    };
+    let send = || {
+        row()
+            .size(18.0, 18.0)
+            .radius(9.0)
+            .center()
+            .child(icon(&ARROW_UP, 11.0).color(t.on_accent()))
+            .fill(t.accent())
+    };
+    let bar = |w: f32, a: f32| el().w(w).h(4.0).radius(2.0).fill(t.wash(a));
+    let preview = |shape: usize| {
+        let attached = shape == 0;
+        let legacy = shape == 2;
+        let mut editor = row()
+            .h(30.0)
+            .items_center()
+            .gap(7.0)
+            .pl(7.0)
+            .pr(6.0)
+            .corners([9.0, 9.0, if attached { 0.0 } else { 9.0 }, 9.0])
+            .fill(fill);
+        if shape == 1 {
+            editor = editor.border(1.0, t.wash(0.10));
+        }
+        if !legacy {
+            editor = editor.child(icon(&PLUS, 13.0).color(t.dim(0.62)));
+        }
+        editor = editor
+            .child(
+                row()
+                    .grow(1.0)
+                    .items_center()
+                    .gap(4.0)
+                    .child(bar(64.0, 0.32))
+                    .child(bar(28.0, 0.19)),
+            )
+            .child(if legacy { el().size(0.0, 0.0) } else { send() });
+        let mut footer_left = row().items_center().gap(5.0).pl(6.0).grow(1.0);
+        if legacy {
+            footer_left = footer_left.child(icon(&PLUS, 11.0).color(t.dim(0.62)));
+        }
+        footer_left = footer_left.child(el().size(8.0, 8.0).radius(2.0).fill(t.wash(0.30)));
+        if legacy {
+            footer_left = footer_left.child(icon(&LOCK, 11.0).color(t.dim(0.62)));
+        }
+        let mut footer_right = row()
+            .h(26.0)
+            .items_center()
+            .gap(6.0)
+            .pl(8.0)
+            .pr(6.0)
+            .corners([0.0, 0.0, 9.0, 9.0]);
+        if attached {
+            footer_right = footer_right.fill(fill);
+        }
+        footer_right = footer_right.child(el().size(8.0, 8.0).radius(4.0).border(1.5, t.dim(0.5)));
+        if !legacy {
+            footer_right = footer_right.child(icon(&LOCK, 11.0).color(t.dim(0.62)));
+        }
+        footer_right = footer_right.child(bar(28.0, 0.40));
+        if legacy {
+            footer_right = footer_right.child(send());
+        }
+        let body = col().w_full().child(editor).child(
+            row()
+                .items_center()
+                .mt(if legacy { 8.0 } else { 0.0 })
+                .child(footer_left)
+                .child(footer_right),
+        );
+        if legacy {
+            col()
+                .w_full()
+                .radius(12.0)
+                .padding(3.0)
+                .fill(fill)
+                .child(body)
+        } else {
+            body
+        }
+    };
+    let mut cards = row().gap(12.0).pb(12.0);
+    for (i, name) in ["Attached", "Flat", "Legacy"].iter().enumerate() {
+        let on = i == st.composer_style.min(2);
+        let radio = if on {
+            row()
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .center()
+                .fill(t.accent())
+                .child(icon(&CHECK, 10.0).color(t.on_accent()))
+        } else {
+            el().size(16.0, 16.0).radius(8.0).border(1.0, t.wash(0.26))
+        };
+        let mut name_row = row().items_center().gap(6.0).child(label(
+            name,
+            13.0,
+            if on { 600.0 } else { 500.0 },
+            t.text,
+        ));
+        if i == 0 {
+            name_row = name_row.child(label("Default", 12.0, 400.0, t.dim(0.62)));
+        }
+        cards = cards.child(
+            col()
+                .key(format!(
+                    "settings-composer-{}",
+                    ["attached", "flat", "legacy"][i]
+                ))
+                .role("button")
+                .label(format!(
+                    "{name} composer{}",
+                    if i == 0 { ", default" } else { "" }
+                ))
+                .a11y_selected(on)
+                .grow(1.0)
+                .padding(14.0)
+                .radius(14.0)
+                .fill(t.wash(if on { 0.06 } else { 0.035 }))
+                .border(1.0, t.wash(if on { 0.55 } else { 0.08 }))
+                .hover(t.wash(0.06))
+                .on_press(move |s: &mut State| {
+                    s.settings.composer_style = i;
+                    s.settings
+                        .patch("composer_style", ["attached", "flat", "legacy"][i]);
+                })
+                .child(
+                    col()
+                        .h(96.0)
+                        .pb(8.0)
+                        .items_center()
+                        .child(el().grow(1.0))
+                        .child(preview(i))
+                        .child(el().grow(1.0)),
+                )
+                .child(name_row.child(el().grow(1.0)).child(radio)),
+        );
+    }
+    // Heading + cards, then the translucent row in its
+    // own card (v1 PageBlock; section() would wrap the
+    // cards in the card too).
+    col()
+        .pb(30.0)
+        .child(
+            row()
+                .h(36.0)
+                .pb(10.0)
+                .items_center()
+                .child(label("Composer style", 14.0, 600.0, t.text).pl(2.0)),
+        )
+        .child(cards)
+        .child(
+            col()
+                .radius(12.0)
+                .fill(card_fill(t))
+                .border(1.0, t.wash(if t.dark { 0.082 } else { 0.072 }))
+                .clip_rounded(12.0)
+                .child(switch_row(
+                    "Translucent composer",
+                    "Blur messages as they scroll behind the input and controls. Follows your system accessibility settings.",
+                    "composer_translucent",
+                    st,
+                    t,
+                )),
+        )
+}
+
 fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
     use crate::theme::Variant;
     let st = &s.settings;
@@ -9203,37 +9404,7 @@ fn appearance_pane(s: &State, t: Tokens) -> Vec<El> {
         ),
     ];
     let workspace_page = vec![
-        section(
-            "Composer style",
-            vec![
-                setting_row(
-                    "Composer shape",
-                    "Attached sits on the thread; flat is the legacy bar.",
-                    segmented(
-                        "settings-composer-style",
-                        &["Attached", "Flat"],
-                        st.composer_style.min(1),
-                        t,
-                        |s, i| {
-                            s.settings.composer_style = i;
-                            s.settings.patch("composer_style", ["attached", "flat"][i]);
-                        },
-                    ),
-                    t,
-                ),
-                // Translucent composer (v1 ComposerStyle row,
-                // moved out of Transcript in the theme-studio
-                // delta; same copy, default on).
-                switch_row(
-                    "Translucent composer",
-                    "Blur messages as they scroll behind the input and controls. Follows your system accessibility settings.",
-                    "composer_translucent",
-                    st,
-                    t,
-                ),
-            ],
-            t,
-        ),
+        composer_style_section(s, t),
         section(
             "Reading",
             vec![switch_row(
@@ -20485,7 +20656,7 @@ mod tests {
         assert!(st.mask_sensitive);
         assert!(!st.autosave, "only literal true is on");
         assert!(st.badge_count, "non-boolean badge reads on");
-        assert_eq!(st.composer_style, 2, "legacy kept; Settings paints Flat");
+        assert_eq!(st.composer_style, 2, "legacy kept exact");
         assert_eq!(st.icon_pack, 1, "koko.iconSet kubai");
         assert!(!st.icon_animation, "motion.iconAnimation false");
         assert_eq!(st.transcript_density, 2, "hide-all kept exact");
@@ -20494,13 +20665,13 @@ mod tests {
         st.patch("icon_set", "anime");
         st.patch("icon_animation", "true");
         st.patch("transcript_density", "minimal");
-        st.patch("composer_style", "flat");
+        st.patch("composer_style", "legacy");
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["koko.iconSet"], serde_json::json!("anime"));
         assert_eq!(saved["motion.iconAnimation"], serde_json::json!(true));
         assert_eq!(saved["transcript.density"], serde_json::json!("minimal"));
-        assert_eq!(saved["composer.shape"], serde_json::json!("flat"));
+        assert_eq!(saved["composer.shape"], serde_json::json!("legacy"));
         assert_eq!(
             saved["diff.settings"]["wordDiff"],
             serde_json::json!(true),
@@ -20710,6 +20881,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("appearance.json");
+        // Unknown keys a newer v1 wrote — top level,
+        // beside the variants, inside a variant — must
+        // survive a material save here.
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "version": 3, "theme": "system", "futureTop": 1,
+                "window": {
+                    "futureBeside": true,
+                    "dark": {"material": "solid", "futureDark": "keep"},
+                    "light": {"futureLight": [1, 2]}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
         let mut st = Settings::default();
         st.load_appearance_from(path.clone());
         st.set_window_material(crate::theme::Variant::Dark, |m| {
@@ -20729,6 +20916,22 @@ mod tests {
             serde_json::json!(88)
         );
         assert!(saved["window"]["light"].is_object());
+        assert_eq!(saved["futureTop"], serde_json::json!(1), "top sibling kept");
+        assert_eq!(
+            saved["window"]["futureBeside"],
+            serde_json::json!(true),
+            "window sibling kept"
+        );
+        assert_eq!(
+            saved["window"]["dark"]["futureDark"],
+            serde_json::json!("keep"),
+            "unknown variant key kept"
+        );
+        assert_eq!(
+            saved["window"]["light"]["futureLight"],
+            serde_json::json!([1, 2]),
+            "unknown light key kept"
+        );
         let mut again = Settings::default();
         again.load_appearance_from(path);
         assert!(again.window_material[0].translucent);
