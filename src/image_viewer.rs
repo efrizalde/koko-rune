@@ -435,11 +435,12 @@ mod tests {
 
     #[test]
     fn inline_result_paints_without_a_fetch() {
-        // 1x1 transparent PNG.
-        let png = crate::terminal::base64_decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
-        )
-        .expect("png bytes");
+        // A shipped portrait: bytes Rune decodes
+        // in production, no fixture to drift.
+        let png = crate::pals_portraits::preset_portrait("reviewer")
+            .expect("shipped portrait")
+            .bytes
+            .to_vec();
         let (viewer, send) = Viewer::open(
             &read("a.png", Some(ResultImage::Inline(png))),
             "t1".into(),
