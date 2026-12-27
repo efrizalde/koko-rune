@@ -502,6 +502,23 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         "Readability tint",
         "scrim overlay dim contrast readability background",
     ),
+    // Memory (v1 sections.ts at 7d6028d): the two
+    // Settings > Memory sections, titles/keywords
+    // verbatim, landing on the Memory tab.
+    SearchEntry {
+        id: "memory-scope",
+        section: "memory-scope",
+        title: "Whose memories",
+        keywords: "pals about you saved memories remember forget scope pal memory",
+        tab: MEMORY_TAB,
+    },
+    SearchEntry {
+        id: "memory-entries",
+        section: "memory-entries",
+        title: "Saved memories",
+        keywords: "search edit delete memory entries preferences projects references feedback",
+        tab: MEMORY_TAB,
+    },
     // Agent providers (v1 sections.ts at 7d6028d).
     SearchEntry {
         id: "muse",
@@ -7279,6 +7296,7 @@ fn nav(s: &State, t: Tokens) -> El {
                 .on_press(move |s: &mut State| {
                     s.settings.tab = i;
                     s.settings.select_menu = None;
+                    s.settings.memory.scope_menu_open = false;
                     if let Some(id) = deep_id {
                         s.settings.open_section(id);
                     }
@@ -21340,6 +21358,30 @@ mod tests {
         apply_toggle(&mut st, "composer_translucent");
         assert!(!st.composer_translucent);
         assert!(st.patches.iter().any(|p| p == "composer_translucent=false"));
+    }
+
+    #[test]
+    fn memory_search_entries_surface_and_land_on_memory_tab() {
+        // v1 sections.ts memory-scope/memory-entries:
+        // queries no tab label/keyword/description holds
+        // ("whose", "preferences", "references",
+        // "feedback") still surface Memory, best first.
+        let mut st = Settings::default();
+        for query in ["whose memories", "preferences", "references", "feedback"] {
+            st.query = TextEdit::new(query);
+            assert!(
+                st.visible_tabs().contains(&MEMORY_TAB),
+                "{query} must surface Memory"
+            );
+        }
+        assert_eq!(search_entries("whose memories")[0].id, "memory-scope");
+        assert_eq!(search_entries("saved memories")[0].id, "memory-entries");
+        // Deep links open Settings on Memory, query spent.
+        st.query = TextEdit::new("preferences");
+        assert!(st.open_section("memory-entries"));
+        assert!(st.open && st.tab == MEMORY_TAB && st.query.text.is_empty());
+        assert!(st.open_section("memory-scope"));
+        assert!(st.open && st.tab == MEMORY_TAB);
     }
     #[test]
     fn registry_order_popular_first_and_search_covers_all() {
