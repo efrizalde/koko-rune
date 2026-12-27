@@ -6613,6 +6613,28 @@ pub(crate) fn close_pane(s: &mut State) -> bool {
     false
 }
 
+/// Header ✕ (v1 dock-tab close): the active shell
+/// closes with the tab and the pane hides; other
+/// sessions stay listed for the reopen. Remembered
+/// for Reopen tab like `close_pane`.
+fn close_terminal_pane(s: &mut State) {
+    s.rest.term.close_active();
+    s.rest.terminal_open = false;
+    s.rest.term_cli_menu = false;
+    s.rest.term_menu = None;
+    s.rest.closed_pane = Some(ClosedPane::Terminal);
+}
+
+/// Header panel button (v1 `dock-collapse`,
+/// `setDock({ open: false })`): collapse only — the
+/// shell keeps running and no closed tab is
+/// remembered.
+fn collapse_terminal_pane(s: &mut State) {
+    s.rest.terminal_open = false;
+    s.rest.term_cli_menu = false;
+    s.rest.term_menu = None;
+}
+
 /// Reopen tab (v1 `reopenTab`): restore the last
 /// closed pane/tab. True when one reopened.
 pub(crate) fn reopen_pane(s: &mut State) -> bool {
@@ -10998,11 +11020,7 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 .center()
                 .hover(t.wash(0.05))
                 .press_fill(t.wash(0.08))
-                .on_press(|s: &mut State| {
-                    if !s.rest.term.close_active() {
-                        s.rest.terminal_open = false;
-                    }
-                })
+                .on_press(|s: &mut State| close_terminal_pane(s))
                 // Ref close-x core is tertiary-faint both
                 // themes (49fe014), not secondary.
                 .child(icon(&X, 11.0).color(t.dim(0.38))),
@@ -11031,19 +11049,15 @@ pub fn terminal_view(s: &State, t: Tokens) -> El {
                 .child(icon(&PLUS, 14.5).color(t.dim(0.52))),
         )
         .child(
-            el().key("terminal-close-pane")
+            el().key("terminal-collapse-pane")
                 .role("button")
-                .label("Close terminal")
+                .label("Collapse panel")
                 .size(24.0, 24.0)
                 .radius(6.0)
                 .center()
                 .hover(t.wash(0.05))
                 .press_fill(t.wash(0.08))
-                .on_press(|s: &mut State, _: &mut rune::Tx| {
-                    if !s.rest.term.close_active() {
-                        s.rest.terminal_open = false;
-                    }
-                })
+                .on_press(|s: &mut State, _: &mut rune::Tx| collapse_terminal_pane(s))
                 .child(icon(&PANEL_R, 17.0).color(t.dim(0.47))),
         );
     // v1 screen (Terminal.tsx): JetBrains Mono sized
@@ -18673,6 +18687,51 @@ mod tests {
                 .unwrap()
                 .contains("send the tasks to an agent")
         );
+    }
+
+    #[test]
+    fn terminal_header_collapse_keeps_shell_close_kills_it() {
+        use crate::terminal::{In, Info, Out};
+        let info = |id: &str| Info {
+            id: id.to_owned(),
+            thread_id: Some("t1".to_owned()),
+            cwd: "/home/grope/koko".to_owned(),
+            cols: 69,
+            rows: 24,
+            title: "zsh".to_owned(),
+            alive: true,
+            exit_code: None,
+        };
+        let mut s = State::default();
+        s.rest.terminal_open = true;
+        s.rest.term.open(Some("t1".to_owned()));
+        s.rest
+            .term
+            .apply(In::Listed(Ok(vec![info("term-1"), info("term-2")])));
+        s.rest.term.outbox.clear();
+        // Collapse (v1 dock-collapse): pane hides, both
+        // shells live, nothing queued, no closed tab.
+        collapse_terminal_pane(&mut s);
+        assert!(!s.rest.terminal_open);
+        assert_eq!(s.rest.term.sessions.len(), 2);
+        assert!(s.rest.term.outbox.is_empty());
+        assert!(s.rest.closed_pane.is_none());
+        // Header ✕ (v1 dock-tab close): active shell
+        // closes with the tab, pane hides, the other
+        // session stays listed as the fallback, and no
+        // fresh shell is created (that is the per-tab ✕).
+        s.rest.terminal_open = true;
+        close_terminal_pane(&mut s);
+        assert!(!s.rest.terminal_open);
+        assert_eq!(s.rest.term.sessions.len(), 1);
+        assert_eq!(s.rest.term.active.as_deref(), Some("term-2"));
+        assert_eq!(
+            s.rest.term.outbox,
+            [Out::Close {
+                terminal_id: "term-1".to_owned()
+            }]
+        );
+        assert!(matches!(s.rest.closed_pane, Some(ClosedPane::Terminal)));
     }
 
     #[test]
