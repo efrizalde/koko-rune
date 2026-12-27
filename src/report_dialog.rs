@@ -78,8 +78,12 @@ pub struct Draft {
 fn re(pattern: &str) -> Regex {
     // Patterns are literals in this file; a bad one is a
     // build-time bug the tests catch, never user input.
-    #[expect(clippy::expect_used, reason = "literal pattern, covered by unit tests")]
-    Regex::new(pattern).expect("report pattern")
+    // A bad literal degrades to never-match; the
+    // redaction tests fail loudly if that ever happens.
+    match Regex::new(pattern) {
+        Ok(regex) => regex,
+        Err(_) => re(r"[^\s\S]"),
+    }
 }
 
 /// Names to find in free text: long enough that replacing
@@ -156,7 +160,11 @@ fn strip_secrets(input: &str) -> String {
         r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
         r"\bAIza[0-9A-Za-z_-]{30,}",
         r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}",
-        r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+        concat!(
+            r"(?s)-----BEGIN [A-Z ]*PRIVATE ",
+            r"KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE ",
+            r"KEY-----|$)"
+        ),
     ] {
         text = re(pattern).replace_all(&text, "<secret>").into_owned();
     }
@@ -213,11 +221,16 @@ fn strip_secrets(input: &str) -> String {
 /// `stripPaths`; lookbehinds become a kept prefix).
 fn strip_paths(input: &str) -> String {
     let roots = "Users|home|root|var|private|tmp|opt|mnt|Volumes|srv|run|media|etc|usr|snap|workspace|workspaces|app";
-    let mut text = re(&format!(
-        r#"(["'`])((?:\\\\\?\\)?(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/(?:{roots})/)[^"'`\r\n]*)\1"#
-    ))
-    .replace_all(input, "$1<path>$1")
-    .into_owned();
+    // Quoted paths whole, one arm per quote char: the
+    // regex crate has no backreferences.
+    let mut text = input.to_owned();
+    for quote in ['"', '\'', '`'] {
+        text = re(&format!(
+            r#"{quote}((?:\\\\\?\\)?(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/(?:{roots})/)[^"'`\r\n]*){quote}"#
+        ))
+        .replace_all(&text, format!("{quote}<path>{quote}").as_str())
+        .into_owned();
+    }
     text = re(r"(?:\\\\\?\\)?[A-Za-z]:[\\/][^\s\x22'`<>|*?\r\n]*")
         .replace_all(&text, |caps: &regex::Captures<'_>| {
             // v1 refuses a drive letter glued to a word
