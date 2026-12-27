@@ -39,9 +39,14 @@
 //! for this Pal, nightly/weekly switches through
 //! `pals.learning.set`, last review + Run review now
 //! (`pals.learning.run`); a method-not-found daemon
-//! hides the rows, heading stays (v1). Profile also
-//! uploads a picture (`pals.avatar.set` with the
-//! drawer's version, the create flow's file rules).
+//! hides the rows, heading stays (v1). Profile is
+//! v1's AvatarPicker (shared with Create): emoji
+//! grid + another-emoji, preview disc press/drop,
+//! a picked picture previews at once and uploads
+//! (`pals.avatar.set` with the drawer's version,
+//! the create flow's file rules); a refusal clears
+//! the picked preview and names itself under the
+//! picker (v1 toasts it).
 //! The Chat apps page (v1 7d6028d
 //! `pals/channels/{ChatApps,model,store}`) lists this
 //! Pal's Telegram/Discord/Slack connections from
@@ -382,6 +387,10 @@ pub struct Drawer {
     learning_starting: bool,
     /// Picture upload in flight (`pals.avatar.set`).
     avatar_busy: bool,
+    /// Just-picked picture (v1 `picked`): its preview
+    /// paints over the saved avatar until an emoji
+    /// pick or a refusal clears it.
+    avatar_picked: Option<crate::pals_create::PickedImage>,
     /// Last picture refusal, painted by the button.
     avatar_error: String,
     /// Heartbeat state as last read (the Pal copy);
@@ -532,6 +541,7 @@ impl Drawer {
             learning_unsupported: false,
             learning_starting: false,
             avatar_busy: false,
+            avatar_picked: None,
             avatar_error: String::new(),
             heartbeat: pal.heartbeat.clone(),
             hb_idea: TextEdit::default(),
@@ -949,6 +959,7 @@ impl Drawer {
             }
             (PalAction::AvatarSet { .. }, Err(reason)) => {
                 self.avatar_busy = false;
+                self.avatar_picked = None;
                 self.avatar_error = format!("Couldn't set the Pal's picture: {reason}");
                 (Vec::new(), Settled::None)
             }
@@ -1109,12 +1120,14 @@ impl Drawer {
         }
         self.avatar_busy = true;
         self.avatar_error.clear();
-        Some(PalAction::AvatarSet {
+        let action = PalAction::AvatarSet {
             pal_id: self.pal_id.clone(),
             expected_version: self.version,
-            mime: image.mime,
-            data_base64: image.data_base64,
-        })
+            mime: image.mime.clone(),
+            data_base64: image.data_base64.clone(),
+        };
+        self.avatar_picked = Some(image);
+        Some(action)
     }
 
     /// The Pal's saved name for learning copy (v1
@@ -1633,66 +1646,106 @@ fn switch_row(
     }
 }
 
-/// Picture upload (v1 AvatarPicker): file picker,
-/// the create flow's type/size rules verbatim, then
-/// `pals.avatar.set` at the drawer's version. The
-/// refusal paints in the field's problem line.
-fn avatar_upload(drawer: &Drawer, t: Tokens) -> El {
-    let text = if drawer.avatar_busy {
-        "Uploading\u{2026}"
-    } else if drawer.avatar.is_image() {
-        "Replace image"
-    } else {
-        "Upload image"
+/// Profile avatar picker (v1 `AvatarPicker` in
+/// PalSettings Profile): preview is the just-picked
+/// picture over the saved avatar (v1
+/// `picked?.preview ?? savedImage`), emoji picks
+/// clear the picked picture, an image pick uploads
+/// at once (`pals.avatar.set` at the drawer's
+/// version), refusal paints under the picker.
+fn avatar_picker(drawer: &Drawer, form: &Form, t: Tokens) -> El {
+    let current = match &drawer.avatar {
+        PalAvatar::Emoji { emoji } => Some(emoji.as_str()),
+        _ => None,
     };
-    let mut upload = row()
-        .key("pal-settings-avatar-upload")
-        .role("button")
-        .label(text.to_owned())
-        .h(30.0)
-        .items_center()
-        .shrink()
-        .px(12.0)
-        .radius(8.0)
-        .fill(t.wash(if t.dark { 0.075 } else { 0.05 }))
-        .opacity(if drawer.avatar_busy { 0.55 } else { 1.0 })
-        .child(label(text, 13.0, 500.0, t.text));
-    if !drawer.avatar_busy {
-        upload = upload
-            .hover(t.wash(0.09))
-            .on_press(|_: &mut State, tx: &mut rune::Tx| {
-                let options = rune::FileDialogOptions {
-                    title: "Choose".into(),
-                    ..Default::default()
-                };
-                tx.open_files(options, |s: &mut State, result, _| {
-                    let Some(drawer) = &mut s.pals_settings else {
-                        return;
-                    };
-                    match result {
-                        Ok(Some(files)) => {
-                            if let Some(path) = files.first() {
-                                match crate::pals_create::read_avatar_image(path) {
-                                    Ok(image) => {
-                                        if let Some(action) = drawer.queue_avatar(image) {
-                                            s.pals_ui.queue(action);
-                                        }
-                                    }
-                                    Err(reason) => drawer.avatar_error = reason,
-                                }
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            drawer.avatar_error = format!("File picker failed: {err}");
-                        }
-                    }
-                });
-            });
+    let preview = match drawer
+        .avatar_picked
+        .as_ref()
+        .and_then(|image| image.preview.as_ref())
+    {
+        Some(pixels) => crate::pals_portraits::pixels_el(pixels, 56.0, 28.0, t),
+        None => crate::pals_ui::avatar_for(
+            &form.name,
+            &drawer.pal_id,
+            &drawer.avatar,
+            drawer.hue,
+            drawer.built_in.into(),
+            56.0,
+            None,
+            t,
+        ),
+    };
+    let mut picker = col().gap(8.0).child(crate::pals_create::avatar_picker(
+        "pal-settings-avatar",
+        preview,
+        current,
+        &drawer.emoji,
+        &drawer.avatar_error,
+        drawer.avatar_busy.into(),
+        drawer.avatar.is_image().into(),
+        t,
+        settings_pick_emoji,
+        settings_custom_emoji,
+        settings_pick_image,
+        settings_avatar_error,
+    ));
+    if drawer.avatar_busy {
+        picker = picker.child(label(
+            "Uploading the picture\u{2026}",
+            12.0,
+            400.0,
+            t.dim(0.62),
+        ));
     }
-    // Row wrapper: the field stretches its control,
-    // the button itself stays content-sized.
-    row().child(upload)
+    picker
+}
+
+/// Settings emoji pick (v1 `onEmoji`): clears the
+/// picked picture, edits the avatar (autosave
+/// carries it).
+fn settings_pick_emoji(s: &mut State, emoji: &str) {
+    if let Some(drawer) = &mut s.pals_settings {
+        drawer.avatar_picked = None;
+        drawer.avatar = PalAvatar::Emoji {
+            emoji: emoji.to_owned(),
+        };
+    }
+}
+
+/// Settings another-emoji edit (v1 `onChange`).
+fn settings_custom_emoji(s: &mut State) -> &mut TextEdit {
+    let text = s
+        .pals_settings
+        .as_ref()
+        .map(|drawer| drawer.emoji.text.clone())
+        .unwrap_or_default();
+    if let Some(emoji) = crate::pals_create::first_emoji(&text) {
+        settings_pick_emoji(s, &emoji);
+    }
+    // The drawer is open while its picker paints; a
+    // closed drawer edits a scratch (text_box shape).
+    &mut s
+        .pals_settings
+        .get_or_insert_with(|| Box::new(Drawer::seeded()))
+        .emoji
+}
+
+/// Settings image pick (v1 `onImage` ->
+/// `uploadImage`): queue the set at once.
+fn settings_pick_image(s: &mut State, image: crate::pals_create::PickedImage) {
+    let action = s
+        .pals_settings
+        .as_mut()
+        .and_then(|drawer| drawer.queue_avatar(image));
+    if let Some(action) = action {
+        s.pals_ui.queue(action);
+    }
+}
+
+fn settings_avatar_error(s: &mut State, reason: String) {
+    if let Some(drawer) = &mut s.pals_settings {
+        drawer.avatar_error = reason;
+    }
 }
 
 fn profile_page(
@@ -1701,29 +1754,6 @@ fn profile_page(
     problems: &[(&'static str, String)],
     t: Tokens,
 ) -> El {
-    let hues: [u32; 8] = [352, 20, 45, 120, 160, 210, 265, 300];
-    let mut swatches = row().gap(8.0).items_center();
-    for hue in hues {
-        let selected = drawer.hue == Some(hue);
-        swatches = swatches.child(
-            el().key(format!("pal-settings-hue-{hue}"))
-                .role("button")
-                .label(format!("Hue {hue}"))
-                .a11y_selected(selected)
-                .size(22.0, 22.0)
-                .radius(11.0)
-                .fill(crate::pals_ui::disc_color(hue))
-                .border(
-                    if selected { 2.0 } else { 1.0 },
-                    if selected { t.text } else { t.wash(0.1) },
-                )
-                .on_press(move |s: &mut State| {
-                    if let Some(drawer) = &mut s.pals_settings {
-                        drawer.hue = Some(hue);
-                    }
-                }),
-        );
-    }
     col()
         .gap(16.0)
         .child(section(
@@ -1731,69 +1761,7 @@ fn profile_page(
             "How this Pal appears in your sidebar and chat header.",
             t,
         ))
-        .child(
-            row()
-                .items_center()
-                .gap(14.0)
-                .child(crate::pals_ui::avatar_for(
-                    &form.name,
-                    &drawer.pal_id,
-                    &drawer.avatar,
-                    drawer.hue,
-                    drawer.built_in.into(),
-                    52.0,
-                    None,
-                    t,
-                ))
-                .child(
-                    col()
-                        .gap(6.0)
-                        .child(label("Avatar colour", 13.0, 500.0, t.text))
-                        .child(swatches),
-                ),
-        )
-        .child(field(
-            "Emoji avatar",
-            None,
-            None,
-            Some("Use an emoji instead of the portrait."),
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(
-                    text_box(
-                        "pal-settings-emoji-input",
-                        &drawer.emoji,
-                        "Emoji avatar",
-                        (32.0, On::Yes, On::No),
-                        |d| &mut d.emoji,
-                        t,
-                    )
-                    .w(120.0),
-                )
-                .child(button(
-                    "pal-settings-emoji-use",
-                    "Use emoji",
-                    t,
-                    |s: &mut State| {
-                        if let Some(drawer) = &mut s.pals_settings {
-                            let emoji = drawer.emoji.text.trim().to_owned();
-                            if !emoji.is_empty() {
-                                drawer.avatar = PalAvatar::Emoji { emoji };
-                            }
-                        }
-                    },
-                )),
-            t,
-        ))
-        .child(field(
-            "Picture",
-            (!drawer.avatar_error.is_empty()).then(|| drawer.avatar_error.clone()),
-            None,
-            Some("PNG, JPEG or WebP, under 5 MB. Images are cropped to a square."),
-            avatar_upload(drawer, t),
-            t,
-        ))
+        .child(avatar_picker(drawer, form, t))
         .child(field(
             "Name",
             problem_of(problems, "name").map(str::to_owned),
@@ -4533,8 +4501,11 @@ mod tests {
         let image = || crate::pals_create::PickedImage {
             mime: "image/png".into(),
             data_base64: "aGk=".into(),
+            preview: None,
         };
         let action = drawer.queue_avatar(image()).expect("queued");
+        // The picked picture is held for its preview.
+        assert!(drawer.avatar_picked.is_some());
         assert_eq!(action.method(), "pals.avatar.set");
         assert_eq!(action.params()["expected_version"], json!(3));
         assert!(drawer.wants(&action));
@@ -4561,6 +4532,8 @@ mod tests {
             drawer.avatar_error,
             "Couldn't set the Pal's picture: too large"
         );
+        // Refusal clears the picked preview (v1).
+        assert!(drawer.avatar_picked.is_none());
         assert!(drawer.avatar.is_image());
     }
 

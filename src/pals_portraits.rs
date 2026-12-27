@@ -113,12 +113,21 @@ pub fn read_preset_portrait(id: Option<&str>) -> Option<(String, String)> {
 fn decoded() -> &'static [Option<Pixels>; 5] {
     static DECODED: OnceLock<[Option<Pixels>; 5]> = OnceLock::new();
     DECODED.get_or_init(|| {
-        let cache = ImageCache::new(Arc::new(|| {}));
-        PRESET_PORTRAITS.each_ref().map(|portrait| {
-            let image = cache.load(Arc::<[u8]>::from(portrait.bytes));
-            image.wait().ok().map(|_| image.pixels().clone())
-        })
+        PRESET_PORTRAITS
+            .each_ref()
+            .map(|portrait| decode_pixels(portrait.bytes))
     })
+}
+
+/// Decode image bytes to pixels (v1
+/// `storeImageBytes` preview / `avatarFile`):
+/// synchronous via Rune's cache `wait`, `None` on a
+/// decode failure (the hue initial paints, v1's
+/// broken-image fallback shape).
+pub fn decode_pixels(bytes: &[u8]) -> Option<Pixels> {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let image = cache.load(Arc::<[u8]>::from(bytes));
+    image.wait().ok().map(|_| image.pixels().clone())
 }
 
 /// The decoded pixels for a preset id, if shipped
@@ -140,7 +149,7 @@ pub fn portrait_el(id: &str, size: f32, radius: f32, t: Tokens) -> Option<El> {
 }
 
 /// The shared image-branch paint (preset or uploaded).
-fn pixels_el(pixels: &Pixels, size: f32, radius: f32, t: Tokens) -> El {
+pub(crate) fn pixels_el(pixels: &Pixels, size: f32, radius: f32, t: Tokens) -> El {
     el().size(size, size)
         .radius(radius)
         .border(
@@ -193,11 +202,7 @@ pub fn store_uploaded(pal_id: &str, revision: u32, image: &PalAvatarImage) {
     let key = (pal_id.to_owned(), revision);
     let decoded = crate::terminal::base64_decode(&image.data_base64)
         .filter(|bytes| !bytes.is_empty() && bytes.len() <= PAL_AVATAR_MAX_BYTES)
-        .and_then(|bytes| {
-            let cache = ImageCache::new(Arc::new(|| {}));
-            let image = cache.load(Arc::<[u8]>::from(bytes));
-            image.wait().ok().map(|_| image.pixels().clone())
-        });
+        .and_then(|bytes| decode_pixels(&bytes));
     let mut cache = uploaded().lock().unwrap_or_else(|e| e.into_inner());
     cache.in_flight.remove(&key);
     let Some(pixels) = decoded else { return };

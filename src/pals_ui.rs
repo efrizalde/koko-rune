@@ -1623,6 +1623,23 @@ impl PalsUi {
         }
     }
 
+    /// New Pal dialog title (v1 CreatePal header):
+    /// the selected computer names itself when the
+    /// Pal is made on another machine.
+    pub fn create_title(&self) -> String {
+        match &self.create_machine {
+            Some(machine) => match self
+                .choices()
+                .iter()
+                .find(|choice| choice.machine_id.as_deref() == Some(machine.as_str()))
+            {
+                Some(choice) => format!("New Pal on {}", choice.name),
+                None => "New Pal".to_owned(),
+            },
+            None => "New Pal".to_owned(),
+        }
+    }
+
     /// Create press (v1 `create`): attempted shows all
     /// problems; valid + explicit model queues
     /// `pals.create`, busy until it settles.
@@ -4549,12 +4566,6 @@ pub(crate) fn avatar_sized(pal: &Pal, size: f32, radius: f32, ring: Option<Mark>
                 .child(core)
         }
     }
-}
-
-/// Hue disc fill for a swatch/avatar (v1 `oklch` disc).
-pub(crate) fn disc_color(hue: u32) -> Color {
-    #[expect(clippy::cast_possible_wrap, reason = "hue is 0..=359")]
-    oklch_disc(hue as i32)
 }
 
 /// Avatar disc from a full Pal profile (settings
@@ -8478,6 +8489,7 @@ mod tests {
         ui.create.image = Some(crate::pals_create::PickedImage {
             mime: "image/png".into(),
             data_base64: "aGk=".into(),
+            preview: None,
         });
         ui.submit_create();
         let action = ui.outbox.remove(0);
@@ -9151,6 +9163,8 @@ mod tests {
         ui.intent = Some(Intent::NewPal);
         assert_eq!(ui.take_intent(Link::Online), None);
         assert_eq!(ui.create_machine.as_deref(), Some("m-studio"));
+        // The dialog title names the target computer.
+        assert_eq!(ui.create_title(), "New Pal on Studio");
 
         // Studio going offline drops it and the selection.
         let machines = vec![
