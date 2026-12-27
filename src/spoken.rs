@@ -14,9 +14,12 @@
 //! `accessibility` feature is in rune's defaults, so the
 //! OS accessibility tree is live in the shipped build.
 //! The palette announcer already rides it, and settings
-//! search is wired here (`settings-announcer`), and the
+//! search is wired here (`settings-announcer`), the
 //! notes pane announcer in `dock.rs` (v1 `a29d4c6`
-//! notesPaneSpoken + fixPopoverSpoken send store). The rest
+//! notesPaneSpoken + fixPopoverSpoken send store), and
+//! the Pals announcers below (v1 `a29d4c6`: AvatarPicker,
+//! CreatePal, DeletePal, CreateGroup/DeleteGroup,
+//! DescribePal). The rest
 //! land tested and unwired: each surface adds the same
 //! zero-size status element when its state is threaded
 //! to the render, and the copy cannot drift meanwhile.
@@ -26,6 +29,23 @@
 
 /// Trim, then end the line as a sentence (v1 `sentence`
 /// helpers and the inline `/[.!?]$/` checks).
+/// The zero-size polite live region every announcer
+/// rides (v1 role status, aria-live polite, 1x1
+/// invisible; zero-size here so panel geometry is the
+/// refs' exactly, palette/settings precedent).
+pub(crate) fn announcer(key: &str, line: String) -> rune::El {
+    rune::el()
+        .key(key.to_owned())
+        .role("status")
+        .live_region(rune::LiveRegion::Polite)
+        .label(line)
+        .size(0.0, 0.0)
+        // Out of flow (v1 position absolute): a zero-size
+        // child in a gapped row/col would still add its
+        // gap and shift the refs' geometry.
+        .absolute(0.0, 0.0)
+}
+
 fn sentence(line: &str) -> String {
     let trimmed = line.trim();
     if trimmed.ends_with(['.', '!', '?']) {
@@ -1336,6 +1356,251 @@ impl FixPopoverSends {
             state.error_speaker = None;
         }
     }
+}
+
+// ---- Pals (v1 a29d4c6) -------------------------------------
+
+/// v1 `pals/avatarPickerSpoken.ts` identity: a result
+/// belongs to the avatar identity epoch that started the
+/// read, so an external change cannot leave a stale line
+/// behind, even when the shown identity returns to its
+/// starting value (A to B to A stays stale).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AvatarPickerIdentity {
+    pub value: String,
+    pub epoch: u64,
+}
+
+pub(crate) fn advance_avatar_picker_identity(
+    current: AvatarPickerIdentity,
+    value: &str,
+) -> AvatarPickerIdentity {
+    if current.value == value {
+        current
+    } else {
+        AvatarPickerIdentity {
+            value: value.to_owned(),
+            epoch: current.epoch + 1,
+        }
+    }
+}
+
+/// v1 `avatarPickerIdentityKey`: `JSON.stringify([epoch,
+/// value])`, verbatim.
+pub(crate) fn avatar_picker_identity_key(identity: &AvatarPickerIdentity) -> String {
+    serde_json::to_string(&(identity.epoch, &identity.value))
+        .unwrap_or_else(|_| format!("[{},\"\"]", identity.epoch))
+}
+
+/// v1 `AvatarPickerResult`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AvatarPickerResult {
+    pub error: Option<AvatarPickerError>,
+    pub picked: Option<AvatarPickerPicked>,
+}
+
+/// The failure half of v1 `AvatarPickerResult`, pinned
+/// to the identity key that started the read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AvatarPickerError {
+    pub message: String,
+    pub identity: String,
+}
+
+/// The picked half of v1 `AvatarPickerResult`, pinned
+/// to the preview it produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AvatarPickerPicked {
+    pub name: String,
+    pub preview: String,
+}
+
+/// What of a result is still current (v1
+/// `avatarPickerCurrentResult` return).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AvatarPickerCurrent {
+    pub error: String,
+    pub picked_name: Option<String>,
+}
+
+pub(crate) fn avatar_picker_current_result(
+    result: &AvatarPickerResult,
+    identity: &str,
+    image: Option<&str>,
+) -> AvatarPickerCurrent {
+    AvatarPickerCurrent {
+        error: match &result.error {
+            Some(error) if error.identity == identity => error.message.clone(),
+            _ => String::new(),
+        },
+        picked_name: match &result.picked {
+            Some(picked) if image == Some(picked.preview.as_str()) => Some(picked.name.clone()),
+            _ => None,
+        },
+    }
+}
+
+/// v1 `avatarPickerSpoken` input.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AvatarPicker<'a> {
+    pub busy: bool,
+    pub error: &'a str,
+    pub picked_name: Option<&'a str>,
+}
+
+pub(crate) fn avatar_picker_spoken(state: AvatarPicker<'_>) -> String {
+    if !state.error.is_empty() {
+        return state.error.to_owned();
+    }
+    if state.busy {
+        return "Reading avatar image.".to_owned();
+    }
+    if let Some(name) = state.picked_name.filter(|name| !name.is_empty()) {
+        return format!("Avatar image ready: {name}.");
+    }
+    String::new()
+}
+
+/// v1 `pals/createPalSpoken.ts` problems, by field.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CreatePalProblems<'a> {
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub soul: Option<&'a str>,
+}
+
+/// v1 `createPalSpoken` input. `creating_name` is the
+/// name pinned at press, so editing mid-flight cannot
+/// rename the action.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CreatePalSpoken<'a> {
+    pub creating_name: Option<&'a str>,
+    pub attempted: bool,
+    pub model_missing: bool,
+    pub problems: CreatePalProblems<'a>,
+    pub error: &'a str,
+}
+
+pub(crate) fn create_pal_spoken(input: CreatePalSpoken<'_>) -> String {
+    if let Some(creating) = input.creating_name {
+        let name = creating.trim();
+        return if name.is_empty() {
+            "Creating the Pal.".to_owned()
+        } else {
+            format!("Creating {name}.")
+        };
+    }
+    if input.attempted {
+        // Blockers in form order; the over-limit lines
+        // stay stable without their character counts,
+        // so typing past a limit cannot re-announce on
+        // every keystroke (v1).
+        let mut blockers: Vec<&str> = Vec::new();
+        if input.model_missing {
+            blockers.push("Choose a model for this Pal before creating it");
+        }
+        if let Some(name) = input.problems.name {
+            blockers.push(if name == "Add a name" {
+                "Add a name"
+            } else {
+                "Name is too long"
+            });
+        }
+        if input.problems.description.is_some() {
+            blockers.push("Introduction is too long");
+        }
+        if input.problems.soul.is_some() {
+            blockers.push("Personality is too long");
+        }
+        if !blockers.is_empty() {
+            return format!("{}.", blockers.join(". "));
+        }
+    }
+    let error = input.error.trim();
+    if error.is_empty() {
+        String::new()
+    } else {
+        sentence(error)
+    }
+}
+
+/// v1 `pals/deletePalSpoken.ts`: deleting speaks with
+/// the name pinned at press; success and failure speak
+/// once through the toast announcer, so idle and after
+/// the result stay quiet.
+pub(crate) fn delete_pal_spoken(deleting_name: Option<&str>) -> String {
+    match deleting_name.filter(|name| !name.is_empty()) {
+        Some(name) => format!("Deleting {name}."),
+        None => String::new(),
+    }
+}
+
+/// v1 `pals/groupDialogsSpoken.ts` `createGroupSpoken`
+/// input; `creating` is the group name pinned at press.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CreateGroupSpoken<'a> {
+    pub creating: Option<&'a str>,
+    pub error: &'a str,
+    pub problems: &'a [&'a str],
+}
+
+/// v1 group dialogs' `sentence`: punctuation ensured,
+/// no trim (unlike the dialogs' shared helper above).
+fn group_sentence(line: &str) -> String {
+    if line.ends_with(['.', '!', '?']) {
+        line.to_owned()
+    } else {
+        format!("{line}.")
+    }
+}
+
+pub(crate) fn create_group_spoken(input: CreateGroupSpoken<'_>) -> String {
+    if let Some(creating) = input.creating.filter(|name| !name.is_empty()) {
+        return format!("Creating the {creating} group.");
+    }
+    if !input.error.is_empty() {
+        return group_sentence(input.error);
+    }
+    input
+        .problems
+        .iter()
+        .map(|problem| group_sentence(problem))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// v1 `deleteGroupSpoken`: deleting by pinned name,
+/// idle silent for the toast result.
+pub(crate) fn delete_group_spoken(deleting: Option<&str>) -> String {
+    match deleting.filter(|name| !name.is_empty()) {
+        Some(name) => format!("Deleting {name}."),
+        None => String::new(),
+    }
+}
+
+/// v1 `pals/learning/describePalSpoken.ts` input.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DescribePal<'a> {
+    pub busy: bool,
+    pub draft_name: Option<&'a str>,
+    pub error: &'a str,
+    pub applied: bool,
+}
+
+pub(crate) fn describe_pal_spoken(state: DescribePal<'_>) -> String {
+    if !state.error.is_empty() {
+        return state.error.to_owned();
+    }
+    if state.busy {
+        return "Writing a draft.".to_owned();
+    }
+    if state.applied {
+        return "Draft applied. Change anything below.".to_owned();
+    }
+    if let Some(name) = state.draft_name.filter(|name| !name.is_empty()) {
+        return format!("Draft ready: {name}.");
+    }
+    String::new()
 }
 
 #[cfg(test)]
@@ -2717,5 +2982,288 @@ mod dialog_tests {
         assert_eq!(sends.get(id).error, None);
         assert_eq!(sends.get(id).error_speaker, None);
         sends.unmount(id, "first");
+    }
+
+    // Pals cases ported 1:1 from v1 a29d4c6
+    // `pals/*Spoken.test.ts` +
+    // `pals/learning/describePalSpoken.test.ts`.
+
+    #[test]
+    fn avatar_picker_mirrors_v1_cases() {
+        let spoken = |busy, error, picked_name| {
+            avatar_picker_spoken(AvatarPicker {
+                busy,
+                error,
+                picked_name,
+            })
+        };
+        assert_eq!(spoken(false, "", None), "");
+        assert_eq!(spoken(true, "", Some("old.png")), "Reading avatar image.");
+        assert_eq!(
+            spoken(false, "", Some("momo.png")),
+            "Avatar image ready: momo.png."
+        );
+        assert_eq!(
+            spoken(false, "Choose an image under 5 MB", Some("momo.png")),
+            "Choose an image under 5 MB"
+        );
+    }
+
+    #[test]
+    fn avatar_picker_drops_results_after_external_change() {
+        let failed = AvatarPickerResult {
+            error: Some(AvatarPickerError {
+                message: "Choose an image under 5 MB".into(),
+                identity: "pal-a".into(),
+            }),
+            picked: None,
+        };
+        assert_eq!(
+            avatar_picker_current_result(&failed, "pal-a", None).error,
+            "Choose an image under 5 MB"
+        );
+        assert_eq!(
+            avatar_picker_current_result(&failed, "pal-b", None).error,
+            ""
+        );
+        let picked = AvatarPickerResult {
+            error: None,
+            picked: Some(AvatarPickerPicked {
+                name: "momo.png".into(),
+                preview: "preview-a".into(),
+            }),
+        };
+        assert_eq!(
+            avatar_picker_current_result(&picked, "pal-a", Some("preview-a"))
+                .picked_name
+                .as_deref(),
+            Some("momo.png")
+        );
+        assert_eq!(
+            avatar_picker_current_result(&picked, "pal-a", Some("preview-b")).picked_name,
+            None
+        );
+        assert_eq!(
+            avatar_picker_current_result(&picked, "pal-a", None).picked_name,
+            None
+        );
+    }
+
+    #[test]
+    fn avatar_picker_identity_epoch_stays_stale_after_a_b_a() {
+        let mut shown = AvatarPickerIdentity {
+            value: "pal-a".into(),
+            epoch: 0,
+        };
+        let started_for = avatar_picker_identity_key(&shown);
+        let failed = AvatarPickerResult {
+            error: Some(AvatarPickerError {
+                message: "Choose an image under 5 MB".into(),
+                identity: started_for.clone(),
+            }),
+            picked: None,
+        };
+        shown = advance_avatar_picker_identity(shown, "pal-a");
+        assert_eq!(avatar_picker_identity_key(&shown), started_for);
+        assert_eq!(
+            avatar_picker_current_result(&failed, &avatar_picker_identity_key(&shown), None).error,
+            "Choose an image under 5 MB"
+        );
+        shown = advance_avatar_picker_identity(shown, "pal-b");
+        assert_ne!(avatar_picker_identity_key(&shown), started_for);
+        shown = advance_avatar_picker_identity(shown, "pal-a");
+        assert_eq!(
+            shown,
+            AvatarPickerIdentity {
+                value: "pal-a".into(),
+                epoch: 2
+            }
+        );
+        assert_ne!(avatar_picker_identity_key(&shown), started_for);
+        assert_eq!(
+            avatar_picker_current_result(&failed, &avatar_picker_identity_key(&shown), None).error,
+            ""
+        );
+    }
+
+    #[test]
+    fn create_pal_mirrors_v1_cases() {
+        let idle = CreatePalSpoken {
+            creating_name: None,
+            attempted: false,
+            model_missing: false,
+            problems: CreatePalProblems::default(),
+            error: "",
+        };
+        assert_eq!(create_pal_spoken(idle), "");
+        assert_eq!(
+            create_pal_spoken(CreatePalSpoken {
+                model_missing: true,
+                problems: CreatePalProblems {
+                    name: Some("Add a name"),
+                    ..Default::default()
+                },
+                ..idle
+            }),
+            ""
+        );
+        assert_eq!(
+            create_pal_spoken(CreatePalSpoken {
+                attempted: true,
+                model_missing: true,
+                problems: CreatePalProblems {
+                    name: Some("Add a name"),
+                    ..Default::default()
+                },
+                ..idle
+            }),
+            "Choose a model for this Pal before creating it. Add a name."
+        );
+        assert_eq!(
+            create_pal_spoken(CreatePalSpoken {
+                attempted: true,
+                problems: CreatePalProblems {
+                    name: Some("Name is 61 of 60 characters"),
+                    description: Some("Introduction is 501 of 500 characters"),
+                    soul: Some("Personality is 12,001 of 12,000 characters"),
+                },
+                ..idle
+            }),
+            "Name is too long. Introduction is too long. Personality is too long."
+        );
+        assert_eq!(
+            create_pal_spoken(CreatePalSpoken {
+                creating_name: Some("  Momo  "),
+                ..idle
+            }),
+            "Creating Momo."
+        );
+        assert_eq!(
+            create_pal_spoken(CreatePalSpoken {
+                creating_name: Some(""),
+                ..idle
+            }),
+            "Creating the Pal."
+        );
+        assert_eq!(
+            create_pal_spoken(CreatePalSpoken {
+                creating_name: Some("Momo"),
+                attempted: true,
+                model_missing: true,
+                error: "Could not create the Pal",
+                ..idle
+            }),
+            "Creating Momo."
+        );
+        assert_eq!(
+            create_pal_spoken(CreatePalSpoken {
+                attempted: true,
+                error: "Could not create the Pal. Try again.",
+                ..idle
+            }),
+            "Could not create the Pal. Try again."
+        );
+        assert_eq!(
+            create_pal_spoken(CreatePalSpoken {
+                attempted: true,
+                error: "Could not create the Pal",
+                ..idle
+            }),
+            "Could not create the Pal."
+        );
+        assert_eq!(
+            create_pal_spoken(CreatePalSpoken {
+                attempted: true,
+                problems: CreatePalProblems {
+                    name: Some("Add a name"),
+                    ..Default::default()
+                },
+                error: "Could not create the Pal",
+                ..idle
+            }),
+            "Add a name."
+        );
+    }
+
+    #[test]
+    fn delete_pal_mirrors_v1_cases() {
+        assert_eq!(delete_pal_spoken(None), "");
+        assert_eq!(delete_pal_spoken(Some("Momo")), "Deleting Momo.");
+        assert_eq!(delete_pal_spoken(Some("this Pal")), "Deleting this Pal.");
+    }
+
+    #[test]
+    fn group_dialogs_mirror_v1_cases() {
+        let idle = CreateGroupSpoken {
+            creating: None,
+            error: "",
+            problems: &[],
+        };
+        assert_eq!(create_group_spoken(idle), "");
+        assert_eq!(
+            create_group_spoken(CreateGroupSpoken {
+                problems: &["Add a name", "Pick at least one Pal"],
+                ..idle
+            }),
+            "Add a name. Pick at least one Pal."
+        );
+        assert_eq!(
+            create_group_spoken(CreateGroupSpoken {
+                problems: &["Pick at least one Pal"],
+                ..idle
+            }),
+            "Pick at least one Pal."
+        );
+        assert_eq!(
+            create_group_spoken(CreateGroupSpoken {
+                creating: Some("Launch team"),
+                error: "old",
+                problems: &["Add a name"],
+            }),
+            "Creating the Launch team group."
+        );
+        assert_eq!(
+            create_group_spoken(CreateGroupSpoken {
+                error: "Could not create the group.",
+                problems: &["Add a name"],
+                ..idle
+            }),
+            "Could not create the group."
+        );
+        assert_eq!(
+            create_group_spoken(CreateGroupSpoken {
+                error: "Could not create the group",
+                ..idle
+            }),
+            "Could not create the group."
+        );
+        assert_eq!(delete_group_spoken(None), "");
+        assert_eq!(
+            delete_group_spoken(Some("Launch team")),
+            "Deleting Launch team."
+        );
+    }
+
+    #[test]
+    fn describe_pal_mirrors_v1_cases() {
+        let spoken = |busy, draft_name, error, applied| {
+            describe_pal_spoken(DescribePal {
+                busy,
+                draft_name,
+                error,
+                applied,
+            })
+        };
+        assert_eq!(spoken(false, None, "", false), "");
+        assert_eq!(spoken(true, Some("Old"), "", true), "Writing a draft.");
+        assert_eq!(spoken(false, Some("Momo"), "", false), "Draft ready: Momo.");
+        assert_eq!(
+            spoken(false, Some("Momo"), "", true),
+            "Draft applied. Change anything below."
+        );
+        assert_eq!(
+            spoken(false, Some("Momo"), "Could not write a draft.", false),
+            "Could not write a draft."
+        );
     }
 }

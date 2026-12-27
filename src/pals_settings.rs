@@ -1681,6 +1681,10 @@ fn avatar_picker(drawer: &Drawer, form: &Form, t: Tokens) -> El {
         current,
         &drawer.emoji,
         &drawer.avatar_error,
+        drawer
+            .avatar_picked
+            .as_ref()
+            .map(|image| image.name.as_str()),
         drawer.avatar_busy.into(),
         drawer.avatar.is_image().into(),
         t,
@@ -4502,6 +4506,7 @@ mod tests {
             mime: "image/png".into(),
             data_base64: "aGk=".into(),
             preview: None,
+            name: "momo.png".into(),
         };
         let action = drawer.queue_avatar(image()).expect("queued");
         // The picked picture is held for its preview.

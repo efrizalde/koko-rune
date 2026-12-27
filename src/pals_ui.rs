@@ -443,8 +443,15 @@ pub struct GroupCreateForm {
     pub reply_mode: PalGroupReplyMode,
     /// Create pressed once: field problems paint.
     pub attempted: bool,
+    /// Presses that landed on problems (v1 `attempt`):
+    /// the announcer remounts per press so the same
+    /// problems speak again.
+    pub attempt: u32,
     /// `pals.groups.create` in flight.
     pub busy: bool,
+    /// Group name pinned at the Create press for the
+    /// spoken line (v1 `creating`); `Some` while busy.
+    pub creating: Option<String>,
     /// The daemon's refusal line, in the footer.
     pub error: Option<String>,
 }
@@ -1506,11 +1513,20 @@ impl PalsUi {
             return;
         }
         let form = &mut self.create_group;
+        // v1 `create`: in flight drops the press whole;
+        // a press on problems bumps `attempt` (the
+        // announcer remounts) and clears the failure.
+        if form.busy {
+            return;
+        }
         form.attempted = true;
-        if form.busy || form.problems() != (None, None) {
+        if form.problems() != (None, None) {
+            form.attempt += 1;
+            form.error = None;
             return;
         }
         form.busy = true;
+        form.creating = Some(form.name.text.trim().to_owned());
         form.error = None;
         let params = CreateGroup {
             name: form.name.text.trim().to_owned(),
@@ -1655,6 +1671,7 @@ impl PalsUi {
             return;
         }
         form.busy = true;
+        form.creating_name = Some(form.name.text.clone());
         form.error.clear();
         let params = crate::pals_create::create_params(form);
         // New Pal creates on the selected computer
@@ -5262,6 +5279,12 @@ fn delete_group_dialog(form: &GroupDeleteForm, t: Tokens) -> El {
     let panel = col()
         .key("delete-group")
         .w(448.0)
+        .child(crate::spoken::announcer(
+            "delete-group-announcer",
+            crate::spoken::delete_group_spoken(
+                form.busy.then_some(form.name.as_str()),
+            ),
+        ))
         .child(
             col()
                 .gap(6.0)
@@ -5859,7 +5882,14 @@ fn pal_field_counter(
 /// v1 `MemberPicker`: a checkbox row per listed Pal
 /// (deleting/archived excluded), pick order kept, the
 /// unpicked rows dim once six are picked.
-fn member_picker(ui: &PalsUi, picked: &[String], prefix: &str, settings: On, t: Tokens) -> El {
+fn member_picker(
+    ui: &PalsUi,
+    picked: &[String],
+    prefix: &str,
+    settings: On,
+    disabled: On,
+    t: Tokens,
+) -> El {
     let listed: Vec<&Pal> = ui
         .pals
         .iter()
@@ -5871,7 +5901,9 @@ fn member_picker(ui: &PalsUi, picked: &[String], prefix: &str, settings: On, t: 
     let mut rows = col().key(prefix.to_owned()).gap(2.0);
     for pal in listed {
         let checked = picked.iter().any(|id| id == &pal.id);
-        let full = !checked && picked.len() >= PAL_GROUP_MAX_MEMBERS;
+        // v1 MemberPicker `full`: disabled, or at the
+        // cap while unchecked.
+        let full = disabled == On::Yes || (!checked && picked.len() >= PAL_GROUP_MAX_MEMBERS);
         let id = pal.id.clone();
         let box_el = if checked {
             el().size(16.0, 16.0)
@@ -5996,6 +6028,10 @@ fn delete_dialog(form: &DeleteForm, t: Tokens) -> El {
     let panel = col()
         .key("delete-pal")
         .w(448.0)
+        .child(crate::spoken::announcer(
+            "delete-pal-announcer",
+            crate::spoken::delete_pal_spoken(form.busy.then_some(name)),
+        ))
         .child(
             col()
                 .gap(6.0)
@@ -6281,7 +6317,14 @@ fn group_settings_sheet(ui: &PalsUi, form: &GroupSettingsForm, t: Tokens) -> Opt
             "Pals",
             members_problem.as_deref(),
             Some("Changing the Pals stops a discussion in progress."),
-            member_picker(ui, &picked, "group-settings-pal", On::Yes, t),
+            member_picker(
+                ui,
+                &picked,
+                "group-settings-pal",
+                On::Yes,
+                form.busy.into(),
+                t,
+            ),
             t,
         ));
     if !form.members.is_empty() {
@@ -6675,8 +6718,12 @@ pub fn overlay(ui: &PalsUi, t: Tokens) -> Option<El> {
                 Color::TRANSPARENT
             })
             .hover(t.wash(0.04))
+            .opacity(if form.busy { 0.5 } else { 1.0 })
             .on_press(move |s: &mut State| {
-                s.pals_ui.create_group.reply_mode = mode.clone();
+                // v1 RadioRow `disabled={busy}`.
+                if !s.pals_ui.create_group.busy {
+                    s.pals_ui.create_group.reply_mode = mode.clone();
+                }
             })
             .child(col().pt(2.0).child(dot))
             .child(
@@ -6732,9 +6779,31 @@ pub fn overlay(ui: &PalsUi, t: Tokens) -> Option<El> {
         .child(button("create-group-create", "Create group", true, |s| {
             s.pals_ui.submit_create_group();
         }));
+    let spoken_problems: Vec<&str> = if attempted {
+        [name_problem.as_deref(), members_problem.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let panel = col()
         .key("create-group")
         .w(520.0)
+        .child(crate::spoken::announcer(
+            // v1 `key={attempt}`: remount per problem
+            // press so the same line speaks again.
+            &format!("create-group-announcer-{}", form.attempt),
+            crate::spoken::create_group_spoken(crate::spoken::CreateGroupSpoken {
+                creating: form.busy.then(|| {
+                    form.creating
+                        .as_deref()
+                        .unwrap_or_else(|| form.name.text.trim())
+                }),
+                error: form.error.as_deref().unwrap_or(""),
+                problems: &spoken_problems,
+            }),
+        ))
         .radius(24.0)
         .fill(t.popover)
         .border(1.0, t.border_light())
@@ -6801,7 +6870,14 @@ pub fn overlay(ui: &PalsUi, t: Tokens) -> Option<El> {
                     "Pals",
                     attempted.then_some(members_problem.as_deref()).flatten(),
                     Some("Up to 6. They answer in the order you pick them."),
-                    member_picker(ui, &ui.create_group.picked, "create-group-pal", On::No, t),
+                    member_picker(
+                        ui,
+                        &ui.create_group.picked,
+                        "create-group-pal",
+                        On::No,
+                        form.busy.into(),
+                        t,
+                    ),
                     t,
                 ))
                 .child(pal_field(
@@ -8044,9 +8120,11 @@ mod tests {
         ui.intent = Some(Intent::NewGroup);
         assert_eq!(ui.take_intent(Link::Online), None);
         assert!(ui.creating_group);
-        // Empty form: problems paint, nothing sent.
+        // Empty form: problems paint, nothing sent;
+        // each problem press bumps the announcer attempt.
         ui.submit_create_group();
         assert!(ui.create_group.attempted);
+        assert_eq!(ui.create_group.attempt, 1);
         assert_eq!(
             ui.create_group.problems(),
             (
@@ -8064,7 +8142,11 @@ mod tests {
         ui.create_group.name = TextEdit::new(" Launch ");
         ui.create_group.reply_mode = PalGroupReplyMode::Mentioned;
         ui.submit_create_group();
+        // Busy press drops whole; the spoken name stays
+        // pinned at the first press (v1 `creating`).
+        ui.create_group.name = TextEdit::new("Renamed");
         ui.submit_create_group();
+        assert_eq!(ui.create_group.creating.as_deref(), Some("Launch"));
         assert_eq!(ui.outbox.len(), 1);
         assert_eq!(ui.outbox[0].method(), "pals.groups.create");
         assert_eq!(
@@ -8443,6 +8525,8 @@ mod tests {
         };
         ui.submit_create();
         assert!(ui.create.busy);
+        // Spoken name pinned at press (v1 creatingName).
+        assert_eq!(ui.create.creating_name.as_deref(), Some("Nova"));
         assert_eq!(ui.outbox.len(), 1);
         assert_eq!(ui.outbox[0].method(), "pals.create");
         let params = ui.outbox[0].params();
@@ -8490,6 +8574,7 @@ mod tests {
             mime: "image/png".into(),
             data_base64: "aGk=".into(),
             preview: None,
+            name: "momo.png".into(),
         });
         ui.submit_create();
         let action = ui.outbox.remove(0);
