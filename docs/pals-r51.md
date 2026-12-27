@@ -75,5 +75,9 @@ unit tests: memory search entries surface +
 deep-link; scope toggle/highlight clamp/Home/
 End/pick commit + noop. Local compile
 memory-starved under the swarm (~1G available),
-CI is the gate stated plainly in the lane
-report (fmt/clippy `-D warnings`/test/snaps).
+CI is the gate stated plainly: linux success at
+`ca88a4d` (run 52091163431, fmt/clippy
+`-D warnings`/test/snaps), windows in progress
+at report. Seeded `settings-memory-scope` snap
+eye-checked: popover over the pane, check +
+active wash on About you, clean.
