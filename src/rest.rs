@@ -1756,18 +1756,7 @@ impl Rest {
     /// Open find on `thread_id`, keeping the last criteria
     /// (v1 `openFind`); a thread switch re-searches them.
     pub fn open_find(&mut self, thread_id: &str) {
-        if !self.find_open {
-            // Opening freezes the reader position closing
-            // returns to (v1 `useFindJump`); a re-press
-            // while open keeps the first save. Only a
-            // position reported for this thread counts.
-            self.find_restore = self
-                .find_reader
-                .as_ref()
-                .filter(|(thread, ..)| thread_id.is_empty() || thread.as_str() == thread_id)
-                .map(|&(_, offset, tail)| (offset, tail));
-            self.find_moved = false;
-        }
+        let was_open = self.find_open;
         if !thread_id.is_empty() && thread_id != self.find_thread {
             // Newer navigation cancels a pending jump for
             // another thread (v1 `cancelSearchJumpsExcept`).
@@ -1784,7 +1773,23 @@ impl Rest {
             self.find_reveal = false;
             // The saved position belongs to the old
             // thread's transcript; never restore it here.
-            self.find_restore = None;
+            // (A closed bar switching threads freezes
+            // below instead — first open included.)
+            if was_open {
+                self.find_restore = None;
+                self.find_moved = false;
+            }
+        }
+        if !was_open {
+            // Opening freezes the reader position closing
+            // returns to (v1 `useFindJump`); a re-press
+            // while open keeps the first save. Only a
+            // position reported for this thread counts.
+            self.find_restore = self
+                .find_reader
+                .as_ref()
+                .filter(|(thread, ..)| thread_id.is_empty() || thread.as_str() == thread_id)
+                .map(|&(_, offset, tail)| (offset, tail));
             self.find_moved = false;
         }
         self.find_open = true;
