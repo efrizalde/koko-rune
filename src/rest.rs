@@ -6138,6 +6138,12 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     if crate::onboarding::key(s, ev) {
         return true;
     }
+    if ev.key == Key::Escape && s.settings.reset_step != crate::settings::ResetStep::Closed {
+        // Reset dialog: Escape closes unless running
+        // (v1 FactoryReset close()).
+        crate::settings::close_factory_reset(s);
+        return true;
+    }
     if ev.key == Key::Escape && s.settings.open && !s.settings.tools_query.text.is_empty() {
         // Tools search (v1 43caa04): Escape clears a typed
         // query; the field x is the other clear control.

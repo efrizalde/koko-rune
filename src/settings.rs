@@ -1378,6 +1378,9 @@ pub enum Out {
     ScheduleEnabled { id: String, enabled: bool },
     /// One settings-pane call (registry/devices/check).
     Call(Call),
+    /// Storage > Reset Koko confirmed (v1 FactoryReset):
+    /// main starts the bundle reset run.
+    FactoryReset,
 }
 /// One settings-pane daemon call (v1 8e4c057 shapes):
 /// ACP registry/install, paired-device tokens/exposure,
@@ -2690,6 +2693,14 @@ pub struct Settings {
     /// A `storage.reclaim` press is awaiting its settle
     /// (v1 `starting` busy guard).
     pub storage_starting: bool,
+    /// Storage > Reset Koko dialog step (v1 FactoryReset).
+    pub reset_step: ResetStep,
+    /// Typed confirmation word (v1 `typed`).
+    pub reset_typed: TextEdit,
+    /// Busy phase label while the reset runs.
+    pub reset_phase: Option<&'static str>,
+    /// Reset failure kept in the dialog (v1 `error`).
+    pub reset_error: Option<String>,
     /// Last `computer.status` answer; `None` = not read
     /// yet (v1 "Checking…" Driver row).
     pub computer: Option<crate::computer_rpc::ComputerStatus>,
@@ -2941,6 +2952,10 @@ impl Default for Settings {
             memory: crate::pals_memory::MemoryState::default(),
             storage_error: false,
             storage_starting: false,
+            reset_step: ResetStep::Closed,
+            reset_typed: TextEdit::default(),
+            reset_phase: None,
+            reset_error: None,
             computer: None,
             computer_error: false,
             daemon_version: String::new(),
@@ -4943,6 +4958,20 @@ impl Settings {
     /// from `poll` with the frame clock; only connected
     /// panes queue, seeded scenes never fetch.
     pub fn tick(&mut self, now: f64, connected: On) {
+        // Factory reset run settles here: phase label for
+        // the busy button, failure back to the type step
+        // with the reason (v1 start().catch). Success
+        // exits the process, so it never settles.
+        if self.reset_step == ResetStep::Running {
+            let (phase, error) = crate::bundle::reset_status();
+            if let Some(error) = error {
+                self.reset_step = ResetStep::Type;
+                self.reset_phase = None;
+                self.reset_error = Some(error);
+            } else if let Some(phase) = phase {
+                self.reset_phase = Some(phase.label());
+            }
+        }
         if connected == On::Yes && self.pair.is_some() {
             // Dialog list/exposure follow the page cadence;
             // the invitation code expires on wall time.
@@ -11861,6 +11890,288 @@ fn storage_rows(s: &State, t: Tokens) -> Vec<El> {
     rows
 }
 
+/// Storage > Reset Koko (v1 settings/FactoryReset.tsx):
+/// the red button opens a two-step dialog — "Reset Koko?"
+/// (No / Yes), then typing `reset` enables the erase
+/// button in the same dialog. While it runs the button
+/// names the phase and the dialog can't be dismissed; a
+/// failure keeps it open with the reason and nothing was
+/// erased. The section hides when a remote daemon is
+/// named (v1 `canFactoryReset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetStep {
+    Closed,
+    Confirm,
+    Type,
+    Running,
+}
+
+/// The word to type (v1 `RESET_WORD`).
+pub const RESET_WORD: &str = "reset";
+
+/// Whether the typed text enables the button: the word
+/// itself, ignoring case and surrounding spaces (v1
+/// `resetWordMatches`).
+pub fn reset_word_matches(typed: &str) -> bool {
+    typed.trim().eq_ignore_ascii_case(RESET_WORD)
+}
+
+/// Spoken line for the dialog (v1 `factoryResetSpoken`):
+/// the phase/error announcer's single source.
+pub fn factory_reset_spoken(running: On, phase: Option<&str>, error: Option<&str>) -> String {
+    if let Some(error) = error {
+        return if error.ends_with(['.', '!', '?']) {
+            error.to_owned()
+        } else {
+            format!("{error}.")
+        };
+    }
+    if running == On::No {
+        return String::new();
+    }
+    phase
+        .unwrap_or("Erasing everything and restarting Koko.")
+        .to_owned()
+}
+
+/// v1 `osLabels().onThisComputer`.
+fn on_this_computer() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "on this Mac"
+    } else {
+        "on this computer"
+    }
+}
+
+fn reset_section(t: Tokens) -> El {
+    section(
+        "Reset Koko",
+        vec![setting_row(
+            "Reset Koko",
+            &format!(
+                "Erase everything Koko keeps {} and start again from setup.",
+                on_this_computer()
+            ),
+            destructive_button("factory-reset", "Reset Koko", On::No, t, |s: &mut State| {
+                s.settings.reset_typed = TextEdit::default();
+                s.settings.reset_error = None;
+                s.settings.reset_phase = None;
+                s.settings.reset_step = ResetStep::Confirm;
+            }),
+            t,
+        )],
+        t,
+    )
+}
+
+/// Large dialog button (v1 kit Button size lg).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResetButton {
+    Secondary,
+    Destructive,
+    Disabled,
+}
+
+fn reset_dialog_button(
+    key: &str,
+    text: &str,
+    kind: ResetButton,
+    t: Tokens,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let (fill, ink) = match kind {
+        ResetButton::Disabled => (t.wash(0.05), t.dim(0.45)),
+        ResetButton::Destructive => (t.red, Color::WHITE),
+        ResetButton::Secondary => (t.wash(0.06), t.text),
+    };
+    let mut button = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(text.to_owned())
+        .h(36.0)
+        .items_center()
+        .px(16.0)
+        .radius(9.0)
+        .fill(fill)
+        .child(label(text, 14.0, 500.0, ink));
+    if kind != ResetButton::Disabled {
+        button = button.hover(t.wash(0.10)).on_press(on_press);
+    }
+    button
+}
+
+fn factory_reset_dialog(s: &State, t: Tokens) -> El {
+    let st = &s.settings;
+    let running = st.reset_step == ResetStep::Running;
+    let typing = matches!(st.reset_step, ResetStep::Type | ResetStep::Running);
+    let matches = reset_word_matches(&st.reset_typed.text);
+    let here = on_this_computer();
+    let (title, desc) = if typing {
+        (
+            format!("Type “{RESET_WORD}” to erase everything"),
+            "Agents and terminals stop, everything is erased, and Koko restarts at setup."
+                .to_owned(),
+        )
+    } else {
+        (
+            "Reset Koko?".to_owned(),
+            format!(
+                "This erases every thread, project, worktree, machine, setting and sign-in Koko keeps {here}. It can’t be undone."
+            ),
+        )
+    };
+    let mut panel = col()
+        .key("factory-reset-dialog")
+        .w(448.0)
+        .radius(22.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
+        .clip_rounded(22.0)
+        .child(
+            col()
+                .gap(6.0)
+                .px(16.0)
+                .pt(16.0)
+                .pb(8.0)
+                .child(label(&title, 18.0, 600.0, t.text).wrap())
+                .child(label(&desc, 14.0, 400.0, t.dim(0.68)).wrap()),
+        );
+    if typing {
+        let mut field = col().gap(6.0).px(16.0).pt(8.0).child(
+            row()
+                .h(40.0)
+                .items_center()
+                .px(12.0)
+                .radius(10.0)
+                .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                .border(
+                    1.0,
+                    if st.reset_error.is_some() {
+                        t.red
+                    } else {
+                        t.wash(0.09)
+                    },
+                )
+                .child(
+                    text_input(&st.reset_typed, font(14.0, 400.0).mono())
+                        .single_line()
+                        .key("factory-reset-input")
+                        .label(format!("Type {RESET_WORD} to confirm"))
+                        .placeholder(RESET_WORD.to_owned(), t.dim(0.5))
+                        .color(t.text)
+                        .on_edit(|s: &mut State| {
+                            s.settings.reset_error = None;
+                            &mut s.settings.reset_typed
+                        })
+                        .on_submit(|s: &mut State, _: &mut rune::Tx| {
+                            start_factory_reset(s);
+                        })
+                        .grow(1.0)
+                        .shrink(),
+                ),
+        );
+        if let Some(error) = &st.reset_error {
+            field = field.child(label(error, 13.0, 400.0, t.red).wrap());
+        }
+        panel = panel.child(field);
+    }
+    let footer = if typing {
+        row()
+            .gap(8.0)
+            .child(reset_dialog_button(
+                "factory-reset-cancel",
+                "Cancel",
+                if running {
+                    ResetButton::Disabled
+                } else {
+                    ResetButton::Secondary
+                },
+                t,
+                |s: &mut State| close_factory_reset(s),
+            ))
+            .child(reset_dialog_button(
+                "factory-reset-submit",
+                if running {
+                    st.reset_phase.unwrap_or("Erase and restart")
+                } else {
+                    "Erase and restart"
+                },
+                if matches && !running {
+                    ResetButton::Destructive
+                } else {
+                    ResetButton::Disabled
+                },
+                t,
+                |s: &mut State| start_factory_reset(s),
+            ))
+    } else {
+        row()
+            .gap(8.0)
+            .child(reset_dialog_button(
+                "factory-reset-no",
+                "No",
+                ResetButton::Secondary,
+                t,
+                |s: &mut State| close_factory_reset(s),
+            ))
+            .child(reset_dialog_button(
+                "factory-reset-yes",
+                "Yes",
+                ResetButton::Destructive,
+                t,
+                |s: &mut State| s.settings.reset_step = ResetStep::Type,
+            ))
+    };
+    panel = panel.child(
+        row()
+            .justify_end()
+            .items_center()
+            .px(16.0)
+            .py(12.0)
+            .child(footer),
+    );
+    col()
+        .key("factory-reset-scrim")
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.6))
+        .child(panel)
+        .child(
+            el().key("factory-reset-announcer")
+                .size(1.0, 1.0)
+                .label(factory_reset_spoken(
+                    running.into(),
+                    st.reset_phase,
+                    st.reset_error.as_deref(),
+                ))
+                .live_region(LiveRegion::Polite)
+                .absolute(0.0, 0.0),
+        )
+        .absolute(0.0, 0.0)
+}
+
+/// Close unless running (v1 `close`).
+pub fn close_factory_reset(s: &mut State) {
+    if s.settings.reset_step != ResetStep::Running {
+        s.settings.reset_step = ResetStep::Closed;
+    }
+}
+
+/// Confirm the erase (v1 `start`): only on the typed
+/// word, never twice; the run settles in `tick`.
+fn start_factory_reset(s: &mut State) {
+    if s.settings.reset_step != ResetStep::Type || !reset_word_matches(&s.settings.reset_typed.text)
+    {
+        return;
+    }
+    s.settings.reset_step = ResetStep::Running;
+    s.settings.reset_error = None;
+    s.settings.reset_phase = None;
+    s.settings.outbox.push(Out::FactoryReset);
+}
+
 fn storage_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     let total = s.rest.term.history_total;
@@ -11930,7 +12241,7 @@ fn storage_pane(s: &State, t: Tokens) -> Vec<El> {
             .shrink(),
         );
     }
-    vec![
+    let mut sections = vec![
         section("Storage", storage_rows(s, t), t),
         section(
             "Terminal command history",
@@ -11945,7 +12256,11 @@ fn storage_pane(s: &State, t: Tokens) -> Vec<El> {
             ],
             t,
         ),
-    ]
+    ];
+    if crate::bundle::can_factory_reset() {
+        sections.push(reset_section(t));
+    }
+    sections
 }
 
 /// Outbox section (v1 Machines `Outbox`): work waiting for
@@ -14374,6 +14689,9 @@ fn code_digits(code: &str, expired: On, t: Tokens) -> El {
 /// Root overlay for settings-owned modals: pair dialog,
 /// then the Tools server sheet.
 pub fn overlay(s: &State, t: Tokens) -> Option<El> {
+    if s.settings.reset_step != ResetStep::Closed {
+        return Some(factory_reset_dialog(s, t));
+    }
     if s.settings.pair.is_some() {
         return Some(pair_dialog(s, t));
     }
@@ -20266,5 +20584,54 @@ mod tests {
             preset_of(&serde_json::json!({"kind": "cron", "expr": "0 9 * * *"})),
             "cron"
         );
+    }
+
+    #[test]
+    fn factory_reset_word_and_spoken() {
+        // v1 resetWordMatches: case/space-insensitive exact.
+        assert!(reset_word_matches("reset"));
+        assert!(reset_word_matches("  RESET "));
+        assert!(!reset_word_matches("rese"));
+        assert!(!reset_word_matches("reset!"));
+        assert!(!reset_word_matches(""));
+        // v1 factoryResetSpoken.
+        assert_eq!(factory_reset_spoken(On::No, None, None), "");
+        assert_eq!(
+            factory_reset_spoken(On::Yes, None, None),
+            "Erasing everything and restarting Koko."
+        );
+        assert_eq!(
+            factory_reset_spoken(On::Yes, Some("Stopping Koko…"), None),
+            "Stopping Koko…"
+        );
+        assert_eq!(
+            factory_reset_spoken(On::No, None, Some("Reset stopped")),
+            "Reset stopped."
+        );
+        assert_eq!(
+            factory_reset_spoken(On::Yes, Some("Stopping Koko…"), Some("Nope.")),
+            "Nope."
+        );
+    }
+
+    #[test]
+    fn factory_reset_start_guards() {
+        let mut s = State::default();
+        // Wrong word / wrong step: nothing queues.
+        s.settings.reset_step = ResetStep::Type;
+        s.settings.reset_typed = TextEdit::new("nope");
+        start_factory_reset(&mut s);
+        assert_eq!(s.settings.reset_step, ResetStep::Type);
+        assert!(s.settings.outbox.is_empty());
+        // Typed word: running + one queued run; a second
+        // start and a close are both refused while running.
+        s.settings.reset_typed = TextEdit::new(" Reset ");
+        start_factory_reset(&mut s);
+        assert_eq!(s.settings.reset_step, ResetStep::Running);
+        assert_eq!(s.settings.outbox, vec![Out::FactoryReset]);
+        start_factory_reset(&mut s);
+        close_factory_reset(&mut s);
+        assert_eq!(s.settings.reset_step, ResetStep::Running);
+        assert_eq!(s.settings.outbox.len(), 1);
     }
 }
