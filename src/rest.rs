@@ -1379,6 +1379,20 @@ pub fn reordered_space_ids(spaces: &[Space], id: &str, delta: i32) -> Option<Vec
     Some(ids)
 }
 
+/// The chat one space last showed (v1 `spaceViews`,
+/// `spaces/current.ts`): a thread by daemon id, or a
+/// draft scoped to a project (`None` = free chat). A
+/// space remembers its chat, never a page: switching
+/// keeps the page and swaps the chat behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpaceView {
+    /// Open thread (daemon id; seeded rows have none, so
+    /// a seeded chat remembers as a free draft).
+    Thread(String),
+    /// New-chat draft, scoped to this project when set.
+    Draft(Option<String>),
+}
+
 /// A palette-command daemon call queued for the client
 /// (poll drains; offline settles named, never faked).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2108,6 +2122,10 @@ pub struct Rest {
     /// space once the list lands, `None` only while no
     /// spaces are known (feature off / not loaded yet).
     pub active_space: Option<String>,
+    /// Each space's remembered chat (v1 `spaceViews`),
+    /// in first-remembered order; persisted beside the
+    /// active space in `space-prefs.json`.
+    pub space_views: Vec<(String, SpaceView)>,
     /// A `spaces.create` is in flight (dialog busy guard).
     pub space_busy: bool,
     /// Active-space prefs were loaded from disk (live
@@ -2327,6 +2345,7 @@ impl Default for Rest {
             split_cache: Vec::new(),
             spaces: Vec::new(),
             active_space: None,
+            space_views: Vec::new(),
             space_prefs_loaded: false,
             space_busy: false,
             palette_outbox: Vec::new(),
@@ -5911,6 +5930,8 @@ impl Rest {
                 // (v1 `currentSpaceId` — no all-spaces state
                 // once spaces exist, none = feature off).
                 self.spaces = spaces;
+                self.space_views
+                    .retain(|(id, _)| self.spaces.iter().any(|sp| &sp.id == id));
                 if self
                     .active_space
                     .as_ref()
@@ -5949,6 +5970,7 @@ impl Rest {
             (PaletteCall::DeleteSpace { space_id, name }, Ok(outcome)) => {
                 self.space_busy = false;
                 self.spaces.retain(|sp| &sp.id != space_id);
+                self.space_views.retain(|(id, _)| id != space_id);
                 // The projects' `space_id` fold to
                 // `moved_to` lives in main's Palette fold
                 // (projects are State's); here the active
@@ -6285,6 +6307,7 @@ pub(crate) fn commit_new_space(s: &mut State) {
         is_default: false,
     };
     let id = space.id.clone();
+    let previous = s.rest.active_space.clone();
     s.rest.spaces.push(space);
     s.rest.set_active_space(Some(id.clone()));
     s.rest.dialog = None;
@@ -6300,6 +6323,9 @@ pub(crate) fn commit_new_space(s: &mut State) {
         Some(project) => format!("Moved {project} to {name}"),
         None => format!("Space “{name}” created."),
     });
+    // Creating switches to the new space (v1 editor
+    // `switchSpace`, after the move).
+    settle_space_chat(s, previous, SpaceSettle::Switch);
 }
 
 /// Device-local active-space file (`space-prefs.json`
@@ -6315,28 +6341,77 @@ fn space_prefs_path() -> Option<std::path::PathBuf> {
         .map(|root| root.join("space-prefs.json"))
 }
 
-/// Tolerant read: a missing/blank/non-string id is none.
-fn space_prefs_parse(value: &serde_json::Value) -> Option<String> {
-    value
+/// Tolerant read: a missing/blank/non-string id is none;
+/// remembered chats (`space-views`, v1 `spaceViews`) keep
+/// only well-formed thread/draft entries, first per space.
+fn space_prefs_parse(value: &serde_json::Value) -> (Option<String>, Vec<(String, SpaceView)>) {
+    let id = value
         .get("space-id")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+        .map(str::to_owned);
+    let mut views: Vec<(String, SpaceView)> = Vec::new();
+    if let Some(map) = value
+        .get("space-views")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (space_id, entry) in map {
+            let space_id = space_id.trim();
+            if space_id.is_empty() || views.iter().any(|(id, _)| id == space_id) {
+                continue;
+            }
+            let text = |key: &str| {
+                entry
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            };
+            let view = match entry.get("kind").and_then(serde_json::Value::as_str) {
+                Some("thread") => text("id").map(SpaceView::Thread),
+                Some("draft") => Some(SpaceView::Draft(text("project-id"))),
+                _ => None,
+            };
+            if let Some(view) = view {
+                views.push((space_id.to_owned(), view));
+            }
+        }
+    }
+    (id, views)
 }
 
-fn load_active_space_from(path: &std::path::Path) -> Option<String> {
+fn load_space_prefs_from(path: &std::path::Path) -> (Option<String>, Vec<(String, SpaceView)>) {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|value| space_prefs_parse(&value))
+        .map_or((None, Vec::new()), |value| space_prefs_parse(&value))
 }
 
-fn save_active_space_to(path: &std::path::Path, id: Option<&str>) -> Result<(), String> {
+fn save_space_prefs_to(
+    path: &std::path::Path,
+    id: Option<&str>,
+    views: &[(String, SpaceView)],
+) -> Result<(), String> {
     if let Some(root) = path.parent() {
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     }
-    let doc = serde_json::json!({ "space-id": id });
+    let views: serde_json::Map<String, serde_json::Value> = views
+        .iter()
+        .map(|(space_id, view)| {
+            let entry = match view {
+                SpaceView::Thread(thread_id) => {
+                    serde_json::json!({ "kind": "thread", "id": thread_id })
+                }
+                SpaceView::Draft(project_id) => {
+                    serde_json::json!({ "kind": "draft", "project-id": project_id })
+                }
+            };
+            (space_id.clone(), entry)
+        })
+        .collect();
+    let doc = serde_json::json!({ "space-id": id, "space-views": views });
     std::fs::write(path, doc.to_string()).map_err(|e| e.to_string())
 }
 
@@ -6347,7 +6422,9 @@ impl Rest {
     pub fn load_active_space(&mut self) {
         self.space_prefs_loaded = true;
         if let Some(path) = space_prefs_path() {
-            self.active_space = load_active_space_from(&path);
+            let (active, views) = load_space_prefs_from(&path);
+            self.active_space = active;
+            self.space_views = views;
         }
     }
 
@@ -6360,13 +6437,258 @@ impl Rest {
             return;
         }
         self.active_space = id;
+        self.save_space_prefs();
+    }
+
+    /// Persists active space + remembered chats once
+    /// loaded live; a failed write is named in the
+    /// notice (the switch still holds this run), never
+    /// faked stuck. Seeded/test state writes nothing.
+    fn save_space_prefs(&mut self) {
         if self.space_prefs_loaded
             && let Some(path) = space_prefs_path()
-            && let Err(reason) = save_active_space_to(&path, self.active_space.as_deref())
+            && let Err(reason) =
+                save_space_prefs_to(&path, self.active_space.as_deref(), &self.space_views)
         {
             self.notice = Some(format!("Active space not saved: {reason}"));
         }
     }
+
+    /// Remember `view` as `space_id`'s chat (v1
+    /// `spaceViews` write in `reconcile`/`switchSpace`),
+    /// persisted with the active space.
+    fn remember_space_view(&mut self, space_id: &str, view: SpaceView) {
+        if let Some((_, held)) = self.space_views.iter_mut().find(|(id, _)| id == space_id) {
+            if *held == view {
+                return;
+            }
+            *held = view;
+        } else {
+            self.space_views.push((space_id.to_owned(), view));
+        }
+        self.save_space_prefs();
+    }
+}
+
+/// The chat behind any page (v1 `chatEntry`): the open
+/// thread, else the draft with its project scope.
+fn chat_view(s: &State) -> SpaceView {
+    if s.new_chat {
+        return SpaceView::Draft(s.draft_project.clone());
+    }
+    match s.thread_at(s.selected) {
+        Some(th) if !th.id.is_empty() => SpaceView::Thread(th.id.clone()),
+        _ => SpaceView::Draft(None),
+    }
+}
+
+/// The space the open chat lives in, when known (v1
+/// `entryProject` + `spaceOfProject`): free chat, recents
+/// and unloaded projects name none.
+fn chat_space(s: &State) -> Option<String> {
+    let project_id = match chat_view(s) {
+        SpaceView::Draft(project_id) => project_id?,
+        SpaceView::Thread(thread_id) => s
+            .projects
+            .iter()
+            .find(|p| p.threads.iter().any(|th| th.id == thread_id))
+            .map(|p| p.id.clone())?,
+    };
+    s.projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .and_then(|p| p.space_id.clone())
+}
+
+/// Whether a chat may show in `space_id` (v1
+/// `entryBelongs`/`inSpace`): free chat and unknown
+/// projects always may, a known project only in its own.
+fn view_belongs(s: &State, view: &SpaceView, space_id: &str) -> bool {
+    let project_id = match view {
+        SpaceView::Draft(None) => return true,
+        SpaceView::Draft(Some(project_id)) => project_id.clone(),
+        SpaceView::Thread(thread_id) => match s
+            .projects
+            .iter()
+            .find(|p| p.threads.iter().any(|th| &th.id == thread_id))
+        {
+            Some(p) => p.id.clone(),
+            // Recents are free chat; an unloaded thread's
+            // project is unknown. Both always show (v1).
+            None => return true,
+        },
+    };
+    if project_id == crate::daemon::FREE_CHAT_PROJECT_ID {
+        return true;
+    }
+    match s.projects.iter().find(|p| p.id == project_id) {
+        Some(p) => p.space_id.as_deref() == Some(space_id),
+        None => true,
+    }
+}
+
+/// The chat a space shows (v1 `chatOf`): the one it last
+/// had while that still exists and belongs, else its
+/// first project's draft, else a free chat. A remembered
+/// thread on another machine cannot open here yet, so it
+/// falls back like a stale one.
+fn chat_of(s: &State, space_id: &str) -> SpaceView {
+    if let Some((_, view)) = s.rest.space_views.iter().find(|(id, _)| id == space_id)
+        && view_belongs(s, view, space_id)
+    {
+        let valid = match view {
+            SpaceView::Thread(thread_id) => s
+                .projects
+                .iter()
+                .flat_map(|p| &p.threads)
+                .chain(&s.recents)
+                .any(|th| &th.id == thread_id && th.machine_id.is_none()),
+            SpaceView::Draft(None) => true,
+            SpaceView::Draft(Some(project_id)) => s.projects.iter().any(|p| &p.id == project_id),
+        };
+        if valid {
+            return view.clone();
+        }
+    }
+    match s.projects.iter().find(|p| {
+        p.space_id.as_deref() == Some(space_id)
+            && !p.id.is_empty()
+            && p.id != crate::daemon::FREE_CHAT_PROJECT_ID
+    }) {
+        Some(p) => SpaceView::Draft(Some(p.id.clone())),
+        None => SpaceView::Draft(None),
+    }
+}
+
+/// Put a chat behind the current page (v1 `selectChat`
+/// from a switch): page, Settings and Schedules stay.
+fn apply_space_view(s: &mut State, view: SpaceView) {
+    match view {
+        SpaceView::Thread(thread_id) => {
+            if let Some(idx) = flat_thread_index(s, &thread_id) {
+                s.select_thread_quiet(idx);
+            }
+        }
+        SpaceView::Draft(project_id) => {
+            let was_draft = s.new_chat;
+            crate::enter_new_chat(s);
+            s.draft_project = project_id;
+            if !was_draft {
+                s.transcript.clear();
+            }
+        }
+    }
+}
+
+/// Keep the active space and the open chat in step (v1
+/// `reconcile` follow): opening anything that lives in
+/// another space makes that space active, and the active
+/// space remembers the chat it is showing.
+pub(crate) fn follow_space(s: &mut State) {
+    let Some(active) = s.rest.active_space.clone() else {
+        return;
+    };
+    if let Some(target) = chat_space(s)
+        && target != active
+        && s.rest.spaces.iter().any(|sp| sp.id == target)
+    {
+        s.rest.set_active_space(Some(target.clone()));
+        let view = chat_view(s);
+        s.rest.remember_space_view(&target, view);
+        return;
+    }
+    let view = chat_view(s);
+    if view_belongs(s, &view, &active) {
+        s.rest.remember_space_view(&active, view);
+    }
+}
+
+/// Make `id` the active space (v1 `switchSpace`): the
+/// page stays, the chat behind it becomes the one the
+/// space last showed (or its first project's draft, or a
+/// free chat), Settings and the palette close. False
+/// when already there or unknown. The switch is local
+/// state, so there is no load to fail or roll back; a
+/// remembered remote thread falls back in `chat_of`.
+pub(crate) fn switch_space(s: &mut State, id: &str) -> bool {
+    if s.rest.active_space.as_deref() == Some(id) || !s.rest.spaces.iter().any(|sp| sp.id == id) {
+        return false;
+    }
+    let previous = s.rest.active_space.clone();
+    let chat = chat_view(s);
+    if let Some(previous) = &previous
+        && view_belongs(s, &chat, previous)
+    {
+        s.rest.remember_space_view(previous, chat);
+    }
+    let target = chat_of(s, id);
+    s.rest.set_active_space(Some(id.to_owned()));
+    s.settings.open = false;
+    s.rest.palette_open = false;
+    apply_space_view(s, target);
+    let view = chat_view(s);
+    s.rest.remember_space_view(id, view);
+    true
+}
+
+/// A space tile or shortcut (v1 `activateSpace`):
+/// another space switches; the active one goes Home.
+pub(crate) fn activate_space(s: &mut State, id: &str) {
+    if switch_space(s, id) || s.rest.active_space.as_deref() != Some(id) {
+        return;
+    }
+    if s.rest.page != Page::Home || s.settings.open || s.settings.schedules_open {
+        s.record_nav();
+        s.rest.page = Page::Home;
+        s.settings.open = false;
+        s.settings.schedules_open = false;
+    }
+}
+
+/// How a fold settle treats a chat that already belongs
+/// in the new active space: keep it (delete/list), or
+/// switch to the space's remembered chat anyway (create).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SpaceSettle {
+    KeepBelonging,
+    Switch,
+}
+
+/// Settle the chat after a fold moved the active space
+/// (create/delete/list): a chat that belongs in the new
+/// space stays (delete moved its project there); a
+/// forced settle (create, v1 editor `switchSpace`) and
+/// any other chat swap to the space's remembered chat.
+/// With no previous space (first list), the open chat's
+/// own space wins instead (v1 `reconcile` follow).
+pub(crate) fn settle_space_chat(s: &mut State, previous: Option<String>, settle: SpaceSettle) {
+    let Some(active) = s.rest.active_space.clone() else {
+        return;
+    };
+    if previous.is_none()
+        && let Some(target) = chat_space(s)
+        && target != active
+        && s.rest.spaces.iter().any(|sp| sp.id == target)
+    {
+        s.rest.set_active_space(Some(target.clone()));
+        let view = chat_view(s);
+        s.rest.remember_space_view(&target, view);
+        return;
+    }
+    let chat = chat_view(s);
+    if settle == SpaceSettle::KeepBelonging && view_belongs(s, &chat, &active) {
+        s.rest.remember_space_view(&active, chat);
+        return;
+    }
+    if let Some(previous) = &previous
+        && view_belongs(s, &chat, previous)
+    {
+        s.rest.remember_space_view(previous, chat);
+    }
+    let target = chat_of(s, &active);
+    apply_space_view(s, target);
+    let view = chat_view(s);
+    s.rest.remember_space_view(&active, view);
 }
 
 /// Open the space editor for `space_id` (rail tile
@@ -6599,6 +6921,7 @@ fn apply_nav(s: &mut State, entry: NavEntry) {
         th.unread = false;
     }
     s.request_open();
+    follow_space(s);
 }
 
 /// Go back: pop the back stack to the previous
@@ -7433,11 +7756,9 @@ fn run_palette(s: &mut State, action: PaletteAction) -> Option<String> {
         PaletteAction::AddSecret => open_add_secret(s),
         PaletteAction::SwitchSpace(id) => {
             // v1 `switchSpace`: another space becomes
-            // active (persisted); per-space remembered
-            // chat owed.
-            if s.rest.spaces.iter().any(|sp| sp.id == id) {
-                s.rest.set_active_space(Some(id));
-            }
+            // active (persisted), its remembered chat
+            // swaps in behind the page.
+            switch_space(s, &id);
         }
         PaletteAction::RenameSpace => {
             if let Some(id) = s.rest.active_space.clone() {
@@ -7954,9 +8275,8 @@ pub fn space_for_digit(digit: usize, count: usize) -> Option<usize> {
 /// as Ctrl+Alt and never matches). Only with 2+ spaces,
 /// and never while a terminal has focus (Ctrl+3-8 are
 /// control bytes for its PTY). Switching is the rail
-/// tile's `set_active_space` (persisted); per-space
-/// remembered chat stays owed with the other switch
-/// paths.
+/// tile's `activate_space`: another space switches with
+/// its remembered chat, the active one goes Home.
 fn space_key(s: &mut State, ev: &KeyEvent) -> bool {
     space_key_on(s, ev, crate::keybindings::is_mac())
 }
@@ -7989,7 +8309,7 @@ fn space_key_on(s: &mut State, ev: &KeyEvent, mac: bool) -> bool {
         return false;
     };
     let id = s.rest.spaces[index].id.clone();
-    s.rest.set_active_space(Some(id));
+    activate_space(s, &id);
     true
 }
 
@@ -17338,6 +17658,7 @@ pub fn new_thread_in_project(s: &mut State, pi: usize) {
     s.picker_open = false;
     s.perm_open = false;
     s.interaction_open = false;
+    follow_space(s);
 }
 
 /// Begin the inline project rename in the card header
@@ -22473,16 +22794,99 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("koko-rune-space-prefs-{}", std::process::id()));
         let path = dir.join("space-prefs.json");
-        assert_eq!(load_active_space_from(&path), None);
-        save_active_space_to(&path, Some("sp-work")).unwrap();
-        assert_eq!(load_active_space_from(&path).as_deref(), Some("sp-work"));
-        save_active_space_to(&path, None).unwrap();
-        assert_eq!(load_active_space_from(&path), None);
+        assert_eq!(load_space_prefs_from(&path), (None, Vec::new()));
+        let views = vec![
+            ("sp-work".to_owned(), SpaceView::Thread("t-1".to_owned())),
+            (
+                "sp-play".to_owned(),
+                SpaceView::Draft(Some("p-beta".to_owned())),
+            ),
+            ("sp-home".to_owned(), SpaceView::Draft(None)),
+        ];
+        save_space_prefs_to(&path, Some("sp-work"), &views).unwrap();
+        assert_eq!(
+            load_space_prefs_from(&path),
+            (Some("sp-work".to_owned()), views)
+        );
+        save_space_prefs_to(&path, None, &[]).unwrap();
+        assert_eq!(load_space_prefs_from(&path), (None, Vec::new()));
         std::fs::write(&path, "not json").unwrap();
-        assert_eq!(load_active_space_from(&path), None);
+        assert_eq!(load_space_prefs_from(&path), (None, Vec::new()));
         std::fs::write(&path, r#"{"space-id": "  "}"#).unwrap();
-        assert_eq!(load_active_space_from(&path), None);
+        assert_eq!(load_space_prefs_from(&path), (None, Vec::new()));
+        // Malformed remembered chats drop, well-formed keep.
+        std::fs::write(
+            &path,
+            r#"{"space-id":"a","space-views":{"a":{"kind":"thread","id":"t-9"},"b":{"kind":"thread"},"c":{"kind":"page"},"d":{"kind":"draft","project-id":null}}}"#,
+        )
+        .unwrap();
+        let (active, views) = load_space_prefs_from(&path);
+        assert_eq!(active.as_deref(), Some("a"));
+        assert_eq!(views.len(), 2);
+        assert!(views.contains(&("a".to_owned(), SpaceView::Thread("t-9".to_owned()))));
+        assert!(views.contains(&("d".to_owned(), SpaceView::Draft(None))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn space_switch_remembers_chat_and_follow_activates() {
+        // v1 spaces/current.ts: switch keeps the page and
+        // swaps the chat behind it; each space remembers
+        // its chat; opening another space's thread makes
+        // that space active; the active tile goes Home.
+        let mut s = State::default();
+        s.projects[0].id = "p-alpha".to_owned();
+        s.projects[0].space_id = Some("sp-work".to_owned());
+        s.projects[0].threads[0].id = "t-a0".to_owned();
+        s.projects[0].threads[1].id = "t-a1".to_owned();
+        s.projects[1].id = "p-beta".to_owned();
+        s.projects[1].space_id = Some("sp-play".to_owned());
+        s.projects[1].threads[0].id = "t-b0".to_owned();
+        s.rest.spaces = vec![
+            default_space("sp-work", "Work", "blue"),
+            space("sp-play", "Play", "pink"),
+        ];
+        s.rest.active_space = Some("sp-work".to_owned());
+        s.selected = 0;
+        s.rest.page = Page::Tasks;
+        // No remembered chat in Play: its first project's
+        // draft, behind the Tasks page.
+        assert!(switch_space(&mut s, "sp-play"));
+        assert_eq!(s.rest.page, Page::Tasks);
+        assert!(s.new_chat);
+        assert_eq!(s.draft_project.as_deref(), Some("p-beta"));
+        assert_eq!(
+            s.rest.space_views.first(),
+            Some(&("sp-work".to_owned(), SpaceView::Thread("t-a0".to_owned())))
+        );
+        // Opening Play's thread remembers it for Play.
+        s.select_thread(3);
+        assert_eq!(s.rest.page, Page::Home);
+        s.rest.page = Page::Tasks;
+        assert!(switch_space(&mut s, "sp-work"));
+        assert_eq!(s.selected, 0, "Work's remembered thread");
+        assert!(!s.new_chat);
+        assert_eq!(s.rest.page, Page::Tasks, "page stays");
+        assert!(switch_space(&mut s, "sp-play"));
+        assert_eq!(s.selected, 3, "Play's remembered thread");
+        // Active tile goes Home; same-space switch is a
+        // no-op, unknown space too.
+        assert!(!switch_space(&mut s, "sp-play"));
+        assert!(!switch_space(&mut s, "sp-gone"));
+        activate_space(&mut s, "sp-play");
+        assert_eq!(s.rest.page, Page::Home);
+        // Follow: opening Work's thread activates Work.
+        s.select_thread(1);
+        assert_eq!(s.rest.active_space.as_deref(), Some("sp-work"));
+        // A stale remembered thread falls back to the
+        // first project's draft.
+        s.rest.space_views.retain(|(id, _)| id != "sp-play");
+        s.rest
+            .space_views
+            .push(("sp-play".to_owned(), SpaceView::Thread("gone".to_owned())));
+        assert!(switch_space(&mut s, "sp-play"));
+        assert!(s.new_chat);
+        assert_eq!(s.draft_project.as_deref(), Some("p-beta"));
     }
 
     #[test]
