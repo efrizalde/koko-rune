@@ -16676,7 +16676,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     reason: "daemon client stopped".to_owned(),
                 };
                 s.rest
-                    .apply_task_failed(&call, "daemon client stopped".to_owned());
+                    .apply_task_failed(&call, "daemon client stopped".into());
                 changed = true;
             }
         }

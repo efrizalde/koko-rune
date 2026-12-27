@@ -537,20 +537,381 @@ pub struct TaskBatchSettle {
 
 impl TaskCall {
     /// v1 problem action phrase for a failed settle
-    /// ("Couldn't …"): store.ts toast actions.
-    const fn action(&self) -> &'static str {
+    /// ("Couldn't …"): store.ts/QuickAdd toast actions;
+    /// create names the title, as v1 `add “{value}”`.
+    fn action(&self) -> String {
         match self {
-            Self::List => "load the tasks",
-            Self::Create { .. } => "add the task",
+            Self::List => "load the tasks".to_owned(),
+            Self::Create { title, .. } => format!("add “{title}”"),
             Self::SetStatus { .. } | Self::SetPriority { .. } | Self::SetBody { .. } => {
-                "save the task"
+                "save the task".to_owned()
             }
-            Self::Delete { .. } => "delete the task",
-            Self::Restore { .. } => "restore the task",
-            Self::Send { .. } => "send the task to an agent",
-            Self::SendBatch { .. } => "send the tasks to an agent",
-            Self::Followup { .. } => "send the follow-up",
+            Self::Delete { .. } => "delete the task".to_owned(),
+            Self::Restore { .. } => "restore the task".to_owned(),
+            Self::Send { .. } => "send the task to an agent".to_owned(),
+            Self::SendBatch { .. } => "send the tasks to an agent".to_owned(),
+            Self::Followup { .. } => "send the follow-up".to_owned(),
         }
+    }
+}
+
+/// The daemon's structured `data.problem` (v1 `Problem`
+/// subset the tasks copy reads). A kind this client does
+/// not know is dropped at parse (v1 `problemOf`), so the
+/// legacy message sorting below words it instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskProblem {
+    pub kind: String,
+    pub subject: Option<String>,
+    pub title: Option<String>,
+    pub hint: Option<String>,
+}
+
+/// One failed tasks call, held whole so `data.problem`
+/// survives to the page (v1 `asError`): the raw message
+/// is detail only and never paints as-is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFailure {
+    pub message: String,
+    /// JSON-RPC error code, when the daemon sent one
+    /// (v1 `kindForCode` legacy sorting).
+    pub code: Option<i64>,
+    /// Boxed: the failure rides `Result` Err arms and
+    /// clippy's large-err ceiling is load-bearing here.
+    pub problem: Option<Box<TaskProblem>>,
+}
+
+impl From<String> for TaskFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            code: None,
+            problem: None,
+        }
+    }
+}
+
+impl From<&str> for TaskFailure {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
+/// v1 `plainSentence`: the text when it already reads as
+/// one plain sentence a person can act on, else `None`
+/// (wire jargon, exit codes and paths stay detail-only).
+fn plain_sentence(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 240 || t.contains('\n') || !t.contains(char::is_whitespace) {
+        return None;
+    }
+    let lower = t.to_lowercase();
+    let jargon = [
+        "rpccallerror",
+        "invalid params",
+        "method not found",
+        "missing scope",
+        "errno",
+        "eperm",
+        "eacces",
+        "enoent",
+        "panicked",
+        "program not found",
+        "exit code",
+        "exit status",
+    ];
+    if lower.starts_with("not found:")
+        || jargon.iter().any(|word| lower.contains(word))
+        || lower.contains("os error ")
+            && lower
+                .split("os error ")
+                .nth(1)
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        || lower.contains("(code ")
+            && lower.split("(code ").nth(1).is_some_and(|rest| {
+                rest.trim_start_matches('-')
+                    .starts_with(|c: char| c.is_ascii_digit())
+            })
+    {
+        return None;
+    }
+    // `^run \S+:` / `^\w*Error:` / dotted wire prefix
+    // (`^[a-z_]+\.[a-z_.]+:`) / a Windows or home path.
+    let first = t.split_whitespace().next().unwrap_or_default();
+    let dotted = first.strip_suffix(':').is_some_and(|head| {
+        head.contains('.')
+            && head
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || matches!(c, '_' | '.'))
+    });
+    if (lower.starts_with("run ")
+        && first == "run"
+        && t.split_whitespace()
+            .nth(1)
+            .is_some_and(|w| w.ends_with(':')))
+        || first.ends_with("Error:")
+        || dotted
+        || t.contains(":\\")
+        || t.contains("\\\\")
+        || [
+            "/Users/",
+            "/home/",
+            "/usr/",
+            "/tmp/",
+            "/var/",
+            "/opt/",
+            "/private/",
+            "/etc/",
+        ]
+        .iter()
+        .any(|path| t.contains(path))
+    {
+        return None;
+    }
+    Some(if t.ends_with(['.', '!', '?']) {
+        t.to_owned()
+    } else {
+        format!("{t}.")
+    })
+}
+
+/// v1 `toolLabel` for a `tool_missing`/`signed_out`
+/// subject (the tools a task send can meet).
+fn tool_label(subject: &str) -> &str {
+    match subject {
+        "gh" => "GitHub CLI",
+        "git" => "Git",
+        "tailscale" => "Tailscale",
+        "node" | "npm" | "npx" => "Node.js",
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        "cursor" | "cursor-agent" => "Cursor",
+        "agy" | "antigravity" => "Antigravity",
+        "acp" => "The ACP agent",
+        "grok" => "Grok Build",
+        "muse" => "Muse Code",
+        "pi" => "Pi",
+        "omp" => "Oh My Pi",
+        other => other,
+    }
+}
+
+impl TaskFailure {
+    /// The problem this failure is: the daemon's own, else
+    /// v1 `legacyProblem` sorting (offline/busy/not-found/
+    /// invalid/method/permission text, then the RPC code).
+    /// This client's synthesized "connection lost …" is
+    /// v1's `ConnectionClosedError` arm: offline.
+    fn sorted(&self) -> TaskProblem {
+        if let Some(problem) = &self.problem {
+            return (**problem).clone();
+        }
+        let text = self.message.trim();
+        let lower = text.to_lowercase();
+        let (kind, subject): (&str, Option<String>) = if lower
+            .starts_with("too many concurrent requests")
+            || lower.starts_with("too many calls in flight")
+        {
+            ("conflict", Some("busy".to_owned()))
+        } else if lower.contains("connection lost")
+            || lower.contains("connection timed out")
+            || lower.contains("connection closed")
+            || lower.contains("connection refused")
+            || lower.contains("network request failed")
+            || lower.contains(" is offline")
+            || lower.contains(" is paused")
+        {
+            // "{machine} is offline/paused" names it (v1).
+            let machine = [" is offline", " is paused"].iter().find_map(|tail| {
+                lower.find(tail).and_then(|at| {
+                    let name = text[..at].trim();
+                    (!name.is_empty() && name.len() <= 64).then(|| name.to_owned())
+                })
+            });
+            ("offline", machine)
+        } else if let Some(rest) = lower.strip_prefix("not found: ") {
+            let subject = rest.split_whitespace().next().unwrap_or_default();
+            (
+                "not_found",
+                (!subject.is_empty()).then(|| subject.to_owned()),
+            )
+        } else if lower.starts_with("invalid params:") {
+            ("invalid_input", None)
+        } else if lower.starts_with("method not found:") {
+            ("update_needed", None)
+        } else if lower.contains("permission denied")
+            || lower.contains("operation not permitted")
+            || lower.contains("access is denied")
+            || lower.contains("eperm")
+            || lower.contains("eacces")
+        {
+            ("permission", None)
+        } else {
+            // v1 `kindForCode`, else internal.
+            let kind = match self.code {
+                Some(-32700 | -32600 | -32602) => "invalid_input",
+                Some(-32601) => "update_needed",
+                Some(-32001 | -32002 | -32015) => "permission",
+                Some(-32003) => "not_found",
+                Some(-32004 | -32012 | -32014) => "conflict",
+                _ => "internal",
+            };
+            (kind, None)
+        };
+        TaskProblem {
+            kind: kind.to_owned(),
+            subject,
+            title: None,
+            hint: None,
+        }
+    }
+
+    /// v1 `describeProblem` headline + body for the kinds
+    /// a tasks call can fail with (local machine only:
+    /// federation/machine naming is owed with it).
+    fn view(&self, action: &str) -> (String, String) {
+        let problem = self.sorted();
+        let plain = plain_sentence(&self.message);
+        let subject = problem.subject.as_deref();
+        let couldnt = format!("Couldn’t {action}");
+        match problem.kind.as_str() {
+            "tool_missing" => match subject {
+                None => (
+                    problem.title.unwrap_or(couldnt),
+                    problem
+                        .hint
+                        .as_deref()
+                        .and_then(plain_sentence)
+                        .or(plain)
+                        .unwrap_or_else(|| {
+                            "A program Koko needs isn't installed on this computer. Install it, then try again.".to_owned()
+                        }),
+                ),
+                Some(tool) => {
+                    let label = tool_label(tool);
+                    let why = match tool {
+                        "gh" => "Koko uses your own GitHub sign-in through the GitHub CLI (gh). Install it once and every project can use it.".to_owned(),
+                        "git" => "Koko uses Git for checkpoints, commits and worktrees.".to_owned(),
+                        "tailscale" => "Koko links your computers through your own Tailscale network.".to_owned(),
+                        "node" => "Install Node.js 20 or newer, then try again.".to_owned(),
+                        _ => format!("{label} isn't installed on this computer, or Koko can't find it."),
+                    };
+                    (format!("Install {label} to {action}"), why)
+                }
+            },
+            "signed_out" => {
+                if subject == Some("gh") {
+                    (
+                        format!("Sign in to GitHub to {action}"),
+                        "The GitHub CLI (gh) is installed but isn’t signed in. Koko uses your own GitHub sign-in through it.".to_owned(),
+                    )
+                } else {
+                    (
+                        subject.map_or_else(
+                            || format!("Sign in to {action}"),
+                            |tool| format!("{} is signed out", tool_label(tool)),
+                        ),
+                        plain.unwrap_or_else(|| "Sign in, then try again.".to_owned()),
+                    )
+                }
+            }
+            "permission" => (
+                format!("Koko isn't allowed to {action}"),
+                plain.unwrap_or_else(|| {
+                    "This computer refused access. Check the permissions, then try again.".to_owned()
+                }),
+            ),
+            "offline" => match subject {
+                Some(machine) => (
+                    format!("{machine} is offline"),
+                    "Koko keeps trying. Make sure that computer is awake and online.".to_owned(),
+                ),
+                None => (
+                    format!("Can't reach Koko to {action}"),
+                    "Check the connection. Koko keeps trying.".to_owned(),
+                ),
+            },
+            "conflict" if subject == Some("busy") => (
+                couldnt,
+                "Koko is busy with other work. Try again in a moment.".to_owned(),
+            ),
+            "conflict" => (
+                couldnt,
+                plain.unwrap_or_else(|| {
+                    "Something changed at the same time. Refresh, then try again.".to_owned()
+                }),
+            ),
+            "invalid_input" => (
+                couldnt,
+                plain.unwrap_or_else(|| {
+                    "Koko didn't accept that. Check what you entered, then try again.".to_owned()
+                }),
+            ),
+            "not_found" => (
+                couldnt,
+                match subject {
+                    Some("terminal") => "This terminal has closed. Open a new one.".to_owned(),
+                    Some("thread") => {
+                        "This thread was deleted or moved. Refresh, then try again.".to_owned()
+                    }
+                    Some("project") => {
+                        "This project was removed or moved. Refresh, then try again.".to_owned()
+                    }
+                    _ => plain.unwrap_or_else(|| {
+                        "It may have been deleted or moved. Refresh, then try again.".to_owned()
+                    }),
+                },
+            ),
+            "update_needed" => (
+                format!("Update Koko to {action}"),
+                plain.unwrap_or_else(|| "This needs a newer Koko on this computer.".to_owned()),
+            ),
+            // internal, and any kind sorted above cannot make.
+            _ => (
+                couldnt,
+                plain.unwrap_or_else(|| {
+                    "Try again. If it keeps happening, copy the details and report them.".to_owned()
+                }),
+            ),
+        }
+    }
+
+    /// v1 `problemSentence`: "{headline}. {body}" for the
+    /// inline problem line, copy-details clause dropped.
+    pub fn sentence(&self, action: &str) -> String {
+        let (title, body) = self.view(action);
+        let body = body
+            .replace(
+                " If it keeps happening, copy the details and report them.",
+                "",
+            )
+            .trim()
+            .to_owned();
+        if body.is_empty() {
+            title
+        } else {
+            format!("{title}. {body}")
+        }
+    }
+
+    /// v1 `loadFailureCopy` description (title is the
+    /// page's fixed "Couldn’t load tasks").
+    pub fn load_desc(&self) -> String {
+        let problem = self.sorted();
+        if problem.kind == "conflict" && problem.subject.as_deref() == Some("busy") {
+            return "Koko was busy with other requests. Try again in a moment.".to_owned();
+        }
+        if problem.kind == "offline" {
+            return format!(
+                "Koko can’t reach {}. Check that it’s on and connected, then try again.",
+                problem.subject.as_deref().unwrap_or("this computer")
+            );
+        }
+        if problem.kind == "internal" {
+            return "Something went wrong. Try again in a moment.".to_owned();
+        }
+        self.view("load tasks").1
     }
 }
 
@@ -1440,7 +1801,7 @@ pub struct Rest {
     /// Last list failure line; with `task_loaded` false the
     /// page is v1's LoadFailure, else a problem line over
     /// the rows that stay painted.
-    pub task_error: Option<String>,
+    pub task_error: Option<TaskFailure>,
     /// Last mutation failure line (v1 toast, inline here:
     /// no toast surface in this app yet).
     pub task_problem: Option<String>,
@@ -3629,25 +3990,25 @@ impl Rest {
     /// keeps prior rows (problem line) or the LoadFailure
     /// state; create keeps the quick-add draft (v1 restores
     /// the title); mutations name the failure inline.
-    pub fn apply_task_failed(&mut self, call: &TaskCall, reason: String) {
+    pub fn apply_task_failed(&mut self, call: &TaskCall, failure: TaskFailure) {
         match call {
             TaskCall::List => {
                 self.load_task_hints_once();
                 self.task_loading = false;
-                self.task_error = Some(reason);
+                self.task_error = Some(failure);
             }
             TaskCall::Create { .. } => {
                 self.task_creating = false;
-                self.task_problem = Some(format!("Couldn’t {}: {reason}", call.action()));
+                self.task_problem = Some(failure.sentence(&call.action()));
             }
             TaskCall::Send { .. } | TaskCall::SendBatch { .. } | TaskCall::Followup { .. } => {
                 // Composer stays open with its draft (v1 send
                 // failure keeps the typed prompt).
                 self.task_run_busy = false;
-                self.task_problem = Some(format!("Couldn’t {}: {reason}", call.action()));
+                self.task_problem = Some(failure.sentence(&call.action()));
             }
             _ => {
-                self.task_problem = Some(format!("Couldn’t {}: {reason}", call.action()));
+                self.task_problem = Some(failure.sentence(&call.action()));
             }
         }
     }
@@ -11892,21 +12253,6 @@ fn task_notice(s: &State, t: Tokens) -> El {
     el().size(0.0, 0.0)
 }
 
-/// v1 `loadFailureCopy` subset: busy vs can't-reach vs
-/// generic. The daemon's structured `data.problem` is not
-/// parsed by this client yet (owed, docs/r5-tasks.md), so
-/// the message text is the only signal.
-fn load_failure_desc(error: &str) -> &'static str {
-    let lower = error.to_lowercase();
-    if lower.contains("busy") {
-        "Koko was busy with other requests. Try again in a moment."
-    } else if lower.contains("connection lost") || lower.contains("unreachable") {
-        "Koko can’t reach this computer. Check that it’s on and connected, then try again."
-    } else {
-        "Something went wrong. Try again in a moment."
-    }
-}
-
 /// Titlebar label for the tasks page (filter name, or
 /// Search while querying).
 pub fn tasks_title(s: &State) -> &str {
@@ -12385,7 +12731,7 @@ fn tasks_content(s: &State, t: Tokens) -> El {
                 .padding(32.0)
                 .child(label("Couldn’t load tasks", 17.0, 500.0, t.text))
                 .child(
-                    label(load_failure_desc(error), 13.0, 400.0, t.dim(0.5))
+                    label(&error.load_desc(), 13.0, 400.0, t.dim(0.5))
                         .w(340.0)
                         .wrap(),
                 )
@@ -15090,10 +15436,13 @@ mod tests {
     fn live_list_failure_and_retry_states() {
         let mut rest = Rest::default();
         assert!(!rest.task_loaded && rest.task_error.is_none(), "loading");
-        rest.apply_task_failed(&TaskCall::List, "busy".to_owned());
+        rest.apply_task_failed(
+            &TaskCall::List,
+            "Too many concurrent requests; retry after pending requests finish".into(),
+        );
         assert!(!rest.task_loaded, "first-load failure, not empty");
         assert_eq!(
-            load_failure_desc(rest.task_error.as_deref().unwrap()),
+            rest.task_error.as_ref().unwrap().load_desc(),
             "Koko was busy with other requests. Try again in a moment."
         );
         // Retry keeps the error (busy button), deduped.
@@ -15106,9 +15455,98 @@ mod tests {
         // Refresh failure keeps rows + problem line state.
         rest.queue_task_list();
         assert!(rest.task_error.is_none(), "loaded retry clears first");
-        rest.apply_task_failed(&TaskCall::List, "boom".to_owned());
+        rest.apply_task_failed(&TaskCall::List, "boom".into());
         assert_eq!(rest.tasks.len(), 1, "rows stay painted");
         assert!(rest.task_loaded && rest.task_error.is_some());
+    }
+
+    #[test]
+    fn task_problem_copy_matches_v1() {
+        // Structured busy (v1 loadFailure.test): plain words,
+        // raw daemon text never paints.
+        let busy = TaskFailure {
+            message: "Too many calls in flight on this connection; try again in a moment"
+                .to_owned(),
+            code: Some(-32014),
+            problem: Some(Box::new(TaskProblem {
+                kind: "conflict".to_owned(),
+                subject: Some("busy".to_owned()),
+                title: None,
+                hint: None,
+            })),
+        };
+        assert_eq!(
+            busy.load_desc(),
+            "Koko was busy with other requests. Try again in a moment."
+        );
+        assert_eq!(
+            busy.sentence("save the task"),
+            "Couldn’t save the task. Koko is busy with other work. Try again in a moment."
+        );
+        // Internal raw text stays detail-only (v1 sqlite case).
+        let locked = TaskFailure {
+            message: "sqlite: database is locked (code 5)".to_owned(),
+            code: Some(-32603),
+            problem: None,
+        };
+        assert_eq!(
+            locked.load_desc(),
+            "Something went wrong. Try again in a moment."
+        );
+        assert_eq!(
+            locked.sentence("delete the task"),
+            "Couldn’t delete the task. Try again."
+        );
+        // Structured kind beats message sorting; a plain
+        // daemon sentence is the body (v1 conflict arm).
+        let stale = TaskFailure {
+            message: "The task changed since you opened it".to_owned(),
+            code: Some(-32004),
+            problem: Some(Box::new(TaskProblem {
+                kind: "conflict".to_owned(),
+                subject: Some("revision".to_owned()),
+                title: None,
+                hint: None,
+            })),
+        };
+        assert_eq!(
+            stale.sentence("save the task"),
+            "Couldn’t save the task. The task changed since you opened it."
+        );
+        // Legacy sorting: offline names the machine, code
+        // sorts when the text says nothing (v1 kindForCode).
+        assert_eq!(
+            TaskFailure::from("SatyaMas is offline. Try again when it reconnects.").load_desc(),
+            "Koko can’t reach SatyaMas. Check that it’s on and connected, then try again."
+        );
+        assert_eq!(
+            TaskFailure::from("connection lost while loading").load_desc(),
+            "Koko can’t reach this computer. Check that it’s on and connected, then try again."
+        );
+        let gone = TaskFailure {
+            message: "gone".to_owned(),
+            code: Some(-32003),
+            problem: None,
+        };
+        assert_eq!(
+            gone.sentence("save the task"),
+            "Couldn’t save the task. It may have been deleted or moved. Refresh, then try again."
+        );
+        // Tool/sign-in subjects name the fix (task send).
+        let missing = TaskFailure {
+            message: "run codex: program not found".to_owned(),
+            code: None,
+            problem: Some(Box::new(TaskProblem {
+                kind: "tool_missing".to_owned(),
+                subject: Some("codex".to_owned()),
+                title: None,
+                hint: None,
+            })),
+        };
+        assert_eq!(
+            missing.sentence("send the task to an agent"),
+            "Install Codex to send the task to an agent. Codex isn't installed on this computer, or Koko can't find it."
+        );
     }
 
     #[test]
@@ -15144,7 +15582,7 @@ mod tests {
                 title: "Loose".to_owned(),
                 project_id: None,
             },
-            "nope".to_owned(),
+            "nope".into(),
         );
         assert!(!rest.task_creating && rest.task_quick_open);
         assert_eq!(rest.task_quick.text, "Loose");
@@ -15152,7 +15590,7 @@ mod tests {
             rest.task_problem
                 .as_deref()
                 .unwrap()
-                .contains("add the task")
+                .contains("add “Loose”")
         );
         // Create settle upserts, clears, closes.
         rest.task_creating = true;
@@ -15257,7 +15695,7 @@ mod tests {
         rest.task_run_open = Some("k1".to_owned());
         rest.task_run_draft = TextEdit::new("retry me");
         rest.task_run_busy = true;
-        rest.apply_task_failed(&followup(None), "boom".to_owned());
+        rest.apply_task_failed(&followup(None), "boom".into());
         assert!(!rest.task_run_busy);
         assert_eq!(rest.task_run_open.as_deref(), Some("k1"));
         assert_eq!(rest.task_run_draft.text, "retry me");
@@ -16282,7 +16720,7 @@ mod tests {
                 prompt: "retry".to_owned(),
                 note_ids: Vec::new(),
             },
-            "No tasks started.".to_owned(),
+            "No tasks started.".into(),
         );
         assert!(!s.rest.task_run_busy);
         assert_eq!(s.rest.task_run_batch, ["k1", "k2"]);
