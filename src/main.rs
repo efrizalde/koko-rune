@@ -1628,7 +1628,7 @@ pub(crate) fn escape_stops_turn(s: &State) -> bool {
 /// flight joins only once the transcript refolds
 /// it (v1 appends pending sends — named delta,
 /// src/recall.rs).
-fn recall_step(s: &mut State, up: bool) -> bool {
+fn recall_step(s: &mut State, dir: recall::Dir) -> bool {
     let thread_id = current_thread_id(s);
     // Nearer arrow claims win (palette/sessions/
     // settings select own ↑/↓ at the root; menus
@@ -1651,7 +1651,7 @@ fn recall_step(s: &mut State, up: bool) -> bool {
         return false;
     }
     let current = s.draft.text.clone();
-    let step = if up {
+    let step = if dir == recall::Dir::Up {
         let transcript = &s.transcript;
         s.recall.up(&thread_id, &current, || {
             recall::history(
@@ -9144,8 +9144,8 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                     return false;
                 }
                 match ev.key {
-                    Key::Up => recall_step(s, true),
-                    Key::Down => recall_step(s, false),
+                    Key::Up => recall_step(s, recall::Dir::Up),
+                    Key::Down => recall_step(s, recall::Dir::Down),
                     _ => false,
                 }
             })
@@ -19925,30 +19925,36 @@ mod tests {
             })
             .collect();
         s.draft = TextEdit::default();
-        assert!(recall_step(&mut s, true));
+        assert!(recall_step(&mut s, recall::Dir::Up));
         assert_eq!(s.draft.text, "second @src/app.ts");
-        assert!(recall_step(&mut s, true));
+        assert!(recall_step(&mut s, recall::Dir::Up));
         assert_eq!(s.draft.text, "first prompt");
-        assert!(recall_step(&mut s, true), "oldest ↑ consumed, caret stays");
+        assert!(
+            recall_step(&mut s, recall::Dir::Up),
+            "oldest ↑ consumed, caret stays"
+        );
         assert_eq!(s.draft.text, "first prompt");
-        assert!(recall_step(&mut s, false));
+        assert!(recall_step(&mut s, recall::Dir::Down));
         assert_eq!(s.draft.text, "second @src/app.ts");
-        assert!(recall_step(&mut s, false));
+        assert!(recall_step(&mut s, recall::Dir::Down));
         assert_eq!(s.draft.text, "", "starting draft restored");
-        assert!(!recall_step(&mut s, false), "not browsing: caret key");
+        assert!(
+            !recall_step(&mut s, recall::Dir::Down),
+            "not browsing: caret key"
+        );
         // Typed draft: ↑ moves the caret, no walk.
         s.draft = TextEdit::new("typing");
-        assert!(!recall_step(&mut s, true));
+        assert!(!recall_step(&mut s, recall::Dir::Up));
         assert_eq!(s.draft.text, "typing");
         // Editing a recalled prompt ends the walk.
         s.draft = TextEdit::default();
-        assert!(recall_step(&mut s, true));
+        assert!(recall_step(&mut s, recall::Dir::Up));
         s.draft = TextEdit::new("second @src/app.ts!");
-        assert!(!recall_step(&mut s, false));
+        assert!(!recall_step(&mut s, recall::Dir::Down));
         // New-chat surface has no history.
         s.new_chat = true;
         s.draft = TextEdit::default();
-        assert!(!recall_step(&mut s, true));
+        assert!(!recall_step(&mut s, recall::Dir::Up));
         s.new_chat = false;
         // A held secret claims the composer keys.
         s.secret_queue.push(HeldSecret {
@@ -19961,7 +19967,7 @@ mod tests {
             },
             naming: false,
         });
-        assert!(!recall_step(&mut s, true));
+        assert!(!recall_step(&mut s, recall::Dir::Up));
     }
 
     #[test]

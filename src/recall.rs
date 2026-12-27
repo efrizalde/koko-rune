@@ -46,6 +46,13 @@ pub fn history(prompts: impl IntoIterator<Item = Entry>) -> Vec<Entry> {
     out
 }
 
+/// Which arrow pressed (v1 `direction`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Up,
+    Down,
+}
+
 /// What one arrow press does (v1 `RecallStep`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
