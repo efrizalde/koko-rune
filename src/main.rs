@@ -6654,14 +6654,13 @@ fn sidebar(s: &State, t: Tokens) -> El {
         .child(icon(&BELL, 15.0).color(t.pack(0x00FA_CE63)));
     if let Some(rank) = top {
         // Ref dot ink x292-297 y61-66: 6px at the
-        // button's top-right (v1 top/right 2), offset
-        // into this header's taller row.
+        // button's top-right (v1 top/right 2).
         bell = bell.child(
             el().key("bell-dot")
                 .size(6.0, 6.0)
                 .radius(3.0)
                 .fill(attention_dot(rank, t))
-                .absolute(16.0, -3.0),
+                .absolute(16.0, 3.0),
         );
     }
     // Audit 2.1 header row: machine filter (flex-grow) + search + bell,
