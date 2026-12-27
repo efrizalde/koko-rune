@@ -534,7 +534,7 @@ impl TurnRecap {
             files_changed: v
                 .get("files_changed")
                 .and_then(Value::as_u64)
-                .map(|n| n.min(u64::from(u32::MAX)) as u32),
+                .map(|n| u32::try_from(n.min(u64::from(u32::MAX))).unwrap_or(u32::MAX)),
             duration_ms: v.get("duration_ms").and_then(Value::as_u64),
             at: s(v, "at"),
         })
