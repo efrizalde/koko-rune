@@ -79,7 +79,23 @@ from CI snaps, not assumed.
 
 ## Measured
 
-CI_PLACEHOLDER
+CI `52028396222` linux green at `36b000f`
+(fmt + clippy `-D warnings` + test + snaps 107;
+windows still in progress at report; first run
+`52027698418` failed clippy on a `usize as f32`
+cast, fixed with a literal). Local ohmyrust
+audit 0 errors / 96 warnings, exactly the
+`09a1116` baseline; local fmt clean, clippy/test
+CI-offloaded (RAM tight). Snaps from that run,
+Δ8 vs `reference-7d6028d`: terminal light 95.48
+(47403 bad px), dark 95.18 (50549 bad px) —
+delta 0.00 on both frames vs the r45 merged
+measure, bad-px counts identical, as predicted
+for a behaviour-only slice (seeded scene has no
+live machines, so no Paste from… row paints).
+No parity gain claimed; the claim is the
+behaviour, with no regression. Surface mean
+stays 95.3300, 4.6700 behind.
 
 ## Left (named, not hidden)
 
