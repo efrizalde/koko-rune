@@ -14392,7 +14392,7 @@ fn autosave_slider_value(ms: u32) -> f32 {
 
 /// v1 EditorSection value label: `2 s`, `0.5 s`, `10 s`.
 fn autosave_delay_label(ms: u32) -> String {
-    if ms % 1000 == 0 {
+    if ms.is_multiple_of(1000) {
         format!("{} s", ms / 1000)
     } else {
         format!("{}.5 s", ms / 1000)
