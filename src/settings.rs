@@ -20994,9 +20994,11 @@ mod tests {
 
     #[test]
     fn storage_media_rewrite_polls_every_4s_while_moving() {
-        let mut st = Settings::default();
-        st.open = true;
-        st.tab = STORAGE_TAB;
+        let mut st = Settings {
+            open: true,
+            tab: STORAGE_TAB,
+            ..Settings::default()
+        };
         st.apply_call(
             &Call::StorageStats,
             Ok(serde_json::json!({
