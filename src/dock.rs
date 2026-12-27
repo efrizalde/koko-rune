@@ -870,6 +870,14 @@ pub struct Dock {
     search: Load<Vec<String>>,
     search_key: Option<String>,
     file_path: String,
+    /// Open file tabs in strip order (v1 `file:` document
+    /// tabs): one chip each, `file_path` is the shown one.
+    /// `Tab::File` in `tabs` marks their strip position.
+    file_tabs: Vec<String>,
+    /// The preview file tab (v1 `DockState.preview`):
+    /// italic label, replaced in place by the next preview
+    /// open while clean; a kept open promotes it.
+    preview_file: Option<String>,
     file: Load<FileData>,
     /// Edit buffer for `file_path` once an editable read
     /// lands (v1 `openBuffer`).
@@ -1064,6 +1072,8 @@ impl Default for Dock {
             search: Load::Idle,
             search_key: None,
             file_path: String::new(),
+            file_tabs: Vec::new(),
+            preview_file: None,
             file: Load::Idle,
             buffer: None,
             stash: HashMap::new(),
@@ -1438,42 +1448,105 @@ impl Dock {
         }
     }
 
-    /// Any unsaved editor edits (open or stashed): the file
-    /// tab's dirty dot.
+    /// Any unsaved editor edits (open or stashed).
+    #[cfg(test)]
     fn file_dirty(&self) -> bool {
         self.buffer.as_ref().is_some_and(FileBuffer::dirty)
             || self.stash.values().any(FileBuffer::dirty)
     }
 
+    /// Unsaved edits in one file tab (v1 `dirtyDockBuffer`):
+    /// its chip's dirty dot and preview-replacement guard.
+    fn file_dirty_path(&self, path: &str) -> bool {
+        if path == self.file_path && self.buffer.as_ref().is_some_and(FileBuffer::dirty) {
+            return true;
+        }
+        self.stash.get(path).is_some_and(FileBuffer::dirty)
+    }
+
+    /// A save in flight for one file tab (v1 tab activity
+    /// `saving`): its close waits for the settle.
+    fn file_saving_path(&self, path: &str) -> bool {
+        if path == self.file_path && self.buffer.as_ref().is_some_and(|buffer| buffer.saving) {
+            return true;
+        }
+        self.stash.get(path).is_some_and(|buffer| buffer.saving)
+    }
+
     fn close(&mut self, tab: Tab) {
-        // Closing a dirty editor asks first (v1 close-dirty
-        // dialog, painted as a bar here): edits are never
-        // silently stashed away by the tab's x. A save in
-        // flight closes as before; its settle finds the
-        // stash. Switching files still stashes silently
-        // (multi-buffer draft, v1).
-        if tab == Tab::File
-            && self
-                .buffer
-                .as_ref()
-                .is_some_and(|buffer| buffer.dirty() && !buffer.saving)
-        {
-            self.confirm_close = true;
-            self.active = Some(Tab::File);
-            self.open = true;
+        if tab == Tab::File {
+            // The File strip slot closes the shown file;
+            // sibling file tabs stay (v1 closeTab per
+            // document tab).
+            let path = self.file_path.clone();
+            self.close_file(&path);
             return;
         }
         self.close_tab(tab);
     }
 
+    /// Close one file tab (v1 `closeTab` on a `file:` tab):
+    /// a save in flight keeps the tab, a dirty buffer asks
+    /// first (close-dirty bar over that file), otherwise
+    /// the chip goes and the neighbour at its index shows.
+    fn close_file(&mut self, path: &str) {
+        let Some(index) = self.file_tabs.iter().position(|tab| tab == path) else {
+            // No file tabs left (context switch): drop the
+            // strip slot itself.
+            self.close_tab(Tab::File);
+            return;
+        };
+        if self.file_saving_path(path) {
+            return;
+        }
+        if self.file_dirty_path(path) {
+            if path != self.file_path {
+                self.switch_file(path.to_owned());
+            }
+            self.confirm_close = true;
+            self.active = Some(Tab::File);
+            self.open = true;
+            return;
+        }
+        self.remove_file_tab(index);
+    }
+
+    /// Remove the file tab at `index` for real: preview
+    /// mark and stash go with it; showing it switches to
+    /// the neighbour, or drops the File slot when last.
+    fn remove_file_tab(&mut self, index: usize) {
+        let path = self.file_tabs.remove(index);
+        if self.preview_file.as_deref() == Some(path.as_str()) {
+            self.preview_file = None;
+        }
+        self.stash.remove(&path);
+        self.confirm_close = false;
+        self.close_after_save = false;
+        if path != self.file_path {
+            return;
+        }
+        self.buffer = None;
+        match self
+            .file_tabs
+            .get(index.min(self.file_tabs.len().saturating_sub(1)))
+            .cloned()
+        {
+            Some(next) => self.switch_file(next),
+            None => self.close_tab(Tab::File),
+        }
+    }
+
     /// Close-dirty bar, Discard: drop the edits (open and
-    /// stashed) and close the tab for real.
+    /// stashed) and close that file tab for real.
     fn discard_and_close(&mut self) {
         self.buffer = None;
         self.stash.remove(&self.file_path);
         self.confirm_close = false;
         self.close_after_save = false;
-        self.close_tab(Tab::File);
+        match self.file_tabs.iter().position(|tab| *tab == self.file_path) {
+            Some(index) => self.remove_file_tab(index),
+            None => self.close_tab(Tab::File),
+        }
     }
 
     /// Open the find bar (v1 FileEditor `find`): a short
@@ -1739,6 +1812,11 @@ impl Dock {
     /// Reopen-tab shortcut: restore a closed dock
     /// tab as the active pane.
     pub fn reopen_tab(&mut self, tab: Tab) {
+        if tab == Tab::File && self.file_tabs.is_empty() && !self.file_path.is_empty() {
+            // The closed file tab returns as a kept tab
+            // (its preview mark was not stored).
+            self.file_tabs.push(self.file_path.clone());
+        }
         self.choose(tab);
     }
 
@@ -1768,6 +1846,8 @@ impl Dock {
             seeded: true,
             project_name: "Alpha Service".into(),
             file_path: "src/payments/webhook.rs".into(),
+            file_tabs: vec!["src/payments/webhook.rs".into()],
+            preview_file: Some("src/payments/webhook.rs".into()),
             ..Self::default()
         };
         match scene {
@@ -1881,6 +1961,8 @@ impl Dock {
         self.search = Load::Idle;
         self.search_key = None;
         self.file_path.clear();
+        self.file_tabs.clear();
+        self.preview_file = None;
         self.file_menu = false;
         self.file = Load::Idle;
         self.buffer = None;
@@ -2961,7 +3043,8 @@ impl Dock {
                     if self.close_after_save {
                         self.close_after_save = false;
                         if self.buffer.as_ref().is_some_and(|buffer| !buffer.dirty()) {
-                            self.close_tab(Tab::File);
+                            let path = self.file_path.clone();
+                            self.close_file(&path);
                         }
                     }
                 }
@@ -4081,7 +4164,11 @@ impl Dock {
         });
     }
 
-    fn open_file(&mut self, path: String) {
+    /// Show `path` in the editor, stashing the outgoing
+    /// dirty buffer and restoring this file's draft (v1
+    /// buffer keyed by file). Tab membership is the
+    /// caller's: `open_file_mode` / `remove_file_tab`.
+    fn switch_file(&mut self, path: String) {
         if path != self.file_path {
             self.stash_buffer();
             self.file_preview = preview_kind(&path).is_some();
@@ -4097,8 +4184,50 @@ impl Dock {
             self.file_gone = false;
             self.confirm_close = false;
             self.close_after_save = false;
+            // A stashed draft shows at once; the re-read
+            // adopt_read reconciles it with disk.
+            self.buffer = self.stash.remove(&self.file_path);
         }
         self.choose(Tab::File);
+    }
+
+    /// Kept open (v1 `openDockFile` without preview):
+    /// its own tab beside any preview; reopening the
+    /// preview file promotes it out of preview.
+    fn open_file(&mut self, path: String) {
+        self.open_file_mode(path, On::No);
+    }
+
+    /// Preview open (Explorer single click): replaces the
+    /// clean preview tab in place, else takes a new tab
+    /// as the preview (v1 `openDockFile` preview leg; a
+    /// dirty preview is never replaced).
+    fn open_file_preview(&mut self, path: String) {
+        self.open_file_mode(path, On::Yes);
+    }
+
+    fn open_file_mode(&mut self, path: String, preview: On) {
+        let preview = preview == On::Yes;
+        if self.file_tabs.contains(&path) {
+            if !preview && self.preview_file.as_deref() == Some(path.as_str()) {
+                self.preview_file = None;
+            }
+        } else if preview
+            && let Some(slot) = self
+                .preview_file
+                .clone()
+                .filter(|old| !self.file_dirty_path(old))
+                .and_then(|old| self.file_tabs.iter().position(|tab| *tab == old))
+        {
+            self.file_tabs[slot].clone_from(&path);
+            self.preview_file = Some(path.clone());
+        } else {
+            self.file_tabs.push(path.clone());
+            if preview {
+                self.preview_file = Some(path.clone());
+            }
+        }
+        self.switch_file(path);
     }
 
     /// Folds a fresh `files.read` into the buffer (v1
@@ -4239,7 +4368,11 @@ impl Dock {
                 self.choose(Tab::File);
             }
         } else {
-            self.open_file(path);
+            // Explorer single click is a preview open
+            // (v1 activate, keep=false); double-click pin
+            // and Open in new tab need click-count / row
+            // menu substrate, owed.
+            self.open_file_preview(path);
         }
     }
 
@@ -4842,12 +4975,26 @@ fn dock_empty(key: &str, glyph: &'static Icon, title: &str, body: &str, t: Token
 
 // --- tab strip -------------------------------------------------
 
-fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
-    let active = dock.active == Some(tab);
+/// One strip chip: a panel tab, or one file tab when
+/// `file` names its path (v1 document tabs).
+fn tab_el(tab: Tab, file: Option<&str>, dock: &Dock, t: Tokens) -> El {
+    let active = dock.active == Some(tab) && file.is_none_or(|path| path == dock.file_path);
+    let chip_key = file.map_or_else(|| tab.key().to_owned(), |path| format!("file-{path}"));
+    let name = file.map_or_else(
+        || tab.label(dock),
+        |path| {
+            path.rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("File")
+                .to_owned()
+        },
+    );
+    let press_file = file.map(str::to_owned);
     let mut content = row()
-        .key(format!("dock-tab-{}", tab.key()))
+        .key(format!("dock-tab-{chip_key}"))
         .role("button")
-        .label(tab.label(dock))
+        .label(name.clone())
         .a11y_selected(active)
         .h(28.0)
         .items_center()
@@ -4856,7 +5003,10 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
         .pr(4.0)
         .radius(8.0)
         .hover(t.wash(0.05))
-        .on_press(move |s: &mut State| s.dock.choose(tab))
+        .on_press(move |s: &mut State| match &press_file {
+            Some(path) => s.dock.switch_file(path.clone()),
+            None => s.dock.choose(tab),
+        })
         .child(el().size(14.0, 14.0).center().child(
             // Kit Tabs icon ink: active text, else
             // textSecondary (v1 kit/Tabs.tsx). Inactive
@@ -4875,8 +5025,9 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             // v1 preview file tab label is italic until the
             // buffer is dirty (49fe014 editor ref tab ink
             // slants; Explorer/Changes stay upright).
-            let name = tab.label(dock);
-            let preview = tab == Tab::File && !dock.file_dirty();
+            let preview = file.is_some_and(|path| {
+                dock.preview_file.as_deref() == Some(path) && !dock.file_dirty_path(path)
+            });
             let spans = if preview {
                 vec![Span::new(0, name.len()).italic()]
             } else {
@@ -4891,11 +5042,13 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
             // +19/+16 label-box fails and shifted the
             // close x left; the italic 500 label's extra
             // ink vs the ref is LCD fringe, not weight).
-            rich(name, spans).font(font(size, 500.0)).color(if active {
-                t.text.alpha(if t.dark { 1.0 } else { 0.985 })
-            } else {
-                t.dim(0.58)
-            })
+            rich(name.clone(), spans)
+                .font(font(size, 500.0))
+                .color(if active {
+                    t.text.alpha(if t.dark { 1.0 } else { 0.985 })
+                } else {
+                    t.dim(0.58)
+                })
         });
     if tab == Tab::Changes {
         // Tab stats paint once a diff answered (v1 onStats);
@@ -4923,16 +5076,20 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
                 .child(label(&format!("\u{2212}{dels}"), 10.0, 400.0, dels_ink));
         }
     }
+    let close_file = file.map(str::to_owned);
     content = content.child(
-        el().key(format!("dock-tab-close-{}", tab.key()))
+        el().key(format!("dock-tab-close-{chip_key}"))
             .role("button")
-            .label(format!("Close {}", tab.label(dock)))
+            .label(format!("Close {name}"))
             .size(16.0, 16.0)
             .radius(5.0)
             .center()
             .hover(t.wash(0.10))
-            .on_press(move |s: &mut State| s.dock.close(tab))
-            .child(if tab == Tab::File && dock.file_dirty() {
+            .on_press(move |s: &mut State| match &close_file {
+                Some(path) => s.dock.close_file(path),
+                None => s.dock.close(tab),
+            })
+            .child(if file.is_some_and(|path| dock.file_dirty_path(path)) {
                 // Kit Tabs: dirty dot 6px textSecondary
                 // until hover swaps in the close x.
                 el().size(6.0, 6.0).radius(3.0).fill(t.dim(0.62))
@@ -4960,15 +5117,16 @@ fn tab_el(tab: Tab, dock: &Dock, t: Tokens) -> El {
     // is 47 tall, content 28 at pt 10, line at 43..45
     // via gap 5 (pt9.5 and pt9/gap6 both measured
     // worse dock-wide, r11b/r12).
-    let lined = active && dock.tabs.len() > 1;
+    let chips = dock.tabs.len() + dock.file_tabs.len().saturating_sub(1);
+    let lined = active && chips > 1;
     col()
-        .key(format!("dock-tab-wrap-{}", tab.key()))
+        .key(format!("dock-tab-wrap-{chip_key}"))
         .h(47.0)
         .pt(10.0)
         .gap(5.0)
         .child(content)
         .child(
-            el().key(format!("dock-tab-line-{}", tab.key()))
+            el().key(format!("dock-tab-line-{chip_key}"))
                 .h(2.0)
                 // ml9/mr6: ref line x858-963, ml10/mr7
                 // painted x859-962 (04b022b editor).
@@ -5002,7 +5160,13 @@ fn tab_strip(dock: &Dock, t: Tokens) -> El {
         .corners([0.0, 12.0, 0.0, 0.0])
         .border_sides([0.0, 0.0, 1.0, 0.0], t.dim(0.035));
     for tab in &dock.tabs {
-        strip = strip.child(tab_el(*tab, dock, t));
+        if *tab == Tab::File && !dock.file_tabs.is_empty() {
+            for path in &dock.file_tabs {
+                strip = strip.child(tab_el(*tab, Some(path), dock, t));
+            }
+        } else {
+            strip = strip.child(tab_el(*tab, None, dock, t));
+        }
     }
     // v1 strip: tabs left, add + collapse at the right
     // edge (ink x1214-1257, y62-75 in the refs; core
@@ -9910,7 +10074,10 @@ fn editor_pane(dock: &Dock, t: Tokens) -> El {
                     "Close",
                     t,
                     ButtonKind::Primary,
-                    |s: &mut State| s.dock.close_tab(Tab::File),
+                    |s: &mut State| {
+                        let path = s.dock.file_path.clone();
+                        s.dock.close_file(&path);
+                    },
                 )]
             },
         ));
@@ -14600,10 +14767,10 @@ mod tests {
         dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine\n");
         dock.save_file(On::No);
         let pending = dock.take_pending();
-        // Closing the tab mid-save stashes the buffer under
-        // the still-current path; the settle must find it
-        // there, not strand it in Saving.
+        // Closing mid-save waits for the settle (v1 tab
+        // activity `saving` keeps its tab).
         dock.close(Tab::File);
+        assert!(dock.tabs.contains(&Tab::File), "saving tab stays");
         dock.apply(
             &pending[0],
             Ok(DockData::FileSaved {
@@ -14611,22 +14778,19 @@ mod tests {
                 size: 5,
             }),
         );
-        dock.open_file("src/lib.rs".into());
-        dock.take_pending();
         let buffer = dock.buffer.as_ref().unwrap();
         assert!(!buffer.saving);
         assert_eq!(buffer.version.as_deref(), Some("v2"));
         assert!(!buffer.dirty(), "saved text is the new base");
         assert!(!dock.file_dirty(), "no stranded stash entry");
-        // A failed save after close likewise lands on the
-        // stash: reopening shows the error, edits kept.
+        // A failed save likewise keeps the tab and lands
+        // the error on the buffer, edits kept.
         dock.buffer.as_mut().unwrap().edit = TextEdit::new("mine2\n");
         dock.save_file(On::No);
         let pending = dock.take_pending();
         dock.close(Tab::File);
+        assert!(dock.tabs.contains(&Tab::File), "saving tab stays");
         dock.apply(&pending[0], Err("permission denied".into()));
-        dock.open_file("src/lib.rs".into());
-        dock.take_pending();
         let buffer = dock.buffer.as_ref().unwrap();
         assert!(!buffer.saving);
         assert_eq!(buffer.error.as_deref(), Some("permission denied"));
@@ -14863,6 +15027,54 @@ mod tests {
         assert!(dock.tabs.contains(&Tab::File), "failure stays open");
         assert!(!dock.close_after_save);
         assert!(dock.file_dirty(), "edits kept");
+    }
+
+    #[test]
+    fn editor_file_tabs_preview_and_kept_follow_v1() {
+        // v1 dock/store.test.ts preview cases: a preview
+        // open replaces the clean preview in place, a kept
+        // open adds beside it, reopening focuses instead
+        // of duplicating, and a kept reopen promotes.
+        let mut dock = live_dock();
+        dock.choose(Tab::Explorer);
+        dock.open_file_preview("first.ts".into());
+        dock.open_file_preview("next.ts".into());
+        assert_eq!(dock.file_tabs, ["next.ts"]);
+        assert_eq!(dock.preview_file.as_deref(), Some("next.ts"));
+        // Dirty preview is never replaced.
+        open_live_file(&mut dock, "next.ts", "saved\n", "v1");
+        dock.buffer.as_mut().unwrap().edit = TextEdit::new("unsaved\n");
+        dock.open_file_preview("third.ts".into());
+        assert_eq!(dock.file_tabs, ["next.ts", "third.ts"]);
+        assert_eq!(dock.preview_file.as_deref(), Some("third.ts"));
+        assert!(dock.file_dirty_path("next.ts"), "draft kept in its tab");
+        // Kept open beside the preview; reopening it
+        // focuses, reopening the preview promotes it.
+        dock.open_file("fourth.ts".into());
+        assert_eq!(dock.file_tabs, ["next.ts", "third.ts", "fourth.ts"]);
+        assert_eq!(dock.preview_file.as_deref(), Some("third.ts"));
+        dock.open_file("fourth.ts".into());
+        assert_eq!(dock.file_tabs.len(), 3, "no duplicate tab");
+        dock.open_file("third.ts".into());
+        assert_eq!(dock.file_path, "third.ts");
+        assert_eq!(dock.preview_file, None, "kept reopen promotes");
+        // Closing the shown clean file shows its neighbour;
+        // closing a dirty inactive file asks over it.
+        dock.close_file("third.ts");
+        assert_eq!(dock.file_tabs, ["next.ts", "fourth.ts"]);
+        assert_eq!(dock.file_path, "fourth.ts");
+        dock.close_file("next.ts");
+        assert_eq!(dock.file_path, "next.ts", "dirty close switches to it");
+        assert!(dock.confirm_close);
+        assert_eq!(dock.file_tabs, ["next.ts", "fourth.ts"], "tab stays");
+        dock.discard_and_close();
+        assert_eq!(dock.file_tabs, ["fourth.ts"]);
+        assert_eq!(dock.file_path, "fourth.ts");
+        assert!(!dock.file_dirty(), "discarded, not stashed");
+        // Last file tab closing drops the File slot.
+        dock.close_file("fourth.ts");
+        assert!(dock.file_tabs.is_empty());
+        assert!(!dock.tabs.contains(&Tab::File));
     }
 
     #[test]
