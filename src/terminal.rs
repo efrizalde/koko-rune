@@ -6450,7 +6450,7 @@ mod tests {
     }
 
     #[test]
-    fn relist_preserves_buffers_and_resubscribes() {
+    fn relist_resets_for_replay_and_resubscribes() {
         let mut term = Terminals::default();
         term.open(Some("t1".into()));
         term.outbox.clear();
@@ -6474,20 +6474,23 @@ mod tests {
         resized.rows = 32;
         term.apply(In::Listed(Ok(vec![resized])));
         let session = term.active_session().unwrap();
-        assert_eq!(session.lines, ["hello"], "buffer survives re-list");
+        assert!(
+            session.lines.is_empty(),
+            "screen resets so the replay never doubles it (v1 attach)"
+        );
         assert_eq!(
             term.outbox,
             [
-                Out::Subscribe {
-                    terminal_id: "term-1".into()
-                },
                 Out::Resize {
                     terminal_id: "term-1".into(),
                     cols: COLS,
                     rows: ROWS,
                 },
+                Out::Subscribe {
+                    terminal_id: "term-1".into()
+                },
             ],
-            "resubscribe + pane size wins"
+            "pane size fits before the replay subscribe (v1 attach)"
         );
     }
 
