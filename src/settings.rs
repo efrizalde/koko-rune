@@ -2816,6 +2816,23 @@ pub struct Settings {
     /// Muse Code API-key draft (v1 ApiKeyRow local state;
     /// cleared on save, never painted unmasked).
     pub muse_key: TextEdit,
+    /// OMP profile fields (v1 `ProfileField` local state,
+    /// primary.tsx): `naming` shows the name field before
+    /// a name is saved; the draft seeds from the stored
+    /// value (`*_for` is the value it seeded from, v1's
+    /// remount key). Default-profile and project-override
+    /// fields keep separate state.
+    pub omp_naming: bool,
+    pub omp_name: TextEdit,
+    pub omp_name_for: String,
+    pub omp_project_naming: bool,
+    pub omp_project_name: TextEdit,
+    pub omp_project_name_for: String,
+    /// Project-overrides disclosure + chosen project path
+    /// (v1 `OmpProfiles` expanded/project; empty path =
+    /// first project, v1's initial state).
+    pub omp_overrides_open: bool,
+    pub omp_project: String,
     /// Registry id awaiting install confirmation / in flight.
     pub install_confirm: Option<String>,
     pub installing: Option<String>,
@@ -3054,6 +3071,14 @@ impl Default for Settings {
             registry_query: TextEdit::default(),
             registry_all: false,
             muse_key: TextEdit::default(),
+            omp_naming: false,
+            omp_name: TextEdit::default(),
+            omp_name_for: String::new(),
+            omp_project_naming: false,
+            omp_project_name: TextEdit::default(),
+            omp_project_name_for: String::new(),
+            omp_overrides_open: false,
+            omp_project: String::new(),
             install_confirm: None,
             installing: None,
             added_agents: Vec::new(),
@@ -3307,6 +3332,113 @@ impl Settings {
                 }
             },
         );
+    }
+
+    /// Save one OMP profile choice (v1 `OmpProfiles.save`,
+    /// primary.tsx): the default profile is
+    /// `providers.omp.env.OMP_PROFILE`, a project override
+    /// is `providers.omp.project_profiles[path]`; an empty
+    /// value deletes the key (inherit), never stores "".
+    /// Siblings survive; v1's spread also materializes
+    /// `project_profiles` on every save, mirrored here.
+    /// The whole document queues as `settings.update`.
+    pub(crate) fn save_omp_profile(&mut self, project: Option<&str>, value: &str) {
+        let value = value.trim().to_owned();
+        let project = project.map(str::to_owned);
+        let patch = match &project {
+            Some(path) => format!("omp_project_profile:{path}={value}"),
+            None => format!("omp_profile={value}"),
+        };
+        self.edit_provider("omp", &patch, move |provider| {
+            let profiles = provider
+                .entry("project_profiles".to_owned())
+                .or_insert_with(|| serde_json::json!({}));
+            match &project {
+                Some(path) => {
+                    if let Some(profiles) = profiles.as_object_mut() {
+                        if value.is_empty() {
+                            profiles.remove(path);
+                        } else {
+                            profiles.insert(path.clone(), serde_json::Value::String(value.clone()));
+                        }
+                    }
+                }
+                None => {
+                    let env = provider
+                        .entry("env".to_owned())
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(env) = env.as_object_mut() {
+                        if value.is_empty() {
+                            env.remove("OMP_PROFILE");
+                        } else {
+                            env.insert(
+                                "OMP_PROFILE".to_owned(),
+                                serde_json::Value::String(value.clone()),
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Cycle one OMP profile source (v1 `ProfileField`
+    /// select, house cycle): inherit -> OMP default ->
+    /// named -> inherit. Picking named only opens the
+    /// name field (v1 `setNaming`, no save); the other
+    /// two save at once ("" / "default").
+    pub(crate) fn cycle_omp_profile(&mut self, project: Option<&str>) {
+        let value = omp_profile(self.doc.as_ref(), project);
+        let naming = if project.is_some() {
+            self.omp_project_naming
+        } else {
+            self.omp_naming
+        };
+        match omp_mode(value.as_deref(), naming.into()) {
+            // inherit -> default: save "default".
+            0 => self.save_omp_profile(project, "default"),
+            // default -> named: open the field, seeded
+            // from the stored value like v1's draft.
+            1 => {
+                let seed = value.unwrap_or_default();
+                if project.is_some() {
+                    self.omp_project_naming = true;
+                    self.omp_project_name = TextEdit::new(&seed);
+                    self.omp_project_name_for = seed;
+                } else {
+                    self.omp_naming = true;
+                    self.omp_name = TextEdit::new(&seed);
+                    self.omp_name_for = seed;
+                }
+            }
+            // named -> inherit: save "", field closes.
+            _ => {
+                if project.is_some() {
+                    self.omp_project_naming = false;
+                } else {
+                    self.omp_naming = false;
+                }
+                self.save_omp_profile(project, "");
+            }
+        }
+    }
+
+    /// Save the typed OMP profile name (v1 `ProfileField`
+    /// onSubmit/onBlur): blank never saves; blur also
+    /// skips an unchanged name, submit saves regardless.
+    pub(crate) fn save_omp_name(&mut self, project: Option<&str>, blur: On) {
+        let draft = if project.is_some() {
+            self.omp_project_name.text.trim().to_owned()
+        } else {
+            self.omp_name.text.trim().to_owned()
+        };
+        if draft.is_empty() {
+            return;
+        }
+        if blur == On::Yes && omp_profile(self.doc.as_ref(), project).as_deref() == Some(&draft) {
+            return;
+        }
+        self.save_omp_profile(project, &draft);
     }
 
     /// Open the Projects checklist seeded from the stored
@@ -10311,27 +10443,185 @@ fn muse_section(s: &State, t: Tokens) -> Option<El> {
     ))
 }
 
+/// One OMP profile field (v1 `ProfileField`): source
+/// select (inherit / OMP default / Named profile, house
+/// cycle) over a name field shown while naming or while
+/// a name is stored. Enter saves, blur saves a changed
+/// name; blank never saves. `project` is the override
+/// path, `None` the default profile.
+fn omp_profile_field(s: &State, project: Option<&str>, inherit: &str, t: Tokens) -> El {
+    let st = &s.settings;
+    let value = omp_profile(st.doc.as_ref(), project);
+    let naming = if project.is_some() {
+        st.omp_project_naming
+    } else {
+        st.omp_naming
+    };
+    let mode = omp_mode(value.as_deref(), naming.into());
+    let label_text = [inherit, "OMP default", "Named profile"][mode];
+    let key = if project.is_some() {
+        "settings-omp-project-profile"
+    } else {
+        "settings-omp-profile"
+    };
+    let cycle_project = project.map(str::to_owned);
+    let mut field = col().gap(6.0).child(
+        select(key, label_text, t, move |s: &mut State| {
+            s.settings.cycle_omp_profile(cycle_project.as_deref());
+        })
+        .w(190.0),
+    );
+    if mode == 2 {
+        let stored = value.unwrap_or_default();
+        let edit_project = project.map(str::to_owned);
+        let submit_project = project.map(str::to_owned);
+        let blur_project = project.map(str::to_owned);
+        let draft = if project.is_some() {
+            &st.omp_project_name
+        } else {
+            &st.omp_name
+        };
+        // Paint the stored name until the draft seeds
+        // from it (first edit), like v1's remount key.
+        let seeded = if project.is_some() {
+            st.omp_project_name_for == stored
+        } else {
+            st.omp_name_for == stored
+        };
+        let shown = if seeded {
+            draft.clone()
+        } else {
+            TextEdit::new(&stored)
+        };
+        field = field.child(
+            row()
+                .w(190.0)
+                .h(32.0)
+                .items_center()
+                .px(10.0)
+                .radius(8.0)
+                .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+                .border(1.0, t.wash(0.09))
+                .child(
+                    text_input(&shown, font(13.0, 400.0))
+                        .single_line()
+                        .key(if project.is_some() {
+                            "omp-project-profile-name"
+                        } else {
+                            "omp-profile-name"
+                        })
+                        .label("Profile name")
+                        .placeholder("Profile name".to_owned(), t.dim(0.5))
+                        .color(t.text)
+                        .on_edit(move |s: &mut State| {
+                            // Seed from the stored value on
+                            // first edit (v1 remount key).
+                            let stored =
+                                omp_profile(s.settings.doc.as_ref(), edit_project.as_deref())
+                                    .unwrap_or_default();
+                            if edit_project.is_some() {
+                                if s.settings.omp_project_name_for != stored {
+                                    s.settings.omp_project_name = TextEdit::new(&stored);
+                                    s.settings.omp_project_name_for = stored;
+                                }
+                                &mut s.settings.omp_project_name
+                            } else {
+                                if s.settings.omp_name_for != stored {
+                                    s.settings.omp_name = TextEdit::new(&stored);
+                                    s.settings.omp_name_for = stored;
+                                }
+                                &mut s.settings.omp_name
+                            }
+                        })
+                        .on_submit(move |s: &mut State, _: &mut rune::Tx| {
+                            s.settings.save_omp_name(submit_project.as_deref(), On::No);
+                        })
+                        .on_focus_change(move |s: &mut State, focused, _: &mut rune::Tx| {
+                            if !focused {
+                                s.settings.save_omp_name(blur_project.as_deref(), On::Yes);
+                            }
+                        })
+                        .grow(1.0)
+                        .shrink(),
+                ),
+        );
+    }
+    field
+}
+
+/// Models page OMP section (v1 `OmpProfiles`,
+/// primary.tsx): default profile row, plus the
+/// Project overrides disclosure when projects exist.
+/// Overrides key by project path, so pathless seed rows
+/// offer none. Copy verbatim.
+fn omp_pane(s: &State, t: Tokens) -> Vec<El> {
+    let st = &s.settings;
+    let mut rows = vec![setting_row(
+        "Default profile",
+        "New chats use this profile. Existing chats keep theirs.",
+        omp_profile_field(s, None, "Use environment", t),
+        t,
+    )];
+    let projects: Vec<(String, String)> = s
+        .projects
+        .iter()
+        .filter(|p| !p.path.is_empty())
+        .map(|p| (p.path.clone(), p.name.clone()))
+        .collect();
+    if !projects.is_empty() {
+        let open = st.omp_overrides_open;
+        rows.push(
+            row()
+                .key("omp-project-overrides")
+                .role("button")
+                .label("Project overrides")
+                .a11y_selected(open)
+                .items_center()
+                .padding(18.0)
+                .hover(t.wash(0.04))
+                .on_press(|s: &mut State| {
+                    s.settings.omp_overrides_open = !s.settings.omp_overrides_open;
+                })
+                .child(label("Project overrides", 14.0, 400.0, t.text).grow(1.0))
+                .child(icon(if open { &CHEV_D } else { &CHEV_R }, 14.0).color(t.dim(0.62))),
+        );
+        if open {
+            let at = projects
+                .iter()
+                .position(|(path, _)| *path == st.omp_project)
+                .unwrap_or(0);
+            let (path, name) = projects[at].clone();
+            let paths: Vec<String> = projects.iter().map(|(p, _)| p.clone()).collect();
+            let control = col()
+                .gap(8.0)
+                .child(
+                    select("settings-omp-project", &name, t, move |s: &mut State| {
+                        s.settings.omp_project = paths[(at + 1) % paths.len()].clone();
+                        // v1 ProfileField remounts per
+                        // project: naming/draft reset.
+                        s.settings.omp_project_naming = false;
+                        s.settings.omp_project_name = TextEdit::default();
+                        s.settings.omp_project_name_for = String::new();
+                    })
+                    .w(190.0),
+                )
+                .child(omp_profile_field(s, Some(&path), "Use default above", t));
+            rows.push(setting_row(
+                "Project",
+                "Also applies to this project\u{2019}s worktrees.",
+                control,
+                t,
+            ));
+        }
+    }
+    vec![section("OMP profiles", rows, t)]
+}
+
 fn agents_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     match st.agent_page {
         // Models: OMP profiles (image/audio support owed).
-        1 => vec![section(
-            "OMP profiles",
-            vec![setting_row(
-                "Default profile",
-                "For new chats.",
-                select(
-                    "settings-omp-profile",
-                    "Use environment",
-                    t,
-                    |s: &mut State| {
-                        s.settings.patch("omp_profile", "default");
-                    },
-                ),
-                t,
-            )],
-            t,
-        )],
+        1 => omp_pane(s, t),
         // Behavior: delegation + compaction + questions.
         2 => vec![
             section(
@@ -10740,6 +11030,37 @@ fn provider_doc<'a>(
     kind: &str,
 ) -> Option<&'a serde_json::Value> {
     doc.and_then(|doc| doc.pointer(&format!("/providers/{kind}")))
+}
+
+/// One stored OMP profile (v1 `OmpProfiles` reads):
+/// `providers.omp.env.OMP_PROFILE` for the default,
+/// `providers.omp.project_profiles[path]` for a project
+/// override. Absent/blank reads as inherit (`None`).
+fn omp_profile(doc: Option<&serde_json::Value>, project: Option<&str>) -> Option<String> {
+    let omp = provider_doc(doc, "omp")?;
+    let value = match project {
+        Some(path) => omp.get("project_profiles")?.get(path)?,
+        None => omp.get("env")?.get("OMP_PROFILE")?,
+    };
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+/// OMP profile source mode (v1 `ProfileField` select
+/// value): 0 inherit, 1 OMP default, 2 named. Naming
+/// (field opened, nothing saved yet) or a stored name
+/// other than "default" reads named.
+fn omp_mode(value: Option<&str>, naming: On) -> usize {
+    if naming == On::Yes || value.is_some_and(|v| v != "default") {
+        2
+    } else if value == Some("default") {
+        1
+    } else {
+        0
+    }
 }
 
 /// Whether a provider API key is saved (v1 ApiKeyRow
@@ -19351,6 +19672,95 @@ mod tests {
             st.doc.as_ref().unwrap()["providers"]["codex"]["project_accounts"],
             serde_json::json!({"/a": "default", "/b": "work", "/d": "default"})
         );
+    }
+
+    #[test]
+    fn omp_profiles_save_default_and_project_like_v1() {
+        let mut st = Settings::default();
+        st.apply_doc(serde_json::json!({
+            "providers": {"omp": {"env": {"OTHER": "1"}, "binary": "/bin/omp"}},
+            "unknown_future_key": {"keep": true},
+        }));
+        // No stored profile: inherit (Use environment).
+        assert_eq!(omp_profile(st.doc.as_ref(), None), None);
+        assert_eq!(omp_mode(None, On::No), 0);
+        // Cycle: inherit -> OMP default saves "default"
+        // into env, siblings + unknown keys survive, the
+        // whole-document update queues, and v1's spread
+        // materializes project_profiles.
+        st.cycle_omp_profile(None);
+        let doc = st.doc.as_ref().unwrap();
+        assert_eq!(doc["providers"]["omp"]["env"]["OMP_PROFILE"], "default");
+        assert_eq!(doc["providers"]["omp"]["env"]["OTHER"], "1");
+        assert_eq!(doc["providers"]["omp"]["binary"], "/bin/omp");
+        assert_eq!(
+            doc["providers"]["omp"]["project_profiles"],
+            serde_json::json!({})
+        );
+        assert_eq!(doc["unknown_future_key"], serde_json::json!({"keep": true}));
+        assert_eq!(st.outbox, vec![Out::SettingsDoc]);
+        assert_eq!(omp_mode(Some("default"), On::No), 1);
+        // Cycle: default -> named opens the field only,
+        // nothing saves yet.
+        st.cycle_omp_profile(None);
+        assert!(st.omp_naming);
+        assert_eq!(omp_mode(Some("default"), On::Yes), 2);
+        assert_eq!(st.outbox.len(), 1);
+        // Blank name never saves (submit or blur).
+        st.omp_name = TextEdit::new("  ");
+        st.save_omp_name(None, On::No);
+        st.save_omp_name(None, On::Yes);
+        assert_eq!(st.outbox.len(), 1);
+        // Typed name trims and saves on submit.
+        st.omp_name = TextEdit::new(" work ");
+        st.save_omp_name(None, On::No);
+        assert_eq!(
+            st.doc.as_ref().unwrap()["providers"]["omp"]["env"]["OMP_PROFILE"],
+            "work"
+        );
+        assert_eq!(omp_mode(Some("work"), On::No), 2);
+        // Blur with the unchanged name writes nothing.
+        let queued = st.outbox.len();
+        st.save_omp_name(None, On::Yes);
+        assert_eq!(st.outbox.len(), queued);
+        // Cycle: named -> inherit deletes the key, never
+        // stores "", and closes the field.
+        st.cycle_omp_profile(None);
+        assert!(!st.omp_naming);
+        assert!(
+            st.doc.as_ref().unwrap()["providers"]["omp"]["env"]
+                .get("OMP_PROFILE")
+                .is_none()
+        );
+        // Project override: named save keys by path,
+        // inherit deletes only that path.
+        st.save_omp_profile(Some("/a"), "alpha");
+        st.save_omp_profile(Some("/b"), "beta");
+        assert_eq!(
+            omp_profile(st.doc.as_ref(), Some("/a")).as_deref(),
+            Some("alpha")
+        );
+        st.cycle_omp_profile(Some("/a")); // named -> inherit
+        assert_eq!(omp_profile(st.doc.as_ref(), Some("/a")), None);
+        assert_eq!(
+            omp_profile(st.doc.as_ref(), Some("/b")).as_deref(),
+            Some("beta")
+        );
+        // Project cycle from inherit saves "default" for
+        // that path only; the default profile stays unset.
+        st.cycle_omp_profile(Some("/a"));
+        assert_eq!(
+            omp_profile(st.doc.as_ref(), Some("/a")).as_deref(),
+            Some("default")
+        );
+        assert_eq!(omp_profile(st.doc.as_ref(), None), None);
+        // Blank stored values read as inherit.
+        st.apply_doc(serde_json::json!({
+            "providers": {"omp": {"env": {"OMP_PROFILE": " "},
+                "project_profiles": {"/a": ""}}},
+        }));
+        assert_eq!(omp_profile(st.doc.as_ref(), None), None);
+        assert_eq!(omp_profile(st.doc.as_ref(), Some("/a")), None);
     }
 
     #[test]
