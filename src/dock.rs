@@ -27,13 +27,14 @@ use rune::{
 use crate::diff_comments::{self, DiffComment, LineKind, Side};
 use crate::dock_rpc::{
     ArtifactRow, BASE_PAGE_SIZE, BranchRow, ChangeRow, ChangesData, CommitRow, DiffSettings,
-    DiffSource, DockData, DockFetch, EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindMatch,
-    GitAction, GitFileStatus, GitRow, LinksData, LinksKind, NoteDetail, NoteRow, ReasonTone,
-    SelectionClick, Truncated, TurnRow, base_matches, batch_verb_label, commit_date,
-    discard_batch_warning, discard_warning, find_count_text, find_in_visible_patches,
-    git_write_blocker, next_file_selection, patch_copy_verdict, prune_file_selection,
-    relative_time, repo_label, save_conflicted, save_convert_encoding, selected_batch_paths,
-    selection_blocker_line, staging_blocker, title_from_text,
+    DiffSource, DockData, DockFetch, EntryRow, FIND_FILE_CAP, FileData, FileVerb, FindLineKind,
+    FindMatch, GitAction, GitFileStatus, GitRow, LinksData, LinksKind, NoteDetail, NoteRow,
+    PatchRow, ReasonTone, SelectionClick, Truncated, TurnRow, base_matches, batch_verb_label,
+    commit_date, diff_file_open, discard_batch_warning, discard_warning, find_count_text,
+    find_in_visible_patches, git_write_blocker, next_file_selection, parse_patch_rows,
+    patch_copy_verdict, prune_file_selection, relative_time, repo_label, save_conflicted,
+    save_convert_encoding, selected_batch_paths, selection_blocker_line, set_all_diff_files_open,
+    staging_blocker, title_from_text, toggle_diff_file_open,
 };
 use crate::file_preview::{
     CellSelection, HtmlBlock, PreviewKind, SortDir, TABLE_PAGE_ROWS, parse_html_preview,
@@ -143,6 +144,10 @@ glyphs! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Changes,
+    /// Open-all diff tab (v1 `diff:` / `diff:<path>`):
+    /// every changed file as an expandable patch card, or
+    /// the one file a change row opened.
+    Diff,
     Explorer,
     File,
     Links,
@@ -154,6 +159,16 @@ impl Tab {
     fn label(self, dock: &Dock) -> String {
         match self {
             Self::Changes => "Changes".into(),
+            // v1 dock document label: the focused file's
+            // basename, else All changes.
+            Self::Diff => dock
+                .diff_view
+                .focus
+                .as_deref()
+                .and_then(|path| path.rsplit('/').next())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("All changes")
+                .to_owned(),
             Self::Explorer => "Explorer".into(),
             Self::File => dock
                 .file_path
@@ -171,6 +186,7 @@ impl Tab {
     fn key(self) -> &'static str {
         match self {
             Self::Changes => "changes",
+            Self::Diff => "diff",
             Self::Explorer => "explorer",
             Self::File => "file",
             Self::Links => "links",
@@ -181,7 +197,7 @@ impl Tab {
 
     fn icon(self) -> &'static Icon {
         match self {
-            Self::Changes => &DIFF,
+            Self::Changes | Self::Diff => &DIFF,
             Self::Explorer | Self::File => &LIST_TREE,
             Self::Links => &PR,
             Self::Artifacts => &CUBE,
@@ -687,6 +703,33 @@ struct BasePicker {
     base_page: usize,
 }
 
+/// One file card's patch in the diff tab (v1 FileDiff
+/// patch/truncated/error state).
+enum DiffPatchState {
+    Loading,
+    Ready { patch: String, truncated: Truncated },
+    Failed(String),
+}
+
+/// Open-all diff tab state (v1 DiffPane mode `all`).
+/// Boxed: Dock rides inside State on the stack.
+#[derive(Default)]
+struct DiffView {
+    /// `diff:<path>` single-file focus; `None` = `diff:`
+    /// every file.
+    focus: Option<String>,
+    /// Explicit per-file open choices (v1 `openFiles`).
+    open_overrides: Vec<(String, bool)>,
+    /// Loaded patches by path for the current key.
+    patches: Vec<(String, DiffPatchState)>,
+    /// (thread, source) the patches belong to; a move
+    /// clears them (v1 FileDiff effect on source/path).
+    key: Option<(String, DiffSource)>,
+    /// Files whose body the reader expanded past the
+    /// 600-row cap (v1 WordUnifiedDiff show-all).
+    show_all: Vec<String>,
+}
+
 pub struct Dock {
     pub open: bool,
     tabs: Vec<Tab>,
@@ -788,6 +831,8 @@ pub struct Dock {
     diff_layout_choice: Option<String>,
     /// Copy patch in flight (v1 `copying`).
     diff_copying: bool,
+    /// Open-all diff tab state (v1 DiffPane mode `all`).
+    diff_view: Box<DiffView>,
     commit_hash: Option<String>,
     changes: Load<ChangesData>,
     changes_key: Option<(String, DiffSource)>,
@@ -978,6 +1023,7 @@ impl Default for Dock {
             diff_settings_path: None,
             diff_layout_choice: None,
             diff_copying: false,
+            diff_view: Box::default(),
             commit_hash: None,
             changes: Load::Idle,
             changes_key: None,
@@ -1791,6 +1837,8 @@ impl Dock {
         self.diff_display_open = false;
         self.diff_layout_choice = None;
         self.diff_copying = false;
+        *self.diff_view = DiffView::default();
+        self.close(Tab::Diff);
         self.commit_hash = None;
         self.changes = Load::Idle;
         self.changes_key = None;
@@ -2114,6 +2162,10 @@ impl Dock {
             return;
         }
         match tab {
+            Tab::Diff => {
+                self.queue_changes(refresh);
+                self.queue_diff_patches();
+            }
             Tab::Changes => {
                 self.queue_changes(refresh);
                 if self.source == Source::Branch {
@@ -2153,6 +2205,11 @@ impl Dock {
             // effect on a refreshed patch).
             self.comment_patches.clear();
             self.comment_patch_key = None;
+            // Diff-tab cards remount on a refreshed diff
+            // (v1 FileDiff key carries the generation):
+            // loaded patches describe the old one.
+            self.diff_view.patches.clear();
+            self.diff_view.show_all.clear();
             if let Some(draft) = &self.comment_draft {
                 let path = draft.path.clone();
                 self.queue_comment_patch(&path);
@@ -2343,7 +2400,7 @@ impl Dock {
         }
         for tab in self.tabs.clone() {
             match tab {
-                Tab::Changes | Tab::Artifacts | Tab::Explorer | Tab::File => {
+                Tab::Changes | Tab::Diff | Tab::Artifacts | Tab::Explorer | Tab::File => {
                     self.fetch_pane(tab, Refresh::Force);
                 }
                 Tab::Links | Tab::Notes => {}
@@ -2551,6 +2608,7 @@ impl Dock {
                 }
                 if !rediffing {
                     self.queue_find();
+                    self.queue_diff_patches();
                 }
                 // A refreshed diff may carry a later turn that
                 // changed a turn/commit comment's lines: the
@@ -2672,6 +2730,43 @@ impl Dock {
                     self.notice = Some(format!(
                         "Couldn't load that diff to comment on it. {reason}"
                     ));
+                }
+            }
+            (
+                DockFetch::DiffPatch {
+                    thread_id,
+                    source,
+                    path,
+                },
+                Ok(DockData::DiffPatch { patch, truncated }),
+            ) if self.diff_view.key.as_ref() == Some(&(thread_id.clone(), source.clone())) => {
+                // The loaded patch also anchors/revalidates
+                // the file's comment queue (v1 FileDiff).
+                self.apply_comment_patch(source, path, &patch, truncated);
+                if let Some((_, state)) = self
+                    .diff_view
+                    .patches
+                    .iter_mut()
+                    .find(|(kept, _)| kept == path)
+                {
+                    *state = DiffPatchState::Ready { patch, truncated };
+                }
+            }
+            (
+                DockFetch::DiffPatch {
+                    thread_id,
+                    source,
+                    path,
+                },
+                Err(reason),
+            ) if self.diff_view.key.as_ref() == Some(&(thread_id.clone(), source.clone())) => {
+                if let Some((_, state)) = self
+                    .diff_view
+                    .patches
+                    .iter_mut()
+                    .find(|(kept, _)| kept == path)
+                {
+                    *state = DiffPatchState::Failed(reason);
                 }
             }
             (
@@ -3187,6 +3282,152 @@ impl Dock {
             path,
         });
         true
+    }
+
+    /// Open the diff tab (v1 `openDockFile(thread,
+    /// 'diff:')` from Open all, `'diff:<path>'` from a
+    /// change row): every file, or the one focused file.
+    fn open_diff(&mut self, focus: Option<String>) {
+        self.diff_view.focus = focus;
+        self.choose(Tab::Diff);
+    }
+
+    /// Files the diff tab paints (v1 DiffPane mode `all`:
+    /// the path filter still narrows, a focused tab holds
+    /// only its file).
+    fn diff_tab_files(&self) -> Vec<&ChangeRow> {
+        let files = self.visible_files();
+        match &self.diff_view.focus {
+            Some(focus) => files
+                .into_iter()
+                .filter(|file| &file.path == focus)
+                .collect(),
+            None => files,
+        }
+    }
+
+    /// Whether one diff-tab file card is open (v1
+    /// `fileOpen`): a find match unfolds its file, else
+    /// the explicit/default rule.
+    fn diff_card_open(&self, file: &ChangeRow) -> bool {
+        if self.searching()
+            && self
+                .find_matches()
+                .0
+                .iter()
+                .any(|(path, found)| path == &file.path && found.count > 0)
+        {
+            return true;
+        }
+        diff_file_open(
+            &self.diff_view.open_overrides,
+            &file.path,
+            crate::settings::On::from(file.generated),
+            crate::settings::On::from(self.diff_settings.default_open),
+        )
+    }
+
+    /// Load patches for the open diff-tab cards that lack
+    /// one (v1 FileDiff effect: open, not binary, not
+    /// already loaded). A thread/source move clears the
+    /// cache first, as v1 resets on source/path.
+    fn queue_diff_patches(&mut self) {
+        if self.seeded || self.thread_id.is_empty() || !self.tabs.contains(&Tab::Diff) {
+            return;
+        }
+        let Some(source) = self.source.diff_source(self) else {
+            return;
+        };
+        let key = (self.thread_id.clone(), source.clone());
+        if self.diff_view.key.as_ref() != Some(&key) {
+            self.diff_view.key = Some(key);
+            self.diff_view.patches.clear();
+            self.diff_view.show_all.clear();
+        }
+        let wanted: Vec<String> = self
+            .diff_tab_files()
+            .into_iter()
+            .filter(|file| !file.binary && self.diff_card_open(file))
+            .map(|file| file.path.clone())
+            .filter(|path| !self.diff_view.patches.iter().any(|(kept, _)| kept == path))
+            .collect();
+        for path in wanted {
+            self.diff_view
+                .patches
+                .push((path.clone(), DiffPatchState::Loading));
+            self.queue(DockFetch::DiffPatch {
+                thread_id: self.thread_id.clone(),
+                source: source.clone(),
+                path,
+            });
+        }
+    }
+
+    /// Toggle one diff-tab file card (v1 `toggleFile`),
+    /// loading its patch when it opens.
+    fn toggle_diff_card(&mut self, path: &str) {
+        let generated = self
+            .diff_tab_files()
+            .into_iter()
+            .find(|file| file.path == path)
+            .is_some_and(|file| file.generated);
+        toggle_diff_file_open(
+            &mut self.diff_view.open_overrides,
+            path,
+            crate::settings::On::from(generated),
+            crate::settings::On::from(self.diff_settings.default_open),
+        );
+        self.queue_diff_patches();
+    }
+
+    /// Expand/Collapse every diff-tab file (v1
+    /// `setAllDiffFilesOpen` over the visible list).
+    fn set_all_diff_cards(&mut self, open: On) {
+        let paths: Vec<String> = self
+            .diff_tab_files()
+            .into_iter()
+            .map(|file| file.path.clone())
+            .collect();
+        set_all_diff_files_open(
+            &mut self.diff_view.open_overrides,
+            &paths,
+            crate::settings::On::from(open == On::Yes),
+        );
+        self.queue_diff_patches();
+    }
+
+    /// A diff-tab line click starts a comment draft; a
+    /// second click on the same side extends its range
+    /// (v1 FileDiff `pickLine`).
+    fn pick_diff_line(&mut self, path: &str, side: Side, line: u64) {
+        if line < 1 {
+            return;
+        }
+        let Some(source) = self.source.diff_source(self) else {
+            return;
+        };
+        match &mut self.comment_draft {
+            Some(draft) if draft.path == path && draft.side == side => {
+                draft.end = TextEdit::new(line.to_string());
+            }
+            _ => {
+                self.comment_draft = Some(Box::new(CommentDraftState {
+                    path: path.to_owned(),
+                    side,
+                    source: source.comment_key(),
+                    start: TextEdit::new(line.to_string()),
+                    end: TextEdit::new(line.to_string()),
+                    text: TextEdit::default(),
+                }));
+            }
+        }
+    }
+
+    /// Retry one failed diff-tab patch (v1 ProblemRow
+    /// retry reloads that file only).
+    fn retry_diff_patch(&mut self, path: &str) {
+        self.diff_view.patches.retain(|(kept, _)| kept != path);
+        self.queue_diff_patches();
     }
 
     /// Matches over the visible files only (v1
@@ -5095,7 +5336,9 @@ fn change_row(
                 if s.dock.staging() {
                     s.dock.click_change(&owned, SelectionClick::Plain);
                 }
-                s.dock.open_file(owned.clone());
+                // v1 ChangeRow: one click opens the file's
+                // diff as the preview tab, not the editor.
+                s.dock.open_diff(Some(owned.clone()));
             }
         });
     if staging {
@@ -5614,8 +5857,10 @@ fn files_header(
                 move |s: &mut State| {
                     if s.dock.seeded {
                         s.dock.choose(Tab::File);
-                    } else if let Some(path) = &first {
-                        s.dock.open_file(path.clone());
+                    } else if first.is_some() {
+                        // v1 Open all: the `diff:` tab with
+                        // every file's patch card.
+                        s.dock.open_diff(None);
                     }
                 },
             )
@@ -7356,8 +7601,8 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
                         &title,
                         adds,
                         dels,
-                        // Open all opens the tree's first file, not
-                        // the filter's (full-tree actions, f6b138f).
+                        // Open all opens the diff tab when the
+                        // tree holds any file (v1 `diff:`).
                         all.first().map(|f| f.path.clone()),
                         (dock.source == Source::Commit).into(),
                         t,
@@ -7454,6 +7699,499 @@ fn changes_pane(dock: &Dock, t: Tokens) -> El {
             }
         }
     }
+}
+
+/// Diff-tab patch body row cap before Show all (v1
+/// UnifiedDiff `ROW_CAP`).
+const DIFF_ROW_CAP: usize = 600;
+
+/// Open-all diff tab (v1 DiffPane mode `all`): source
+/// strip, filter/find, then every changed file as an
+/// expandable patch card. A focused tab (`diff:<path>`)
+/// holds only its file and paints no strip/filter/find
+/// (v1 `!path` guards). Split layout, rich-markdown and
+/// binary previews stay owed; the unified body is the
+/// v1 default layout.
+fn diff_pane(dock: &Dock, t: Tokens) -> El {
+    if dock.thread_id.is_empty() {
+        return dock_empty(
+            "dock-diff-empty",
+            &DIFF,
+            "No thread yet",
+            "Open a thread to see its changes.",
+            t,
+        );
+    }
+    let focused = dock.diff_view.focus.is_some();
+    let mut pane = col().key("dock-diff-tab").grow(1.0).w_full().min_h(0.0);
+    if let Some(reason) = dock.changes.error() {
+        pane = pane.child(error_line(
+            "dock-diff-tab-problem",
+            "load the changes",
+            reason,
+            Retry::Changes,
+            t,
+        ));
+    }
+    if let Some(notice) = &dock.notice {
+        pane = pane.child(
+            label(notice, 11.0, 400.0, t.dim(0.62))
+                .key("dock-diff-notice")
+                .padding(12.0)
+                .wrap(),
+        );
+    }
+    if !focused {
+        let sources = [
+            Source::Thread,
+            Source::Turn,
+            Source::Uncommitted,
+            Source::Staged,
+            Source::Branch,
+            Source::Commit,
+        ];
+        let selected = sources.iter().position(|s| *s == dock.source).unwrap_or(0);
+        let (find_matches, find_visible_text) = dock.find_matches();
+        let mut header = col()
+            .px(8.0)
+            .pt(4.0)
+            .gap(7.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(segmented(
+                        "diff-source",
+                        &[
+                            "Thread",
+                            "Turn",
+                            "Uncommitted",
+                            "Staged",
+                            "Branch",
+                            "Commit",
+                        ],
+                        selected,
+                        7.3,
+                        Tone::Accent,
+                        t,
+                        move |s: &mut State, i: usize| s.dock.pick_source(sources[i]),
+                    ))
+                    .child(el().grow(1.0))
+                    .child(icon_btn(
+                        "diff-display",
+                        &SLIDERS,
+                        t,
+                        t.dim(0.55),
+                        |s: &mut State| {
+                            s.dock.diff_display_open = !s.dock.diff_display_open;
+                            s.dock.base_picker.base_menu = false;
+                        },
+                    )),
+            )
+            .child(
+                label(&dock.source.label(dock), 11.0, 400.0, t.dim(0.45))
+                    .h(14.0)
+                    .pt(2.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(row().items_center().gap(6.0).child(search(
+                "diff-files-filter",
+                &dock.changes_filter,
+                "Filter files",
+                24.0,
+                t,
+                |s: &mut State| &mut s.dock.changes_filter,
+            )));
+        let mut find_row = row().items_center().gap(6.0).child(search(
+            "diff-find",
+            &dock.find_query,
+            "Find in diff",
+            24.0,
+            t,
+            |s: &mut State| &mut s.dock.find_query,
+        ));
+        if dock.searching() {
+            let total: usize = find_matches.iter().map(|(_, m)| m.count).sum();
+            find_row = find_row.child(
+                label(
+                    &find_count_text(total, find_visible_text, dock.find_truncated),
+                    11.0,
+                    400.0,
+                    t.dim(0.45),
+                )
+                .key("diff-find-count"),
+            );
+        }
+        header = header.child(find_row);
+        pane = pane.child(header);
+        if dock.diff_display_open {
+            pane = pane.child(diff_display_menu(dock, t));
+        }
+    }
+    if !dock.queued_comments().is_empty() {
+        pane = pane.child(comment_bar(dock, t));
+    }
+    let files = dock.diff_tab_files();
+    let loaded = dock.changes.data().is_some();
+    if files.is_empty() {
+        if !loaded && dock.changes.error().is_none() {
+            return pane.child(loading_lines("dock-diff-tab-loading", t).grow(1.0));
+        }
+        let filtering = !dock.changes_filter.text.trim().is_empty();
+        let text = if focused {
+            "That file has no diff in this thread anymore.".to_owned()
+        } else if filtering {
+            "No files match this filter.".to_owned()
+        } else if dock.source == Source::Thread {
+            "No changes yet. Files the agent edits in this thread show up here with their diff."
+                .to_owned()
+        } else {
+            format!("No changes in this source. {}.", dock.source.label(dock))
+        };
+        return pane.child(
+            col()
+                .key("dock-diff-tab-empty")
+                .grow(1.0)
+                .center()
+                .px(20.0)
+                .child(label(&text, 12.0, 400.0, t.dim(0.62)).wrap().center()),
+        );
+    }
+    let adds: u64 = files.iter().map(|f| f.additions).sum();
+    let dels: u64 = files.iter().map(|f| f.deletions).sum();
+    let filtering = !dock.changes_filter.text.trim().is_empty();
+    let total_files = dock
+        .changes
+        .data()
+        .and_then(|data| data.files.as_ref().ok())
+        .map_or(files.len(), |all| all.len());
+    let title = if filtering && !focused {
+        format!("{} of {} files", files.len(), total_files)
+    } else {
+        format!(
+            "{} {} changed",
+            files.len(),
+            if files.len() == 1 { "file" } else { "files" }
+        )
+    };
+    let mut list = col().key("diff-tab-list").w_full().pt(2.0);
+    for file in &files {
+        list = list.child(diff_file_card(dock, file, t));
+    }
+    pane.child(
+        col()
+            .key("dock-diff-tab-files")
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(
+                row()
+                    .h(38.0)
+                    .items_center()
+                    .gap(6.0)
+                    .pl(14.0)
+                    .pr(6.0)
+                    .child(icon(&PENCIL, 14.0).color(t.text))
+                    .child(label(&title, 14.0, 400.0, t.text).grow(1.0))
+                    .child(label(&format!("+{adds}"), 11.0, 400.0, stat_ink(t).0))
+                    .child(label(
+                        &format!("\u{2212}{dels}"),
+                        11.0,
+                        400.0,
+                        stat_ink(t).1,
+                    ))
+                    .child(button(
+                        "diff-expand-all",
+                        "Expand",
+                        t,
+                        ButtonKind::Ghost,
+                        |s: &mut State| s.dock.set_all_diff_cards(On::Yes),
+                    ))
+                    .child(button(
+                        "diff-collapse-all",
+                        "Collapse",
+                        t,
+                        ButtonKind::Ghost,
+                        |s: &mut State| s.dock.set_all_diff_cards(On::No),
+                    )),
+            )
+            .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)),
+    )
+}
+
+/// One changed file's patch card (v1 FileDiff): bordered
+/// card, header row toggles, open body paints the unified
+/// patch with both gutters; a line click starts/extends
+/// a comment draft. Stage/discard verbs stay on the
+/// Changes list rows (v1 mounts them here too; owed).
+fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
+    let open = dock.diff_card_open(file);
+    let (name, folder) = match file.path.rsplit_once('/') {
+        Some((folder, name)) => (name, folder),
+        None => (file.path.as_str(), ""),
+    };
+    let (glyph, glyph_color) = crate::file_icons::paint_for_path(&file.path, t);
+    let toggle_path = file.path.clone();
+    let mut header = row()
+        .key(format!("dock-file-diff-{}", file.path))
+        .role("button")
+        .label(file.path.clone())
+        .a11y_selected(open)
+        .h(32.0)
+        .items_center()
+        .gap(6.0)
+        .px(8.0)
+        .hover(t.wash(0.05))
+        .on_press(move |s: &mut State| s.dock.toggle_diff_card(&toggle_path))
+        .child(icon(if open { &CHEV_D } else { &CHEV_R }, 12.0).color(t.dim(0.55)))
+        .child(icon(glyph, 14.0).color(glyph_color))
+        .child(label(name, 13.0, 400.0, t.text).shrink().truncate());
+    if !folder.is_empty() {
+        header = header.child(label(folder, 12.0, 400.0, t.dim(0.40)).shrink().truncate());
+    }
+    if file.generated {
+        header = header.child(
+            row()
+                .items_center()
+                .ml(1.0)
+                .px(6.0)
+                .radius(10.0)
+                .fill(if t.dark {
+                    hue(0x0017_1717)
+                } else {
+                    hue(0x00E9_E8E2)
+                })
+                .child(label("generated", 10.0, 400.0, t.dim(0.62)).h(16.0)),
+        );
+    }
+    header = header.child(el().grow(1.0));
+    if file.additions > 0 {
+        header = header.child(label(
+            &format!("+{}", file.additions),
+            11.0,
+            400.0,
+            stat_ink(t).0,
+        ));
+    }
+    if file.deletions > 0 {
+        header = header.child(label(
+            &format!("\u{2212}{}", file.deletions),
+            11.0,
+            400.0,
+            stat_ink(t).1,
+        ));
+    }
+    let mut card = col()
+        .key(format!("dock-diff-card-{}", file.path))
+        .mx(8.0)
+        .mb(6.0)
+        .radius(6.0)
+        .border(1.0, t.wash(0.10))
+        .clip_rounded(6.0)
+        .child(header);
+    if !open {
+        return card;
+    }
+    if file.binary {
+        return card.child(label("Binary file changed.", 11.0, 400.0, t.dim(0.62)).padding(12.0));
+    }
+    let state = dock
+        .diff_view
+        .patches
+        .iter()
+        .find(|(kept, _)| kept == &file.path)
+        .map(|(_, state)| state);
+    match state {
+        None | Some(DiffPatchState::Loading) => {
+            card = card.child(loading_lines(
+                &format!("dock-diff-loading-{}", file.path),
+                t,
+            ));
+        }
+        Some(DiffPatchState::Failed(reason)) => {
+            let retry_path = file.path.clone();
+            card = card.child(
+                col()
+                    .key(format!("dock-diff-problem-{}", file.path))
+                    .padding(8.0)
+                    .gap(6.0)
+                    .child(label(
+                        "Couldn\u{2019}t load this diff.",
+                        13.0,
+                        500.0,
+                        t.text,
+                    ))
+                    .child(label(reason, 12.0, 400.0, t.dim(0.62)).wrap())
+                    .child(row().child(button(
+                        &format!("dock-diff-retry-{}", file.path),
+                        "Retry",
+                        t,
+                        ButtonKind::Ghost,
+                        move |s: &mut State| s.dock.retry_diff_patch(&retry_path),
+                    ))),
+            );
+        }
+        Some(DiffPatchState::Ready { patch, truncated }) => {
+            card = card.child(diff_patch_body(dock, file, patch, t));
+            if *truncated == Truncated::Yes {
+                card = card.child(
+                    label(
+                        "This diff is too large to show in full. Open the file in your editor to see the remaining changes.",
+                        11.0,
+                        400.0,
+                        t.dim(0.62),
+                    )
+                    .padding(12.0)
+                    .wrap(),
+                );
+            }
+            card = card.child(comment_section(dock, &file.path, t));
+        }
+    }
+    card
+}
+
+/// Unified patch body (v1 WordUnifiedDiff geometry): 13px
+/// mono, 36px right-aligned gutters, 12px sign, add/del
+/// wash at 0.08, colorblind palette swaps the inks, 600
+/// rows then Show all. No text changes paints v1's line.
+fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El {
+    let rows = parse_patch_rows(patch);
+    if rows.is_empty() {
+        return label("No text changes", 11.0, 400.0, t.dim(0.62)).padding(12.0);
+    }
+    let (add_ink, del_ink) = if dock.diff_settings.palette_colorblind {
+        (hue(0x0000_72B2), hue(0x00D5_5E00))
+    } else {
+        (t.green, t.red)
+    };
+    let total = rows
+        .iter()
+        .filter(|row| matches!(row, PatchRow::Line { .. }))
+        .count();
+    let show_all = dock.diff_view.show_all.contains(&file.path);
+    let mut budget = if show_all { usize::MAX } else { DIFF_ROW_CAP };
+    let mut body = col().key(format!("dock-diff-body-{}", file.path)).w_full();
+    for patch_row in &rows {
+        match patch_row {
+            PatchRow::Hunk {
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                header,
+            } => {
+                if budget == 0 {
+                    break;
+                }
+                let text = if header.is_empty() {
+                    format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@")
+                } else {
+                    format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@ {header}")
+                };
+                body = body.child(
+                    row()
+                        .items_center()
+                        .px(8.0)
+                        .py(3.0)
+                        .fill(t.wash(0.04))
+                        .child(label(&text, 11.0, 400.0, t.dim(0.45)).shrink().truncate()),
+                );
+            }
+            PatchRow::Line {
+                kind,
+                text,
+                old_no,
+                new_no,
+            } => {
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
+                let (ink, bg) = match kind {
+                    FindLineKind::Add => (add_ink, add_ink.alpha(0.08)),
+                    FindLineKind::Del => (del_ink, del_ink.alpha(0.08)),
+                    FindLineKind::Ctx => (t.dim(0.45), Color::TRANSPARENT),
+                };
+                let (side, line_no) = match (new_no, old_no) {
+                    (Some(no), _) => (Side::New, *no),
+                    (None, Some(no)) => (Side::Old, *no),
+                    (None, None) => (Side::New, 0),
+                };
+                let click_path = file.path.clone();
+                body = body.child(
+                    row()
+                        .key(format!(
+                            "dock-diff-line-{}-{}-{}",
+                            file.path,
+                            old_no.map_or(0, |no| no),
+                            new_no.map_or(0, |no| no)
+                        ))
+                        .role("button")
+                        .label(format!("Comment on line {line_no} in {}", file.path))
+                        .items_center()
+                        .fill(bg)
+                        .hover(t.wash(0.05))
+                        .on_press(move |s: &mut State| {
+                            s.dock.pick_diff_line(&click_path, side, line_no)
+                        })
+                        .child(
+                            label(
+                                &old_no.map_or_else(String::new, |no| no.to_string()),
+                                11.0,
+                                400.0,
+                                t.dim(0.40),
+                            )
+                            .w(36.0)
+                            .pr(6.0),
+                        )
+                        .child(
+                            label(
+                                &new_no.map_or_else(String::new, |no| no.to_string()),
+                                11.0,
+                                400.0,
+                                t.dim(0.40),
+                            )
+                            .w(36.0)
+                            .pr(6.0),
+                        )
+                        .child(label(kind.sign(), 12.0, 400.0, ink).w(12.0))
+                        .child(
+                            label(text, 13.0, 400.0, t.text)
+                                .font(font(13.0, 400.0).mono().lh(21.45))
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        ),
+                );
+            }
+        }
+    }
+    if !show_all && total > DIFF_ROW_CAP {
+        let expand_path = file.path.clone();
+        body = body.child(
+            row()
+                .key(format!("dock-diff-show-all-{}", file.path))
+                .role("button")
+                .label("Show all rows")
+                .center()
+                .py(6.0)
+                .hover(t.wash(0.05))
+                .on_press(move |s: &mut State| {
+                    if !s.dock.diff_view.show_all.contains(&expand_path) {
+                        s.dock.diff_view.show_all.push(expand_path.clone());
+                    }
+                })
+                .child(label(
+                    &format!("Show all {total} rows"),
+                    11.0,
+                    400.0,
+                    t.dim(0.62),
+                )),
+        );
+    }
+    body
 }
 
 // --- Explorer + editor ------------------------------------------
@@ -11944,6 +12682,7 @@ pub fn view(dock: &Dock, follow: &crate::pull_follow::Follow, t: Tokens) -> El {
     let pane = match dock.active {
         None => empty_pane(dock, t),
         Some(Tab::Changes) => changes_pane(dock, t),
+        Some(Tab::Diff) => diff_pane(dock, t),
         Some(Tab::Explorer) => explorer_pane(dock, t),
         Some(Tab::File) => editor_pane(dock, t),
         Some(Tab::Links) => links_pane(dock, follow, t),
@@ -12091,6 +12830,108 @@ mod tests {
         assert_eq!(dock.active, Some(Tab::Explorer));
         dock.close(Tab::Explorer);
         assert_eq!(dock.active, None);
+    }
+
+    #[test]
+    fn diff_tab_opens_cards_and_loads_patches() {
+        // v1 DiffPane mode `all`: Open all lands on the
+        // diff tab, hand-written cards open by default
+        // (generated collapsed), patches load per open
+        // card, a change row focuses its one file, and a
+        // line click starts then extends a comment draft.
+        let mut dock = comment_dock();
+        dock.diff_settings.default_open = true;
+        let fetch = DockFetch::Changes {
+            thread_id: "t1".into(),
+            source: DiffSource::Thread,
+        };
+        let row = |path: &str, generated: bool| ChangeRow {
+            path: path.into(),
+            old_path: None,
+            additions: 1,
+            deletions: 1,
+            generated,
+            binary: false,
+        };
+        dock.changes_key = Some(("t1".into(), DiffSource::Thread));
+        dock.apply(
+            &fetch,
+            Ok(DockData::Changes(Box::new(ChangesData {
+                git: Ok(GitRow::default()),
+                files: Ok(vec![row("src/a.ts", false), row("Cargo.lock", true)]),
+                base: None,
+                turns: Vec::new(),
+            }))),
+        );
+        dock.take_pending();
+        dock.open_diff(None);
+        assert_eq!(dock.active, Some(Tab::Diff));
+        assert_eq!(Tab::Diff.label(&dock), "All changes");
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::DiffPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "src/a.ts".into(),
+            }],
+            "only the open hand-written card loads"
+        );
+        // Expanding the generated card loads its patch.
+        dock.toggle_diff_card("Cargo.lock");
+        assert_eq!(
+            dock.take_pending(),
+            vec![DockFetch::DiffPatch {
+                thread_id: "t1".into(),
+                source: DiffSource::Thread,
+                path: "Cargo.lock".into(),
+            }]
+        );
+        // Collapse-all closes both; expand-all reopens
+        // without refetching loaded patches.
+        let patch_fetch = DockFetch::DiffPatch {
+            thread_id: "t1".into(),
+            source: DiffSource::Thread,
+            path: "src/a.ts".into(),
+        };
+        dock.apply(
+            &patch_fetch,
+            Ok(DockData::DiffPatch {
+                patch: COMMENT_PATCH.into(),
+                truncated: Truncated::No,
+            }),
+        );
+        dock.set_all_diff_cards(On::No);
+        assert!(!dock.diff_card_open(&row("src/a.ts", false)));
+        dock.set_all_diff_cards(On::Yes);
+        assert!(dock.diff_card_open(&row("Cargo.lock", true)));
+        assert!(dock.take_pending().is_empty(), "loaded patches stand");
+        // A failed patch paints its error and retry reloads.
+        let lock_fetch = DockFetch::DiffPatch {
+            thread_id: "t1".into(),
+            source: DiffSource::Thread,
+            path: "Cargo.lock".into(),
+        };
+        dock.apply(&lock_fetch, Err("daemon exploded".into()));
+        assert!(matches!(
+            dock.diff_view.patches[1].1,
+            DiffPatchState::Failed(_)
+        ));
+        dock.retry_diff_patch("Cargo.lock");
+        assert_eq!(dock.take_pending(), vec![lock_fetch]);
+        // Focused tab holds one file and labels by basename.
+        dock.open_diff(Some("src/a.ts".into()));
+        assert_eq!(Tab::Diff.label(&dock), "a.ts");
+        assert_eq!(dock.diff_tab_files().len(), 1);
+        // Line click starts a draft; second click extends.
+        dock.pick_diff_line("src/a.ts", Side::New, 2);
+        dock.pick_diff_line("src/a.ts", Side::New, 4);
+        let draft = dock.comment_draft.as_ref().expect("draft started");
+        assert_eq!(draft.start.text, "2");
+        assert_eq!(draft.end.text, "4");
+        // Context switch drops the diff tab with the thread.
+        dock.set_context("t2", "p2", "Other", "/work/other", Link::Online);
+        assert!(!dock.tabs.contains(&Tab::Diff));
+        assert!(dock.diff_view.focus.is_none());
     }
 
     #[test]

@@ -32,6 +32,8 @@
 
 use serde_json::{Value, json};
 
+use crate::settings::On;
+
 /// Editor read cap (v1 `EDITABLE_BYTES`).
 pub const EDITABLE_BYTES: u64 = 2 * 1024 * 1024;
 /// Commit-history page size (v1 `HISTORY_PAGE`).
@@ -226,6 +228,19 @@ pub enum DockFetch {
     /// stale marking. Same wire call as FindPatch; separate
     /// fetch so find's load bookkeeping stays its own.
     CommentPatch {
+        /// Thread whose workspace is read.
+        thread_id: String,
+        /// Diff source the patch belongs to.
+        source: DiffSource,
+        /// Changed file whose patch loads.
+        path: String,
+    },
+    /// One file's patch for the Open-all diff tab (v1
+    /// FileDiff `threads.diff{..., include_patch:true}`,
+    /// loaded when the file card opens). Same wire call as
+    /// CommentPatch; separate fetch so the tab's
+    /// loading/error/truncated states stay its own.
+    DiffPatch {
         /// Thread whose workspace is read.
         thread_id: String,
         /// Diff source the patch belongs to.
@@ -744,6 +759,14 @@ pub enum DockData {
         patch: String,
         /// The daemon cut the patch short; a truncated patch
         /// never revalidates or rechecks (v1 skips it).
+        truncated: Truncated,
+    },
+    /// One file's patch for the Open-all diff tab.
+    DiffPatch {
+        /// Unified patch text (may be empty).
+        patch: String,
+        /// The daemon cut the patch short; the tab says so
+        /// under the body (v1 FileDiff).
         truncated: Truncated,
     },
     /// Branch base candidates (`git.branches`).
@@ -1310,6 +1333,185 @@ pub fn parse_find_patch(result: &Value) -> (String, Truncated) {
             Truncated::No
         },
     )
+}
+
+/// One painted row of a file's unified patch (v1
+/// `parseUnifiedDiff` + WordUnifiedDiff rows): a hunk
+/// header, or a numbered content line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatchRow {
+    /// `@@ -a,b +c,d @@` header, trailing context kept.
+    Hunk {
+        /// Old-side start line.
+        old_start: u64,
+        /// Old-side line count (absent count = 1).
+        old_count: u64,
+        /// New-side start line.
+        new_start: u64,
+        /// New-side line count (absent count = 1).
+        new_count: u64,
+        /// Context text after the closing `@@`, trimmed.
+        header: String,
+    },
+    /// One added/removed/context line.
+    Line {
+        /// Added, removed, or context.
+        kind: FindLineKind,
+        /// Line text without the patch sign.
+        text: String,
+        /// Old-side number (`None` on an added line).
+        old_no: Option<u64>,
+        /// New-side number (`None` on a removed line).
+        new_no: Option<u64>,
+    },
+}
+
+/// Parses one file's unified patch into paint rows (v1
+/// `shared/lib/diff.ts parseUnifiedDiff`, first file):
+/// file headers and mode lines drop, `\ No newline`
+/// drops, an empty line inside a hunk is context. A patch
+/// with no hunks paints no rows (v1 "No text changes").
+pub fn parse_patch_rows(patch: &str) -> Vec<PatchRow> {
+    let mut rows = Vec::new();
+    let mut seen_file = false;
+    let mut in_hunk = false;
+    let (mut old_no, mut new_no) = (0u64, 0u64);
+    for raw in patch.lines() {
+        if raw.starts_with("diff --git") {
+            if seen_file {
+                break;
+            }
+            seen_file = true;
+            in_hunk = false;
+            continue;
+        }
+        if !seen_file {
+            continue;
+        }
+        if raw.starts_with("new file mode")
+            || raw.starts_with("deleted file mode")
+            || raw.starts_with("rename from ")
+            || raw.starts_with("Binary files")
+            || raw.starts_with("index ")
+            || raw.starts_with("--- ")
+            || raw.starts_with("+++ ")
+            || raw.starts_with("similarity")
+            || raw.starts_with("rename to ")
+            || raw.starts_with("old mode")
+            || raw.starts_with("new mode")
+        {
+            continue;
+        }
+        if let Some(hunk) = parse_hunk_header(raw) {
+            if let PatchRow::Hunk {
+                old_start,
+                new_start,
+                ..
+            } = hunk
+            {
+                old_no = old_start;
+                new_no = new_start;
+            }
+            rows.push(hunk);
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk || raw == "\\ No newline at end of file" {
+            continue;
+        }
+        if let Some(text) = raw.strip_prefix('+') {
+            rows.push(PatchRow::Line {
+                kind: FindLineKind::Add,
+                text: text.to_owned(),
+                old_no: None,
+                new_no: Some(new_no),
+            });
+            new_no += 1;
+        } else if let Some(text) = raw.strip_prefix('-') {
+            rows.push(PatchRow::Line {
+                kind: FindLineKind::Del,
+                text: text.to_owned(),
+                old_no: Some(old_no),
+                new_no: None,
+            });
+            old_no += 1;
+        } else if raw.starts_with(' ') || raw.is_empty() {
+            rows.push(PatchRow::Line {
+                kind: FindLineKind::Ctx,
+                text: raw.get(1..).unwrap_or("").to_owned(),
+                old_no: Some(old_no),
+                new_no: Some(new_no),
+            });
+            old_no += 1;
+            new_no += 1;
+        }
+    }
+    rows
+}
+
+/// `@@ -a[,b] +c[,d] @@[ header]` (v1 `HUNK_RE`).
+fn parse_hunk_header(raw: &str) -> Option<PatchRow> {
+    let rest = raw.strip_prefix("@@ -")?;
+    let (old, rest) = rest.split_once(" +")?;
+    let (new, header) = rest.split_once(" @@")?;
+    let span = |text: &str| -> Option<(u64, u64)> {
+        match text.split_once(',') {
+            Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+            None => Some((text.parse().ok()?, 1)),
+        }
+    };
+    let (old_start, old_count) = span(old)?;
+    let (new_start, new_count) = span(new)?;
+    Some(PatchRow::Hunk {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+        header: header.trim().to_owned(),
+    })
+}
+
+/// Whether one file card in the diff tab is open (v1
+/// `diffFileOpen`): the reader's explicit toggle wins; a
+/// generated file starts collapsed, a hand-written one
+/// follows the Files-open-by-default setting.
+pub fn diff_file_open(
+    overrides: &[(String, bool)],
+    path: &str,
+    generated: On,
+    default_open: On,
+) -> bool {
+    if let Some((_, open)) = overrides.iter().find(|(kept, _)| kept == path) {
+        return *open;
+    }
+    generated == On::No && default_open == On::Yes
+}
+
+/// Flip one file card, recording the reader's choice (v1
+/// `toggleDiffFileOpen`).
+pub fn toggle_diff_file_open(
+    overrides: &mut Vec<(String, bool)>,
+    path: &str,
+    generated: On,
+    default_open: On,
+) {
+    let next = !diff_file_open(overrides, path, generated, default_open);
+    match overrides.iter_mut().find(|(kept, _)| kept == path) {
+        Some((_, open)) => *open = next,
+        None => overrides.push((path.to_owned(), next)),
+    }
+}
+
+/// Expand or collapse every listed file at once (v1
+/// `setAllDiffFilesOpen`): each gets its own explicit
+/// entry; files outside the list stay untouched.
+pub fn set_all_diff_files_open(overrides: &mut Vec<(String, bool)>, paths: &[String], open: On) {
+    for path in paths {
+        match overrides.iter_mut().find(|(kept, _)| kept == path) {
+            Some((_, kept)) => *kept = open == On::Yes,
+            None => overrides.push((path.clone(), open == On::Yes)),
+        }
+    }
 }
 
 /// Parses `git.status`.
@@ -2800,6 +3002,94 @@ mod tests {
             find_count_text(2, FIND_FILE_CAP, Truncated::No),
             "2 matches"
         );
+    }
+
+    #[test]
+    fn patch_rows_number_both_sides_like_v1() {
+        // v1 shared/lib/diff.ts parseUnifiedDiff: headers
+        // drop, counts default to 1, empty hunk line is
+        // context, no-newline marker drops, second file
+        // never paints in a one-file patch.
+        let patch = "diff --git a/src/a.ts b/src/a.ts\nindex 111..222 100644\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -9,3 +9,4 @@ fn main\n const a = 1\n-const b = 2\n+const b = 3\n+const c = 4\n\\ No newline at end of file\n@@ -20 +21 @@\n\n+tail\ndiff --git a/b.ts b/b.ts\n@@ -1 +1 @@\n+x\n";
+        let rows = parse_patch_rows(patch);
+        assert_eq!(
+            rows[0],
+            PatchRow::Hunk {
+                old_start: 9,
+                old_count: 3,
+                new_start: 9,
+                new_count: 4,
+                header: "fn main".into(),
+            }
+        );
+        let lines: Vec<&PatchRow> = rows
+            .iter()
+            .filter(|row| matches!(row, PatchRow::Line { .. }))
+            .collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(
+            lines[1],
+            &PatchRow::Line {
+                kind: FindLineKind::Del,
+                text: "const b = 2".into(),
+                old_no: Some(10),
+                new_no: None,
+            }
+        );
+        assert_eq!(
+            lines[3],
+            &PatchRow::Line {
+                kind: FindLineKind::Add,
+                text: "const c = 4".into(),
+                old_no: None,
+                new_no: Some(11),
+            }
+        );
+        // Second hunk: absent counts are 1, empty context
+        // line numbers both sides.
+        assert_eq!(
+            rows[5],
+            PatchRow::Hunk {
+                old_start: 20,
+                old_count: 1,
+                new_start: 21,
+                new_count: 1,
+                header: String::new(),
+            }
+        );
+        assert_eq!(
+            lines[4],
+            &PatchRow::Line {
+                kind: FindLineKind::Ctx,
+                text: String::new(),
+                old_no: Some(20),
+                new_no: Some(21),
+            }
+        );
+        assert!(parse_patch_rows("").is_empty());
+        assert!(parse_patch_rows("Binary files a/x and b/x differ").is_empty());
+    }
+
+    #[test]
+    fn diff_card_open_rules_match_v1() {
+        // v1 generatedFiles.ts: generated starts collapsed,
+        // hand-written follows the default, explicit toggle
+        // wins, expand/collapse-all leaves outsiders alone.
+        let mut overrides: Vec<(String, bool)> = Vec::new();
+        assert!(diff_file_open(&overrides, "a.ts", On::No, On::Yes));
+        assert!(!diff_file_open(&overrides, "a.ts", On::No, On::No));
+        assert!(!diff_file_open(&overrides, "Cargo.lock", On::Yes, On::Yes));
+        toggle_diff_file_open(&mut overrides, "Cargo.lock", On::Yes, On::Yes);
+        assert!(diff_file_open(&overrides, "Cargo.lock", On::Yes, On::Yes));
+        toggle_diff_file_open(&mut overrides, "a.ts", On::No, On::Yes);
+        assert!(!diff_file_open(&overrides, "a.ts", On::No, On::Yes));
+        set_all_diff_files_open(&mut overrides, &paths(&["a.ts", "b.ts"]), On::Yes);
+        assert!(diff_file_open(&overrides, "a.ts", On::No, On::No));
+        assert!(diff_file_open(&overrides, "b.ts", On::No, On::No));
+        assert!(diff_file_open(&overrides, "Cargo.lock", On::Yes, On::Yes));
+        set_all_diff_files_open(&mut overrides, &paths(&["a.ts"]), On::No);
+        assert!(!diff_file_open(&overrides, "a.ts", On::No, On::Yes));
+        assert!(diff_file_open(&overrides, "b.ts", On::No, On::No));
     }
 
     #[test]
