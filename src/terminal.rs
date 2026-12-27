@@ -6385,7 +6385,7 @@ mod tests {
                 .filter_map(|row| {
                     row.exit_code.map(|code| {
                         let text: String = row.runs.iter().map(|run| run.text.as_str()).collect();
-                        (text.trim_end().to_owned(), code)
+                        (text.trim().to_owned(), code)
                     })
                 })
                 .collect::<Vec<_>>()
