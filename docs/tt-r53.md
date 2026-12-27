@@ -75,9 +75,18 @@ element per row.
   anchored / short), anchor math, window rows
   in order, row-cap batch trim to 24,000 oldest
   first, cell-cap drain to 6M.
-- `cargo fmt --check` clean. Local cargo sat
-  behind the other r53 lanes (shared-target
-  queue + disk quota); CI is the gate of record.
+- `cargo fmt --check` clean. CI `52164820651`
+  linux green (fmt + clippy `-D warnings` + test
+  incl. the new cap/window test + snaps; windows
+  in progress at record, no windows claim; local
+  cargo sat behind the other r53 lanes, CI is
+  the gate of record). First CI rounds fixed
+  clippy expects and exposed a pre-existing mark
+  bug: 2J kept row identity, so a shell finish
+  after the clear stamped the blank row — the
+  legacy lines view hid it, paint-row marks
+  exposed it; cleared rows now drop the pending
+  command.
 
 ## Left (named, not hidden)
 
