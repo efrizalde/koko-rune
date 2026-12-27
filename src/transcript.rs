@@ -1411,26 +1411,42 @@ fn member_rows(tools: &[ToolCall], t: Tokens, find: &mut Option<FindPaint>, tens
         } else {
             tool.label.clone()
         };
-        let mut line = row()
-            .h(24.0)
-            .items_center()
-            .gap(8.0)
-            .pl(indent)
-            .child(tool_icon(tool, ctx.t))
-            .child(
-                label(
-                    &text,
-                    13.5,
-                    400.0,
-                    if tool.is_error && !tool.result_unknown {
-                        ctx.t.red
-                    } else {
-                        ctx.t.dim(0.78)
-                    },
-                )
-                .shrink()
-                .truncate(),
-            );
+        let mut line = row().h(24.0).items_center().gap(8.0).pl(indent);
+        // A read of an image opens the viewer on
+        // press (v1 file chip); other rows stay
+        // plain, seeded paint unchanged.
+        if let Some(read) = image_read(tool) {
+            let name = read
+                .path
+                .rsplit(['\\', '/'])
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("Image")
+                .to_owned();
+            line = line
+                .key(format!("image-read-{}", tool.id))
+                .role("button")
+                .label(format!("Open {name}"))
+                .hover(ctx.t.wash(0.037))
+                .radius(6.0)
+                .on_press(move |s: &mut State| {
+                    crate::open_image_read(s, read.clone());
+                });
+        }
+        let mut line = line.child(tool_icon(tool, ctx.t)).child(
+            label(
+                &text,
+                13.5,
+                400.0,
+                if tool.is_error && !tool.result_unknown {
+                    ctx.t.red
+                } else {
+                    ctx.t.dim(0.78)
+                },
+            )
+            .shrink()
+            .truncate(),
+        );
         if !tool.is_error
             && let Some((additions, deletions)) = tool_line_counts(tool)
             && (additions > 0 || deletions > 0)
@@ -5597,6 +5613,217 @@ fn member_label(call: &ToolCall) -> String {
     activity.text()
 }
 
+/// The saved picture a read result carries (v1
+/// `ThreadImagePreview` result arm): stored bytes
+/// outside the event log, or inline base64. A Read
+/// can outlive its temporary file, so the viewer
+/// opens this before asking the daemon for `path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResultImage {
+    /// `koko://asset/<hash>` (v1 `mediaSource`).
+    Asset(String),
+    /// Decoded inline bytes (data URL / base64 part).
+    Inline(Vec<u8>),
+}
+
+/// A read-of-image member row the viewer can open
+/// (v1 WorkRun `FileChip` + `resultImage`): the file
+/// as named, plus the one saved result picture when
+/// the call settled clean with exactly one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImageRead {
+    /// Path as the call named it (daemon image route).
+    pub path: String,
+    /// Saved result picture, when v1 would use it.
+    pub result: Option<ResultImage>,
+}
+
+/// Viewer target for one member row, or `None` when
+/// the row is not a read of an image (v1: only the
+/// image file chip opens the viewer; a failed read
+/// still opens by path, its result never counts).
+pub(crate) fn image_read(call: &ToolCall) -> Option<ImageRead> {
+    let tense = if call.complete {
+        Tense::Settled
+    } else {
+        Tense::Live
+    };
+    if !tool_activity(call, tense).image {
+        return None;
+    }
+    let input = parse_input(&call.input);
+    let path = input_string(&input, &["file_path", "filePath", "path"])
+        .or_else(|| location_paths(&input).into_iter().next())
+        .or_else(|| input_string(&input, &["title"]).filter(|title| is_image_path(title)))
+        .unwrap_or_default();
+    let result = if call.is_error {
+        None
+    } else {
+        let sources = response_images(&parse_input(&call.output));
+        match sources.as_slice() {
+            [only] => classify_result_image(only),
+            _ => None,
+        }
+    };
+    if path.is_empty() && result.is_none() {
+        return None;
+    }
+    Some(ImageRead { path, result })
+}
+
+/// v1 `imageSource` arms the viewer can paint
+/// without a fetch by path: asset and inline.
+fn classify_result_image(source: &str) -> Option<ResultImage> {
+    if let Some(id) = source.strip_prefix("koko://asset/")
+        && !id.is_empty()
+        && id.len() <= 80
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Some(ResultImage::Asset(id.to_owned()));
+    }
+    let rest = source.strip_prefix("data:image/")?;
+    let (mime, data) = rest.split_once(";base64,")?;
+    if !["png", "jpg", "jpeg", "gif", "webp", "avif"]
+        .iter()
+        .any(|known| mime.eq_ignore_ascii_case(known))
+    {
+        return None;
+    }
+    crate::terminal::base64_decode(data.trim())
+        .filter(|bytes| !bytes.is_empty())
+        .map(ResultImage::Inline)
+}
+
+/// Image mime words v1 `responseImages` accepts.
+fn image_mime(value: &str) -> bool {
+    value
+        .to_ascii_lowercase()
+        .strip_prefix("image/")
+        .is_some_and(|sub| ["png", "jpg", "jpeg", "gif", "webp", "avif"].contains(&sub))
+}
+
+/// Stored-bytes reference (v1 `mediaRef`): the sole
+/// `koko_media` key, 64-hex hash, image mime.
+fn media_ref_source(value: &serde_json::Value) -> Option<String> {
+    let record = value.as_object()?;
+    if record.len() != 1 {
+        return None;
+    }
+    let media = record.get("koko_media")?.as_object()?;
+    let hash = media.get("hash")?.as_str()?;
+    let mime = media.get("mime")?.as_str()?;
+    (hash.len() == 64
+        && hash
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        && image_mime(mime))
+    .then(|| format!("koko://asset/{hash}"))
+}
+
+/// Pictures a tool result carries (v1
+/// `responseImages`, source strings deduped, depth
+/// and count bounded as v1; the Codex
+/// `contentItems`/`previewImage` transport unwrap
+/// is not ported yet).
+fn response_images(output: &serde_json::Value) -> Vec<String> {
+    fn visit(value: &serde_json::Value, depth: usize, found: &mut Vec<String>) {
+        if depth > 10 || found.len() >= 32 {
+            return;
+        }
+        match value {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    visit(item, depth + 1, found);
+                }
+            }
+            serde_json::Value::Object(record) => {
+                let raw = record
+                    .get("source")
+                    .and_then(serde_json::Value::as_object)
+                    .unwrap_or(record);
+                fn text<'a>(fields: &'a Fields, key: &str) -> Option<&'a str> {
+                    fields.get(key).and_then(serde_json::Value::as_str)
+                }
+                let mime = text(raw, "mimeType")
+                    .or_else(|| text(raw, "media_type"))
+                    .or_else(|| text(raw, "mime"))
+                    .unwrap_or_default();
+                let stored = [
+                    raw.get("data"),
+                    raw.get("base64"),
+                    record.get("result"),
+                    raw.get("url"),
+                    record.get("image_url"),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(media_ref_source);
+                let kind = text(record, "type").unwrap_or_default();
+                let source = if let Some(stored) = stored {
+                    Some(stored)
+                } else if kind == "image"
+                    && let Some(data) = text(raw, "data")
+                    && image_mime(mime)
+                {
+                    Some(format!("data:{mime};base64,{data}"))
+                } else if image_mime(mime)
+                    && let Some(url) = text(raw, "url")
+                {
+                    Some(url.to_owned())
+                } else if let Some(data) = text(raw, "base64")
+                    && let Some(kind) = text(raw, "type")
+                    && image_mime(kind)
+                {
+                    // Claude's Read repeats the picture as
+                    // `file: { base64, type }`; same bytes,
+                    // same source, shown once.
+                    Some(format!("data:{kind};base64,{data}"))
+                } else if kind == "image"
+                    && text(raw, "type") == Some("url")
+                    && let Some(url) = text(raw, "url")
+                {
+                    Some(url.to_owned())
+                } else if kind == "imageGeneration"
+                    && let Some(result) = text(record, "result")
+                {
+                    let format = match text(record, "outputFormat") {
+                        Some("jpeg") => "jpeg",
+                        Some("webp") => "webp",
+                        _ => "png",
+                    };
+                    Some(format!("data:image/{format};base64,{result}"))
+                } else if (kind == "imageView" || kind == "imageGeneration")
+                    && let Some(path) = text(record, "path")
+                {
+                    Some(path.to_owned())
+                } else {
+                    None
+                };
+                if let Some(source) = source
+                    && !found.contains(&source)
+                {
+                    found.push(source);
+                }
+                if media_ref_source(value).is_some() {
+                    return;
+                }
+                for (key, child) in record {
+                    if !["data", "result", "base64"].contains(&key.as_str())
+                        || child.is_object()
+                        || child.is_array()
+                    {
+                        visit(child, depth + 1, found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    visit(output, 0, &mut found);
+    found
+}
+
 /// v1 `clockDuration`: "18s", "1m 12s", "2m", "1h 5m", "1h".
 #[must_use]
 pub fn clock_duration(ms: i64) -> String {
@@ -7336,6 +7563,55 @@ mod tests {
             changed_paths(&json!({"input": "[src/a.ts#abcd]"}), ChangedFor::Other),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn image_read_opens_only_image_reads_with_saved_result() {
+        // Plain read: path as named, no result.
+        let plain = settled_call("Read", json!({"file_path": "/w/shots/a.png"}));
+        let read = image_read(&plain).expect("image read");
+        assert_eq!(read.path, "/w/shots/a.png");
+        assert_eq!(read.result, None);
+        // Non-image read and edits never open.
+        assert!(image_read(&settled_call("Read", json!({"file_path": "/w/a.ts"}))).is_none());
+        assert!(image_read(&settled_call("Edit", json!({"file_path": "/w/a.png"}))).is_none());
+        // Claude result repeats the picture inline
+        // (file.base64 + type, deduped with the part).
+        let mut inline = plain.clone();
+        inline.output = json!({"content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
+            {"type": "image", "file": {"base64": "aGk=", "type": "image/png"}}
+        ]}).to_string();
+        assert_eq!(
+            image_read(&inline).expect("inline").result,
+            Some(ResultImage::Inline(b"hi".to_vec()))
+        );
+        // Stored bytes stand as koko_media (#298).
+        let hash = "a".repeat(64);
+        let mut stored = plain.clone();
+        stored.output = json!({"content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+             "data": {"koko_media": {"hash": hash, "mime": "image/png", "size": 3}}}}
+        ]})
+        .to_string();
+        assert_eq!(
+            image_read(&stored).expect("stored").result,
+            Some(ResultImage::Asset("a".repeat(64)))
+        );
+        // Two distinct pictures: no single result
+        // image (v1 screenshots.length === 1 gate);
+        // a failed read keeps the path, drops result.
+        let mut two = plain;
+        two.output = json!({"content": [
+            {"type": "image", "source": {"media_type": "image/png", "data": "aGk="}},
+            {"type": "image", "source": {"media_type": "image/png", "data": "aG8="}}
+        ]})
+        .to_string();
+        assert_eq!(image_read(&two).expect("two").result, None);
+        let mut failed = inline;
+        failed.is_error = true;
+        let read = image_read(&failed).expect("failed still opens by path");
+        assert_eq!(read.result, None);
     }
 
     #[test]
