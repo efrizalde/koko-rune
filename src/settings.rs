@@ -528,6 +528,15 @@ const SEARCH_ENTRIES: &[SearchEntry] = &[
         keywords: "thread titles recaps generate provider",
         tab: 0,
     },
+    // Storage > Worktrees (v1 a29d4c6 sections.ts),
+    // landing on the Storage tab.
+    SearchEntry {
+        id: "storage-worktrees",
+        section: "storage-worktrees",
+        title: "Worktrees",
+        keywords: "worktrees checkouts disk space free up remove clean branches",
+        tab: STORAGE_TAB,
+    },
     // Agent providers (v1 sections.ts at 7d6028d).
     SearchEntry {
         id: "muse",
@@ -1522,6 +1531,20 @@ pub enum Call {
     /// `storage.reclaim {}`: start compacting (v1
     /// Reclaim space / Try again press).
     StorageReclaim,
+    /// `storage.worktrees {}`: every Koko-managed
+    /// worktree (v1 a29d4c6 StorageWorktrees, asked on
+    /// Storage entry when the daemon lists the feature).
+    StorageWorktrees,
+    /// `storage.worktrees.free {paths, project_id?}`:
+    /// remove the safe rows in the current view; the
+    /// daemon re-checks each just before removal.
+    StorageWorktreesFree {
+        paths: Vec<String>,
+        project_id: Option<String>,
+    },
+    /// `cleanup.worktree.usage {path}`: measure one
+    /// unmeasured row, one at a time (v1 effect).
+    WorktreeUsage(String),
     /// `computer.status {}`: Computer use driver status
     /// (v1 Computer.tsx poll on tab entry).
     ComputerStatus,
@@ -1629,6 +1652,15 @@ impl Call {
             Self::ScheduleMarkSeen(id) => ("schedules.mark_seen", json!({ "id": id })),
             Self::StorageStats => ("storage.stats", json!({})),
             Self::StorageReclaim => ("storage.reclaim", json!({})),
+            Self::StorageWorktrees => ("storage.worktrees", json!({})),
+            Self::StorageWorktreesFree { paths, project_id } => {
+                let mut params = json!({ "paths": paths });
+                if let Some(project_id) = project_id {
+                    params["project_id"] = json!(project_id);
+                }
+                ("storage.worktrees.free", params)
+            }
+            Self::WorktreeUsage(path) => ("cleanup.worktree.usage", json!({ "path": path })),
             Self::ComputerStatus => ("computer.status", json!({})),
             Self::Memory(call) => call.rpc(),
         }
@@ -1652,6 +1684,8 @@ impl Call {
                 | Self::SchedulePreview { .. }
                 | Self::ScheduleAccounts
                 | Self::StorageStats
+                | Self::StorageWorktrees
+                | Self::WorktreeUsage(_)
                 | Self::ComputerStatus
         )
     }
@@ -3076,6 +3110,32 @@ pub struct Settings {
     /// A `storage.reclaim` press is awaiting its settle
     /// (v1 `starting` busy guard).
     pub storage_starting: bool,
+    /// `daemon.info` features carry `storage.worktrees.v1`
+    /// (v1 a29d4c6 `supportsStorageWorktrees`); the
+    /// Worktrees section paints only then.
+    pub worktrees_supported: bool,
+    /// Last `storage.worktrees` answer; `None` = not read
+    /// yet (v1 loading line under the total row).
+    pub worktrees: Option<Vec<crate::storage_rpc::Worktree>>,
+    /// The worktrees read refused (v1 error line).
+    pub worktrees_error: bool,
+    /// Project filter; `None` = All projects (v1 `ALL`).
+    pub wt_project: Option<String>,
+    /// Show filter: 0 All, 1 Can be freed, 2 Kept.
+    pub wt_show: usize,
+    /// Free-up confirm dialog open (v1 `confirming`).
+    pub wt_confirming: bool,
+    /// A `storage.worktrees.free` press is awaiting its
+    /// settle (v1 `freeing` busy guard).
+    pub wt_freeing: bool,
+    /// Last free-up outcome line (v1 `outcome`).
+    pub wt_outcome: Option<String>,
+    /// Free-up refusal kept in the dialog (v1 toasts;
+    /// no toast surface here, as with history clear).
+    pub wt_free_error: Option<String>,
+    /// Path whose `cleanup.worktree.usage` measure is in
+    /// flight; sizes fill one at a time (v1 effect).
+    pub wt_measuring: Option<String>,
     /// Storage > Reset Koko dialog step (v1 FactoryReset).
     pub reset_step: ResetStep,
     /// Typed confirmation word (v1 `typed`).
@@ -3378,6 +3438,16 @@ impl Default for Settings {
             memory: crate::pals_memory::MemoryState::default(),
             storage_error: false,
             storage_starting: false,
+            worktrees_supported: false,
+            worktrees: None,
+            worktrees_error: false,
+            wt_project: None,
+            wt_show: 0,
+            wt_confirming: false,
+            wt_freeing: false,
+            wt_outcome: None,
+            wt_free_error: None,
+            wt_measuring: None,
             reset_step: ResetStep::Closed,
             reset_typed: TextEdit::default(),
             reset_phase: None,
@@ -5601,6 +5671,54 @@ impl Settings {
                 }
                 self.queue_call(Call::StorageStats);
             }
+            (Call::StorageWorktrees, Ok(value)) => {
+                self.worktrees = Some(crate::storage_rpc::Worktree::parse_list(&value));
+                self.worktrees_error = false;
+                self.queue_next_worktree_measure();
+            }
+            (Call::StorageWorktrees, Err(_)) => {
+                self.worktrees_error = true;
+            }
+            (Call::WorktreeUsage(path), result) => {
+                // A folder that vanished keeps "measuring"
+                // off its row: size 0 paints blank (v1).
+                let (total, build) = match &result {
+                    Ok(value) => (
+                        value
+                            .get("total_bytes")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0),
+                        value
+                            .get("build_output_bytes")
+                            .and_then(serde_json::Value::as_u64),
+                    ),
+                    Err(_) => (0, Some(0)),
+                };
+                if let Some(rows) = &mut self.worktrees {
+                    for row in rows.iter_mut().filter(|row| &row.path == path) {
+                        if row.estimated_bytes.is_none() {
+                            row.estimated_bytes = Some(total);
+                            row.build_output_bytes = build;
+                        }
+                    }
+                }
+                if self.wt_measuring.as_deref() == Some(path.as_str()) {
+                    self.wt_measuring = None;
+                }
+                self.queue_next_worktree_measure();
+            }
+            (Call::StorageWorktreesFree { .. }, Ok(value)) => {
+                self.wt_freeing = false;
+                self.wt_confirming = false;
+                self.wt_free_error = None;
+                self.wt_outcome = Some(crate::storage_rpc::free_up_outcome(&value));
+                // v1 refresh() after a free-up.
+                self.queue_call(Call::StorageWorktrees);
+            }
+            (Call::StorageWorktreesFree { .. }, Err(reason)) => {
+                self.wt_freeing = false;
+                self.wt_free_error = Some(reason);
+            }
             (Call::ComputerStatus, Ok(value)) => {
                 self.computer = Some(crate::computer_rpc::ComputerStatus::parse(&value));
                 self.computer_error = false;
@@ -7352,6 +7470,86 @@ impl Settings {
         true
     }
 
+    /// Safe rows in the current project view: what
+    /// free-up would remove (v1 `safeWorktrees` over
+    /// `inProject`; the show filter does not narrow it).
+    pub fn wt_safe_rows(&self) -> Vec<&crate::storage_rpc::Worktree> {
+        self.worktrees
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|row| {
+                self.wt_project
+                    .as_deref()
+                    .is_none_or(|project| row.project_id == project)
+                    && row.health == crate::storage_rpc::WorktreeHealth::Safe
+            })
+            .collect()
+    }
+
+    /// Scope name for the total row / confirm body
+    /// (v1 `scopeName`).
+    pub fn wt_scope_name(&self) -> String {
+        match &self.wt_project {
+            None => "all projects".to_owned(),
+            Some(project) => self
+                .worktrees
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|row| &row.project_id == project)
+                .map_or_else(|| "this project".to_owned(), |row| row.project_name.clone()),
+        }
+    }
+
+    /// Confirm-dialog "Free up" pressed: true when the
+    /// caller should queue the free call (v1 guard: no
+    /// client, already freeing, or nothing safe = no
+    /// call). Paths/project snapshot the current view.
+    fn press_free_worktrees(&mut self, connected: On) -> bool {
+        if connected == On::No || self.wt_freeing {
+            return false;
+        }
+        let paths: Vec<String> = self
+            .wt_safe_rows()
+            .iter()
+            .map(|row| row.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return false;
+        }
+        self.wt_freeing = true;
+        self.wt_free_error = None;
+        self.queue_call(Call::StorageWorktreesFree {
+            paths,
+            project_id: self.wt_project.clone(),
+        });
+        true
+    }
+
+    /// Fill in sizes for rows the daemon hasn't measured
+    /// yet, one at a time (v1 measuring effect; missing
+    /// folders are never measured).
+    fn queue_next_worktree_measure(&mut self) {
+        if self.wt_measuring.is_some() {
+            return;
+        }
+        let next = self
+            .worktrees
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|row| {
+                row.estimated_bytes.is_none()
+                    && row.health != crate::storage_rpc::WorktreeHealth::Missing
+            });
+        if let Some(row) = next {
+            let path = row.path.clone();
+            self.wt_measuring = Some(path.clone());
+            self.queue_call(Call::WorktreeUsage(path));
+        }
+    }
+
     /// `storage.reclaim.progress` push (v1
     /// `useStorageStats` notification leg): merge the
     /// status into the held sizes so the meter moves
@@ -7882,6 +8080,17 @@ fn nav(s: &State, t: Tokens) -> El {
                             .any(|out| matches!(out, Out::Call(Call::StorageStats)));
                         if s.client.is_some() && !stats_asked {
                             s.settings.queue_call(Call::StorageStats);
+                        }
+                        // v1 StorageWorktrees mounts beside
+                        // the sizes when the daemon lists
+                        // the feature: fresh list on entry.
+                        let wt_asked = s
+                            .settings
+                            .outbox
+                            .iter()
+                            .any(|out| matches!(out, Out::Call(Call::StorageWorktrees)));
+                        if s.client.is_some() && s.settings.worktrees_supported && !wt_asked {
+                            s.settings.queue_call(Call::StorageWorktrees);
                         }
                     }
                     if i == COMPUTER_TAB {
@@ -13893,6 +14102,296 @@ fn start_factory_reset(s: &mut State) {
     s.settings.outbox.push(Out::FactoryReset);
 }
 
+/// Storage > Worktrees (v1 a29d4c6
+/// settings/StorageWorktrees.tsx): every Koko-managed
+/// worktree by project, status + conversations +
+/// estimated size, free-up removes only the safe ones
+/// in the current view behind a confirm dialog; the
+/// daemon decides what is safe and re-checks each just
+/// before removal. Paints only when the daemon lists
+/// `storage.worktrees.v1`. Project filter cycles on
+/// press (house select seam; popover owed with the
+/// other cycle selects); loading paints its label
+/// where v1 paints a skeleton bar (skeletons owed).
+fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
+    use crate::storage_rpc::{WorktreeHealth, format_bytes, free_up_label, group_worktrees};
+    let st = &s.settings;
+    if !st.worktrees_supported {
+        return None;
+    }
+    let rows: &[crate::storage_rpc::Worktree] = st.worktrees.as_deref().unwrap_or_default();
+    let in_project: Vec<&crate::storage_rpc::Worktree> = rows
+        .iter()
+        .filter(|row| {
+            st.wt_project
+                .as_deref()
+                .is_none_or(|project| row.project_id == project)
+        })
+        .collect();
+    let safe = st.wt_safe_rows();
+    let visible: Vec<&crate::storage_rpc::Worktree> = in_project
+        .iter()
+        .copied()
+        .filter(|row| match st.wt_show {
+            1 => row.health == WorktreeHealth::Safe,
+            2 => row.health != WorktreeHealth::Safe,
+            _ => true,
+        })
+        .collect();
+    // Filters accessory (v1: only once rows exist).
+    let filters = if rows.is_empty() {
+        None
+    } else {
+        let mut bar = row().items_center().gap(8.0);
+        let groups = group_worktrees(rows);
+        if groups.len() > 1 {
+            let current = st.wt_project.as_ref().map_or_else(
+                || "All projects".to_owned(),
+                |project| {
+                    groups
+                        .iter()
+                        .find(|group| &group.0 == project)
+                        .map_or_else(|| "All projects".to_owned(), |group| group.1.clone())
+                },
+            );
+            let cycle: Vec<Option<String>> = std::iter::once(None)
+                .chain(groups.iter().map(|group| Some(group.0.clone())))
+                .collect();
+            bar = bar.child(button(
+                "storage-worktrees-project",
+                &current,
+                t,
+                move |s: &mut State| {
+                    let at = cycle
+                        .iter()
+                        .position(|choice| choice == &s.settings.wt_project)
+                        .unwrap_or(0);
+                    s.settings.wt_project = cycle[(at + 1) % cycle.len()].clone();
+                    s.settings.wt_outcome = None;
+                },
+            ));
+        }
+        let options = [
+            format!("All {}", in_project.len()),
+            format!("Can be freed {}", safe.len()),
+            format!("Kept {}", in_project.len() - safe.len()),
+        ];
+        let mut track = row()
+            .key("storage-worktrees-show")
+            .h(28.0)
+            .items_center()
+            .padding(2.0)
+            .gap(2.0)
+            .radius(14.0)
+            .fill(t.wash(if t.dark { 0.06 } else { 0.05 }));
+        for (i, name) in options.iter().enumerate() {
+            let on = i == st.wt_show;
+            track = track.child(
+                row()
+                    .key(format!("storage-worktrees-show-{i}"))
+                    .role("button")
+                    .label(name.clone())
+                    .a11y_selected(on)
+                    .h(24.0)
+                    .items_center()
+                    .px(12.5)
+                    .radius(12.0)
+                    .fill(if on {
+                        accent(t).alpha(if t.dark { 0.16 } else { 0.12 })
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(t.wash(0.05))
+                    .on_press(move |s: &mut State| s.settings.wt_show = i)
+                    .child(label(
+                        name,
+                        13.0,
+                        500.0,
+                        if on { accent_fg(t) } else { t.dim(0.68) },
+                    )),
+            );
+        }
+        Some(bar.child(track))
+    };
+    let total_desc = if st.worktrees_error {
+        "Koko could not read the worktrees. Reopen this page to try again.".to_owned()
+    } else if st.worktrees.is_none() {
+        "Loading worktrees".to_owned()
+    } else {
+        format!(
+            "{}. Sizes are estimates.",
+            crate::storage_rpc::worktrees_total_line(&in_project)
+        )
+    };
+    let mut desc = col().gap(2.0).child(storage_desc(&total_desc, t));
+    if let Some(outcome) = &st.wt_outcome {
+        desc = desc.child(
+            label(outcome, 14.0, 400.0, t.text)
+                .font(font(14.0, 400.0).lh(21.7))
+                .wrap()
+                .w(451.0)
+                .shrink(),
+        );
+    }
+    let title = if st.wt_project.is_none() {
+        "All worktrees".to_owned()
+    } else {
+        st.wt_scope_name()
+    };
+    let control = if safe.is_empty() {
+        el()
+    } else {
+        button(
+            "storage-worktrees-free",
+            &free_up_label(safe.len()),
+            t,
+            |s: &mut State| {
+                s.settings.wt_outcome = None;
+                s.settings.wt_free_error = None;
+                s.settings.wt_confirming = true;
+            },
+        )
+    };
+    let mut painted = vec![storage_row(&title, desc, control, t)];
+    // Group headers only in the all-projects view (v1).
+    let visible_owned: Vec<crate::storage_rpc::Worktree> =
+        visible.iter().map(|row| (*row).clone()).collect();
+    for group in group_worktrees(&visible_owned) {
+        if st.wt_project.is_none() {
+            painted.push(setting_row(
+                &group.1,
+                if group.4 > 0 { "Measuring…" } else { "" },
+                label(
+                    &if group.3 > 0 {
+                        format!("about {}", format_bytes(group.3))
+                    } else {
+                        String::new()
+                    },
+                    14.0,
+                    400.0,
+                    t.dim(0.62),
+                ),
+                t,
+            ));
+        }
+        for &at in &group.2 {
+            let row = &visible_owned[at];
+            let size = match row.estimated_bytes {
+                None => "Measuring…".to_owned(),
+                Some(bytes) if bytes > 0 => format_bytes(bytes),
+                Some(_) => String::new(),
+            };
+            let status = col()
+                .gap(2.0)
+                .child(row().justify_end().child(label(
+                    row.health.label(),
+                    13.0,
+                    500.0,
+                    if row.health == WorktreeHealth::Safe {
+                        t.green
+                    } else {
+                        t.dim(0.62)
+                    },
+                )))
+                .child(
+                    row()
+                        .justify_end()
+                        .child(label(&size, 13.0, 400.0, t.dim(0.62))),
+                );
+            painted.push(storage_row(
+                &row.branch,
+                col().gap(2.0).child(storage_desc(&row.detail(), t)).child(
+                    label(&row.path, 12.0, 400.0, t.dim(0.45))
+                        .font(font(12.0, 400.0).lh(18.0))
+                        .truncate()
+                        .w(451.0)
+                        .shrink(),
+                ),
+                status,
+                t,
+            ));
+        }
+    }
+    Some(section_trailing("Worktrees", filters, painted, t))
+}
+
+/// Free-up confirm (v1 AlertDialog 448: title
+/// "Free up N worktrees?", body `freeUpBody`, Cancel
+/// outline / Free up destructive; busy while freeing,
+/// a refusal stays in the dialog).
+fn worktrees_free_dialog(s: &State, t: Tokens) -> El {
+    let st = &s.settings;
+    let safe = st.wt_safe_rows();
+    let title = format!("{}?", crate::storage_rpc::free_up_label(safe.len()));
+    let body = crate::storage_rpc::free_up_body(&safe, &st.wt_scope_name());
+    let mut panel = col()
+        .key("storage-worktrees-confirm")
+        .w(448.0)
+        .radius(22.0)
+        .fill(t.popover)
+        .border(1.0, t.wash(0.10))
+        .shadow(8.0, 40.0, Color::BLACK.alpha(0.25))
+        .clip_rounded(22.0)
+        .child(
+            col()
+                .gap(6.0)
+                .px(16.0)
+                .pt(16.0)
+                .pb(8.0)
+                .child(label(&title, 18.0, 600.0, t.text).wrap())
+                .child(label(&body, 14.0, 400.0, t.dim(0.68)).wrap()),
+        );
+    if let Some(error) = &st.wt_free_error {
+        panel = panel.child(label(error, 13.0, 400.0, t.red).wrap().px(16.0).pt(8.0));
+    }
+    let footer = row()
+        .gap(8.0)
+        .child(reset_dialog_button(
+            "storage-worktrees-cancel",
+            "Cancel",
+            if st.wt_freeing {
+                ResetButton::Disabled
+            } else {
+                ResetButton::Secondary
+            },
+            t,
+            |s: &mut State| {
+                if !s.settings.wt_freeing {
+                    s.settings.wt_confirming = false;
+                }
+            },
+        ))
+        .child(reset_dialog_button(
+            "storage-worktrees-confirm-free",
+            "Free up",
+            if st.wt_freeing {
+                ResetButton::Disabled
+            } else {
+                ResetButton::Destructive
+            },
+            t,
+            |s: &mut State| {
+                s.settings.press_free_worktrees(s.client.is_some().into());
+            },
+        ));
+    panel = panel.child(
+        row()
+            .justify_end()
+            .items_center()
+            .px(16.0)
+            .py(12.0)
+            .child(footer),
+    );
+    col()
+        .key("storage-worktrees-scrim")
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.6))
+        .child(panel)
+        .absolute(0.0, 0.0)
+}
+
 fn storage_pane(s: &State, t: Tokens) -> Vec<El> {
     let st = &s.settings;
     let total = s.rest.term.history_total;
@@ -13962,22 +14461,23 @@ fn storage_pane(s: &State, t: Tokens) -> Vec<El> {
             .shrink(),
         );
     }
-    let mut sections = vec![
-        section("Storage", storage_rows(s, t), t),
-        section(
-            "Terminal command history",
-            vec![
-                row()
-                    .items_center()
-                    .gap(20.0)
-                    .px(18.0)
-                    .py(16.0)
-                    .child(history_text)
-                    .child(control),
-            ],
-            t,
-        ),
-    ];
+    let mut sections = vec![section("Storage", storage_rows(s, t), t)];
+    if let Some(worktrees) = worktrees_section(s, t) {
+        sections.push(worktrees);
+    }
+    sections.push(section(
+        "Terminal command history",
+        vec![
+            row()
+                .items_center()
+                .gap(20.0)
+                .px(18.0)
+                .py(16.0)
+                .child(history_text)
+                .child(control),
+        ],
+        t,
+    ));
     if crate::bundle::can_factory_reset() {
         sections.push(reset_section(t));
     }
@@ -16588,6 +17088,9 @@ fn code_digits(code: &str, expired: On, t: Tokens) -> El {
 pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     if s.settings.reset_step != ResetStep::Closed {
         return Some(factory_reset_dialog(s, t));
+    }
+    if s.settings.wt_confirming {
+        return Some(worktrees_free_dialog(s, t));
     }
     if s.settings.pair.is_some() {
         return Some(pair_dialog(s, t));
@@ -22440,6 +22943,98 @@ mod tests {
         assert!(bare.storage.is_none() && bare.outbox.is_empty());
         bare.apply_reclaim_progress(Reclaim::Failed);
         assert_eq!(bare.outbox, vec![Out::Call(Call::StorageStats)]);
+    }
+
+    #[test]
+    fn storage_worktrees_list_measure_and_free_fold_like_v1() {
+        let mut st = Settings::default();
+        assert_eq!(
+            Call::StorageWorktrees.rpc(),
+            ("storage.worktrees", serde_json::json!({}))
+        );
+        assert!(!Call::StorageWorktrees.is_mutation());
+        assert!(!Call::WorktreeUsage("/w/a".to_owned()).is_mutation());
+        let free = Call::StorageWorktreesFree {
+            paths: vec!["/w/a".to_owned()],
+            project_id: Some("p1".to_owned()),
+        };
+        assert!(free.is_mutation());
+        assert_eq!(
+            free.rpc(),
+            (
+                "storage.worktrees.free",
+                serde_json::json!({"paths": ["/w/a"], "project_id": "p1"})
+            )
+        );
+        // List lands: unmeasured non-missing rows measure
+        // one at a time, missing never does.
+        st.apply_call(
+            &Call::StorageWorktrees,
+            Ok(serde_json::json!({"worktrees": [
+                {"path": "/w/a", "project_id": "p1", "project_name": "Alpha",
+                 "branch": "koko/a", "health": "safe", "threads": []},
+                {"path": "/w/b", "project_id": "p1", "project_name": "Alpha",
+                 "branch": "koko/b", "health": "dirty", "threads": []},
+                {"path": "/w/c", "project_id": "p2", "project_name": "Beta",
+                 "branch": "koko/c", "health": "missing", "threads": []},
+            ]})),
+        );
+        assert_eq!(
+            st.outbox,
+            vec![Out::Call(Call::WorktreeUsage("/w/a".to_owned()))]
+        );
+        st.outbox.clear();
+        st.apply_call(
+            &Call::WorktreeUsage("/w/a".to_owned()),
+            Ok(serde_json::json!({"total_bytes": 100, "build_output_bytes": 40})),
+        );
+        assert_eq!(
+            st.worktrees.as_ref().map(|rows| rows[0].estimated_bytes),
+            Some(Some(100))
+        );
+        assert_eq!(
+            st.outbox,
+            vec![Out::Call(Call::WorktreeUsage("/w/b".to_owned()))]
+        );
+        st.outbox.clear();
+        // Refused measure settles size 0 and stops (v1);
+        // the missing row is never queued.
+        st.apply_call(&Call::WorktreeUsage("/w/b".to_owned()), Err("gone".into()));
+        assert_eq!(
+            st.worktrees.as_ref().map(|rows| rows[1].estimated_bytes),
+            Some(Some(0))
+        );
+        assert!(st.outbox.is_empty() && st.wt_measuring.is_none());
+        // Free press: guards, scope snapshot, busy latch.
+        assert!(!st.press_free_worktrees(On::No));
+        st.wt_project = Some("p2".to_owned());
+        assert!(!st.press_free_worktrees(On::Yes));
+        st.wt_project = Some("p1".to_owned());
+        st.wt_confirming = true;
+        assert!(st.press_free_worktrees(On::Yes));
+        assert!(!st.press_free_worktrees(On::Yes));
+        assert_eq!(st.outbox, vec![Out::Call(free.clone())]);
+        st.outbox.clear();
+        // Refusal keeps the dialog up with the reason.
+        st.apply_call(&free, Err("daemon said no".to_owned()));
+        assert!(st.wt_confirming && !st.wt_freeing);
+        assert_eq!(st.wt_free_error.as_deref(), Some("daemon said no"));
+        // Success closes, words the outcome, refreshes.
+        assert!(st.press_free_worktrees(On::Yes));
+        st.outbox.clear();
+        st.apply_call(
+            &free,
+            Ok(serde_json::json!({
+                "removed": [{"path": "/w/a", "estimated_bytes": 100}],
+                "kept": [],
+            })),
+        );
+        assert!(!st.wt_confirming && !st.wt_freeing);
+        assert_eq!(st.wt_outcome.as_deref(), Some("Freed 1 worktree."));
+        assert_eq!(st.outbox, vec![Out::Call(Call::StorageWorktrees)]);
+        // Refused list read paints the error line state.
+        st.apply_call(&Call::StorageWorktrees, Err("nope".to_owned()));
+        assert!(st.worktrees_error);
     }
 
     #[test]

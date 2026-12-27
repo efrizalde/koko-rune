@@ -4931,6 +4931,9 @@ impl State {
                 self.settings.daemon_data_dir = data_dir;
                 self.features.local_features.clone_from(&features);
                 self.settings.acp_supported = Some(features.iter().any(|f| f == "acp.agents.v1"));
+                self.settings.worktrees_supported = features
+                    .iter()
+                    .any(|f| f == crate::storage_rpc::WORKTREES_FEATURE);
                 self.features.queue_pause_supported =
                     features.iter().any(|f| f == "queue.pause.v1");
                 self.features.pal_queue_join_supported = features::supports_pal_join(&features);
