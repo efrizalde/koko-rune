@@ -363,7 +363,7 @@ pub fn provider_label(kind: &str) -> &str {
 /// Seed rows carry no kind and never list.
 pub fn thread_agents<'a>(
     kinds: impl Iterator<Item = &'a str>,
-    chosen: Option<&str>,
+    chosen: Option<&'a str>,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for kind in kinds.chain(chosen) {

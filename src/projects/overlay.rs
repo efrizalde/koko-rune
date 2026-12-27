@@ -209,10 +209,11 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
         ));
         for kind in agents {
             let checked = ui.agent.as_deref() == Some(kind.as_str());
+            let name = provider_label(&kind).to_owned();
             menu = menu.child(menu_item(
                 &format!("filter-agent-{kind}"),
                 None,
-                provider_label(&kind),
+                &name,
                 Some(checked),
                 t,
                 move |s: &mut State| s.projects_ui.agent = Some(kind.clone()),
@@ -237,10 +238,11 @@ fn filter_menu(s: &State, t: Tokens, dy: f32) -> El {
         ));
         for tag in tags {
             let checked = ui.tag.as_deref() == Some(tag.as_str());
+            let name = tag.clone();
             menu = menu.child(menu_item(
                 &format!("filter-tag-{tag}"),
                 Some(&TAG),
-                &tag,
+                &name,
                 Some(checked),
                 t,
                 move |s: &mut State| s.projects_ui.tag = Some(tag.clone()),
