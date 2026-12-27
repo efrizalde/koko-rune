@@ -595,6 +595,16 @@ pub enum Event {
         /// Asset, or the failure line.
         result: Result<AssetRow, String>,
     },
+    /// A thread-export archive fetch settled
+    /// (`GET /exports/{id}`, relay HTTP when remote).
+    ExportFetched {
+        /// Thread the dialog names.
+        thread_id: String,
+        /// Archive id fetched.
+        export_id: String,
+        /// ZIP bytes, or the failure line.
+        result: Result<Vec<u8>, String>,
+    },
     /// A thread's resolved target: `threads.target.get` on
     /// open (`from_set` false) or the `threads.target.set`
     /// settle (`from_set` true), or the failure line.
@@ -832,6 +842,9 @@ pub enum Command {
     Send(Box<SendRequest>),
     /// Upload one attachment (`POST /assets`).
     Upload(Box<UploadRequest>),
+    /// Fetch one built thread export (`GET
+    /// /exports/{id}`; v1 ExportThread Save).
+    ExportFetch(Box<crate::export_thread::Fetch>),
     /// Switch model/effort inside an existing thread
     /// (`threads.target.set`).
     SetTarget(Box<TargetRequest>),
@@ -2308,13 +2321,11 @@ struct Remote {
 
 /// Relay URL for a machine through the local daemon:
 /// `{local_base}/relay/{machine_id}/ws` (v1 hub).
-fn relay_url(local_ws_url: &str, machine_id: &str) -> String {
-    let base = local_ws_url
-        .strip_suffix("/ws")
-        .unwrap_or(local_ws_url)
-        .trim_end_matches('/');
+/// `encodeURIComponent` for one path segment (relay
+/// machine ids, export ids).
+fn percent_encode(word: &str) -> String {
     let mut encoded = String::new();
-    for byte in machine_id.bytes() {
+    for byte in word.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 encoded.push(char::from(byte));
@@ -2322,7 +2333,15 @@ fn relay_url(local_ws_url: &str, machine_id: &str) -> String {
             _ => encoded.push_str(&format!("%{byte:02X}")),
         }
     }
-    format!("{base}/relay/{encoded}/ws")
+    encoded
+}
+
+fn relay_url(local_ws_url: &str, machine_id: &str) -> String {
+    let base = local_ws_url
+        .strip_suffix("/ws")
+        .unwrap_or(local_ws_url)
+        .trim_end_matches('/');
+    format!("{base}/relay/{}/ws", percent_encode(machine_id))
 }
 
 impl Client<'_> {
@@ -3245,6 +3264,55 @@ impl Client<'_> {
                 });
                 Ok(())
             }
+            Command::ExportFetch(fetch) => {
+                // Remote: mint the relay grant first (the
+                // same `network.client_grant` the relay
+                // socket dials with), then fetch over HTTP
+                // on its own thread like an upload. A
+                // refused grant settles named at once.
+                let grant = match &fetch.machine {
+                    None => Ok(None),
+                    Some(machine) => match self.call_rpc(
+                        "network.client_grant",
+                        json!({ "machine_id": machine, "device_id": "koko-rune-desktop" }),
+                    )? {
+                        Ok(value) => value
+                            .get("token")
+                            .and_then(Value::as_str)
+                            .filter(|token| !token.is_empty())
+                            .map(|token| Some(token.to_owned()))
+                            .ok_or_else(|| {
+                                "the local daemon minted no grant for that machine".to_owned()
+                            }),
+                        Err(reason) => Err(reason),
+                    },
+                };
+                match grant {
+                    Ok(grant) => {
+                        let endpoint = self.endpoint.clone();
+                        let events = self.events.clone();
+                        let waker = self.waker.clone();
+                        std::thread::spawn(move || {
+                            let result = fetch_export(&endpoint, &fetch, grant.as_deref());
+                            let _ = emit(
+                                &events,
+                                &waker,
+                                Event::ExportFetched {
+                                    thread_id: fetch.thread_id.clone(),
+                                    export_id: fetch.export_id.clone(),
+                                    result,
+                                },
+                            );
+                        });
+                        Ok(())
+                    }
+                    Err(reason) => self.post(Event::ExportFetched {
+                        thread_id: fetch.thread_id.clone(),
+                        export_id: fetch.export_id.clone(),
+                        result: Err(reason),
+                    }),
+                }
+            }
             Command::SetTarget(req) => {
                 self.in_flight = Some(InFlight::Target(req.thread_id.clone()));
                 let answered = self.call_rpc("threads.target.set", target_params(&req))?;
@@ -4148,6 +4216,12 @@ struct UploadTarget {
 }
 
 fn upload_target(ws_url: &str) -> Result<UploadTarget, String> {
+    http_target(ws_url, "/assets")
+}
+
+/// [`upload_target`] for any daemon-origin HTTP path
+/// (`/assets`, `/exports/{id}`, relay HTTP routes).
+fn http_target(ws_url: &str, suffix: &str) -> Result<UploadTarget, String> {
     let (secure, rest) = if let Some(rest) = ws_url.strip_prefix("wss://") {
         (true, rest)
     } else if let Some(rest) = ws_url.strip_prefix("ws://") {
@@ -4194,7 +4268,7 @@ fn upload_target(ws_url: &str) -> Result<UploadTarget, String> {
         host_header: authority.clone(),
         authority,
         host,
-        path: format!("{prefix}/assets"),
+        path: format!("{prefix}{suffix}"),
     })
 }
 
@@ -4228,50 +4302,11 @@ fn upload_tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     Ok(CONFIG.get_or_init(|| std::sync::Arc::new(config)).clone())
 }
 
-/// `POST /assets` on the daemon origin: Bearer auth,
+/// `POST /assets` on the daemon origin: Bearer <redacted>,
 /// `Content-Type` + `x-koko-filename` headers, raw bytes
-/// body (v1 `uploadAsset`). A `wss://` daemon gets the same
-/// request over HTTPS (rustls + webpki roots, as the WS leg);
-/// the handshake completes — certificate verified — before
-/// the token is written, and any TLS failure is named,
-/// never downgraded to plain HTTP.
+/// body (v1 `uploadAsset`).
 fn upload_asset(endpoint: &Endpoint, req: &UploadRequest) -> Result<AssetRow, String> {
     let target = upload_target(&endpoint.ws_url)?;
-    let mut tcp = TcpStream::connect(&target.authority)
-        .map_err(|e| format!("upload: daemon unreachable at {}: {e}", target.authority))?;
-    let timeout = Some(Duration::from_secs(30));
-    drop(tcp.set_read_timeout(timeout));
-    drop(tcp.set_write_timeout(timeout));
-    if target.secure {
-        let name = rustls_pki_types::ServerName::try_from(target.host.as_str())
-            .map_err(|_| format!("upload: invalid TLS server name {}", target.host))?
-            .to_owned();
-        let conn = rustls::ClientConnection::new(upload_tls_config()?, name)
-            .map_err(|e| format!("upload: TLS setup failed for {}: {e}", target.host))?;
-        let mut stream = rustls::StreamOwned::new(conn, tcp);
-        // Drive the handshake to completion first: a bad
-        // certificate or a plain-HTTP answer fails here,
-        // before any header (token included) is sent.
-        while stream.conn.is_handshaking() {
-            stream
-                .conn
-                .complete_io(&mut stream.sock)
-                .map_err(|e| format!("upload: TLS handshake failed for {}: {e}", target.host))?;
-        }
-        upload_over(&mut stream, endpoint, req, &target)
-    } else {
-        upload_over(&mut tcp, endpoint, req, &target)
-    }
-}
-
-/// The HTTP/1.1 request/response over an established stream,
-/// plain or TLS.
-fn upload_over<S: Read + Write>(
-    stream: &mut S,
-    endpoint: &Endpoint,
-    req: &UploadRequest,
-    target: &UploadTarget,
-) -> Result<AssetRow, String> {
     let head = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: {}\r\nx-koko-filename: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         target.path,
@@ -4281,16 +4316,148 @@ fn upload_over<S: Read + Write>(
         filename_header(&req.name),
         req.bytes.len(),
     );
+    let mut request = head.into_bytes();
+    request.extend_from_slice(&req.bytes);
+    let raw = http_exchange(&target, "upload", &request)?;
+    parse_asset_response(&raw)
+}
+
+/// `GET /exports/{id}` on the thread's machine (v1
+/// ExportThread `client.fetch`): local rides the daemon
+/// origin with the local credential; remote rides the
+/// hub relay HTTP route (`/relay/{machine}/http/…`)
+/// with the minted grant as Bearer and the local
+/// credential as `x-koko-relay-auth`, as the relay
+/// socket dials. Bytes arrive whole where v1 streams
+/// to the chosen file (docs/misc-r46.md).
+fn fetch_export(
+    endpoint: &Endpoint,
+    fetch: &crate::export_thread::Fetch,
+    grant: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let suffix = match (&fetch.machine, grant) {
+        (Some(machine), Some(_)) => format!(
+            "/relay/{}/http/exports/{}",
+            percent_encode(machine),
+            percent_encode(&fetch.export_id)
+        ),
+        (Some(_), None) => {
+            return Err("the local daemon minted no grant for that machine".to_owned());
+        }
+        (None, _) => format!("/exports/{}", percent_encode(&fetch.export_id)),
+    };
+    let target = http_target(&endpoint.ws_url, &suffix)
+        .map_err(|reason| reason.replacen("upload:", "export:", 1))?;
+    let mut head = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n",
+        target.path,
+        target.host_header,
+        grant.unwrap_or(&endpoint.token),
+    );
+    if grant.is_some() {
+        head.push_str(&format!("x-koko-relay-auth: Bearer {}\r\n", endpoint.token));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let raw = http_exchange(&target, "export", head.as_bytes())?;
+    parse_export_response(&raw)
+}
+
+/// One HTTP/1.1 request/response on the daemon origin.
+/// A `wss://` daemon gets the same request over HTTPS
+/// (rustls + webpki roots, as the WS leg); the handshake
+/// completes — certificate verified — before any header
+/// (token included) is written, and any TLS failure is
+/// named, never downgraded to plain HTTP.
+fn http_exchange(target: &UploadTarget, what: &str, request: &[u8]) -> Result<Vec<u8>, String> {
+    let mut tcp = TcpStream::connect(&target.authority)
+        .map_err(|e| format!("{what}: daemon unreachable at {}: {e}", target.authority))?;
+    let timeout = Some(Duration::from_secs(30));
+    drop(tcp.set_read_timeout(timeout));
+    drop(tcp.set_write_timeout(timeout));
+    if target.secure {
+        let name = rustls_pki_types::ServerName::try_from(target.host.as_str())
+            .map_err(|_| format!("{what}: invalid TLS server name {}", target.host))?
+            .to_owned();
+        let conn = rustls::ClientConnection::new(upload_tls_config()?, name)
+            .map_err(|e| format!("{what}: TLS setup failed for {}: {e}", target.host))?;
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        // Drive the handshake to completion first: a bad
+        // certificate or a plain-HTTP answer fails here,
+        // before any header (token included) is sent.
+        while stream.conn.is_handshaking() {
+            stream
+                .conn
+                .complete_io(&mut stream.sock)
+                .map_err(|e| format!("{what}: TLS handshake failed for {}: {e}", target.host))?;
+        }
+        http_over(&mut stream, what, request)
+    } else {
+        http_over(&mut tcp, what, request)
+    }
+}
+
+/// The request/response over an established stream,
+/// plain or TLS.
+fn http_over<S: Read + Write>(
+    stream: &mut S,
+    what: &str,
+    request: &[u8],
+) -> Result<Vec<u8>, String> {
     stream
-        .write_all(head.as_bytes())
-        .and_then(|()| stream.write_all(&req.bytes))
+        .write_all(request)
         .and_then(|()| stream.flush())
-        .map_err(|e| format!("upload: write failed: {e}"))?;
+        .map_err(|e| format!("{what}: write failed: {e}"))?;
     let mut raw = Vec::new();
     stream
         .read_to_end(&mut raw)
-        .map_err(|e| format!("upload: read failed: {e}"))?;
-    parse_asset_response(&raw)
+        .map_err(|e| format!("{what}: read failed: {e}"))?;
+    Ok(raw)
+}
+
+/// Parses the `GET /exports/{id}` response: 2xx is the
+/// ZIP bytes (chunked decoded, a short body against
+/// `Content-Length` refused); 404 and other statuses
+/// carry v1's exact failure words.
+fn parse_export_response(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "export: malformed daemon response".to_owned())?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| "export: malformed daemon response".to_owned())?;
+    if status == 404 {
+        return Err("The export expired. Build it again.".to_owned());
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("The export could not be fetched ({status})."));
+    }
+    let mut body = &raw[split + 4..];
+    let chunked = head.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:") && line.contains("chunked")
+    });
+    let decoded;
+    if chunked {
+        decoded =
+            decode_chunked(body).ok_or_else(|| "export: malformed chunked response".to_owned())?;
+        body = &decoded;
+    }
+    let declared = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    });
+    if let Some(declared) = declared {
+        if body.len() < declared {
+            return Err("export: daemon sent a truncated archive".to_owned());
+        }
+        body = &body[..declared];
+    }
+    Ok(body.to_vec())
 }
 
 /// Parses the `POST /assets` HTTP response: any 2xx with an
@@ -5562,6 +5729,99 @@ mod tests {
         // Header-unsafe bytes encode; printable ASCII stays raw.
         assert_eq!(filename_header("caf\u{e9}.png"), "caf%C3%A9.png");
         assert_eq!(filename_header("a\r\nb.png"), "a%0D%0Ab.png");
+    }
+
+    #[test]
+    fn export_fetch_local_and_relay_paths() {
+        use std::net::TcpListener;
+        // Two fetches against one fake origin: local
+        // `/exports/{id}`, then the relay HTTP route
+        // with grant + relay-auth headers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                drop(stream.set_read_timeout(Some(Duration::from_secs(5))));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = stream.read(&mut buf) {
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                seen.push(String::from_utf8_lossy(&raw).into_owned());
+                drop(stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPK\x03\x04",
+                ));
+            }
+            seen
+        });
+        let endpoint = Endpoint {
+            ws_url: format!("ws://{addr}/ws"),
+            token: "tok-local".to_owned(),
+        };
+        let local = crate::export_thread::Fetch {
+            thread_id: "t1".into(),
+            machine: None,
+            export_id: "exp 1".into(),
+        };
+        assert_eq!(
+            fetch_export(&endpoint, &local, None).unwrap(),
+            b"PK\x03\x04"
+        );
+        let remote = crate::export_thread::Fetch {
+            machine: Some("m 2".into()),
+            ..local.clone()
+        };
+        assert_eq!(
+            fetch_export(&endpoint, &remote, Some("grant-9")).unwrap(),
+            b"PK\x03\x04"
+        );
+        // Remote without a grant never dials.
+        assert!(fetch_export(&endpoint, &remote, None).is_err());
+        let seen = server.join().unwrap();
+        assert!(
+            seen[0].starts_with("GET /exports/exp%201 HTTP/1.1"),
+            "{}",
+            seen[0]
+        );
+        assert!(
+            seen[0].contains("Authorization: Bearer tok-local"),
+            "{}",
+            seen[0]
+        );
+        assert!(
+            seen[1].starts_with("GET /relay/m%202/http/exports/exp%201 HTTP/1.1"),
+            "{}",
+            seen[1]
+        );
+        assert!(
+            seen[1].contains("Authorization: Bearer grant-9"),
+            "{}",
+            seen[1]
+        );
+        assert!(
+            seen[1].contains("x-koko-relay-auth: Bearer tok-local"),
+            "{}",
+            seen[1]
+        );
+        // v1 failure words + truncated body refused.
+        assert_eq!(
+            parse_export_response(b"HTTP/1.1 404 Not Found\r\n\r\n").unwrap_err(),
+            "The export expired. Build it again."
+        );
+        assert_eq!(
+            parse_export_response(b"HTTP/1.1 500 No\r\n\r\n").unwrap_err(),
+            "The export could not be fetched (500)."
+        );
+        assert!(parse_export_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nPK").is_err());
+        assert_eq!(
+            parse_export_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nPK\r\n0\r\n\r\n"
+            )
+            .unwrap(),
+            b"PK"
+        );
     }
 
     #[test]
