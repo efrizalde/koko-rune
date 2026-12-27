@@ -23,8 +23,14 @@
 //! (a refusal keeps the held chips and names the
 //! line); send carries them, text may be empty,
 //! over twenty blocks send + Split work with v1's
-//! line. The group detail pane stays owed.
-//! Group settings/delete
+//! line. Group Details (r47, v1 `7d6028d`
+//! `GroupDetailPane`): the dock content while a group
+//! chat is open (header cluster / title toggle /
+//! Ctrl+J), replacing the coding dock — identity card
+//! with Edit group settings… (the sheet), Members
+//! (press opens the Pal via `pals.open`, organizer
+//! marked, Active/Muted), Rules (who/first answers,
+//! group instructions when set). Group settings/delete
 //! ride the sheet + confirm in `crate::pals_ui`.
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, auto_grow, col, el, icon, row, text_input};
@@ -33,7 +39,7 @@ use crate::pals_rpc::{
     PAL_GROUP_ATTACHMENTS_MAX, PAL_GROUP_KEEP_TALKING_MAX_ROUNDS, PAL_GROUP_MESSAGE_MAX_CHARS,
     PalAction, PalGroupAttachment, PalGroupAuthor, PalGroupMessage, PalGroupMessageKind,
     PalGroupNotice, PalGroupPlan, PalGroupPlanAction, PalGroupPlanStatus, PalGroupPlanStepEdit,
-    PalGroupPlanStepStatus, SendGroupMessage,
+    PalGroupPlanStepStatus, PalGroupReplyMode, PalGroupSpeakingMode, SendGroupMessage,
 };
 use crate::pals_ui::{Group, Intent, PalsUi, avatar, group_avatars_sized};
 use crate::{State, Tokens, font, glyph, label};
@@ -66,6 +72,10 @@ static CHEVRON: Icon = glyph(
 static CLOSE: Icon = glyph(
     "group-close",
     r#"<path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+);
+static GEAR: Icon = glyph(
+    "group-detail-gear",
+    r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
 );
 
 /// The label that addresses everyone (v1 `EVERYONE_LABEL`).
@@ -725,6 +735,255 @@ fn menu_row(
         .hover(t.wash(0.05))
         .on_press(press)
         .child(label(text, 13.0, 400.0, ink))
+}
+
+/// v1 `GroupDetailPane` reply label.
+fn reply_label(mode: PalGroupReplyMode) -> &'static str {
+    match mode {
+        PalGroupReplyMode::Mentioned => "Only @mentioned",
+        PalGroupReplyMode::All => "Every Pal answers",
+    }
+}
+
+/// v1 `GroupDetailPane` speaking label.
+fn speaking_label(mode: PalGroupSpeakingMode) -> &'static str {
+    match mode {
+        PalGroupSpeakingMode::Sequential => "One at a time",
+        PalGroupSpeakingMode::Auto => "All at once, then in turns",
+    }
+}
+
+/// One v1 `DetailCard` (settings card, radius 12).
+fn detail_card(key: &str, body: El, t: Tokens) -> El {
+    col()
+        .key(key.to_owned())
+        .radius(12.0)
+        .fill(t.settings_card)
+        .border(1.0, t.wash(if t.dark { 0.082 } else { 0.072 }))
+        .shrink()
+        .child(body)
+}
+
+/// One Rules row: secondary name, medium value.
+fn rule_row(name: &str, value: &str, t: Tokens) -> El {
+    row()
+        .justify_between()
+        .gap(8.0)
+        .child(label(name, 12.0, 400.0, t.dim(0.68)))
+        .child(label(value, 12.0, 500.0, t.text))
+}
+
+/// The Group Details pane (v1 `GroupDetailPane`): the
+/// dock content while a group chat is open, replacing
+/// the coding dock. None when no group is open, so the
+/// caller falls through to the Pal/thread dock.
+pub fn detail_pane(s: &State, t: Tokens) -> Option<El> {
+    let ui = &s.pals_ui;
+    let group = ui.open_group_record()?;
+    let active = group.members.iter().filter(|m| m.active).count();
+    let settings_id = group.id.clone();
+
+    let identity = detail_card(
+        "group-detail-identity",
+        col()
+            .px(14.0)
+            .py(14.0)
+            .gap(12.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .child(group_avatars_sized(ui, group, 36.0, t))
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .grow(1.0)
+                            .shrink()
+                            .child(
+                                label(&group.name, 15.0, 600.0, t.text)
+                                    .font(font(15.0, 600.0).lh(20.0))
+                                    .truncate(),
+                            )
+                            .child(
+                                label(
+                                    &format!("{active} of {} active", group.members.len()),
+                                    12.0,
+                                    400.0,
+                                    t.dim(0.68),
+                                )
+                                .font(font(12.0, 400.0).lh(16.0)),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .key("group-detail-settings")
+                    .role("button")
+                    .label("Edit group settings\u{2026}")
+                    .h(30.0)
+                    .items_center()
+                    .justify_center()
+                    .gap(6.0)
+                    .radius(8.0)
+                    .fill(t.text)
+                    .hover(t.dim(0.85))
+                    .on_press(move |s: &mut State| {
+                        s.pals_ui.open_group_settings(&settings_id);
+                    })
+                    .child(icon(&GEAR, 13.0).color(t.content))
+                    .child(label("Edit group settings\u{2026}", 13.0, 500.0, t.content)),
+            ),
+        t,
+    );
+
+    let mut member_rows = col().gap(2.0);
+    for member in &group.members {
+        let pal = ui.pals.iter().find(|pal| pal.id == member.pal_id);
+        let organizer =
+            group.organizer_pal_id.as_deref() == Some(member.pal_id.as_str()) && pal.is_some();
+        let mut name_col = col().grow(1.0).shrink().child(
+            label(
+                pal.map_or("A Pal who left", |pal| pal.name.as_str()),
+                12.5,
+                500.0,
+                t.text,
+            )
+            .font(font(12.5, 500.0).lh(16.0))
+            .truncate(),
+        );
+        if organizer {
+            name_col = name_col.child(
+                label("Organizer", 11.0, 400.0, t.accent()).font(font(11.0, 400.0).lh(14.0)),
+            );
+        }
+        let mut row_el = row()
+            .key(format!("group-detail-member-{}", member.pal_id))
+            .items_center()
+            .gap(10.0)
+            .px(8.0)
+            .py(6.0)
+            .radius(8.0)
+            .child(match pal {
+                Some(pal) => avatar(pal, 26.0, None, t),
+                None => el().size(26.0, 26.0).shrink(),
+            })
+            .child(name_col)
+            .child(
+                label(
+                    if member.active { "Active" } else { "Muted" },
+                    11.0,
+                    500.0,
+                    if member.active {
+                        Color::srgb(if t.dark { 0x0040_C977 } else { 0x0016_A34A })
+                    } else {
+                        t.dim(0.5)
+                    },
+                )
+                .font(font(11.0, 500.0).lh(14.0)),
+            );
+        if let Some(pal) = pal {
+            let id = pal.id.clone();
+            row_el = row_el
+                .role("button")
+                .label(pal.name.clone())
+                .hover(t.wash(0.037))
+                .on_press(move |s: &mut State| {
+                    s.pals_ui.selected_pal = Some(id.clone());
+                    s.pals_ui.selected_group = None;
+                    s.pals_ui.intent = Some(Intent::OpenPal(id.clone()));
+                });
+        }
+        member_rows = member_rows.child(row_el);
+    }
+    let members = detail_card(
+        "group-detail-members",
+        col()
+            .px(14.0)
+            .py(12.0)
+            .gap(8.0)
+            .child(label("Members", 13.0, 600.0, t.text).font(font(13.0, 600.0).lh(18.0)))
+            .child(member_rows),
+        t,
+    );
+
+    let mut rules_body = col()
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(label("Rules", 13.0, 600.0, t.text).font(font(13.0, 600.0).lh(18.0)))
+        .child(rule_row("Who answers", reply_label(group.reply_mode), t))
+        .child(rule_row(
+            "First answers",
+            speaking_label(group.speaking_mode),
+            t,
+        ));
+    let prompt = group.group_prompt.trim();
+    if !prompt.is_empty() {
+        rules_body = rules_body.child(
+            col()
+                .gap(4.0)
+                .pt(6.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.wash(0.07))
+                .child(label("Group instructions", 11.5, 500.0, t.dim(0.68)))
+                .child(label(prompt, 12.0, 400.0, t.text).font(font(12.0, 400.0).lh(17.0))),
+        );
+    }
+    let rules = detail_card("group-detail-rules", rules_body, t);
+
+    Some(
+        col()
+            .key("group-detail-pane")
+            .w(crate::dock::WIDTH)
+            .min_h(0.0)
+            .fill(t.content)
+            .corners([0.0, 12.0, 12.0, 0.0])
+            .border_sides([0.6, 0.6, 0.6, 0.0], t.dim(0.10))
+            .clip_rounded(12.0)
+            .child(
+                row()
+                    .items_center()
+                    .justify_between()
+                    .h(40.0)
+                    .pl(16.0)
+                    .pr(10.0)
+                    .shrink()
+                    .border_sides(
+                        [0.0, 0.0, 1.0, 0.0],
+                        t.wash(if t.dark { 0.09 } else { 0.08 }),
+                    )
+                    .child(
+                        label("Group details", 13.0, 600.0, t.text)
+                            .font(font(13.0, 600.0).lh(18.0)),
+                    )
+                    .child(
+                        el().key("group-detail-close")
+                            .role("button")
+                            .label("Close Group details")
+                            .size(28.0, 28.0)
+                            .radius(7.0)
+                            .center()
+                            .hover(t.wash(0.037))
+                            .shrink()
+                            .on_press(|s: &mut State| {
+                                s.dock.open = false;
+                            })
+                            .child(icon(&CLOSE, 15.0).color(t.dim(0.72))),
+                    ),
+            )
+            .child(
+                col()
+                    .key("group-detail-body")
+                    .px(16.0)
+                    .py(16.0)
+                    .gap(16.0)
+                    .scroll(ScrollSpec::default())
+                    .shrink()
+                    .min_h(0.0)
+                    .child(identity)
+                    .child(members)
+                    .child(rules),
+            ),
+    )
 }
 
 /// Floating cluster + chip (v1 `GroupFloatingHeader`):
@@ -1623,6 +1882,20 @@ mod tests {
             ("rhea".into(), "Rhea".into()),
             ("milo".into(), "Milo".into()),
         ]
+    }
+
+    #[test]
+    fn detail_pane_labels_match_v1() {
+        assert_eq!(reply_label(PalGroupReplyMode::All), "Every Pal answers");
+        assert_eq!(reply_label(PalGroupReplyMode::Mentioned), "Only @mentioned");
+        assert_eq!(
+            speaking_label(PalGroupSpeakingMode::Auto),
+            "All at once, then in turns"
+        );
+        assert_eq!(
+            speaking_label(PalGroupSpeakingMode::Sequential),
+            "One at a time"
+        );
     }
 
     #[test]
