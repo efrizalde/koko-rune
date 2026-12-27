@@ -44,7 +44,7 @@ use crate::file_preview::{
 use crate::front_matter::{self, EntryKind as FmKind};
 use crate::markdown_preview::{self, Expected, MoveKey, Segment};
 use crate::spoken::{
-    NotesPaneGroup, notes_pane_spoken, notes_pane_spoken_key, notes_pane_spoken_sections,
+    NotesPane, NotesPaneGroup, notes_pane_spoken, notes_pane_spoken_key, notes_pane_spoken_sections,
 };
 use crate::{ALERT, CHECK, State, Tokens, font, glyph, hue, label};
 
@@ -13038,11 +13038,11 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
     // are the painted rows.
     let mut spoken = String::new();
     if dock.seeded {
-        spoken = notes_pane_spoken(
-            true,
-            false,
-            project,
-            &notes_pane_spoken_sections(
+        spoken = notes_pane_spoken(NotesPane {
+            loaded: true,
+            failed: false,
+            scope: project,
+            sections: &notes_pane_spoken_sections(
                 (PINNED_NOTES.len(), PINNED_NOTES.len()),
                 &[NotesPaneGroup {
                     key: "other",
@@ -13051,7 +13051,7 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                 }],
                 &[("other", RECENT_NOTES.len())],
             ),
-        );
+        });
         list = list.child(notes_section("Pinned", Some(PINNED_NOTES.len()), 0.0, t));
         for note in &PINNED_NOTES {
             list = list.child(note_row(
@@ -13152,12 +13152,16 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                 } else {
                     &dock.project_name
                 };
-                spoken = notes_pane_spoken(
-                    true,
-                    dock.notes.error().is_some(),
+                spoken = notes_pane_spoken(NotesPane {
+                    loaded: true,
+                    failed: dock.notes.error().is_some(),
                     scope,
-                    &notes_pane_spoken_sections((pinned_count, pinned_shown), &groups, &shown),
-                );
+                    sections: &notes_pane_spoken_sections(
+                        (pinned_count, pinned_shown),
+                        &groups,
+                        &shown,
+                    ),
+                });
                 let history_since = dock.notes_history_since.as_deref();
                 let row_el = |note: &NoteRow| {
                     let title = if note.title.trim().is_empty() {

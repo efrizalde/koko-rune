@@ -1091,16 +1091,26 @@ pub(crate) fn notes_pane_spoken_key(thread_identity: &str, spoken: &str) -> Stri
     format!("{thread_identity}\0{spoken}")
 }
 
-/// Spoken summary for the Notes dock pane (v1
-/// `notesPaneSpoken`): loading stays silent beside the
-/// Working row, a failed load with no rows beside its
-/// alert; settled rows speak counts by section.
-pub(crate) fn notes_pane_spoken(
-    loaded: bool,
-    failed: bool,
-    scope: &str,
-    sections: &[NotesPaneSection<'_>],
-) -> String {
+/// Notes pane spoken inputs (v1 `notesPaneSpoken` args).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NotesPane<'a> {
+    pub loaded: bool,
+    pub failed: bool,
+    pub scope: &'a str,
+    pub sections: &'a [NotesPaneSection<'a>],
+}
+
+/// Spoken summary for the Notes dock pane: loading stays
+/// silent beside the Working row, a failed load with no
+/// rows beside its alert; settled rows speak counts by
+/// section.
+pub(crate) fn notes_pane_spoken(input: NotesPane<'_>) -> String {
+    let NotesPane {
+        loaded,
+        failed,
+        scope,
+        sections,
+    } = input;
     if !loaded {
         return String::new();
     }
@@ -1132,15 +1142,19 @@ pub(crate) fn notes_pane_spoken(
 
 // ---- Fix with agent popover (v1 a29d4c6 fixPopoverSpoken.ts) ----
 
+/// Fix popover spoken inputs (v1 `fixPopoverSpoken` state).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FixPopover<'a> {
+    pub sending: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub blocked: bool,
+}
+
 /// What a screen reader hears from the Fix popover:
 /// failure wins word for word, then the pinned sending
 /// line, then the blocked line; idle stays silent.
-pub(crate) fn fix_popover_spoken(
-    sending: Option<&str>,
-    error: Option<&str>,
-    blocked: bool,
-) -> String {
-    let line = error.or(sending).unwrap_or(if blocked {
+pub(crate) fn fix_popover_spoken(input: FixPopover<'_>) -> String {
+    let line = input.error.or(input.sending).unwrap_or(if input.blocked {
         "That conversation is busy. Choose another or wait for it to finish."
     } else {
         ""
@@ -2440,25 +2454,32 @@ mod dialog_tests {
             count,
             shown,
         };
-        assert_eq!(notes_pane_spoken(false, false, "Koko", &[]), "");
+        fn spoken(
+            loaded: bool,
+            failed: bool,
+            scope: &str,
+            sections: &[NotesPaneSection<'_>],
+        ) -> String {
+            notes_pane_spoken(NotesPane {
+                loaded,
+                failed,
+                scope,
+                sections,
+            })
+        }
+        assert_eq!(spoken(false, false, "Koko", &[]), "");
+        assert_eq!(spoken(false, false, "Koko", &[section("Recent", 2, 2)]), "");
+        assert_eq!(spoken(true, true, "Koko", &[section("Pinned", 0, 0)]), "");
         assert_eq!(
-            notes_pane_spoken(false, false, "Koko", &[section("Recent", 2, 2)]),
-            ""
-        );
-        assert_eq!(
-            notes_pane_spoken(true, true, "Koko", &[section("Pinned", 0, 0)]),
-            ""
-        );
-        assert_eq!(
-            notes_pane_spoken(true, false, "Global", &[]),
+            spoken(true, false, "Global", &[]),
             "No other notes for Global."
         );
         assert_eq!(
-            notes_pane_spoken(true, false, "Koko", &[section("Recent", 1, 1)]),
+            spoken(true, false, "Koko", &[section("Recent", 1, 1)]),
             "1 other note for Koko. Recent 1."
         );
         assert_eq!(
-            notes_pane_spoken(
+            spoken(
                 true,
                 false,
                 "Koko",
@@ -2471,7 +2492,7 @@ mod dialog_tests {
             "5 other notes for Koko. Pinned 2, Decisions 3."
         );
         assert_eq!(
-            notes_pane_spoken(
+            spoken(
                 true,
                 false,
                 "Koko",
@@ -2480,7 +2501,7 @@ mod dialog_tests {
             "62 other notes for Koko. Showing 50 of 62. Pinned 10, Recent 52."
         );
         assert_eq!(
-            notes_pane_spoken(true, true, "Koko", &[section("Recent", 2, 2)]),
+            spoken(true, true, "Koko", &[section("Recent", 2, 2)]),
             "2 other notes for Koko. Recent 2."
         );
         // A category entirely past the cap still names its
@@ -2503,7 +2524,7 @@ mod dialog_tests {
             ]
         );
         assert_eq!(
-            notes_pane_spoken(true, false, "Koko", &sections),
+            spoken(true, false, "Koko", &sections),
             "60 other notes for Koko. Showing 50 of 60. Decisions 5, Other 55."
         );
         // Uncategorized alone keeps Recent; pinned whole
@@ -2511,7 +2532,7 @@ mod dialog_tests {
         let sections =
             notes_pane_spoken_sections((10, 8), &[group("other", "Other", 52)], &[("other", 42)]);
         assert_eq!(
-            notes_pane_spoken(true, false, "Koko", &sections),
+            spoken(true, false, "Koko", &sections),
             "62 other notes for Koko. Showing 50 of 62. Pinned 10, Recent 52."
         );
         // Identical thread ids on different machines refill.
@@ -2529,15 +2550,37 @@ mod dialog_tests {
     // v1 a29d4c6 fixPopoverSpoken.test.ts, verbatim cases.
     #[test]
     fn fix_popover_spoken_mirrors_v1_cases() {
-        assert_eq!(fix_popover_spoken(None, None, false), "");
         assert_eq!(
-            fix_popover_spoken(None, None, true),
+            fix_popover_spoken(FixPopover {
+                sending: None,
+                error: None,
+                blocked: false
+            }),
+            ""
+        );
+        assert_eq!(
+            fix_popover_spoken(FixPopover {
+                sending: None,
+                error: None,
+                blocked: true
+            }),
             "That conversation is busy. Choose another or wait for it to finish."
         );
         let sending = Some("Sending the build failure to a new conversation.");
-        assert_eq!(fix_popover_spoken(sending, None, true), sending.unwrap());
         assert_eq!(
-            fix_popover_spoken(sending, Some("Could not send the failure"), false),
+            fix_popover_spoken(FixPopover {
+                sending,
+                error: None,
+                blocked: true
+            }),
+            sending.unwrap()
+        );
+        assert_eq!(
+            fix_popover_spoken(FixPopover {
+                sending,
+                error: Some("Could not send the failure"),
+                blocked: false
+            }),
             "Could not send the failure."
         );
     }
