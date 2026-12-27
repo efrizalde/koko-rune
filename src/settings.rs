@@ -1982,6 +1982,10 @@ pub struct ScheduleEditor {
     /// Delete confirm is showing (v1 delete dialog, keep
     /// sessions preselected).
     pub confirming_delete: bool,
+    /// Kit TimePicker columns showing under the time
+    /// field (v1 TimeHero popover; in-flow here, the
+    /// popover seam is owed repo-wide).
+    pub time_picker_open: bool,
 }
 
 /// Draft fields an update sends (v1 `draftOf`): everything
@@ -2107,6 +2111,61 @@ pub fn clock_label(time: &str) -> String {
         hour % 12
     };
     format!("{hour12}:{minute} {suffix}")
+}
+
+/// v1 kit `parseTime`: "HH:MM" clamped to 00:00-23:59,
+/// unreadable parts read 0.
+#[must_use]
+pub fn parse_time(value: &str) -> (u32, u32) {
+    let mut parts = value.split(':');
+    let clamp = |part: Option<&str>, max: i64| {
+        part.and_then(|part| part.parse::<i64>().ok())
+            .map_or(0, |n| n.clamp(0, max))
+            .try_into()
+            .unwrap_or(0)
+    };
+    (clamp(parts.next(), 23), clamp(parts.next(), 59))
+}
+
+/// Next Computer choice on a cycle press (v1
+/// `MachinePicker` items in order): This computer, each
+/// other member machine as `fixed {machine_id, name}`,
+/// Any computer that's online, wrapping. With no other
+/// machine it toggles home/any as before; a fixed pick
+/// whose machine left the network cycles to any.
+#[must_use]
+pub fn next_schedule_machine(
+    machine: &serde_json::Value,
+    others: &[(String, String)],
+) -> serde_json::Value {
+    let kind = machine
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("home");
+    match kind {
+        "home" => match others.first() {
+            Some((id, name)) => {
+                serde_json::json!({"kind": "fixed", "machine_id": id, "name": name})
+            }
+            None => serde_json::json!({"kind": "any"}),
+        },
+        "fixed" => {
+            let current = machine
+                .get("machine_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            match others.iter().position(|(id, _)| id == current) {
+                Some(index) => match others.get(index + 1) {
+                    Some((id, name)) => {
+                        serde_json::json!({"kind": "fixed", "machine_id": id, "name": name})
+                    }
+                    None => serde_json::json!({"kind": "any"}),
+                },
+                None => serde_json::json!({"kind": "any"}),
+            }
+        }
+        _ => serde_json::json!({"kind": "home"}),
+    }
 }
 
 const DAY_NAMES: [&str; 7] = [
@@ -4182,6 +4241,7 @@ impl Settings {
             error: None,
             preview: None,
             confirming_delete: false,
+            time_picker_open: false,
         });
         self.seed_schedule_edits();
         let unseen = schedule
@@ -4241,6 +4301,7 @@ impl Settings {
             error: None,
             preview: None,
             confirming_delete: false,
+            time_picker_open: false,
         });
         self.seed_schedule_edits();
         self.queue_schedule_preview();
@@ -4431,6 +4492,21 @@ impl Settings {
             } else {
                 serde_json::json!({"kind": "weekly", "days": days, "time": time})
             };
+            editor.error = None;
+        }
+        self.queue_schedule_preview();
+    }
+
+    /// TimePicker pick (v1 kit TimePicker `onChange`
+    /// "HH:MM"): writes the timing text slot (2 weekly/
+    /// daily, 3 once) and re-asks the preview, as a day
+    /// pill does. Locked schedules refuse in the view.
+    pub fn pick_schedule_time(&mut self, slot: usize, hour: u32, minute: u32) {
+        if slot >= self.schedule_edits.len() {
+            self.schedule_edits.resize(slot + 1, TextEdit::default());
+        }
+        self.schedule_edits[slot] = TextEdit::new(&format!("{hour:02}:{minute:02}"));
+        if let Some(editor) = &mut self.schedule_editor {
             editor.error = None;
         }
         self.queue_schedule_preview();
@@ -18131,6 +18207,74 @@ fn schedule_segment_pick(s: &mut State, index: usize) {
     s.settings.choose_schedule_preset(preset);
 }
 
+/// Kit TimePicker (v1 `kit/TimePicker.tsx`): hour and
+/// minute scrolling columns, 176 tall, 28px options,
+/// chosen on the accent; picking emits "HH:MM" into the
+/// timing slot. In-flow under the time field here (v1
+/// popover seam owed); opening does not centre-scroll
+/// the columns yet.
+fn schedule_time_picker(s: &State, slot: usize, t: Tokens) -> El {
+    let value = s
+        .settings
+        .schedule_edits
+        .get(slot)
+        .map_or_else(String::new, |edit| edit.text.clone());
+    let (hour, minute) = parse_time(&value);
+    let column = |name: &str, count: u32, selected: u32, is_hour: bool| {
+        let mut items = col().gap(2.0).padding(4.0);
+        for entry in 0..count {
+            let on = entry == selected;
+            items = items.child(
+                el().key(format!("schedule-time-picker-{name}-{entry:02}"))
+                    .role("option")
+                    .label(format!("{entry:02}"))
+                    .a11y_selected(on)
+                    .h(28.0)
+                    .radius(10.0)
+                    .center()
+                    .fill(if on { accent(t) } else { Color::TRANSPARENT })
+                    .hover(t.wash(0.08))
+                    .on_press(move |s: &mut State| {
+                        if schedule_locked(s) {
+                            return;
+                        }
+                        let current = s
+                            .settings
+                            .schedule_edits
+                            .get(slot)
+                            .map_or_else(String::new, |edit| edit.text.clone());
+                        let (h, m) = parse_time(&current);
+                        if is_hour {
+                            s.settings.pick_schedule_time(slot, entry, m);
+                        } else {
+                            s.settings.pick_schedule_time(slot, h, entry);
+                        }
+                    })
+                    .child(label(
+                        &format!("{entry:02}"),
+                        13.0,
+                        500.0,
+                        if on { t.content } else { t.dim(0.62) },
+                    )),
+            );
+        }
+        col()
+            .key(format!("schedule-time-picker-{name}"))
+            .label(if is_hour { "Hour" } else { "Minute" })
+            .grow(1.0)
+            .shrink()
+            .h(176.0)
+            .child(items.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+    };
+    row()
+        .key("schedule-time-picker")
+        .gap(4.0)
+        .w(168.0)
+        .child(column("hour", 24, hour, true))
+        .child(el().w(1.0).fill(t.card_edge))
+        .child(column("minute", 60, minute, false))
+}
+
 /// The schedule editor page (v1 ScheduleEditor.tsx):
 /// name, summary, banners, prompt card, When card,
 /// runs-with card, More options, save row, past runs.
@@ -18853,6 +18997,30 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
             );
         }
     }
+    if matches!(
+        editor.preset.as_str(),
+        "daily" | "weekdays" | "days" | "once"
+    ) {
+        let slot = if editor.preset == "once" { 3 } else { 2 };
+        let open = editor.time_picker_open;
+        when = when.child(row().items_center().gap(8.0).child(ghost_button(
+            "schedule-time-picker-toggle",
+            if open {
+                "Hide time picker"
+            } else {
+                "Pick a time"
+            },
+            t,
+            |s: &mut State| {
+                if let Some(editor) = &mut s.settings.schedule_editor {
+                    editor.time_picker_open = !editor.time_picker_open;
+                }
+            },
+        )));
+        if open {
+            when = when.child(schedule_time_picker(s, slot, t));
+        }
+    }
     when = when.child(el().h(1.0).fill(t.card_edge));
     if let Some(error) = &timing_error {
         when = when.child(label(error, 12.0, 400.0, t.red).wrap());
@@ -18915,6 +19083,12 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
         .map(|project| (project.id.clone(), project.name.clone()))
         .collect();
     let machine_kind = text(&machine, "kind");
+    let fixed_offline = machine_kind == "fixed"
+        && s.rest
+            .machines
+            .iter()
+            .find(|row| row.id == text(&machine, "machine_id"))
+            .is_some_and(|row| !row.online);
     // Model/effort picking (v1 agent-row ModelPicker;
     // cycle selects here, popover owed repo-wide): the
     // live catalog for the draft's agent, Default = null.
@@ -18944,23 +19118,40 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
         .border(1.0, t.wash(0.09))
         .child(schedule_card_row(
             "Computer",
-            select(
-                "schedule-machine",
-                &match machine_kind.as_str() {
-                    "fixed" => machine_name,
-                    "any" => "Any computer that's online".to_owned(),
-                    _ => "This computer".to_owned(),
-                },
-                t,
-                move |s: &mut State| {
-                    let next = if machine_kind == "home" {
-                        serde_json::json!({"kind": "any"})
-                    } else {
-                        serde_json::json!({"kind": "home"})
-                    };
-                    schedule_patch(s, "machine", next);
-                },
-            ),
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(select(
+                    "schedule-machine",
+                    &match machine_kind.as_str() {
+                        "fixed" => machine_name,
+                        "any" => "Any computer that's online".to_owned(),
+                        _ => "This computer".to_owned(),
+                    },
+                    t,
+                    move |s: &mut State| {
+                        let others: Vec<(String, String)> = s
+                            .rest
+                            .machines
+                            .iter()
+                            .filter(|row| !row.local)
+                            .map(|row| (row.id.clone(), row.name.clone()))
+                            .collect();
+                        let current = s
+                            .settings
+                            .schedule_editor
+                            .as_ref()
+                            .and_then(|editor| editor.draft.get("machine").cloned())
+                            .unwrap_or_default();
+                        let next = next_schedule_machine(&current, &others);
+                        schedule_patch(s, "machine", next);
+                    },
+                ))
+                .child(if fixed_offline {
+                    label("Offline now", 12.0, 400.0, t.dim(0.45))
+                } else {
+                    label("", 12.0, 400.0, t.dim(0.45))
+                }),
             On::No,
             t,
         ))
@@ -21460,6 +21651,64 @@ mod tests {
         assert_eq!(next_schedule_effort(&[], ""), None);
         assert_eq!(schedule_effort_label("xhigh"), "XHigh");
         assert_eq!(schedule_effort_label("low"), "Low");
+    }
+
+    #[test]
+    fn schedule_machine_cycle_and_time_picker() {
+        // v1 MachinePicker order: home, fixed others in
+        // network order, any, wrap; no others toggles.
+        let others = vec![
+            ("m2".to_owned(), "fedora".to_owned()),
+            ("m3".to_owned(), "mac".to_owned()),
+        ];
+        let home = serde_json::json!({"kind": "home"});
+        let fixed2 = next_schedule_machine(&home, &others);
+        assert_eq!(
+            fixed2,
+            serde_json::json!({"kind": "fixed", "machine_id": "m2", "name": "fedora"})
+        );
+        let fixed3 = next_schedule_machine(&fixed2, &others);
+        assert_eq!(fixed3["machine_id"], "m3");
+        assert_eq!(
+            next_schedule_machine(&fixed3, &others),
+            serde_json::json!({"kind": "any"})
+        );
+        assert_eq!(
+            next_schedule_machine(&serde_json::json!({"kind": "any"}), &others),
+            home
+        );
+        assert_eq!(
+            next_schedule_machine(&home, &[]),
+            serde_json::json!({"kind": "any"})
+        );
+        let gone = serde_json::json!({"kind": "fixed", "machine_id": "gone", "name": "old"});
+        assert_eq!(
+            next_schedule_machine(&gone, &others),
+            serde_json::json!({"kind": "any"})
+        );
+
+        // v1 kit parseTime clamps; picker pick writes the
+        // slot zero-padded and re-asks the preview.
+        assert_eq!(parse_time("09:05"), (9, 5));
+        assert_eq!(parse_time("25:99"), (23, 59));
+        assert_eq!(parse_time("junk"), (0, 0));
+        assert_eq!(parse_time("-1:-2"), (0, 0));
+        let mut st = Settings::default();
+        st.new_schedule_editor("proj-1", "claude-code", None);
+        st.outbox.clear();
+        st.pick_schedule_time(2, 7, 30);
+        assert_eq!(st.schedule_edits[2].text, "07:30");
+        assert_eq!(
+            st.editor_draft().unwrap()["timing"],
+            serde_json::json!({"kind": "weekly", "days": [1, 2, 3, 4, 5], "time": "07:30"})
+        );
+        assert!(
+            st.outbox
+                .iter()
+                .any(|out| matches!(out, Out::Call(Call::SchedulePreview { .. }))),
+            "preview re-asked: {:?}",
+            st.outbox.len()
+        );
     }
 
     #[test]

@@ -1316,6 +1316,21 @@ pub fn space_delete_target<'a>(spaces: &'a [Space], id: &str) -> Option<&'a Spac
         .find(|space| space.is_default && space.id != id)
 }
 
+/// v1 `moveSpace` order: `id` swapped one place toward
+/// `delta` (-1 up, 1 down); `None` at either end or for
+/// an unknown id (v1 returns without a call).
+#[must_use]
+pub fn reordered_space_ids(spaces: &[Space], id: &str, delta: i32) -> Option<Vec<String>> {
+    let from = spaces.iter().position(|sp| sp.id == id)?;
+    let to = from.checked_add_signed(delta as isize)?;
+    if to >= spaces.len() {
+        return None;
+    }
+    let mut ids: Vec<String> = spaces.iter().map(|sp| sp.id.clone()).collect();
+    ids.swap(from, to);
+    Some(ids)
+}
+
 /// A palette-command daemon call queued for the client
 /// (poll drains; offline settles named, never faked).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1433,6 +1448,16 @@ pub enum PaletteCall {
         space_id: String,
         /// Its name, for the deleted notice.
         name: String,
+    },
+    /// `spaces.reorder {space_ids}` (v1 `moveSpace`):
+    /// the whole rail order after one Move up/down swap,
+    /// painted optimistically; a refusal restores
+    /// `previous`.
+    ReorderSpaces {
+        /// New order, daemon ids.
+        space_ids: Vec<String>,
+        /// Order before the swap, restored on refusal.
+        previous: Vec<String>,
     },
     /// Move a project to a space (v1 `moveProjectToSpace`):
     /// `spaces.place {project, space_id}` when the self
@@ -5796,6 +5821,30 @@ impl Rest {
                     "Unable to delete the space. Check the connection and try again. ({reason})"
                 ));
             }
+            (PaletteCall::ReorderSpaces { .. }, Ok(outcome)) => {
+                self.space_busy = false;
+                // v1 `moveSpace` adopts the answered list.
+                if !outcome.spaces.is_empty() {
+                    self.spaces = outcome.spaces;
+                }
+            }
+            (PaletteCall::ReorderSpaces { previous, .. }, Err(reason)) => {
+                self.space_busy = false;
+                // The optimistic swap rolls back to the
+                // order before it; spaces created/removed
+                // since keep their rows at the end.
+                let mut restored: Vec<Space> = previous
+                    .iter()
+                    .filter_map(|id| self.spaces.iter().find(|sp| &sp.id == id).cloned())
+                    .collect();
+                for space in &self.spaces {
+                    if !previous.contains(&space.id) {
+                        restored.push(space.clone());
+                    }
+                }
+                self.spaces = restored;
+                self.dialog_error = Some(format!("Unable to reorder spaces. ({reason})"));
+            }
             (
                 PaletteCall::PlaceProject {
                     project_id,
@@ -6211,6 +6260,35 @@ pub(crate) fn commit_edit_space(s: &mut State) {
         space_id,
         name,
         color,
+    });
+}
+
+/// Move the dialog's space one place up/down the rail
+/// (v1 tile menu Move up/down, riding the editor dialog
+/// here since secondary press opens it): optimistic swap,
+/// `spaces.reorder` live, refusal rolls back in
+/// `apply_palette`. Ends are inert (v1 disabled items);
+/// seeded/no-client refuses named, never fakes a move.
+pub(crate) fn move_space(s: &mut State, space_id: &str, delta: i32) {
+    if s.rest.space_busy {
+        return;
+    }
+    let Some(ids) = reordered_space_ids(&s.rest.spaces, space_id, delta) else {
+        return;
+    };
+    if s.client.is_none() {
+        s.rest.dialog_error = Some("Not connected to kokod — change not sent.".to_owned());
+        return;
+    }
+    let previous: Vec<String> = s.rest.spaces.iter().map(|sp| sp.id.clone()).collect();
+    s.rest
+        .spaces
+        .sort_by_key(|sp| ids.iter().position(|id| id == &sp.id).unwrap_or(usize::MAX));
+    s.rest.dialog_error = None;
+    s.rest.space_busy = true;
+    s.rest.palette_outbox.push(PaletteCall::ReorderSpaces {
+        space_ids: ids,
+        previous,
     });
 }
 
@@ -14339,7 +14417,47 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                                 ),
                         ),
                 )
-                .child(swatches);
+                .child(swatches)
+                .child({
+                    // v1 tile-menu Move up/down (disabled at
+                    // the ends); the menu seam is owed, so
+                    // they ride the editor secondary press
+                    // already opens.
+                    let index = s.rest.spaces.iter().position(|sp| &sp.id == space_id);
+                    let up_id = space_id.clone();
+                    let down_id = space_id.clone();
+                    row()
+                        .gap(8.0)
+                        .child(dialog_button(
+                            "space-move-up",
+                            "Move up",
+                            DialogButton::Secondary,
+                            t,
+                            move |s: &mut State| move_space(s, &up_id, -1),
+                        ))
+                        .child(dialog_button(
+                            "space-move-down",
+                            "Move down",
+                            DialogButton::Secondary,
+                            t,
+                            move |s: &mut State| move_space(s, &down_id, 1),
+                        ))
+                        .child(label(
+                            &match index {
+                                Some(0) => "First on the rail".to_owned(),
+                                Some(i) if i + 1 == s.rest.spaces.len() => {
+                                    "Last on the rail".to_owned()
+                                }
+                                Some(i) => {
+                                    format!("{} of {} on the rail", i + 1, s.rest.spaces.len())
+                                }
+                                None => String::new(),
+                            },
+                            12.5,
+                            400.0,
+                            t.dim(0.55),
+                        ))
+                });
             if let Some(error) = &s.rest.dialog_error {
                 body = body.child(
                     label(error, 13.0, 400.0, t.red)
@@ -20262,6 +20380,65 @@ mod tests {
             is_default: true,
             ..space(id, name, color)
         }
+    }
+
+    #[test]
+    fn space_reorder_swap_adopt_and_rollback() {
+        // v1 moveSpace: swap one place, spaces.reorder
+        // {space_ids}, adopt the answered list; ends inert.
+        let spaces = vec![
+            default_space("a", "Personal", "blue"),
+            space("b", "Work", "green"),
+            space("c", "Play", "pink"),
+        ];
+        assert_eq!(
+            reordered_space_ids(&spaces, "b", -1).unwrap(),
+            ["b", "a", "c"]
+        );
+        assert_eq!(
+            reordered_space_ids(&spaces, "b", 1).unwrap(),
+            ["a", "c", "b"]
+        );
+        assert!(reordered_space_ids(&spaces, "a", -1).is_none());
+        assert!(reordered_space_ids(&spaces, "c", 1).is_none());
+        assert!(reordered_space_ids(&spaces, "gone", 1).is_none());
+
+        let mut s = State::default();
+        s.rest.spaces = spaces;
+        // No client: named refusal, order untouched.
+        move_space(&mut s, "b", -1);
+        assert_eq!(s.rest.spaces[0].id, "a");
+        assert!(s.rest.palette_outbox.is_empty());
+        assert!(s.rest.dialog_error.is_some());
+
+        // Optimistic swap already painted; refusal rolls
+        // back to `previous`, success adopts the answer.
+        s.rest.spaces.swap(0, 1);
+        s.rest.space_busy = true;
+        let call = PaletteCall::ReorderSpaces {
+            space_ids: vec!["b".into(), "a".into(), "c".into()],
+            previous: vec!["a".into(), "b".into(), "c".into()],
+        };
+        s.rest.apply_palette(&call, Err("offline".to_owned()));
+        assert_eq!(
+            s.rest
+                .spaces
+                .iter()
+                .map(|sp| sp.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert!(!s.rest.space_busy);
+        s.rest.apply_palette(
+            &call,
+            Ok(vec![
+                space("b", "Work", "green"),
+                default_space("a", "Personal", "blue"),
+                space("c", "Play", "pink"),
+            ]
+            .into()),
+        );
+        assert_eq!(s.rest.spaces[0].id, "b");
     }
 
     #[test]

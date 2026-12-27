@@ -1619,6 +1619,9 @@ fn palette_call_rpc(call: &PaletteCall) -> (&'static str, Value) {
         PaletteCall::DeleteSpace { space_id, .. } => {
             ("spaces.delete", json!({ "space_id": space_id }))
         }
+        PaletteCall::ReorderSpaces { space_ids, .. } => {
+            ("spaces.reorder", json!({ "space_ids": space_ids }))
+        }
         // v1 `moveProjectToSpace`: `spaces.place` with the
         // project descriptor when the instance is known,
         // else `projects.update {space_id}`. Repo identity
@@ -1829,11 +1832,13 @@ fn parse_palette_result(call: &PaletteCall, value: &Value) -> Result<PaletteOutc
         PaletteCall::PlaceProject { .. } if value.get("spaces").is_none() => {
             Ok(PaletteOutcome::default())
         }
-        PaletteCall::ListSpaces | PaletteCall::PlaceProject { .. } => {
+        PaletteCall::ListSpaces
+        | PaletteCall::PlaceProject { .. }
+        | PaletteCall::ReorderSpaces { .. } => {
             let rows = value
                 .get("spaces")
                 .and_then(Value::as_array)
-                .ok_or_else(|| "spaces.list answered without spaces".to_owned())?;
+                .ok_or_else(|| "spaces call answered without spaces".to_owned())?;
             let mut spaces: Vec<(i64, Space)> = rows
                 .iter()
                 .filter_map(|row| {
