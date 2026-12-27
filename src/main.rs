@@ -1665,7 +1665,8 @@ fn send(s: &mut State) {
         s.send_error = None;
         return;
     }
-    if let Some(id) = s.features.queued_editing.clone() {
+    if let Some(edit) = s.features.queued_editing.clone() {
+        let id = edit.id;
         // Editing a queued follow-up saves in place
         // (v1 queue.update), keeping its queue position.
         let text = s.draft.text.trim().to_owned();
@@ -7790,24 +7791,47 @@ fn queued_row(
                 &PENCIL_Q,
                 13.0,
                 false,
-                Box::new(move |s: &mut State| match features::queued_text(&message) {
-                    Some(text) => {
-                        s.draft = TextEdit::new(&text);
-                        s.features.queued_editing = Some(qid.clone());
-                        s.send_error = None;
-                    }
-                    None => {
-                        s.features.queue_error = Some(
-                            "This follow-up carries attachments and cannot be edited as text here."
+                Box::new(move |s: &mut State| {
+                    // Already editing this row (incl. a
+                    // remembered edit restored after a
+                    // restart): Edit again must not
+                    // reload the queued copy over the
+                    // saved text (v1 `editQueuedItem`).
+                    if s.features
+                        .queued_editing
+                        .as_ref()
+                        .is_some_and(|edit| edit.id == qid)
+                    {
+                        s.rest.notice = Some(
+                            "Already editing this follow-up: Enter saves it in place, Esc cancels"
                                 .to_owned(),
                         );
+                        return;
+                    }
+                    match features::queued_text(&message) {
+                        Some(text) => {
+                            s.draft = TextEdit::new(&text);
+                            s.features.queued_editing =
+                                Some(drafts::queued_edit_ref(&qid, &message));
+                            s.send_error = None;
+                            s.rest.notice = Some(
+                                "Editing queued follow-up: Enter saves it in place, Esc cancels"
+                                    .to_owned(),
+                            );
+                        }
+                        None => {
+                            s.features.queue_error = Some(
+                                "This follow-up carries attachments and cannot be edited as text here."
+                                    .to_owned(),
+                            );
+                        }
                     }
                 }),
             ),
             false,
         ));
     }
-    if at > 0 && f.queued_editing.as_deref() != Some(id.as_str()) {
+    if at > 0 && f.queued_editing.as_ref().is_none_or(|edit| edit.id != *id) {
         let (tid, qid) = (thread_id.clone(), id.clone());
         let into_id = f.queued[at - 1].id.clone();
         actions = actions.child(slot(
@@ -8370,7 +8394,15 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                 .gap(8.0)
                 .pl(14.0)
                 .pb(6.0)
-                .child(label("Editing queued follow-up", 12.5, 500.0, t.dim(0.62)).grow(1.0))
+                .child(
+                    label(
+                        "Editing queued follow-up: Enter saves it in place",
+                        12.5,
+                        500.0,
+                        t.dim(0.62),
+                    )
+                    .grow(1.0),
+                )
                 .child(
                     el().key("queued-editing-cancel")
                         .role("button")
@@ -8381,8 +8413,12 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
                         .radius(6.0)
                         .hover(t.wash(0.05))
                         .on_press(|s: &mut State| {
+                            // Cancel keeps the words as an
+                            // ordinary draft (v1), never
+                            // discards them.
                             s.features.queued_editing = None;
-                            s.draft = TextEdit::default();
+                            s.rest.notice =
+                                Some("Edit cancelled, the text stays as a draft".to_owned());
                         })
                         .child(label("Cancel", 13.0, 500.0, t.text)),
                 ),
@@ -14863,13 +14899,39 @@ pub(crate) fn leave_new_chat(s: &mut State) {
 /// survive. A Pal seen first gets its stored
 /// draft offered back once.
 fn sync_stored_drafts(s: &mut State) {
+    // Clearing the draft whole forgets the
+    // remembered queued edit with it (v1 #1153):
+    // words typed after the clear are a new
+    // draft, never the edit.
+    if s.features.queued_editing.is_some()
+        && !s.new_chat
+        && current_pal(s).is_none()
+        && s.draft.text.trim().is_empty()
+        && s.attachments.is_empty()
+        && current_quotes(s).is_empty()
+    {
+        s.features.queued_editing = None;
+        s.rest.notice = Some("Queued edit cleared, the follow-up is unchanged".to_owned());
+    }
     let free = if s.new_chat {
         s.draft.text.clone()
     } else {
         s.free_draft.clone()
     };
-    drafts::keep(&mut s.stored_drafts, drafts::FREE_KEY, &free);
+    drafts::keep(&mut s.stored_drafts, drafts::FREE_KEY, &free, None);
     let pal_open = current_pal(s).map(|pal| pal.id.clone());
+    // The live thread's draft carries the edit
+    // lock; a non-live thread keeps whatever ref
+    // its stored draft already holds, so leaving
+    // and returning (or restarting) restores it.
+    let live_edit = if s.new_chat || pal_open.is_some() {
+        None
+    } else {
+        s.features.queued_editing.clone()
+    };
+    let live_key = (!s.new_chat && pal_open.is_none())
+        .then(|| s.thread_at(s.selected).map(|th| drafts::thread_key(&th.id)))
+        .flatten();
     let mut visited: Vec<(String, String)> = Vec::new();
     for (index, th) in s
         .projects
@@ -14889,7 +14951,12 @@ fn sync_stored_drafts(s: &mut State) {
         }
     }
     for (key, text) in visited {
-        drafts::keep(&mut s.stored_drafts, &key, &text);
+        let edit = if live_key.as_deref() == Some(key.as_str()) {
+            live_edit.clone()
+        } else {
+            drafts::queued_edit_for(&s.stored_drafts, &key)
+        };
+        drafts::keep(&mut s.stored_drafts, &key, &text, edit.as_ref());
     }
     let pals: Vec<(String, Option<String>, String)> = s
         .pals_ui
@@ -14910,7 +14977,8 @@ fn sync_stored_drafts(s: &mut State) {
         let key = drafts::thread_key(&thread_id);
         if pal_open.as_deref() == Some(pal_id.as_str()) {
             let text = s.draft.text.clone();
-            drafts::keep(&mut s.stored_drafts, &key, &text);
+            let edit = drafts::queued_edit_for(&s.stored_drafts, &key);
+            drafts::keep(&mut s.stored_drafts, &key, &text, edit.as_ref());
             if !s.draft_pals_seen.contains(&pal_id) {
                 s.draft_pals_seen.push(pal_id);
             }
@@ -14923,7 +14991,8 @@ fn sync_stored_drafts(s: &mut State) {
                 pal.draft = text;
             }
         } else {
-            drafts::keep(&mut s.stored_drafts, &key, &held);
+            let edit = drafts::queued_edit_for(&s.stored_drafts, &key);
+            drafts::keep(&mut s.stored_drafts, &key, &held, edit.as_ref());
         }
     }
 }
@@ -15771,7 +15840,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.features.queued.clear();
                 s.features.queued_hold = None;
                 s.features.tray_open = None;
-                s.features.queued_editing = None;
+                // A remembered queued edit restores
+                // with its draft (v1 #1153): banner
+                // and save-in-place return before the
+                // queue loads; the list settle then
+                // validates gone/changed.
+                s.features.queued_editing =
+                    drafts::queued_edit_for(&s.stored_drafts, &drafts::thread_key(&tid));
             }
             s.features.queued_thread.clone_from(&tid);
             s.features.queue_requested = true;
@@ -19182,6 +19257,45 @@ mod tests {
             Some("free words, more"),
             "unvisited-by-clear free draft survives"
         );
+    }
+
+    #[test]
+    fn queued_edit_ref_syncs_restores_and_clears_with_draft() {
+        let mut s = State {
+            selected: 0,
+            draft: TextEdit::new("edited follow-up"),
+            ..State::default()
+        };
+        if let Some(th) = s.thread_at_mut(0) {
+            th.id = "t1".into();
+        }
+        let edit = drafts::queued_edit_ref("q1", r#"{"parts":[{"type":"text","text":"later"}]}"#);
+        s.features.queued_editing = Some(edit.clone());
+        sync_stored_drafts(&mut s);
+        assert_eq!(
+            drafts::queued_edit_for(&s.stored_drafts, "thread:t1"),
+            Some(edit.clone()),
+            "live draft carries the ref to disk"
+        );
+        // Leaving for new chat: the non-live thread
+        // keeps its stored ref (restart/return
+        // restores the edit, v1 #1153).
+        enter_new_chat(&mut s);
+        sync_stored_drafts(&mut s);
+        assert_eq!(
+            drafts::queued_edit_for(&s.stored_drafts, "thread:t1"),
+            Some(edit),
+            "non-live sync preserves the ref"
+        );
+        // Back on the thread with the draft cleared
+        // whole: lock and stored ref forget together.
+        s.select_thread(0);
+        s.features.queued_editing = drafts::queued_edit_for(&s.stored_drafts, "thread:t1");
+        s.draft = TextEdit::default();
+        sync_stored_drafts(&mut s);
+        assert!(s.features.queued_editing.is_none());
+        assert_eq!(drafts::queued_edit_for(&s.stored_drafts, "thread:t1"), None);
+        assert_eq!(drafts::text_for(&s.stored_drafts, "thread:t1"), None);
     }
 
     #[test]

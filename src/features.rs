@@ -4963,8 +4963,10 @@ pub struct Features {
     pub queue_hover: Option<String>,
     /// Keyboard-focused queued row (actions reveal).
     pub queue_focus: Option<String>,
-    /// Queued follow-up being edited in the composer.
-    pub queued_editing: Option<String>,
+    /// Queued follow-up being edited in the
+    /// composer, with its parts fingerprint (v1
+    /// `queuedEdit.ts`); persisted with the draft.
+    pub queued_editing: Option<crate::drafts::QueuedEditRef>,
     /// Daemon carries `queue.pause.v1`.
     pub queue_pause_supported: bool,
     /// Daemon carries `pals.queue.join.v1`: Pal queued
@@ -7154,6 +7156,32 @@ impl Features {
                     let (rows, hold) = parse_queue(&value, thread_id);
                     self.queued = rows;
                     self.queued_hold = hold;
+                    // A remembered edit settles against
+                    // the loaded rows (v1
+                    // `queuedEditState`): gone or
+                    // changed elsewhere clears the lock,
+                    // the text stays as an ordinary
+                    // draft, never a duplicate send.
+                    if let Some(edit) = &self.queued_editing {
+                        let state = match self.queued.iter().find(|row| row.id == edit.id) {
+                            None => Some(
+                                "That follow-up left the queue, your text stays here as a draft",
+                            ),
+                            Some(row)
+                                if crate::drafts::fingerprint_message(&row.message)
+                                    != edit.fingerprint =>
+                            {
+                                Some(
+                                    "That follow-up changed elsewhere, your text stays here as a draft",
+                                )
+                            }
+                            Some(_) => None,
+                        };
+                        if let Some(words) = state {
+                            self.queued_editing = None;
+                            return Some(crate::notify::Announce::plain(words.to_owned()));
+                        }
+                    }
                 }
                 None
             }
@@ -8193,6 +8221,41 @@ mod tests {
             last.state,
             AsideState::Answered { running: true, .. }
         ));
+    }
+
+    #[test]
+    fn remembered_queued_edit_settles_gone_changed_attached() {
+        let message = r#"{"parts":[{"type":"text","text":"later"}]}"#;
+        let list = |text: &str| {
+            json!({ "messages": [
+                { "id": "q1", "thread_id": "t1",
+                  "message": { "parts": [{ "type": "text", "text": text }] } },
+            ] })
+        };
+        let mut f = Features {
+            queued_thread: "t1".into(),
+            queued_editing: Some(crate::drafts::queued_edit_ref("q1", message)),
+            ..Features::default()
+        };
+        let call = Call::QueueList {
+            thread_id: "t1".into(),
+        };
+        // Row unchanged: edit stays attached, silent.
+        let note = f.apply(&call, Ok(list("later")), &NotifyPrefs::default());
+        assert!(note.is_none() && f.queued_editing.is_some());
+        // Row changed elsewhere: lock clears, named.
+        let note = f.apply(&call, Ok(list("changed")), &NotifyPrefs::default());
+        assert!(f.queued_editing.is_none());
+        assert!(note.is_some_and(|n| n.notice.contains("changed elsewhere")));
+        // Row gone: same, with the left-the-queue line.
+        f.queued_editing = Some(crate::drafts::queued_edit_ref("q1", message));
+        let note = f.apply(
+            &call,
+            Ok(json!({ "messages": [] })),
+            &NotifyPrefs::default(),
+        );
+        assert!(f.queued_editing.is_none());
+        assert!(note.is_some_and(|n| n.notice.contains("left the queue")));
     }
 
     #[test]
