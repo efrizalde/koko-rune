@@ -3160,7 +3160,7 @@ fn channel_button(
 
 /// One single-line box on a channel card; Enter
 /// commits (v1 `onSubmit`; blur-commit is owed).
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "one box: identity, paint and commit travel together"
 )]
