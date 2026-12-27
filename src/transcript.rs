@@ -1022,8 +1022,48 @@ fn code_block(lang: &str, body: &str, t: Tokens, find: &mut Option<FindPaint>) -
         .child(body_el)
 }
 
+/// Fence tint slots (keyword, string, fn-name,
+/// type/number): v1's markdown theme is the same
+/// githubSyntax Primer slots as the editor
+/// (docs/aa-mono-r47.md), so dark gets the Primer
+/// dark slots and a color theme its syntax slots,
+/// contrast-floored like the dock editor. Light
+/// keeps the hues the seeded light fences measured.
+fn fence_palette(t: Tokens) -> (Color, Color, Color, Color) {
+    if let Some(syn) = t.syntax {
+        let floor = |c: u32| {
+            hue(crate::theme::ensure_contrast(
+                c,
+                if t.dark { 0x15_1515 } else { 0xF1_F0EA },
+                3.0,
+            ))
+        };
+        (
+            floor(syn.keyword),
+            floor(syn.string),
+            floor(syn.func),
+            floor(syn.constant),
+        )
+    } else if t.dark {
+        (
+            hue(0x00FF_7B72),
+            hue(0x00A5_D6FF),
+            hue(0x00D2_A8FF),
+            hue(0x0079_C0FF),
+        )
+    } else {
+        (
+            hue(0x00D7_3A49),
+            hue(0x0003_26A5),
+            hue(0x006F_42C1),
+            hue(0x0000_5CC5),
+        )
+    }
+}
+
 /// Tiny syntax tint (keyword/string/number/fn-name), v1 hues.
 fn highlight(line: &str, t: Tokens) -> (String, Vec<Span>) {
+    let (keyword, string, func, constant) = fence_palette(t);
     const KEYWORDS: &[&str] = &[
         "export", "async", "function", "const", "let", "mut", "return", "await", "pub", "fn",
         "loop", "if", "break", "struct", "impl", "for", "in", "match", "new", "true", "false",
@@ -1043,7 +1083,7 @@ fn highlight(line: &str, t: Tokens) -> (String, Vec<Span>) {
             } else {
                 line.len()
             };
-            spans.push(Span::new(pos, end).color(hue(0x0003_26A5)));
+            spans.push(Span::new(pos, end).color(string));
             i = j + 1;
         } else if ch.is_ascii_alphabetic() || ch == '_' {
             let mut j = i;
@@ -1058,11 +1098,11 @@ fn highlight(line: &str, t: Tokens) -> (String, Vec<Span>) {
             let word = &line[pos..end];
             let next = line[end..].trim_start();
             if KEYWORDS.contains(&word) {
-                spans.push(Span::new(pos, end).color(hue(0x00D7_3A49)));
+                spans.push(Span::new(pos, end).color(keyword));
             } else if next.starts_with('(') {
-                spans.push(Span::new(pos, end).color(hue(0x006F_42C1)));
+                spans.push(Span::new(pos, end).color(func));
             } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                spans.push(Span::new(pos, end).color(hue(0x0000_5CC5)));
+                spans.push(Span::new(pos, end).color(constant));
             }
             i = j;
         } else if ch.is_ascii_digit() {
@@ -1075,13 +1115,12 @@ fn highlight(line: &str, t: Tokens) -> (String, Vec<Span>) {
             } else {
                 line.len()
             };
-            spans.push(Span::new(pos, end).color(hue(0x0000_5CC5)));
+            spans.push(Span::new(pos, end).color(constant));
             i = j;
         } else {
             i += 1;
         }
     }
-    let _ = t;
     (line.to_owned(), spans)
 }
 
@@ -6012,6 +6051,31 @@ mod tests {
         assert!(spans[2].italic);
         assert!(spans[3].underline.is_some());
         assert_eq!(strikes.len(), 1);
+    }
+
+    #[test]
+    fn fence_palette_follows_theme_like_v1() {
+        // Light keeps the measured seeded-fence hues;
+        // dark takes the Primer dark slots instead of
+        // painting light hues on the dark code bg.
+        assert_eq!(
+            fence_palette(Tokens::of(crate::Mode::Light)),
+            (
+                hue(0x00D7_3A49),
+                hue(0x0003_26A5),
+                hue(0x006F_42C1),
+                hue(0x0000_5CC5)
+            )
+        );
+        assert_eq!(
+            fence_palette(Tokens::of(crate::Mode::Dark)),
+            (
+                hue(0x00FF_7B72),
+                hue(0x00A5_D6FF),
+                hue(0x00D2_A8FF),
+                hue(0x0079_C0FF)
+            )
+        );
     }
 
     #[test]
