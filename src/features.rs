@@ -4566,6 +4566,12 @@ pub enum Call {
         /// Dialog request id; stale settles drop.
         request: u64,
     },
+    /// `diagnostics.unrecognized {}` (v1 ReportProblem
+    /// mount effect; refusal stays silent).
+    ReportDiagnostics {
+        /// Sheet request id; stale settles drop.
+        request: u64,
+    },
     WtMerge {
         /// Owning machine; `None` = local daemon.
         machine: Option<String>,
@@ -4870,6 +4876,7 @@ impl Call {
             Self::ExportThread { thread_id, .. } => {
                 ("threads.export", json!({ "thread_id": thread_id }))
             }
+            Self::ReportDiagnostics { .. } => ("diagnostics.unrecognized", json!({})),
             Self::WtMerge {
                 thread_id,
                 target_branch,
@@ -5193,6 +5200,18 @@ pub struct Features {
     pub export_fetch_outbox: Vec<crate::export_thread::Fetch>,
     /// Fetched archive waiting for the save panel.
     pub export_pending_save: Option<crate::export_thread::PendingSave>,
+    /// Open crash offer / report sheet, when one is up
+    /// (v1 CrashOffer / ReportProblem;
+    /// `crate::report_dialog`).
+    pub report: Option<crate::report_dialog::Dialog>,
+    /// Next report sheet request id.
+    pub report_next_request: u64,
+    /// GitHub issue address for poll to open (v1
+    /// `openExternal`); the sheet closes on success.
+    pub report_open_url_pending: Option<String>,
+    /// Edit fallback if a field edit lands after the
+    /// sheet closed (paint only edits an open sheet).
+    pub report_scratch: TextEdit,
     /// Thread header actions menu open (the dots
     /// button; merge row gated in main).
     pub thread_menu_open: bool,
@@ -5273,6 +5292,10 @@ impl Default for Features {
             wt_merge: None,
             export: None,
             export_fetch_outbox: Vec::new(),
+            report: None,
+            report_next_request: 1,
+            report_open_url_pending: None,
+            report_scratch: TextEdit::default(),
             export_pending_save: None,
             thread_menu_open: false,
             outbox: Vec::new(),
@@ -5365,6 +5388,32 @@ impl Features {
         self.thread_menu_open = false;
         self.export = Some(crate::export_thread::Dialog::new(thread_id, machine, title));
         self.export_build();
+    }
+
+    /// Opens the crash offer with its redacted draft
+    /// (v1 `offerCrashReport` at startup).
+    pub fn open_crash(&mut self, draft: crate::report_dialog::Draft) {
+        self.report = Some(crate::report_dialog::Dialog::Crash { draft });
+    }
+
+    /// "Report a bug": the offer becomes the review
+    /// sheet and its diagnostics fetch queues (v1
+    /// CrashOffer -> ReportProblem mount effect).
+    pub fn report_from_crash(&mut self) {
+        let Some(crate::report_dialog::Dialog::Crash { draft }) = self.report.take() else {
+            return;
+        };
+        let (_, names) = crate::report_dialog::local_context(crate::whats_new::APP_VERSION, None);
+        let request = self.report_next_request;
+        self.report_next_request += 1;
+        self.report = Some(crate::report_dialog::Dialog::sheet(draft, names, request));
+        self.outbox.push(Call::ReportDiagnostics { request });
+    }
+
+    /// Closes the crash offer / report sheet (v1
+    /// dismiss; staged state discards with it).
+    pub fn close_report(&mut self) {
+        self.report = None;
     }
 
     /// Queues a build for the open dialog (open / Try
@@ -8170,6 +8219,15 @@ impl Features {
                 }
                 None
             }
+            (Call::ReportDiagnostics { request }, result) => {
+                if let Some(dialog) = &mut self.report {
+                    let entries = result
+                        .map(|value| crate::report_dialog::parse_diagnostics(&value))
+                        .unwrap_or_default();
+                    dialog.apply_diagnostics(*request, entries);
+                }
+                None
+            }
             (
                 Call::WtMergePreview {
                     thread_id, request, ..
@@ -8558,6 +8616,38 @@ mod tests {
         assert_eq!(pending.bytes, vec![80, 75]);
         f.close_export();
         assert!(f.export.is_some(), "never closes while saving");
+    }
+
+    #[test]
+    fn crash_offer_becomes_report_sheet_with_diagnostics() {
+        let mut f = Features::default();
+        f.open_crash(crate::report_dialog::Draft {
+            title: "Crash: boom".into(),
+            body: "body".into(),
+        });
+        assert!(f.outbox.is_empty(), "the offer itself asks nothing");
+        f.report_from_crash();
+        assert_eq!(f.outbox.len(), 1);
+        let call = f.outbox.remove(0);
+        assert_eq!(call.rpc(), ("diagnostics.unrecognized", json!({})));
+        f.apply(
+            &call,
+            Ok(json!({ "entries": [
+                { "harness": "claude", "native_type": "x", "count": 1, "last_seen": 0 }
+            ] })),
+            &NotifyPrefs::default(),
+        );
+        let dialog = f.report.as_ref().expect("sheet");
+        assert!(dialog.can_submit());
+        assert_eq!(
+            dialog.spoken(),
+            "1 unrecognized provider event can be added to the report."
+        );
+        // A refusal settles silent, sheet stays usable.
+        f.apply(&call, Err("unknown method".into()), &NotifyPrefs::default());
+        assert!(f.report.as_ref().expect("sheet").can_submit());
+        f.close_report();
+        assert!(f.report.is_none());
     }
 
     #[test]
