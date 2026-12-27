@@ -35,16 +35,20 @@ Landed:
   plain, split pairing + uneven pad).
 
 Measured: seeded dock scenes never open the diff tab and
-default settings are unified + word off, so seeded snaps
-are unchanged by construction — no Δ8 gain claimed;
-dock stays 95.1386 mean / editor-dark 94.28 as tasked.
-Eye-check: no seeded surface paints this body; visual
-check owed on device/CI snap of a live diff tab.
+default settings are unified + word off. Lane CI snaps
+(52053848692) vs reference-7d6028d, Δ8 whole frame:
+dock mean 95.1383 over 14 frames (tasked base 95.1386),
+editor-dark 94.2760 worst — flat, no regression, no
+gain claimed. Eye-checked editor-dark snap: v1-like,
+residual is text AA. No seeded surface paints the diff
+body; visual check of split/word owed on device.
 
-Gate: local cargo build quota-blocked on this VM
-(disk quota exceeded creating target, 12 lanes live);
-`cargo fmt` clean locally, full fmt/clippy/test/snap
-gate on CI for this branch (result in lane report).
+Gate: CI linux green on 52053848692 (fmt + clippy
+`-D warnings` + test + snaps); windows in progress at
+measure. Local cargo build quota-blocked on this VM
+(disk quota exceeded creating target, 12 lanes live),
+fmt clean locally. Two clippy fix commits on the way
+(bool params, unused mut).
 Owed still: hunk stage/unstage control on hunk headers
 (v1 `hunkAction`, needs daemon hunk-patch apply seam),
 find-match row lighting in split, rich-markdown diff.
