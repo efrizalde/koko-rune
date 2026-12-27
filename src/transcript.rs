@@ -6149,6 +6149,7 @@ mod tests {
     fn target(seq: i64, part: &str, occurrence: usize) -> FindTarget {
         FindTarget {
             seq,
+            item_id: None,
             part: part.to_owned(),
             occurrence,
             generation: 1,
