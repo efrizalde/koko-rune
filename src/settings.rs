@@ -1449,6 +1449,11 @@ pub enum Call {
     /// `schedules.create` with the editor draft (JSON text,
     /// `Call` stays `Eq`); v1 `createSchedule`.
     ScheduleCreate(String),
+    /// `schedules.create` with a paused copy's draft (JSON
+    /// text); v1 `duplicateSchedule`. Settles like a
+    /// create (the copy joins the list and opens) plus
+    /// the "Copy created, paused" notice.
+    ScheduleDuplicate(String),
     /// `schedules.update {id, draft}`; v1 `saveSchedule`.
     ScheduleUpdate { id: String, draft: String },
     /// `schedules.preview {timing, time_zone, count: 5}`:
@@ -1545,7 +1550,7 @@ impl Call {
                 json!({ "server": name, "limit": 5 }),
             ),
             Self::ScheduleRuns(id) => ("schedules.get", json!({ "id": id, "run_limit": 50 })),
-            Self::ScheduleCreate(draft) => (
+            Self::ScheduleCreate(draft) | Self::ScheduleDuplicate(draft) => (
                 "schedules.create",
                 serde_json::from_str(draft).unwrap_or_else(|_| json!({})),
             ),
@@ -2011,6 +2016,59 @@ pub fn draft_of(schedule: &serde_json::Value) -> serde_json::Value {
         .entry("delivery".to_owned())
         .or_insert_with(|| serde_json::json!("queue"));
     serde_json::Value::Object(draft)
+}
+
+/// The draft a duplicate creates (v1 `duplicateSchedule`,
+/// schedules/store.ts): the stored schedule's draft
+/// fields, renamed "{name} copy" and paused, so it never
+/// runs twice by accident. Identity/run/repo marks ride
+/// in `draft_of`'s exclusion, exactly as an update's
+/// draft drops them; the project stays the schedule's
+/// own (this build talks to the home daemon only, so
+/// v1's cross-machine `listedProject` translation has
+/// nothing to translate).
+#[must_use]
+pub fn duplicate_draft(schedule: &serde_json::Value) -> serde_json::Value {
+    let mut draft = draft_of(schedule);
+    let name = schedule
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    draft["name"] = serde_json::json!(format!("{name} copy"));
+    draft["enabled"] = serde_json::json!(false);
+    draft
+}
+
+/// How long until a run (v1 `countdown`, schedules/
+/// format.ts): "in 5 min", "in 3 h 12 min", "in 14 h",
+/// "in 3 days"; "now" within the minute. `None` when
+/// the stamp does not parse (v1 paints no countdown
+/// without a next run; an unparseable one is not a
+/// next run this build can name).
+#[must_use]
+pub fn schedule_countdown(next: &str, now_unix: i64) -> Option<String> {
+    let at = crate::rest::rfc3339_secs(next)?;
+    // v1 rounds to the nearest minute.
+    let minutes = (at - now_unix + 30).div_euclid(60);
+    if minutes < 1 {
+        return Some("now".to_owned());
+    }
+    if minutes < 60 {
+        return Some(format!("in {minutes} min"));
+    }
+    let hours = minutes / 60;
+    let rest = minutes % 60;
+    if hours < 10 {
+        return Some(if rest > 0 {
+            format!("in {hours} h {rest} min")
+        } else {
+            format!("in {hours} h")
+        });
+    }
+    if hours < 48 {
+        return Some(format!("in {} h", (minutes + 30) / 60));
+    }
+    Some(format!("in {} days", (minutes + 720) / 1440))
 }
 
 /// v1 `presetOf`: weekly Mon-Fri reads weekdays.
@@ -2806,6 +2864,10 @@ pub struct Settings {
     pub schedule_runs_for: Option<String>,
     /// Open schedule editor / new-schedule form.
     pub schedule_editor: Option<ScheduleEditor>,
+    /// Settled schedule toast waiting for the shell's
+    /// notice pill (v1 `toast('Copy created, paused')`);
+    /// drained by the SettingsCall fold in main.
+    pub schedule_notice: Option<String>,
     /// Editor text fields: name, prompt, timing primary
     /// (time/cron/date/hours/minutes), timing secondary
     /// (once time).
@@ -2998,6 +3060,7 @@ impl Default for Settings {
             schedule_runs_error: None,
             schedule_runs_for: None,
             schedule_editor: None,
+            schedule_notice: None,
             schedule_edits: vec![TextEdit::default(); 4],
             schedules_time_zone: String::new(),
             suggestions_hidden: false,
@@ -3983,6 +4046,26 @@ impl Settings {
         }
     }
 
+    /// Duplicate pressed (v1 More menu Duplicate): queue
+    /// a paused copy of the stored schedule, from its
+    /// saved row — unsaved editor edits are not the
+    /// copy's (v1 duplicates the listed schedule). A row
+    /// whose stored copy does not parse refuses named in
+    /// the editor, never a guessed draft.
+    pub fn duplicate_schedule(&mut self, id: &str) {
+        let Some(row) = self.schedules.iter().find(|row| row.id == id) else {
+            return;
+        };
+        let Ok(schedule) = serde_json::from_str::<serde_json::Value>(&row.raw) else {
+            if let Some(editor) = &mut self.schedule_editor {
+                editor.error = Some("Couldn't duplicate the schedule.".to_owned());
+            }
+            return;
+        };
+        let draft = duplicate_draft(&schedule);
+        self.queue_call(Call::ScheduleDuplicate(draft.to_string()));
+    }
+
     /// Discard changes (v1 revert): back to the opened copy.
     pub fn discard_schedule_editor(&mut self) {
         let Some(editor) = &mut self.schedule_editor else {
@@ -4495,9 +4578,18 @@ impl Settings {
                     self.schedule_runs_older = false;
                 }
             }
-            (Call::ScheduleCreate(_) | Call::ScheduleUpdate { .. }, Ok(value)) => {
+            (
+                Call::ScheduleCreate(_) | Call::ScheduleDuplicate(_) | Call::ScheduleUpdate { .. },
+                Ok(value),
+            ) => {
                 // v1 createSchedule/saveSchedule: the answer
-                // joins the list and stays open, clean.
+                // joins the list and stays open, clean. A
+                // duplicate's copy opens the same way
+                // (createSchedule publishes it open) and
+                // toasts "Copy created, paused".
+                if matches!(call, Call::ScheduleDuplicate(_)) {
+                    self.schedule_notice = Some("Copy created, paused".to_owned());
+                }
                 self.upsert_schedule(&value);
                 let draft = draft_of(&value);
                 if let Some(editor) = &mut self.schedule_editor {
@@ -4529,6 +4621,14 @@ impl Settings {
                 if let Some(editor) = &mut self.schedule_editor {
                     editor.saving = false;
                     editor.error = Some(format!("Couldn't create the schedule. {reason}"));
+                }
+            }
+            (Call::ScheduleDuplicate(_), Err(reason)) => {
+                // v1 toastProblem {action: 'duplicate the
+                // schedule'}: named, the open schedule and
+                // its edits untouched.
+                if let Some(editor) = &mut self.schedule_editor {
+                    editor.error = Some(format!("Couldn't duplicate the schedule. {reason}"));
                 }
             }
             (Call::ScheduleUpdate { .. }, Err(reason)) => {
@@ -17157,6 +17257,18 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
                 s.settings.queue_call(Call::ScheduleRunNow(run_id.clone()));
             },
         ));
+        // v1's More menu Duplicate rides the page top
+        // with the other title-bar actions (the menu seam
+        // is owed with Share; see docs/tasks-r46.md).
+        let dup_id = row.id.clone();
+        actions = actions.child(ghost_button(
+            "schedule-duplicate",
+            "Duplicate",
+            t,
+            move |s: &mut State| {
+                s.settings.duplicate_schedule(&dup_id);
+            },
+        ));
         actions = actions.child(ghost_button(
             "schedule-delete",
             "Delete…",
@@ -17301,8 +17413,33 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
         .get("last_run")
         .filter(|run| text(run, "outcome") == "failed")
         .cloned();
+    // v1 Summary countdown beside the headline, accent
+    // ink; paused/finished schedules carry no next run
+    // in v1's summary parts, so no countdown either.
+    // Painted from the frame's now (v1 re-renders each
+    // minute; this build repaints on its poll cadence).
+    let until = if enabled {
+        next.as_deref()
+            .and_then(|next| schedule_countdown(next, crate::daemon::now_unix()))
+    } else {
+        None
+    };
     let summary = |prominent: On| {
         let prominent = prominent == On::Yes;
+        let mut headline_row = row().items_center().gap(8.0).child(label(
+            &headline,
+            if prominent { 17.0 } else { 14.0 },
+            600.0,
+            t.text,
+        ));
+        if let Some(until) = &until {
+            headline_row = headline_row.child(label(
+                until,
+                if prominent { 15.0 } else { 13.0 },
+                600.0,
+                accent_fg(t),
+            ));
+        }
         let (tile, glyph_color, tile_fill) = if !enabled {
             (40.0, t.dim(0.62), t.wash(0.06))
         } else if last_failed.is_some() && prominent {
@@ -17341,12 +17478,7 @@ fn schedule_editor_view(s: &State, t: Tokens) -> El {
                     .grow(1.0)
                     .shrink()
                     .gap(2.0)
-                    .child(label(
-                        &headline,
-                        if prominent { 17.0 } else { 14.0 },
-                        600.0,
-                        t.text,
-                    ))
+                    .child(headline_row)
                     .child(label(&detail, 12.5, 400.0, t.dim(0.62)).wrap()),
             )
     };
@@ -20145,6 +20277,127 @@ mod tests {
         assert_eq!(next_schedule_effort(&[], ""), None);
         assert_eq!(schedule_effort_label("xhigh"), "XHigh");
         assert_eq!(schedule_effort_label("low"), "Low");
+    }
+
+    #[test]
+    fn schedule_duplicate_paused_copy_and_countdown_words() {
+        // v1 duplicateSchedule + countdown (7d6028d
+        // schedules/store.ts + format.ts).
+        let stored = serde_json::json!({
+            "id": "s1", "name": "Nightly", "prompt": "Run the tests",
+            "project_id": "proj-1",
+            "provider": {"kind": "claude-code", "instance": "default"},
+            "permission_mode": "supervised", "machine": {"kind": "home"},
+            "timing": {"kind": "weekly", "days": [1,2,3,4,5], "time": "09:00"},
+            "time_zone": "", "thread_policy": "new_each",
+            "delivery": "queue", "missed": "skip", "enabled": true,
+            "next_run_at": "2026-12-28T09:00:00Z",
+            "thread_id": "t1", "created_at": "2026-12-20T00:00:00Z",
+            "repo": {"content_hash": "abc"},
+            "last_run": {"id": "r1", "outcome": "started", "queued": false},
+        });
+        let draft = duplicate_draft(&stored);
+        assert_eq!(draft["name"], "Nightly copy");
+        assert_eq!(draft["enabled"], false, "paused, never runs twice");
+        assert_eq!(draft["prompt"], "Run the tests");
+        assert_eq!(draft["project_id"], "proj-1");
+        for dropped in [
+            "id",
+            "next_run_at",
+            "thread_id",
+            "created_at",
+            "repo",
+            "last_run",
+        ] {
+            assert!(draft.get(dropped).is_none(), "{dropped} dropped");
+        }
+
+        // Queue + wire: schedules.create with the copy draft.
+        let mut st = Settings::default();
+        st.schedules = vec![ScheduleRow {
+            id: "s1".to_owned(),
+            name: "Nightly".to_owned(),
+            line: String::new(),
+            enabled: true,
+            project_id: "proj-1".to_owned(),
+            raw: stored.to_string(),
+            last_run_key: String::new(),
+            next_run_at: "2026-12-28T09:00:00Z".to_owned(),
+        }];
+        st.open_schedule_editor(0);
+        st.outbox.clear();
+        st.duplicate_schedule("s1");
+        let queued = match st.outbox.last().cloned() {
+            Some(Out::Call(call @ Call::ScheduleDuplicate(_))) => call,
+            other => {
+                assert!(other.is_none(), "duplicate queued");
+                return;
+            }
+        };
+        let (method, params) = queued.rpc();
+        assert_eq!(method, "schedules.create");
+        assert_eq!(params["name"], "Nightly copy");
+        assert_eq!(params["enabled"], false);
+        assert!(queued.is_mutation(), "refusal settles named, not dropped");
+
+        // Settle: copy joins + opens clean, notice waits
+        // for the shell pill.
+        let mut copy = stored.clone();
+        copy["id"] = serde_json::json!("s2");
+        copy["name"] = serde_json::json!("Nightly copy");
+        copy["enabled"] = serde_json::json!(false);
+        st.apply_call(&queued, Ok(copy));
+        assert_eq!(st.schedules.len(), 2);
+        assert_eq!(
+            st.schedule_editor.as_ref().and_then(|e| e.id.as_deref()),
+            Some("s2")
+        );
+        assert!(!st.editor_dirty());
+        assert_eq!(st.schedule_notice.as_deref(), Some("Copy created, paused"));
+
+        // Refusal names itself; the open copy is untouched.
+        st.apply_call(&queued, Err("daemon away".to_owned()));
+        assert!(
+            st.schedule_editor
+                .as_ref()
+                .and_then(|e| e.error.as_deref())
+                .is_some_and(|error| error.contains("Couldn't duplicate the schedule"))
+        );
+        assert_eq!(
+            st.schedule_editor.as_ref().and_then(|e| e.id.as_deref()),
+            Some("s2")
+        );
+
+        // Countdown words, v1 boundaries (now = a fixed
+        // stamp; offsets in minutes).
+        let now = crate::rest::rfc3339_secs("2026-12-27T09:00:00Z").expect("stamp");
+        let at = |minutes: i64| crate::daemon::rfc3339_utc(now + minutes * 60);
+        assert_eq!(schedule_countdown(&at(0), now).as_deref(), Some("now"));
+        assert_eq!(schedule_countdown(&at(-5), now).as_deref(), Some("now"));
+        assert_eq!(schedule_countdown(&at(5), now).as_deref(), Some("in 5 min"));
+        assert_eq!(
+            schedule_countdown(&at(59), now).as_deref(),
+            Some("in 59 min")
+        );
+        assert_eq!(schedule_countdown(&at(60), now).as_deref(), Some("in 1 h"));
+        assert_eq!(
+            schedule_countdown(&at(192), now).as_deref(),
+            Some("in 3 h 12 min")
+        );
+        assert_eq!(schedule_countdown(&at(540), now).as_deref(), Some("in 9 h"));
+        assert_eq!(
+            schedule_countdown(&at(600), now).as_deref(),
+            Some("in 10 h")
+        );
+        assert_eq!(
+            schedule_countdown(&at(840), now).as_deref(),
+            Some("in 14 h")
+        );
+        assert_eq!(
+            schedule_countdown(&at(4320), now).as_deref(),
+            Some("in 3 days")
+        );
+        assert_eq!(schedule_countdown("junk", now), None);
     }
 
     #[test]

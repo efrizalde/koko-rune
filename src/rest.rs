@@ -6075,6 +6075,64 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     }
 }
 
+/// Which space a digit picks (v1 `spaceForDigit`,
+/// spaces/keys.ts): 1-8 by position, 9 the last (the
+/// browser-tab convention); a digit past the list picks
+/// nothing and is not consumed.
+#[must_use]
+pub fn space_for_digit(digit: usize, count: usize) -> Option<usize> {
+    if !(1..=9).contains(&digit) {
+        return None;
+    }
+    let index = if digit == 9 {
+        count.checked_sub(1)?
+    } else {
+        digit - 1
+    };
+    (index < count).then_some(index)
+}
+
+/// Space digit shortcut (v1 `spaceKey` + platform/keys.ts
+/// `isSpaceModifier`): Ctrl+1-9 on macOS, Alt+1-9
+/// elsewhere (Ctrl+digits pick tabs there; AltGr arrives
+/// as Ctrl+Alt and never matches). Only with 2+ spaces,
+/// and never while a terminal has focus (Ctrl+3-8 are
+/// control bytes for its PTY). Switching is the rail
+/// tile's `set_active_space` (persisted); per-space
+/// remembered chat stays owed with the other switch
+/// paths.
+fn space_key(s: &mut State, ev: &KeyEvent) -> bool {
+    space_key_on(s, ev, crate::keybindings::is_mac())
+}
+
+fn space_key_on(s: &mut State, ev: &KeyEvent, mac: bool) -> bool {
+    let m = &ev.mods;
+    let modifier = if mac {
+        m.ctrl && !m.cmd && !m.alt && !m.shift && !m.logo
+    } else {
+        m.alt && !m.ctrl && !m.cmd && !m.shift && !m.logo
+    };
+    if !modifier || s.rest.spaces.len() < 2 || s.rest.term_focused {
+        return false;
+    }
+    let digit = match &ev.key {
+        Key::Text(text) if text.chars().count() == 1 => {
+            text.chars().next().and_then(|c| c.to_digit(10))
+        }
+        Key::Command(c) => c.to_digit(10),
+        _ => None,
+    };
+    let Some(index) = digit
+        .and_then(|digit| usize::try_from(digit).ok())
+        .and_then(|digit| space_for_digit(digit, s.rest.spaces.len()))
+    else {
+        return false;
+    };
+    let id = s.rest.spaces[index].id.clone();
+    s.rest.set_active_space(Some(id));
+    true
+}
+
 /// Root keyboard entry (Rune `on_key_preview`, capture
 /// phase so chords work while a field has focus): ⌘K
 /// toggles the palette, ⌘F opens find on the open thread,
@@ -6172,6 +6230,12 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     // attention, reopen, close pane, copy, stash,
     // parent, queued edit/send, split, back/forward.
     if kb_dispatch(s, ev, tx) {
+        return true;
+    }
+    // Space digits (v1 spaces/keys.ts): after the
+    // rebindable chords, so a custom Alt+digit binding
+    // still wins off macOS.
+    if space_key(s, ev) {
         return true;
     }
     if ev.key == Key::Function(2) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift
@@ -14434,6 +14498,120 @@ mod tests {
             mods: Mods::default(),
         };
         assert!(!key(&mut s, &plain, &mut tx));
+    }
+
+    #[test]
+    fn space_digit_keys_mirror_v1_cases() {
+        use rune::Mods;
+        // v1 spaces/keys.test.ts, case for case.
+        assert_eq!(space_for_digit(1, 3), Some(0));
+        assert_eq!(space_for_digit(3, 3), Some(2));
+        assert_eq!(space_for_digit(5, 3), None);
+        assert_eq!(space_for_digit(9, 3), Some(2));
+        assert_eq!(space_for_digit(9, 12), Some(11));
+        assert_eq!(space_for_digit(0, 3), None);
+
+        let press = |digit: char, mods: Mods| KeyEvent {
+            key: Key::Text(digit.to_string()),
+            mods,
+        };
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let mut s = State::default();
+        s.rest.spaces = ["s1", "s2", "s3"]
+            .iter()
+            .enumerate()
+            .map(|(index, id)| Space {
+                id: (*id).to_owned(),
+                name: (*id).to_owned(),
+                color: "blue".to_owned(),
+                is_default: index == 0,
+            })
+            .collect();
+        s.rest.active_space = Some("s1".to_owned());
+        // macOS: Ctrl+2 picks the second, Ctrl+9 the last,
+        // a digit beyond the list is not consumed.
+        assert!(space_key_on(&mut s, &press('2', ctrl), true));
+        assert_eq!(s.rest.active_space.as_deref(), Some("s2"));
+        assert!(space_key_on(&mut s, &press('9', ctrl), true));
+        assert_eq!(s.rest.active_space.as_deref(), Some("s3"));
+        assert!(!space_key_on(&mut s, &press('5', ctrl), true));
+        assert_eq!(s.rest.active_space.as_deref(), Some("s3"));
+        // Other modifiers are left alone.
+        for mods in [
+            Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+            Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+            Mods::default(),
+        ] {
+            assert!(!space_key_on(&mut s, &press('1', mods), true));
+        }
+        assert_eq!(s.rest.active_space.as_deref(), Some("s3"));
+        // A focused terminal keeps the keys.
+        s.rest.term_focused = true;
+        assert!(!space_key_on(&mut s, &press('1', ctrl), true));
+        s.rest.term_focused = false;
+        assert!(space_key_on(&mut s, &press('1', ctrl), true));
+        assert_eq!(s.rest.active_space.as_deref(), Some("s1"));
+        // One space: not ours.
+        s.rest.spaces.truncate(1);
+        assert!(!space_key_on(&mut s, &press('1', ctrl), true));
+        // Off macOS Alt+digit picks; Ctrl+digit stays with
+        // the tabs and AltGr (Ctrl+Alt) never matches.
+        s.rest.spaces = ["s1", "s2", "s3"]
+            .iter()
+            .enumerate()
+            .map(|(index, id)| Space {
+                id: (*id).to_owned(),
+                name: (*id).to_owned(),
+                color: "blue".to_owned(),
+                is_default: index == 0,
+            })
+            .collect();
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        assert!(!space_key_on(&mut s, &press('2', ctrl), false));
+        assert!(space_key_on(&mut s, &press('2', alt), false));
+        assert_eq!(s.rest.active_space.as_deref(), Some("s2"));
+        assert!(!space_key_on(
+            &mut s,
+            &press(
+                '3',
+                Mods {
+                    ctrl: true,
+                    alt: true,
+                    ..Mods::default()
+                },
+            ),
+            false,
+        ));
+        s.rest.term_focused = true;
+        assert!(!space_key_on(&mut s, &press('3', alt), false));
+        s.rest.term_focused = false;
+        // Root entry consumes it on this platform too.
+        let mut tx = rune::Tx::default();
+        let mods = if crate::keybindings::is_mac() {
+            ctrl
+        } else {
+            alt
+        };
+        assert!(key(&mut s, &press('3', mods), &mut tx));
+        assert_eq!(s.rest.active_space.as_deref(), Some("s3"));
     }
 
     #[test]

@@ -4804,6 +4804,9 @@ impl State {
                     self.pending_catalog_refresh = true;
                 }
                 self.settings.apply_call(&call, result);
+                if let Some(notice) = self.settings.schedule_notice.take() {
+                    self.rest.notice = Some(notice);
+                }
             }
             daemon::Event::Sessions { call, result } => {
                 let projects: Vec<(String, String)> = self
