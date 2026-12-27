@@ -12030,6 +12030,8 @@ fn export_overlay(s: &State, t: Tokens) -> Option<El> {
                 |s: &mut State| s.features.export_save(),
             )),
     );
+    // Nav Dialog: outside press dismisses (saving
+    // refuses, `close_export`); card swallows its own.
     Some(
         col()
             .key("export-thread-overlay")
@@ -12038,7 +12040,8 @@ fn export_overlay(s: &State, t: Tokens) -> Option<El> {
             .center()
             .items_center()
             .fill(Color::BLACK.alpha(0.32))
-            .child(body)
+            .on_background_press(|s: &mut State| s.features.close_export())
+            .child(body.on_background_press(|_: &mut State| {}))
             .absolute(0.0, 0.0),
     )
 }
@@ -12252,6 +12255,8 @@ fn report_overlay(s: &State, t: Tokens) -> Option<El> {
             )
         }
     };
+    // Nav Dialog: outside press closes offer/sheet;
+    // card swallows its own presses.
     Some(
         col()
             .key("report-overlay")
@@ -12260,7 +12265,8 @@ fn report_overlay(s: &State, t: Tokens) -> Option<El> {
             .center()
             .items_center()
             .fill(Color::BLACK.alpha(0.32))
-            .child(body)
+            .on_background_press(|s: &mut State| s.features.close_report())
+            .child(body.on_background_press(|_: &mut State| {}))
             .absolute(0.0, 0.0),
     )
 }
@@ -23298,5 +23304,152 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.settings.answered, vec!["allow_once"]);
         assert_eq!(rt.state.settings.requests.len(), 2);
+    }
+
+    #[test]
+    fn dialog_outside_press_closes_nav_dialogs_only() {
+        // v1 nav/overlay Dialog: a press outside the card
+        // closes (busy onClose guards decline); kit
+        // AlertDialog: a backdrop press does NOT close.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let press = |rt: &mut Runtime<State>, x: f32, y: f32| {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+        };
+        // Snooze (nav Dialog): inside press stays, outside
+        // press closes.
+        let mut state = State::default();
+        state.rest.dialog = Some(rest::Dialog::Snooze);
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (x, y) = rt.find("alert-dialog").expect("snooze paints");
+        press(&mut rt, x, y - 120.0);
+        assert!(rt.state.rest.dialog.is_some(), "inside press keeps snooze");
+        press(&mut rt, 8.0, 8.0);
+        assert!(
+            rt.state.rest.dialog.is_none(),
+            "outside press closes snooze"
+        );
+        // Confirm (AlertDialog): outside press never closes.
+        let mut state = State::default();
+        state.rest.dialog = Some(rest::Dialog::Confirm {
+            title: "Delete?".into(),
+            desc: String::new(),
+            action: "Delete".into(),
+            intent: String::new(),
+            drop_task: None,
+            archive_thread: None,
+        });
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        press(&mut rt, 8.0, 8.0);
+        assert!(rt.state.rest.dialog.is_some(), "alert backdrop press inert");
+        // AddMachine busy join declines the outside press.
+        let mut state = State::default();
+        state.rest.dialog = Some(rest::Dialog::AddMachine);
+        state.rest.join_busy = true;
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        press(&mut rt, 8.0, 8.0);
+        assert!(rt.state.rest.dialog.is_some(), "busy join refuses close");
+        rt.state.rest.join_busy = false;
+        rt.frame(2.0 / 60.0);
+        press(&mut rt, 8.0, 8.0);
+        assert!(rt.state.rest.dialog.is_none(), "idle join closes outside");
+        // AddSecret (nav Dialog): busy save declines and
+        // keeps the value; idle outside press closes and
+        // clears it. AddSshMachine closes outside too.
+        let mut state = State::default();
+        state.rest.dialog = Some(rest::Dialog::AddSecret {
+            thread_id: None,
+            project_id: Some("p".into()),
+            project_name: String::new(),
+        });
+        state.rest.secret.value = TextEdit::new("sk-test");
+        state.rest.secret.busy = true;
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (x, y) = rt.find("add-secret").expect("add-secret paints");
+        press(&mut rt, x, y);
+        assert!(rt.state.rest.dialog.is_some(), "inside keeps add-secret");
+        press(&mut rt, 8.0, 8.0);
+        assert!(rt.state.rest.dialog.is_some(), "busy save refuses close");
+        rt.state.rest.secret.busy = false;
+        rt.frame(2.0 / 60.0);
+        press(&mut rt, 8.0, 8.0);
+        assert!(rt.state.rest.dialog.is_none(), "outside closes add-secret");
+        assert!(rt.state.rest.secret.value.text.is_empty(), "value cleared");
+        let mut state = State::default();
+        state.rest.dialog = Some(rest::Dialog::AddSshMachine { advanced: false });
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        press(&mut rt, 8.0, 8.0);
+        assert!(rt.state.rest.dialog.is_none(), "outside closes ssh dialog");
+        // Export (nav Dialog): outside closes, saving refuses.
+        let mut state = State::default();
+        state.features.export = Some(export_thread::Dialog::new(
+            "t1".into(),
+            None,
+            "Thread".into(),
+        ));
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (x, y) = rt.find("export-thread").expect("export paints");
+        press(&mut rt, x, y);
+        assert!(
+            rt.state.features.export.is_some(),
+            "inside press keeps export"
+        );
+        if let Some(dialog) = &mut rt.state.features.export {
+            dialog.busy = true;
+        }
+        rt.frame(2.0 / 60.0);
+        press(&mut rt, 8.0, 8.0);
+        assert!(rt.state.features.export.is_some(), "saving refuses close");
+        if let Some(dialog) = &mut rt.state.features.export {
+            dialog.busy = false;
+        }
+        rt.frame(3.0 / 60.0);
+        press(&mut rt, 8.0, 8.0);
+        assert!(rt.state.features.export.is_none(), "outside closes export");
+        // Crash offer (nav Dialog): outside closes.
+        let mut state = State::default();
+        state.features.open_crash(report_dialog::Draft {
+            title: "Crash".into(),
+            body: "details".into(),
+        });
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (x, y) = rt.find("crash-offer").expect("crash offer paints");
+        press(&mut rt, x, y);
+        assert!(
+            rt.state.features.report.is_some(),
+            "inside keeps crash offer"
+        );
+        press(&mut rt, 8.0, 8.0);
+        assert!(
+            rt.state.features.report.is_none(),
+            "outside closes crash offer"
+        );
+        // What's new already dismisses on scrim press; an
+        // inside press must not.
+        let state = State {
+            whats_new: whats_new::WhatsNew::seeded(),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let (x, y) = rt.find("whats-new").expect("whats-new paints");
+        press(&mut rt, x, y);
+        assert!(rt.state.whats_new.open.is_some(), "inside keeps whats-new");
+        press(&mut rt, 8.0, 8.0);
+        assert!(
+            rt.state.whats_new.open.is_none(),
+            "outside closes whats-new"
+        );
     }
 }
