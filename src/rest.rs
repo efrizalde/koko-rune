@@ -1368,6 +1368,11 @@ pub struct Rest {
     /// Find bar field (v1 `search` text).
     pub term_find_query: TextEdit,
     seen_term_find_query: String,
+    /// Match row a keystroke search owes the pane a
+    /// scroll to (v1 `find(v, false, -1)` scrolls on
+    /// every keystroke; tick has no Tx, so the poll
+    /// drains this like `find_reveal`).
+    term_find_reveal: Option<usize>,
     pub tasks: Vec<Task>,
     /// Scene rows (`seed_scene`): mutate locally, never dial.
     pub tasks_seeded: bool,
@@ -1600,6 +1605,7 @@ impl Default for Rest {
             term_find_open: false,
             term_find_query: TextEdit::default(),
             seen_term_find_query: String::new(),
+            term_find_reveal: None,
             tasks: Vec::new(),
             tasks_seeded: false,
             task_loaded: false,
@@ -1849,6 +1855,21 @@ impl Rest {
         }
     }
 
+    /// Scroll the terminal pane to the match a keystroke
+    /// search found (v1 `scrollToItem` in `find`); the
+    /// poll drains it because tick has no Tx. A closed
+    /// bar drops the owed scroll.
+    pub fn take_term_find_reveal(&mut self, tx: &mut rune::Tx) -> bool {
+        let Some(index) = self.term_find_reveal.take() else {
+            return false;
+        };
+        if !self.term_find_open {
+            return false;
+        }
+        tx.scroll_into_view_in("terminal-scroll", format!("terminal-line-{index}"));
+        true
+    }
+
     /// Fetches the main poll drains into daemon commands.
     pub fn take_pending(&mut self) -> Vec<SearchFetch> {
         std::mem::take(&mut self.pending)
@@ -2019,17 +2040,18 @@ impl Rest {
             }
         }
         // Terminal scrollback find: v1 re-searches on every
-        // keystroke from the top (`find(v, false, -1)`).
-        // Tick has no Tx, so the match highlight + Line
-        // label move here; scrolling to it rides Enter /
-        // prev / next, which do (deviation, doc'd).
+        // keystroke from the top (`find(v, false, -1)`) and
+        // scrolls the match into view. Tick has no Tx, so
+        // the match moves here and the scroll is owed to
+        // the poll (`take_term_find_reveal`); no match /
+        // empty query scrolls nothing (v1 `setMatch(-1)`).
         let mut find_changed = false;
         if self.term_find_open && self.term_find_query.text != self.seen_term_find_query {
             self.seen_term_find_query = self.term_find_query.text.clone();
             let query = self.seen_term_find_query.clone();
-            if let Some(session) = self.term.active_session_mut() {
-                session.find_in_scrollback(&query, crate::terminal::FindDir::Forward, None);
-            }
+            self.term_find_reveal = self.term.active_session_mut().and_then(|session| {
+                session.find_in_scrollback(&query, crate::terminal::FindDir::Forward, None)
+            });
             find_changed = true;
         }
         let sync_changed = self.term.tick_sync();
@@ -2197,6 +2219,10 @@ impl Rest {
                     self.find_searched.clone_from(query);
                     self.find = Load::Ready(page);
                     self.publish_find_target();
+                    // v1 publishes the target on settle and
+                    // the transcript scrolls to it
+                    // (`useFindJump`), first page included.
+                    self.find_reveal = self.find_target.is_some();
                 } else if *offset < self.find_hits_offset {
                     // The page before a jump window: prepend
                     // only the part that precedes it (v1).
@@ -8985,6 +9011,7 @@ fn term_history_key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
 /// query reset, field focused, no match yet.
 fn open_term_find(s: &mut State, tx: &mut rune::Tx) {
     s.rest.term_find_open = true;
+    s.rest.term_find_reveal = None;
     s.rest.term_find_query = TextEdit::default();
     s.rest.seen_term_find_query.clear();
     if let Some(session) = s.rest.term.active_session_mut() {
@@ -8997,6 +9024,7 @@ fn open_term_find(s: &mut State, tx: &mut rune::Tx) {
 /// Escape/Close).
 fn close_term_find(s: &mut State, tx: &mut rune::Tx) {
     s.rest.term_find_open = false;
+    s.rest.term_find_reveal = None;
     tx.focus("terminal-screen", false);
 }
 
@@ -9005,6 +9033,9 @@ fn close_term_find(s: &mut State, tx: &mut rune::Tx) {
 fn step_term_find(s: &mut State, dir: crate::terminal::FindDir, tx: &mut rune::Tx) {
     let query = s.rest.term_find_query.text.clone();
     s.rest.seen_term_find_query = query.clone();
+    // This step scrolls itself; a keystroke scroll still
+    // owed would land after it on the older match.
+    s.rest.term_find_reveal = None;
     let found = s.rest.term.active_session_mut().and_then(|session| {
         let from = session.find_match;
         session.find_in_scrollback(&query, dir, from)
@@ -14688,6 +14719,10 @@ mod tests {
         // (last hit) and publishes its exact target; the
         // wash reads the searched query, not the field.
         assert_eq!(rest.find_index, 1);
+        assert!(
+            rest.find_reveal_pending(),
+            "first settle owes the transcript a scroll (v1 useFindJump)"
+        );
         let target = rest.find_target.clone().expect("target published");
         assert_eq!((target.seq, target.occurrence), (2, 0));
         let mark = rest.find_mark().expect("exact mark");
@@ -15779,6 +15814,20 @@ mod tests {
         assert!(s.rest.term_find_open);
         s.rest.term_find_query = TextEdit::new("LINE");
         assert!(s.rest.tick(1.0, Link::Online, "t1"));
+        assert_eq!(s.rest.term.active_session().unwrap().find_match, Some(0));
+        // The keystroke search owes the pane a scroll to
+        // the match (v1 scrolls per keystroke); the poll
+        // drains it once.
+        assert_eq!(s.rest.term_find_reveal, Some(0));
+        assert!(s.rest.take_term_find_reveal(&mut tx));
+        assert!(!s.rest.take_term_find_reveal(&mut tx), "drained once");
+        // A keystroke with no match owes no scroll.
+        s.rest.term_find_query = TextEdit::new("zzz");
+        assert!(s.rest.tick(1.1, Link::Online, "t1"));
+        assert_eq!(s.rest.term.active_session().unwrap().find_match, None);
+        assert_eq!(s.rest.term_find_reveal, None);
+        s.rest.term_find_query = TextEdit::new("LINE");
+        assert!(s.rest.tick(1.2, Link::Online, "t1"));
         assert_eq!(s.rest.term.active_session().unwrap().find_match, Some(0));
         step_term_find(&mut s, crate::terminal::FindDir::Forward, &mut tx);
         assert_eq!(s.rest.term.active_session().unwrap().find_match, Some(1));

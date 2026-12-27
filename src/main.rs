@@ -16072,6 +16072,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         });
     }
+    // A terminal keystroke search scrolls its match
+    // into view (v1 `find` per keystroke); tick owed it.
+    if s.rest.take_term_find_reveal(tx) {
+        changed = true;
+    }
     // A settled search-jump/step target reveals once its
     // turn is loaded (v1 `useFindJump`); while the
     // transcript is still on its way, keep polling.
