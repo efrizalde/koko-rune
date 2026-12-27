@@ -4162,6 +4162,15 @@ fn adopt_target(s: &mut State, target: &daemon::TargetState) {
     }
 }
 
+/// How a thread selection lands: `Open` navigates to it
+/// (page Home, back-stack, space follow); `BehindPage`
+/// swaps the chat behind the current page (space switch).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectChat {
+    Open,
+    BehindPage,
+}
+
 struct State {
     mode: Mode,
     selected: usize,
@@ -4633,7 +4642,21 @@ impl State {
 
     /// Open a thread by flat index: back-stack entry, unread
     /// cleared (v1 select), split pane follows/focuses.
+    /// Opening a thread in another space makes that space
+    /// active (v1 `reconcile` follow, `spaces/current.ts`).
     fn select_thread(&mut self, idx: usize) {
+        self.select_thread_inner(idx, SelectChat::Open);
+    }
+
+    /// Swap the chat behind the current page (v1 space
+    /// switch `selectChat`): no back-stack entry, page and
+    /// Settings/Schedules stay as they are.
+    pub(crate) fn select_thread_quiet(&mut self, idx: usize) {
+        self.select_thread_inner(idx, SelectChat::BehindPage);
+    }
+
+    fn select_thread_inner(&mut self, idx: usize, mode: SelectChat) {
+        let quiet = mode == SelectChat::BehindPage;
         if idx >= self.thread_count() {
             return;
         }
@@ -4653,6 +4676,12 @@ impl State {
             self.rest.notice = Some(format!(
                 "That thread lives on {name}; opening it from here isn't wired yet"
             ));
+            return;
+        }
+        if quiet && idx == self.selected && !self.new_chat {
+            if let Some(th) = self.thread_at_mut(idx) {
+                th.unread = false;
+            }
             return;
         }
         if idx == self.selected
@@ -4721,10 +4750,12 @@ impl State {
             }
             self.secret_seen_draft = self.draft.text.clone();
         }
-        self.record_nav();
-        self.rest.page = rest::Page::Home;
-        self.settings.open = false;
-        self.settings.schedules_open = false;
+        if !quiet {
+            self.record_nav();
+            self.rest.page = rest::Page::Home;
+            self.settings.open = false;
+            self.settings.schedules_open = false;
+        }
         self.new_chat = false;
         self.pals_ui.close_group();
         // Split: picking the inactive pane's thread focuses
@@ -4756,6 +4787,9 @@ impl State {
             notify::dismiss_group(&viewed_id);
         }
         self.request_open();
+        if !quiet {
+            rest::follow_space(self);
+        }
     }
 
     /// Folds one daemon-client event into app state.
@@ -5236,6 +5270,11 @@ impl State {
                 projects::settle_roots(self, result);
             }
             daemon::Event::Palette { call, result } => {
+                // Space folds can move the active space
+                // (create/delete/list): the chat behind the
+                // page settles after the fold (v1 switch /
+                // reconcile), so remember where it was.
+                let space_before = self.rest.active_space.clone();
                 // A settled archive drops the sidebar row
                 // (the open thread stays on screen, v1); a
                 // refused rename restores the prior title.
@@ -5359,6 +5398,21 @@ impl State {
                 // Create-then-move (v1 editor `moveProject`):
                 // a settled create moves the project into
                 // the new space (now active), no Undo on it.
+                // A create switches to the new space (v1
+                // editor `switchSpace`, after the move); a
+                // delete/list that moved the active space
+                // settles the chat behind the page.
+                let space_settle = if result.is_ok() {
+                    match &*call {
+                        rest::PaletteCall::CreateSpace { .. } => Some(rest::SpaceSettle::Switch),
+                        rest::PaletteCall::DeleteSpace { .. } | rest::PaletteCall::ListSpaces => {
+                            Some(rest::SpaceSettle::KeepBelonging)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let move_into = match (&*call, &result) {
                     (
                         rest::PaletteCall::CreateSpace {
@@ -5387,6 +5441,11 @@ impl State {
                         &space_id,
                         rest::MoveUndo::Suppress,
                     );
+                }
+                if let Some(settle) = space_settle
+                    && self.rest.active_space != space_before
+                {
+                    rest::settle_space_chat(self, space_before, settle);
                 }
             }
             daemon::Event::SettingsCall { call, result } => {
@@ -6634,10 +6693,14 @@ fn rail(s: &State, t: Tokens) -> El {
         col_ = col_.child(dest);
     }
     // Spaces (v1 `RailSpaces`): initial buttons under the
-    // destinations, active filled, only once a second
-    // space exists; plus opens New space. Pressing the
-    // active tile is a no-op (v1 `activateSpace`) — there
-    // is no all-spaces state once spaces exist.
+    // destinations, only once a second space exists; plus
+    // opens New space. The active tile wears v1's leading
+    // pill; another space's strongest attention claim
+    // dots its corner (done in text ink, blocked/failed
+    // in `taskReview`). Pressing another tile switches
+    // (remembered chat swaps in behind the page); pressing
+    // the active tile goes Home (v1 `activateSpace`) —
+    // there is no all-spaces state once spaces exist.
     for space in if s.rest.spaces.len() >= 2 {
         &s.rest.spaces[..]
     } else {
@@ -6646,26 +6709,29 @@ fn rail(s: &State, t: Tokens) -> El {
         let active = s.rest.active_space.as_deref() == Some(space.id.as_str());
         let id = space.id.clone();
         let edit_id = space.id.clone();
-        // v1 SpaceLogo tile: initials on the swatch fill;
-        // the active tile keeps the rail wash behind it.
+        // v1 SpaceLogo tile: initials on the swatch fill.
         let (fill, ink) = rest::space_swatch(&space.color);
         let initials = rest::space_initials(&space.name);
+        let dot = if active {
+            None
+        } else {
+            space_attention(s, &space.id)
+        };
         col_ = col_.child(
             el().key(format!("rail-space-{id}"))
                 .role("button")
-                .label(space.name.clone())
+                .label(if active {
+                    format!("{} space, current", space.name)
+                } else {
+                    format!("{} space", space.name)
+                })
                 .a11y_selected(active)
                 .size(36.0, 36.0)
                 .radius(10.0)
                 .center()
-                .fill(if active {
-                    t.wash(0.105)
-                } else {
-                    Color::TRANSPARENT
-                })
                 .hover(t.wash(0.037))
                 .on_press(move |s: &mut State| {
-                    s.rest.set_active_space(Some(id.clone()));
+                    rest::activate_space(s, &id);
                 })
                 .on_secondary_press_local(
                     move |s: &mut State, e: rune::PointerEvent, _tx: &mut rune::Tx| {
@@ -6687,7 +6753,38 @@ fn rail(s: &State, t: Tokens) -> El {
                             600.0,
                             hue(ink),
                         )),
-                ),
+                )
+                // v1 active pill: 3x20 on the rail's
+                // leading edge (the 36px button sits 8px
+                // in from it), text ink, radius 1.5.
+                .child(if active {
+                    el().size(3.0, 20.0)
+                        .radius(1.5)
+                        .fill(t.text)
+                        .absolute(-8.0, 8.0)
+                } else {
+                    el().size(0.0, 0.0)
+                })
+                // v1 attention dot: 7px at the tile's
+                // top-right (right 7, top 1 of the 52x40
+                // row), 2px frame-coloured ring so it
+                // lifts off the swatch.
+                .child(match dot {
+                    Some(rank) => el()
+                        .key(format!("rail-space-dot-{}", space.id))
+                        .size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(if rank == 2 {
+                            t.text
+                        } else if t.dark {
+                            hue(0x00EB_B353)
+                        } else {
+                            hue(0x00D4_8300)
+                        })
+                        .border(2.0, t.frame)
+                        .absolute(30.0, -1.0),
+                    None => el().size(0.0, 0.0),
+                }),
         );
     }
     col_.child(el().w(24.0).h(1.0).my(8.0).fill(t.dim(0.12)))
@@ -7442,6 +7539,21 @@ fn bell_threads(s: &State) -> Vec<&Thread> {
         .flat_map(|p| &p.threads)
         .chain(&s.recents)
         .collect()
+}
+
+/// Strongest attention claim among one space's project
+/// threads (v1 `RailSpaces` `attentionKey`): the space
+/// comes from the thread's project, so free-chat recents
+/// (no project here) claim no space. Dismissals apply as
+/// they do to the bell.
+fn space_attention(s: &State, space_id: &str) -> Option<u8> {
+    let now = daemon::now_unix();
+    s.projects
+        .iter()
+        .filter(|p| p.space_id.as_deref() == Some(space_id))
+        .flat_map(|p| &p.threads)
+        .filter_map(|th| attention_rank(th, now, s.projects_ui.dismissals.get(&th.id).copied()))
+        .min()
 }
 
 /// Strongest live attention claim in bell scope, with
@@ -20249,6 +20361,35 @@ mod tests {
         assert_eq!(
             thread_status_label(Status::Running, ReadState::Read, damaged),
             Some("Working")
+        );
+    }
+
+    #[test]
+    fn space_attention_is_strongest_claim_in_space() {
+        // v1 RailSpaces attentionKey: per-space strongest
+        // claim via the thread's project; recents claim
+        // no space; dismissals lift blocked/failed.
+        let mut s = State::default();
+        s.projects[0].space_id = Some("sp-work".to_owned());
+        s.projects[1].space_id = Some("sp-play".to_owned());
+        s.projects[0].threads[1].unread = true;
+        assert_eq!(space_attention(&s, "sp-work"), Some(2), "done");
+        assert_eq!(space_attention(&s, "sp-play"), None, "expired seed failure");
+        let now = daemon::now_unix();
+        s.projects[1].threads[0].id = "t-failed".to_owned();
+        s.projects[1].threads[0].updated_at = daemon::rfc3339_utc(now - 60);
+        s.projects[1].threads[0].last_seq = 5;
+        assert_eq!(space_attention(&s, "sp-play"), Some(1), "failed");
+        s.projects[1].threads[1].status = Status::Pending;
+        assert_eq!(space_attention(&s, "sp-play"), Some(0), "blocked wins");
+        s.projects_ui.dismissals.insert("t-failed".to_owned(), 5);
+        s.projects[1].threads[1].status = Status::Idle;
+        assert_eq!(space_attention(&s, "sp-play"), None, "dismissed");
+        s.recents[0].status = Status::Pending;
+        assert_eq!(
+            space_attention(&s, "sp-work"),
+            Some(2),
+            "recent claims none"
         );
     }
 
