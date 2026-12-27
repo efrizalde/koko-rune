@@ -11764,7 +11764,7 @@ fn task_menu_view(s: &State, t: Tokens) -> Option<El> {
 }
 
 /// Scope chip menu (v1 QuickAdd Menu, align end): Global
-/// + the space's projects, checked on the current pick;
+/// plus the space's projects, checked on the current pick;
 /// picking sets the scope and closes (v1 `setProject`).
 fn task_quick_scope_view(s: &State, t: Tokens) -> Option<El> {
     if !s.rest.task_quick_scope_open || !s.rest.task_quick_open || s.rest.page != Page::Tasks {
