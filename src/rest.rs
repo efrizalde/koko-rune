@@ -4185,7 +4185,7 @@ fn palette_items(s: &State) -> Vec<PaletteItem> {
         &'static Icon,
         u32,
         PaletteAction,
-    ); 22] = [
+    ); 23] = [
         (
             "Resume session",
             &[],

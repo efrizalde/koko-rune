@@ -905,7 +905,6 @@ pub fn tag_chips(idx: usize, th: &crate::Thread, s: &State, t: Tokens) -> Option
 /// worktree fork at the bottom-right under the
 /// timestamp, each with its tooltip. Projects rows keep
 /// the markers on the top line instead.
-
 fn activity_row(idx: usize, th: &crate::Thread, project: &str, s: &State, t: Tokens) -> El {
     let selected = idx == s.selected && !s.new_chat;
     let when = crate::rest::relative_when(&th.updated_at, now_secs());
