@@ -8169,13 +8169,6 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
             // against the raw patch staging uses (v1
             // `headerHunks`).
             let (split, word) = diff_layout(dock);
-            // Find lighting reaches split cells only (v1 passes
-            // `query` to SplitDiff, never to the unified body).
-            let needle = if dock.searching() {
-                dock.find_query.text.trim().to_lowercase()
-            } else {
-                String::new()
-            };
             let header_hunks = status.is_some()
                 && hunk_stageable(file)
                 && *truncated == Truncated::No
@@ -8207,10 +8200,6 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
     card
 }
 
-/// Unified patch body (v1 WordUnifiedDiff geometry): 13px
-/// mono, 36px right-aligned gutters, 12px sign, add/del
-/// wash at 0.08, colorblind palette swaps the inks, 600
-/// rows then Show all. No text changes paints v1's line.
 /// v1 `--color-background-elevated-secondary` at the
 /// default contrast: ink alpha 0.04 light / 0.006 dark
 /// (theme.logic derived tokens, contrast curve at 0).
@@ -8363,6 +8352,10 @@ fn hunk_action_rows(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El
     col_
 }
 
+/// Diff patch body: unified 13px mono / split 12px,
+/// gutters, sign, add/del wash at 0.08, colorblind
+/// palette swaps the inks, 600 rows then Show all.
+/// No text changes paints v1's line.
 fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On, t: Tokens) -> El {
     let rows = parse_patch_rows(patch);
     if rows.is_empty() {
@@ -8619,11 +8612,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                         .role("button")
                         .label(format!("Comment on line {line_no} in {}", file.path))
                         .items_center()
-                        .fill(if find_lit(text, &needle) {
-                            elevated_secondary(t)
-                        } else {
-                            bg_of(*kind)
-                        })
+                        .fill(bg_of(*kind))
                         .hover(t.wash(0.05))
                         .on_press(move |s: &mut State| {
                             s.dock.pick_diff_line(&click_path, side, line_no)
