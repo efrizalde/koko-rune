@@ -8129,7 +8129,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
     let mut segments: HashMap<usize, Vec<crate::dock_rpc::WordSegment>> = HashMap::new();
     if word {
         let mut hunk: Vec<usize> = Vec::new();
-        let mut flush = |hunk: &mut Vec<usize>, segments: &mut HashMap<_, _>| {
+        let flush = |hunk: &mut Vec<usize>, segments: &mut HashMap<_, _>| {
             let lines: Vec<&PatchRow> = hunk.iter().map(|at| &rows[*at]).collect();
             for (left, right) in crate::dock_rpc::split_pairs(&lines) {
                 let (Some(left), Some(right)) = (left, right) else {
