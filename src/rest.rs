@@ -6794,10 +6794,9 @@ fn surface_copy_text(s: &State) -> String {
     format!("koko://thread/{}", crate::selected_title(s))
 }
 
-/// Snooze presets (v1 SNOOZE_PRESETS): elapsed minutes,
-/// then tomorrow / next week at 9am, then indefinitely.
-/// No local-timezone source in this build, so the 9am
-/// presets resolve in UTC (named in docs/transcript-040.md).
+/// Snooze presets (v1 `SNOOZE_PRESETS`): elapsed
+/// minutes, then tomorrow / next week at 9am local
+/// wall-clock, then indefinitely.
 pub(crate) const SNOOZE_PRESETS: [&str; 6] = [
     "30 minutes",
     "1 hour",
@@ -6808,63 +6807,120 @@ pub(crate) const SNOOZE_PRESETS: [&str; 6] = [
 ];
 
 /// Deadline for a preset index; None = indefinitely.
+/// The 9am presets are local wall-clock (v1
+/// `morningAfter`), so they hold across timezone and
+/// DST changes; the OS zone comes from Rune's
+/// `LocalTime`.
 fn snooze_until(preset: usize, now: i64) -> Option<String> {
+    snooze_until_at(preset, now, |secs| {
+        rune::LocalTime::at(secs.saturating_mul(1000)).offset
+    })
+}
+
+/// [`snooze_until`] with the zone offset (seconds east
+/// of UTC at an epoch second) supplied, so tests pin a
+/// zone instead of reading the host's.
+fn snooze_until_at(preset: usize, now: i64, offset_at: impl Fn(i64) -> i32) -> Option<String> {
     let at = match preset {
         0 => now + 30 * 60,
         1 => now + 3600,
         2 => now + 2 * 3600,
         3 | 4 => {
             let days = if preset == 3 { 1 } else { 7 };
-            (now.div_euclid(86_400) + days) * 86_400 + 9 * 3600
+            // Local civil day of `now`, +days, at 9:00
+            // wall; the offset depends on the instant,
+            // so iterate from the wall reading. A 9am
+            // inside a DST gap resolves to the first
+            // instant at or past it, as JS `Date` does.
+            let local_day = (now + i64::from(offset_at(now))).div_euclid(86_400);
+            let wall = (local_day + days) * 86_400 + 9 * 3600;
+            let mut candidates = [wall; 3];
+            let mut at = wall;
+            for slot in &mut candidates {
+                at = wall - i64::from(offset_at(at));
+                *slot = at;
+            }
+            candidates
+                .into_iter()
+                .filter(|&at| at + i64::from(offset_at(at)) >= wall)
+                .min()
+                .unwrap_or(wall)
         }
         _ => return None,
     };
     Some(crate::daemon::rfc3339_utc(at))
 }
 
-/// Preset label (v1 `snoozePresetLabel`): a choice a
-/// week or more out names its date ("Next week ·
-/// Dec 22"); near presets keep the short label. UTC,
-/// like the deadlines themselves (no local-timezone
-/// source in this build).
+/// Preset label for the snooze dialog (v1
+/// `snoozePresetLabel`): a choice a week or more out
+/// names its local date ("Next week \u{b7} Dec 29");
+/// near presets keep their short label.
 fn snooze_preset_label(preset: usize, now: i64) -> String {
-    let base = SNOOZE_PRESETS.get(preset).copied().unwrap_or_default();
-    let Some(until) = snooze_until(preset, now).and_then(|u| rfc3339_secs(&u)) else {
-        return base.to_owned();
+    snooze_preset_label_at(preset, now, |secs| {
+        rune::LocalTime::at(secs.saturating_mul(1000)).offset
+    })
+}
+
+/// [`snooze_preset_label`] with the zone offset
+/// supplied, for pinned-zone tests.
+fn snooze_preset_label_at(preset: usize, now: i64, offset_at: impl Fn(i64) -> i32) -> String {
+    let label = SNOOZE_PRESETS.get(preset).copied().unwrap_or_default();
+    let Some(until) = snooze_until_at(preset, now, &offset_at) else {
+        return label.to_owned();
     };
-    if until.div_euclid(86_400) - now.div_euclid(86_400) < 7 {
-        return base.to_owned();
+    let Some(at) = crate::features::parse_iso_unix(&until) else {
+        return label.to_owned();
+    };
+    let day_of = |secs: i64| (secs + i64::from(offset_at(secs))).div_euclid(86_400);
+    if day_of(at) - day_of(now) < 7 {
+        return label.to_owned();
     }
-    let stamp = crate::daemon::rfc3339_utc(until);
-    let month: usize = stamp[5..7].parse().unwrap_or(1);
-    let day = stamp[8..10].trim_start_matches('0');
+    let local = rune::LocalTime::at_offset(at.saturating_mul(1000), offset_at(at));
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    format!("{base} \u{b7} {} {day}", MONTHS[(month - 1).min(11)])
+    let month = MONTHS
+        .get(usize::try_from(local.month).unwrap_or(0).saturating_sub(1))
+        .copied()
+        .unwrap_or("");
+    format!("{label} \u{b7} {month} {}", local.day)
 }
 
 /// Wake wording (v1 `wakeLabel`): "indefinitely",
 /// "until 3:30 PM", "until tomorrow 9:00 AM",
 /// "until Mon 9:00 AM", "until Dec 22 9:00 AM".
-/// Clock is UTC, matching the preset deadlines.
+/// Clock is the reader's local wall-clock (r52 usage
+/// local-clock tail), matching the preset deadlines.
 pub(crate) fn wake_label(until: Option<&str>, indefinitely: bool, now: i64) -> String {
+    wake_label_at(until, indefinitely, now, |secs| {
+        rune::LocalTime::at(secs.saturating_mul(1000)).offset
+    })
+}
+
+/// [`wake_label`] with the zone offset supplied, for
+/// pinned-zone tests.
+fn wake_label_at(
+    until: Option<&str>,
+    indefinitely: bool,
+    now: i64,
+    offset_at: impl Fn(i64) -> i32,
+) -> String {
     if indefinitely {
         return "indefinitely".to_owned();
     }
     let Some(at) = until.and_then(rfc3339_secs) else {
         return String::new();
     };
-    let secs = at.rem_euclid(86_400);
-    let (hour24, minute) = (secs / 3600, (secs % 3600) / 60);
-    let (hour, meridiem) = match hour24 {
+    let local = rune::LocalTime::at_offset(at.saturating_mul(1000), offset_at(at));
+    let (hour, meridiem) = match local.hour {
         0 => (12, "AM"),
-        1..=11 => (hour24, "AM"),
+        1..=11 => (local.hour, "AM"),
         12 => (12, "PM"),
-        _ => (hour24 - 12, "PM"),
+        h => (h - 12, "PM"),
     };
-    let clock = format!("{hour}:{minute:02} {meridiem}");
-    let days = at.div_euclid(86_400) - now.div_euclid(86_400);
+    let clock = format!("{hour}:{:02} {meridiem}", local.minute);
+    let day_of = |secs: i64| (secs + i64::from(offset_at(secs))).div_euclid(86_400);
+    let days = day_of(at) - day_of(now);
     if days <= 0 {
         format!("until {clock}")
     } else if days == 1 {
@@ -6872,17 +6928,17 @@ pub(crate) fn wake_label(until: Option<&str>, indefinitely: bool, now: i64) -> S
     } else if days < 7 {
         // 1970-01-01 was a Thursday.
         const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        let weekday =
-            WEEKDAYS[usize::try_from((at.div_euclid(86_400) + 4).rem_euclid(7)).unwrap_or(0)];
+        let weekday = WEEKDAYS[usize::try_from((day_of(at) + 4).rem_euclid(7)).unwrap_or(0)];
         format!("until {weekday} {clock}")
     } else {
-        let stamp = crate::daemon::rfc3339_utc(at);
-        let month: usize = stamp[5..7].parse().unwrap_or(1);
-        let day = stamp[8..10].trim_start_matches('0');
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        format!("until {} {day} {clock}", MONTHS[(month - 1).min(11)])
+        let month = MONTHS
+            .get(usize::try_from(local.month).unwrap_or(0).saturating_sub(1))
+            .copied()
+            .unwrap_or("");
+        format!("until {month} {} {clock}", local.day)
     }
 }
 
@@ -6895,6 +6951,18 @@ pub(crate) fn wake_label(until: Option<&str>, indefinitely: bool, now: i64) -> S
 /// takes whatever the platform date parser reads;
 /// that breadth stays owed.
 fn parse_custom_snooze(text: &str, now: i64) -> Option<Option<String>> {
+    parse_custom_snooze_at(text, now, |secs| {
+        rune::LocalTime::at(secs.saturating_mul(1000)).offset
+    })
+}
+
+/// [`parse_custom_snooze`] with the zone offset
+/// supplied, for pinned-zone tests.
+fn parse_custom_snooze_at(
+    text: &str,
+    now: i64,
+    offset_at: impl Fn(i64) -> i32,
+) -> Option<Option<String>> {
     let input = text.trim().to_lowercase();
     if input.is_empty() {
         return None;
@@ -6908,10 +6976,10 @@ fn parse_custom_snooze(text: &str, now: i64) -> Option<Option<String>> {
             "tomorrow 9" | "tomorrow 9am" | "tomorrow 9 am" | "tomorrow morning"
         )
     {
-        return Some(snooze_until(3, now));
+        return Some(snooze_until_at(3, now, &offset_at));
     }
     if input == "next week" {
-        return Some(snooze_until(4, now));
+        return Some(snooze_until_at(4, now, &offset_at));
     }
     // Duration: number (fraction allowed) + unit word.
     // A bare instant has no unit word; it falls
@@ -6941,14 +7009,16 @@ fn parse_custom_snooze(text: &str, now: i64) -> Option<Option<String>> {
             return None;
         }
     }
-    // An explicit instant: RFC 3339, or a bare local
-    // `YYYY-MM-DD HH:MM` read as UTC like the presets.
-    let stamp = if input.len() == 16 && input.as_bytes()[10] == b' ' {
-        format!("{}T{}:00Z", &input[..10], &input[11..])
-    } else {
-        text.trim().to_owned()
-    };
-    match rfc3339_secs(&stamp) {
+    // An explicit instant: RFC 3339 as written, or a
+    // bare `YYYY-MM-DD HH:MM` read on the reader's
+    // local wall-clock (v1 platform date parse).
+    if input.len() == 16 && input.as_bytes()[10] == b' ' {
+        let wall = rfc3339_secs(&format!("{}T{}:00Z", &input[..10], &input[11..]))?;
+        let mut at = wall - i64::from(offset_at(wall));
+        at = wall - i64::from(offset_at(at));
+        return (at > now).then(|| Some(crate::daemon::rfc3339_utc(at)));
+    }
+    match rfc3339_secs(text.trim()) {
         Some(at) if at > now => Some(Some(crate::daemon::rfc3339_utc(at))),
         _ => None,
     }
@@ -21527,7 +21597,46 @@ mod tests {
             Some("2023-11-14T22:43:20Z")
         );
         assert_eq!(snooze_until(5, 1_700_000_000), None);
-        assert!(snooze_until(3, 1_700_000_000).is_some_and(|u| u.ends_with("T09:00:00Z")));
+        // 9am presets are local wall-clock (v1
+        // morningAfter): 2023-11-14T22:13Z is Nov 15
+        // 07:13 in Tokyo, so tomorrow morning is Nov 16
+        // 09:00 JST = Nov 16 00:00Z; at UTC-5 it is
+        // Nov 14 17:13, so Nov 15 09:00-05:00 = 14:00Z.
+        assert_eq!(
+            snooze_until_at(3, 1_700_000_000, |_| 9 * 3600).as_deref(),
+            Some("2023-11-16T00:00:00Z")
+        );
+        assert_eq!(
+            snooze_until_at(3, 1_700_000_000, |_| -5 * 3600).as_deref(),
+            Some("2023-11-15T14:00:00Z")
+        );
+        assert_eq!(
+            snooze_until_at(4, 1_700_000_000, |_| 0).as_deref(),
+            Some("2023-11-21T09:00:00Z")
+        );
+        // Across the US spring-forward (2026-03-08
+        // 07:00Z, -5 -> -4) tomorrow 9am holds wall
+        // time: Mar 8 09:00 EDT = 13:00Z.
+        let dst_start = crate::features::parse_iso_unix("2026-03-08T07:00:00Z").expect("instant");
+        let mar7 = crate::features::parse_iso_unix("2026-03-07T17:00:00Z").expect("instant");
+        assert_eq!(
+            snooze_until_at(3, mar7, |secs| if secs < dst_start {
+                -5 * 3600
+            } else {
+                -4 * 3600
+            })
+            .as_deref(),
+            Some("2026-03-08T13:00:00Z")
+        );
+        // v1 snoozePresetLabel: a week out names the
+        // local date, near presets stay short.
+        let dec22 = crate::features::parse_iso_unix("2026-12-22T12:00:00Z").expect("instant");
+        assert_eq!(
+            snooze_preset_label_at(4, dec22, |_| 0),
+            "Next week \u{b7} Dec 29"
+        );
+        assert_eq!(snooze_preset_label_at(3, dec22, |_| 0), "Tomorrow morning");
+        assert_eq!(snooze_preset_label_at(5, dec22, |_| 0), "Indefinitely");
     }
 
     #[test]
@@ -21587,34 +21696,46 @@ mod tests {
             parse_custom_snooze("2 hours", now).flatten().as_deref(),
             Some("2023-11-15T00:13:20Z")
         );
-        assert!(
-            parse_custom_snooze("tomorrow 9am", now)
+        assert_eq!(
+            parse_custom_snooze_at("tomorrow 9am", now, |_| 0)
                 .flatten()
-                .is_some_and(|u| u.ends_with("T09:00:00Z"))
+                .as_deref(),
+            Some("2023-11-15T09:00:00Z")
+        );
+        // Bare instant is local wall-clock: 09:00 in
+        // Tokyo is 00:00Z.
+        assert_eq!(
+            parse_custom_snooze_at("2023-11-16 09:00", now, |_| 9 * 3600)
+                .flatten()
+                .as_deref(),
+            Some("2023-11-16T00:00:00Z")
         );
         assert_eq!(parse_custom_snooze("", now), None);
         assert_eq!(parse_custom_snooze("0m", now), None);
         assert_eq!(parse_custom_snooze("2020-01-01 09:00", now), None, "past");
         // Wake labels (v1 wakeLabel) + preset date.
-        assert_eq!(wake_label(None, true, now), "indefinitely");
+        assert_eq!(wake_label_at(None, true, now, |_| 0), "indefinitely");
         assert_eq!(
-            wake_label(Some("2023-11-14T23:30:00Z"), false, now),
+            wake_label_at(Some("2023-11-14T23:30:00Z"), false, now, |_| 0),
             "until 11:30 PM"
         );
         assert_eq!(
-            wake_label(Some("2023-11-15T09:00:00Z"), false, now),
+            wake_label_at(Some("2023-11-15T09:00:00Z"), false, now, |_| 0),
             "until tomorrow 9:00 AM"
         );
         assert_eq!(
-            wake_label(Some("2023-11-17T09:00:00Z"), false, now),
+            wake_label_at(Some("2023-11-17T09:00:00Z"), false, now, |_| 0),
             "until Fri 9:00 AM"
         );
         assert_eq!(
-            wake_label(Some("2023-11-22T09:00:00Z"), false, now),
+            wake_label_at(Some("2023-11-22T09:00:00Z"), false, now, |_| 0),
             "until Nov 22 9:00 AM"
         );
-        assert_eq!(snooze_preset_label(4, now), "Next week \u{b7} Nov 21");
-        assert_eq!(snooze_preset_label(0, now), "30 minutes");
+        assert_eq!(
+            snooze_preset_label_at(4, now, |_| 0),
+            "Next week \u{b7} Nov 21"
+        );
+        assert_eq!(snooze_preset_label_at(0, now, |_| 0), "30 minutes");
         // Copy reference text (v1 threadCopyReference),
         // machine-scoped link for remote rows.
         let th = s.thread_at_mut(1).expect("row");
