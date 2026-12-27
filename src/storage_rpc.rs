@@ -11,9 +11,14 @@ use serde_json::Value;
 /// `NOTHING_TO_RECLAIM_BYTES`).
 pub const NOTHING_TO_RECLAIM: u64 = 32 * 1024 * 1024;
 
+/// Progress notification method (v1
+/// `STORAGE_RECLAIM_PROGRESS_NOTIFICATION`): params are
+/// a bare `StorageReclaimStatus`, pushed while a reclaim
+/// runs and once at its end.
+pub const RECLAIM_PROGRESS_NOTIFICATION: &str = "storage.reclaim.progress";
+
 /// `storage.reclaim` status (v1 `StorageReclaimStatus`);
-/// also the `storage.reclaim.progress` notification
-/// params (not subscribed yet, see docs/storage-r29.md).
+/// also the progress notification params above.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reclaim {
     Idle,

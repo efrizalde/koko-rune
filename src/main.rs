@@ -4908,6 +4908,9 @@ impl State {
                 // v1 re-asks pooled cached (rail rings + Limits).
                 self.features.limits_requested = false;
             }
+            daemon::Event::StorageReclaimProgress(reclaim) => {
+                self.settings.apply_reclaim_progress(reclaim);
+            }
             daemon::Event::AccountLogin(value) => {
                 self.features.account_login_changed(&value);
             }

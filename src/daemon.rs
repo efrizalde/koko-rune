@@ -705,6 +705,10 @@ pub enum Event {
     /// `usage.limits.changed`: re-ask pooled limits cached
     /// while the Limits tab is open (v1 UsagePage effect).
     LimitsChanged,
+    /// `storage.reclaim.progress`: live reclaim status
+    /// for Settings > Storage (v1 `useStorageStats`
+    /// notification leg); terminal states re-read sizes.
+    StorageReclaimProgress(crate::storage_rpc::Reclaim),
     /// `providers.accounts.login.changed`: params are a
     /// full AccountLogin for the account sheet.
     AccountLogin(Box<Value>),
@@ -2635,6 +2639,11 @@ impl Client<'_> {
             }
             "usage.limits.changed" => {
                 self.post(Event::LimitsChanged)?;
+            }
+            crate::storage_rpc::RECLAIM_PROGRESS_NOTIFICATION => {
+                self.post(Event::StorageReclaimProgress(
+                    crate::storage_rpc::Reclaim::parse(params),
+                ))?;
             }
             "providers.accounts.login.changed" => {
                 self.post(Event::AccountLogin(Box::new(params.clone())))?;
