@@ -15759,6 +15759,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             }
             // Receipt entry sheet: Escape closes it
             // (v1 Sheet onOpenChange).
+            if ev.key == Key::Escape && s.settings.memory.close_delete_confirm() {
+                return true;
+            }
             if ev.key == Key::Escape && s.settings.memory.receipt_open {
                 s.settings.memory.close_receipt();
                 return true;
@@ -15895,9 +15898,6 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(overlay) = settings::overlay(s, t) {
         root = root.child(overlay);
     }
-    if let Some(overlay) = pals_ui::overlay(&s.pals_ui, t) {
-        root = root.child(overlay);
-    }
     if let Some(overlay) = goal_overlay(s, t) {
         root = root.child(overlay);
     }
@@ -15932,6 +15932,16 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(overlay);
     }
     if let Some(overlay) = pals_settings::overlay(s, t) {
+        root = root.child(overlay);
+    }
+    // Above the settings drawer: the shared delete
+    // AlertDialog asks over it (v1 `askDeletePal`
+    // from Lifecycle), and the memory delete dialog
+    // over whichever surface mounted the editor.
+    if let Some(overlay) = pals_ui::overlay(&s.pals_ui, t) {
+        root = root.child(overlay);
+    }
+    if let Some(overlay) = pals_memory::delete_overlay(s, t) {
         root = root.child(overlay);
     }
     if let Some(overlay) = pals_receipts::overlay(s, t) {
@@ -18350,6 +18360,48 @@ fn main() {
                 s.conn = daemon::Conn::Connected;
                 s.pals_ui = pals_ui::PalsUi::seeded();
                 s.pals_ui.seed_card_drag();
+            }),
+            ("pals-delete", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                let mut drawer = pals_settings::Drawer::seeded();
+                drawer.page = pals_settings::Page::Lifecycle;
+                s.pals_settings = Some(Box::new(drawer));
+                s.pals_ui
+                    .ask_delete("riri".into(), "Riri".into(), settings::On::Yes);
+            }),
+            ("pals-delete-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                let mut drawer = pals_settings::Drawer::seeded();
+                drawer.page = pals_settings::Page::Lifecycle;
+                s.pals_settings = Some(Box::new(drawer));
+                s.pals_ui
+                    .ask_delete("riri".into(), "Riri".into(), settings::On::Yes);
+            }),
+            ("pals-memory-delete", |s: &mut State| {
+                seed_settings_tab(s, Mode::Light, settings::MEMORY_TAB);
+                s.settings.memory.seed();
+                s.settings
+                    .memory
+                    .open_entry(pals_memory::Slot::Settings, "works-on-koko");
+                if let Some(editor) = &mut s.settings.memory.settings.open {
+                    editor.title = TextEdit::new("Works on Koko");
+                    editor.confirm_delete = true;
+                }
+            }),
+            ("pals-memory-delete-dark", |s: &mut State| {
+                seed_settings_tab(s, Mode::Dark, settings::MEMORY_TAB);
+                s.settings.memory.seed();
+                s.settings
+                    .memory
+                    .open_entry(pals_memory::Slot::Settings, "works-on-koko");
+                if let Some(editor) = &mut s.settings.memory.settings.open {
+                    editor.title = TextEdit::new("Works on Koko");
+                    editor.confirm_delete = true;
+                }
             }),
             ("pals-create", |s: &mut State| {
                 s.mode = Mode::Light;

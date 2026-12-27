@@ -2148,6 +2148,21 @@ impl PalsUi {
         self.track_card_drag(38.0, 10.0, x + 20.0, y + 30.0);
     }
 
+    /// Ask before deleting (v1 `askDeletePal`): the
+    /// one AlertDialog every entry (card menu, title
+    /// actions, settings Lifecycle) shares; keep
+    /// defaults on.
+    pub fn ask_delete(&mut self, pal_id: String, name: String, built_in: On) {
+        self.deleting = Some(DeleteForm {
+            pal_id,
+            name,
+            built_in: built_in == On::Yes,
+            keep_threads: true,
+            busy: false,
+            error: None,
+        });
+    }
+
     /// Confirm the delete dialog (v1 `confirm`):
     /// busy-guarded `pals.delete` with the keep choice.
     pub fn submit_delete(&mut self) {
@@ -2505,14 +2520,9 @@ impl PalsUi {
                 // regardless; only the delete call
                 // needs the daemon.
                 if let Some(pal) = self.pals.iter().find(|pal| pal.id == pal_id) {
-                    self.deleting = Some(DeleteForm {
-                        pal_id: pal.id.clone(),
-                        name: pal.display_name().to_owned(),
-                        built_in: pal.built_in,
-                        keep_threads: true,
-                        busy: false,
-                        error: None,
-                    });
+                    let (id, name, built_in) =
+                        (pal.id.clone(), pal.display_name().to_owned(), pal.built_in);
+                    self.ask_delete(id, name, built_in.into());
                 }
                 None
             }
@@ -5906,12 +5916,12 @@ fn checkbox(checked: On, t: Tokens) -> El {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DialogKind {
+pub(crate) enum DialogKind {
     Ghost,
     Destructive,
 }
 
-fn dialog_button(
+pub(crate) fn dialog_button(
     key: &str,
     text: &str,
     kind: DialogKind,
@@ -5938,7 +5948,7 @@ fn dialog_button(
         .child(label(text, 13.0, 500.0, ink))
 }
 
-fn dialog_scrim(key: &str, panel: El, t: Tokens) -> El {
+pub(crate) fn dialog_scrim(key: &str, panel: El, t: Tokens) -> El {
     col()
         .key(key.to_owned())
         .w_full()
