@@ -19,6 +19,8 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
+use crate::settings::On;
+
 /// One network member (`network.status` `members[]` subset).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineRow {
@@ -1312,12 +1314,12 @@ pub fn parse_balance_prefs(saved: Option<&Value>) -> (bool, Vec<(String, String)
 /// Balancing prefs as saved (v1 `save(KEY, prefs)` shape:
 /// `{enabled, weights}`; Normal weights are absent, the
 /// setter drops them as v1 `setMachineWeight` does).
-pub fn balance_prefs_json(enabled: bool, weights: &[(String, String)]) -> Value {
+pub fn balance_prefs_json(enabled: On, weights: &[(String, String)]) -> Value {
     let weights: serde_json::Map<String, Value> = weights
         .iter()
         .map(|(id, weight)| (id.clone(), Value::String(weight.clone())))
         .collect();
-    serde_json::json!({ "enabled": enabled, "weights": weights })
+    serde_json::json!({ "enabled": enabled == On::Yes, "weights": weights })
 }
 
 /// Runs the parse leg for one settled action.
@@ -2048,7 +2050,7 @@ mod tests {
         assert_eq!(machine_weight_index(None), 1, "absent is Normal");
         assert_eq!(machine_weight_index(Some("heavy")), 1);
         assert_eq!(
-            balance_prefs_json(true, &weights),
+            balance_prefs_json(On::Yes, &weights),
             json!({"enabled": true, "weights": {"studio": "prefer", "vps": "manual"}})
         );
     }

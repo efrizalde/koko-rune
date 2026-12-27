@@ -3705,7 +3705,8 @@ impl Settings {
     /// Background-sync pick (v1 `setBackgroundSyncMode`):
     /// same value is a no-op, else record + persist
     /// per-device; seeded scenes write nothing.
-    pub fn set_background_sync_light(&mut self, light: bool) {
+    pub fn set_background_sync_light(&mut self, light: On) {
+        let light = light == On::Yes;
         if self.background_sync_light == light {
             return;
         }
@@ -3727,7 +3728,8 @@ impl Settings {
 
     /// Balancing on/off (v1 `setBalancingEnabled`): record
     /// + persist the whole prefs object per-device.
-    pub fn set_balance_enabled(&mut self, enabled: bool) {
+    pub fn set_balance_enabled(&mut self, enabled: On) {
+        let enabled = enabled == On::Yes;
         self.balance_enabled = enabled;
         self.patches
             .push(format!("machines.balance_enabled={enabled}"));
@@ -3762,7 +3764,7 @@ impl Settings {
                 &path,
                 "koko.machines.balance",
                 crate::machines_rpc::balance_prefs_json(
-                    self.balance_enabled,
+                    self.balance_enabled.into(),
                     &self.balance_weights,
                 ),
             )
@@ -13287,7 +13289,7 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
                     &["Full", "Light"],
                     usize::from(st.background_sync_light),
                     t,
-                    |s: &mut State, i| s.settings.set_background_sync_light(i == 1),
+                    |s: &mut State, i| s.settings.set_background_sync_light((i == 1).into()),
                 ),
                 t,
             )],
@@ -13301,7 +13303,7 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
                 "machines-balance",
                 balance_on.into(),
                 t,
-                move |s: &mut State| s.settings.set_balance_enabled(!balance_on),
+                move |s: &mut State| s.settings.set_balance_enabled((!balance_on).into()),
             ),
             t,
         )];
@@ -20540,11 +20542,11 @@ mod tests {
             "unknown weight dropped on load"
         );
         // Picks persist under the v1 keys; Normal drops out.
-        st.set_background_sync_light(false);
+        st.set_background_sync_light(On::No);
         st.set_machine_weight("studio", "normal");
         st.set_machine_weight("vps", "manual");
         st.set_machine_weight("vps", "heavy");
-        st.set_balance_enabled(false);
+        st.set_balance_enabled(On::No);
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
@@ -20558,7 +20560,7 @@ mod tests {
         assert_eq!(saved["sibling"], serde_json::json!(1), "siblings kept");
         // Same-value background pick records nothing (v1).
         let patches = st.patches.len();
-        st.set_background_sync_light(false);
+        st.set_background_sync_light(On::No);
         assert_eq!(st.patches.len(), patches);
         let _ = std::fs::remove_dir_all(&dir);
     }
