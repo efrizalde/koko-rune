@@ -96,7 +96,9 @@ beside them.
   `cargo test`/`cargo check` both died on
   "Disk quota exceeded" writing build outputs
   (shared target, then own target; 12-lane
-  contention) before reaching this crate — tests
+  contention) before reaching this crate, and a
+  retry after freeing the target did not finish
+  in ~13min under the same contention — tests
   are in tree
   (`features::tests::queue_parse_preview_summary_and_steer_gate`
   extended, `main::tests::queued_edit_stashes_draft_seeds_attachments_and_saves_parts`)
