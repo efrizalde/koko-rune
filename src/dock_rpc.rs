@@ -1471,6 +1471,155 @@ fn parse_hunk_header(raw: &str) -> Option<PatchRow> {
     })
 }
 
+/// One run of a word-diffed line (v1 `WordSegment`):
+/// changed runs paint stronger tint + semibold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordSegment {
+    /// Run text; segments reassemble the line.
+    pub text: String,
+    /// Whether this run differs from the paired line.
+    pub changed: bool,
+}
+
+/// Word tokens: identifier runs, whitespace runs, single
+/// other chars (v1 `WORD_TOKEN` shape).
+fn word_tokens(line: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    let mut class: Option<u8> = None;
+    for (at, ch) in line.char_indices() {
+        let next = if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+            0
+        } else if ch.is_whitespace() {
+            1
+        } else {
+            2
+        };
+        if class.is_some_and(|kept| kept != next || next == 2) {
+            tokens.push(&line[start..at]);
+            start = at;
+        }
+        class = Some(next);
+    }
+    if start < line.len() {
+        tokens.push(&line[start..]);
+    }
+    tokens
+}
+
+fn merge_segments(tokens: &[&str], kept: &[bool]) -> Vec<WordSegment> {
+    let mut out: Vec<WordSegment> = Vec::new();
+    for (text, kept) in tokens.iter().zip(kept) {
+        let changed = !kept;
+        match out.last_mut() {
+            Some(last) if last.changed == changed => last.text.push_str(text),
+            _ => out.push(WordSegment {
+                text: (*text).to_owned(),
+                changed,
+            }),
+        }
+    }
+    out
+}
+
+/// Word-level segments for one removed/added pair (v1
+/// `wordDiffSegments`, #302): shared tokens stay plain, the
+/// rest read changed. A rewrite (shared < 25% or only
+/// whitespace shared) or a line past 240 tokens returns
+/// plain segments; the row tint already says it changed.
+pub fn word_diff_segments(removed: &str, added: &str) -> (Vec<WordSegment>, Vec<WordSegment>) {
+    let plain = || {
+        (
+            vec![WordSegment {
+                text: removed.to_owned(),
+                changed: false,
+            }],
+            vec![WordSegment {
+                text: added.to_owned(),
+                changed: false,
+            }],
+        )
+    };
+    let a = word_tokens(removed);
+    let b = word_tokens(added);
+    if a.is_empty() || b.is_empty() || a.len() > 240 || b.len() > 240 {
+        return plain();
+    }
+    // LCS lengths, row by row; table kept for backtrack.
+    let mut table: Vec<Vec<u16>> = vec![vec![0; b.len() + 1]];
+    for i in 1..=a.len() {
+        let mut row = vec![0u16; b.len() + 1];
+        for j in 1..=b.len() {
+            row[j] = if a[i - 1] == b[j - 1] {
+                table[i - 1][j - 1] + 1
+            } else {
+                table[i - 1][j].max(row[j - 1])
+            };
+        }
+        table.push(row);
+    }
+    let shared = usize::from(table[a.len()][b.len()]);
+    let (mut kept_a, mut kept_b) = (vec![false; a.len()], vec![false; b.len()]);
+    let (mut i, mut j, mut shared_words) = (a.len(), b.len(), 0usize);
+    while i > 0 && j > 0 {
+        if a[i - 1] == b[j - 1] {
+            if !a[i - 1].trim().is_empty() {
+                shared_words += 1;
+            }
+            kept_a[i - 1] = true;
+            kept_b[j - 1] = true;
+            i -= 1;
+            j -= 1;
+        } else if table[i - 1][j] >= table[i][j - 1] {
+            i -= 1;
+        } else {
+            j -= 1;
+        }
+    }
+    if shared_words == 0 || shared * 4 < a.len().max(b.len()) {
+        return plain();
+    }
+    (merge_segments(&a, &kept_a), merge_segments(&b, &kept_b))
+}
+
+/// Side-by-side pairing for one hunk's line rows (v1
+/// `splitRows`): context pairs with itself, a removal run
+/// pairs index-by-index with the additions after it, the
+/// shorter side pads with `None`. Indices into `lines`.
+pub fn split_pairs(lines: &[&PatchRow]) -> Vec<(Option<usize>, Option<usize>)> {
+    let kind = |at: usize| match lines[at] {
+        PatchRow::Line { kind, .. } => *kind,
+        PatchRow::Hunk { .. } => FindLineKind::Ctx,
+    };
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if kind(i) == FindLineKind::Ctx {
+            rows.push((Some(i), Some(i)));
+            i += 1;
+            continue;
+        }
+        let (mut dels, mut adds) = (Vec::new(), Vec::new());
+        while i < lines.len() && kind(i) == FindLineKind::Del {
+            dels.push(i);
+            i += 1;
+        }
+        while i < lines.len() && kind(i) == FindLineKind::Add {
+            adds.push(i);
+            i += 1;
+        }
+        if dels.is_empty() && adds.is_empty() {
+            rows.push((None, Some(i)));
+            i += 1;
+            continue;
+        }
+        for n in 0..dels.len().max(adds.len()) {
+            rows.push((dels.get(n).copied(), adds.get(n).copied()));
+        }
+    }
+    rows
+}
+
 /// Whether one file card in the diff tab is open (v1
 /// `diffFileOpen`): the reader's explicit toggle wins; a
 /// generated file starts collapsed, a hand-written one
@@ -3068,6 +3217,76 @@ mod tests {
         );
         assert!(parse_patch_rows("").is_empty());
         assert!(parse_patch_rows("Binary files a/x and b/x differ").is_empty());
+    }
+
+    #[test]
+    fn word_diff_and_split_pairs_match_v1() {
+        // v1 diffPatch.test.ts: changed token picked out,
+        // segments reassemble, rewrite/overlong/empty stay
+        // plain, split pairs context with itself and pads
+        // the shorter side.
+        let seg = |text: &str, changed: bool| WordSegment {
+            text: text.into(),
+            changed,
+        };
+        let (removed, added) = word_diff_segments("const b = 2", "const b = 3");
+        assert_eq!(removed, vec![seg("const b = ", false), seg("2", true)]);
+        assert_eq!(added, vec![seg("const b = ", false), seg("3", true)]);
+        let pair = word_diff_segments(
+            "return render(oldName, count)",
+            "return render(newName, count + 1)",
+        );
+        let join = |segs: &[WordSegment]| segs.iter().map(|s| s.text.as_str()).collect::<String>();
+        assert_eq!(join(&pair.0), "return render(oldName, count)");
+        assert_eq!(join(&pair.1), "return render(newName, count + 1)");
+        let changed: Vec<&str> = pair
+            .0
+            .iter()
+            .filter(|s| s.changed)
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(changed, vec!["oldName"]);
+        let rewrite = word_diff_segments("alpha beta gamma delta", "one two three four five six");
+        assert_eq!(rewrite.0, vec![seg("alpha beta gamma delta", false)]);
+        let long = format!("{}end", "word ".repeat(300));
+        assert_eq!(
+            word_diff_segments(&long, &format!("{long}!")).0,
+            vec![seg(&long, false)]
+        );
+        assert_eq!(
+            word_diff_segments("", "new line").1,
+            vec![seg("new line", false)]
+        );
+        let patch = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,3 +1,3 @@\n const a = 1\n-const b = 2\n+const b = 3\n const c = 4\n";
+        let rows = parse_patch_rows(patch);
+        let lines: Vec<&PatchRow> = rows
+            .iter()
+            .filter(|row| matches!(row, PatchRow::Line { .. }))
+            .collect();
+        assert_eq!(
+            split_pairs(&lines),
+            vec![(Some(0), Some(0)), (Some(1), Some(2)), (Some(3), Some(3))]
+        );
+        let uneven: Vec<PatchRow> = ["one", "two"]
+            .iter()
+            .map(|text| PatchRow::Line {
+                kind: FindLineKind::Del,
+                text: (*text).into(),
+                old_no: Some(1),
+                new_no: None,
+            })
+            .chain([PatchRow::Line {
+                kind: FindLineKind::Add,
+                text: "uno".into(),
+                old_no: None,
+                new_no: Some(1),
+            }])
+            .collect();
+        let refs: Vec<&PatchRow> = uneven.iter().collect();
+        assert_eq!(
+            split_pairs(&refs),
+            vec![(Some(0), Some(2)), (Some(1), None)]
+        );
     }
 
     #[test]
