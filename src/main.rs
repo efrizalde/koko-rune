@@ -2003,16 +2003,12 @@ fn skill_menu_key(s: &mut State, ev: &KeyEvent) -> bool {
             s.skills.sel_index = (index + step) % rows.len();
             true
         }
-        Key::Enter if plain => {
-            pick_skill(s, &trigger, &rows[index].clone());
+        Key::Enter | Key::Tab if plain => {
+            pick_skill(s, &trigger, &rows[index]);
             true
         }
         Key::Enter if ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => {
-            insert_skill_text(s, &trigger, &rows[index].clone());
-            true
-        }
-        Key::Tab if plain => {
-            pick_skill(s, &trigger, &rows[index].clone());
+            insert_skill_text(s, &trigger, &rows[index]);
             true
         }
         _ => false,
