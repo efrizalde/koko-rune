@@ -115,6 +115,10 @@ pub const ROW_PX: f32 = 21.0;
 /// Spacers between/around the ranges keep the scroll
 /// height exact.
 #[must_use]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "ranges of rows, not a range of rows"
+)]
 pub fn paint_window_ranges(total: usize, anchor: Option<usize>) -> Vec<std::ops::Range<usize>> {
     if total <= PAINT_WINDOW {
         return vec![0..total];
@@ -2466,10 +2470,6 @@ impl Grid {
         self.restrict_cursor();
     }
 
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "v1-shaped flag parameter; an enum would only rename it"
-    )]
     /// Push a scrolled-off row into history (v1
     /// `remember`): batch-trim to the caps only past the
     /// 128-row slack, so a fast producer drains in chunks,
@@ -2500,6 +2500,10 @@ impl Grid {
         }
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "v1-shaped flag parameter; an enum would only rename it"
+    )]
     fn scroll_region(&mut self, wrapped: bool) {
         let (top, bottom) = (self.top(), self.bottom());
         let blank = self.blank_row(wrapped);
