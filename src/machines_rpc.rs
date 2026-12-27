@@ -1254,6 +1254,72 @@ pub fn clipboard_sent_notice(name: &str, stored: &str, bytes: u64) -> (String, S
     )
 }
 
+/// Balancing weights (v1 `MACHINE_WEIGHTS` +
+/// `MACHINE_WEIGHT_LABELS`, machineBalance.ts), menu order:
+/// wire value + label. Absent weight means `normal`.
+pub const MACHINE_WEIGHTS: [(&str, &str); 4] = [
+    ("prefer", "Prefer"),
+    ("normal", "Normal"),
+    ("less", "Less often"),
+    ("manual", "Manual only"),
+];
+
+/// Index of a saved weight in [`MACHINE_WEIGHTS`]; an
+/// absent/unknown weight reads as Normal (v1
+/// `prefs.weights[id] ?? 'normal'`).
+pub fn machine_weight_index(weight: Option<&str>) -> usize {
+    MACHINE_WEIGHTS
+        .iter()
+        .position(|(wire, _)| Some(*wire) == weight)
+        .unwrap_or(1)
+}
+
+/// Background-sync mode (v1 `parseBackgroundSyncMode`,
+/// machines/backgroundSync.ts): Light only when the saved
+/// value says so; anything else is Full, the default.
+pub fn background_sync_light(saved: Option<&Value>) -> bool {
+    saved.and_then(Value::as_str) == Some("light")
+}
+
+/// Balancing prefs (v1 machines/balancePrefs.ts `read`):
+/// enabled only when literally true, weights kept only
+/// where the value is a known weight. Returns
+/// `(enabled, weights)` in saved order.
+pub fn parse_balance_prefs(saved: Option<&Value>) -> (bool, Vec<(String, String)>) {
+    let Some(saved) = saved else {
+        return (false, Vec::new());
+    };
+    let enabled = saved.get("enabled").and_then(Value::as_bool) == Some(true);
+    let weights = saved
+        .get("weights")
+        .and_then(Value::as_object)
+        .map(|weights| {
+            weights
+                .iter()
+                .filter_map(|(id, weight)| {
+                    let weight = weight.as_str()?;
+                    MACHINE_WEIGHTS
+                        .iter()
+                        .any(|(wire, _)| *wire == weight)
+                        .then(|| (id.clone(), weight.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (enabled, weights)
+}
+
+/// Balancing prefs as saved (v1 `save(KEY, prefs)` shape:
+/// `{enabled, weights}`; Normal weights are absent, the
+/// setter drops them as v1 `setMachineWeight` does).
+pub fn balance_prefs_json(enabled: bool, weights: &[(String, String)]) -> Value {
+    let weights: serde_json::Map<String, Value> = weights
+        .iter()
+        .map(|(id, weight)| (id.clone(), Value::String(weight.clone())))
+        .collect();
+    serde_json::json!({ "enabled": enabled, "weights": weights })
+}
+
 /// Runs the parse leg for one settled action.
 pub fn parse_outcome(action: &MachineAction, result: &Value) -> Result<MachineOutcome, String> {
     match action {
@@ -1948,5 +2014,42 @@ mod tests {
         .unwrap();
         assert_eq!(status.machines[0].status, "Unpaired");
         assert!(!status.machines[0].online);
+    }
+
+    #[test]
+    fn background_sync_and_balance_prefs_match_v1_parse() {
+        // Light only when saved so; anything else is Full.
+        assert!(background_sync_light(Some(&json!("light"))));
+        for saved in [
+            None,
+            Some(json!("full")),
+            Some(json!("Light")),
+            Some(json!(true)),
+        ] {
+            assert!(!background_sync_light(saved.as_ref()), "{saved:?}");
+        }
+        // Enabled only literally true; unknown weights drop.
+        let (enabled, weights) = parse_balance_prefs(Some(&json!({
+            "enabled": true,
+            "weights": {"studio": "prefer", "vps": "manual", "odd": "heavy", "num": 3},
+        })));
+        assert!(enabled);
+        assert_eq!(
+            weights,
+            [
+                ("studio".to_owned(), "prefer".to_owned()),
+                ("vps".to_owned(), "manual".to_owned()),
+            ]
+        );
+        for saved in [None, Some(json!({"enabled": "yes"})), Some(json!("on"))] {
+            assert_eq!(parse_balance_prefs(saved.as_ref()), (false, Vec::new()));
+        }
+        assert_eq!(machine_weight_index(Some("less")), 2);
+        assert_eq!(machine_weight_index(None), 1, "absent is Normal");
+        assert_eq!(machine_weight_index(Some("heavy")), 1);
+        assert_eq!(
+            balance_prefs_json(true, &weights),
+            json!({"enabled": true, "weights": {"studio": "prefer", "vps": "manual"}})
+        );
     }
 }

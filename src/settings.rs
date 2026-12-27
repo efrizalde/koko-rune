@@ -2757,6 +2757,19 @@ pub struct Settings {
     /// does while `following` is undefined. Seam owed in
     /// the status fold (docs/machines-rpc.md).
     pub follow_updates: Option<bool>,
+    /// Background sync is Light (v1
+    /// `koko.machines.backgroundSync`, per-device; Full is
+    /// the default). The terminal-link gate it feeds is
+    /// federation work, still owed.
+    pub background_sync_light: bool,
+    /// Balance new threads across machines (v1
+    /// `koko.machines.balance` `enabled`, per-device
+    /// opt-in). The balancing pick itself is federation
+    /// work, still owed.
+    pub balance_enabled: bool,
+    /// Per-machine balancing weights (v1 balance `weights`;
+    /// absent = Normal, Normal is never stored).
+    pub balance_weights: Vec<(String, String)>,
     /// Storage > Terminal command history: the clear
     /// confirm is showing (v1 `confirming`).
     pub history_confirming: bool,
@@ -3056,6 +3069,9 @@ impl Default for Settings {
             keep_reachable: None,
             keep_network_data: None,
             follow_updates: None,
+            background_sync_light: false,
+            balance_enabled: false,
+            balance_weights: Vec::new(),
             history_confirming: false,
             history_clearing: false,
             storage: None,
@@ -3662,6 +3678,13 @@ impl Settings {
                 .and_then(|v| v.get("layout"))
                 .and_then(serde_json::Value::as_str)
                 == Some("split");
+            // v1 machines/backgroundSync.ts +
+            // balancePrefs.ts: per-device, Full / balancing
+            // off by default, unknown values read as such.
+            self.background_sync_light =
+                crate::machines_rpc::background_sync_light(doc.get("koko.machines.backgroundSync"));
+            (self.balance_enabled, self.balance_weights) =
+                crate::machines_rpc::parse_balance_prefs(doc.get("koko.machines.balance"));
         }
         self.device_prefs_path = Some(path);
     }
@@ -3676,6 +3699,75 @@ impl Settings {
                 save_device_pref(&path, "koko.keybindings", self.keybindings.to_json())
         {
             eprintln!("keybindings not saved: {reason}");
+        }
+    }
+
+    /// Background-sync pick (v1 `setBackgroundSyncMode`):
+    /// same value is a no-op, else record + persist
+    /// per-device; seeded scenes write nothing.
+    pub fn set_background_sync_light(&mut self, light: bool) {
+        if self.background_sync_light == light {
+            return;
+        }
+        self.background_sync_light = light;
+        self.patches.push(format!(
+            "machines.background_sync={}",
+            if light { "light" } else { "full" }
+        ));
+        if let Some(path) = self.device_prefs_path.clone()
+            && let Err(reason) = save_device_pref(
+                &path,
+                "koko.machines.backgroundSync",
+                serde_json::Value::String(if light { "light" } else { "full" }.to_owned()),
+            )
+        {
+            eprintln!("background sync mode not saved: {reason}");
+        }
+    }
+
+    /// Balancing on/off (v1 `setBalancingEnabled`): record
+    /// + persist the whole prefs object per-device.
+    pub fn set_balance_enabled(&mut self, enabled: bool) {
+        self.balance_enabled = enabled;
+        self.patches
+            .push(format!("machines.balance_enabled={enabled}"));
+        self.save_balance_prefs();
+    }
+
+    /// One machine's balancing weight (v1
+    /// `setMachineWeight`): Normal drops the entry, any
+    /// other known weight stores it; unknown weights and
+    /// blank ids record nothing.
+    pub fn set_machine_weight(&mut self, machine_id: &str, weight: &str) {
+        if machine_id.trim().is_empty()
+            || !crate::machines_rpc::MACHINE_WEIGHTS
+                .iter()
+                .any(|(wire, _)| *wire == weight)
+        {
+            return;
+        }
+        self.balance_weights.retain(|(id, _)| id != machine_id);
+        if weight != "normal" {
+            self.balance_weights
+                .push((machine_id.to_owned(), weight.to_owned()));
+        }
+        self.patches
+            .push(format!("machines.balance_weight.{machine_id}={weight}"));
+        self.save_balance_prefs();
+    }
+
+    fn save_balance_prefs(&self) {
+        if let Some(path) = self.device_prefs_path.clone()
+            && let Err(reason) = save_device_pref(
+                &path,
+                "koko.machines.balance",
+                crate::machines_rpc::balance_prefs_json(
+                    self.balance_enabled,
+                    &self.balance_weights,
+                ),
+            )
+        {
+            eprintln!("balancing prefs not saved: {reason}");
         }
     }
 
@@ -13174,6 +13266,83 @@ fn machines_sections(s: &State, t: Tokens) -> Vec<El> {
             t,
         ));
     }
+    // Background sync + Balancing (v1 Machines.tsx
+    // `BackgroundSync`/`Balancing`, after ClipboardAuto):
+    // per-device prefs, only with more than one machine,
+    // so one computer sees no setting and no change. The
+    // network-off branch shows Background sync alone
+    // (saved machines, no Balancing); Balancing joins it
+    // only once the network is on (or not yet read). The
+    // consumers (terminal-link gate, balancing pick) are
+    // federation work, still owed; the often-offline row
+    // note needs uptime data this client does not hold.
+    if s.rest.machines.len() > 1 {
+        sections.push(section(
+            "Background sync",
+            vec![setting_row(
+                "Other computers",
+                "Full keeps every computer's projects, chats and terminal alerts connected. Light keeps projects, chats and attention, and connects a computer's terminals when you open it; terminal finish alerts from a computer you have not opened yet wait until you do, and open terminals are never cut off. Saved on this device.",
+                seg_row(
+                    "machines-background-sync-mode",
+                    &["Full", "Light"],
+                    usize::from(st.background_sync_light),
+                    t,
+                    |s: &mut State, i| s.settings.set_background_sync_light(i == 1),
+                ),
+                t,
+            )],
+            t,
+        ));
+        let balance_on = st.balance_enabled;
+        let mut balance_rows = vec![setting_row(
+            "Balance across machines",
+            "New threads in shared projects start on the machine that can take them best: online, with an account for the model, and least busy. A machine you pick in the composer always wins, and the draft names where the thread will run before you send.",
+            switch(
+                "machines-balance",
+                balance_on.into(),
+                t,
+                move |s: &mut State| s.settings.set_balance_enabled(!balance_on),
+            ),
+            t,
+        )];
+        if balance_on {
+            let labels: Vec<&str> = crate::machines_rpc::MACHINE_WEIGHTS
+                .iter()
+                .map(|(_, label)| *label)
+                .collect();
+            for machine in &s.rest.machines {
+                let id = machine.id.clone();
+                let weight = st
+                    .balance_weights
+                    .iter()
+                    .find(|(saved, _)| saved == &id)
+                    .map(|(_, weight)| weight.as_str());
+                let title = if machine.local {
+                    format!("{} (this computer)", machine.name)
+                } else {
+                    machine.name.clone()
+                };
+                balance_rows.push(setting_row(
+                    &title,
+                    "",
+                    seg_row(
+                        &format!("machine-weight-{id}"),
+                        &labels,
+                        crate::machines_rpc::machine_weight_index(weight),
+                        t,
+                        move |s: &mut State, i| {
+                            s.settings
+                                .set_machine_weight(&id, crate::machines_rpc::MACHINE_WEIGHTS[i].0);
+                        },
+                    ),
+                    t,
+                ));
+            }
+        }
+        if s.rest.network_enabled || !s.rest.machines_loaded {
+            sections.push(section("New threads", balance_rows, t));
+        }
+    }
     // Updates (v1 settings/Updates.tsx + Machines.tsx
     // `Updates`): "Update all machines" queues
     // `network.update_all`; summary is the refusal, else
@@ -20338,6 +20507,59 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["badge.enabled"], serde_json::json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn machines_device_prefs_round_trip() {
+        let dir =
+            std::env::temp_dir().join(format!("koko-rune-machines-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device-prefs.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "koko.machines.backgroundSync": "light",
+                "koko.machines.balance": {
+                    "enabled": true,
+                    "weights": {"studio": "less", "odd": "heavy"},
+                },
+                "sibling": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut st = Settings::default();
+        st.load_device_prefs_from(path.clone());
+        assert!(st.background_sync_light);
+        assert!(st.balance_enabled);
+        assert_eq!(
+            st.balance_weights,
+            [("studio".to_owned(), "less".to_owned())],
+            "unknown weight dropped on load"
+        );
+        // Picks persist under the v1 keys; Normal drops out.
+        st.set_background_sync_light(false);
+        st.set_machine_weight("studio", "normal");
+        st.set_machine_weight("vps", "manual");
+        st.set_machine_weight("vps", "heavy");
+        st.set_balance_enabled(false);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["koko.machines.backgroundSync"],
+            serde_json::json!("full")
+        );
+        assert_eq!(
+            saved["koko.machines.balance"],
+            serde_json::json!({"enabled": false, "weights": {"vps": "manual"}})
+        );
+        assert_eq!(saved["sibling"], serde_json::json!(1), "siblings kept");
+        // Same-value background pick records nothing (v1).
+        let patches = st.patches.len();
+        st.set_background_sync_light(false);
+        assert_eq!(st.patches.len(), patches);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
