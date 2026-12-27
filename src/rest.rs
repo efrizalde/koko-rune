@@ -7399,6 +7399,20 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         s.rest.tag_thread = None;
         s.rest.tag_id = None;
         true
+    } else if ev.key == Key::Escape
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.shift
+        && crate::escape_stops_turn(s)
+    {
+        // v1 #735: Escape stops the running turn once
+        // every nearer claim above has passed; while
+        // stopping it is consumed, never re-sent.
+        if !s.stopping {
+            crate::stop_turn(s);
+        }
+        true
     } else {
         false
     }

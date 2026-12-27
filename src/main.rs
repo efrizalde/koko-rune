@@ -1585,6 +1585,30 @@ fn composer_delivery(s: &mut State, thread_id: &str) -> daemon::Delivery {
     }
 }
 
+/// Plain Escape stops the running turn (v1 #735
+/// `composer/escapeStop.ts`), only when nothing
+/// nearer claims the press: no dialog, palette,
+/// settings, find, terminal focus, composer menu,
+/// secret catch, queued edit, or approval card.
+/// While stopping, Escape is consumed with no
+/// second interrupt (v1 `stopping` action).
+pub(crate) fn escape_stops_turn(s: &State) -> bool {
+    s.rest.page == rest::Page::Home
+        && s.rest.dialog.is_none()
+        && !s.rest.palette_open
+        && !s.settings.open
+        && !s.rest.find_open
+        && !s.rest.term_focused
+        && !s.picker_open
+        && !s.perm_open
+        && !s.interaction_open
+        && !s.add_menu_open
+        && s.secret_queue.is_empty()
+        && s.features.queued_editing.is_none()
+        && !(s.settings.requests_open && !s.settings.requests.is_empty())
+        && composer_running(s)
+}
+
 /// Selected thread id, when the selection is a live row.
 fn selected_thread_id(s: &State) -> String {
     s.projects
@@ -8756,10 +8780,11 @@ fn queued_row(
     row_.child(actions)
 }
 
-/// Stop the Pal's running turn (`threads.interrupt`,
-/// v1 composer Stop); failure settles named through
+/// Stop the open thread's running turn
+/// (`threads.interrupt`, v1 composer Stop, #735);
+/// failure settles named through
 /// `InterruptSettled`, never faked stopped.
-fn stop_pal_turn(s: &mut State) {
+pub(crate) fn stop_turn(s: &mut State) {
     let thread_id = current_thread_id(s);
     if thread_id.is_empty() || s.stopping {
         return;
@@ -9073,19 +9098,32 @@ pub(crate) fn composer(s: &State, t: Tokens) -> El {
             .hover(if ready { t.dim(0.85) } else { t.wash(0.06) })
             .on_press(send)
             .child(icon(&ARROW_UP, 16.0).color(if ready { t.composer } else { t.dim(0.55) }));
+        // v1 SendButton running: the round button is
+        // Stop (destructive wash, stop square), not
+        // send; queue/steer submits from Enter beside
+        // the delivery pill. Pal chat keeps its dual
+        // send + Stop. Stopping disables the press.
         let stop_btn = el()
-            .key("pal-stop")
+            .key(if pal.is_some() { "pal-stop" } else { "stop" })
             .role("button")
-            .label(if s.stopping { "Stopping" } else { "Stop" })
+            .label(if s.stopping {
+                "Stopping\u{2026}"
+            } else {
+                "Stop generation"
+            })
             .size(30.0, 30.0)
             .radius(15.0)
             .center()
-            .fill(t.text)
-            .hover(t.dim(0.85))
-            .on_press(stop_pal_turn)
-            .child(el().size(10.0, 10.0).radius(2.0).fill(t.composer));
-        if pal.is_some() && composer_running(s) && !s.send_busy {
-            if ready {
+            .fill(t.red.alpha(if t.dark { 0.18 } else { 0.10 }))
+            .hover(t.red.alpha(if t.dark { 0.25 } else { 0.15 }))
+            .on_press(stop_turn)
+            .child(
+                el().size(10.0, 10.0)
+                    .radius(2.0)
+                    .fill(t.red.alpha(if s.stopping { 0.45 } else { 1.0 })),
+            );
+        if composer_running(s) && !s.send_busy {
+            if pal.is_some() && ready {
                 row()
                     .items_center()
                     .gap(4.0)
@@ -19557,6 +19595,49 @@ mod tests {
         })));
         assert!(!s.features.queue_requested, "tray re-reads");
         assert!(s.draft.text.is_empty());
+    }
+
+    #[test]
+    fn stop_button_and_escape_interrupt_running_turn() {
+        // v1 #735: running composer button is Stop and
+        // plain Escape stops, both `threads.interrupt`
+        // once; nearer Escape claims win.
+        let mut s = State::default();
+        s.projects.clear();
+        s.recents.truncate(1);
+        s.recents[0].id = "t-run".to_owned();
+        s.recents[0].status = Status::Running;
+        s.selected = 0;
+        s.open_thread = "t-run".to_owned();
+        s.new_chat = false;
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events_rx) = std::sync::mpsc::channel();
+        s.client = Some(daemon::Handle {
+            events: events_rx,
+            commands: commands_tx,
+        });
+        assert!(escape_stops_turn(&s));
+        s.rest.find_open = true;
+        assert!(!escape_stops_turn(&s), "find claims Escape first");
+        s.rest.find_open = false;
+        s.picker_open = true;
+        assert!(!escape_stops_turn(&s), "open menu claims Escape");
+        s.picker_open = false;
+        stop_turn(&mut s);
+        assert!(s.stopping);
+        let daemon::Command::Interrupt { thread_id } = commands_rx.try_recv().unwrap() else {
+            unreachable!("expected interrupt command");
+        };
+        assert_eq!(thread_id, "t-run");
+        stop_turn(&mut s);
+        assert!(
+            commands_rx.try_recv().is_err(),
+            "no second interrupt while stopping"
+        );
+        // Idle thread: Escape does not stop anything.
+        s.stopping = false;
+        s.recents[0].status = Status::Idle;
+        assert!(!escape_stops_turn(&s));
     }
 
     #[test]
