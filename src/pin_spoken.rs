@@ -95,7 +95,7 @@ pub(crate) enum PinPhase {
 }
 
 /// One spoken line (v1 `MessagePinSpokenEntry`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PinEntry {
     pub identity: PinIdentity,
     pub line: String,
@@ -125,7 +125,6 @@ pub(crate) enum PinClaim {
 /// as v1's `Map` delete+set does), announcer
 /// registrations, and confirmed-move aliases, oldest
 /// first and capped.
-#[derive(Debug)]
 pub(crate) struct PinSpoken {
     entries: Vec<PinEntry>,
     next_attempt: u64,
@@ -543,7 +542,7 @@ mod tests {
         // A different message is its own press.
         assert!(
             store
-                .offer_busy(&identity("local", "thread-a", "message-b"), true)
+                .offer_busy(&identity("local", "thread-a", "message-b"), On::Yes)
                 .is_some()
         );
         // Failure releases the press for retry; its
@@ -738,7 +737,7 @@ mod tests {
         // continued thread.
         assert!(
             store
-                .offer_busy(&identity("machine-1", "thread-32", "message-a"), true)
+                .offer_busy(&identity("machine-1", "thread-32", "message-a"), On::Yes)
                 .is_some()
         );
         assert!(
@@ -750,7 +749,7 @@ mod tests {
         // under the departed identity.
         assert!(
             store
-                .offer_busy(&identity("machine-1", "thread-0", "message-a"), true)
+                .offer_busy(&identity("machine-1", "thread-0", "message-a"), On::Yes)
                 .is_some()
         );
         assert!(
