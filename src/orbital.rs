@@ -243,21 +243,40 @@ pub(crate) fn agent_ready(s: &State) -> Vec<bool> {
         .collect()
 }
 
+/// v1 `AGENT_ORDER` (onboarding/model.ts, 7d6028d):
+/// ranks the default agent; muse sits after grok-build.
+/// Cursor is not a v1 tile but keeps its rail slot
+/// here, ranked after every v1 kind.
+const AGENT_ORDER: [&str; 9] = [
+    "claude-code",
+    "codex",
+    "opencode",
+    "grok-build",
+    "muse",
+    "omp",
+    "pi",
+    "antigravity",
+    "cursor",
+];
+
 /// Default agent (v1 `pickDefault`): the user's pick
 /// while it is ready, else the first ready agent in
-/// v1 `AGENT_ORDER` (Claude, Codex, OpenCode, Grok,
-/// omp, pi, Antigravity; Cursor is not a tile there
-/// but keeps its rail slot here, ranked last).
-pub(crate) fn effective_default(s: &State) -> usize {
-    let pick = s.rest.onboard_agent.min(AGENTS.len() - 1);
-    let ready = agent_ready(s);
-    if ready[pick] {
+/// `AGENT_ORDER`, by kind so a muse rail slot ranks
+/// correctly the day the tile lands.
+fn pick_default(kinds: &[&str], ready: &[bool], pick: usize) -> usize {
+    if ready.get(pick).copied().unwrap_or(false) {
         return pick;
     }
-    [1, 0, 2, 7, 4, 3, 6, 5]
-        .into_iter()
-        .find(|i| ready[*i])
+    AGENT_ORDER
+        .iter()
+        .filter_map(|kind| kinds.iter().position(|held| held == kind))
+        .find(|i| ready.get(*i).copied().unwrap_or(false))
         .unwrap_or(pick)
+}
+
+pub(crate) fn effective_default(s: &State) -> usize {
+    let pick = s.rest.onboard_agent.min(AGENTS.len() - 1);
+    pick_default(&AGENT_KINDS, &agent_ready(s), pick)
 }
 
 /// Clean version line (v1 `cleanVersion`): the semver
@@ -872,6 +891,36 @@ mod tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn pick_default_ranks_muse_after_grok() {
+        // v1 AGENT_ORDER with a muse slot present:
+        // grok outranks muse, muse outranks omp/pi/agy,
+        // cursor last; a ready user pick wins outright.
+        let kinds = [
+            "codex",
+            "claude-code",
+            "opencode",
+            "pi",
+            "omp",
+            "cursor",
+            "antigravity",
+            "grok-build",
+            "muse",
+        ];
+        let ready = |on: &[usize]| {
+            let mut ready = [false; 9];
+            for i in on {
+                ready[*i] = true;
+            }
+            ready
+        };
+        assert_eq!(pick_default(&kinds, &ready(&[7, 8, 4]), 0), 7);
+        assert_eq!(pick_default(&kinds, &ready(&[8, 4, 3, 6]), 0), 8);
+        assert_eq!(pick_default(&kinds, &ready(&[5, 6]), 0), 6);
+        assert_eq!(pick_default(&kinds, &ready(&[8, 5]), 5), 5);
+        assert_eq!(pick_default(&kinds, &ready(&[]), 2), 2);
+    }
+
     fn default_crowned_inner_others_outer() {
         let geo = orbital_geo(1440.0, 778.0);
         // Codex + Claude + OpenCode ready, Cursor/agy not.

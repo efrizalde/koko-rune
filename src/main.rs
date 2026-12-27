@@ -2633,7 +2633,7 @@ fn open_prompt_link(s: &mut State, link: features::PromptLink) {
         s.agent = i;
         if let Some(model) = &link.model {
             s.model_id = Some(model.clone());
-            s.model = Some(model.clone());
+            s.model = Some(features::uncatalogued_name(model));
         }
     }
     s.record_nav();
@@ -3934,7 +3934,7 @@ fn adopt_target(s: &mut State, target: &daemon::TargetState) {
         models_for(s, s.agent)
             .iter()
             .find(|c| &c.id == id)
-            .map_or_else(|| id.clone(), |c| c.name.clone())
+            .map_or_else(|| features::uncatalogued_name(id), |c| c.name.clone())
     });
     s.effort.clone_from(&target.effort);
     if let Some(mode) = target
