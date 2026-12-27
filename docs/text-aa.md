@@ -308,3 +308,88 @@ CPU snaps either way. Not landed: pin stays
 Revisit only if a reference frame with real isolated-
 layer text appears, or upstream grows an opaque-layer
 guarantee the GPU path can key on.
+
+## Finer grid (2026-12-27, lane aa-sweep r47): landed
+
+r46 audit (`docs/refs-r46.md`): residual is text
+rasterization, sidebar ~16.6k bad px in every dark frame.
+Re-sweeped the shipped `HintedRgb` params (unhinted,
+±0.3px filter, GPUI exponent dark-end ×0.95 luma fade) on a
+finer grid than r15, temporary env knobs in the fork
+(stripped before landing), CI snaps (linux 52037584409 /
+52039778317), Δ8/255 whole-frame, 16 text-dense frames
+(sidebar, transcript, picker, dock editor/history,
+terminal, find, settings-general, light+dark) vs
+`reference-7d6028d` (koko pin = latest main at lane start).
+Base reproduces r46 frame scores (sidebar 97.7755/97.6042,
+dock-editor 95.0541/94.3086): mean **95.7256**
+(light 95.8984, dark 95.5527).
+
+Round 1, single knobs (mean / vs base / better-worse):
+
+| variant | mean | Δ | frames |
+| --- | ---: | ---: | --- |
+| dark-end 0.965 | 95.7440 | +0.0184 | 8/8 |
+| contrast 1.05 | 95.7429 | +0.0173 | 14/2 |
+| offset 0.29 | 95.7388 | +0.0132 | 10/6 |
+| contrast 1.025 | 95.7381 | +0.0125 | 14/2 |
+| dark-end 0.9575 | 95.7373 | +0.0117 | 8/8 |
+| light-end 0.98 | 95.7332 | +0.0076 | 7/9 |
+| mid 1.03 | 95.7312 | +0.0056 | 8/8 |
+| offset 0.295 | 95.7304 | +0.0049 | 9/7 |
+| fade-pow 2 / 1.5 | 95.7290 / 95.7282 | +0.0034 / +0.0026 | 8/8 |
+| light-end 0.99 | 95.7277 | +0.0021 | 5/11 |
+| base (0.95, ±0.3) | 95.7256 | — | — |
+| mid 1.015, fade 0.75/0.5 | ≤95.7254 | ≤-0.0002 | |
+| whole-exp 1.005 / 0.995 / 0.99 / 1.01 | 95.7185 / 95.7177 / 95.7163 / 95.7074 | -0.0070..-0.0182 | |
+| mid 0.985 / 0.97 | 95.7172 / 95.7159 | -0.0084 / -0.0097 | |
+| dark-end 0.9425 / 0.935 | 95.7161 / 95.7117 | -0.0095 / -0.0138 | |
+| offset 0.305 / 0.31 | 95.7063 / 95.6797 | -0.0193 / -0.0458 | 0/16 |
+| light-end 1.01 / 1.02 | 95.6895 / 95.6849 | -0.0361 / -0.0407 | |
+| contrast 0.975 / 0.95 | 95.6671 / 95.6580 | -0.0585 / -0.0675 | |
+
+Contrast here = exponent deviation from 1 scaled
+(`1 + c·(exp-1)`), distinct from whole-exponent scaling,
+which loses both ways. Dark-end optimum moved up from
+r15's 0.95 (refs moved since); offset optimum sits just
+under 0.3, steeply worse above it.
+
+Round 2, extensions + combos (same base/refs):
+
+| variant | mean | Δ | light | dark | frames |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **dark 0.965 + contrast 1.05** | **95.7560** | **+0.0304** | 95.9459 | 95.5661 | 13/3 |
+| + offset 0.29 | 95.7537 | +0.0281 | 95.9557 | 95.5517 | 13/3 |
+| dark 0.965 + offset 0.29 | 95.7506 | +0.0250 | 95.9622 | 95.5391 | 8/8 |
+| dark-end 0.98 / 0.9725 | 95.7490 / 95.7462 | +0.0235 / +0.0206 | | | |
+| all five knobs | 95.7458 | +0.0202 | | | 11/5 |
+| contrast 1.05 + offset 0.29 | 95.7448 | +0.0192 | | | 14/2 |
+| contrast 1.075 | 95.7429 | +0.0173 | | | 12/4 |
+| fade-pow 4 / 3 | 95.7416 / 95.7346 | +0.0160 / +0.0090 | | | |
+| dark 0.98 + contrast 1.075 | 95.7382 | +0.0126 | | | 11/5 |
+| dark-end 0.99 / 1.0 | 95.7374 / 95.7366 | +0.0118 / +0.0111 | | | |
+| offset 0.2875 / 0.285 / 0.28 | 95.7340 / 95.7275 / 95.7110 | +0.0084 / +0.0019 / -0.0145 | | | |
+| contrast 1.05 + light 0.98 | 95.7328 | +0.0072 | | | 12/3 |
+| contrast 1.10 / 1.15 | 95.7314 / 95.7027 | +0.0059 / -0.0229 | | | |
+| mid 1.045 / 1.06, light 0.97 / 0.96 | ≤95.7307 | ≤+0.0051 | | | |
+
+Landed the pair only (`efrizalde/rune` `koko-aa-r47`
+`8ed148e`, pin bumped): exponent
+`(1 + 1.05·(base-1)) · (1 - 0.035·(1-luma))`, offset stays
+±0.3 (combining 0.29 gains light, loses dark, worst
+dock-editor-dark -0.080 vs -0.033 for the pair; shader
+untouched). Per-frame Δ vs base: sidebar +0.053/+0.024,
+transcript +0.080/+0.023, picker +0.088/+0.014,
+dock-editor +0.008/-0.033, dock-history +0.032/+0.048,
+terminal +0.079/+0.015, find +0.056/+0.021,
+settings-general -0.017/-0.006. Eye-checked sidebar-dark:
+clean, v1-like. Landed pin re-measured whole-set from
+its own CI snaps (linux 52041578187, success; subset
+reproduces 95.7560 exactly): 48-frame per-image
+**96.0463** (3.9537 behind), 18-surface **96.3490**
+(3.6510 behind) vs r46 merged 96.0267 / 96.3334 —
++0.0196 / +0.0156. Small, measured-positive. Residual
+remains glyph phase/AA vs v1's
+rasterizer plus layer-fallback grayscale. Literal 100
+still unreachable. Not release-ready: unsigned, no device
+test.

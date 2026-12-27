@@ -17,12 +17,12 @@ name = "koko-rune"
 path = "src/main.rs"
 
 [dependencies]
-rune = { git = "https://github.com/efrizalde/rune", rev = "447f8e0a8416d3bc7b411694e6cb11c3688824eb", features = ["native-file-dialog"] }
-rune-notify = { git = "https://github.com/efrizalde/rune", rev = "447f8e0a8416d3bc7b411694e6cb11c3688824eb" }
+rune = { git = "https://github.com/efrizalde/rune", rev = "8ed148e25b60bba0c476a9b3cb405fe2b9a9c0da", features = ["native-file-dialog"] }
+rune-notify = { git = "https://github.com/efrizalde/rune", rev = "8ed148e25b60bba0c476a9b3cb405fe2b9a9c0da" }
 # NFD/grapheme tables for the find matcher (already in
 # the tree through rune; direct so src/search_rpc.rs can
 # mirror v1 findRanges without a second Unicode stack).
-rune-unicode = { git = "https://github.com/efrizalde/rune", rev = "447f8e0a8416d3bc7b411694e6cb11c3688824eb" }
+rune-unicode = { git = "https://github.com/efrizalde/rune", rev = "8ed148e25b60bba0c476a9b3cb405fe2b9a9c0da" }
 serde_json = "1"
 # Editor find/replace regex mode (v1 fileFind.ts RegExp);
 # no hand-rolled pattern engine.
