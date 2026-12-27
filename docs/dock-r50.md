@@ -45,7 +45,11 @@ Landed:
 Seeded scenes never open the diff tab and the default
 is off, so seeded paint is unchanged by construction;
 no Δ8 movement claimed, dock 95.1386 / editor-dark
-94.28 stands. Gate recorded below once CI lands.
+94.28 stands. Gate: ohmyrust audit 0 errors, fmt
+clean locally (local cargo test starved under the
+12-lane swarm, killed); CI 52080263223 linux green
+at `2b0bc41` (fmt/clippy `-D warnings`/test/snaps),
+windows in progress at record.
 
 Owed still (behaviors-r49 §5): rich-markdown/binary
 diff previews, hunk stage/unstage + file verbs in
