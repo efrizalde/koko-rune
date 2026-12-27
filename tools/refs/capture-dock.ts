@@ -1,5 +1,5 @@
 /**
- * Capture the v1 (`7d6028d`) R3 dock reference scenes, light +
+ * Capture the v1 (`a29d4c6`) R3 dock reference scenes, light +
  * dark: changes, history (Changes > Commit source), explorer,
  * editor (file tab), PRs & issues, artifacts, notes.
  *
@@ -106,7 +106,7 @@ async function cleanFrame(app: App, theme: string) {
 }
 
 /** Select the seeded thread, retrying the row click until
- * `probe` holds. At v1 7d6028d the sidebar Pals section
+ * `probe` holds. At v1 a29d4c6 the sidebar Pals section
  * loads async and shifts every project row down ~54px; a
  * click dispatched at pre-shift bounds lands on the row
  * above (r5 dark capture 51849331395 selected Approval
@@ -139,7 +139,7 @@ async function shot(app: App, theme: string, scene: string) {
   // transcript turn: hover paint must not enter the reference.
   await app.mouse.move({ x: 500, y: 23 })
   await sleep(1500)
-  const dir = path.join(out, 'dock', 'reference-7d6028d')
+  const dir = path.join(out, 'dock', 'reference-a29d4c6')
   mkdirSync(dir, { recursive: true })
   const file = path.join(dir, `${scene}-${theme}-1280x820.png`)
   await app.screenshot({ path: file })

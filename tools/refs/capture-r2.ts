@@ -1,5 +1,5 @@
 /**
- * Capture the v1 (`7d6028d`) R2 reference scenes, light + dark:
+ * Capture the v1 (`a29d4c6`) R2 reference scenes, light + dark:
  * transcript tail, composer draft, model picker.
  *
  * Copied into the v1 checkout at `apps/gpuix/scripts/refs-capture-r2.ts`
@@ -10,7 +10,7 @@
  *
  * Scenes are the Exact-era seeded states the R2 gates were measured
  * against (transcript 91.9 / composer 95.3 / picker 91.0), re-shot at
- * `7d6028d`: fakedaemon `full` profile + "Transcript parity fixture"
+ * `a29d4c6`: fakedaemon `full` profile + "Transcript parity fixture"
  * tail for transcript; `composer` profile + Free-chat draft with the
  * stored Codex / GPT-6.1-Sol / Low choices for draft + picker. The
  * shell script starts the matching fakedaemon profile per group.
@@ -132,7 +132,7 @@ async function cleanFrame(app: App, theme: string) {
 }
 
 /** Select the seeded thread, retrying the row click until
- * `probe` holds. At v1 7d6028d the sidebar Pals section
+ * `probe` holds. At v1 a29d4c6 the sidebar Pals section
  * loads async and shifts every project row down ~54px; a
  * click dispatched at pre-shift bounds lands on the row
  * above (r5 dark capture 51849331395 selected Approval
@@ -184,7 +184,7 @@ async function captureTranscript(theme: 'light' | 'dark') {
     // pointer would paint a turn hover footer into the reference.
     await app.mouse.move({ x: 700, y: 23 })
     await sleep(1500)
-    const dir = path.join(out, 'transcript', 'reference-7d6028d')
+    const dir = path.join(out, 'transcript', 'reference-a29d4c6')
     mkdirSync(dir, { recursive: true })
     const file = path.join(dir, `rich-bottom-${theme}-1280x820.png`)
     await app.screenshot({ path: file })
@@ -227,7 +227,7 @@ async function captureComposer(theme: 'light' | 'dark') {
     await cleanFrame(app, theme)
     await app.mouse.move({ x: 1200, y: 700 })
     await sleep(1500)
-    const dir = path.join(out, 'composer', 'reference-7d6028d')
+    const dir = path.join(out, 'composer', 'reference-a29d4c6')
     mkdirSync(dir, { recursive: true })
     const draft = path.join(dir, `draft-${theme}-1280x820.png`)
     await app.screenshot({ path: draft })
