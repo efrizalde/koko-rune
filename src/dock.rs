@@ -8200,21 +8200,35 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
     card
 }
 
-/// Unified patch body (v1 WordUnifiedDiff geometry): 13px
-/// mono, 36px right-aligned gutters, 12px sign, add/del
-/// wash at 0.08, colorblind palette swaps the inks, 600
-/// rows then Show all. No text changes paints v1's line.
+/// v1 `--color-background-elevated-secondary` at the
+/// default contrast: ink alpha 0.04 light / 0.006 dark
+/// (theme.logic derived tokens, contrast curve at 0).
+/// Hunk headers and find-lit split cells paint it.
+fn elevated_secondary(t: Tokens) -> Color {
+    t.wash(if t.dark { 0.006 } else { 0.04 })
+}
+
+/// A split cell is find-lit when its line contains the
+/// trimmed query, case-insensitive (v1 `SplitDiff`).
+fn find_lit(text: &str, needle: &str) -> bool {
+    !needle.is_empty() && text.to_lowercase().contains(needle)
+}
+
 /// One diff line's text: plain, or word-diff segments with
 /// changed runs tinted + semibold (v1 `WordDiffText`).
+/// Split rows paint 12/19.8 mono, unified 13/21.45 (v1
+/// `SplitDiff` vs `WordUnifiedDiff`).
 fn diff_line_text(
     text: &str,
     segments: Option<&[crate::dock_rpc::WordSegment]>,
     ink: Color,
+    split: bool,
     t: Tokens,
 ) -> El {
+    let (size, lh) = if split { (12.0, 19.8) } else { (13.0, 21.45) };
     let Some(segments) = segments.filter(|segs| segs.iter().any(|seg| seg.changed)) else {
-        return label(text, 13.0, 400.0, t.text)
-            .font(font(13.0, 400.0).mono().lh(21.45))
+        return label(text, size, 400.0, t.text)
+            .font(font(size, 400.0).mono().lh(lh))
             .grow(1.0)
             .shrink()
             .truncate();
@@ -8233,7 +8247,7 @@ fn diff_line_text(
         }
     }
     rich(joined, spans)
-        .font(font(13.0, 400.0).mono().lh(21.45))
+        .font(font(size, 400.0).mono().lh(lh))
         .color(t.text)
         .grow(1.0)
         .shrink()
@@ -8334,6 +8348,10 @@ fn hunk_action_rows(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El
     col_
 }
 
+/// Diff patch body: unified 13px mono / split 12px,
+/// gutters, sign, add/del wash at 0.08, colorblind
+/// palette swaps the inks, 600 rows then Show all.
+/// No text changes paints v1's line.
 fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On, t: Tokens) -> El {
     let rows = parse_patch_rows(patch);
     if rows.is_empty() {
@@ -8365,6 +8383,13 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
         (t.green, t.red)
     };
     let (split, word) = diff_layout(dock);
+    // Find lighting reaches split cells only (v1 passes
+    // `query` to SplitDiff, never to the unified body).
+    let needle = if dock.searching() {
+        dock.find_query.text.trim().to_lowercase()
+    } else {
+        String::new()
+    };
     // Segments per line-row index, from each hunk's pairs.
     let mut segments: HashMap<usize, Vec<crate::dock_rpc::WordSegment>> = HashMap::new();
     if word {
@@ -8461,7 +8486,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                     .items_center()
                     .px(8.0)
                     .py(3.0)
-                    .fill(t.wash(0.04))
+                    .fill(elevated_secondary(t))
                     .child(
                         label(&text, 11.0, 400.0, t.dim(0.45))
                             .grow(1.0)
@@ -8491,7 +8516,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                     let cell = |side_at: Option<usize>, side: Side| {
                         let cell = row().grow(1.0).shrink().items_center();
                         let Some(side_at) = side_at else {
-                            return cell.child(el().size(0.0, 21.45));
+                            return cell.child(el().size(0.0, 19.8));
                         };
                         let PatchRow::Line {
                             kind,
@@ -8515,7 +8540,11 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                         ))
                         .role("button")
                         .label(format!("Comment on line {line_no} in {}", file.path))
-                        .fill(bg_of(*kind))
+                        .fill(if find_lit(text, &needle) {
+                            elevated_secondary(t)
+                        } else {
+                            bg_of(*kind)
+                        })
                         .hover(t.wash(0.05))
                         .on_press(move |s: &mut State| {
                             s.dock.pick_diff_line(&click_path, side, line_no)
@@ -8539,6 +8568,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                             text,
                             segments.get(&(start + side_at)).map(Vec::as_slice),
                             ink_of(*kind),
+                            true,
                             t,
                         ))
                     };
@@ -8578,7 +8608,11 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                         .role("button")
                         .label(format!("Comment on line {line_no} in {}", file.path))
                         .items_center()
-                        .fill(bg_of(*kind))
+                        .fill(if find_lit(text, &needle) {
+                            elevated_secondary(t)
+                        } else {
+                            bg_of(*kind)
+                        })
                         .hover(t.wash(0.05))
                         .on_press(move |s: &mut State| {
                             s.dock.pick_diff_line(&click_path, side, line_no)
@@ -8608,6 +8642,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, header_hunks: On,
                             text,
                             segments.get(&at).map(Vec::as_slice),
                             ink_of(*kind),
+                            false,
                             t,
                         )),
                 );
@@ -13230,6 +13265,15 @@ mod tests {
         // coloured; await plain.
         let body = "let order = self.orders.get(event.order_id).await?;";
         assert_eq!(highlight(body, t).len(), 5);
+    }
+
+    #[test]
+    fn split_find_lighting_matches_v1() {
+        // v1 SplitDiff: trimmed lowercase needle, lit per
+        // cell; a blank query lights nothing.
+        assert!(find_lit("let Needle = 1;", "needle"));
+        assert!(!find_lit("let hay = 1;", "needle"));
+        assert!(!find_lit("needle", ""));
     }
 
     #[test]
