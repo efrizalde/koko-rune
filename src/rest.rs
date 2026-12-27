@@ -1613,6 +1613,10 @@ pub struct Rest {
     /// The reader wheel-scrolled while the bar is open
     /// (v1 `noteScroll`): closing then stays put.
     find_moved: bool,
+    /// Transcript viewport height last reported by its
+    /// scroll (0 until first report): a find jump places
+    /// the match a third down it (v1 `useFindJump`).
+    transcript_viewport_h: f32,
     /// Search fetches the main poll drains into daemon
     /// commands (the dock's pending pattern).
     pending: Vec<SearchFetch>,
@@ -1991,6 +1995,7 @@ impl Default for Rest {
             find_reader: None,
             find_restore: None,
             find_moved: false,
+            transcript_viewport_h: 0.0,
             pending: Vec::new(),
             seen_palette_query: String::new(),
             palette_query_at: 0.0,
@@ -2258,6 +2263,9 @@ impl Rest {
     /// jump's programmatic reveal) marks `find_moved`
     /// so closing stays put (v1 `noteScroll`).
     pub fn note_transcript_scroll(&mut self, thread_id: &str, pos: rune::ScrollPos) {
+        if pos.viewport[1] > 0.0 {
+            self.transcript_viewport_h = pos.viewport[1];
+        }
         if self.find_open {
             if matches!(
                 pos.source,
@@ -2400,7 +2408,7 @@ impl Rest {
             self.find_reveal = false;
             return false;
         };
-        if crate::transcript::jump_to_target(tx, turns, &target) {
+        if crate::transcript::jump_to_target(tx, turns, &target, self.transcript_viewport_h) {
             self.find_reveal = false;
             true
         } else {
@@ -6736,9 +6744,14 @@ fn run_highlighted(s: &mut State, tx: &mut rune::Tx) {
 fn reveal_find(s: &mut State, tx: &mut rune::Tx) {
     match s.rest.find_target.clone() {
         Some(target) => {
-            crate::transcript::jump_to_target(tx, &mut s.transcript, &target);
+            crate::transcript::jump_to_target(
+                tx,
+                &mut s.transcript,
+                &target,
+                s.rest.transcript_viewport_h,
+            );
         }
-        None => crate::transcript::scroll_to_active(tx),
+        None => crate::transcript::scroll_to_active(tx, s.rest.transcript_viewport_h),
     }
 }
 
@@ -15849,6 +15862,10 @@ mod tests {
         };
         let mut rest = Rest::default();
         rest.note_transcript_scroll("t1", pos(300.0, rune::ScrollSource::Direct));
+        assert_eq!(
+            rest.transcript_viewport_h, 600.0,
+            "viewport tracked for placement"
+        );
         rest.open_find("t1");
         assert_eq!(rest.find_restore, Some((300.0, false)));
         // Jump reveal (programmatic) keeps the restore.

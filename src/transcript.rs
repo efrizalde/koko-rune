@@ -2167,14 +2167,35 @@ pub fn needs_older_page(turns: &[Turn], target: &FindTarget, earlier: EarlierHis
     oldest.is_none_or(|oldest| oldest > target.seq)
 }
 
+/// Where a find jump lands the active match's midpoint,
+/// in points below the transcript viewport's top (v1
+/// `useFindJump` placement): the match's 24pt slice sits
+/// a third of the way down the space below the find bar
+/// — `desired = FIND_BAR_CLEARANCE + max(0, (height -
+/// FIND_BAR_CLEARANCE) / 3 - 24)` for the slice top, so
+/// its midpoint is 12 further. A viewport too short for
+/// the third keeps the slice just below the bar.
+pub fn find_placement_center_y(viewport_h: f32) -> f32 {
+    FIND_BAR_CLEARANCE + ((viewport_h - FIND_BAR_CLEARANCE) / 3.0 - 24.0).max(0.0) + 12.0
+}
+
 /// Reveal the active find match in the transcript scroll
-/// viewport (v1 `useFindJump` placement): already in view
-/// (clear of the find bar, via the viewport's
-/// `scroll_margin`) nothing scrolls; otherwise it centres
-/// — v1 places it a third down below the bar, Rune's
-/// centre-unless-visible is the nearest primitive.
-pub fn scroll_to_active(tx: &mut rune::Tx) {
-    tx.scroll_center_unless_visible_in("transcript-scroll", FIND_ACTIVE_KEY);
+/// viewport (v1 `useFindJump` placement): placed a third
+/// down below the bar ([`find_placement_center_y`]) via
+/// Rune's anchored highlight placement, instant as v1's
+/// `scrollToItem` placement is. Until the transcript has
+/// reported its viewport height there is no third to
+/// compute, so the centre-unless-visible reveal stands
+/// in. Named deviation: v1 scrolls nothing when the
+/// match is already in view below the bar; Rune has no
+/// unless-visible anchored placement and no synchronous
+/// highlight bounds, so a known viewport always places.
+pub fn scroll_to_active(tx: &mut rune::Tx, viewport_h: f32) {
+    if viewport_h > 0.0 {
+        tx.scroll_key_center_at(FIND_ACTIVE_KEY, find_placement_center_y(viewport_h));
+    } else {
+        tx.scroll_center_unless_visible_in("transcript-scroll", FIND_ACTIVE_KEY);
+    }
 }
 
 /// Jump to `target` (v1 `selectFind`/`stepFind` landing):
@@ -2203,7 +2224,12 @@ pub fn jump_to_seq(tx: &mut rune::Tx, turns: &[Turn], seq: i64) -> bool {
     true
 }
 
-pub fn jump_to_target(tx: &mut rune::Tx, turns: &mut [Turn], target: &FindTarget) -> bool {
+pub fn jump_to_target(
+    tx: &mut rune::Tx,
+    turns: &mut [Turn],
+    target: &FindTarget,
+    viewport_h: f32,
+) -> bool {
     let Some(idx) = turn_index_for_target(turns, target) else {
         return false;
     };
@@ -2212,7 +2238,7 @@ pub fn jump_to_target(tx: &mut rune::Tx, turns: &mut [Turn], target: &FindTarget
     {
         turn.work_open = true;
     }
-    scroll_to_active(tx);
+    scroll_to_active(tx, viewport_h);
     true
 }
 
@@ -6317,15 +6343,23 @@ mod tests {
         assert!(jump_to_target(
             &mut tx,
             &mut turns,
-            &target(21, "tool_output", 0)
+            &target(21, "tool_output", 0),
+            600.0
         ));
         assert!(turns[1].work_open, "fold holding the match opens");
         assert!(!turns[0].work_open, "only that fold");
         assert!(!jump_to_target(
             &mut tx,
             &mut turns,
-            &target(5, "message", 0)
+            &target(5, "message", 0),
+            600.0
         ));
+        // Third-down placement (v1 useFindJump): slice top
+        // 56 + (600 - 56) / 3 - 24, midpoint 12 further; a
+        // short viewport keeps it just below the bar.
+        assert!((find_placement_center_y(600.0) - 225.333_33).abs() < 0.001);
+        assert_eq!(find_placement_center_y(100.0), 68.0);
+        assert_eq!(find_placement_center_y(56.0), 68.0);
         // Older page only when the row is missing and older
         // than everything loaded.
         assert!(needs_older_page(
