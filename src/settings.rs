@@ -2899,6 +2899,11 @@ pub struct Settings {
     /// devices (5s) / exposure (10s) re-reads.
     pub devices_due: f64,
     pub exposure_due: f64,
+    /// Media-rewrite re-read deadline (v1 Storage 4s
+    /// interval while `media_rewrite.done` is false);
+    /// 0 = disarmed, armed on first sight of a moving
+    /// rewrite so tab entry does not double-read.
+    pub storage_poll_due: f64,
     pub schedules: Vec<ScheduleRow>,
     pub open_schedule: Option<usize>,
     /// Past runs of the open schedule; `None` = loading
@@ -3119,6 +3124,7 @@ impl Default for Settings {
             tools_query: TextEdit::default(),
             devices_due: 0.0,
             exposure_due: 0.0,
+            storage_poll_due: 0.0,
             schedules: seed_schedules(),
             open_schedule: None,
             schedule_runs: None,
@@ -5401,7 +5407,30 @@ impl Settings {
                     self.queue_call(Call::Exposure);
                 }
             }
-            _ => {}
+            "storage" => {
+                // v1 useStorageStats: while images are
+                // still moving out of the database the
+                // sizes re-read every 4s; the interval
+                // dies with the page or the rewrite.
+                let moving = self.storage.as_ref().is_some_and(|stats| !stats.media_done);
+                if !moving {
+                    self.storage_poll_due = 0.0;
+                } else if self.storage_poll_due == 0.0 {
+                    self.storage_poll_due = now + 4.0;
+                } else if now >= self.storage_poll_due {
+                    self.storage_poll_due = now + 4.0;
+                    if !self
+                        .outbox
+                        .iter()
+                        .any(|out| matches!(out, Out::Call(Call::StorageStats)))
+                    {
+                        self.queue_call(Call::StorageStats);
+                    }
+                }
+            }
+            _ => {
+                self.storage_poll_due = 0.0;
+            }
         }
     }
 
@@ -6673,6 +6702,30 @@ impl Settings {
         }
         self.storage_starting = true;
         true
+    }
+
+    /// `storage.reclaim.progress` push (v1
+    /// `useStorageStats` notification leg): merge the
+    /// status into the held sizes so the meter moves
+    /// live, and re-read the sizes once it stops
+    /// running (done/failed/idle) so freed space and
+    /// the row's next state paint from the daemon.
+    /// No sizes held: nothing to merge into, the
+    /// terminal refresh still queues (v1 refreshes
+    /// unconditionally on a non-running state).
+    pub fn apply_reclaim_progress(&mut self, reclaim: crate::storage_rpc::Reclaim) {
+        let running = matches!(reclaim, crate::storage_rpc::Reclaim::Running { .. });
+        if let Some(stats) = &mut self.storage {
+            stats.reclaim = reclaim;
+        }
+        if !running
+            && !self
+                .outbox
+                .iter()
+                .any(|out| matches!(out, Out::Call(Call::StorageStats)))
+        {
+            self.queue_call(Call::StorageStats);
+        }
     }
 }
 
@@ -20898,6 +20951,96 @@ mod tests {
             st.storage.as_ref().map(|stats| &stats.reclaim),
             Some(&Reclaim::Failed)
         );
+        // Progress push merges live, no size re-read
+        // while running (v1 notification leg); the
+        // outbox already holds the settle refresh, so
+        // drain it first to see the terminal queue.
+        st.outbox.clear();
+        st.apply_reclaim_progress(Reclaim::Running {
+            written_bytes: Some(7),
+            total_bytes: 9,
+            finishing: false,
+        });
+        assert_eq!(
+            st.storage.as_ref().map(|stats| &stats.reclaim),
+            Some(&Reclaim::Running {
+                written_bytes: Some(7),
+                total_bytes: 9,
+                finishing: false,
+            })
+        );
+        assert!(st.outbox.is_empty());
+        // Terminal push merges and re-reads sizes once;
+        // a twin terminal push does not double-queue.
+        st.apply_reclaim_progress(Reclaim::Done { freed_bytes: 42 });
+        st.apply_reclaim_progress(Reclaim::Done { freed_bytes: 42 });
+        assert_eq!(
+            st.storage.as_ref().map(|stats| &stats.reclaim),
+            Some(&Reclaim::Done { freed_bytes: 42 })
+        );
+        assert_eq!(st.outbox, vec![Out::Call(Call::StorageStats)]);
+        // No sizes held: running merges nowhere and
+        // queues nothing; terminal still refreshes.
+        let mut bare = Settings::default();
+        bare.apply_reclaim_progress(Reclaim::Running {
+            written_bytes: None,
+            total_bytes: 9,
+            finishing: true,
+        });
+        assert!(bare.storage.is_none() && bare.outbox.is_empty());
+        bare.apply_reclaim_progress(Reclaim::Failed);
+        assert_eq!(bare.outbox, vec![Out::Call(Call::StorageStats)]);
+    }
+
+    #[test]
+    fn storage_media_rewrite_polls_every_4s_while_moving() {
+        let mut st = Settings {
+            open: true,
+            tab: STORAGE_TAB,
+            ..Settings::default()
+        };
+        st.apply_call(
+            &Call::StorageStats,
+            Ok(serde_json::json!({
+                "database_bytes": 10,
+                "files_bytes": 5,
+                "reclaimable_bytes": 0,
+                "needed_disk_bytes": 0,
+                "media_rewrite": {"processed": 1, "total": 4, "done": false},
+                "reclaim": {"state": "idle"},
+            })),
+        );
+        // First sight arms only (tab entry already read);
+        // the re-read lands at +4s, then every 4s.
+        st.tick(100.0, On::Yes);
+        assert!(st.outbox.is_empty());
+        st.tick(103.9, On::Yes);
+        assert!(st.outbox.is_empty());
+        st.tick(104.0, On::Yes);
+        assert_eq!(st.outbox, vec![Out::Call(Call::StorageStats)]);
+        st.outbox.clear();
+        st.tick(107.9, On::Yes);
+        assert!(st.outbox.is_empty());
+        st.tick(108.0, On::Yes);
+        assert_eq!(st.outbox, vec![Out::Call(Call::StorageStats)]);
+        // Rewrite done: interval dies, no more reads.
+        st.outbox.clear();
+        if let Some(stats) = &mut st.storage {
+            stats.media_done = true;
+        }
+        st.tick(200.0, On::Yes);
+        assert!(st.outbox.is_empty());
+        assert_eq!(st.storage_poll_due, 0.0);
+        // Leaving the tab disarms even mid-rewrite.
+        if let Some(stats) = &mut st.storage {
+            stats.media_done = false;
+        }
+        st.tick(300.0, On::Yes);
+        assert_eq!(st.storage_poll_due, 304.0);
+        st.tab = 0;
+        st.tick(301.0, On::Yes);
+        assert_eq!(st.storage_poll_due, 0.0);
+        assert!(st.outbox.is_empty());
     }
 
     #[test]
