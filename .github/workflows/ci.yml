@@ -105,6 +105,10 @@ jobs:
           cargo run -- --snap pals-dark.png --scene pals-dark --scale 1
           cargo run -- --snap pals-drag.png --scene pals-drag --scale 1
           cargo run -- --snap pals-drag-dark.png --scene pals-drag-dark --scale 1
+          cargo run -- --snap pals-delete.png --scene pals-delete --scale 1
+          cargo run -- --snap pals-delete-dark.png --scene pals-delete-dark --scale 1
+          cargo run -- --snap pals-memory-delete.png --scene pals-memory-delete --scale 1
+          cargo run -- --snap pals-memory-delete-dark.png --scene pals-memory-delete-dark --scale 1
           cargo run -- --snap pals-empty.png --scene pals-empty --scale 1
           cargo run -- --snap pals-onboarding.png --scene pals-onboarding --scale 1
           cargo run -- --snap pals-onboarding-dark.png --scene pals-onboarding-dark --scale 1

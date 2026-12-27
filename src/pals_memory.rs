@@ -18,8 +18,9 @@
 //! `Call::Memory` variant, and `pal_memory_section`
 //! for the drawer lane to mount. `memory.changed`
 //! re-reads the named scope's loaded lists + scopes
-//! (r37); toast paint is owed (docs/
-//! pals-memory-r36.md).
+//! (r37); delete asks the v1 420 AlertDialog over
+//! the mounting surface (r50); toast paint is owed
+//! (docs/pals-memory-r36.md).
 
 use rune::{Color, El, Icon, TextEdit, col, el, icon, row, text_input};
 use serde_json::{Value, json};
@@ -557,6 +558,20 @@ impl MemoryState {
             Slot::User => &self.user,
             Slot::Receipt => &self.receipt,
         }
+    }
+
+    /// Escape on the delete AlertDialog (v1 innermost
+    /// layer): close the confirm, keep the editor.
+    pub fn close_delete_confirm(&mut self) -> bool {
+        for slot in [Slot::Receipt, Slot::Pal, Slot::User, Slot::Settings] {
+            if let Some(editor) = &mut self.slot(slot).open
+                && editor.confirm_delete
+            {
+                editor.confirm_delete = false;
+                return true;
+            }
+        }
+        false
     }
 
     /// The scope Settings paints: the chosen one,
@@ -1682,66 +1697,103 @@ fn editor_view(s: &State, t: Tokens, slot: Slot, back_label: &str) -> El {
                 .wrap(),
             );
     }
-    if editor.confirm_delete {
-        let title = if editor.title.text.is_empty() {
-            editor.name.clone()
-        } else {
-            editor.title.text.clone()
-        };
-        let scope_note = if saved.scope == Scope::User {
-            "Every Pal forgets it. This can’t be undone."
-        } else {
-            "This Pal forgets it. This can’t be undone."
-        };
-        // v1 AlertDialog; inline confirm card until a
-        // shared dialog mount is wired for this lane.
-        body = body.child(
+    body
+}
+
+/// Delete confirm (v1 `SavedMemories` AlertDialog,
+/// 420 wide): scrim over whichever surface mounted
+/// the editor (Settings, Pal drawer, receipt sheet);
+/// Cancel is the safe press, confirming closes the
+/// dialog at once (v1 `AlertDialogClose`) and queues
+/// the delete.
+pub fn delete_overlay(s: &State, t: Tokens) -> Option<El> {
+    use crate::pals_ui::{DialogKind, dialog_button, dialog_scrim};
+    let memory = &s.settings.memory;
+    let (slot, saved, editor) = [Slot::Receipt, Slot::Pal, Slot::User, Slot::Settings]
+        .into_iter()
+        .find_map(|slot| {
+            let saved = memory.slot_ref(slot);
+            saved
+                .open
+                .as_ref()
+                .filter(|editor| editor.confirm_delete)
+                .map(|editor| (slot, saved, editor))
+        })?;
+    let title = if editor.title.text.is_empty() {
+        editor.name.clone()
+    } else {
+        editor.title.text.clone()
+    };
+    let scope_note = if saved.scope == Scope::User {
+        "Every Pal forgets it. This can\u{2019}t be undone."
+    } else {
+        "This Pal forgets it. This can\u{2019}t be undone."
+    };
+    let panel = col()
+        .key(format!("memory-delete-dialog-{slot:?}"))
+        .w(420.0)
+        .child(
             col()
                 .gap(6.0)
-                .padding(16.0)
-                .radius(12.0)
-                .fill(t.popover)
-                .border(1.0, t.wash(if t.dark { 0.1 } else { 0.09 }))
-                .child(label(&format!("Delete “{title}”?"), 15.0, 600.0, t.text).wrap())
-                .child(label(scope_note, 13.0, 400.0, t.dim(0.75)).wrap())
+                .px(16.0)
+                .pt(16.0)
+                .pb(8.0)
                 .child(
-                    row()
-                        .gap(8.0)
-                        .child(el().grow(1.0))
-                        .child(button(
-                            &format!("memory-delete-cancel-{slot:?}"),
-                            "Cancel",
-                            t,
-                            move |s: &mut State| {
-                                if let Some(editor) = &mut s.settings.memory.slot(slot).open {
-                                    editor.confirm_delete = false;
-                                }
-                            },
-                        ))
-                        .child(ghost_button(
-                            format!("memory-delete-confirm-{slot:?}"),
-                            "Delete memory",
-                            None,
-                            t.red,
-                            t,
-                            move |s: &mut State| {
-                                let saved = s.settings.memory.slot(slot);
-                                if let Some(editor) = &saved.open {
-                                    let call = MemCall::Delete {
-                                        slot,
-                                        scope: saved.scope.clone(),
-                                        name: editor.name.clone(),
-                                        expected: editor.expected.clone(),
-                                        force: Force::No,
-                                    };
-                                    queue(s, vec![call]);
-                                }
-                            },
-                        )),
-                ),
+                    label(
+                        &format!("Delete \u{201c}{title}\u{201d}?"),
+                        18.0,
+                        600.0,
+                        t.text,
+                    )
+                    .wrap(),
+                )
+                .child(label(scope_note, 14.0, 400.0, t.dim(0.68)).wrap()),
+        )
+        .child(
+            row()
+                .items_center()
+                .justify_end()
+                .gap(8.0)
+                .px(16.0)
+                .pt(8.0)
+                .pb(16.0)
+                .child(dialog_button(
+                    &format!("memory-delete-cancel-{slot:?}"),
+                    "Cancel",
+                    DialogKind::Ghost,
+                    crate::settings::On::No,
+                    t,
+                    move |s: &mut State, _tx: &mut rune::Tx| {
+                        s.settings.memory.close_delete_confirm();
+                    },
+                ))
+                .child(dialog_button(
+                    &format!("memory-delete-confirm-{slot:?}"),
+                    "Delete memory",
+                    DialogKind::Destructive,
+                    crate::settings::On::No,
+                    t,
+                    move |s: &mut State, _tx: &mut rune::Tx| {
+                        let saved = s.settings.memory.slot(slot);
+                        if let Some(editor) = &mut saved.open {
+                            editor.confirm_delete = false;
+                            let call = MemCall::Delete {
+                                slot,
+                                scope: saved.scope.clone(),
+                                name: editor.name.clone(),
+                                expected: editor.expected.clone(),
+                                force: Force::No,
+                            };
+                            queue(s, vec![call]);
+                        }
+                    },
+                )),
         );
-    }
-    body
+    Some(dialog_scrim(
+        &format!("memory-delete-scrim-{slot:?}"),
+        panel,
+        t,
+    ))
 }
 
 fn field_block(t: Tokens, title: &str, problem: Option<&str>, field: El) -> El {
@@ -1965,6 +2017,19 @@ mod tests {
             pal_id: "milo".into(),
         }));
         assert_eq!(calls, [MemCall::Scopes]);
+    }
+
+    #[test]
+    fn delete_confirm_escape_keeps_editor() {
+        let mut state = MemoryState::default();
+        state.seed();
+        state.open_entry(Slot::Settings, "works-on-koko");
+        assert!(!state.close_delete_confirm(), "nothing asking");
+        state.settings.open.as_mut().unwrap().confirm_delete = true;
+        assert!(state.close_delete_confirm());
+        let editor = state.settings.open.as_ref().expect("editor stays");
+        assert!(!editor.confirm_delete);
+        assert!(!state.close_delete_confirm(), "already closed");
     }
 
     #[test]

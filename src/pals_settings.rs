@@ -367,8 +367,6 @@ pub struct Drawer {
     last_form: Form,
     dirty_since: Option<f64>,
     lifecycle_busy: Option<PalLifecycleAction>,
-    confirm_delete: bool,
-    keep_threads: bool,
     /// Agent row the Model page shows.
     model_agent: usize,
     /// Learning switches/last runs, once
@@ -522,8 +520,6 @@ impl Drawer {
             conflict_read: false,
             dirty_since: None,
             lifecycle_busy: None,
-            confirm_delete: false,
-            keep_threads: true,
             model_agent: 0,
             learning: None,
             learning_unsupported: false,
@@ -863,10 +859,9 @@ impl Drawer {
                 (Vec::new(), Settled::Notice(reason))
             }
             (PalAction::Delete { .. }, Ok(_)) => (Vec::new(), Settled::Close),
-            (PalAction::Delete { .. }, Err(reason)) => {
-                self.confirm_delete = false;
-                (Vec::new(), Settled::Notice(reason))
-            }
+            // Refusal stays on the shared delete dialog
+            // (pals_ui owns its line); no second toast.
+            (PalAction::Delete { .. }, Err(_)) => (Vec::new(), Settled::None),
             (
                 PalAction::LearningGet { .. }
                 | PalAction::LearningSet { .. }
@@ -2206,94 +2201,17 @@ fn lifecycle_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
                                     .wrap(),
                                 ),
                         )
-                        .child(button("pal-lifecycle-delete", "Delete…", t, |s: &mut State| {
-                            if let Some(drawer) = &mut s.pals_settings {
-                                drawer.confirm_delete = true;
+                        .child(button("pal-lifecycle-delete", "Delete…", t, {
+                            let (pal_id, name, built_in) =
+                                (drawer.pal_id.clone(), name.clone(), drawer.built_in);
+                            move |s: &mut State| {
+                                // v1 `askDeletePal`: the shared
+                                // AlertDialog, not an inline card.
+                                s.pals_ui.ask_delete(pal_id.clone(), name.clone(), built_in);
                             }
                         })),
                 ),
         );
-    if drawer.confirm_delete {
-        body = body.child(
-            col()
-                .gap(10.0)
-                .padding(16.0)
-                .radius(12.0)
-                .fill(t.popover)
-                .border(1.0, t.wash(0.1))
-                .child(label(&format!("Delete “{name}”?"), 15.0, 600.0, t.text).wrap())
-                .child(
-                    label(
-                        if drawer.built_in {
-                            "Its settings and memory are removed. A fresh built-in Pal returns the next time you use Pals."
-                        } else {
-                            "Its settings and memory are removed. This can’t be undone."
-                        },
-                        13.0,
-                        400.0,
-                        t.dim(0.72),
-                    )
-                    .wrap(),
-                )
-                .child(
-                    row()
-                        .items_center()
-                        .gap(10.0)
-                        .child(switch(
-                            "delete-pal-keep",
-                            drawer.keep_threads.into(),
-                            t,
-                            |s: &mut State| {
-                                if let Some(drawer) = &mut s.pals_settings {
-                                    drawer.keep_threads = !drawer.keep_threads;
-                                }
-                            },
-                        ))
-                        .child(
-                            col()
-                                .gap(2.0)
-                                .child(label("Keep conversations as chats", 14.0, 400.0, t.text))
-                                .child(label(
-                                    "They move to your chats instead of being deleted.",
-                                    13.0,
-                                    400.0,
-                                    t.dim(0.68),
-                                )),
-                        ),
-                )
-                .child(
-                    row()
-                        .justify_end()
-                        .gap(8.0)
-                        .child(button("delete-pal-cancel", "Cancel", t, |s: &mut State| {
-                            if let Some(drawer) = &mut s.pals_settings {
-                                drawer.confirm_delete = false;
-                            }
-                        }))
-                        .child(
-                            row()
-                                .key("delete-pal-confirm")
-                                .role("button")
-                                .label("Delete Pal".to_owned())
-                                .h(28.0)
-                                .items_center()
-                                .px(12.0)
-                                .radius(8.0)
-                                .fill(t.red)
-                                .hover(t.red.alpha(0.85))
-                                .on_press(|s: &mut State| {
-                                    if let Some(drawer) = &s.pals_settings {
-                                        s.pals_ui.queue(PalAction::Delete {
-                                            pal_id: drawer.pal_id.clone(),
-                                            keep_threads: drawer.keep_threads,
-                                        });
-                                    }
-                                })
-                                .child(label("Delete Pal", 13.0, 500.0, Color::WHITE)),
-                        ),
-                ),
-        );
-    }
     body
 }
 
@@ -4548,7 +4466,7 @@ mod tests {
         let (_, settled) = drawer.apply(&delete, Ok(json!({})));
         assert_eq!(settled, Settled::Close);
         let (_, settled) = drawer.apply(&delete, Err("nope".into()));
-        assert_eq!(settled, Settled::Notice("nope".into()));
+        assert_eq!(settled, Settled::None);
     }
 
     #[test]
