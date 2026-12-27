@@ -1802,7 +1802,9 @@ impl Rest {
     }
 
     /// Open find on `thread_id`, keeping the last criteria
-    /// (v1 `openFind`); a thread switch re-searches them.
+    /// (v1 `openFind`); opening on a new thread
+    /// re-searches them (a switch with the bar open
+    /// closes it instead — see `tick`).
     pub fn open_find(&mut self, thread_id: &str) {
         let was_open = self.find_open;
         if !thread_id.is_empty() && thread_id != self.find_thread {
@@ -1884,12 +1886,11 @@ impl Rest {
     /// `useFindJump`: tail re-pins to the bottom, else
     /// the saved offset).
     pub fn close_find(&mut self, tx: &mut rune::Tx) {
-        self.find_open = false;
-        self.find_paging = false;
-        self.find_jump = None;
-        self.find_reveal = false;
-        if let Some((offset, tail)) = self.find_restore.take()
-            && !self.find_moved
+        let restore = self.find_restore.take();
+        let moved = self.find_moved;
+        self.drop_find_session();
+        if let Some((offset, tail)) = restore
+            && !moved
         {
             if tail {
                 tx.scroll_to_bottom_instant("transcript-scroll");
@@ -1897,6 +1898,20 @@ impl Rest {
                 tx.scroll_to_y("transcript-scroll", offset);
             }
         }
+    }
+
+    /// Drop the open find session without restoring the
+    /// reader position: the bar's thread is no longer the
+    /// pane's (v1 `useFindJump`: "The bar on another
+    /// thread than the pane's closes"), so there is no
+    /// transcript here to return to. Criteria stay in the
+    /// fields for the next open, as on `close_find`.
+    fn drop_find_session(&mut self) {
+        self.find_open = false;
+        self.find_paging = false;
+        self.find_jump = None;
+        self.find_reveal = false;
+        self.find_restore = None;
         self.find_moved = false;
     }
 
@@ -2126,8 +2141,13 @@ impl Rest {
                 committed.clone_from(field);
             }
         }
+        // The bar on another thread than the pane's
+        // closes (v1 `useFindJump`); it does not follow
+        // the reader to the new thread re-searching.
+        let mut find_closed = false;
         if self.find_open && !thread_id.is_empty() && thread_id != self.find_thread {
-            self.open_find(thread_id);
+            self.drop_find_session();
+            find_closed = true;
         }
         let seen = (
             self.find_query.text.clone(),
@@ -2192,6 +2212,7 @@ impl Rest {
         // paint, ticks even offline/seeded-off.
         let blink_changed = self.term.tick_blink(now);
         self.pending.len() != before
+            || find_closed
             || history_asked
             || find_changed
             || sync_changed
@@ -15182,6 +15203,26 @@ mod tests {
         rest.note_transcript_scroll("t2", pos(120.0, rune::ScrollSource::Direct));
         rest.open_find("t1");
         assert_eq!(rest.find_restore, None);
+    }
+
+    #[test]
+    fn find_closes_when_pane_thread_switches() {
+        // v1 useFindJump: the bar on another thread than
+        // the pane's closes; it does not follow the reader
+        // re-searching on the new thread. Criteria stay
+        // for the next open.
+        let mut rest = Rest::default();
+        rest.open_find("t1");
+        rest.find_query = TextEdit::new("swap");
+        assert!(rest.tick(0.0, Link::Online, "t2"), "close is a view change");
+        assert!(!rest.find_open);
+        assert_eq!(rest.find_query.text, "swap");
+        assert!(rest.take_pending().is_empty(), "no re-search queued");
+        // Same-thread tick leaves an open bar alone.
+        rest.open_find("t2");
+        assert!(rest.find_open);
+        rest.tick(1.0, Link::Online, "t2");
+        assert!(rest.find_open);
     }
 
     #[test]
