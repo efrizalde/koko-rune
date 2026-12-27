@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::{Thread, attention_rank};
+use crate::{Thread, attention_rank, settings::On};
 
 /// Most reminders one group thread may hold; older ones
 /// coalesce away (v1 `MENTION_REMINDERS_PER_GROUP`).
@@ -122,8 +122,8 @@ fn mentions_you(line: &str) -> bool {
 /// or a `turn_started` carrying another thread's message
 /// / a delegated result. The reader's own typed text
 /// never reminds them.
-pub fn reminder_from_event(event: &Value, group_members: bool) -> Option<MentionReminder> {
-    if !group_members {
+pub fn reminder_from_event(event: &Value, group_members: On) -> Option<MentionReminder> {
+    if group_members == On::No {
         return None;
     }
     let group_id = event.get("thread_id")?.as_str()?.to_owned();
@@ -330,21 +330,21 @@ mod tests {
             "turn_id": "t1", "message_id": "m1", "seq": 7,
             "at": "2026-12-27T00:00:00Z", "text": "@you done",
         });
-        assert!(reminder_from_event(&event, false).is_none());
-        let made = reminder_from_event(&event, true).expect("group mention");
+        assert!(reminder_from_event(&event, On::No).is_none());
+        let made = reminder_from_event(&event, On::Yes).expect("group mention");
         assert_eq!(made.id, "g1:m1");
         let own = json!({
             "kind": "turn_started", "thread_id": "g1", "turn_id": "t1",
             "message_id": "m2", "seq": 8, "at": "2026-12-27T00:00:01Z",
             "message": {"parts": [{"type": "text", "text": "@you mine"}]},
         });
-        assert!(reminder_from_event(&own, true).is_none());
+        assert!(reminder_from_event(&own, On::Yes).is_none());
         let inbound = json!({
             "kind": "turn_started", "thread_id": "g1", "turn_id": "t1",
             "message_id": "m3", "seq": 9, "at": "2026-12-27T00:00:02Z",
             "message": {"parts": [{"type": "thread_message", "body": "@you ping"}]},
         });
-        assert!(reminder_from_event(&inbound, true).is_some());
+        assert!(reminder_from_event(&inbound, On::Yes).is_some());
     }
 
     #[test]

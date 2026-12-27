@@ -5026,7 +5026,8 @@ impl State {
                         .flat_map(|p| &p.threads)
                         .chain(&self.recents)
                         .find(|th| th.id == thread_id)
-                    && let Some(reminder) = attention::reminder_from_event(&event, th.group_members)
+                    && let Some(reminder) =
+                        attention::reminder_from_event(&event, th.group_members.into())
                 {
                     attention::add_reminder(&mut self.projects_ui.mentions, reminder);
                 }
@@ -6762,10 +6763,11 @@ fn bell_menu_row(
     glyph: &'static Icon,
     text: &str,
     description: Option<&str>,
-    disabled: bool,
+    disabled: settings::On,
     t: Tokens,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
+    let disabled = disabled == settings::On::Yes;
     let mut row_ = row()
         .key(key)
         .role("button")
@@ -6835,7 +6837,7 @@ fn bell_menu(s: &State, t: Tokens) -> Option<El> {
                 &AT_SIGN,
                 &reminder.preview.clone(),
                 Some(&group_title),
-                false,
+                settings::On::No,
                 t,
                 move |s: &mut State| jump_to_mention(s, &jump),
             ));
@@ -6858,7 +6860,7 @@ fn bell_menu(s: &State, t: Tokens) -> Option<El> {
                 &CHECKS,
                 &format!("Dismiss mentions in {title}"),
                 None,
-                false,
+                settings::On::No,
                 t,
                 move |s: &mut State| {
                     attention::dismiss_group(&mut s.projects_ui.mentions, &group_id);
@@ -6876,7 +6878,7 @@ fn bell_menu(s: &State, t: Tokens) -> Option<El> {
             "Show notifications"
         },
         None,
-        false,
+        settings::On::No,
         t,
         |s: &mut State| {
             s.projects_ui.attention = !s.projects_ui.attention;
@@ -6888,7 +6890,7 @@ fn bell_menu(s: &State, t: Tokens) -> Option<El> {
         &CHECK,
         "Dismiss all",
         None,
-        bell_top(s).is_none(),
+        bell_top(s).is_none().into(),
         t,
         dismiss_all_attention,
     ));
@@ -6903,13 +6905,13 @@ fn bell_menu(s: &State, t: Tokens) -> Option<El> {
 /// to the last pill-revealed thread count as seen —
 /// the pure rule (`attention::below_fold`) is v1's
 /// whole; the anchor is the named deviation.
-fn below_fold_pill(s: &State, t: Tokens) -> Option<El> {
+fn below_fold_pill<'a>(s: &'a State, t: Tokens) -> Option<El> {
     const FOLD: f32 = 560.0;
     let ui = &s.projects_ui;
-    let mut rows: Vec<(Option<&Thread>, bool)> = Vec::new();
+    let mut rows: Vec<(Option<&'a Thread>, bool)> = Vec::new();
     let mut top = 0.0f32;
     let mut revealed = ui.pill_revealed.is_none();
-    let mut push = |rows: &mut Vec<(Option<&Thread>, bool)>, th: Option<&Thread>, h: f32| {
+    let mut push = |rows: &mut Vec<(Option<&'a Thread>, bool)>, th: Option<&'a Thread>, h: f32| {
         let visible = top < FOLD || !revealed;
         if let Some(th) = th
             && ui.pill_revealed.as_deref() == Some(th.id.as_str())
