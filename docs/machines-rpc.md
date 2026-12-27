@@ -191,8 +191,9 @@ duplicate ids are dropped, never fired back verbatim.
   add (v1 opens the environment dialog; no dialog here
   yet); Get Tailscale and What is this? record intents
   only (no URL opener / explainer surface in the app yet).
-- Sidebar machine row name from members (hostname
-  stands). Remove stolen/also_remove landed r45
+- Member names landed r46 (docs/fed-r46.md): short
+  names at parse + "Name your machines" hint.
+  Remove stolen/also_remove landed r45
   (docs/fed-r45.md).
 - No device test: pairing against a second real machine is
   unverified; fake-daemon frames are the proof here.

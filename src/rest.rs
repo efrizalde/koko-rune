@@ -1313,6 +1313,18 @@ pub struct Rest {
     pub machines_intro_open: bool,
     pub renaming_machine: Option<usize>,
     pub machine_name: TextEdit,
+    /// "Name your machines" hint dismissed (v1
+    /// `namesHintDismissed`, machine-names-hint.json);
+    /// loaded live only, seeded scenes never paint it.
+    pub names_hint_dismissed: bool,
+    /// Where the dismissal persists; `None` until the
+    /// live load arms it (seeded/tests write nothing).
+    names_hint_path: Option<std::path::PathBuf>,
+    /// Per-machine draft names in the hint, by member id
+    /// (v1 `names` record); kept across status folds.
+    pub name_hint_inputs: Vec<(String, TextEdit)>,
+    /// Member whose hint Rename is in flight (v1 `busy`).
+    pub name_hint_busy: Option<String>,
     pub terminal_open: bool,
     /// Live PTY sessions (`crate::terminal`).
     pub term: crate::terminal::Terminals,
@@ -1561,6 +1573,10 @@ impl Default for Rest {
             machines_intro_open: false,
             renaming_machine: None,
             machine_name: TextEdit::default(),
+            names_hint_dismissed: false,
+            names_hint_path: None,
+            name_hint_inputs: Vec::new(),
+            name_hint_busy: None,
             terminal_open: false,
             term: crate::terminal::Terminals::default(),
             term_input: TextEdit::default(),
@@ -2523,6 +2539,100 @@ impl Rest {
         true
     }
 
+    /// Members worth renaming (v1 `unnamedMachines`):
+    /// every member is renamable here (`canRename:
+    /// row.member`), so the filter is the generated-name
+    /// test on the card name. Live + network-on only at
+    /// paint (v1 paints it above the Machines list, never
+    /// on the network-off branch).
+    pub fn unnamed_machines(&self) -> Vec<&Machine> {
+        if self.names_hint_dismissed {
+            return Vec::new();
+        }
+        self.machines
+            .iter()
+            .filter(|m| crate::machines_rpc::looks_generated_name(&m.name))
+            .collect()
+    }
+
+    /// Draft field for one hint row, created on first edit.
+    pub fn name_hint_input_mut(&mut self, id: &str) -> &mut TextEdit {
+        if !self.name_hint_inputs.iter().any(|(key, _)| key == id) {
+            self.name_hint_inputs
+                .push((id.to_owned(), TextEdit::default()));
+        }
+        let pos = self
+            .name_hint_inputs
+            .iter()
+            .position(|(key, _)| key == id)
+            .unwrap_or(0);
+        &mut self.name_hint_inputs[pos].1
+    }
+
+    /// Hint Rename (v1 `save`): trimmed, blank is a no-op,
+    /// queues the same `network.rename` as the card; the
+    /// fresh status renames the card and the row leaves
+    /// the hint. A dropped single-flight press leaves no
+    /// busy mark. Refusal settles on the pane problem
+    /// (v1 toast; no toast surface here).
+    pub fn save_name_hint(&mut self, id: &str) -> bool {
+        let name = self
+            .name_hint_inputs
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, edit)| edit.text.trim().to_owned())
+            .unwrap_or_default();
+        if name.is_empty()
+            || !self.queue_machine(MachineAction::Rename {
+                machine_id: id.to_owned(),
+                name,
+            })
+        {
+            return false;
+        }
+        self.name_hint_busy = Some(id.to_owned());
+        true
+    }
+
+    /// Live load of the dismissal (v1
+    /// `namesHintDismissed(configDir())`); arms the write
+    /// path. Missing/unreadable = not dismissed.
+    pub fn load_names_hint(&mut self) {
+        let path = crate::bundle::app_root().join("machine-names-hint.json");
+        self.load_names_hint_from(path);
+    }
+
+    fn load_names_hint_from(&mut self, path: std::path::PathBuf) {
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+            && value.get("dismissed").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            self.names_hint_dismissed = true;
+        }
+        self.names_hint_path = Some(path);
+    }
+
+    /// "Not now" (v1 `dismiss`): hide now, remember it in
+    /// `machine-names-hint.json` beside the other device
+    /// prefs. A failed write keeps the choice this run
+    /// and names itself (v1 silently re-shows next time;
+    /// naming it is this app's settle discipline).
+    pub fn dismiss_names_hint(&mut self) {
+        self.names_hint_dismissed = true;
+        let Some(path) = self.names_hint_path.clone() else {
+            return;
+        };
+        let saved = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                std::fs::write(&path, serde_json::json!({ "dismissed": true }).to_string())
+            });
+        if let Err(err) = saved {
+            self.machines_problem = Some(format!("Couldn’t save the names hint choice: {err}"));
+        }
+    }
+
     /// Confirm in the remove dialog (v1 `RemoveDialog`
     /// `remove`): queue `network.remove` with the stolen
     /// flag and the ticked others in member order (v1
@@ -2581,6 +2691,9 @@ impl Rest {
         }
         if matches!(action, MachineAction::Doctor) {
             self.doctor_busy = false;
+        }
+        if matches!(action, MachineAction::Rename { .. }) {
+            self.name_hint_busy = None;
         }
         if matches!(action, MachineAction::SetClipboardAuto { .. }) {
             self.clipboard_auto_busy = false;
@@ -7641,6 +7754,149 @@ fn machines_intro(rest: &Rest, t: Tokens) -> El {
 /// Seeded scene state is missing+off, painting the ref card
 /// exactly; live states extend the same pane, nothing is
 /// deleted to match the snap.
+/// "Name your machines" (v1 `NameYourMachines`,
+/// settings/Machines.tsx at 7d6028d): members whose name
+/// a host made up, each with a rename field; "Not now"
+/// dismisses for good. Live + network-on only, so the
+/// seeded missing-Tailscale card is unchanged. The
+/// machine badge glyph is the card icon here (no
+/// per-machine glyph model yet, federation owed).
+fn machines_names_hint(s: &State, t: Tokens) -> Option<El> {
+    let rest = &s.rest;
+    if !rest.machines_live || !rest.network_enabled {
+        return None;
+    }
+    let unnamed = rest.unnamed_machines();
+    if unnamed.is_empty() {
+        return None;
+    }
+    let card_fill = if t.dark { t.card } else { hue(0x00EB_EAE4) };
+    let hint = if unnamed.len() == 1 {
+        "This machine has a name its host made up. A name you recognise shows on its badge, in the thread header and in the machine picker."
+    } else {
+        "These machines have names their hosts made up. A name you recognise shows on its badge, in the thread header and in the machine picker."
+    };
+    let mut card = col()
+        .radius(12.0)
+        .fill(card_fill)
+        .border(1.0, t.wash(0.09))
+        .clip_rounded(12.0)
+        .child(
+            label(hint, 13.0, 400.0, t.dim(0.62))
+                .wrap()
+                .px(18.0)
+                .pt(14.0)
+                .pb(6.0),
+        );
+    for machine in unnamed {
+        let id = machine.id.clone();
+        let draft = rest
+            .name_hint_inputs
+            .iter()
+            .find(|(key, _)| key == &id)
+            .map_or_else(TextEdit::default, |(_, edit)| edit.clone());
+        let busy = rest.name_hint_busy.as_deref() == Some(id.as_str());
+        let saveable = !draft.text.trim().is_empty() && !busy;
+        let field_id = id.clone();
+        let submit_id = id.clone();
+        let save_id = id.clone();
+        card = card.child(
+            row()
+                .key(format!("name-hint-{id}"))
+                .items_center()
+                .gap(8.0)
+                .px(18.0)
+                .pt(6.0)
+                .pb(10.0)
+                .child(
+                    icon(if machine.local { &LAPTOP } else { &SERVER }, 18.0)
+                        .color(hue(0x004B_80D4)),
+                )
+                .child(
+                    label(&machine.name, 13.0, 400.0, t.dim(0.62))
+                        .truncate()
+                        .w(150.0)
+                        .shrink(),
+                )
+                .child(
+                    row()
+                        .h(34.0)
+                        .grow(1.0)
+                        .items_center()
+                        .px(10.0)
+                        .radius(8.0)
+                        .fill(t.popover_field)
+                        .border(1.0, t.wash(0.08))
+                        .child(
+                            text_input(&draft, font(14.0, 400.0))
+                                .single_line()
+                                .key(format!("name-hint-input-{id}"))
+                                .label(format!("New name for {}", machine.name))
+                                .color(t.text)
+                                .placeholder("For example, Studio PC", t.dim(0.4))
+                                .on_edit(move |s: &mut State| s.rest.name_hint_input_mut(&field_id))
+                                .on_submit(move |s: &mut State, _| {
+                                    s.rest.save_name_hint(&submit_id);
+                                })
+                                .grow(1.0)
+                                .shrink(),
+                        ),
+                )
+                .child(if saveable {
+                    primary(
+                        &format!("name-hint-save-{id}"),
+                        "Rename",
+                        t,
+                        move |s: &mut State| {
+                            s.rest.save_name_hint(&save_id);
+                        },
+                    )
+                } else {
+                    row()
+                        .key(format!("name-hint-save-{id}"))
+                        .role("button")
+                        .label("Rename".to_owned())
+                        .h(32.0)
+                        .items_center()
+                        .px(14.0)
+                        .radius(8.0)
+                        .fill(t.wash(0.06))
+                        .child(label(
+                            if busy { "Renaming…" } else { "Rename" },
+                            13.5,
+                            500.0,
+                            t.dim(0.4),
+                        ))
+                }),
+        );
+    }
+    Some(
+        col()
+            .key("name-your-machines")
+            .pb(30.0)
+            .child(
+                row()
+                    .h(36.0)
+                    .pb(12.0)
+                    .items_center()
+                    .child(
+                        label("Name your machines", 14.0, 600.0, t.text)
+                            .pl(2.0)
+                            .grow(1.0),
+                    )
+                    .child(button(
+                        "machines-names-dismiss",
+                        "Not now",
+                        t,
+                        |s: &mut State| {
+                            s.rest.dismiss_names_hint();
+                        },
+                    )),
+            )
+            .child(card),
+    )
+}
+
 pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
     let rest = &s.rest;
     let card_fill = if t.dark { t.card } else { hue(0x00EB_EAE4) };
@@ -7869,6 +8125,9 @@ pub fn machines_pane(s: &State, t: Tokens) -> Vec<El> {
             )
             .child(card),
     ];
+    if let Some(hint) = machines_names_hint(s, t) {
+        sections.insert(0, hint);
+    }
     if rest.machines_intro_open {
         sections.push(machines_intro(rest, t));
     }
@@ -15392,6 +15651,69 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["m-self"]
         );
+    }
+
+    #[test]
+    fn name_your_machines_hint_renames_and_dismisses() {
+        let machine = |id: &str, name: &str, local: bool| Machine {
+            id: id.into(),
+            name: name.into(),
+            detail: String::new(),
+            status: "Online".into(),
+            online: true,
+            local,
+            paused: false,
+        };
+        let mut rest = Rest::default();
+        rest.machines = vec![
+            machine("m-self", "srv1544252", true),
+            machine("m-studio", "Studio Mac", false),
+            machine("m-vps", "VM-3-60-ubuntu", false),
+        ];
+        // Only generated names are offered, member order.
+        assert_eq!(
+            rest.unnamed_machines()
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["m-self", "m-vps"]
+        );
+        // Blank draft is a no-op; a typed one queues the
+        // card rename, trimmed, busy named.
+        assert!(!rest.save_name_hint("m-self"));
+        rest.name_hint_input_mut("m-self").text = "  Studio PC  ".into();
+        assert!(rest.save_name_hint("m-self"));
+        assert_eq!(rest.name_hint_busy.as_deref(), Some("m-self"));
+        assert_eq!(
+            rest.machines_outbox,
+            vec![MachineAction::Rename {
+                machine_id: "m-self".into(),
+                name: "Studio PC".into(),
+            }]
+        );
+        // Single-flight: a second hint save drops, no busy
+        // steal; the refusal settle clears busy + problems.
+        rest.name_hint_input_mut("m-vps").text = "Build box".into();
+        assert!(!rest.save_name_hint("m-vps"));
+        assert_eq!(rest.name_hint_busy.as_deref(), Some("m-self"));
+        let rename = rest.machines_outbox[0].clone();
+        rest.apply_machines(&rename, Err("rename refused".into()));
+        assert!(rest.name_hint_busy.is_none());
+        assert_eq!(rest.machines_problem.as_deref(), Some("rename refused"));
+        // Dismissal persists beside the device prefs and
+        // reloads; the hint then offers nothing.
+        let dir = std::env::temp_dir().join(format!("koko-rune-names-hint-{}", std::process::id()));
+        let path = dir.join("machine-names-hint.json");
+        let mut fresh = Rest::default();
+        fresh.load_names_hint_from(path.clone());
+        assert!(!fresh.names_hint_dismissed, "missing file = show");
+        fresh.machines.clone_from(&rest.machines);
+        fresh.dismiss_names_hint();
+        assert!(fresh.unnamed_machines().is_empty());
+        let mut reloaded = Rest::default();
+        reloaded.load_names_hint_from(path);
+        assert!(reloaded.names_hint_dismissed);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
