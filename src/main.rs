@@ -8304,6 +8304,38 @@ enum Steer {
     No,
 }
 
+/// Move direction for one queued follow-up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueDir {
+    Up,
+    Down,
+}
+
+/// Move one queued follow-up one position (v1
+/// `moveQueued`): optimistic swap past the neighbor
+/// crossed, then `queue.move` anchored on that neighbor;
+/// settle re-reads the daemon's truth either way.
+/// `None` at the end it already sits on (v1
+/// `canMoveUp`/`canMoveDown` gate): nothing changes and
+/// no call leaves. Returns the new position.
+fn move_queued(s: &mut State, id: &str, dir: QueueDir) -> Option<usize> {
+    let pos = s.features.queued.iter().position(|q| q.id == id)?;
+    let next = match dir {
+        QueueDir::Up => pos.checked_sub(1)?,
+        QueueDir::Down if pos + 1 < s.features.queued.len() => pos + 1,
+        QueueDir::Down => return None,
+    };
+    let anchor_id = s.features.queued[next].id.clone();
+    let thread_id = s.features.queued[pos].thread_id.clone();
+    s.features.queued.swap(pos, next);
+    s.features.outbox.push(features::Call::QueueMove {
+        thread_id,
+        id: id.to_owned(),
+        anchor_id,
+    });
+    Some(next)
+}
+
 /// One queued row; see `queued_tray` for the reveal rule.
 fn queued_row(
     s: &State,
@@ -8373,8 +8405,7 @@ fn queued_row(
         .gap(if row_steer && !pinned { 0.0 } else { 2.0 })
         .opacity(if reveal || row_steer { 1.0 } else { 0.0 });
     if can_up || can_down {
-        let (tid, qid) = (thread_id.clone(), id.clone());
-        let anchor_up = f.queued.get(at.wrapping_sub(1)).map(|q| q.id.clone());
+        let qid = id.clone();
         actions = actions.child(slot(
             btn(
                 format!("queued-move-up-{id}"),
@@ -8383,25 +8414,12 @@ fn queued_row(
                 12.0,
                 !can_up,
                 Box::new(move |s: &mut State| {
-                    if let Some(anchor_id) = &anchor_up {
-                        // Optimistic swap; settle re-reads.
-                        if let Some(pos) = s.features.queued.iter().position(|q| q.id == qid)
-                            && pos > 0
-                        {
-                            s.features.queued.swap(pos, pos - 1);
-                        }
-                        s.features.outbox.push(features::Call::QueueMove {
-                            thread_id: tid.clone(),
-                            id: qid.clone(),
-                            anchor_id: anchor_id.clone(),
-                        });
-                    }
+                    move_queued(s, &qid, QueueDir::Up);
                 }),
             ),
             false,
         ));
-        let (tid, qid) = (thread_id.clone(), id.clone());
-        let anchor_down = f.queued.get(at + 1).map(|q| q.id.clone());
+        let qid = id.clone();
         actions = actions.child(slot(
             btn(
                 format!("queued-move-down-{id}"),
@@ -8410,18 +8428,7 @@ fn queued_row(
                 12.0,
                 !can_down,
                 Box::new(move |s: &mut State| {
-                    if let Some(anchor_id) = &anchor_down {
-                        if let Some(pos) = s.features.queued.iter().position(|q| q.id == qid)
-                            && pos + 1 < s.features.queued.len()
-                        {
-                            s.features.queued.swap(pos, pos + 1);
-                        }
-                        s.features.outbox.push(features::Call::QueueMove {
-                            thread_id: tid.clone(),
-                            id: qid.clone(),
-                            anchor_id: anchor_id.clone(),
-                        });
-                    }
+                    move_queued(s, &qid, QueueDir::Down);
                 }),
             ),
             false,
@@ -8529,8 +8536,38 @@ fn queued_row(
         ));
     }
     let hover_id = id.clone();
+    let key_id = id.clone();
     let mut row_ = row()
         .key(format!("queued-{id}"))
+        // v1 QueuedRow onKeyDown: Alt+Arrow moves the
+        // focused row one position; at the end it sits
+        // on, the key passes through untouched. Focus
+        // returns to the move button that can still move
+        // it (same direction first, so holding the path
+        // walks the row to the end, then offers the way
+        // back).
+        .on_key_preview(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if !ev.mods.alt {
+                return false;
+            }
+            let dir = match ev.key {
+                Key::Up => QueueDir::Up,
+                Key::Down => QueueDir::Down,
+                _ => return false,
+            };
+            let Some(pos) = move_queued(s, &key_id, dir) else {
+                return false;
+            };
+            let last = s.features.queued.len() - 1;
+            let way = match dir {
+                QueueDir::Up if pos > 0 => "up",
+                QueueDir::Up => "down",
+                QueueDir::Down if pos < last => "down",
+                QueueDir::Down => "up",
+            };
+            tx.focus(format!("queued-move-{way}-{key_id}"), true);
+            true
+        })
         .h(28.0)
         .items_center()
         .gap(8.0)
@@ -20658,6 +20695,57 @@ mod tests {
         assert_eq!(s.draft.text, "keep me");
         assert!(s.features.queued_editing.is_none());
         assert!(s.features.queue_error.is_some());
+    }
+
+    #[test]
+    fn queued_alt_arrow_move_swaps_anchors_and_gates_at_ends() {
+        // v1 QueuedRow Alt+Arrow / moveQueued: one
+        // position past the neighbor crossed, anchored
+        // on it; at either end nothing moves and no
+        // call leaves.
+        let mut s = State::default();
+        s.features.queued = ["a", "b", "c"]
+            .iter()
+            .map(|id| features::QueuedItem {
+                id: (*id).to_owned(),
+                thread_id: "thread-1".to_owned(),
+                message: "{}".to_owned(),
+                paused: false,
+                blocked_reason: None,
+            })
+            .collect();
+        let order = |s: &State| {
+            s.features
+                .queued
+                .iter()
+                .map(|q| q.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(move_queued(&mut s, "b", QueueDir::Up), Some(0));
+        assert_eq!(order(&s), ["b", "a", "c"]);
+        assert!(matches!(
+            s.features.outbox.last(),
+            Some(features::Call::QueueMove { id, anchor_id, .. })
+                if id == "b" && anchor_id == "a"
+        ));
+        // Top end: gated, no further call.
+        let calls = s.features.outbox.len();
+        assert_eq!(move_queued(&mut s, "b", QueueDir::Up), None);
+        assert_eq!(s.features.outbox.len(), calls);
+        assert_eq!(order(&s), ["b", "a", "c"]);
+        // Walk down to the bottom, then gated there too.
+        assert_eq!(move_queued(&mut s, "b", QueueDir::Down), Some(1));
+        assert_eq!(move_queued(&mut s, "b", QueueDir::Down), Some(2));
+        assert_eq!(order(&s), ["a", "c", "b"]);
+        assert!(matches!(
+            s.features.outbox.last(),
+            Some(features::Call::QueueMove { id, anchor_id, .. })
+                if id == "b" && anchor_id == "c"
+        ));
+        let calls = s.features.outbox.len();
+        assert_eq!(move_queued(&mut s, "b", QueueDir::Down), None);
+        assert_eq!(move_queued(&mut s, "gone", QueueDir::Up), None);
+        assert_eq!(s.features.outbox.len(), calls);
     }
 
     #[test]

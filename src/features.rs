@@ -7381,9 +7381,17 @@ impl Features {
                 self.queue_requested = false;
                 None
             }
+            (Call::QueueMove { .. }, Err(reason)) => {
+                // v1 moveQueued catch: "Unable to move
+                // follow-up"; clearing `queue_requested`
+                // re-reads, restoring the daemon's order
+                // over the optimistic swap.
+                self.queue_error = Some(format!("Unable to move follow-up. {reason}"));
+                self.queue_requested = false;
+                None
+            }
             (
                 Call::QueueRemove { .. }
-                | Call::QueueMove { .. }
                 | Call::QueueMerge { .. }
                 | Call::QueueSetPaused { .. }
                 | Call::QueueResume { .. }
