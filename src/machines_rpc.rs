@@ -63,6 +63,18 @@ pub struct FoundRow {
     pub mergeable: bool,
 }
 
+/// Tailscale as this machine has it (v1
+/// `TailscaleState`): the intro requirement guide reads
+/// `issue` first, then the older-daemon `detail`
+/// sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailscaleState {
+    pub installed: bool,
+    pub running: bool,
+    pub issue: Option<String>,
+    pub detail: Option<String>,
+}
+
 /// Parsed `network.status` (also every mutation's answer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkStatus {
@@ -84,6 +96,10 @@ pub struct NetworkStatus {
     /// daemon does not report it (older daemon), which is
     /// v1's disabled-switch state.
     pub follow_updates: Option<bool>,
+    /// Raw Tailscale state for the intro guide; `None`
+    /// where the daemon does not report it (v1
+    /// "checking").
+    pub tailscale: Option<TailscaleState>,
 }
 
 /// One machines call the UI asks the daemon client to run.
@@ -1008,6 +1024,18 @@ pub fn parse_status(result: &Value) -> Result<NetworkStatus, String> {
         tailscale_note,
         tailscale_missing: matches!(tailscale, Some(ts) if !bool_field(ts, "installed")),
         follow_updates: follow_updates(result),
+        tailscale: tailscale.filter(|ts| ts.is_object()).map(|ts| {
+            let text = |key: &str| {
+                let value = str_field(ts, key).trim();
+                (!value.is_empty()).then(|| value.to_owned())
+            };
+            TailscaleState {
+                installed: bool_field(ts, "installed"),
+                running: bool_field(ts, "running"),
+                issue: text("issue"),
+                detail: text("detail"),
+            }
+        }),
     })
 }
 

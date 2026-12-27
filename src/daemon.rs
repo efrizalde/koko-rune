@@ -9925,6 +9925,7 @@ mod tests {
             tailscale_note: None,
             tailscale_missing: false,
             follow_updates: None,
+            tailscale: None,
         };
         assert_eq!(
             wanted_machines(&status),
