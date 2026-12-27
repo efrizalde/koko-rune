@@ -2763,7 +2763,12 @@ impl Grid {
     }
 
     fn reset_row(&mut self, y: usize) {
-        // Identity survives (v1 resetLine); mark clears.
+        // Identity survives (v1 resetLine); mark clears,
+        // and a pending command on the cleared row stamps
+        // nothing when its finish arrives after the clear.
+        if self.pending_command == Some(self.buf().screen[y].id) {
+            self.pending_command = None;
+        }
         let pen = self.erase_pen();
         let cols = self.cols;
         let row = &mut self.buf_mut().screen[y];
