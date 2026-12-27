@@ -15664,12 +15664,14 @@ mod tests {
             local,
             paused: false,
         };
-        let mut rest = Rest::default();
-        rest.machines = vec![
-            machine("m-self", "srv1544252", true),
-            machine("m-studio", "Studio Mac", false),
-            machine("m-vps", "VM-3-60-ubuntu", false),
-        ];
+        let mut rest = Rest {
+            machines: vec![
+                machine("m-self", "srv1544252", true),
+                machine("m-studio", "Studio Mac", false),
+                machine("m-vps", "VM-3-60-ubuntu", false),
+            ],
+            ..Rest::default()
+        };
         // Only generated names are offered, member order.
         assert_eq!(
             rest.unnamed_machines()

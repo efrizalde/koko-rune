@@ -380,16 +380,16 @@ pub fn short_machine_name(name: &str) -> String {
     let trimmed = name.trim();
     let lower = trimmed.to_lowercase();
     // `\.[a-z0-9-]+\.ts\.net$` (case-insensitive).
-    if let Some(stripped) = lower.strip_suffix(".ts.net") {
-        if let Some(dot) = stripped.rfind('.') {
-            let label = &stripped[dot + 1..];
-            if !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-                // Slice by the ASCII tail length, not the
-                // lowercased index (case folding can move
-                // byte offsets in the head).
-                let tail = label.len() + ".ts.net".len() + 1;
-                return trimmed[..trimmed.len() - tail].to_owned();
-            }
+    if let Some(stripped) = lower.strip_suffix(".ts.net")
+        && let Some(dot) = stripped.rfind('.')
+    {
+        let label = &stripped[dot + 1..];
+        if !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            // Slice by the ASCII tail length, not the
+            // lowercased index (case folding can move
+            // byte offsets in the head).
+            let tail = label.len() + ".ts.net".len() + 1;
+            return trimmed[..trimmed.len() - tail].to_owned();
         }
     }
     for suffix in [".local", ".lan", ".home", ".localdomain"] {
