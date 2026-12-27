@@ -1001,6 +1001,15 @@ fn interaction_index(wire: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// v1 `interaction_mode_changed` fold (#111): the daemon
+/// approved-plan flip. A Plan thread leaves Plan only for
+/// this server-issued reason, never an ordinary toggle;
+/// any other reason/current mode leaves the pick alone.
+/// Returns the mode index to adopt, if any.
+fn plan_approved_flip(current: usize, mode: &str, reason: &str) -> Option<usize> {
+    (reason == "plan_approved" && current == 1).then(|| interaction_index(mode))
+}
+
 /// Glyph for an interaction mode (v1 message / list-todo /
 /// bug-01).
 fn interaction_glyph(mode: usize) -> &'static Icon {
@@ -4625,6 +4634,32 @@ impl State {
                             turn.steered = true;
                         }
                     }
+                }
+            }
+            daemon::Event::InteractionModeChanged {
+                thread_id,
+                mode,
+                reason,
+            } => {
+                // #111 approved-plan flip: row + composer pick
+                // follow the daemon, guarded exactly like v1.
+                for th in self
+                    .projects
+                    .iter_mut()
+                    .flat_map(|p| p.threads.iter_mut())
+                    .chain(self.recents.iter_mut())
+                {
+                    if th.id == thread_id
+                        && let Some(next) = plan_approved_flip(th.interaction, &mode, &reason)
+                    {
+                        th.interaction = next;
+                    }
+                }
+                if thread_id == self.open_thread
+                    && let Some(next) = plan_approved_flip(self.interaction, &mode, &reason)
+                {
+                    self.interaction = next;
+                    self.interaction_open = false;
                 }
             }
             daemon::Event::SettingsDoc(doc) => {
@@ -19967,6 +20002,13 @@ mod tests {
         assert_eq!(interaction_index("plan"), 1);
         assert_eq!(interaction_index("debug"), 2);
         assert_eq!(interaction_index("yolo"), 0);
+        // #111 approved-plan flip: only from Plan, only for
+        // the daemon's plan_approved reason (v1 fold).
+        assert_eq!(plan_approved_flip(1, "default", "plan_approved"), Some(0));
+        assert_eq!(plan_approved_flip(1, "debug", "plan_approved"), Some(2));
+        assert_eq!(plan_approved_flip(0, "default", "plan_approved"), None);
+        assert_eq!(plan_approved_flip(2, "default", "plan_approved"), None);
+        assert_eq!(plan_approved_flip(1, "default", "toggle"), None);
         let mut s = State {
             open_thread: "t1".to_owned(),
             draft: TextEdit::new("hi"),

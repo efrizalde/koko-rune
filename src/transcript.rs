@@ -150,6 +150,11 @@ pub struct Turn {
     /// Agent accepted this user message into the running
     /// turn (#1587): "Steered" label above the bubble.
     pub steered: bool,
+    /// Interaction mode this turn ran in (#111, wire
+    /// `interaction_mode` on the user entry / `turn_started`);
+    /// "plan"/"debug" name themselves in the user footer,
+    /// default/absent/unknown paints nothing (v1 bubble.tsx).
+    pub interaction_mode: String,
     /// Latest plan/todo list this turn touched (#1590).
     pub plan: Vec<PlanStep>,
     /// A segment is still streaming (assistant `complete:
@@ -1300,14 +1305,29 @@ fn footer(at: &str, t: Tokens, key: &str, kind: FooterKind) -> El {
         .child(label(at, 12.5, 400.0, t.dim(0.54)).ml(-5.0))
 }
 
-/// User hover footer: time + copy/fork, absolute overlay so
-/// it never shifts the turn pitch (v1 behaviour).
-fn user_footer(at: &str, t: Tokens) -> El {
-    row()
-        .key("user-footer")
-        .h(20.0)
-        .items_center()
-        .gap(10.0)
+/// v1 UserBubble footer marker (#111): Plan/Debug name
+/// themselves before the clock; default/absent/unknown
+/// paints nothing.
+fn interaction_marker(mode: &str) -> Option<&'static str> {
+    match mode.trim() {
+        "plan" => Some("Plan"),
+        "debug" => Some("Debug"),
+        _ => None,
+    }
+}
+
+/// User hover footer: mode marker + time + copy/fork,
+/// absolute overlay so it never shifts the turn pitch
+/// (v1 behaviour; v1's footer is in-flow at opacity 0
+/// until hover, same visibility).
+fn user_footer(at: &str, mode: &str, t: Tokens) -> El {
+    let mut footer = row().key("user-footer").h(20.0).items_center().gap(10.0);
+    if let Some(marker) = interaction_marker(mode) {
+        // v1: Label color t.link (= --color-text-accent),
+        // META size 12, weight 500, before the clock.
+        footer = footer.child(label(marker, 12.0, 500.0, t.accent_fg()));
+    }
+    footer
         .child(label(at, 12.5, 400.0, t.dim(0.54)))
         .child(icon(&COPY, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
         .child(icon(&FORK, 13.0).color(t.dim(if t.dark { 0.66 } else { 0.58 })))
@@ -1984,10 +2004,13 @@ fn turn_el(turn: &Turn, idx: usize, s: &State, t: Tokens, find: &mut Option<Find
                         find,
                     )),
             );
-        if hovered && !turn.user_at.is_empty() {
+        if hovered
+            && (!turn.user_at.is_empty() || interaction_marker(&turn.interaction_mode).is_some())
+        {
             // Overlay below-right of the bubble, over the next
             // turn's first line, like the rich-bottom ref.
-            bubble_row = bubble_row.child(user_footer(&turn.user_at, t).absolute(548.0, 40.0));
+            bubble_row = bubble_row
+                .child(user_footer(&turn.user_at, &turn.interaction_mode, t).absolute(548.0, 40.0));
         }
         col_el = col_el.child(bubble_row);
     }
@@ -5706,6 +5729,14 @@ pub fn fold_entries(entries: &[serde_json::Value]) -> Vec<Turn> {
                         .get("steered")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
+                    // #111: the mode this turn ran in (v1
+                    // entryToBlock interactionMode); absent
+                    // on pre-#111 entries reads default.
+                    interaction_mode: entry
+                        .get("interaction_mode")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
                     started_ms: at_ms,
                     last_ms: at_ms,
                     ..Turn::default()
@@ -6221,6 +6252,33 @@ mod tests {
         ];
         let turns = fold_entries(&entries);
         assert_eq!((turns[0].user_seq, turns[0].assistant_seq), (41, 42));
+    }
+
+    #[test]
+    fn fold_entries_carries_interaction_mode_marker() {
+        // #111 v1 entryToBlock: user entry interaction_mode
+        // rides the turn; Plan/Debug name themselves in the
+        // footer, default/absent/unknown paint nothing.
+        let user = |mode: Option<&str>| {
+            let mut entry = json!({"role":"user","at":"2026-12-09T09:15:00Z",
+                "message":{"parts":[{"type":"text","text":"hi"}]}});
+            if let Some(mode) = mode {
+                entry["interaction_mode"] = json!(mode);
+            }
+            entry
+        };
+        let turns = fold_entries(&[
+            user(Some("plan")),
+            user(Some("debug")),
+            user(Some("default")),
+            user(None),
+            user(Some("yolo")),
+        ]);
+        let markers: Vec<Option<&str>> = turns
+            .iter()
+            .map(|turn| interaction_marker(&turn.interaction_mode))
+            .collect();
+        assert_eq!(markers, [Some("Plan"), Some("Debug"), None, None, None]);
     }
 
     fn target(seq: i64, part: &str, occurrence: usize) -> FindTarget {
