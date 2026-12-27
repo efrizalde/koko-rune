@@ -22644,9 +22644,11 @@ mod tests {
 
     #[test]
     fn settle_select_popovers_pick_and_patch() {
-        let mut st = Settings::default();
-        st.older_after = Some("seven_days".to_owned());
-        st.archive_settled_after = Some("never".to_owned());
+        let mut st = Settings {
+            older_after: Some("seven_days".to_owned()),
+            archive_settled_after: Some("never".to_owned()),
+            ..Settings::default()
+        };
         // Opens highlighting the saved choice (7 days
         // is index 5), arrows clamp, pick patches the
         // wire field once.

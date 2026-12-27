@@ -20143,7 +20143,12 @@ mod tests {
                 (oy - ty).abs() < 6.0,
                 "{trigger}: option y {oy} vs trigger y {ty}"
             );
-            assert!(ox > tx, "{trigger}: option x {ox} right of trigger x {tx}");
+            // Centres: popup (210) right edge sits 1px
+            // right of the trigger (190) right edge.
+            assert!(
+                ((ox + 105.0) - (tx + 95.0) - 1.0).abs() < 2.0,
+                "{trigger}: option x {ox} vs trigger x {tx}"
+            );
         }
     }
 
