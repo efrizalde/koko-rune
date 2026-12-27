@@ -738,18 +738,20 @@ fn menu_row(
 }
 
 /// v1 `GroupDetailPane` reply label.
-fn reply_label(mode: PalGroupReplyMode) -> &'static str {
+fn reply_label(mode: &PalGroupReplyMode) -> &'static str {
+    // v1 ternary: anything not 'mentioned' (incl. an
+    // unknown newer-daemon mode) reads as all.
     match mode {
         PalGroupReplyMode::Mentioned => "Only @mentioned",
-        PalGroupReplyMode::All => "Every Pal answers",
+        _ => "Every Pal answers",
     }
 }
 
 /// v1 `GroupDetailPane` speaking label.
-fn speaking_label(mode: PalGroupSpeakingMode) -> &'static str {
+fn speaking_label(mode: &PalGroupSpeakingMode) -> &'static str {
     match mode {
         PalGroupSpeakingMode::Sequential => "One at a time",
-        PalGroupSpeakingMode::Auto => "All at once, then in turns",
+        _ => "All at once, then in turns",
     }
 }
 
@@ -911,10 +913,10 @@ pub fn detail_pane(s: &State, t: Tokens) -> Option<El> {
         .py(12.0)
         .gap(10.0)
         .child(label("Rules", 13.0, 600.0, t.text).font(font(13.0, 600.0).lh(18.0)))
-        .child(rule_row("Who answers", reply_label(group.reply_mode), t))
+        .child(rule_row("Who answers", reply_label(&group.reply_mode), t))
         .child(rule_row(
             "First answers",
-            speaking_label(group.speaking_mode),
+            speaking_label(&group.speaking_mode),
             t,
         ));
     let prompt = group.group_prompt.trim();
@@ -1886,15 +1888,27 @@ mod tests {
 
     #[test]
     fn detail_pane_labels_match_v1() {
-        assert_eq!(reply_label(PalGroupReplyMode::All), "Every Pal answers");
-        assert_eq!(reply_label(PalGroupReplyMode::Mentioned), "Only @mentioned");
+        assert_eq!(reply_label(&PalGroupReplyMode::All), "Every Pal answers");
         assert_eq!(
-            speaking_label(PalGroupSpeakingMode::Auto),
+            reply_label(&PalGroupReplyMode::Mentioned),
+            "Only @mentioned"
+        );
+        assert_eq!(
+            speaking_label(&PalGroupSpeakingMode::Auto),
             "All at once, then in turns"
         );
         assert_eq!(
-            speaking_label(PalGroupSpeakingMode::Sequential),
+            speaking_label(&PalGroupSpeakingMode::Sequential),
             "One at a time"
+        );
+        // Unknown newer-daemon modes take v1's default arm.
+        assert_eq!(
+            reply_label(&PalGroupReplyMode::Unknown("x".into())),
+            "Every Pal answers"
+        );
+        assert_eq!(
+            speaking_label(&PalGroupSpeakingMode::Unknown("x".into())),
+            "All at once, then in turns"
         );
     }
 
