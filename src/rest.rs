@@ -5622,6 +5622,36 @@ pub(crate) fn close_add_secret(s: &mut State) {
     s.rest.dialog_error = None;
 }
 
+/// Close the open dialog as its Cancel button does (v1
+/// kit AlertDialog/Sheet: Escape closes at once, a
+/// backdrop press does not close an alert dialog).
+/// Busy guards mirror each Cancel: a join/space/secret
+/// write in flight refuses close; other kinds close
+/// freely. Returns true when a dialog was open (the
+/// key is consumed even when the guard refuses).
+pub(crate) fn close_dialog(s: &mut State) -> bool {
+    let busy = match &s.rest.dialog {
+        None => return false,
+        Some(Dialog::AddMachine) => s.rest.join_busy,
+        Some(Dialog::NewSpace | Dialog::EditSpace { .. } | Dialog::DeleteSpace { .. }) => {
+            s.rest.space_busy
+        }
+        Some(Dialog::AddSecret { .. }) => {
+            close_add_secret(s);
+            return true;
+        }
+        Some(_) => false,
+    };
+    if !busy {
+        if matches!(s.rest.dialog, Some(Dialog::NewSpace)) {
+            s.rest.new_space_move = None;
+        }
+        s.rest.dialog = None;
+        s.rest.dialog_error = None;
+    }
+    true
+}
+
 /// Commit the sheet: v1 `save` gates (busy/valid/value/
 /// blocked), then `secrets.add` rides the palette outbox;
 /// the settle closes + notices, a refusal stays inline.
@@ -7298,11 +7328,11 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         reveal_find(s, tx);
         return true;
     }
-    // Add-secret sheet: Escape closes unless a save is in
-    // flight (v1 Dialog onClose busy guard), clearing the
-    // value with the form.
-    if ev.key == Key::Escape && matches!(s.rest.dialog, Some(Dialog::AddSecret { .. })) {
-        close_add_secret(s);
+    // Open dialog: Escape closes it as Cancel does (v1
+    // kit escape stack, innermost overlay first; busy
+    // writes refuse). Before palette/find/sessions so a
+    // dialog over them wins the key.
+    if ev.key == Key::Escape && close_dialog(s) {
         return true;
     }
     if s.sessions.open {
@@ -13450,7 +13480,9 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         "Cancel",
                         DialogButton::Secondary,
                         t,
-                        |s: &mut State| s.rest.dialog = None,
+                        |s: &mut State| {
+                            close_dialog(s);
+                        },
                     ))
                     .child(dialog_button(
                         "dialog-confirm",
@@ -13609,8 +13641,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         DialogButton::Secondary,
                         t,
                         |s: &mut State| {
-                            s.rest.dialog = None;
-                            s.rest.dialog_error = None;
+                            close_dialog(s);
                         },
                     ))
                     .child(dialog_button(
@@ -13699,10 +13730,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         DialogButton::Secondary,
                         t,
                         |s: &mut State| {
-                            if !s.rest.join_busy {
-                                s.rest.dialog = None;
-                                s.rest.dialog_error = None;
-                            }
+                            close_dialog(s);
                         },
                     ))
                     .child(dialog_button(
@@ -13756,7 +13784,9 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                     "Cancel",
                     DialogButton::Secondary,
                     t,
-                    |s: &mut State| s.rest.dialog = None,
+                    |s: &mut State| {
+                        close_dialog(s);
+                    },
                 ),
                 t,
             )
@@ -13810,10 +13840,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         DialogButton::Secondary,
                         t,
                         |s: &mut State| {
-                            if !s.rest.space_busy {
-                                s.rest.dialog = None;
-                                s.rest.dialog_error = None;
-                            }
+                            close_dialog(s);
                         },
                     ))
                     .child(dialog_button(
@@ -13922,10 +13949,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                     DialogButton::Secondary,
                     t,
                     |s: &mut State| {
-                        if !s.rest.space_busy {
-                            s.rest.dialog = None;
-                            s.rest.dialog_error = None;
-                        }
+                        close_dialog(s);
                     },
                 ))
                 .child(dialog_button(
@@ -13988,10 +14012,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                         DialogButton::Secondary,
                         t,
                         |s: &mut State| {
-                            if !s.rest.space_busy {
-                                s.rest.dialog = None;
-                                s.rest.dialog_error = None;
-                            }
+                            close_dialog(s);
                         },
                     ))
                     .child(dialog_button(
@@ -14086,7 +14107,9 @@ fn dialog_view(s: &State, t: Tokens) -> El {
                     "Cancel",
                     DialogButton::Secondary,
                     t,
-                    |s: &mut State| s.rest.dialog = None,
+                    |s: &mut State| {
+                        close_dialog(s);
+                    },
                 ),
                 t,
             )
@@ -17714,6 +17737,66 @@ mod tests {
         assert!(!secret_name_valid("1A"));
         assert!(!secret_name_valid("A-B"));
         assert!(!secret_name_valid(""));
+    }
+
+    #[test]
+    fn dialog_escape_close_mirrors_cancel_busy_guards() {
+        // v1 kit AlertDialog/Sheet: Escape closes at once;
+        // busy writes refuse (each Cancel's guard).
+        let mut s = State::default();
+        assert!(!close_dialog(&mut s), "no dialog, key not claimed");
+        for dialog in [
+            Dialog::Confirm {
+                title: "Delete?".into(),
+                desc: String::new(),
+                action: "Delete".into(),
+                intent: String::new(),
+                drop_task: None,
+                archive_thread: None,
+            },
+            Dialog::Snooze,
+            Dialog::MoveProject {
+                project_id: "p".into(),
+            },
+            Dialog::RemoveMachine {
+                machine_id: "m".into(),
+                name: "Mac".into(),
+                stolen: false,
+                also_remove: Vec::new(),
+            },
+        ] {
+            s.rest.dialog = Some(dialog);
+            s.rest.dialog_error = Some("stale".into());
+            assert!(close_dialog(&mut s));
+            assert!(s.rest.dialog.is_none() && s.rest.dialog_error.is_none());
+        }
+        // Busy join/space writes refuse, key still claimed;
+        // clearing busy lets the same close through.
+        s.rest.dialog = Some(Dialog::AddMachine);
+        s.rest.join_busy = true;
+        assert!(close_dialog(&mut s) && s.rest.dialog.is_some());
+        s.rest.join_busy = false;
+        assert!(close_dialog(&mut s) && s.rest.dialog.is_none());
+        s.rest.dialog = Some(Dialog::NewSpace);
+        s.rest.new_space_move = Some("p-alpha".into());
+        s.rest.space_busy = true;
+        assert!(close_dialog(&mut s) && s.rest.dialog.is_some());
+        s.rest.space_busy = false;
+        assert!(close_dialog(&mut s) && s.rest.dialog.is_none());
+        assert!(s.rest.new_space_move.is_none(), "move dropped on close");
+        // Add-secret routes through its own busy guard and
+        // clears the value with the form.
+        s.rest.dialog = Some(Dialog::AddSecret {
+            thread_id: None,
+            project_id: Some("p".into()),
+            project_name: String::new(),
+        });
+        s.rest.secret.value = TextEdit::new("sk-test");
+        s.rest.secret.busy = true;
+        assert!(close_dialog(&mut s) && s.rest.dialog.is_some());
+        s.rest.secret.busy = false;
+        assert!(close_dialog(&mut s) && s.rest.dialog.is_none());
+        assert!(s.rest.secret.value.text.is_empty());
     }
 
     #[test]
