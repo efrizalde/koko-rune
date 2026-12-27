@@ -16,12 +16,13 @@
 //! ordinary coding dock (Changes/Explorer/…) inside a
 //! Pal chat and none of the four tabs existed.
 
-use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row};
+use rune::{Color, El, Icon, LiveRegion, ScrollSpec, col, el, icon, row};
 use serde_json::Value;
 
 use crate::pals_rpc::{PalChannel, PalChannelStatus, PalLifecycleAction, PalStatus};
 use crate::pals_settings::Page;
 use crate::pals_ui::{Mark, Pal};
+use crate::pin_spoken::{PinIdentity, PinSpoken};
 use crate::settings::On;
 use crate::{State, Tokens, font, glyph, label};
 
@@ -796,6 +797,19 @@ pub struct Detail {
     /// clears only when the call fails; the daemon
     /// event removes the row on success).
     pub unpin_busy: Vec<String>,
+    /// Message pin spoken store (v1
+    /// `messagePinSpoken.ts`): busy/result lines for
+    /// the unpin press, claimed by this list's
+    /// announcer (`pin_spoken` module).
+    pub pin_spoken: PinSpoken,
+    /// Unpin presses in flight: message, thread, and
+    /// the spoken attempt settling them.
+    unpin_attempts: Vec<(String, String, u64)>,
+    /// Announcers retained past their row (v1
+    /// `PinnedMessages` retained, last 8): unpinning
+    /// the last message replaces the list with the
+    /// empty line, and the result still has to speak.
+    pin_retained: Vec<String>,
     /// A pin jump waiting for its transcript (v1
     /// `requestPinJump`): `(thread_id, seq)`.
     pub pin_jump: Option<(String, i64)>,
@@ -827,6 +841,9 @@ impl Detail {
                 pins: std::mem::take(&mut self.pins),
                 pins_thread: std::mem::take(&mut self.pins_thread),
                 unpin_busy: std::mem::take(&mut self.unpin_busy),
+                pin_spoken: std::mem::take(&mut self.pin_spoken),
+                unpin_attempts: std::mem::take(&mut self.unpin_attempts),
+                pin_retained: std::mem::take(&mut self.pin_retained),
                 ..Self::default()
             };
         }
@@ -933,11 +950,57 @@ impl Detail {
         }
     }
 
+    /// An unpin press (v1 `useUnpin` + the spoken
+    /// busy claim): `false` when the same change is
+    /// already in flight, so a second press sends
+    /// nothing again. The busy line is claimed and
+    /// delivered by this list's announcer; the row is
+    /// retained so the result speaks even when it
+    /// leaves the list.
+    pub fn begin_unpin(&mut self, thread_id: &str, message_id: &str) -> bool {
+        if self.unpin_busy.iter().any(|id| id == message_id) {
+            return false;
+        }
+        let identity = PinIdentity::new("local", thread_id, message_id);
+        let Some(attempt) = self.pin_spoken.offer_busy(&identity, On::No) else {
+            return false;
+        };
+        self.pin_spoken.claim(&identity, PIN_ANNOUNCER);
+        self.pin_spoken.deliver(&identity, attempt, PIN_ANNOUNCER);
+        self.unpin_busy.push(message_id.to_owned());
+        self.unpin_attempts
+            .push((message_id.to_owned(), thread_id.to_owned(), attempt));
+        self.pin_retained.retain(|id| id != message_id);
+        self.pin_retained.push(message_id.to_owned());
+        if self.pin_retained.len() > 8 {
+            self.pin_retained.remove(0);
+        }
+        true
+    }
+
     /// An unpin settled: success removes the row (the
-    /// daemon event would too); failure clears busy so
-    /// the press can retry (v1 `useUnpin`).
+    /// daemon event would too) and offers the spoken
+    /// result; failure clears busy so the press can
+    /// retry and forgets the busy line — its toast
+    /// speaks instead (v1 `useUnpin`).
     pub fn unpin_settled(&mut self, message_id: &str, ok: On) {
         self.unpin_busy.retain(|id| id != message_id);
+        if let Some(at) = self
+            .unpin_attempts
+            .iter()
+            .position(|(id, _, _)| id == message_id)
+        {
+            let (_, thread_id, attempt) = self.unpin_attempts.remove(at);
+            let identity = PinIdentity::new("local", &thread_id, message_id);
+            if ok == On::Yes {
+                if self.pin_spoken.offer_result(&identity, attempt) {
+                    self.pin_spoken.claim(&identity, PIN_ANNOUNCER);
+                    self.pin_spoken.deliver(&identity, attempt, PIN_ANNOUNCER);
+                }
+            } else {
+                self.pin_spoken.forget_busy(&identity, attempt);
+            }
+        }
         if ok == On::Yes {
             self.pins.retain(|pin| pin.message_id != message_id);
         }
@@ -1477,6 +1540,11 @@ fn tabs(active: Tab, running: usize, pending: usize, computer_ready: On, t: Toke
 /// v1 `PINS_SHOWN`.
 const PINS_SHOWN: usize = 4;
 
+/// This list's announcer instance in the pin spoken
+/// store (v1 `MessagePinAnnouncer` in the pinned
+/// list; one mounted list in Rune today).
+const PIN_ANNOUNCER: &str = "pal-detail-pins";
+
 /// Pinned messages in the Work tab (v1 `PinnedSection`,
 /// #1911 — replaces the old message rail): newest
 /// first, four shown, the rest on demand; a row jumps
@@ -1513,6 +1581,26 @@ fn pinned_section(s: &State, pal: &Pal, thread_id: &str, t: Tokens) -> El {
             action,
             t,
         ));
+    // Announcers outlive their row (v1
+    // `MessagePinAnnouncer` + retained): one polite
+    // live region per pinned or just-unpinned
+    // message, zero-size so geometry is unchanged.
+    let mut announcing: Vec<&str> = pins.iter().map(|pin| pin.message_id.as_str()).collect();
+    for id in &detail.pin_retained {
+        if !announcing.contains(&id.as_str()) {
+            announcing.push(id.as_str());
+        }
+    }
+    for message_id in announcing {
+        let identity = PinIdentity::new("local", thread_id, message_id);
+        section = section.child(
+            el().key(format!("message-pin-announcer-{message_id}"))
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .label(detail.pin_spoken.spoken_for(&identity, PIN_ANNOUNCER))
+                .size(0.0, 0.0),
+        );
+    }
     if pins.is_empty() {
         section = section.child(
             label(
@@ -1601,10 +1689,9 @@ fn pinned_section(s: &State, pal: &Pal, thread_id: &str, t: Tokens) -> El {
                             "Unpin message",
                             t,
                             move |s: &mut State| {
-                                if s.pals_detail.unpin_busy.contains(&unpin_id) {
+                                if !s.pals_detail.begin_unpin(&unpin_thread, &unpin_id) {
                                     return;
                                 }
-                                s.pals_detail.unpin_busy.push(unpin_id.clone());
                                 s.pals_detail.action = Some(Action::UnpinPin {
                                     thread_id: unpin_thread.clone(),
                                     message_id: unpin_id.clone(),
@@ -2990,5 +3077,27 @@ mod tests {
         assert!(detail.unpin_busy.is_empty());
         detail.unpin_settled("m1", On::Yes);
         assert_eq!(detail.pins.len(), 5);
+
+        // Spoken unpin (v1 messagePinSpoken): the
+        // press claims busy, a second press sends
+        // nothing, failure forgets the line for its
+        // toast, success speaks the result past the
+        // row leaving.
+        let identity = PinIdentity::new("local", "thread", "m2");
+        assert!(detail.begin_unpin("thread", "m2"));
+        assert!(!detail.begin_unpin("thread", "m2"), "press claimed");
+        assert_eq!(
+            detail.pin_spoken.spoken_for(&identity, PIN_ANNOUNCER),
+            "Unpinning message."
+        );
+        detail.unpin_settled("m2", On::No);
+        assert_eq!(detail.pin_spoken.spoken_for(&identity, PIN_ANNOUNCER), "");
+        assert!(detail.begin_unpin("thread", "m2"), "retry after failure");
+        detail.unpin_settled("m2", On::Yes);
+        assert_eq!(
+            detail.pin_spoken.spoken_for(&identity, PIN_ANNOUNCER),
+            "Message unpinned."
+        );
+        assert!(detail.pin_retained.iter().any(|id| id == "m2"));
     }
 }
