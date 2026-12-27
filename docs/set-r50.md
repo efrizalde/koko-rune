@@ -68,3 +68,16 @@ storage live leg was the biggest owed basic.
   search, hardcoded reads, theme cross-fade/macOS
   appearance poll.
 - Not release-ready: unsigned, no device test.
+
+## Gate
+
+- `cargo fmt` clean; `ohmyrust audit --changed`:
+  0 errors (8 pre-existing warnings in touched files).
+- Local clippy/test starved under 12-lane contention
+  (shared-target lock); CI run 52082098716 linux job
+  green: fmt check, clippy `-D warnings`,
+  `cargo test --workspace`, no-JS/Python, snap capture.
+  First CI run caught one clippy
+  `field_reassign_with_default` in the new poll test;
+  fixed in the follow-up commit. Windows job still in
+  progress at lane end.
