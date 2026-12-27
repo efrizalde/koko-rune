@@ -41,9 +41,24 @@
 //! (`pals.learning.run`); a method-not-found daemon
 //! hides the rows, heading stays (v1). Profile also
 //! uploads a picture (`pals.avatar.set` with the
-//! drawer's version, the create flow's file rules);
-//! Chat apps is its own lane and says so named
-//! instead of faking a surface.
+//! drawer's version, the create flow's file rules).
+//! The Chat apps page (v1 7d6028d
+//! `pals/channels/{ChatApps,model,store}`) lists this
+//! Pal's Telegram/Discord/Slack connections from
+//! `pals.channels.list` (re-read on entry, reconnect
+//! and `pals.channels.changed`; method-not-found
+//! paints v1's newer-Koko line), adds one per press
+//! (`pals.channels.create`), and every control saves
+//! on its own: enable switch, setup steps, write-only
+//! secure token boxes (`pals.channels.set_secrets`,
+//! only non-empty trimmed boxes travel, cleared on
+//! success), Check tokens (`pals.channels.test`),
+//! owner/people/allowed-chat id boxes (v1 `parseIds`,
+//! commit on Enter), audience/group-reply/guest
+//! radios, guest memory + reply limit (1..=50), and
+//! two-press Remove (`pals.channels.delete`).
+//! Refusals paint where they happened (v1
+//! ProblemLine shape, daemon words kept).
 //! Opened by secondary-pressing a
 //! Pal card (v1 card menu's Settings item; the menu
 //! itself is owed).
@@ -52,12 +67,14 @@ use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, el, icon, row, text_input
 use serde_json::Value;
 
 use crate::pals_rpc::{
-    HEARTBEAT_BUDGET, HEARTBEAT_CONSENT, HEARTBEAT_IDEA_MAX_CHARS, HEARTBEAT_INTERVAL_MAX,
-    HEARTBEAT_INTERVAL_MIN, HEARTBEAT_PRESETS, HeartbeatAction, HeartbeatRun,
-    PAL_DESCRIPTION_MAX_CHARS, PAL_NAME_MAX_CHARS, PAL_SOUL_MAX_CHARS, PAL_SYSTEM_PROMPT_MAX_CHARS,
-    PAL_USER_CONTEXT_MAX_CHARS, Pal, PalAction, PalAvatar, PalCapabilities, PalHeartbeat,
-    PalIntention, PalLearningOutcome, PalLearningRun, PalLearningState, PalLifecycleAction,
-    PalModel, PalOutcome, PalStatus, ProviderInstance, UpdatePal, heartbeat_hour,
+    CreateChannel, HEARTBEAT_BUDGET, HEARTBEAT_CONSENT, HEARTBEAT_IDEA_MAX_CHARS,
+    HEARTBEAT_INTERVAL_MAX, HEARTBEAT_INTERVAL_MIN, HEARTBEAT_PRESETS, HeartbeatAction,
+    HeartbeatRun, PAL_DESCRIPTION_MAX_CHARS, PAL_NAME_MAX_CHARS, PAL_SOUL_MAX_CHARS,
+    PAL_SYSTEM_PROMPT_MAX_CHARS, PAL_USER_CONTEXT_MAX_CHARS, Pal, PalAction, PalAvatar,
+    PalCapabilities, PalChannel, PalChannelAudience, PalChannelGroupReplies, PalChannelGuestAccess,
+    PalChannelProvider, PalChannelSecretState, PalChannelStatus, PalHeartbeat, PalIntention,
+    PalLearningOutcome, PalLearningRun, PalLearningState, PalLifecycleAction, PalModel, PalOutcome,
+    PalStatus, ProviderInstance, SetChannelSecrets, UpdateChannel, UpdatePal, heartbeat_hour,
 };
 use crate::settings::{On, button, select, switch};
 use crate::{State, Tokens, font, glyph, label};
@@ -379,6 +396,98 @@ pub struct Drawer {
     /// `customOpen`); a non-preset interval opens it
     /// on its own.
     hb_custom_open: bool,
+    /// Chat-app connections for every Pal (v1 store
+    /// keeps all, the page filters to this Pal).
+    channels: Vec<PalChannel>,
+    /// `None` until the first list answers; `false`
+    /// on a daemon without chat apps (v1).
+    channels_supported: Option<bool>,
+    channels_loading: bool,
+    channel_drafts: Vec<ChannelDraft>,
+    /// Channel id (or `add:<provider>`) with a write
+    /// in flight; its controls wait (v1 `busy`).
+    channel_busy: Option<String>,
+    /// Add-connection refusal (v1 page ProblemLine).
+    channels_error: String,
+}
+
+/// One connection card's local state (v1
+/// `ChannelCard`/`TokenFields`/`IdField` state).
+struct ChannelDraft {
+    id: String,
+    bot: TextEdit,
+    app: TextEdit,
+    owner: TextEdit,
+    people: TextEdit,
+    chats: TextEdit,
+    limit: TextEdit,
+    /// Saved words the id/limit boxes last synced
+    /// from; a moved saved value re-seeds the box
+    /// (v1 `useEffect` on the saved string), an
+    /// unchanged re-read never clobbers typing.
+    saved_owner: String,
+    saved_people: String,
+    saved_chats: String,
+    saved_limit: String,
+    steps: bool,
+    confirm_delete: bool,
+    error: String,
+    test_problem: String,
+}
+
+impl ChannelDraft {
+    fn of(channel: &PalChannel) -> Self {
+        Self {
+            id: channel.id.clone(),
+            bot: TextEdit::default(),
+            app: TextEdit::default(),
+            owner: TextEdit::new(format_ids(&channel.owner_user_ids)),
+            people: TextEdit::new(format_ids(&channel.allowed_user_ids)),
+            chats: TextEdit::new(format_ids(&channel.allowed_chat_ids)),
+            limit: TextEdit::new(channel.guest_reply_limit.to_string()),
+            saved_owner: format_ids(&channel.owner_user_ids),
+            saved_people: format_ids(&channel.allowed_user_ids),
+            saved_chats: format_ids(&channel.allowed_chat_ids),
+            saved_limit: channel.guest_reply_limit.to_string(),
+            // v1: steps start open for a fresh,
+            // tokenless, turned-off connection.
+            steps: !channel.enabled && channel.secrets.bot_token != PalChannelSecretState::Set,
+            confirm_delete: false,
+            error: String::new(),
+            test_problem: String::new(),
+        }
+    }
+
+    fn sync(&mut self, channel: &PalChannel) {
+        for (edit, saved, ids) in [
+            (
+                &mut self.owner,
+                &mut self.saved_owner,
+                &channel.owner_user_ids,
+            ),
+            (
+                &mut self.people,
+                &mut self.saved_people,
+                &channel.allowed_user_ids,
+            ),
+            (
+                &mut self.chats,
+                &mut self.saved_chats,
+                &channel.allowed_chat_ids,
+            ),
+        ] {
+            let words = format_ids(ids);
+            if *saved != words {
+                *saved = words.clone();
+                *edit = TextEdit::new(&words);
+            }
+        }
+        let limit = channel.guest_reply_limit.to_string();
+        if self.saved_limit != limit {
+            self.saved_limit.clone_from(&limit);
+            self.limit = TextEdit::new(&limit);
+        }
+    }
 }
 
 impl Drawer {
@@ -425,6 +534,12 @@ impl Drawer {
             hb_idea: TextEdit::default(),
             hb_custom: TextEdit::default(),
             hb_custom_open: false,
+            channels: Vec::new(),
+            channels_supported: None,
+            channels_loading: false,
+            channel_drafts: Vec::new(),
+            channel_busy: None,
+            channels_error: String::new(),
         }
     }
 
@@ -580,7 +695,58 @@ impl Drawer {
             | PalAction::LearningRun { pal_id }
             | PalAction::Heartbeat { pal_id, .. }
             | PalAction::AvatarSet { pal_id, .. } => pal_id == &self.pal_id,
+            // Chat apps: the list is every Pal's (v1
+            // store), writes name a held connection.
+            PalAction::ChannelsList { .. } => true,
+            PalAction::ChannelsCreate(params) => params.pal_id == self.pal_id,
+            PalAction::ChannelsUpdate(params) => self.holds_channel(&params.channel_id),
+            PalAction::ChannelsDelete { channel_id } | PalAction::ChannelsTest { channel_id } => {
+                self.holds_channel(channel_id)
+            }
+            PalAction::ChannelsSetSecrets(params) => self.holds_channel(&params.channel_id),
             _ => false,
+        }
+    }
+
+    fn holds_channel(&self, channel_id: &str) -> bool {
+        self.channels.iter().any(|channel| channel.id == channel_id)
+    }
+
+    /// `pals.channels.list` on page entry / reconnect
+    /// / `pals.channels.changed` (v1 feed); one read
+    /// in flight at a time.
+    pub fn channels_read(&mut self) -> Option<PalAction> {
+        if self.channels_loading {
+            return None;
+        }
+        self.channels_loading = true;
+        Some(PalAction::ChannelsList { pal_id: None })
+    }
+
+    /// v1 store `put`: replace by id or append, and
+    /// keep the card draft in step.
+    fn put_channel(&mut self, channel: PalChannel) {
+        match self
+            .channel_drafts
+            .iter_mut()
+            .find(|draft| draft.id == channel.id)
+        {
+            Some(draft) => draft.sync(&channel),
+            None => self.channel_drafts.push(ChannelDraft::of(&channel)),
+        }
+        match self.channels.iter_mut().find(|held| held.id == channel.id) {
+            Some(held) => *held = channel,
+            None => self.channels.push(channel),
+        }
+    }
+
+    fn channel_error(&mut self, channel_id: &str, words: String) {
+        if let Some(draft) = self
+            .channel_drafts
+            .iter_mut()
+            .find(|draft| draft.id == channel_id)
+        {
+            draft.error = words;
         }
     }
 
@@ -772,6 +938,148 @@ impl Drawer {
                 self.avatar_error = format!("Couldn't set the Pal's picture: {reason}");
                 (Vec::new(), Settled::None)
             }
+            (PalAction::ChannelsList { .. }, Ok(value)) => {
+                self.channels_loading = false;
+                if let Ok(PalOutcome::Channels(channels)) = action.parse_outcome(&value) {
+                    self.channels_supported = Some(true);
+                    // Wholesale replace (v1 loadChannels);
+                    // drafts for gone connections drop.
+                    let ids: Vec<String> =
+                        channels.iter().map(|channel| channel.id.clone()).collect();
+                    self.channel_drafts.retain(|draft| ids.contains(&draft.id));
+                    self.channels.clear();
+                    for channel in channels {
+                        self.put_channel(channel);
+                    }
+                }
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::ChannelsList { .. }, Err(reason)) => {
+                self.channels_loading = false;
+                if is_unsupported(&reason) {
+                    self.channels_supported = Some(false);
+                    self.channels.clear();
+                    self.channel_drafts.clear();
+                }
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::ChannelsCreate(params), Ok(value)) => {
+                self.channel_busy = None;
+                self.channels_error.clear();
+                if let Ok(PalOutcome::Channel(channel)) = action.parse_outcome(&value) {
+                    let _ = params;
+                    self.put_channel(*channel);
+                }
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::ChannelsCreate(params), Err(reason)) => {
+                self.channel_busy = None;
+                self.channels_error = format!("Couldn't add {}. {reason}", params.provider.label());
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::ChannelsUpdate(params), Ok(value)) => {
+                self.channel_busy = None;
+                if let Ok(PalOutcome::Channel(channel)) = action.parse_outcome(&value) {
+                    self.put_channel(*channel);
+                }
+                let _ = params;
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::ChannelsUpdate(params), Err(reason)) => {
+                self.channel_busy = None;
+                let id = params.channel_id.clone();
+                self.channel_error(&id, format!("Couldn't save the connection. {reason}"));
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::ChannelsSetSecrets(params), Ok(value)) => {
+                self.channel_busy = None;
+                let id = params.channel_id.clone();
+                if let Ok(PalOutcome::Channel(channel)) = action.parse_outcome(&value) {
+                    self.put_channel(*channel);
+                }
+                // v1 clears the boxes only on success;
+                // the tokens never come back.
+                if let Some(draft) = self.channel_drafts.iter_mut().find(|draft| draft.id == id) {
+                    draft.bot = TextEdit::default();
+                    draft.app = TextEdit::default();
+                    draft.test_problem.clear();
+                    draft.error.clear();
+                }
+                (Vec::new(), Settled::Notice("Saved the token".to_owned()))
+            }
+            (PalAction::ChannelsSetSecrets(params), Err(reason)) => {
+                self.channel_busy = None;
+                let id = params.channel_id.clone();
+                self.channel_error(&id, format!("Couldn't save the token. {reason}"));
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::ChannelsTest { channel_id }, Ok(value)) => {
+                self.channel_busy = None;
+                let name = self
+                    .channels
+                    .iter()
+                    .find(|channel| &channel.id == channel_id)
+                    .map_or("The chat app", |channel| channel.provider.label())
+                    .to_owned();
+                if let Ok(PalOutcome::ChannelTest(result)) = action.parse_outcome(&value) {
+                    if result.ok {
+                        if let Some(draft) = self
+                            .channel_drafts
+                            .iter_mut()
+                            .find(|draft| &draft.id == channel_id)
+                        {
+                            draft.test_problem.clear();
+                        }
+                        let words = match &result.bot_name {
+                            Some(bot) => {
+                                format!("{name} accepted the tokens for {bot}")
+                            }
+                            None => format!("{name} accepted the tokens"),
+                        };
+                        return (Vec::new(), Settled::Notice(words));
+                    }
+                    let problem = result
+                        .problem
+                        .unwrap_or_else(|| format!("{name} did not accept the tokens."));
+                    if let Some(draft) = self
+                        .channel_drafts
+                        .iter_mut()
+                        .find(|draft| &draft.id == channel_id)
+                    {
+                        draft.test_problem = problem;
+                    }
+                }
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::ChannelsTest { channel_id }, Err(reason)) => {
+                self.channel_busy = None;
+                let id = channel_id.clone();
+                self.channel_error(&id, format!("Couldn't check the tokens. {reason}"));
+                (Vec::new(), Settled::None)
+            }
+            (PalAction::ChannelsDelete { channel_id }, Ok(_)) => {
+                self.channel_busy = None;
+                let label = self
+                    .channels
+                    .iter()
+                    .find(|channel| &channel.id == channel_id)
+                    .map(|channel| channel.label.clone());
+                self.channels.retain(|channel| &channel.id != channel_id);
+                self.channel_drafts.retain(|draft| &draft.id != channel_id);
+                match label {
+                    Some(label) => (Vec::new(), Settled::Notice(format!("Removed {label}"))),
+                    None => (Vec::new(), Settled::None),
+                }
+            }
+            (PalAction::ChannelsDelete { channel_id }, Err(reason)) => {
+                self.channel_busy = None;
+                let id = channel_id.clone();
+                if let Some(draft) = self.channel_drafts.iter_mut().find(|draft| draft.id == id) {
+                    draft.confirm_delete = false;
+                }
+                self.channel_error(&id, format!("Couldn't remove the connection. {reason}"));
+                (Vec::new(), Settled::None)
+            }
             _ => (Vec::new(), Settled::None),
         }
     }
@@ -828,6 +1136,8 @@ impl Drawer {
     pub fn disconnected(&mut self) {
         self.learning_starting = false;
         self.avatar_busy = false;
+        self.channels_loading = false;
+        self.channel_busy = None;
     }
 
     /// Whether a `pals.changed` re-reads learning: the
@@ -883,6 +1193,59 @@ impl Drawer {
             month_tokens: 12_345,
             preview: "Next check in about an hour".to_owned(),
         });
+        drawer.channels_supported = Some(true);
+        for channel in [
+            PalChannel {
+                id: "seed-telegram".to_owned(),
+                pal_id: drawer.pal_id.clone(),
+                provider: PalChannelProvider::Telegram,
+                label: "Riri on Telegram".to_owned(),
+                enabled: true,
+                status: PalChannelStatus::Connected,
+                status_reason: None,
+                bot_name: Some("@riri_bot".to_owned()),
+                owner_user_ids: vec!["111".to_owned()],
+                audience: PalChannelAudience::Owner,
+                allowed_user_ids: Vec::new(),
+                allowed_chat_ids: Vec::new(),
+                group_replies: PalChannelGroupReplies::Mentioned,
+                guest_access: PalChannelGuestAccess::AskOwner,
+                guest_memory: false,
+                guest_reply_limit: 5,
+                secrets: crate::pals_rpc::PalChannelSecrets {
+                    bot_token: PalChannelSecretState::Set,
+                    app_token: None,
+                },
+                created_at: "2026-12-20T09:00:00Z".to_owned(),
+                updated_at: "2026-12-20T09:00:00Z".to_owned(),
+            },
+            PalChannel {
+                id: "seed-slack".to_owned(),
+                pal_id: drawer.pal_id.clone(),
+                provider: PalChannelProvider::Slack,
+                label: "Riri on Slack".to_owned(),
+                enabled: false,
+                status: PalChannelStatus::Stopped,
+                status_reason: None,
+                bot_name: None,
+                owner_user_ids: Vec::new(),
+                audience: PalChannelAudience::Listed,
+                allowed_user_ids: vec!["U222".to_owned()],
+                allowed_chat_ids: vec!["C333".to_owned()],
+                group_replies: PalChannelGroupReplies::Ambient,
+                guest_access: PalChannelGuestAccess::AskOwner,
+                guest_memory: false,
+                guest_reply_limit: 5,
+                secrets: crate::pals_rpc::PalChannelSecrets {
+                    bot_token: PalChannelSecretState::Missing,
+                    app_token: Some(PalChannelSecretState::Missing),
+                },
+                created_at: "2026-12-20T09:00:00Z".to_owned(),
+                updated_at: "2026-12-20T09:00:00Z".to_owned(),
+            },
+        ] {
+            drawer.put_channel(channel);
+        }
         drawer
     }
 }
@@ -1074,6 +1437,11 @@ fn set_page(s: &mut State, page: Page) {
         return;
     };
     drawer.page = page;
+    if page == Page::ChatApps
+        && let Some(read) = drawer.channels_read()
+    {
+        s.pals_ui.queue(read);
+    }
     if page == Page::Memory {
         let pal_id = drawer.pal_id.clone();
         // v1 mounts `PalLearningRows` here: read the
@@ -2483,6 +2851,1044 @@ fn heartbeat_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
     out
 }
 
+// ---- Chat apps (v1 pals/channels/model.ts) ----
+
+/// v1 `PROVIDERS` order.
+const CHANNEL_PROVIDERS: [PalChannelProvider; 3] = [
+    PalChannelProvider::Telegram,
+    PalChannelProvider::Discord,
+    PalChannelProvider::Slack,
+];
+
+fn provider_slug(provider: &PalChannelProvider) -> &'static str {
+    match provider {
+        PalChannelProvider::Telegram => "telegram",
+        PalChannelProvider::Discord => "discord",
+        PalChannelProvider::Slack => "slack",
+        PalChannelProvider::Unknown(_) => "unknown",
+    }
+}
+
+/// v1 `missingTokens`.
+fn missing_tokens(channel: &PalChannel) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if channel.secrets.bot_token != PalChannelSecretState::Set {
+        missing.push("bot token");
+    }
+    if channel.provider == PalChannelProvider::Slack
+        && channel.secrets.app_token != Some(PalChannelSecretState::Set)
+    {
+        missing.push("app-level token");
+    }
+    missing
+}
+
+/// v1 `statusChip` words; tone paints the chip ink.
+fn channel_chip(channel: &PalChannel, t: Tokens) -> (&'static str, Color) {
+    let ok = Color::srgb(if t.dark { 0x0040_C977 } else { 0x0016_A34A });
+    let warn = Color::srgb(if t.dark { 0x00E6_B86A } else { 0x00C9_7B00 });
+    if !channel.enabled {
+        return ("Off", t.dim(0.55));
+    }
+    match channel.status {
+        PalChannelStatus::Connected => ("Connected", ok),
+        PalChannelStatus::Connecting => ("Connecting", t.accent_fg()),
+        PalChannelStatus::Error => ("Problem", t.red),
+        _ => ("Stopped", warn),
+    }
+}
+
+/// v1 `statusLine`, verbatim.
+fn channel_status_line(channel: &PalChannel) -> String {
+    let name = channel.provider.label();
+    let missing = missing_tokens(channel);
+    if !channel.enabled {
+        if !missing.is_empty() {
+            return format!("Paste the {} to connect.", missing.join(" and "));
+        }
+        if channel.owner_user_ids.is_empty() {
+            return "Add your own user id, then turn it on.".to_owned();
+        }
+        return "Turned off.".to_owned();
+    }
+    if let Some(reason) = &channel.status_reason {
+        return reason.clone();
+    }
+    match channel.status {
+        PalChannelStatus::Connected => match &channel.bot_name {
+            Some(bot) => format!("Connected to {name} as {bot}."),
+            None => format!("Connected to {name}."),
+        },
+        PalChannelStatus::Connecting => format!("Connecting to {name}\u{2026}"),
+        PalChannelStatus::Error => format!("The connection to {name} has a problem."),
+        _ => "Not connected.".to_owned(),
+    }
+}
+
+/// v1 `parseIds`: split at commas/spaces/lines,
+/// once each, order kept.
+fn parse_ids(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for piece in text.split(|c: char| c.is_whitespace() || c == ',') {
+        let id = piece.trim();
+        if !id.is_empty() && !out.iter().any(|held| held == id) {
+            out.push(id.to_owned());
+        }
+    }
+    out
+}
+
+/// v1 `formatIds`.
+fn format_ids(ids: &[String]) -> String {
+    ids.join(", ")
+}
+
+/// v1 `ID_HINTS` (user, chat).
+fn id_hints(provider: &PalChannelProvider) -> (&'static str, &'static str) {
+    match provider {
+        PalChannelProvider::Discord => (
+            "With Developer Mode on, right-click your name and pick Copy User ID.",
+            "Right-click a channel and pick Copy Channel ID.",
+        ),
+        PalChannelProvider::Slack => (
+            "Your member id: open your profile, pick More, then Copy member ID.",
+            "The channel id is at the bottom of the channel details.",
+        ),
+        _ => (
+            "Your numeric Telegram user id. @userinfobot tells you yours.",
+            "Group chat ids start with a minus sign.",
+        ),
+    }
+}
+
+/// v1 `SETUP_STEPS`, verbatim.
+fn setup_steps(provider: &PalChannelProvider) -> &'static [&'static str] {
+    match provider {
+        PalChannelProvider::Discord => &[
+            "In the Discord Developer Portal, create an application and open its Bot page.",
+            "Under Privileged Gateway Intents, turn on Message Content Intent.",
+            "Pick Reset Token, copy the token and paste it below as the bot token.",
+            "Under OAuth2, URL Generator, pick the bot scope with View Channels, Send Messages and Read Message History, then open the link to add the bot to your server.",
+            "Turn on Developer Mode in Discord (Settings, Advanced) to copy user and channel ids.",
+        ],
+        PalChannelProvider::Slack => &[
+            "At api.slack.com/apps, create an app from scratch in your workspace.",
+            "Turn on Socket Mode. Make an app-level token with the connections:write scope and paste it below (it starts with xapp-).",
+            "Under OAuth and Permissions, add the bot scopes chat:write, im:history, channels:history, groups:history, mpim:history, users:read, channels:read, groups:read and files:read. Install the app and paste the Bot User OAuth Token (xoxb-).",
+            "Under Event Subscriptions, turn events on and add the bot events message.im, message.channels, message.groups and message.mpim. Socket Mode needs no Request URL.",
+            "Under App Home, allow people to send messages from the Messages tab. Invite the bot to a channel with /invite.",
+        ],
+        _ => &[
+            "In Telegram, message @BotFather, send /newbot and follow the steps.",
+            "Copy the token BotFather sends and paste it below as the bot token.",
+            "Add your own user id below, then turn the connection on and message your bot.",
+            "For group chats, add the bot to the group. To let it hear messages that do not mention it, send /setprivacy to BotFather and turn privacy off.",
+            "Koko reads messages with long polling. Do not set a webhook for this bot.",
+        ],
+    }
+}
+
+const NO_SERVER_NOTE: &str = "Koko connects out to the chat app from the computer this Pal lives on. You do not need a server, a public address or a webhook.";
+const GUEST_NOTE: &str = "Guests never see what the Pal knows about you, and cannot read or change its memory unless you allow it below.";
+
+/// Queue one `pals.channels.update` patch (v1
+/// `save`); one channel write in flight at a time.
+fn channel_update(s: &mut State, channel_id: &str, patch: impl Fn(&mut UpdateChannel)) {
+    let Some(drawer) = &mut s.pals_settings else {
+        return;
+    };
+    if drawer.channel_busy.is_some() {
+        return;
+    }
+    let mut params = UpdateChannel {
+        channel_id: channel_id.to_owned(),
+        ..UpdateChannel::default()
+    };
+    patch(&mut params);
+    drawer.channel_busy = Some(channel_id.to_owned());
+    drawer.channel_error(channel_id, String::new());
+    s.pals_ui.queue(PalAction::ChannelsUpdate(Box::new(params)));
+}
+
+#[derive(Clone, Copy)]
+enum IdKind {
+    Owner,
+    People,
+    Chats,
+}
+
+/// Commit an id box (v1 `IdField` commit): queue
+/// only when the parsed list actually moves.
+fn commit_ids(s: &mut State, channel_id: &str, kind: IdKind) {
+    let Some(drawer) = &s.pals_settings else {
+        return;
+    };
+    let Some(channel) = drawer
+        .channels
+        .iter()
+        .find(|channel| channel.id == channel_id)
+    else {
+        return;
+    };
+    let Some(draft) = drawer
+        .channel_drafts
+        .iter()
+        .find(|draft| draft.id == channel_id)
+    else {
+        return;
+    };
+    let (text, saved) = match kind {
+        IdKind::Owner => (&draft.owner.text, &channel.owner_user_ids),
+        IdKind::People => (&draft.people.text, &channel.allowed_user_ids),
+        IdKind::Chats => (&draft.chats.text, &channel.allowed_chat_ids),
+    };
+    let ids = parse_ids(text);
+    if &ids == saved {
+        return;
+    }
+    channel_update(s, channel_id, move |params| match kind {
+        IdKind::Owner => params.owner_user_ids = Some(ids.clone()),
+        IdKind::People => params.allowed_user_ids = Some(ids.clone()),
+        IdKind::Chats => params.allowed_chat_ids = Some(ids.clone()),
+    });
+}
+
+/// Commit the guest limit (v1 `NumberField`
+/// 1..=50): clamp, queue only on a move, an
+/// unparsable box re-seeds from the saved value.
+fn commit_limit(s: &mut State, channel_id: &str) {
+    let Some(drawer) = &mut s.pals_settings else {
+        return;
+    };
+    let Some(channel) = drawer
+        .channels
+        .iter()
+        .find(|channel| channel.id == channel_id)
+    else {
+        return;
+    };
+    let current = channel.guest_reply_limit;
+    let Some(draft) = drawer
+        .channel_drafts
+        .iter_mut()
+        .find(|draft| draft.id == channel_id)
+    else {
+        return;
+    };
+    let Ok(parsed) = draft.limit.text.trim().parse::<u32>() else {
+        draft.limit = TextEdit::new(current.to_string());
+        return;
+    };
+    let limit = parsed.clamp(1, 50);
+    if limit != current {
+        channel_update(s, channel_id, move |params| {
+            params.guest_reply_limit = Some(limit);
+        });
+    }
+}
+
+/// Save the token boxes (v1 `saveChannelTokens`):
+/// only non-empty trimmed boxes travel, so an
+/// empty box never removes a saved token.
+fn save_tokens(s: &mut State, channel_id: &str) {
+    let Some(drawer) = &mut s.pals_settings else {
+        return;
+    };
+    if drawer.channel_busy.is_some() {
+        return;
+    }
+    let Some(draft) = drawer
+        .channel_drafts
+        .iter()
+        .find(|draft| draft.id == channel_id)
+    else {
+        return;
+    };
+    let bot = draft.bot.text.trim().to_owned();
+    let app = draft.app.text.trim().to_owned();
+    if bot.is_empty() && app.is_empty() {
+        return;
+    }
+    drawer.channel_busy = Some(channel_id.to_owned());
+    drawer.channel_error(channel_id, String::new());
+    s.pals_ui
+        .queue(PalAction::ChannelsSetSecrets(Box::new(SetChannelSecrets {
+            channel_id: channel_id.to_owned(),
+            bot_token: (!bot.is_empty()).then_some(bot),
+            app_token: (!app.is_empty()).then_some(app),
+        })));
+}
+
+fn channel_button(
+    key: String,
+    text: &str,
+    shape: (On, On),
+    t: Tokens,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    let (enabled, primary) = shape;
+    let mut out = row()
+        .key(key)
+        .role("button")
+        .label(text.to_owned())
+        .h(28.0)
+        .items_center()
+        .shrink()
+        .px(12.0)
+        .radius(8.0)
+        .fill(if primary == On::Yes && enabled == On::Yes {
+            t.text
+        } else {
+            t.wash(if t.dark { 0.075 } else { 0.05 })
+        })
+        .opacity(if enabled == On::Yes { 1.0 } else { 0.5 })
+        .child(label(
+            text,
+            13.0,
+            500.0,
+            if primary == On::Yes && enabled == On::Yes {
+                t.content
+            } else {
+                t.text
+            },
+        ));
+    if enabled == On::Yes {
+        out = out.hover(t.wash(0.09)).on_press(press);
+    }
+    out
+}
+
+/// One single-line box on a channel card; Enter
+/// commits (v1 `onSubmit`; blur-commit is owed).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one box: identity, paint and commit travel together"
+)]
+fn channel_input(
+    key: String,
+    edit: &TextEdit,
+    title: &str,
+    placeholder: &str,
+    secure: On,
+    channel_id: String,
+    pick: fn(&mut ChannelDraft) -> &mut TextEdit,
+    commit: fn(&mut State, &str),
+    t: Tokens,
+) -> El {
+    let edit_id = channel_id.clone();
+    let mut input = text_input(edit, font(13.0, 400.0))
+        .key(key)
+        .label(title.to_owned())
+        .placeholder(placeholder.to_owned(), t.dim(0.4))
+        .color(t.text)
+        .single_line()
+        .on_edit(move |s: &mut State| {
+            // The card paints only while the drawer
+            // holds its draft; a gone draft edits a
+            // scratch the next list replaces.
+            let drawer = s
+                .pals_settings
+                .get_or_insert_with(|| Box::new(Drawer::seeded()));
+            if !drawer
+                .channel_drafts
+                .iter()
+                .any(|draft| draft.id == edit_id)
+            {
+                drawer.channel_drafts.push(ChannelDraft {
+                    id: edit_id.clone(),
+                    bot: TextEdit::default(),
+                    app: TextEdit::default(),
+                    owner: TextEdit::default(),
+                    people: TextEdit::default(),
+                    chats: TextEdit::default(),
+                    limit: TextEdit::default(),
+                    saved_owner: String::new(),
+                    saved_people: String::new(),
+                    saved_chats: String::new(),
+                    saved_limit: String::new(),
+                    steps: false,
+                    confirm_delete: false,
+                    error: String::new(),
+                    test_problem: String::new(),
+                });
+            }
+            let index = drawer
+                .channel_drafts
+                .iter()
+                .position(|draft| draft.id == edit_id)
+                .unwrap_or(0);
+            pick(&mut drawer.channel_drafts[index])
+        })
+        .on_submit(move |s: &mut State, _: &mut rune::Tx| commit(s, &channel_id))
+        .grow(1.0)
+        .shrink();
+    if secure == On::Yes {
+        input = input.secure();
+    }
+    col()
+        .h(34.0)
+        .px(10.0)
+        .py(7.0)
+        .radius(8.0)
+        .fill(t.wash(if t.dark { 0.06 } else { 0.045 }))
+        .border(1.0, t.wash(0.09))
+        .child(input)
+}
+
+/// One radio row (v1 kit `RadioRow` paint, group
+/// settings precedent).
+fn channel_radio(
+    key: String,
+    title: &'static str,
+    desc: &'static str,
+    checked: On,
+    t: Tokens,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    let checked = checked == On::Yes;
+    let dot = if checked {
+        el().size(16.0, 16.0)
+            .radius(8.0)
+            .fill(t.accent())
+            .center()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(Color::WHITE))
+    } else {
+        el().size(16.0, 16.0).radius(8.0).border(1.5, t.dim(0.45))
+    };
+    row()
+        .key(key)
+        .role("radio")
+        .label(title.to_owned())
+        .a11y_selected(checked)
+        .items_start()
+        .gap(10.0)
+        .padding(8.0)
+        .radius(12.0)
+        .fill(if checked {
+            t.accent().alpha(if t.dark { 0.16 } else { 0.11 })
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.wash(0.04))
+        .on_press(press)
+        .child(col().pt(2.0).child(dot))
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .child(label(title, 14.0, 500.0, t.text))
+                .child(label(desc, 13.0, 400.0, t.dim(0.68)).wrap()),
+        )
+}
+
+fn radio_group(title: &str, rows: Vec<El>, t: Tokens) -> El {
+    let mut out = col().gap(4.0);
+    if !title.is_empty() {
+        out = out.child(label(title, 13.0, 500.0, t.text));
+    }
+    for row_el in rows {
+        out = out.child(row_el);
+    }
+    out
+}
+
+/// One connection card (v1 `ChannelCard`).
+fn channel_card(drawer: &Drawer, channel: &PalChannel, t: Tokens) -> El {
+    let slug = provider_slug(&channel.provider);
+    let name = channel.provider.label().to_owned();
+    let (chip_words, chip_ink) = channel_chip(channel, t);
+    let hints = id_hints(&channel.provider);
+    let fallback;
+    let draft = match drawer
+        .channel_drafts
+        .iter()
+        .find(|draft| draft.id == channel.id)
+    {
+        Some(draft) => draft,
+        None => {
+            fallback = ChannelDraft::of(channel);
+            &fallback
+        }
+    };
+    let busy = drawer.channel_busy.as_deref() == Some(channel.id.as_str());
+    let tokens_ready = missing_tokens(channel).is_empty();
+    let slack = channel.provider == PalChannelProvider::Slack;
+
+    let toggle_id = channel.id.clone();
+    let enabled = channel.enabled;
+    let mut body = col().padding(16.0).gap(14.0).child(
+        row()
+            .items_center()
+            .gap(10.0)
+            .child(
+                col()
+                    .gap(2.0)
+                    .grow(1.0)
+                    .shrink()
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .child(label(&channel.label, 14.0, 600.0, t.text).truncate())
+                            .child(
+                                row()
+                                    .key(format!("pal-chat-app-{slug}-status"))
+                                    .px(7.0)
+                                    .py(2.0)
+                                    .radius(999.0)
+                                    .fill(chip_ink.alpha(if t.dark { 0.16 } else { 0.1 }))
+                                    .child(label(chip_words, 11.0, 600.0, chip_ink)),
+                            ),
+                    )
+                    .child(
+                        label(
+                            &channel_status_line(channel),
+                            13.0,
+                            400.0,
+                            if channel.enabled && channel.status == PalChannelStatus::Error {
+                                t.red
+                            } else {
+                                t.dim(0.75)
+                            },
+                        )
+                        .wrap(),
+                    ),
+            )
+            .child(switch(
+                &format!("pal-chat-app-{slug}-enabled"),
+                enabled.into(),
+                t,
+                move |s: &mut State| {
+                    channel_update(s, &toggle_id, move |params| {
+                        params.enabled = Some(!enabled);
+                    });
+                },
+            )),
+    );
+
+    // Setup steps (v1 toggle + numbered steps).
+    let steps_id = channel.id.clone();
+    let mut steps = col().gap(6.0).child(
+        row()
+            .key(format!("pal-chat-app-{slug}-steps-toggle"))
+            .role("button")
+            .label("How to set up".to_owned())
+            .on_press(move |s: &mut State| {
+                if let Some(drawer) = &mut s.pals_settings
+                    && let Some(draft) = drawer
+                        .channel_drafts
+                        .iter_mut()
+                        .find(|draft| draft.id == steps_id)
+                {
+                    draft.steps = !draft.steps;
+                }
+            })
+            .child(label(
+                &if draft.steps {
+                    "Hide setup steps".to_owned()
+                } else {
+                    format!("How to set up {name}")
+                },
+                13.0,
+                400.0,
+                t.accent_fg(),
+            )),
+    );
+    if draft.steps {
+        let mut list = col().key(format!("pal-chat-app-{slug}-steps")).gap(4.0);
+        for (index, step) in setup_steps(&channel.provider).iter().enumerate() {
+            list = list
+                .child(label(&format!("{}. {step}", index + 1), 13.0, 400.0, t.dim(0.85)).wrap());
+        }
+        steps = steps.child(list);
+    }
+    body = body.child(steps);
+
+    // Tokens (v1 TokenFields): secure, write-only.
+    let save_id = channel.id.clone();
+    let check_id = channel.id.clone();
+    let can_save = !draft.bot.text.trim().is_empty() || !draft.app.text.trim().is_empty();
+    let mut token_controls = col().gap(8.0).child(channel_input(
+        format!("pal-chat-app-{slug}-bot-token"),
+        &draft.bot,
+        if slack {
+            "Bot token (xoxb-)"
+        } else {
+            "Bot token"
+        },
+        if channel.secrets.bot_token == PalChannelSecretState::Set {
+            "Bot token saved"
+        } else if slack {
+            "Bot token (xoxb-)"
+        } else {
+            "Paste the bot token"
+        },
+        On::Yes,
+        channel.id.clone(),
+        |draft| &mut draft.bot,
+        save_tokens,
+        t,
+    ));
+    if slack {
+        token_controls = token_controls.child(channel_input(
+            "pal-chat-app-slack-app-token".to_owned(),
+            &draft.app,
+            "App-level token (xapp-)",
+            if channel.secrets.app_token == Some(PalChannelSecretState::Set) {
+                "App-level token saved"
+            } else {
+                "App-level token (xapp-)"
+            },
+            On::Yes,
+            channel.id.clone(),
+            |draft| &mut draft.app,
+            save_tokens,
+            t,
+        ));
+    }
+    token_controls = token_controls.child(
+        row()
+            .gap(8.0)
+            .child(channel_button(
+                format!("pal-chat-app-{slug}-save-tokens"),
+                "Save token",
+                ((can_save && !busy).into(), On::Yes),
+                t,
+                move |s: &mut State| save_tokens(s, &save_id),
+            ))
+            .child(channel_button(
+                format!("pal-chat-app-{slug}-test"),
+                "Check tokens",
+                ((tokens_ready && !busy).into(), On::No),
+                t,
+                move |s: &mut State| {
+                    let Some(drawer) = &mut s.pals_settings else {
+                        return;
+                    };
+                    if drawer.channel_busy.is_some() {
+                        return;
+                    }
+                    drawer.channel_busy = Some(check_id.clone());
+                    drawer.channel_error(&check_id, String::new());
+                    if let Some(draft) = drawer
+                        .channel_drafts
+                        .iter_mut()
+                        .find(|draft| draft.id == check_id)
+                    {
+                        draft.test_problem.clear();
+                    }
+                    s.pals_ui.queue(PalAction::ChannelsTest {
+                        channel_id: check_id.clone(),
+                    });
+                },
+            )),
+    );
+    body = body.child(field(
+        if slack { "Tokens" } else { "Bot token" },
+        None,
+        None,
+        Some(if tokens_ready {
+            "Saved. Paste a new one to replace it."
+        } else {
+            "Stored only by Koko on this Pal's computer."
+        }),
+        token_controls,
+        t,
+    ));
+
+    // Owner id.
+    body = body.child(field(
+        "Your user id",
+        None,
+        None,
+        Some(hints.0),
+        channel_input(
+            format!("pal-chat-app-{slug}-owner-input"),
+            &draft.owner,
+            "Your user id",
+            "",
+            On::No,
+            channel.id.clone(),
+            |draft| &mut draft.owner,
+            |s, id| commit_ids(s, id, IdKind::Owner),
+            t,
+        ),
+        t,
+    ));
+
+    // Who may talk (v1 AUDIENCES).
+    let audience = channel.audience.clone();
+    body = body.child(radio_group(
+        "Who may talk to the Pal",
+        [
+            (
+                PalChannelAudience::Owner,
+                "owner",
+                "Only me",
+                "Messages from anyone else are ignored.",
+            ),
+            (
+                PalChannelAudience::Listed,
+                "listed",
+                "Me and people I list",
+                "Listed people can message the Pal directly and in allowed chats.",
+            ),
+            (
+                PalChannelAudience::Anyone,
+                "anyone",
+                "Anyone in allowed chats",
+                "Everyone in the chats below, plus listed people in direct messages.",
+            ),
+        ]
+        .into_iter()
+        .map(|(value, slug_value, title, desc)| {
+            let id = channel.id.clone();
+            channel_radio(
+                format!("pal-chat-app-{slug}-audience-{slug_value}"),
+                title,
+                desc,
+                (audience == value).into(),
+                t,
+                move |s: &mut State| {
+                    let value = value.clone();
+                    channel_update(s, &id, move |params| {
+                        params.audience = Some(value.clone());
+                    });
+                },
+            )
+        })
+        .collect(),
+        t,
+    ));
+
+    if audience != PalChannelAudience::Owner {
+        body = body.child(field(
+            "People who may talk",
+            None,
+            None,
+            Some("Their user ids, separated by commas."),
+            channel_input(
+                format!("pal-chat-app-{slug}-people-input"),
+                &draft.people,
+                "People who may talk",
+                "",
+                On::No,
+                channel.id.clone(),
+                |draft| &mut draft.people,
+                |s, id| commit_ids(s, id, IdKind::People),
+                t,
+            ),
+            t,
+        ));
+    }
+
+    let chats_hint = format!(
+        "{} Leave empty to use the Pal yourself in any chat it is in.",
+        hints.1
+    );
+    body = body.child(field(
+        "Allowed chats",
+        None,
+        None,
+        Some(&chats_hint),
+        channel_input(
+            format!("pal-chat-app-{slug}-chats-input"),
+            &draft.chats,
+            "Allowed chats",
+            "",
+            On::No,
+            channel.id.clone(),
+            |draft| &mut draft.chats,
+            |s, id| commit_ids(s, id, IdKind::Chats),
+            t,
+        ),
+        t,
+    ));
+
+    // Group replies (v1 GROUP_REPLIES).
+    let replies = channel.group_replies.clone();
+    body = body.child(radio_group(
+        "In group chats, answer",
+        [
+            (
+                PalChannelGroupReplies::Mentioned,
+                "mentioned",
+                "When mentioned",
+                "In group chats the Pal answers only when someone mentions it or replies to it.",
+            ),
+            (
+                PalChannelGroupReplies::Ambient,
+                "ambient",
+                "When it can help",
+                "A quick check decides whether to chime in. When unsure, it stays quiet.",
+            ),
+        ]
+        .into_iter()
+        .map(|(value, slug_value, title, desc)| {
+            let id = channel.id.clone();
+            channel_radio(
+                format!("pal-chat-app-{slug}-replies-{slug_value}"),
+                title,
+                desc,
+                (replies == value).into(),
+                t,
+                move |s: &mut State| {
+                    let value = value.clone();
+                    channel_update(s, &id, move |params| {
+                        params.group_replies = Some(value.clone());
+                    });
+                },
+            )
+        })
+        .collect(),
+        t,
+    ));
+
+    // Guests (v1: audience beyond owner, or any
+    // allowed chat).
+    if audience != PalChannelAudience::Owner || !channel.allowed_chat_ids.is_empty() {
+        let guest_access = channel.guest_access.clone();
+        let memory_id = channel.id.clone();
+        let guest_memory = channel.guest_memory;
+        let guests = col()
+            .key(format!("pal-chat-app-{slug}-guests"))
+            .gap(8.0)
+            .child(label("Guests", 13.0, 500.0, t.text))
+            .child(label(GUEST_NOTE, 13.0, 400.0, t.dim(0.75)).wrap())
+            .child(radio_group(
+                "",
+                [
+                    (
+                        PalChannelGuestAccess::AskOwner,
+                        "ask_owner",
+                        "Ask me first",
+                        "Anything that changes or runs something waits for you in Koko.",
+                    ),
+                    (
+                        PalChannelGuestAccess::Auto,
+                        "auto",
+                        "Automatic",
+                        "The agent decides with its own safety checks.",
+                    ),
+                    (
+                        PalChannelGuestAccess::SameAsOwner,
+                        "same_as_owner",
+                        "Same as me",
+                        "Guests get the same permissions as your own conversations.",
+                    ),
+                ]
+                .into_iter()
+                .map(|(value, slug_value, title, desc)| {
+                    let id = channel.id.clone();
+                    channel_radio(
+                        format!("pal-chat-app-{slug}-guest-{slug_value}"),
+                        title,
+                        desc,
+                        (guest_access == value).into(),
+                        t,
+                        move |s: &mut State| {
+                            let value = value.clone();
+                            channel_update(s, &id, move |params| {
+                                params.guest_access = Some(value.clone());
+                            });
+                        },
+                    )
+                })
+                .collect(),
+                t,
+            ))
+            .child(
+                row()
+                    .items_center()
+                    .gap(16.0)
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .grow(1.0)
+                            .shrink()
+                            .child(label("Guests may use its memory", 14.0, 500.0, t.text))
+                            .child(
+                                label(
+                                    "Only the Pal's own memory, never what it knows about you.",
+                                    13.0,
+                                    400.0,
+                                    t.dim(0.75),
+                                )
+                                .wrap(),
+                            ),
+                    )
+                    .child(switch(
+                        &format!("pal-chat-app-{slug}-guest-memory"),
+                        guest_memory.into(),
+                        t,
+                        move |s: &mut State| {
+                            channel_update(s, &memory_id, move |params| {
+                                params.guest_memory = Some(!guest_memory);
+                            });
+                        },
+                    )),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(16.0)
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .grow(1.0)
+                            .shrink()
+                            .child(label("Guest replies in a row", 14.0, 500.0, t.text))
+                            .child(
+                                label(
+                                    "Then the Pal waits for you to say something in that chat.",
+                                    13.0,
+                                    400.0,
+                                    t.dim(0.75),
+                                )
+                                .wrap(),
+                            ),
+                    )
+                    .child(col().w(84.0).child(channel_input(
+                        format!("pal-chat-app-{slug}-guest-limit"),
+                        &draft.limit,
+                        "Guest replies in a row",
+                        "",
+                        On::No,
+                        channel.id.clone(),
+                        |draft| &mut draft.limit,
+                        commit_limit,
+                        t,
+                    ))),
+            );
+        body = body.child(guests);
+    }
+
+    if !draft.test_problem.is_empty() {
+        body = body.child(
+            label(&draft.test_problem, 13.0, 400.0, t.red)
+                .key(format!("pal-chat-app-{slug}-test-problem"))
+                .wrap(),
+        );
+    }
+    if !draft.error.is_empty() {
+        body = body.child(
+            label(&draft.error, 13.0, 400.0, t.red)
+                .key(format!("pal-chat-app-{slug}-problem"))
+                .wrap(),
+        );
+    }
+
+    // Footer: Reconnect (error) + two-press Remove.
+    let remove_id = channel.id.clone();
+    let confirm = draft.confirm_delete;
+    let mut footer = row().items_center().gap(8.0);
+    if channel.enabled && channel.status == PalChannelStatus::Error {
+        let reconnect_id = channel.id.clone();
+        footer = footer.child(channel_button(
+            format!("pal-chat-app-{slug}-reconnect"),
+            "Reconnect",
+            ((!busy).into(), On::No),
+            t,
+            move |s: &mut State| {
+                channel_update(s, &reconnect_id, |params| {
+                    params.enabled = Some(true);
+                });
+            },
+        ));
+    }
+    footer = footer.child(el().grow(1.0)).child(channel_button(
+        format!("pal-chat-app-{slug}-delete"),
+        if confirm { "Remove for good" } else { "Remove" },
+        ((!busy).into(), On::No),
+        t,
+        move |s: &mut State| {
+            let Some(drawer) = &mut s.pals_settings else {
+                return;
+            };
+            if drawer.channel_busy.is_some() {
+                return;
+            }
+            let Some(draft) = drawer
+                .channel_drafts
+                .iter_mut()
+                .find(|draft| draft.id == remove_id)
+            else {
+                return;
+            };
+            if !draft.confirm_delete {
+                draft.confirm_delete = true;
+                return;
+            }
+            drawer.channel_busy = Some(remove_id.clone());
+            drawer.channel_error(&remove_id, String::new());
+            s.pals_ui.queue(PalAction::ChannelsDelete {
+                channel_id: remove_id.clone(),
+            });
+        },
+    ));
+    body = body.child(footer);
+
+    card(body, t).key(format!("pal-chat-app-{slug}"))
+}
+
+/// The Chat apps page body (v1 `ChatApps`).
+fn chat_apps_page(drawer: &Drawer, t: Tokens) -> El {
+    if drawer.channels_supported == Some(false) {
+        return label(
+            "Chat apps need a newer Koko on the computer this Pal lives on.",
+            13.0,
+            400.0,
+            t.dim(0.8),
+        )
+        .wrap();
+    }
+    let mut body = col().key("pal-chat-apps").gap(14.0);
+    for channel in drawer
+        .channels
+        .iter()
+        .filter(|channel| channel.pal_id == drawer.pal_id)
+    {
+        body = body.child(channel_card(drawer, channel, t));
+    }
+    let mut add = row().gap(8.0).flex_wrap();
+    for provider in CHANNEL_PROVIDERS {
+        let slug = provider_slug(&provider);
+        let adding = drawer.channel_busy.as_deref() == Some(format!("add:{slug}").as_str());
+        add = add.child(channel_button(
+            format!("pal-chat-apps-add-{slug}"),
+            &format!("Add {}", provider.label()),
+            ((!adding && drawer.channel_busy.is_none()).into(), On::No),
+            t,
+            move |s: &mut State| {
+                let Some(drawer) = &mut s.pals_settings else {
+                    return;
+                };
+                if drawer.channel_busy.is_some() {
+                    return;
+                }
+                drawer.channel_busy = Some(format!("add:{}", provider_slug(&provider)));
+                drawer.channels_error.clear();
+                s.pals_ui
+                    .queue(PalAction::ChannelsCreate(Box::new(CreateChannel {
+                        pal_id: drawer.pal_id.clone(),
+                        provider: provider.clone(),
+                        label: None,
+                        owner_user_ids: Vec::new(),
+                    })));
+            },
+        ));
+    }
+    body = body.child(add);
+    if !drawer.channels_error.is_empty() {
+        body = body.child(
+            label(&drawer.channels_error, 13.0, 400.0, t.red)
+                .key("pal-chat-apps-problem")
+                .wrap(),
+        );
+    }
+    body.child(label(NO_SERVER_NOTE, 12.0, 400.0, t.dim(0.7)).wrap())
+}
+
 fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
     let form = drawer.form();
     let problems = problems(&form);
@@ -2605,15 +4011,7 @@ fn page_body(s: &State, drawer: &Drawer, t: Tokens) -> El {
                 "Talk to the Pal from Telegram, Discord or Slack.",
                 t,
             ))
-            .child(
-                label(
-                    "Chat apps aren't in this build yet — nothing was connected. The channels lane brings Telegram, Discord and Slack here.",
-                    13.0,
-                    400.0,
-                    t.dim(0.68),
-                )
-                .wrap(),
-            ),
+            .child(chat_apps_page(drawer, t)),
         Page::Advanced => col()
             .gap(16.0)
             .child(section(
@@ -3276,5 +4674,144 @@ mod tests {
             }),
             "2026-12-26 09:00 \u{b7} suggested \u{b7} 812 tokens"
         );
+    }
+
+    #[test]
+    fn chat_apps_model_and_settle_match_v1() {
+        // v1 model.test.ts cases.
+        let mut drawer = Drawer::open(&pal(3, "Riri", "be kind"));
+        let read = drawer.channels_read().expect("first read");
+        assert_eq!(read.method(), "pals.channels.list");
+        assert_eq!(read.params(), json!({}));
+        assert!(drawer.channels_read().is_none(), "one read in flight");
+        let channel = |patch: serde_json::Value| {
+            let mut base = json!({
+                "id": "c1", "pal_id": "riri", "provider": "telegram",
+                "label": "Riri on Telegram", "enabled": true,
+                "status": "connected", "bot_name": "@riri_bot",
+                "owner_user_ids": ["111"], "guest_reply_limit": 5,
+                "secrets": { "bot_token": "set" },
+                "created_at": "2026-12-19T00:00:00Z",
+                "updated_at": "2026-12-19T00:00:00Z"
+            });
+            base.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            base
+        };
+        drawer.apply(&read, Ok(json!({ "channels": [channel(json!({}))] })));
+        assert_eq!(drawer.channels_supported, Some(true));
+        let held = &drawer.channels[0];
+        assert_eq!(
+            channel_status_line(held),
+            "Connected to Telegram as @riri_bot."
+        );
+        assert_eq!(missing_tokens(held), Vec::<&str>::new());
+        assert_eq!(parse_ids(" 111, 222\n333  111 ,,"), ["111", "222", "333"]);
+        assert_eq!(parse_ids(""), Vec::<String>::new());
+        for provider in CHANNEL_PROVIDERS {
+            assert!(setup_steps(&provider).len() > 3);
+        }
+        assert!(
+            setup_steps(&PalChannelProvider::Telegram)
+                .join(" ")
+                .contains("Do not set a webhook")
+        );
+
+        // Create settles by put; refusal paints the page line.
+        let create = PalAction::ChannelsCreate(Box::new(CreateChannel {
+            pal_id: "riri".into(),
+            provider: PalChannelProvider::Slack,
+            label: None,
+            owner_user_ids: Vec::new(),
+        }));
+        assert!(drawer.wants(&create));
+        assert_eq!(
+            create.params(),
+            json!({ "pal_id": "riri", "provider": "slack" })
+        );
+        drawer.channel_busy = Some("add:slack".into());
+        drawer.apply(
+            &create,
+            Ok(channel(json!({
+                "id": "c2", "provider": "slack", "label": "Riri on Slack",
+                "enabled": false, "status": "stopped", "bot_name": null,
+                "owner_user_ids": [],
+                "secrets": { "bot_token": "missing", "app_token": "missing" }
+            }))),
+        );
+        assert_eq!(drawer.channels.len(), 2);
+        assert_eq!(
+            channel_status_line(&drawer.channels[1]),
+            "Paste the bot token and app-level token to connect."
+        );
+        assert!(drawer.channel_drafts[1].steps, "fresh card opens steps");
+
+        // Update refusal paints on the card, keeps the row.
+        let update = PalAction::ChannelsUpdate(Box::new(UpdateChannel {
+            channel_id: "c1".into(),
+            enabled: Some(false),
+            ..UpdateChannel::default()
+        }));
+        assert!(drawer.wants(&update));
+        drawer.apply(&update, Err("daemon said no".into()));
+        assert_eq!(
+            drawer.channel_drafts[0].error,
+            "Couldn't save the connection. daemon said no"
+        );
+        assert!(drawer.channels[0].enabled);
+
+        // Token save clears the boxes only on success.
+        drawer.channel_drafts[1].bot = TextEdit::new(" xoxb-secret ");
+        let secrets = PalAction::ChannelsSetSecrets(Box::new(SetChannelSecrets {
+            channel_id: "c2".into(),
+            bot_token: Some("xoxb-secret".into()),
+            app_token: None,
+        }));
+        let (_, settled) = drawer.apply(
+            &secrets,
+            Ok(channel(json!({
+                "id": "c2", "provider": "slack", "label": "Riri on Slack",
+                "enabled": false, "status": "stopped",
+                "secrets": { "bot_token": "set", "app_token": "missing" }
+            }))),
+        );
+        assert_eq!(settled, Settled::Notice("Saved the token".into()));
+        assert_eq!(drawer.channel_drafts[1].bot.text, "");
+        assert_eq!(missing_tokens(&drawer.channels[1]), ["app-level token"]);
+
+        // Check tokens: problem paints, ok notices.
+        let check = PalAction::ChannelsTest {
+            channel_id: "c1".into(),
+        };
+        drawer.apply(
+            &check,
+            Ok(json!({ "ok": false, "problem": "Telegram refused the bot token." })),
+        );
+        assert_eq!(
+            drawer.channel_drafts[0].test_problem,
+            "Telegram refused the bot token."
+        );
+        let (_, settled) = drawer.apply(&check, Ok(json!({ "ok": true, "bot_name": "@riri_bot" })));
+        assert_eq!(
+            settled,
+            Settled::Notice("Telegram accepted the tokens for @riri_bot".into())
+        );
+        assert_eq!(drawer.channel_drafts[0].test_problem, "");
+
+        // Delete drops row + draft and notices the label.
+        let delete = PalAction::ChannelsDelete {
+            channel_id: "c2".into(),
+        };
+        let (_, settled) = drawer.apply(&delete, Ok(json!({})));
+        assert_eq!(settled, Settled::Notice("Removed Riri on Slack".into()));
+        assert_eq!(drawer.channels.len(), 1);
+        assert_eq!(drawer.channel_drafts.len(), 1);
+
+        // A daemon without chat apps says so (v1).
+        let read = drawer.channels_read().expect("re-read");
+        drawer.apply(&read, Err("method not found".into()));
+        assert_eq!(drawer.channels_supported, Some(false));
+        assert!(drawer.channels.is_empty());
     }
 }

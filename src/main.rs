@@ -2354,6 +2354,12 @@ fn pals_detail_action(s: &mut State, action: pals_detail::Action) {
                     s.settings.queue_call(settings::Call::Memory(call));
                 }
             }
+            if page == pals_settings::Page::ChatApps
+                && let Some(drawer) = &mut s.pals_settings
+                && let Some(read) = drawer.channels_read()
+            {
+                s.pals_ui.queue(read);
+            }
         }
     }
 }
@@ -4324,6 +4330,14 @@ impl State {
                         let read = drawer.learning_read();
                         self.pals_ui.queue(read);
                     }
+                    // Chat apps page mounted: re-read
+                    // its feed too (v1 effect on open).
+                    if let Some(drawer) = &mut self.pals_settings
+                        && drawer.page == pals_settings::Page::ChatApps
+                        && let Some(read) = drawer.channels_read()
+                    {
+                        self.pals_ui.queue(read);
+                    }
                 } else {
                     self.pals_ui.disconnected();
                     if let Some(drawer) = &mut self.pals_settings {
@@ -4869,6 +4883,14 @@ impl State {
             }
             daemon::Event::PalChannelsChanged => {
                 self.pals_detail.channels_changed(&mut self.pals_ui);
+                // The settings Chat apps page follows
+                // the same feed while mounted (v1).
+                if let Some(drawer) = &mut self.pals_settings
+                    && drawer.page == pals_settings::Page::ChatApps
+                    && let Some(read) = drawer.channels_read()
+                {
+                    self.pals_ui.queue(read);
+                }
             }
             daemon::Event::PalChildren { parent_id, result } => {
                 self.pals_detail.apply_children(&parent_id, result);
@@ -17150,6 +17172,22 @@ fn main() {
                 s.pals_ui = pals_ui::PalsUi::seeded();
                 let mut drawer = pals_settings::Drawer::seeded();
                 drawer.page = pals_settings::Page::Heartbeat;
+                s.pals_settings = Some(Box::new(drawer));
+            }),
+            ("pal-settings-chat-apps", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                let mut drawer = pals_settings::Drawer::seeded();
+                drawer.page = pals_settings::Page::ChatApps;
+                s.pals_settings = Some(Box::new(drawer));
+            }),
+            ("pal-settings-chat-apps-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded();
+                let mut drawer = pals_settings::Drawer::seeded();
+                drawer.page = pals_settings::Page::ChatApps;
                 s.pals_settings = Some(Box::new(drawer));
             }),
             ("pals-empty", |s: &mut State| {
