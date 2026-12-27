@@ -143,8 +143,8 @@ use crate::search_rpc::{
 };
 use crate::{
     ARCHIVE, CALENDAR, CHAT_PLUS, CHECK, CHEV_D, CHEV_R, DOWNLOAD, FEATHER, FOLDER, GEAR, HISTORY,
-    LAPTOP, MARK, PANEL_R, PIN, PLUS, SEARCH, State, Status, TASKS, Tokens, X, font, glyph, hue,
-    label, reconnect, term_font,
+    LAPTOP, MARK, PANEL_R, PIN, PLUS, SEARCH, State, Status, TASKS, Thread, Tokens, X, font, glyph,
+    hue, label, reconnect, term_font,
 };
 
 static TERM: Icon = glyph(
@@ -6891,23 +6891,34 @@ fn snooze_preset_label_at(preset: usize, now: i64, offset_at: impl Fn(i64) -> i3
 /// "until Mon 9:00 AM", "until Dec 22 9:00 AM".
 /// Clock is the reader's local wall-clock (r52 usage
 /// local-clock tail), matching the preset deadlines.
-pub(crate) fn wake_label(until: Option<&str>, indefinitely: bool, now: i64) -> String {
-    wake_label_at(until, indefinitely, now, |secs| {
+pub(crate) enum WakeUntil<'a> {
+    Indefinitely,
+    At(Option<&'a str>),
+}
+
+impl<'a> WakeUntil<'a> {
+    fn of(th: &'a Thread) -> Self {
+        if th.snoozed_indefinitely {
+            Self::Indefinitely
+        } else {
+            Self::At(th.snoozed_until.as_deref())
+        }
+    }
+}
+
+pub(crate) fn wake_label(until: WakeUntil<'_>, now: i64) -> String {
+    wake_label_at(until, now, |secs| {
         rune::LocalTime::at(secs.saturating_mul(1000)).offset
     })
 }
 
 /// [`wake_label`] with the zone offset supplied, for
 /// pinned-zone tests.
-fn wake_label_at(
-    until: Option<&str>,
-    indefinitely: bool,
-    now: i64,
-    offset_at: impl Fn(i64) -> i32,
-) -> String {
-    if indefinitely {
-        return "indefinitely".to_owned();
-    }
+fn wake_label_at(until: WakeUntil<'_>, now: i64, offset_at: impl Fn(i64) -> i32) -> String {
+    let until = match until {
+        WakeUntil::Indefinitely => return "indefinitely".to_owned(),
+        WakeUntil::At(until) => until,
+    };
     let Some(at) = until.and_then(rfc3339_secs) else {
         return String::new();
     };
@@ -7119,12 +7130,6 @@ fn snooze_at(s: &mut State, idx: usize, until: Option<String>) {
 fn snooze_preset_at(s: &mut State, idx: usize, preset: usize) {
     let until = snooze_until(preset, crate::daemon::now_unix());
     snooze_at(s, idx, until);
-}
-
-/// Apply a snooze preset to the selected thread
-/// (#1490, dialog/palette entry).
-pub(crate) fn apply_snooze(s: &mut State, preset: usize) {
-    snooze_preset_at(s, s.selected, preset);
 }
 
 /// Wake a specific snoozed row (v1 `wakeThread`):
@@ -15018,9 +15023,7 @@ fn dialog_view(s: &State, t: Tokens) -> El {
             let desc = if snoozed {
                 format!(
                     "Snoozed {}. Pick a new time, or wake it now.",
-                    target.map_or_else(String::new, |th| {
-                        wake_label(th.snoozed_until.as_deref(), th.snoozed_indefinitely, now)
-                    })
+                    target.map_or_else(String::new, |th| { wake_label(WakeUntil::of(th), now) })
                 )
             } else {
                 "It leaves the active list and wakes then, or sooner if it needs approval, asks a question, fails, or gets a message."
@@ -16838,10 +16841,7 @@ fn sidebar_menu_rows(s: &State) -> Vec<SidebarMenuRow> {
                     note: true,
                     ..menu_row(
                         "thread-menu-snoozed-label",
-                        &format!(
-                            "Snoozed {}",
-                            wake_label(th.snoozed_until.as_deref(), th.snoozed_indefinitely, now)
-                        ),
+                        &format!("Snoozed {}", wake_label(WakeUntil::of(th), now)),
                         &MOON,
                     )
                 });
@@ -21584,7 +21584,8 @@ mod tests {
     fn snooze_advances_wrapping_and_wake_flips_back() {
         let mut s = State::default();
         // Selected 2 snoozes -> advance to 3.
-        apply_snooze(&mut s, 1);
+        let selected = s.selected;
+        snooze_preset_at(&mut s, selected, 1);
         assert!(s.thread_at(2).is_some_and(|th| th.snoozed));
         assert_eq!(s.selected, 3);
         // Wake from the palette row action.
@@ -21714,21 +21715,24 @@ mod tests {
         assert_eq!(parse_custom_snooze("0m", now), None);
         assert_eq!(parse_custom_snooze("2020-01-01 09:00", now), None, "past");
         // Wake labels (v1 wakeLabel) + preset date.
-        assert_eq!(wake_label_at(None, true, now, |_| 0), "indefinitely");
         assert_eq!(
-            wake_label_at(Some("2023-11-14T23:30:00Z"), false, now, |_| 0),
+            wake_label_at(WakeUntil::Indefinitely, now, |_| 0),
+            "indefinitely"
+        );
+        assert_eq!(
+            wake_label_at(WakeUntil::At(Some("2023-11-14T23:30:00Z")), now, |_| 0),
             "until 11:30 PM"
         );
         assert_eq!(
-            wake_label_at(Some("2023-11-15T09:00:00Z"), false, now, |_| 0),
+            wake_label_at(WakeUntil::At(Some("2023-11-15T09:00:00Z")), now, |_| 0),
             "until tomorrow 9:00 AM"
         );
         assert_eq!(
-            wake_label_at(Some("2023-11-17T09:00:00Z"), false, now, |_| 0),
+            wake_label_at(WakeUntil::At(Some("2023-11-17T09:00:00Z")), now, |_| 0),
             "until Fri 9:00 AM"
         );
         assert_eq!(
-            wake_label_at(Some("2023-11-22T09:00:00Z"), false, now, |_| 0),
+            wake_label_at(WakeUntil::At(Some("2023-11-22T09:00:00Z")), now, |_| 0),
             "until Nov 22 9:00 AM"
         );
         assert_eq!(

@@ -66,9 +66,9 @@ pub fn normalize_autosave_delay(value: Option<f64>) -> u32 {
                 reason = "clamped to 500..=10000 before the cast"
             )]
             let stepped =
-                (ms.clamp(f64::from(AUTOSAVE_MIN_MS), f64::from(AUTOSAVE_MAX_MS)) / 500.0).round()
-                    * 500.0;
-            stepped as u32
+                ((ms.clamp(f64::from(AUTOSAVE_MIN_MS), f64::from(AUTOSAVE_MAX_MS)) / 500.0).round()
+                    * 500.0) as u32;
+            stepped
         }
         _ => AUTOSAVE_DEFAULT_MS,
     }

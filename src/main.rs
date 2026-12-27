@@ -22114,6 +22114,10 @@ mod tests {
             running: false,
             settled: false,
             snoozed: false,
+            snoozed_until: None,
+            snoozed_indefinitely: false,
+            cwd: String::new(),
+            model: String::new(),
             archived: false,
             child: false,
             parent_thread_id: None,
@@ -23368,7 +23372,10 @@ mod tests {
         // Snooze (nav Dialog): inside press stays, outside
         // press closes.
         let mut state = State::default();
-        state.rest.dialog = Some(rest::Dialog::Snooze);
+        state.rest.dialog = Some(rest::Dialog::Snooze {
+            idx: 0,
+            id: String::new(),
+        });
         let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
         rt.frame(0.0);
         let (x, y) = rt.find("alert-dialog").expect("snooze paints");
