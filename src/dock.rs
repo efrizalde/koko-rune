@@ -8071,6 +8071,42 @@ fn diff_file_card(dock: &Dock, file: &ChangeRow, t: Tokens) -> El {
 /// mono, 36px right-aligned gutters, 12px sign, add/del
 /// wash at 0.08, colorblind palette swaps the inks, 600
 /// rows then Show all. No text changes paints v1's line.
+/// One diff line's text: plain, or word-diff segments with
+/// changed runs tinted + semibold (v1 `WordDiffText`).
+fn diff_line_text(
+    text: &str,
+    segments: Option<&[crate::dock_rpc::WordSegment]>,
+    ink: Color,
+    t: Tokens,
+) -> El {
+    let Some(segments) = segments.filter(|segs| segs.iter().any(|seg| seg.changed)) else {
+        return label(text, 13.0, 400.0, t.text)
+            .font(font(13.0, 400.0).mono().lh(21.45))
+            .grow(1.0)
+            .shrink()
+            .truncate();
+    };
+    let mut joined = String::new();
+    let mut spans = Vec::new();
+    for segment in segments {
+        let start = joined.len();
+        joined.push_str(&segment.text);
+        if segment.changed {
+            spans.push(
+                Span::new(start, joined.len())
+                    .weight(600.0)
+                    .bg(ink.alpha(0.28), 0.0),
+            );
+        }
+    }
+    rich(joined, spans)
+        .font(font(13.0, 400.0).mono().lh(21.45))
+        .color(t.text)
+        .grow(1.0)
+        .shrink()
+        .truncate()
+}
+
 fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El {
     let rows = parse_patch_rows(patch);
     if rows.is_empty() {
@@ -8081,15 +8117,90 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
     } else {
         (t.green, t.red)
     };
-    let total = rows
+    // Thread choice wins over the device default (v1
+    // `effectiveDiffLayout`); word segments pair like split.
+    let split = match dock.diff_layout_choice.as_deref() {
+        Some("split") => true,
+        Some("unified") => false,
+        _ => dock.diff_settings.layout_split,
+    };
+    let word = dock.diff_settings.word_diff;
+    // Segments per line-row index, from each hunk's pairs.
+    let mut segments: HashMap<usize, Vec<crate::dock_rpc::WordSegment>> = HashMap::new();
+    if word {
+        let mut hunk: Vec<usize> = Vec::new();
+        let flush = |hunk: &mut Vec<usize>, segments: &mut HashMap<_, _>| {
+            let lines: Vec<&PatchRow> = hunk.iter().map(|at| &rows[*at]).collect();
+            for (left, right) in crate::dock_rpc::split_pairs(&lines) {
+                let (Some(left), Some(right)) = (left, right) else {
+                    continue;
+                };
+                if let (
+                    PatchRow::Line {
+                        kind: FindLineKind::Del,
+                        text: removed,
+                        ..
+                    },
+                    PatchRow::Line {
+                        kind: FindLineKind::Add,
+                        text: added,
+                        ..
+                    },
+                ) = (lines[left], lines[right])
+                {
+                    let (removed_segs, added_segs) =
+                        crate::dock_rpc::word_diff_segments(removed, added);
+                    segments.insert(hunk[left], removed_segs);
+                    segments.insert(hunk[right], added_segs);
+                }
+            }
+            hunk.clear();
+        };
+        for (at, row) in rows.iter().enumerate() {
+            match row {
+                PatchRow::Hunk { .. } => flush(&mut hunk, &mut segments),
+                PatchRow::Line { .. } => hunk.push(at),
+            }
+        }
+        flush(&mut hunk, &mut segments);
+    }
+    let ink_of = |kind: FindLineKind| match kind {
+        FindLineKind::Add => add_ink,
+        FindLineKind::Del => del_ink,
+        FindLineKind::Ctx => t.dim(0.45),
+    };
+    let bg_of = |kind: FindLineKind| match kind {
+        FindLineKind::Add => add_ink.alpha(0.08),
+        FindLineKind::Del => del_ink.alpha(0.08),
+        FindLineKind::Ctx => Color::TRANSPARENT,
+    };
+    let total_lines = rows
         .iter()
         .filter(|row| matches!(row, PatchRow::Line { .. }))
         .count();
+    // Split cap counts paired rows (v1 SplitDiff totalRows).
+    let total = if split {
+        let mut count = 0;
+        let mut hunk: Vec<&PatchRow> = Vec::new();
+        for row in &rows {
+            match row {
+                PatchRow::Hunk { .. } => {
+                    count += crate::dock_rpc::split_pairs(&hunk).len();
+                    hunk.clear();
+                }
+                PatchRow::Line { .. } => hunk.push(row),
+            }
+        }
+        count + crate::dock_rpc::split_pairs(&hunk).len()
+    } else {
+        total_lines
+    };
     let show_all = dock.diff_view.show_all.contains(&file.path);
     let mut budget = if show_all { usize::MAX } else { DIFF_ROW_CAP };
     let mut body = col().key(format!("dock-diff-body-{}", file.path)).w_full();
-    for patch_row in &rows {
-        match patch_row {
+    let mut at = 0;
+    while at < rows.len() {
+        match &rows[at] {
             PatchRow::Hunk {
                 old_start,
                 old_count,
@@ -8113,6 +8224,83 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
                         .fill(t.wash(0.04))
                         .child(label(&text, 11.0, 400.0, t.dim(0.45)).shrink().truncate()),
                 );
+                at += 1;
+            }
+            PatchRow::Line { .. } if split => {
+                // One hunk's paired rows (v1 SplitDiff cells:
+                // gutter, sign, text; right cell hairline).
+                let start = at;
+                while at < rows.len() && matches!(rows[at], PatchRow::Line { .. }) {
+                    at += 1;
+                }
+                let lines: Vec<&PatchRow> = rows[start..at].iter().collect();
+                for (left, right) in crate::dock_rpc::split_pairs(&lines) {
+                    if budget == 0 {
+                        break;
+                    }
+                    budget -= 1;
+                    let cell = |side_at: Option<usize>, side: Side| {
+                        let cell = row().grow(1.0).shrink().items_center();
+                        let Some(side_at) = side_at else {
+                            return cell.child(el().size(0.0, 21.45));
+                        };
+                        let PatchRow::Line {
+                            kind,
+                            text,
+                            old_no,
+                            new_no,
+                        } = lines[side_at]
+                        else {
+                            return cell;
+                        };
+                        let line_no = match side {
+                            Side::New => new_no.unwrap_or(0),
+                            Side::Old => old_no.unwrap_or(0),
+                        };
+                        let click_path = file.path.clone();
+                        cell.key(format!(
+                            "dock-diff-split-{}-{}-{}",
+                            file.path,
+                            old_no.unwrap_or(0),
+                            new_no.unwrap_or(0)
+                        ))
+                        .role("button")
+                        .label(format!("Comment on line {line_no} in {}", file.path))
+                        .fill(bg_of(*kind))
+                        .hover(t.wash(0.05))
+                        .on_press(move |s: &mut State| {
+                            s.dock.pick_diff_line(&click_path, side, line_no)
+                        })
+                        .child(
+                            label(
+                                &match side {
+                                    Side::New => new_no,
+                                    Side::Old => old_no,
+                                }
+                                .map_or_else(String::new, |no| no.to_string()),
+                                11.0,
+                                400.0,
+                                t.dim(0.40),
+                            )
+                            .w(36.0)
+                            .pr(6.0),
+                        )
+                        .child(label(kind.sign(), 12.0, 400.0, ink_of(*kind)).w(12.0))
+                        .child(diff_line_text(
+                            text,
+                            segments.get(&(start + side_at)).map(Vec::as_slice),
+                            ink_of(*kind),
+                            t,
+                        ))
+                    };
+                    body = body.child(
+                        row()
+                            .w_full()
+                            .child(cell(left, Side::Old))
+                            .child(el().w(1.0).fill(t.border_light()))
+                            .child(cell(right, Side::New)),
+                    );
+                }
             }
             PatchRow::Line {
                 kind,
@@ -8124,11 +8312,6 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
                     break;
                 }
                 budget -= 1;
-                let (ink, bg) = match kind {
-                    FindLineKind::Add => (add_ink, add_ink.alpha(0.08)),
-                    FindLineKind::Del => (del_ink, del_ink.alpha(0.08)),
-                    FindLineKind::Ctx => (t.dim(0.45), Color::TRANSPARENT),
-                };
                 let (side, line_no) = match (new_no, old_no) {
                     (Some(no), _) => (Side::New, *no),
                     (None, Some(no)) => (Side::Old, *no),
@@ -8146,7 +8329,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
                         .role("button")
                         .label(format!("Comment on line {line_no} in {}", file.path))
                         .items_center()
-                        .fill(bg)
+                        .fill(bg_of(*kind))
                         .hover(t.wash(0.05))
                         .on_press(move |s: &mut State| {
                             s.dock.pick_diff_line(&click_path, side, line_no)
@@ -8171,15 +8354,15 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
                             .w(36.0)
                             .pr(6.0),
                         )
-                        .child(label(kind.sign(), 12.0, 400.0, ink).w(12.0))
-                        .child(
-                            label(text, 13.0, 400.0, t.text)
-                                .font(font(13.0, 400.0).mono().lh(21.45))
-                                .grow(1.0)
-                                .shrink()
-                                .truncate(),
-                        ),
+                        .child(label(kind.sign(), 12.0, 400.0, ink_of(*kind)).w(12.0))
+                        .child(diff_line_text(
+                            text,
+                            segments.get(&at).map(Vec::as_slice),
+                            ink_of(*kind),
+                            t,
+                        )),
                 );
+                at += 1;
             }
         }
     }
