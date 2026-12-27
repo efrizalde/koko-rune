@@ -17160,6 +17160,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     scopes: Vec::new(),
                     providers: None,
                     accounts: Vec::new(),
+                    accounts_read: false,
                 })
                 .collect()
         } else {
@@ -17170,6 +17171,20 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 a.id == b.id && a.name == b.name && a.local == b.local && a.online == b.online
             });
         if !same && !rows.is_empty() {
+            // Account reads survive a rename/online flip:
+            // offers must not blank while a row re-syncs.
+            let mut rows = rows;
+            for row in &mut rows {
+                if let Some(old) = s
+                    .features
+                    .account_machines
+                    .iter()
+                    .find(|old| old.id == row.id)
+                {
+                    row.accounts.clone_from(&old.accounts);
+                    row.accounts_read = old.accounts_read;
+                }
+            }
             s.features.account_machines = rows;
         }
     }
