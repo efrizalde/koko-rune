@@ -169,9 +169,11 @@ impl FindHit {
     }
 
     /// Row date label (v1 `whenLabel`: short month, day,
-    /// year). The ISO date part paints as-is; v1 converts
-    /// to the local day, which needs a timezone database
-    /// this build does not carry (docs/search-r5.md).
+    /// year, the hit's local day — v1 `toLocaleDateString`
+    /// over the instant, so a hit near UTC midnight paints
+    /// the day the reader's clock showed). The OS zone
+    /// comes from Rune's `LocalTime` (DST included); an
+    /// unparseable stamp paints empty, as v1's NaN guard.
     pub fn when_label(&self) -> String {
         self.at.as_deref().map_or_else(String::new, day_label)
     }
@@ -311,13 +313,28 @@ pub fn find_day(day: &str) -> Option<(i64, u32, u32)> {
 }
 
 /// The daemon range for the bar's inclusive days (v1
-/// `findRange`): from the first day's midnight to the day
-/// after the last, exclusive. `None` when a committed day
-/// is not real or the range runs backwards. Bounds spell
-/// UTC midnight; v1 spells local midnight converted to
-/// UTC, which needs a timezone database this build does
-/// not carry (docs/search-r5.md).
+/// `findRange`): from the first day's local midnight to
+/// the day after the last, exclusive, each spelled as the
+/// UTC instant v1's `Date.toISOString()` sends. `None`
+/// when a committed day is not real or the range runs
+/// backwards. The days are local (v1 `findDay` builds a
+/// local `Date`), so a Tokyo reader's Dec 9 starts
+/// Dec 8 15:00Z, not at UTC midnight. The OS zone (DST
+/// included) comes from Rune's `LocalTime`.
 pub fn find_range(from: &str, to: &str) -> Option<(Option<String>, Option<String>)> {
+    find_range_at(from, to, |secs| {
+        rune::LocalTime::at(secs.saturating_mul(1000)).offset
+    })
+}
+
+/// [`find_range`] with the zone offset (seconds east of
+/// UTC at an epoch second) supplied, so tests pin a zone
+/// instead of reading the host's.
+fn find_range_at(
+    from: &str,
+    to: &str,
+    offset_at: impl Fn(i64) -> i32,
+) -> Option<(Option<String>, Option<String>)> {
     let start = if from.is_empty() {
         None
     } else {
@@ -333,10 +350,58 @@ pub fn find_range(from: &str, to: &str) -> Option<(Option<String>, Option<String
     {
         return None;
     }
-    let midnight = |(year, month, date): (i64, u32, u32)| {
-        format!("{year:04}-{month:02}-{date:02}T00:00:00.000Z")
-    };
+    let midnight = |day: (i64, u32, u32)| iso_instant(local_midnight(day, &offset_at));
     Some((start.map(midnight), end.map(|day| midnight(next_day(day)))))
+}
+
+/// Days since the epoch for a civil day (Howard
+/// Hinnant's `days_from_civil`).
+fn days_from_civil((year, month, date): (i64, u32, u32)) -> i64 {
+    let (year, month, date) = (year, i64::from(month), i64::from(date));
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + date - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The epoch second of a local day's midnight under
+/// `offset_at` (v1 `new Date(y, m, d)`): the instant
+/// whose wall clock reads the day at 00:00. The offset
+/// depends on the instant, so iterate from UTC midnight;
+/// when a DST jump skips midnight itself (spring forward
+/// at 00:00) no instant reads 00:00 and the first instant
+/// of the day (01:00 wall) wins, as JS `Date` resolves
+/// it. A repeated midnight (fall back) is the one real
+/// 00:00 the iteration lands on.
+fn local_midnight(day: (i64, u32, u32), offset_at: &impl Fn(i64) -> i32) -> i64 {
+    let wall = days_from_civil(day) * 86_400;
+    let mut candidates = [wall; 3];
+    let mut at = wall;
+    for slot in &mut candidates {
+        at = wall - i64::from(offset_at(at));
+        *slot = at;
+    }
+    // First candidate whose wall clock reaches the day;
+    // in a skipped-midnight gap that is the 01:00 instant,
+    // never the 23:00 of the day before.
+    candidates
+        .into_iter()
+        .filter(|&at| at + i64::from(offset_at(at)) >= wall)
+        .min()
+        .unwrap_or(wall)
+}
+
+/// An epoch second spelled as v1's `toISOString()`:
+/// `YYYY-MM-DDTHH:MM:SS.000Z`.
+fn iso_instant(secs: i64) -> String {
+    let at = rune::LocalTime::at_offset(secs.saturating_mul(1000), 0);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
+        at.year, at.month, at.day, at.hour, at.minute, at.second
+    )
 }
 
 /// The calendar day after `day`.
@@ -352,16 +417,95 @@ fn next_day((year, month, date): (i64, u32, u32)) -> (i64, u32, u32) {
     }
 }
 
-/// `Dec 9, 2026` from an ISO instant's date part; empty
-/// when the spelling carries no real day.
+/// `Dec 9, 2026` for an ISO instant on the reader's
+/// clock (v1 `whenLabel`); empty when the spelling is
+/// not a real instant.
 fn day_label(at: &str) -> String {
+    let Some(secs) = iso_secs(at) else {
+        return String::new();
+    };
+    let local = rune::LocalTime::at(secs.saturating_mul(1000));
+    month_day_label(local.year, local.month, local.day)
+}
+
+/// [`day_label`] at a fixed offset east of UTC, for
+/// tests that pin a zone.
+#[cfg(test)]
+fn day_label_at(at: &str, offset: i32) -> String {
+    let Some(secs) = iso_secs(at) else {
+        return String::new();
+    };
+    let local = rune::LocalTime::at_offset(secs.saturating_mul(1000), offset);
+    month_day_label(local.year, local.month, local.day)
+}
+
+fn month_day_label(year: i32, month: u32, day: u32) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let Some((year, month, date)) = at.get(..10).and_then(find_day) else {
+    let Some(name) = MONTHS.get(usize::try_from(month).unwrap_or(0).saturating_sub(1)) else {
         return String::new();
     };
-    format!("{} {date}, {year}", MONTHS[(month - 1) as usize])
+    format!("{name} {day}, {year}")
+}
+
+/// Epoch seconds for a daemon ISO instant
+/// (`YYYY-MM-DDTHH:MM:SS(.fff)?(Z|±HH:MM)`); `None` on
+/// anything else, never a guessed date. A bare day is
+/// not an instant here (v1 `new Date` would read it as
+/// UTC midnight; the daemon always sends the time).
+fn iso_secs(at: &str) -> Option<i64> {
+    let bytes = at.as_bytes();
+    if bytes.len() < 20 || bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let day = find_day(at.get(..10)?)?;
+    let num = |from: usize| -> Option<i64> {
+        let text = at.get(from..from + 2)?;
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse().ok())
+            .flatten()
+    };
+    let (hour, minute, second) = (num(11)?, num(14)?, num(17)?);
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Zone: `Z`, or `±HH:MM`, after optional fractional
+    // seconds (which cannot move the local day label
+    // unless the second itself is the last of the day;
+    // the fraction only adds, so floor is exact).
+    let tail = at.get(19..)?;
+    let tail = match tail.strip_prefix('.') {
+        Some(rest) => {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            rest.get(digits..)?
+        }
+        None => tail,
+    };
+    let offset = if tail == "Z" {
+        0
+    } else {
+        let (sign, zone) = match tail.as_bytes().first() {
+            Some(b'+') => (1, tail.get(1..)?),
+            Some(b'-') => (-1, tail.get(1..)?),
+            _ => return None,
+        };
+        let (zh, zm) = zone.split_once(':')?;
+        if zh.len() != 2 || zm.len() != 2 {
+            return None;
+        }
+        let zh: i64 = zh.parse().ok()?;
+        let zm: i64 = zm.parse().ok()?;
+        if zh > 23 || zm > 59 {
+            return None;
+        }
+        sign * (zh * 3600 + zm * 60)
+    };
+    Some(days_from_civil(day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
 }
 
 /// Find pages probed at most resolving one search jump
@@ -753,16 +897,132 @@ mod tests {
             params,
             json!({"thread_id": "t1", "query": "swap", "limit": 500})
         );
-        // Inclusive days: to is the next midnight, exclusive;
-        // month/year roll over.
+        // Inclusive days ride the call as instants (the
+        // host zone decides the spelling; pinned zones
+        // below); paging offset rides along.
         let (_, params) = fetch("2026-12-01", "2026-12-31", 500).call().unwrap();
-        assert_eq!(params["from_at"], "2026-12-01T00:00:00.000Z");
-        assert_eq!(params["to_at"], "2027-01-01T00:00:00.000Z");
+        assert!(
+            params["from_at"]
+                .as_str()
+                .is_some_and(|at| at.ends_with('Z'))
+        );
+        assert!(params["to_at"].as_str().is_some_and(|at| at.ends_with('Z')));
         assert_eq!(params["offset"], 500);
         // Backwards or unreal days never reach the daemon.
         assert!(fetch("2026-12-31", "2026-12-01", 0).call().is_none());
         assert!(fetch("2026-02-29", "", 0).call().is_none());
         assert!(fetch("", "2024-02-29", 0).call().is_some(), "leap day");
+    }
+
+    #[test]
+    fn find_range_bounds_are_local_midnights() {
+        let range =
+            |from: &str, to: &str, offset: i32| find_range_at(from, to, |_| offset).unwrap();
+        // Tokyo (+9): Dec 1 starts Nov 30 15:00Z; the
+        // inclusive Dec 31 ends at Jan 1 local midnight.
+        assert_eq!(
+            range("2026-12-01", "2026-12-31", 9 * 3600),
+            (
+                Some("2026-11-30T15:00:00.000Z".into()),
+                Some("2026-12-31T15:00:00.000Z".into())
+            )
+        );
+        // West of UTC and half-hour zones shift the
+        // other way / by the half hour.
+        assert_eq!(
+            range("2026-12-01", "", -5 * 3600).0,
+            Some("2026-12-01T05:00:00.000Z".into())
+        );
+        assert_eq!(
+            range("2026-12-01", "", 5 * 3600 + 1800).0,
+            Some("2026-11-30T18:30:00.000Z".into())
+        );
+        // US DST 2026: spring forward Mar 8 07:00Z
+        // (-5 -> -4) makes Mar 8 a 23-hour local day;
+        // fall back Nov 1 06:00Z makes it 25 hours.
+        let spring = iso_secs("2026-03-08T07:00:00Z").unwrap();
+        assert_eq!(
+            find_range_at("2026-03-08", "2026-03-08", |at| {
+                if at < spring { -5 * 3600 } else { -4 * 3600 }
+            })
+            .unwrap(),
+            (
+                Some("2026-03-08T05:00:00.000Z".into()),
+                Some("2026-03-09T04:00:00.000Z".into())
+            )
+        );
+        let fall = iso_secs("2026-11-01T06:00:00Z").unwrap();
+        assert_eq!(
+            find_range_at("2026-11-01", "2026-11-01", |at| {
+                if at < fall { -4 * 3600 } else { -5 * 3600 }
+            })
+            .unwrap(),
+            (
+                Some("2026-11-01T04:00:00.000Z".into()),
+                Some("2026-11-02T05:00:00.000Z".into())
+            )
+        );
+        // Midnight itself skipped (spring forward at
+        // 00:00, -4 -> -3 at 04:00Z): the day starts at
+        // its first instant, 01:00 wall, as JS `Date`
+        // resolves it — never 23:00 the day before.
+        let skip = iso_secs("2026-09-06T04:00:00Z").unwrap();
+        assert_eq!(
+            find_range_at("2026-09-06", "2026-09-06", |at| {
+                if at < skip { -4 * 3600 } else { -3 * 3600 }
+            })
+            .unwrap(),
+            (
+                Some("2026-09-06T04:00:00.000Z".into()),
+                Some("2026-09-07T03:00:00.000Z".into())
+            )
+        );
+        // Midnight repeated (fall back at 00:00,
+        // -3 -> -4 at 03:00Z): the day's one real 00:00
+        // is 04:00Z.
+        let repeat = iso_secs("2026-04-05T03:00:00Z").unwrap();
+        assert_eq!(
+            find_range_at("2026-04-05", "", |at| {
+                if at < repeat { -3 * 3600 } else { -4 * 3600 }
+            })
+            .unwrap()
+            .0,
+            Some("2026-04-05T04:00:00.000Z".into())
+        );
+    }
+
+    #[test]
+    fn find_row_label_is_the_local_day() {
+        // 16:30Z is already Dec 10 in Tokyo, still
+        // Dec 9 in New York; 02:00Z is Dec 8 there.
+        assert_eq!(
+            day_label_at("2026-12-09T16:30:00Z", 9 * 3600),
+            "Dec 10, 2026"
+        );
+        assert_eq!(
+            day_label_at("2026-12-09T16:30:00Z", -5 * 3600),
+            "Dec 9, 2026"
+        );
+        assert_eq!(
+            day_label_at("2026-12-09T02:00:00Z", -5 * 3600),
+            "Dec 8, 2026"
+        );
+        // A zoned stamp converts through its own offset;
+        // fractional seconds ride along.
+        assert_eq!(day_label_at("2026-12-09T01:00:00+09:00", 0), "Dec 8, 2026");
+        assert_eq!(
+            day_label_at("2026-12-09T23:59:59.999Z", 9 * 3600),
+            "Dec 10, 2026"
+        );
+        // Not an instant: empty, as v1's NaN guard.
+        for at in [
+            "",
+            "2026-12-09",
+            "2026-02-29T00:00:00Z",
+            "2026-12-09T25:00:00Z",
+        ] {
+            assert_eq!(day_label_at(at, 0), "", "{at}");
+        }
     }
 
     #[test]
