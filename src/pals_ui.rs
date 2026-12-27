@@ -2152,11 +2152,11 @@ impl PalsUi {
     /// one AlertDialog every entry (card menu, title
     /// actions, settings Lifecycle) shares; keep
     /// defaults on.
-    pub fn ask_delete(&mut self, pal_id: String, name: String, built_in: bool) {
+    pub fn ask_delete(&mut self, pal_id: String, name: String, built_in: On) {
         self.deleting = Some(DeleteForm {
             pal_id,
             name,
-            built_in,
+            built_in: built_in == On::Yes,
             keep_threads: true,
             busy: false,
             error: None,
@@ -2522,7 +2522,7 @@ impl PalsUi {
                 if let Some(pal) = self.pals.iter().find(|pal| pal.id == pal_id) {
                     let (id, name, built_in) =
                         (pal.id.clone(), pal.display_name().to_owned(), pal.built_in);
-                    self.ask_delete(id, name, built_in);
+                    self.ask_delete(id, name, built_in.into());
                 }
                 None
             }

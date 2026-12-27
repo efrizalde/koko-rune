@@ -2080,7 +2080,7 @@ fn lifecycle_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
     } else {
         form.name.trim().to_owned()
     };
-    let mut body = col()
+    col()
         .gap(16.0)
         .child(section("Lifecycle", "Pause, restart, or remove this Pal.", t))
         .child(card(
@@ -2207,12 +2207,11 @@ fn lifecycle_page(drawer: &Drawer, form: &Form, t: Tokens) -> El {
                             move |s: &mut State| {
                                 // v1 `askDeletePal`: the shared
                                 // AlertDialog, not an inline card.
-                                s.pals_ui.ask_delete(pal_id.clone(), name.clone(), built_in);
+                                s.pals_ui.ask_delete(pal_id.clone(), name.clone(), built_in.into());
                             }
                         })),
                 ),
-        );
-    body
+        )
 }
 
 /// One learning switch row (v1 `Row`): title 14/500,

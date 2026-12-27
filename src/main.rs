@@ -18327,7 +18327,8 @@ fn main() {
                 let mut drawer = pals_settings::Drawer::seeded();
                 drawer.page = pals_settings::Page::Lifecycle;
                 s.pals_settings = Some(Box::new(drawer));
-                s.pals_ui.ask_delete("riri".into(), "Riri".into(), true);
+                s.pals_ui
+                    .ask_delete("riri".into(), "Riri".into(), settings::On::Yes);
             }),
             ("pals-delete-dark", |s: &mut State| {
                 s.mode = Mode::Dark;
@@ -18336,7 +18337,8 @@ fn main() {
                 let mut drawer = pals_settings::Drawer::seeded();
                 drawer.page = pals_settings::Page::Lifecycle;
                 s.pals_settings = Some(Box::new(drawer));
-                s.pals_ui.ask_delete("riri".into(), "Riri".into(), true);
+                s.pals_ui
+                    .ask_delete("riri".into(), "Riri".into(), settings::On::Yes);
             }),
             ("pals-memory-delete", |s: &mut State| {
                 seed_settings_tab(s, Mode::Light, settings::MEMORY_TAB);
