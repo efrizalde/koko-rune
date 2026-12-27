@@ -72,7 +72,11 @@ thread row.
 - ohmyrust audit --changed: 0 errors (6 pre-existing
   large-file/clone-density warnings on the three
   touched files).
-- fmt/clippy/test: see lane report / CI on push.
+- CI `52071059272` linux green at `24d6eed` (fmt +
+  clippy `-D warnings` + workspace test + snaps;
+  windows in progress at record time, no windows
+  claim; local cargo sat in the shared-target lock
+  queue behind the other r49 lanes, CI is the gate).
 
 ## Left (named, not hidden)
 
