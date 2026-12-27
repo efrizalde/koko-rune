@@ -7489,6 +7489,7 @@ fn select_menu_view(st: &Settings, t: Tokens) -> Option<El> {
     // anchor sits right after the first section:
     // wrapper pad 1 + header 36 + three 79.4 rows +
     // card pad 1 + section pad 29.
+    #[expect(clippy::cast_precision_loss, reason = "option index is small")]
     let top = (center - (selected as f32 * 21.0 + 10.5)).max(0.0);
     let anchor_y = 1.0 + 36.0 + 79.4 * 3.0 + 1.0 + 29.0;
     Some(
