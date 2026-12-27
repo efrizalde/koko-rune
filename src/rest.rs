@@ -15411,8 +15411,15 @@ mod tests {
         assert_eq!(items[6].label, "Wake thread");
         assert!(items[6].keys.is_empty());
         state.thread_at_mut(state.selected).unwrap().snoozed = false;
-        // Next attention lands on the failed Beta thread
-        // (flat index 3, after the selected Alpha row).
+        // The seed failure's claim expired with its
+        // 2026-12-09 stamp (v1 four-hour bound), so next
+        // attention finds nothing until it is fresh;
+        // then it lands on the failed Beta thread (flat
+        // index 3, after the selected Alpha row).
+        run_palette(&mut state, PaletteAction::NextAttention);
+        assert_eq!(state.selected, 2);
+        state.projects[1].threads[0].updated_at =
+            crate::daemon::rfc3339_utc(crate::daemon::now_unix());
         run_palette(&mut state, PaletteAction::NextAttention);
         assert_eq!(state.selected, 3);
         assert!(!state.rest.palette_open);
