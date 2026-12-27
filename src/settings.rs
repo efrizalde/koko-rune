@@ -10418,7 +10418,7 @@ fn omp_profile_field(s: &State, project: Option<&str>, inherit: &str, t: Tokens)
         .w(190.0),
     );
     if mode == 2 {
-        let stored = value.clone().unwrap_or_default();
+        let stored = value.unwrap_or_default();
         let edit_project = project.map(str::to_owned);
         let submit_project = project.map(str::to_owned);
         let blur_project = project.map(str::to_owned);
