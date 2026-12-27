@@ -19615,7 +19615,7 @@ mod tests {
             "settings-composer-flat",
             "settings-composer-legacy",
         ] {
-            let (x, _) = rt.find(key).unwrap_or_else(|| panic!("{key} card"));
+            let (x, _) = rt.find(key).expect(key);
             xs.push(x);
         }
         assert!(

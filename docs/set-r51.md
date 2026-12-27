@@ -106,4 +106,10 @@ sit on the Workspace appearance page).
 
 ## Gate
 
-- Pending at doc write; see lane report.
+- `cargo fmt` clean; `ohmyrust audit --changed`:
+  0 errors (pre-existing large-file/clone warnings).
+- Local test build OOM-killed under 12-lane
+  contention; local clippy `-j1` found the one real
+  lint (test `panic!`, fixed to `expect`). CI is the
+  full gate: fmt + clippy `-D warnings` + test +
+  no-JS/Python + snaps; run id in the lane report.
