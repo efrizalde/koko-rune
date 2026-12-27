@@ -891,7 +891,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     fn pick_default_ranks_muse_after_grok() {
         // v1 AGENT_ORDER with a muse slot present:
         // grok outranks muse, muse outranks omp/pi/agy,
@@ -921,6 +920,7 @@ mod tests {
         assert_eq!(pick_default(&kinds, &ready(&[]), 2), 2);
     }
 
+    #[test]
     fn default_crowned_inner_others_outer() {
         let geo = orbital_geo(1440.0, 778.0);
         // Codex + Claude + OpenCode ready, Cursor/agy not.

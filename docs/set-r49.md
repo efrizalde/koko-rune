@@ -89,6 +89,12 @@ shape change.
 - `cargo fmt` clean.
 - `ohmyrust audit --changed`: 0 errors (16
   pre-existing warnings in touched files).
-- clippy `-D warnings` + targeted tests: see lane
-  report (shared target lock under 12-lane
-  contention).
+- `cargo clippy --workspace --all-targets --
+  -D warnings` clean; targeted tests pass
+  (`uncatalogued_model_names_read_like_v1`,
+  `pick_default_ranks_muse_after_grok`,
+  `default_crowned_inner_others_outer`). First CI
+  run caught a duplicated `#[test]` from the test
+  insertion; fixed in the follow-up commit. Shared
+  target dir served a stale test binary once —
+  touched sources and re-ran to get the real 3.
