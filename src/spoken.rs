@@ -14,7 +14,9 @@
 //! `accessibility` feature is in rune's defaults, so the
 //! OS accessibility tree is live in the shipped build.
 //! The palette announcer already rides it, and settings
-//! search is wired here (`settings-announcer`). The rest
+//! search is wired here (`settings-announcer`), and the
+//! notes pane announcer in `dock.rs` (v1 `a29d4c6`
+//! notesPaneSpoken + fixPopoverSpoken send store). The rest
 //! land tested and unwired: each surface adds the same
 //! zero-size status element when its state is threaded
 //! to the render, and the copy cannot drift meanwhile.
@@ -1032,6 +1034,308 @@ pub(crate) fn worktree_cleanup_spoken(input: WorktreeCleanup<'_>) -> String {
         ));
     }
     lines.join(" ")
+}
+
+// ---- Notes dock pane (v1 a29d4c6 notesPaneSpoken.ts) ----
+
+/// One spoken notes section: every note in it, and the
+/// rows the dock shows after its caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NotesPaneSection<'a> {
+    pub label: &'a str,
+    pub count: usize,
+    pub shown: usize,
+}
+
+/// One notes category before the shown-row cap is applied.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NotesPaneGroup<'a> {
+    pub key: &'a str,
+    pub label: &'a str,
+    pub count: usize,
+}
+
+/// Spoken sections from every note, shown rows from the
+/// capped list. A category entirely past the cap still
+/// names its count with zero shown. Uncategorized notes
+/// alone keep the Recent label (v1 `notesPaneSpokenSections`).
+pub(crate) fn notes_pane_spoken_sections<'a>(
+    pinned: (usize, usize),
+    all: &[NotesPaneGroup<'a>],
+    shown: &[(&str, usize)],
+) -> Vec<NotesPaneSection<'a>> {
+    let recent_only = all.len() == 1 && all.first().is_some_and(|group| group.key == "other");
+    let mut sections = vec![NotesPaneSection {
+        label: "Pinned",
+        count: pinned.0,
+        shown: pinned.1,
+    }];
+    sections.extend(all.iter().map(|group| {
+        NotesPaneSection {
+            label: if recent_only { "Recent" } else { group.label },
+            count: group.count,
+            shown: shown
+                .iter()
+                .find(|(key, _)| *key == group.key)
+                .map_or(0, |(_, count)| *count),
+        }
+    }));
+    sections
+}
+
+/// Refill identity for one settled line: thread identity
+/// (machine plus thread in v1; thread ids are unique per
+/// machine only) joined to the line, so switching threads
+/// re-announces even when scope and counts match.
+pub(crate) fn notes_pane_spoken_key(thread_identity: &str, spoken: &str) -> String {
+    format!("{thread_identity}\0{spoken}")
+}
+
+/// Notes pane spoken inputs (v1 `notesPaneSpoken` args).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NotesPane<'a> {
+    pub loaded: bool,
+    pub failed: bool,
+    pub scope: &'a str,
+    pub sections: &'a [NotesPaneSection<'a>],
+}
+
+/// Spoken summary for the Notes dock pane: loading stays
+/// silent beside the Working row, a failed load with no
+/// rows beside its alert; settled rows speak counts by
+/// section.
+pub(crate) fn notes_pane_spoken(input: NotesPane<'_>) -> String {
+    let NotesPane {
+        loaded,
+        failed,
+        scope,
+        sections,
+    } = input;
+    if !loaded {
+        return String::new();
+    }
+    let total: usize = sections.iter().map(|section| section.count).sum();
+    if total == 0 {
+        return if failed {
+            String::new()
+        } else {
+            format!("No other notes for {scope}.")
+        };
+    }
+    let shown: usize = sections.iter().map(|section| section.shown).sum();
+    let parts: Vec<String> = sections
+        .iter()
+        .filter(|section| section.count > 0)
+        .map(|section| format!("{} {}", section.label, section.count))
+        .collect();
+    let capped = if shown < total {
+        format!(" Showing {shown} of {total}.")
+    } else {
+        String::new()
+    };
+    let noun = if total == 1 { "note" } else { "notes" };
+    format!(
+        "{total} other {noun} for {scope}.{capped} {}.",
+        parts.join(", ")
+    )
+}
+
+// ---- Fix with agent popover (v1 a29d4c6 fixPopoverSpoken.ts) ----
+
+/// Fix popover spoken inputs (v1 `fixPopoverSpoken` state).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FixPopover<'a> {
+    pub sending: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub blocked: bool,
+}
+
+/// What a screen reader hears from the Fix popover:
+/// failure wins word for word, then the pinned sending
+/// line, then the blocked line; idle stays silent.
+pub(crate) fn fix_popover_spoken(input: FixPopover<'_>) -> String {
+    let line = input.error.or(input.sending).unwrap_or(if input.blocked {
+        "That conversation is busy. Choose another or wait for it to finish."
+    } else {
+        ""
+    });
+    spoken_line(line)
+}
+
+/// Send identity keyed by canonical repository, run, and
+/// job, so member repositories with the same run/job ids
+/// stay independent (v1 JSON tuple, kept verbatim).
+pub(crate) fn fix_popover_send_identity(repo: &str, run_id: u64, job_id: u64) -> String {
+    serde_json::json!([repo, run_id, job_id]).to_string()
+}
+
+/// In-flight Fix send state (v1 `FixPopoverSendState`).
+/// A send outlives the popover that started it: switching
+/// job/run/project unmounts it, switching back remounts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FixPopoverSend {
+    pub busy: bool,
+    pub sending: Option<String>,
+    pub error: Option<String>,
+    pub choice: Option<String>,
+    pub owner: Option<String>,
+    /// Mounted popover instances, mount order (v1 Set).
+    pub mounted: Vec<String>,
+    pub completed_thread_id: Option<String>,
+    pub apply_to: Option<String>,
+    pub error_speaker: Option<String>,
+}
+
+/// The send store, keyed by identity (v1 module map;
+/// held by the caller here, no global). Listeners are
+/// the render loop's job in this shell.
+#[derive(Debug, Default)]
+pub(crate) struct FixPopoverSends {
+    sends: std::collections::HashMap<String, FixPopoverSend>,
+}
+
+impl FixPopoverSends {
+    pub(crate) fn get(&self, identity: &str) -> FixPopoverSend {
+        self.sends.get(identity).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn mount(&mut self, identity: &str, instance: &str) {
+        let state = self.sends.entry(identity.to_owned()).or_default();
+        if !state.mounted.iter().any(|mounted| mounted == instance) {
+            state.mounted.push(instance.to_owned());
+        }
+    }
+
+    pub(crate) fn unmount(&mut self, identity: &str, instance: &str) {
+        let Some(state) = self.sends.get_mut(identity) else {
+            return;
+        };
+        if !state.mounted.iter().any(|mounted| mounted == instance) {
+            return;
+        }
+        state.mounted.retain(|mounted| mounted != instance);
+        let remaining = state.mounted.first().cloned();
+        // Ownership follows a popover still mounted, or the
+        // remaining one could show a failure it can never
+        // speak / a success it can never claim.
+        if state.apply_to.as_deref() == Some(instance) {
+            state.apply_to = remaining.clone();
+        }
+        if state.error_speaker.as_deref() == Some(instance) {
+            state.error_speaker = remaining;
+        }
+        // A pending send survives with nobody mounted; a
+        // settled failure or unclaimed success is dropped
+        // once the last popover that could show it leaves.
+        if state.mounted.is_empty() && !state.busy {
+            self.sends.remove(identity);
+        }
+    }
+
+    pub(crate) fn begin(
+        &mut self,
+        identity: &str,
+        instance: &str,
+        sending: &str,
+        choice: &str,
+    ) -> bool {
+        let state = self.sends.entry(identity.to_owned()).or_default();
+        if state.busy {
+            return false;
+        }
+        state.busy = true;
+        state.sending = Some(sending.to_owned());
+        state.error = None;
+        state.choice = Some(choice.to_owned());
+        state.owner = Some(instance.to_owned());
+        state.completed_thread_id = None;
+        state.apply_to = None;
+        state.error_speaker = None;
+        true
+    }
+
+    pub(crate) fn settle(&mut self, identity: &str, thread_id: &str) {
+        let Some(state) = self.sends.get_mut(identity) else {
+            return;
+        };
+        if !state.busy {
+            return;
+        }
+        if state.mounted.is_empty() {
+            // Settled while nobody is looking: no yank.
+            self.sends.remove(identity);
+            return;
+        }
+        let apply_to = match &state.owner {
+            Some(owner) if state.mounted.contains(owner) => Some(owner.clone()),
+            _ => state.mounted.first().cloned(),
+        };
+        state.busy = false;
+        state.sending = None;
+        state.completed_thread_id = Some(thread_id.to_owned());
+        state.apply_to = apply_to;
+    }
+
+    pub(crate) fn fail(&mut self, identity: &str, error: &str) {
+        let Some(state) = self.sends.get_mut(identity) else {
+            return;
+        };
+        if !state.busy {
+            return;
+        }
+        let speaker = match &state.owner {
+            Some(owner) if state.mounted.contains(owner) => Some(owner.clone()),
+            _ => state.mounted.first().cloned(),
+        };
+        state.busy = false;
+        state.sending = None;
+        state.error = Some(error.to_owned());
+        state.owner = None;
+        state.error_speaker = speaker;
+    }
+
+    /// Only the popover mounted when the send settled may
+    /// claim the success, and only once.
+    pub(crate) fn claim(&mut self, identity: &str, instance: &str) -> Option<String> {
+        let state = self.sends.get_mut(identity)?;
+        if state.completed_thread_id.is_none() || state.apply_to.as_deref() != Some(instance) {
+            return None;
+        }
+        let claimed = state.completed_thread_id.take();
+        let mounted = std::mem::take(&mut state.mounted);
+        *state = FixPopoverSend {
+            mounted,
+            ..FixPopoverSend::default()
+        };
+        claimed
+    }
+
+    /// A failure that settled while away gets its speaker
+    /// on return, so the announcer transitions to it.
+    pub(crate) fn claim_error_speaker(&mut self, identity: &str, instance: &str) {
+        let Some(state) = self.sends.get_mut(identity) else {
+            return;
+        };
+        if state.error.is_none() || !state.mounted.iter().any(|mounted| mounted == instance) {
+            return;
+        }
+        if let Some(speaker) = &state.error_speaker
+            && state.mounted.contains(speaker)
+        {
+            return;
+        }
+        state.error_speaker = Some(instance.to_owned());
+    }
+
+    pub(crate) fn clear_error(&mut self, identity: &str) {
+        if let Some(state) = self.sends.get_mut(identity)
+            && state.error.is_some()
+            && !state.busy
+        {
+            state.error = None;
+            state.error_speaker = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2140,5 +2444,278 @@ mod dialog_tests {
             ),
             "Worktree removed. The folder is removed. Your conversation and source recovery ref remain available."
         );
+    }
+
+    // v1 a29d4c6 notesPaneSpoken.test.ts, verbatim cases.
+    #[test]
+    fn notes_pane_spoken_mirrors_v1_cases() {
+        let section = |label, count, shown| NotesPaneSection {
+            label,
+            count,
+            shown,
+        };
+        macro_rules! spoken {
+            ($loaded:expr, $failed:expr, $scope:expr, $sections:expr $(,)?) => {
+                notes_pane_spoken(NotesPane {
+                    loaded: $loaded,
+                    failed: $failed,
+                    scope: $scope,
+                    sections: $sections,
+                })
+            };
+        }
+        assert_eq!(spoken!(false, false, "Koko", &[]), "");
+        assert_eq!(
+            spoken!(false, false, "Koko", &[section("Recent", 2, 2)]),
+            ""
+        );
+        assert_eq!(spoken!(true, true, "Koko", &[section("Pinned", 0, 0)]), "");
+        assert_eq!(
+            spoken!(true, false, "Global", &[]),
+            "No other notes for Global."
+        );
+        assert_eq!(
+            spoken!(true, false, "Koko", &[section("Recent", 1, 1)]),
+            "1 other note for Koko. Recent 1."
+        );
+        assert_eq!(
+            spoken!(
+                true,
+                false,
+                "Koko",
+                &[
+                    section("Pinned", 2, 2),
+                    section("Decisions", 3, 3),
+                    section("Recent", 0, 0),
+                ],
+            ),
+            "5 other notes for Koko. Pinned 2, Decisions 3."
+        );
+        assert_eq!(
+            spoken!(
+                true,
+                false,
+                "Koko",
+                &[section("Pinned", 10, 8), section("Recent", 52, 42)],
+            ),
+            "62 other notes for Koko. Showing 50 of 62. Pinned 10, Recent 52."
+        );
+        assert_eq!(
+            spoken!(true, true, "Koko", &[section("Recent", 2, 2)]),
+            "2 other notes for Koko. Recent 2."
+        );
+        // A category entirely past the cap still names its
+        // count in the true total.
+        let group = |key, label, count| NotesPaneGroup { key, label, count };
+        let sections = notes_pane_spoken_sections(
+            (0, 0),
+            &[
+                group("decision", "Decisions", 5),
+                group("other", "Other", 55),
+            ],
+            &[("other", 50)],
+        );
+        assert_eq!(
+            sections,
+            vec![
+                section("Pinned", 0, 0),
+                section("Decisions", 5, 0),
+                section("Other", 55, 50),
+            ]
+        );
+        assert_eq!(
+            spoken!(true, false, "Koko", &sections),
+            "60 other notes for Koko. Showing 50 of 60. Decisions 5, Other 55."
+        );
+        // Uncategorized alone keeps Recent; pinned whole
+        // past its cap.
+        let sections =
+            notes_pane_spoken_sections((10, 8), &[group("other", "Other", 52)], &[("other", 42)]);
+        assert_eq!(
+            spoken!(true, false, "Koko", &sections),
+            "62 other notes for Koko. Showing 50 of 62. Pinned 10, Recent 52."
+        );
+        // Identical thread ids on different machines refill.
+        let line = "5 other notes for Koko. Pinned 2, Decisions 3.";
+        assert_ne!(
+            notes_pane_spoken_key("machine-two\0thread", line),
+            notes_pane_spoken_key("machine-one\0thread", line)
+        );
+        assert_eq!(
+            notes_pane_spoken_key("machine-one\0thread", line),
+            notes_pane_spoken_key("machine-one\0thread", line)
+        );
+    }
+
+    // v1 a29d4c6 fixPopoverSpoken.test.ts, verbatim cases.
+    #[test]
+    fn fix_popover_spoken_mirrors_v1_cases() {
+        assert_eq!(
+            fix_popover_spoken(FixPopover {
+                sending: None,
+                error: None,
+                blocked: false
+            }),
+            ""
+        );
+        assert_eq!(
+            fix_popover_spoken(FixPopover {
+                sending: None,
+                error: None,
+                blocked: true
+            }),
+            "That conversation is busy. Choose another or wait for it to finish."
+        );
+        let sending = Some("Sending the build failure to a new conversation.");
+        assert_eq!(
+            fix_popover_spoken(FixPopover {
+                sending,
+                error: None,
+                blocked: true
+            }),
+            "Sending the build failure to a new conversation."
+        );
+        assert_eq!(
+            fix_popover_spoken(FixPopover {
+                sending,
+                error: Some("Could not send the failure"),
+                blocked: false
+            }),
+            "Could not send the failure."
+        );
+    }
+
+    #[test]
+    fn fix_popover_send_store_mirrors_v1_cases() {
+        let mut sends = FixPopoverSends::default();
+        // Away and back during a send: busy, no duplicate,
+        // success claimed once by the returning popover.
+        let id = "project:run:job-away-back";
+        sends.mount(id, "first");
+        assert!(sends.begin(
+            id,
+            "first",
+            "Sending the build failure to a new conversation.",
+            "new"
+        ));
+        sends.unmount(id, "first");
+        assert!(sends.get(id).busy);
+        sends.mount(id, "second");
+        assert!(sends.get(id).busy);
+        assert!(!sends.begin(id, "second", "Sending again.", "new"));
+        sends.settle(id, "thread-1");
+        assert_eq!(sends.claim(id, "first"), None);
+        assert_eq!(sends.claim(id, "second").as_deref(), Some("thread-1"));
+        assert_eq!(sends.claim(id, "second"), None);
+        assert!(!sends.get(id).busy);
+        sends.unmount(id, "second");
+
+        // Success settling while away claims no navigation.
+        let id = "project:run:job-success-away";
+        sends.mount(id, "first");
+        assert!(sends.begin(id, "first", "Sending.", "new"));
+        sends.unmount(id, "first");
+        sends.settle(id, "thread-2");
+        sends.mount(id, "second");
+        assert!(!sends.get(id).busy);
+        assert_eq!(sends.get(id).completed_thread_id, None);
+        assert_eq!(sends.claim(id, "second"), None);
+        sends.unmount(id, "second");
+
+        // Failure settling while away is kept and spoken by
+        // the returning popover; leaving drops it.
+        let id = "project:run:job-failure-away";
+        sends.mount(id, "first");
+        assert!(sends.begin(id, "first", "Sending.", "thread-3"));
+        sends.unmount(id, "first");
+        sends.fail(id, "Could not send the failure.");
+        assert_eq!(
+            sends.get(id).error.as_deref(),
+            Some("Could not send the failure.")
+        );
+        assert_eq!(sends.get(id).error_speaker, None);
+        sends.mount(id, "second");
+        assert_eq!(sends.get(id).choice.as_deref(), Some("thread-3"));
+        sends.claim_error_speaker(id, "second");
+        assert_eq!(sends.get(id).error_speaker.as_deref(), Some("second"));
+        sends.unmount(id, "second");
+        sends.mount(id, "third");
+        assert_eq!(sends.get(id).error, None);
+        sends.unmount(id, "third");
+
+        // Member repositories, same run/job ids: independent.
+        let repo_a = fix_popover_send_identity("project/member-a", 42, 1);
+        let repo_b = fix_popover_send_identity("project/member-b", 42, 1);
+        assert_ne!(repo_a, repo_b);
+        sends.mount(&repo_a, "repo-a");
+        assert!(sends.begin(&repo_a, "repo-a", "Sending.", "thread-a"));
+        sends.fail(&repo_a, "Could not send the failure.");
+        sends.mount(&repo_b, "repo-b");
+        assert!(!sends.get(&repo_b).busy);
+        assert_eq!(sends.get(&repo_b).error, None);
+        assert_eq!(sends.get(&repo_b).choice, None);
+        assert!(sends.begin(&repo_b, "repo-b", "Sending.", "new"));
+        sends.settle(&repo_b, "thread-b");
+        assert_eq!(sends.claim(&repo_b, "repo-b").as_deref(), Some("thread-b"));
+        assert_eq!(
+            sends.get(&repo_a).error.as_deref(),
+            Some("Could not send the failure.")
+        );
+        sends.unmount(&repo_a, "repo-a");
+        sends.unmount(&repo_b, "repo-b");
+
+        // Speaker and claim transfer to a remaining popover.
+        let id = fix_popover_send_identity("project/member-a", 43, 1);
+        sends.mount(&id, "owner");
+        sends.mount(&id, "remaining");
+        assert!(sends.begin(&id, "owner", "Sending.", "new"));
+        sends.fail(&id, "Could not send the failure.");
+        assert_eq!(sends.get(&id).error_speaker.as_deref(), Some("owner"));
+        sends.unmount(&id, "owner");
+        assert_eq!(sends.get(&id).error_speaker.as_deref(), Some("remaining"));
+        sends.mount(&id, "returning");
+        sends.claim_error_speaker(&id, "returning");
+        assert_eq!(sends.get(&id).error_speaker.as_deref(), Some("remaining"));
+        sends.unmount(&id, "remaining");
+        assert_eq!(sends.get(&id).error_speaker.as_deref(), Some("returning"));
+        sends.unmount(&id, "returning");
+
+        let id = fix_popover_send_identity("project/member-a", 44, 1);
+        sends.mount(&id, "owner");
+        sends.mount(&id, "remaining");
+        assert!(sends.begin(&id, "owner", "Sending.", "new"));
+        sends.settle(&id, "thread-5");
+        assert_eq!(sends.get(&id).apply_to.as_deref(), Some("owner"));
+        sends.unmount(&id, "owner");
+        assert_eq!(sends.get(&id).apply_to.as_deref(), Some("remaining"));
+        sends.mount(&id, "returning");
+        assert_eq!(sends.claim(&id, "returning"), None);
+        assert_eq!(sends.claim(&id, "remaining").as_deref(), Some("thread-5"));
+        assert_eq!(sends.claim(&id, "remaining"), None);
+        sends.unmount(&id, "remaining");
+        sends.unmount(&id, "returning");
+
+        // Another job identity is unaffected by a pending send.
+        let (id, other) = ("project:run:job-one", "project:other-run:job-two");
+        sends.mount(id, "first");
+        sends.mount(other, "second");
+        assert!(sends.begin(id, "first", "Sending.", "new"));
+        assert!(!sends.get(other).busy);
+        assert!(sends.begin(other, "second", "Sending.", "new"));
+        sends.fail(id, "Could not send the failure.");
+        sends.settle(other, "thread-4");
+        assert_eq!(sends.claim(other, "second").as_deref(), Some("thread-4"));
+        sends.unmount(id, "first");
+        sends.unmount(other, "second");
+
+        // Clearing a settled failure drops line and speaker.
+        let id = "project:run:job-clear";
+        sends.mount(id, "first");
+        assert!(sends.begin(id, "first", "Sending.", "new"));
+        sends.fail(id, "Could not send the failure.");
+        sends.clear_error(id);
+        assert_eq!(sends.get(id).error, None);
+        assert_eq!(sends.get(id).error_speaker, None);
+        sends.unmount(id, "first");
     }
 }

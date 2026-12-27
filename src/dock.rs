@@ -20,8 +20,8 @@
 use std::collections::HashMap;
 
 use rune::{
-    Color, El, Icon, Key, KeyEvent, Mods, ScrollSpec, Span, TextEdit, col, el, icon, rich, row,
-    text_input,
+    Color, El, Icon, Key, KeyEvent, LiveRegion, Mods, ScrollSpec, Span, TextEdit, col, el, icon,
+    rich, row, text_input,
 };
 
 use crate::diff_comments::{self, DiffComment, LineKind, Side};
@@ -43,6 +43,9 @@ use crate::file_preview::{
 };
 use crate::front_matter::{self, EntryKind as FmKind};
 use crate::markdown_preview::{self, Expected, MoveKey, Segment};
+use crate::spoken::{
+    NotesPane, NotesPaneGroup, notes_pane_spoken, notes_pane_spoken_key, notes_pane_spoken_sections,
+};
 use crate::{ALERT, CHECK, State, Tokens, font, glyph, hue, label};
 
 /// Dock width at the 1280x820 parity size (v1 default 538,
@@ -13030,7 +13033,25 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
     }
     let project = &dock.project_name;
     let mut list = col().key("dock-notes-list").w_full();
+    // Spoken summary (v1 a29d4c6 notesPaneSpoken): counts
+    // by section for the announcer below; seeded counts
+    // are the painted rows.
+    let mut spoken = String::new();
     if dock.seeded {
+        spoken = notes_pane_spoken(NotesPane {
+            loaded: true,
+            failed: false,
+            scope: project,
+            sections: &notes_pane_spoken_sections(
+                (PINNED_NOTES.len(), PINNED_NOTES.len()),
+                &[NotesPaneGroup {
+                    key: "other",
+                    label: "Other",
+                    count: RECENT_NOTES.len(),
+                }],
+                &[("other", RECENT_NOTES.len())],
+            ),
+        });
         list = list.child(notes_section("Pinned", Some(PINNED_NOTES.len()), 0.0, t));
         for note in &PINNED_NOTES {
             list = list.child(note_row(
@@ -13100,8 +13121,47 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
                         )
                     })
                     .collect();
+                let pinned_shown = pinned.len().min(8);
                 pinned.truncate(8);
                 recent.truncate(50usize.saturating_sub(pinned.len()));
+                // v1 groupNotes omits empty categories, so
+                // uncategorized alone reads as Recent.
+                let groups: Vec<NotesPaneGroup<'_>> = NOTE_GROUPS
+                    .iter()
+                    .zip(&group_counts)
+                    .filter(|(_, (_, count))| *count > 0)
+                    .map(|((key, label), (_, count))| NotesPaneGroup {
+                        key,
+                        label,
+                        count: *count,
+                    })
+                    .collect();
+                let shown: Vec<(&str, usize)> = NOTE_GROUPS
+                    .iter()
+                    .map(|(key, _)| {
+                        (
+                            *key,
+                            recent.iter().filter(|n| note_group_key(n) == *key).count(),
+                        )
+                    })
+                    .collect();
+                let scope = if dock.project_id.is_empty() {
+                    "Global"
+                } else if dock.project_name.is_empty() {
+                    "this project"
+                } else {
+                    &dock.project_name
+                };
+                spoken = notes_pane_spoken(NotesPane {
+                    loaded: true,
+                    failed: dock.notes.error().is_some(),
+                    scope,
+                    sections: &notes_pane_spoken_sections(
+                        (pinned_count, pinned_shown),
+                        &groups,
+                        &shown,
+                    ),
+                });
                 let history_since = dock.notes_history_since.as_deref();
                 let row_el = |note: &NoteRow| {
                     let title = if note.title.trim().is_empty() {
@@ -13197,6 +13257,21 @@ fn notes_pane(dock: &Dock, t: Tokens) -> El {
         .grow(1.0)
         .w_full()
         .min_h(0.0)
+        // Announcer (v1 role status, aria-live polite,
+        // zero-size): keyed by thread plus line so a thread
+        // switch remounts it even when counts and scope
+        // match (v1 clear-then-fill refill identity; the
+        // 50ms fill beat has no render-loop seam here).
+        .child(
+            el().key(format!(
+                "dock-notes-announcer-{}",
+                notes_pane_spoken_key(&dock.thread_id, &spoken)
+            ))
+            .role("status")
+            .live_region(LiveRegion::Polite)
+            .label(spoken)
+            .size(0.0, 0.0),
+        )
         .child(
             row()
                 .h(36.0)
