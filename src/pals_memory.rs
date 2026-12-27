@@ -19,7 +19,12 @@
 //! for the drawer lane to mount. `memory.changed`
 //! re-reads the named scope's loaded lists + scopes
 //! (r37); delete asks the v1 420 AlertDialog over
-//! the mounting surface (r50); toast paint is owed
+//! the mounting surface (r50); the scope Select
+//! popover takes v1 kit-Select keyboard (r51:
+//! highlight clamped, Enter/Space pick, Escape/Tab
+//! close) and the memory-scope/memory-entries
+//! settings-search entries land here; toast paint
+//! is owed
 //! (docs/pals-memory-r36.md).
 
 use rune::{Color, El, Icon, TextEdit, col, el, icon, row, text_input};
@@ -520,6 +525,10 @@ pub struct MemoryState {
     pub notice: Option<String>,
     /// Scope picker menu open (Settings > Memory).
     pub scope_menu_open: bool,
+    /// Highlighted scope row while the picker is open
+    /// (v1 kit Select `active`); seeded scenes open
+    /// the menu directly with the current scope (0).
+    pub scope_active: usize,
 }
 
 impl Default for MemoryState {
@@ -537,6 +546,7 @@ impl Default for MemoryState {
             receipt_open: false,
             notice: None,
             scope_menu_open: false,
+            scope_active: 0,
         }
     }
 }
@@ -619,6 +629,51 @@ impl MemoryState {
             }
         }
         calls
+    }
+
+    /// Scope trigger press (v1 Select onClick): opens
+    /// the popover highlighting the shown scope, or
+    /// closes it when already open.
+    pub fn toggle_scope_menu(&mut self) {
+        if self.scope_menu_open {
+            self.scope_menu_open = false;
+            return;
+        }
+        self.scope_active = self
+            .current()
+            .and_then(|current| {
+                self.scopes
+                    .iter()
+                    .position(|info| info.scope == current.scope)
+            })
+            .unwrap_or(0);
+        self.scope_menu_open = true;
+    }
+
+    /// Highlight move (v1 Select `move`): clamps at
+    /// both ends, never wraps; Home/End arrive as
+    /// `isize::MIN/MAX` sentinels folded by the clamp.
+    pub fn move_scope_active(&mut self, step: isize) {
+        if !self.scope_menu_open {
+            return;
+        }
+        let last = self.scopes.len().saturating_sub(1);
+        self.scope_active = self
+            .scope_active
+            .saturating_add_signed(step.clamp(-64, 64))
+            .min(last);
+    }
+
+    /// Highlighted row picked (v1 Select Enter/Space
+    /// `pick`): same commit as a row press; a stale
+    /// highlight past the scopes only closes.
+    pub fn pick_scope_active(&mut self) -> Vec<MemCall> {
+        let Some(info) = self.scopes.get(self.scope_active) else {
+            self.scope_menu_open = false;
+            return Vec::new();
+        };
+        let key = info.scope.key();
+        self.choose_scope(&key)
     }
 
     /// Scope picker row picked (v1 Select onChange):
@@ -1132,8 +1187,7 @@ pub fn pane(s: &State, t: Tokens) -> Vec<El> {
             &title,
             &desc,
             select("memory-scope", &title, t, |s: &mut State| {
-                let memory = &mut s.settings.memory;
-                memory.scope_menu_open = !memory.scope_menu_open;
+                s.settings.memory.toggle_scope_menu();
             }),
             t,
         )],
@@ -1177,7 +1231,7 @@ fn scope_menu(memory: &MemoryState, current: &ScopeInfo, t: Tokens) -> El {
         .fill(t.popover)
         .border(1.0, t.wash(0.08))
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.14));
-    for info in &memory.scopes {
+    for (index, info) in memory.scopes.iter().enumerate() {
         let key = info.scope.key();
         let title = if info.scope == Scope::User {
             "About you".to_owned()
@@ -1198,6 +1252,7 @@ fn scope_menu(memory: &MemoryState, current: &ScopeInfo, t: Tokens) -> El {
             }
         );
         let checked = info.scope == current.scope;
+        let active = index == memory.scope_active;
         menu = menu.child(
             row()
                 .key(format!("memory-scope-option-{key}"))
@@ -1210,7 +1265,13 @@ fn scope_menu(memory: &MemoryState, current: &ScopeInfo, t: Tokens) -> El {
                 .px(8.0)
                 .radius(6.0)
                 .hover(t.wash(0.037))
+                .fill(if active {
+                    t.wash(0.037)
+                } else {
+                    Color::TRANSPARENT
+                })
                 .on_press(move |s: &mut State| {
+                    s.settings.memory.scope_active = index;
                     let calls = s.settings.memory.choose_scope(&key);
                     queue(s, calls);
                 })
@@ -2122,6 +2183,39 @@ mod tests {
         assert!(state.choose_scope("pal:ghost").is_empty());
         assert!(!state.scope_menu_open);
         assert_eq!(state.chosen, "pal:riri");
+        // Trigger toggles, highlighting the shown scope
+        // (riri, index 1 in the seed); highlight clamps
+        // at both ends and Enter-pick commits it.
+        state.toggle_scope_menu();
+        assert!(state.scope_menu_open && state.scope_active == 1);
+        state.move_scope_active(1);
+        assert_eq!(state.scope_active, 1, "clamped at last");
+        state.move_scope_active(isize::MIN);
+        assert_eq!(state.scope_active, 0, "Home");
+        state.move_scope_active(isize::MAX);
+        assert_eq!(state.scope_active, 1, "End");
+        let calls = state.pick_scope_active();
+        assert!(calls.is_empty(), "shown scope pick is a noop");
+        assert!(!state.scope_menu_open);
+        state.toggle_scope_menu();
+        state.move_scope_active(-1);
+        let calls = state.pick_scope_active();
+        assert_eq!(
+            calls,
+            [MemCall::List {
+                slot: Slot::Settings,
+                scope: Scope::User,
+            }]
+        );
+        assert_eq!(state.chosen, "user");
+        // Closed menu: moves are inert, trigger reopens
+        // on the now-shown scope, second press closes.
+        state.move_scope_active(1);
+        assert_eq!(state.scope_active, 0);
+        state.toggle_scope_menu();
+        assert!(state.scope_menu_open && state.scope_active == 0);
+        state.toggle_scope_menu();
+        assert!(!state.scope_menu_open);
     }
 
     #[test]

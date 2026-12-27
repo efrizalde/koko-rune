@@ -7435,6 +7435,48 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
         crate::settings::close_factory_reset(s);
         return true;
     }
+    if s.settings.open && s.settings.memory.scope_menu_open {
+        // Memory scope popover (v1 kit Select keyboard,
+        // settings/Memory.tsx Select): Escape/Tab close
+        // without leaving Settings, arrows/Home/End
+        // move the highlight clamped, Enter/Space pick
+        // the highlighted scope. Innermost wins.
+        match ev.key {
+            Key::Escape | Key::Tab => {
+                s.settings.memory.scope_menu_open = false;
+                return true;
+            }
+            Key::Down => {
+                s.settings.memory.move_scope_active(1);
+                return true;
+            }
+            Key::Up => {
+                s.settings.memory.move_scope_active(-1);
+                return true;
+            }
+            Key::Home => {
+                s.settings.memory.move_scope_active(isize::MIN);
+                return true;
+            }
+            Key::End => {
+                s.settings.memory.move_scope_active(isize::MAX);
+                return true;
+            }
+            Key::Enter => {
+                for call in s.settings.memory.pick_scope_active() {
+                    s.settings.queue_call(crate::settings::Call::Memory(call));
+                }
+                return true;
+            }
+            Key::Text(ref text) if text == " " => {
+                for call in s.settings.memory.pick_scope_active() {
+                    s.settings.queue_call(crate::settings::Call::Memory(call));
+                }
+                return true;
+            }
+            _ => {}
+        }
+    }
     if s.settings.open && s.settings.select_menu.is_some() {
         // Select popover (v1 kit Select keyboard):
         // Escape/Tab close, arrows/Home/End move the
