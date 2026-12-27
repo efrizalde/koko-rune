@@ -14132,9 +14132,9 @@ fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
     let visible: Vec<&crate::storage_rpc::Worktree> = in_project
         .iter()
         .copied()
-        .filter(|row| match st.wt_show {
-            1 => row.health == WorktreeHealth::Safe,
-            2 => row.health != WorktreeHealth::Safe,
+        .filter(|wt| match st.wt_show {
+            1 => wt.health == WorktreeHealth::Safe,
+            2 => wt.health != WorktreeHealth::Safe,
             _ => true,
         })
         .collect();
@@ -14275,8 +14275,8 @@ fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
             ));
         }
         for &at in &group.2 {
-            let row = &visible_owned[at];
-            let size = match row.estimated_bytes {
+            let wt = &visible_owned[at];
+            let size = match wt.estimated_bytes {
                 None => "Measuring…".to_owned(),
                 Some(bytes) if bytes > 0 => format_bytes(bytes),
                 Some(_) => String::new(),
@@ -14284,10 +14284,10 @@ fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
             let status = col()
                 .gap(2.0)
                 .child(row().justify_end().child(label(
-                    row.health.label(),
+                    wt.health.label(),
                     13.0,
                     500.0,
-                    if row.health == WorktreeHealth::Safe {
+                    if wt.health == WorktreeHealth::Safe {
                         t.green
                     } else {
                         t.dim(0.62)
@@ -14299,9 +14299,9 @@ fn worktrees_section(s: &State, t: Tokens) -> Option<El> {
                         .child(label(&size, 13.0, 400.0, t.dim(0.62))),
                 );
             painted.push(storage_row(
-                &row.branch,
-                col().gap(2.0).child(storage_desc(&row.detail(), t)).child(
-                    label(&row.path, 12.0, 400.0, t.dim(0.45))
+                &wt.branch,
+                col().gap(2.0).child(storage_desc(&wt.detail(), t)).child(
+                    label(&wt.path, 12.0, 400.0, t.dim(0.45))
                         .font(font(12.0, 400.0).lh(18.0))
                         .truncate()
                         .w(451.0)
