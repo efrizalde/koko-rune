@@ -2200,7 +2200,7 @@ fn pals_effect(s: &mut State, effect: pals_ui::Effect, tx: Option<&mut Tx>) {
                 },
                 None,
             );
-            pals_effect(s, pals_ui::Effect::OpenSettings(pal_id.clone()), None);
+            pals_effect(s, pals_ui::Effect::OpenSettings(pal_id), None);
             if let Some(drawer) = &mut s.pals_settings {
                 drawer.page = pals_settings::Page::ChatApps;
             }
@@ -2455,7 +2455,7 @@ fn pals_detail_action(s: &mut State, action: pals_detail::Action) {
             }
         }
         pals_detail::Action::Settings { pal_id, page } => {
-            pals_effect(s, pals_ui::Effect::OpenSettings(pal_id.clone()), None);
+            pals_effect(s, pals_ui::Effect::OpenSettings(pal_id), None);
             if let Some(drawer) = &mut s.pals_settings {
                 drawer.page = page;
             }

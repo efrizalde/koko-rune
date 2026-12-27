@@ -268,11 +268,13 @@ fn step_pill(num: u8, words: &str, active: On, done: On, t: Tokens) -> El {
     pill.child(label(&format!("{num}. {words}"), 11.5, 500.0, fg))
 }
 
-/// v1 kit ghost button (no fill at rest).
-fn ghost_button(
+/// v1 kit ghost/secondary button (ghost: no fill
+/// at rest; secondary: quiet wash).
+fn nav_button(
     key: &str,
     words: &str,
     glyph_icon: Option<&'static Icon>,
+    filled: On,
     enabled: On,
     t: Tokens,
     on_press: fn(&mut State),
@@ -287,6 +289,11 @@ fn ghost_button(
         .gap(6.0)
         .px(12.0)
         .radius(8.0)
+        .fill(if filled == On::Yes {
+            t.wash(if t.dark { 0.075 } else { 0.05 })
+        } else {
+            Color::TRANSPARENT
+        })
         .opacity(if enabled { 1.0 } else { 0.45 });
     if let Some(glyph_icon) = glyph_icon {
         el = el.child(icon(glyph_icon, 13.0).color(t.dim(0.72)));
@@ -432,7 +439,14 @@ fn toggle_line(
 /// The four capability switches (v1 `ToggleLine`
 /// rows with hairlines between).
 fn toggles(form: &Form, t: Tokens) -> El {
-    let rows: [(&str, &str, &str, bool, fn(&mut State)); 4] = [
+    type ToggleRow = (
+        &'static str,
+        &'static str,
+        &'static str,
+        bool,
+        fn(&mut State),
+    );
+    let rows: [ToggleRow; 4] = [
         (
             "onboarding-toggle-memory",
             "Memory",
@@ -590,10 +604,11 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
                             },
                         )))
                         .child(el().grow(1.0))
-                        .child(ghost_button(
+                        .child(nav_button(
                             "onboarding-custom-pal",
                             "Create custom Pal",
                             Some(&PLUS),
+                            On::No,
                             (!busy).into(),
                             t,
                             |s: &mut State| s.pals_ui.onboarding_custom(),
@@ -718,19 +733,21 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     }
     let mut footer = row().items_center().justify_between().gap(8.0);
     footer = footer.child(if form.step == 1 {
-        ghost_button(
+        nav_button(
             "onboarding-skip",
             "Skip for now",
             None,
+            On::No,
             (!busy).into(),
             t,
             |s: &mut State| s.pals_ui.dismiss_onboarding(),
         )
     } else {
-        button(
+        nav_button(
             "onboarding-back",
             "Back",
-            On::No,
+            Some(&ARROW_LEFT),
+            On::Yes,
             (!busy).into(),
             t,
             |s: &mut State| {
@@ -742,10 +759,11 @@ pub fn overlay(s: &State, t: Tokens) -> Option<El> {
     });
     let mut right = row().gap(8.0);
     if form.step == 2 {
-        right = right.child(ghost_button(
+        right = right.child(nav_button(
             "onboarding-skip",
             "Skip for now",
             None,
+            On::No,
             (!busy).into(),
             t,
             |s: &mut State| s.pals_ui.dismiss_onboarding(),

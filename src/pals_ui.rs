@@ -4385,6 +4385,10 @@ pub(crate) fn disc_color(hue: u32) -> Color {
 
 /// Avatar disc from a full Pal profile (settings
 /// header/profile), same paint as the card's.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the inputs are independent v1 PalAvatarView props; a bundle struct would add a type v1 does not have"
+)]
 pub(crate) fn avatar_for(
     name: &str,
     id: &str,
