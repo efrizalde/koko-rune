@@ -151,9 +151,28 @@ static TERM: Icon = glyph(
     "terminal",
     r#"<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
+/// Find-bar glyphs at v1 artwork (7d6028d): prev/next
+/// are Line `chevron-up`/`chevron-down` (M6..18, stroke
+/// 1.75), close/clear are identity `cancel-01` (Current
+/// duotone set in every pack, M6..18 stroke 2.66), and
+/// the field lead is Line `search-01` (circle c10.5 r7,
+/// stroke 1.75). The shared CHEV_D/X/SEARCH marks paint
+/// wider/thicker and cost Δ8 in the find header.
 static CHEV_U: Icon = glyph(
     "chevron-up",
-    r#"<path d="m5.5 14.5 6.5-6.5 6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<path d="M6 15 L12 9 L18 15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static FIND_CHEV_D: Icon = glyph(
+    "find-chevron-down",
+    r#"<path d="M6 9 L12 15 L18 9" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static FIND_X: Icon = glyph(
+    "find-cancel",
+    r#"<path d="M18 6L6 18M18 18L6 6" fill="none" stroke="currentColor" stroke-width="2.66" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static FIND_SEARCH: Icon = glyph(
+    "find-search",
+    r#"<path d="M17.5 10.5 A7 7 0 1 1 3.5 10.5 A7 7 0 1 1 17.5 10.5 Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.6 15.6 L20.5 20.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 /// Key (v1 `key-01` Current artwork): palette
 /// `secret-add` glyph.
@@ -9197,7 +9216,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                         .px(10.0)
                         .radius(9.0)
                         .fill(field)
-                        .child(icon(&SEARCH, 14.0).color(t.dim(0.34)))
+                        .child(icon(&FIND_SEARCH, 14.0).color(t.dim(0.34)))
                         .child(
                             text_input(&s.rest.find_query, font(13.0, 400.0).lh(16.0))
                                 .single_line()
@@ -9251,7 +9270,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                                     s.rest.find_searched.clear();
                                     s.rest.find_target = None;
                                 })
-                                .child(icon(&X, 9.0).color(if t.dark {
+                                .child(icon(&FIND_X, 9.0).color(if t.dark {
                                     hue(0x0018_1818)
                                 } else {
                                     Color::WHITE
@@ -9287,7 +9306,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                 ))
                 .child(find_btn(
                     "thread-find-next",
-                    &CHEV_D,
+                    &FIND_CHEV_D,
                     "Next match",
                     t,
                     t.dim(if rows.is_empty() { 0.34 } else { 0.55 }),
@@ -9299,7 +9318,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                 ))
                 .child(find_btn(
                     "thread-find-close",
-                    &X,
+                    &FIND_X,
                     "Close find",
                     t,
                     t.dim(0.55),
