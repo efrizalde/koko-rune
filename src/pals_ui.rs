@@ -4568,12 +4568,6 @@ pub(crate) fn avatar_sized(pal: &Pal, size: f32, radius: f32, ring: Option<Mark>
     }
 }
 
-/// Hue disc fill for a swatch/avatar (v1 `oklch` disc).
-pub(crate) fn disc_color(hue: u32) -> Color {
-    #[expect(clippy::cast_possible_wrap, reason = "hue is 0..=359")]
-    oklch_disc(hue as i32)
-}
-
 /// Avatar disc from a full Pal profile (settings
 /// header/profile), same paint as the card's.
 #[expect(
