@@ -63,11 +63,18 @@ not assumed.
 
 ## Measured
 
-CI gate + Δ8 re-measure recorded at lane end in the
-lane report (linux fmt/clippy `-D warnings`/test/snaps;
-terminal + find frames vs `reference-7d6028d`).
-No parity gain claimed; the claim is the behaviour,
-with no regression.
+CI `52038424927` linux green at `e614677` (fmt +
+clippy `-D warnings` + workspace test + snaps 107;
+windows still in progress at record time, no windows
+claim; local test lock-starved by parallel lanes, CI
+is the gate). Snaps from that run, Δ8 vs
+`reference-7d6028d`: terminal light 95.4891 (47346 bad
+px), dark 95.1895 (50491); find light 95.6563 (45591),
+dark 95.3520 (48785) — at/above the r46 lane numbers
+(terminal 95.48/95.18, find 95.6509/95.3465; small
+deltas are other r46 lanes merged since), no
+regression. No parity gain claimed; the claim is the
+behaviour.
 
 ## Left (named, not hidden)
 
