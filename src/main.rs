@@ -15177,13 +15177,17 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 // border pixel (v1 borderLight, not card edge).
                 card = card.child(el().key("dock-divider").w(1.0).fill(t.border_light()));
             }
-            // A Pal thread's dock is the Pal detail pane,
+            // A group chat's dock is Group Details and a
+            // Pal thread's dock is the Pal detail pane,
             // never the thread dock (v1 Dock.tsx).
-            card = card.child(match current_pal(s) {
-                Some(pal) => {
-                    pals_detail::view(s, pal, pal_mark_live(s, pal), &current_thread_id(s), t)
-                }
-                None => dock::view(&s.dock, &s.features.follow, t),
+            card = card.child(match pals_group_chat::detail_pane(s, t) {
+                Some(pane) => pane,
+                None => match current_pal(s) {
+                    Some(pal) => {
+                        pals_detail::view(s, pal, pal_mark_live(s, pal), &current_thread_id(s), t)
+                    }
+                    None => dock::view(&s.dock, &s.features.follow, t),
+                },
             });
         }
     }
@@ -17830,6 +17834,18 @@ fn main() {
                     group.speaking.clear();
                 }
             }),
+            ("pals-group-detail", |s: &mut State| {
+                s.mode = Mode::Light;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_group_chat();
+                s.dock.open = true;
+            }),
+            ("pals-group-detail-dark", |s: &mut State| {
+                s.mode = Mode::Dark;
+                s.conn = daemon::Conn::Connected;
+                s.pals_ui = pals_ui::PalsUi::seeded_group_chat();
+                s.dock.open = true;
+            }),
             ("pals-remote", |s: &mut State| {
                 s.mode = Mode::Light;
                 s.conn = daemon::Conn::Connected;
@@ -20090,6 +20106,73 @@ mod tests {
             }),
             "row press asks for the jump"
         );
+    }
+
+    #[test]
+    fn group_detail_pane_paints_and_presses_are_real() {
+        // v1 GroupDetailPane: dock content in a group
+        // chat; member press opens the Pal, Edit opens
+        // the settings sheet, close shuts the dock.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = State {
+            mode: Mode::Light,
+            conn: daemon::Conn::Connected,
+            pals_ui: pals_ui::PalsUi::seeded_group_chat(),
+            ..State::default()
+        };
+        // One muted member + one who left the roster.
+        if let Some(group) = state.pals_ui.groups.first_mut() {
+            group.members[2].active = false;
+            group.members.push(pals_ui::Member {
+                pal_id: "ghost".into(),
+                active: false,
+                model: None,
+            });
+        }
+        state.dock.open = true;
+        let mut rt = Runtime::new(state, view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        for key in [
+            "group-detail-pane",
+            "group-detail-identity",
+            "group-detail-members",
+            "group-detail-member-riri",
+            "group-detail-member-ghost",
+            "group-detail-rules",
+            "group-detail-settings",
+            "group-detail-close",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} paints");
+        }
+        let (x, y) = rt.find("group-detail-member-rhea").expect("member row");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+        assert_eq!(
+            rt.state.pals_ui.intent,
+            Some(pals_ui::Intent::OpenPal("rhea".into())),
+            "member press queues pals.open"
+        );
+        rt.state.pals_ui.intent = None;
+        let (x, y) = rt.find("group-detail-settings").expect("edit settings");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert!(
+            rt.state.pals_ui.group_settings.is_some(),
+            "Edit opens the group settings sheet"
+        );
+        rt.state.pals_ui.group_settings = None;
+        rt.frame(1.5);
+        let (x, y) = rt.find("group-detail-close").expect("close");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0);
+        assert!(!rt.state.dock.open, "close shuts the dock");
+        assert!(rt.find("group-detail-pane").is_none(), "pane gone");
     }
 
     #[test]
