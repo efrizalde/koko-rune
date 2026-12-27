@@ -2441,7 +2441,7 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
     } else {
         ScrollSpec::default()
     };
-    let scroll = row()
+    let mut scroll = row()
         .key("transcript-scroll")
         .grow(1.0)
         .min_h(0.0)
@@ -2450,6 +2450,19 @@ pub fn view_with_find(s: &State, t: Tokens, mark: Option<&FindMark>) -> El {
         .child(column)
         .scroll(spec)
         .scroll_margin(FIND_BAR_CLEARANCE);
+    if s.slice == Slice::Live {
+        // Find's saved reader position / moved flag (v1
+        // `useFindJump` + `noteScroll`); bookkeeping
+        // only, live-only so scrolling never commits.
+        // Seeded slices stay handler-free for parity.
+        scroll = scroll.on_scroll_offset_state(
+            |s: &mut State, pos: rune::ScrollPos, tx: &mut rune::Tx| {
+                let thread = s.open_thread.clone();
+                s.rest.note_transcript_scroll(&thread, pos);
+                tx.live_only();
+            },
+        );
+    }
     col()
         .key("transcript")
         .grow(1.0)

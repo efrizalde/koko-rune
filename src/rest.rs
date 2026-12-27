@@ -1212,6 +1212,19 @@ pub struct Rest {
     /// a scroll reveal (its turn may not be loaded yet when
     /// the probe lands; the poll retries).
     find_reveal: bool,
+    /// Reader position last reported by the transcript
+    /// scroll while the bar is closed: (thread, offset,
+    /// at tail). Frozen into `find_restore` on open.
+    find_reader: Option<(String, f32, bool)>,
+    /// Where the reader was when the bar opened (v1
+    /// `useFindJump` saved anchor, as offset + tail —
+    /// the transcript is not a virtual list, so no row
+    /// anchor readback): closing returns there unless
+    /// the reader scrolled meanwhile (`find_moved`).
+    find_restore: Option<(f32, bool)>,
+    /// The reader wheel-scrolled while the bar is open
+    /// (v1 `noteScroll`): closing then stays put.
+    find_moved: bool,
     /// Search fetches the main poll drains into daemon
     /// commands (the dock's pending pattern).
     pending: Vec<SearchFetch>,
@@ -1543,6 +1556,9 @@ impl Default for Rest {
             find_replace: false,
             find_jump: None,
             find_reveal: false,
+            find_reader: None,
+            find_restore: None,
+            find_moved: false,
             pending: Vec::new(),
             seen_palette_query: String::new(),
             palette_query_at: 0.0,
@@ -1740,6 +1756,7 @@ impl Rest {
     /// Open find on `thread_id`, keeping the last criteria
     /// (v1 `openFind`); a thread switch re-searches them.
     pub fn open_find(&mut self, thread_id: &str) {
+        let was_open = self.find_open;
         if !thread_id.is_empty() && thread_id != self.find_thread {
             // Newer navigation cancels a pending jump for
             // another thread (v1 `cancelSearchJumpsExcept`).
@@ -1754,9 +1771,49 @@ impl Rest {
             self.find_searched.clear();
             self.find_target = None;
             self.find_reveal = false;
+            // The saved position belongs to the old
+            // thread's transcript; never restore it here.
+            // (A closed bar switching threads freezes
+            // below instead — first open included.)
+            if was_open {
+                self.find_restore = None;
+                self.find_moved = false;
+            }
+        }
+        if !was_open {
+            // Opening freezes the reader position closing
+            // returns to (v1 `useFindJump`); a re-press
+            // while open keeps the first save. Only a
+            // position reported for this thread counts.
+            self.find_restore = self
+                .find_reader
+                .as_ref()
+                .filter(|(thread, ..)| thread_id.is_empty() || thread.as_str() == thread_id)
+                .map(|&(_, offset, tail)| (offset, tail));
+            self.find_moved = false;
         }
         self.find_open = true;
         self.select_find_query();
+    }
+
+    /// Transcript scroll report (live only, from
+    /// `on_scroll_offset_state`): while the bar is
+    /// closed it tracks where the reader is; while open
+    /// a hand scroll (wheel/drag/momentum, never a find
+    /// jump's programmatic reveal) marks `find_moved`
+    /// so closing stays put (v1 `noteScroll`).
+    pub fn note_transcript_scroll(&mut self, thread_id: &str, pos: rune::ScrollPos) {
+        if self.find_open {
+            if matches!(
+                pos.source,
+                rune::ScrollSource::Direct | rune::ScrollSource::Momentum
+            ) {
+                self.find_moved = true;
+            }
+        } else {
+            let tail = pos.offset[1] >= pos.max[1] - 1.0;
+            self.find_reader = Some((thread_id.to_owned(), pos.offset[1], tail));
+        }
     }
 
     /// Select the whole find query (v1 `focusGeneration`:
@@ -1773,12 +1830,26 @@ impl Rest {
     /// Close find; criteria stay for the next open (v1
     /// session survives close in the bar's fields here).
     /// Closing cancels a jump still probing (v1
-    /// `cancelSearchJump`).
-    pub fn close_find(&mut self) {
+    /// `cancelSearchJump`) and returns the transcript
+    /// to where the reader was when the bar opened,
+    /// unless they scrolled meanwhile (v1
+    /// `useFindJump`: tail re-pins to the bottom, else
+    /// the saved offset).
+    pub fn close_find(&mut self, tx: &mut rune::Tx) {
         self.find_open = false;
         self.find_paging = false;
         self.find_jump = None;
         self.find_reveal = false;
+        if let Some((offset, tail)) = self.find_restore.take()
+            && !self.find_moved
+        {
+            if tail {
+                tx.scroll_to_bottom_instant("transcript-scroll");
+            } else {
+                tx.scroll_to_y("transcript-scroll", offset);
+            }
+        }
+        self.find_moved = false;
     }
 
     /// Open a message-matched archived hit at its message
@@ -1816,6 +1887,10 @@ impl Rest {
         self.find_searched.clear();
         self.find_target = None;
         self.find_reveal = false;
+        // A cross-thread jump lands on another
+        // transcript; no reader position to return to.
+        self.find_restore = None;
+        self.find_moved = false;
         self.find_open = true;
         self.select_find_query();
         self.find_jump = Some(FindJump {
@@ -6607,7 +6682,7 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             _ => false,
         }
     } else if s.rest.find_open && ev.key == Key::Escape {
-        s.rest.close_find();
+        s.rest.close_find(tx);
         true
     } else if s.rest.rename_thread.is_some() && ev.key == Key::Escape {
         // Inline rename: Escape cancels (v1 InlineRename).
@@ -7604,7 +7679,7 @@ fn find_bar(s: &State, t: Tokens) -> El {
                     "Close find",
                     t,
                     t.dim(0.55),
-                    |s: &mut State, _: &mut rune::Tx| s.rest.close_find(),
+                    |s: &mut State, tx: &mut rune::Tx| s.rest.close_find(tx),
                 )),
         )
         .child(
@@ -14876,6 +14951,50 @@ mod tests {
         rest.palette_tab = PaletteTab::Archived;
         assert!(!rest.tick(0.0, Link::Offline, ""));
         assert!(rest.take_pending().is_empty());
+    }
+
+    #[test]
+    fn find_close_restores_reader_unless_scrolled() {
+        // v1 useFindJump: opening freezes the reader
+        // position, closing returns there; a hand scroll
+        // while open (noteScroll) cancels the return, a
+        // programmatic jump reveal does not. A position
+        // from another thread never restores.
+        let pos = |offset: f32, source: rune::ScrollSource| {
+            rune::ScrollPos::from_parts(
+                [0.0, offset],
+                [0.0, 900.0],
+                [0.0, 600.0],
+                [0.0, 600.0],
+                rune::Direction::Ltr,
+                source,
+            )
+        };
+        let mut rest = Rest::default();
+        rest.note_transcript_scroll("t1", pos(300.0, rune::ScrollSource::Direct));
+        rest.open_find("t1");
+        assert_eq!(rest.find_restore, Some((300.0, false)));
+        // Jump reveal (programmatic) keeps the restore.
+        rest.note_transcript_scroll("t1", pos(50.0, rune::ScrollSource::Programmatic));
+        assert!(!rest.find_moved);
+        // Re-press while open keeps the first save.
+        rest.open_find("t1");
+        assert_eq!(rest.find_restore, Some((300.0, false)));
+        rest.close_find(&mut rune::Tx::default());
+        assert_eq!(rest.find_restore, None);
+        assert!(!rest.find_open);
+        // Tail position + hand scroll cancels.
+        rest.note_transcript_scroll("t1", pos(900.0, rune::ScrollSource::None));
+        rest.open_find("t1");
+        assert_eq!(rest.find_restore, Some((900.0, true)));
+        rest.note_transcript_scroll("t1", pos(400.0, rune::ScrollSource::Direct));
+        assert!(rest.find_moved);
+        rest.close_find(&mut rune::Tx::default());
+        assert!(!rest.find_moved, "moved resets on close");
+        // Another thread's position is not frozen.
+        rest.note_transcript_scroll("t2", pos(120.0, rune::ScrollSource::Direct));
+        rest.open_find("t1");
+        assert_eq!(rest.find_restore, None);
     }
 
     #[test]
