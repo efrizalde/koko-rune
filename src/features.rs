@@ -923,6 +923,167 @@ pub fn provider_color(key: &str, light: usize) -> u32 {
     if light > 0 { pair.1 } else { pair.0 }
 }
 
+// ---------------------------------------------------------------- active hours
+//
+// v1 usage/ActiveHours + activeHours.ts at 7d6028d: a
+// Mon-Sun x 24h local-time heatmap over a second
+// `usage.summary {group_by: day_hour, utc_offset_minutes}`
+// read. The cached window expands in four-week chunks
+// going back; forward/period changes need no extra read.
+
+/// One hour cell (v1 `HourCell`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HourCell {
+    /// `YYYY-MM-DDTHH` local key.
+    pub key: String,
+    /// Combined row for the cell, when any.
+    pub row: Option<UsageRow>,
+    /// Hour 0-23.
+    pub hour: usize,
+    /// Turns in the cell.
+    pub turns: u64,
+    /// Input + output tokens reported.
+    pub tokens: u64,
+    /// Turns with no usage measurement.
+    pub unmeasured: u64,
+}
+
+/// One local day row (v1 `HourDay`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HourDay {
+    /// `YYYY-MM-DD` local day.
+    pub day: String,
+    /// 24 cells, hour order.
+    pub cells: Vec<HourCell>,
+}
+
+/// Week grid (v1 `HourGrid`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HourGrid {
+    /// Mon..Sun.
+    pub days: Vec<HourDay>,
+    /// Largest cell token count (fill scale).
+    pub max_tokens: u64,
+    /// Hour with most turns, when any.
+    pub busiest_hour: Option<usize>,
+    /// Turns keyed `unknown` (no recorded hour).
+    pub unknown_turns: u64,
+}
+
+/// Local Monday (days since epoch) of the week
+/// `weeks_back` before `now_unix`, on the reader's clock
+/// (v1 `localWeek`); offset supplied for pinned tests.
+pub fn local_week_start(now_unix: i64, weeks_back: usize, offset_at: impl Fn(i64) -> i32) -> i64 {
+    let local = rune::LocalTime::at_offset(now_unix.saturating_mul(1000), offset_at(now_unix));
+    let days = days_from_civil(
+        i64::from(local.year),
+        i64::from(local.month),
+        i64::from(local.day),
+    );
+    // 1970-01-01 was Thursday: Mon=0 offset is +3.
+    #[expect(clippy::cast_possible_wrap, reason = "week count is small")]
+    let back = weeks_back as i64;
+    days - (days + 3).rem_euclid(7) - 7 * back
+}
+
+/// `since` instant for the cached hours window: local
+/// Monday midnight `oldest` weeks back (v1
+/// `localWeek(date, oldest).start.toISOString()`).
+pub fn usage_hours_since(now_unix: i64, oldest: usize, offset_at: impl Fn(i64) -> i32) -> String {
+    let monday = local_week_start(now_unix, oldest, &offset_at);
+    let mut at = monday * 86_400 - i64::from(offset_at(monday * 86_400));
+    // Re-read the offset at the resolved instant (DST).
+    at = monday * 86_400 - i64::from(offset_at(at));
+    since_rfc3339(at, 0)
+}
+
+/// Build the Mon..Sun grid from combined `day_hour`
+/// rows (v1 `hourGrid` with the week's Sunday as end).
+pub fn hour_grid(rows: &[UsageRow], week_start_days: i64) -> HourGrid {
+    let mut totals = [0u64; 24];
+    let mut max_tokens = 0u64;
+    let mut days = Vec::new();
+    for back in 0..7i64 {
+        let day = since_rfc3339((week_start_days + back) * 86_400, 0)[..10].to_owned();
+        let mut cells = Vec::new();
+        for hour in 0..24usize {
+            let key = format!("{day}T{hour:02}");
+            let row = rows.iter().find(|r| r.key == key).cloned();
+            let turns = row.as_ref().map_or(0, |r| r.turns);
+            let unmeasured = row.as_ref().map_or(0, |r| r.unmeasured_turns.min(r.turns));
+            let tokens = row.as_ref().map_or(0, |r| r.input + r.output);
+            max_tokens = max_tokens.max(tokens);
+            if let Some(total) = totals.get_mut(hour) {
+                *total += turns;
+            }
+            cells.push(HourCell {
+                key,
+                row,
+                hour,
+                turns,
+                tokens,
+                unmeasured,
+            });
+        }
+        days.push(HourDay { day, cells });
+    }
+    let busiest_hour = totals
+        .iter()
+        .enumerate()
+        .filter(|(_, turns)| **turns > 0)
+        .max_by_key(|(_, turns)| **turns)
+        .map(|(hour, _)| hour);
+    // v1 keeps the earliest hour on a tie (strict >).
+    let busiest_hour = busiest_hour.map(|_| {
+        let best = totals.iter().max().copied().unwrap_or(0);
+        totals.iter().position(|t| *t == best).unwrap_or(0)
+    });
+    HourGrid {
+        days,
+        max_tokens,
+        busiest_hour,
+        unknown_turns: rows
+            .iter()
+            .find(|r| r.key == "unknown")
+            .map_or(0, |r| r.turns),
+    }
+}
+
+/// Cell fill strength 0-1 (v1 `cellLevel`): active
+/// cells always show; unknown usage gets no fill.
+#[expect(clippy::cast_precision_loss, reason = "fill scale only")]
+pub fn hour_cell_level(cell: &HourCell, max_tokens: u64) -> f64 {
+    if cell.turns == 0 || cell.tokens == 0 || max_tokens == 0 {
+        return 0.0;
+    }
+    0.18 + 0.82 * (cell.tokens as f64 / max_tokens as f64).sqrt()
+}
+
+/// Hover/a11y words for a cell (v1 `cellSummary`).
+pub fn hour_cell_summary(cell: &HourCell, day_label: &str) -> String {
+    let hour = format!("{:02}:00", cell.hour);
+    if cell.turns == 0 {
+        return format!("{day_label}, {hour}: no turns");
+    }
+    let turns = format!(
+        "{} {}",
+        cell.turns,
+        if cell.turns == 1 { "turn" } else { "turns" }
+    );
+    if cell.unmeasured >= cell.turns {
+        return format!("{day_label}, {hour}: {turns}, usage unknown");
+    }
+    let unknown = if cell.unmeasured > 0 {
+        format!(", {} without usage", cell.unmeasured)
+    } else {
+        String::new()
+    };
+    format!(
+        "{day_label}, {hour}: {turns}, {} tokens{unknown}",
+        format_tokens(cell.tokens)
+    )
+}
+
 // ---------------------------------------------------------------- limits
 //
 // v1 usage Limits tab at 62b5248: `usage.limits {cached,
@@ -4467,6 +4628,14 @@ pub enum Call {
         /// call): `day_hour` for 24h, else `day`.
         timeline: bool,
     },
+    /// `usage.summary {group_by: day_hour, since,
+    /// utc_offset_minutes}` for Active hours (v1).
+    UsageHours {
+        /// Cached-window lower bound (local Monday).
+        since: String,
+        /// Minutes east of UTC on this machine.
+        offset_minutes: i64,
+    },
     /// `usage.limits {cached, all_accounts, pooled,
     /// refresh?, untracked_providers}` (+ accounts list
     /// sequenced by the client).
@@ -4866,6 +5035,20 @@ impl Call {
                 }
                 ("usage.summary", params)
             }
+            Self::UsageHours {
+                since,
+                offset_minutes,
+            } => (
+                "usage.summary",
+                json!({
+                    "group_by": "day_hour",
+                    "pooled": true,
+                    "split_by_provider": true,
+                    "api_equivalent": true,
+                    "since": since,
+                    "utc_offset_minutes": offset_minutes,
+                }),
+            ),
             Self::Limits { refresh, untracked } => {
                 let mut params = json!({
                     "cached": true,
@@ -5271,6 +5454,18 @@ pub struct Features {
     pub usage_metric: usize,
     /// Provider filter (v1 selected; empty = all).
     pub usage_provider: String,
+    /// Active-hours snapshot: (since, day_hour rows).
+    pub usage_hours: Option<(String, Vec<UsageRow>)>,
+    /// Last hours read failed (grid stays, v1).
+    pub usage_hours_failed: bool,
+    /// Weeks back the grid shows (v1 page.back).
+    pub usage_hours_back: usize,
+    /// Oldest cached week (v1 page.oldest, +3 chunks).
+    pub usage_hours_oldest: usize,
+    /// Since last requested, so poll asks once.
+    pub usage_hours_requested: Option<String>,
+    /// Hovered hour cell key (v1 HourRow active).
+    pub usage_hours_hover: Option<String>,
     /// Limits tab selected (v1 TABS; default Usage).
     pub limits_tab: bool,
     /// Limits page data; `None` = not loaded yet.
@@ -5437,6 +5632,12 @@ impl Default for Features {
             usage_now: 0,
             usage_metric: 0,
             usage_provider: String::new(),
+            usage_hours: None,
+            usage_hours_failed: false,
+            usage_hours_back: 0,
+            usage_hours_oldest: 3,
+            usage_hours_requested: None,
+            usage_hours_hover: None,
             limits_tab: false,
             limits: None,
             limits_loading: false,
@@ -5752,6 +5953,21 @@ impl Features {
             refresh,
             untracked: self.untracked.clone(),
         }
+    }
+
+    /// Week navigation (v1 ActiveHours `move`):
+    /// direction -1 = previous, +1 = next (never past
+    /// the current week); going back past the cached
+    /// window expands it by three more weeks, which
+    /// re-asks via the requested-since check in poll.
+    pub fn move_usage_hours(&mut self, direction: i64) {
+        #[expect(clippy::cast_possible_wrap, reason = "week count is small")]
+        let back = (self.usage_hours_back as i64 - direction).max(0);
+        self.usage_hours_back = usize::try_from(back).unwrap_or(0);
+        if self.usage_hours_back > self.usage_hours_oldest {
+            self.usage_hours_oldest = self.usage_hours_back + 3;
+        }
+        self.usage_hours_hover = None;
     }
 
     /// Opens the pricing dialog (v1 Prices / Set price):
@@ -7535,6 +7751,19 @@ impl Features {
             (Call::Usage { .. }, Err(reason)) => {
                 self.usage_loading = false;
                 self.usage_error = Some(format!("Couldn't load usage. {reason}"));
+                None
+            }
+            (Call::UsageHours { since, .. }, Ok(value)) => {
+                if let Some(summary) = parse_usage(&value) {
+                    self.usage_hours = Some((since.clone(), summary.rows));
+                    self.usage_hours_failed = false;
+                } else {
+                    self.usage_hours_failed = true;
+                }
+                None
+            }
+            (Call::UsageHours { .. }, Err(_)) => {
+                self.usage_hours_failed = true;
                 None
             }
             (Call::Limits { .. }, Ok(value)) => {
@@ -9378,6 +9607,84 @@ mod tests {
         assert_eq!(method, "usage.summary");
         assert_eq!(params["group_by"], json!("model"));
         assert!(params.get("since").is_none(), "all time omits since");
+    }
+
+    #[test]
+    fn active_hours_grid_and_week() {
+        // 2026-12-27 is a Sunday; Tokyo (UTC+9) Monday
+        // of that week is 2026-12-21, since = Dec 20
+        // 15:00Z. Pinned offset, host zone irrelevant.
+        let now = parse_iso_unix("2026-12-27T03:00:00Z").expect("iso");
+        let tokyo = |_: i64| 9 * 3600;
+        assert_eq!(usage_hours_since(now, 0, tokyo), "2026-12-20T15:00:00Z");
+        assert_eq!(usage_hours_since(now, 3, tokyo), "2026-11-29T15:00:00Z");
+        let monday = local_week_start(now, 0, tokyo);
+        let row = |key: &str, turns: u64, input: u64, unmeasured: u64| UsageRow {
+            key: key.into(),
+            turns,
+            input,
+            output: 0,
+            cached: 0,
+            cost_usd: 0.0,
+            cache_saved_usd: None,
+            estimated: false,
+            unpriced: false,
+            provider: Some("codex".into()),
+            unmeasured_turns: unmeasured,
+            partial_turns: 0,
+        };
+        let rows = vec![
+            row("2026-12-21T09", 2, 100, 0),
+            row("2026-12-21T10", 5, 400, 1),
+            row("2026-12-27T10", 5, 0, 5),
+            row("unknown", 3, 0, 3),
+            row("2026-12-20T10", 9, 900, 0),
+        ];
+        let grid = hour_grid(&rows, monday);
+        assert_eq!(grid.days.len(), 7);
+        assert_eq!(grid.days[0].day, "2026-12-21");
+        assert_eq!(grid.days[6].day, "2026-12-27");
+        assert_eq!(grid.max_tokens, 400);
+        assert_eq!(grid.unknown_turns, 3);
+        // Hour 10 has 10 turns, hour 9 has 2.
+        assert_eq!(grid.busiest_hour, Some(10));
+        let cell = &grid.days[0].cells[10];
+        assert_eq!(hour_cell_level(cell, grid.max_tokens), 1.0);
+        assert_eq!(
+            hour_cell_summary(cell, "Dec 21"),
+            "Dec 21, 10:00: 5 turns, 400 tokens, 1 without usage"
+        );
+        let unknown = &grid.days[6].cells[10];
+        assert_eq!(hour_cell_level(unknown, grid.max_tokens), 0.0);
+        assert_eq!(
+            hour_cell_summary(unknown, "Dec 27"),
+            "Dec 27, 10:00: 5 turns, usage unknown"
+        );
+        assert_eq!(
+            hour_cell_summary(&grid.days[0].cells[0], "Dec 21"),
+            "Dec 21, 00:00: no turns"
+        );
+        // RPC shape (v1 ActiveHours call).
+        let (method, params) = Call::UsageHours {
+            since: "2026-11-29T15:00:00Z".into(),
+            offset_minutes: 540,
+        }
+        .rpc();
+        assert_eq!(method, "usage.summary");
+        assert_eq!(params["group_by"], json!("day_hour"));
+        assert_eq!(params["utc_offset_minutes"], json!(540));
+        assert_eq!(params["since"], json!("2026-11-29T15:00:00Z"));
+        // Week move: back expands cache in +3 chunks,
+        // forward clamps at the current week.
+        let mut f = Features::default();
+        for _ in 0..4 {
+            f.move_usage_hours(-1);
+        }
+        assert_eq!((f.usage_hours_back, f.usage_hours_oldest), (4, 7));
+        for _ in 0..9 {
+            f.move_usage_hours(1);
+        }
+        assert_eq!(f.usage_hours_back, 0);
     }
 
     #[test]
