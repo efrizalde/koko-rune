@@ -35,7 +35,9 @@ use crate::dock_rpc::{
     parse_file_saved, parse_find_patch, parse_git, parse_history, parse_issues, parse_note,
     parse_notes, parse_pulls, parse_search, parse_tree, parse_turns, publish_prompt,
 };
-use crate::machines_rpc::{MachineAction, MachineOutcome, parse_outcome};
+use crate::machines_rpc::{
+    MachineAction, MachineOutcome, NetworkStatus, parse_network_changed, parse_outcome,
+};
 use crate::rest::{
     PaletteCall, PaletteOutcome, SecretTarget, Space, Task, TaskBatchSettle, TaskCall, TaskRun,
     TaskStatus, relative_when, split_criteria,
@@ -748,6 +750,18 @@ pub enum Event {
         /// Parsed status/code, or the daemon's error line.
         result: Result<MachineOutcome, String>,
     },
+    /// `network.changed` push (v1 `useNetwork`): `Some`
+    /// carries the whole status, shown as-is with no
+    /// re-read; `None` is a payload that is no status
+    /// (older daemon `{}`) or `network.machine.changed`,
+    /// where v1 re-reads `network.status` (debounced,
+    /// surface showing only).
+    NetworkChanged(Option<Box<NetworkStatus>>),
+    /// `outbox.changed` push (v1 `useNetwork`): re-read
+    /// `network.status` + `outbox.list` while the
+    /// Machines surface shows. The composer pending-send
+    /// consumer (v1 `watchOutbox`) is separate, owed.
+    OutboxChanged,
     /// A `projects.add` / `projects.scan_repos` settled;
     /// `request` echoes the call so the checklist sheet
     /// takes the candidates, or the optimistic card adopts
@@ -2540,6 +2554,17 @@ impl Client<'_> {
             }
             crate::pals_rpc::PAL_CHANNELS_CHANGED => {
                 self.post(Event::PalChannelsChanged)?;
+            }
+            "network.changed" => {
+                self.post(Event::NetworkChanged(
+                    parse_network_changed(params).map(Box::new),
+                ))?;
+            }
+            "network.machine.changed" => {
+                self.post(Event::NetworkChanged(None))?;
+            }
+            "outbox.changed" => {
+                self.post(Event::OutboxChanged)?;
             }
             "usage.limits.changed" => {
                 self.post(Event::LimitsChanged)?;
@@ -8042,6 +8067,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut ws = tungstenite::accept(stream).unwrap();
+            let mut doctor_calls = 0;
             loop {
                 let Ok(Message::Text(text)) = ws.read() else {
                     return;
@@ -8110,6 +8136,27 @@ mod tests {
                     }
                     "network.doctor" => {
                         assert_eq!(params, &json!({"machine_id": null}));
+                        doctor_calls += 1;
+                        if doctor_calls == 2 {
+                            // Push following (v1 useNetwork):
+                            // whole status, older-daemon {},
+                            // machine-changed, outbox-changed,
+                            // all before this call answers.
+                            let mut pushed = status(true);
+                            pushed["self_machine"] = json!({"machine_id": "m-self"});
+                            for note in [
+                                json!({"method": "network.changed",
+                                       "params": pushed}),
+                                json!({"method": "network.changed",
+                                       "params": {}}),
+                                json!({"method": "network.machine.changed",
+                                       "params": {"machine_id": "m-studio"}}),
+                                json!({"method": "outbox.changed",
+                                       "params": {"id": "o1"}}),
+                            ] {
+                                ws.send(Message::Text(note.to_string().into())).unwrap();
+                            }
+                        }
                         json!({"checks": [
                             {"id": "tailscale.running", "status": "pass",
                              "title": "Tailscale is running"},
@@ -8335,6 +8382,36 @@ mod tests {
             .unwrap(),
             MachineOutcome::ClipboardText("from studio".into())
         );
+        // Pushes fold in wire order ahead of the settle:
+        // whole status parsed, {} + machine-changed as
+        // re-reads, outbox as its own event.
+        handle
+            .commands
+            .send(Command::Machines(Box::new(MachineAction::Doctor)))
+            .unwrap();
+        let mut pushes = Vec::new();
+        loop {
+            match handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("client event within 10s")
+            {
+                Event::NetworkChanged(Some(status)) => {
+                    assert!(status.enabled);
+                    assert_eq!(status.machines.len(), 2);
+                    pushes.push("status");
+                }
+                Event::NetworkChanged(None) => pushes.push("reread"),
+                Event::OutboxChanged => pushes.push("outbox"),
+                Event::Machines { action, result } => {
+                    assert_eq!(*action, MachineAction::Doctor);
+                    assert!(result.is_ok());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(pushes, ["status", "reread", "reread", "outbox"]);
         drop(handle);
         server.join().unwrap();
     }

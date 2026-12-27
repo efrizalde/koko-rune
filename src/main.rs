@@ -4929,6 +4929,30 @@ impl State {
                 }
                 self.rest.apply_machines(&action, result);
             }
+            daemon::Event::NetworkChanged(status) => {
+                // v1 useNetwork: whole-status push applies
+                // as-is (follow switch included); a
+                // status-less push re-reads only while the
+                // Machines pane shows.
+                if let Some(status) = &status {
+                    self.settings.follow_updates = status.follow_updates;
+                }
+                let pane = if self.settings.open && self.settings.tab == settings::MACHINES_TAB {
+                    rest::MachinesPane::Showing
+                } else {
+                    rest::MachinesPane::Hidden
+                };
+                self.rest
+                    .network_changed(status.map(|status| *status), pane);
+            }
+            daemon::Event::OutboxChanged => {
+                let pane = if self.settings.open && self.settings.tab == settings::MACHINES_TAB {
+                    rest::MachinesPane::Showing
+                } else {
+                    rest::MachinesPane::Hidden
+                };
+                self.rest.outbox_changed(pane);
+            }
             daemon::Event::ProjectAdded { request, result } => {
                 projects::settle_add(self, &request, result);
             }
@@ -17026,6 +17050,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let outbox = std::mem::take(&mut s.rest.machines_outbox);
         for action in outbox {
             if s.conn != daemon::Conn::Connected {
+                s.rest.drop_machine_call(&action);
                 if action.is_mutation() {
                     s.rest.apply_machines(
                         &action,
@@ -17042,6 +17067,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     .is_ok()
             });
             if !sent {
+                s.rest.drop_machine_call(&action);
                 s.client = None;
                 s.conn = daemon::Conn::Unavailable {
                     reason: "daemon client stopped".to_owned(),
