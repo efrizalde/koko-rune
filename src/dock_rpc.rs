@@ -3225,13 +3225,17 @@ mod tests {
         // segments reassemble, rewrite/overlong/empty stay
         // plain, split pairs context with itself and pads
         // the shorter side.
-        let seg = |text: &str, changed: bool| WordSegment {
+        let plain_seg = |text: &str| WordSegment {
             text: text.into(),
-            changed,
+            changed: false,
+        };
+        let changed_seg = |text: &str| WordSegment {
+            text: text.into(),
+            changed: true,
         };
         let (removed, added) = word_diff_segments("const b = 2", "const b = 3");
-        assert_eq!(removed, vec![seg("const b = ", false), seg("2", true)]);
-        assert_eq!(added, vec![seg("const b = ", false), seg("3", true)]);
+        assert_eq!(removed, vec![plain_seg("const b = "), changed_seg("2")]);
+        assert_eq!(added, vec![plain_seg("const b = "), changed_seg("3")]);
         let pair = word_diff_segments(
             "return render(oldName, count)",
             "return render(newName, count + 1)",
@@ -3247,15 +3251,15 @@ mod tests {
             .collect();
         assert_eq!(changed, vec!["oldName"]);
         let rewrite = word_diff_segments("alpha beta gamma delta", "one two three four five six");
-        assert_eq!(rewrite.0, vec![seg("alpha beta gamma delta", false)]);
+        assert_eq!(rewrite.0, vec![plain_seg("alpha beta gamma delta")]);
         let long = format!("{}end", "word ".repeat(300));
         assert_eq!(
             word_diff_segments(&long, &format!("{long}!")).0,
-            vec![seg(&long, false)]
+            vec![plain_seg(&long)]
         );
         assert_eq!(
             word_diff_segments("", "new line").1,
-            vec![seg("new line", false)]
+            vec![plain_seg("new line")]
         );
         let patch = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,3 +1,3 @@\n const a = 1\n-const b = 2\n+const b = 3\n const c = 4\n";
         let rows = parse_patch_rows(patch);

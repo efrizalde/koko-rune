@@ -8239,7 +8239,7 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
                         break;
                     }
                     budget -= 1;
-                    let cell = |side_at: Option<usize>, right_side: bool| {
+                    let cell = |side_at: Option<usize>, side: Side| {
                         let cell = row().grow(1.0).shrink().items_center();
                         let Some(side_at) = side_at else {
                             return cell.child(el().size(0.0, 21.45));
@@ -8253,10 +8253,9 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
                         else {
                             return cell;
                         };
-                        let (side, line_no) = if right_side {
-                            (Side::New, new_no.unwrap_or(0))
-                        } else {
-                            (Side::Old, old_no.unwrap_or(0))
+                        let line_no = match side {
+                            Side::New => new_no.unwrap_or(0),
+                            Side::Old => old_no.unwrap_or(0),
                         };
                         let click_path = file.path.clone();
                         cell.key(format!(
@@ -8274,8 +8273,11 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
                         })
                         .child(
                             label(
-                                &if right_side { new_no } else { old_no }
-                                    .map_or_else(String::new, |no| no.to_string()),
+                                &match side {
+                                    Side::New => new_no,
+                                    Side::Old => old_no,
+                                }
+                                .map_or_else(String::new, |no| no.to_string()),
                                 11.0,
                                 400.0,
                                 t.dim(0.40),
@@ -8294,9 +8296,9 @@ fn diff_patch_body(dock: &Dock, file: &ChangeRow, patch: &str, t: Tokens) -> El 
                     body = body.child(
                         row()
                             .w_full()
-                            .child(cell(left, false))
+                            .child(cell(left, Side::Old))
                             .child(el().w(1.0).fill(t.border_light()))
-                            .child(cell(right, true)),
+                            .child(cell(right, Side::New)),
                     );
                 }
             }
