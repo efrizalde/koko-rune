@@ -16339,6 +16339,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or_default();
             s.rest.term.tick_attention(now_ms);
+            // Exited tabs close themselves 600 ms on
+            // (v1 Screen `closing` timer).
+            if s.rest.term.tick_exit_closes(now_ms) {
+                clicks_changed = true;
+            }
             tx.request_poll();
         }
         let before = s.toasts.visible.len();

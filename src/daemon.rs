@@ -2704,6 +2704,14 @@ impl Client<'_> {
                     }))?;
                 }
             }
+            "terminal.lagged" => {
+                // Daemon dropped output for this client:
+                // the pane resets and replays (v1 Screen).
+                let terminal_id = str_field(params, "terminal_id").trim().to_owned();
+                if !terminal_id.is_empty() {
+                    self.post(Event::Terminal(crate::terminal::In::Lagged { terminal_id }))?;
+                }
+            }
             "terminal.activity" => {
                 // Name/outcome only, never output text (v1
                 // attention): output heartbeats, long
@@ -2809,6 +2817,13 @@ impl Client<'_> {
                         .and_then(Value::as_i64)
                         .and_then(|n| i32::try_from(n).ok()),
                 }))
+            }
+            "terminal.lagged" => {
+                let terminal_id = str_field(params, "terminal_id").trim().to_owned();
+                if terminal_id.is_empty() {
+                    return Ok(());
+                }
+                self.post(Event::Terminal(crate::terminal::In::Lagged { terminal_id }))
             }
             "pals.changed" => self.post(Event::RemotePalsChanged {
                 machine_id: machine.to_owned(),
