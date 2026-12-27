@@ -4505,7 +4505,7 @@ impl Settings {
         if slot >= self.schedule_edits.len() {
             self.schedule_edits.resize(slot + 1, TextEdit::default());
         }
-        self.schedule_edits[slot] = TextEdit::new(&format!("{hour:02}:{minute:02}"));
+        self.schedule_edits[slot] = TextEdit::new(format!("{hour:02}:{minute:02}"));
         if let Some(editor) = &mut self.schedule_editor {
             editor.error = None;
         }
