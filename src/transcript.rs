@@ -7601,7 +7601,7 @@ mod tests {
         // Two distinct pictures: no single result
         // image (v1 screenshots.length === 1 gate);
         // a failed read keeps the path, drops result.
-        let mut two = plain.clone();
+        let mut two = plain;
         two.output = json!({"content": [
             {"type": "image", "source": {"media_type": "image/png", "data": "aGk="}},
             {"type": "image", "source": {"media_type": "image/png", "data": "aG8="}}
