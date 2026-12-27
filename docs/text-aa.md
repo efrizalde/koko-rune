@@ -247,3 +247,64 @@ no breakage. Residual is now mostly layer-fallback
 grayscale text + brand glyphs; LCD-in-layers remains the
 known unmeasured lever (needs opaque-background blending
 guarantees on the GPU path, not just headless CPU).
+
+## LCD in layers (2026-12-27, lane aa-layers-r47): measured, not landed
+
+The known unmeasured lever above, measured. Where the
+fallback actually lives: smoothing is global per frame
+(the mask is always the `HintedRgb` LCD mask); inside a
+layer the CPU painter (`rune-cpu-boot` `raster/glyph.rs`)
+used the mask's mean coverage because `by_channel`
+required `depth == 0`, and the GPU renderer picks the
+dual-source LCD pipeline only for the window target
+(`draw_pipeline` `target: None`), grayscale
+`lcd_gray` pipeline in isolated layers.
+
+Two CPU variants in the fork (`efrizalde/rune`
+`koko-aa-layers-r47`, off pin `447f8e0`), each measured
+on CI snaps vs `reference-7d6028d`, baseline first
+reproduced exactly (r46 merged CI 52036366103 snaps:
+96.3334 mean / 96.0267 per-image):
+
+- Opaque-gated (`bf83eb4`): per-channel blend in a
+  layer only where the layer pixel already painted is
+  opaque and non-additive — exact, compositing cannot
+  change it. CI 52038055253 linux green (fmt/clippy
+  `-D warnings`/test/snaps 109). Result: **zero pixels
+  changed in all 109 snaps** (3 pal-detail frames
+  differ only by the seeded scene's live clock,
+  2:15→2:35). 48/48 reference frames byte-identical,
+  96.3334 / 96.0267 unchanged.
+- Ungated (`817196e`): per-channel blend in any
+  non-additive layer, transparent pixels included
+  (fringe bakes against nothing, composites with mean
+  alpha — approximate, exact only on opaque bg).
+  CI 52039241759 linux green. Result: 6/109 snaps
+  change (pal-move 350px, pal-settings-chat-apps
+  380px light / 453px dark, max channel diff 4 light /
+  49 dark, plus the clock frames); **0/48 reference
+  frames change**, 96.3334 / 96.0267 unchanged,
+  schedules 96.6650 / onboarding 96.0100 / tasks
+  96.9650 identical.
+
+So layer-fallback text barely exists in the seeded
+scenes: dialogs/popovers paint inline at depth 0
+(already LCD), and the schedules/onboarding-dark/
+tasks-dark regressions from the unhinted change were
+not layer fallback — their text is not in isolated
+CPU layers in these frames. LCD-in-layers is not a
+parity lever for the reference set, and the ungated
+variant's only effect is on non-reference pal scenes
+with no v1 judge frame.
+
+GPU: cannot gate on opaque background — dual-source
+blending cannot read destination alpha, and no
+layer-level opaque-bg guarantee exists in `LayerSpec`
+(opacity/blend/blur only). Enabling GPU LCD in layers
+would be the ungated approximation on Grope's device
+for zero measured gain, and would diverge from the
+CPU snaps either way. Not landed: pin stays
+`447f8e0`, fork branch kept as the experiment record.
+Revisit only if a reference frame with real isolated-
+layer text appears, or upstream grows an opaque-layer
+guarantee the GPU path can key on.
