@@ -7,9 +7,10 @@
 //! key; the store holds the newest [`LIMIT`]
 //! drafts (v1 `slice(-LIMIT)`). Citation chips
 //! already ride their own file
-//! (`crate::quote`); attachments and the
-//! queued-edit ref v1 stores beside the text
-//! are not ported yet. Persisted in
+//! (`crate::quote`); the queued-edit ref v1
+//! stores beside the text rides here too
+//! (r46), attachments are not ported yet.
+//! Persisted in
 //! own-KokoRune `composer-drafts.json`;
 //! seeded scenes never read or write it. A
 //! corrupt file is moved aside under a dated
@@ -29,25 +30,85 @@ pub fn thread_key(thread_id: &str) -> String {
     format!("thread:{thread_id}")
 }
 
-/// One stored draft: its key and unsent text.
+/// The queued follow-up a draft is editing
+/// (v1 `composer/queuedEdit.ts`): row id plus a
+/// fingerprint of its parts when editing began,
+/// so a restart restores the edit in place and a
+/// stale record cannot attach to a reused id or
+/// silently overwrite a row changed elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedEditRef {
+    /// Queued row id.
+    pub id: String,
+    /// Fingerprint of the row's parts at edit start.
+    pub fingerprint: String,
+}
+
+/// Fingerprint of a queued row's parts (v1
+/// `fingerprintQueuedParts`: cyrb53 over their
+/// JSON, UTF-16 units like JS `charCodeAt`).
+/// `message_json` is the row's `UserMessage`
+/// JSON; an unparseable row fingerprints raw.
+pub fn fingerprint_message(message_json: &str) -> String {
+    let text = serde_json::from_str::<serde_json::Value>(message_json)
+        .ok()
+        .and_then(|value| value.get("parts").map(serde_json::Value::to_string))
+        .unwrap_or_else(|| message_json.to_owned());
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut h1: i32 = 0xdead_beefu32 as i32;
+    let mut h2: i32 = 0x41c6_ce57;
+    for unit in &units {
+        let ch = i32::from(*unit);
+        h1 = (h1 ^ ch).wrapping_mul(2_654_435_761u32 as i32);
+        h2 = (h2 ^ ch).wrapping_mul(1_597_334_677);
+    }
+    h1 = (h1 ^ ((h1 as u32 >> 16) as i32)).wrapping_mul(2_246_822_507u32 as i32)
+        ^ ((h2 as u32 >> 13) as i32).wrapping_mul(3_266_489_909u32 as i32);
+    h2 = (h2 ^ ((h2 as u32 >> 16) as i32)).wrapping_mul(2_246_822_507u32 as i32)
+        ^ ((h1 as u32 >> 13) as i32).wrapping_mul(3_266_489_909u32 as i32);
+    format!("{:x}-{:x}-{}", h2 as u32, h1 as u32, units.len())
+}
+
+/// The edit ref for a queued row (v1
+/// `queuedEditRef`).
+pub fn queued_edit_ref(id: &str, message_json: &str) -> QueuedEditRef {
+    QueuedEditRef {
+        id: id.to_owned(),
+        fingerprint: fingerprint_message(message_json),
+    }
+}
+
+/// One stored draft: its key, unsent text, and
+/// the queued edit it belongs to, when any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDraft {
     /// `thread:<id>` or [`FREE_KEY`].
     pub key: String,
     /// The unsent text, exact (never trimmed).
     pub text: String,
+    /// Queued follow-up being edited (v1
+    /// `queuedEdit`), restored with the draft.
+    pub queued_edit: Option<QueuedEditRef>,
 }
 
 /// Keeps `text` under `key`, or forgets the
-/// key when the text is empty (v1 `keep`).
+/// key when the text is empty (v1 `keep`: the
+/// queued-edit ref alone never keeps a draft,
+/// clearing the text forgets the edit with it).
 /// A kept draft moves to the newest end, so
 /// the cap drops the stalest first.
-pub fn keep(drafts: &mut Vec<StoredDraft>, key: &str, text: &str) {
+pub fn keep(
+    drafts: &mut Vec<StoredDraft>,
+    key: &str,
+    text: &str,
+    queued_edit: Option<&QueuedEditRef>,
+) {
     drafts.retain(|draft| draft.key != key);
     if !text.is_empty() {
         drafts.push(StoredDraft {
             key: key.to_owned(),
             text: text.to_owned(),
+            queued_edit: queued_edit.cloned(),
         });
     }
     if drafts.len() > LIMIT {
@@ -61,6 +122,14 @@ pub fn text_for<'a>(drafts: &'a [StoredDraft], key: &str) -> Option<&'a str> {
         .iter()
         .find(|draft| draft.key == key)
         .map(|draft| draft.text.as_str())
+}
+
+/// The queued-edit ref stored under `key`.
+pub fn queued_edit_for(drafts: &[StoredDraft], key: &str) -> Option<QueuedEditRef> {
+    drafts
+        .iter()
+        .find(|draft| draft.key == key)
+        .and_then(|draft| draft.queued_edit.clone())
 }
 
 /// Drafts read back at live startup, with the
@@ -82,7 +151,16 @@ pub fn drafts_json(drafts: &[StoredDraft]) -> serde_json::Value {
     serde_json::Value::Array(
         drafts
             .iter()
-            .map(|draft| serde_json::json!({ "key": draft.key, "text": draft.text }))
+            .map(|draft| {
+                let mut row = serde_json::json!({ "key": draft.key, "text": draft.text });
+                if let Some(edit) = &draft.queued_edit {
+                    row["queuedEdit"] = serde_json::json!({
+                        "id": edit.id,
+                        "fingerprint": edit.fingerprint,
+                    });
+                }
+                row
+            })
             .collect(),
     )
 }
@@ -103,7 +181,17 @@ pub fn parse_drafts(value: &serde_json::Value) -> Vec<StoredDraft> {
         if key.is_empty() || text.is_empty() {
             continue;
         }
-        keep(&mut drafts, key, text);
+        let edit = row.get("queuedEdit").and_then(|edit| {
+            let id = edit.get("id").and_then(serde_json::Value::as_str)?;
+            let fingerprint = edit
+                .get("fingerprint")
+                .and_then(serde_json::Value::as_str)?;
+            (!id.is_empty() && !fingerprint.is_empty()).then(|| QueuedEditRef {
+                id: id.to_owned(),
+                fingerprint: fingerprint.to_owned(),
+            })
+        });
+        keep(&mut drafts, key, text, edit.as_ref());
     }
     drafts
 }
@@ -184,15 +272,15 @@ mod tests {
     #[test]
     fn keep_forgets_empty_and_caps_at_newest() {
         let mut drafts = Vec::new();
-        keep(&mut drafts, &thread_key("t1"), "half-written");
-        keep(&mut drafts, FREE_KEY, "new chat words");
+        keep(&mut drafts, &thread_key("t1"), "half-written", None);
+        keep(&mut drafts, FREE_KEY, "new chat words", None);
         assert_eq!(text_for(&drafts, "thread:t1"), Some("half-written"));
-        keep(&mut drafts, &thread_key("t1"), "half-written, more");
+        keep(&mut drafts, &thread_key("t1"), "half-written, more", None);
         assert_eq!(drafts[1].key, "thread:t1");
-        keep(&mut drafts, &thread_key("t1"), "");
+        keep(&mut drafts, &thread_key("t1"), "", None);
         assert_eq!(text_for(&drafts, "thread:t1"), None);
         for id in 0..LIMIT + 5 {
-            keep(&mut drafts, &thread_key(&format!("t{id}")), "x");
+            keep(&mut drafts, &thread_key(&format!("t{id}")), "x", None);
         }
         assert_eq!(drafts.len(), LIMIT);
         assert_eq!(text_for(&drafts, "thread:t0"), None);
@@ -220,6 +308,37 @@ mod tests {
     }
 
     #[test]
+    fn queued_edit_ref_rides_the_draft_and_dies_with_it() {
+        let message = r#"{"parts":[{"type":"text","text":"later"}]}"#;
+        let edit = queued_edit_ref("q1", message);
+        // Same parts, same fingerprint; changed
+        // parts (edited elsewhere / reused id) differ.
+        assert_eq!(edit.fingerprint, fingerprint_message(message));
+        assert_ne!(
+            edit.fingerprint,
+            fingerprint_message(r#"{"parts":[{"type":"text","text":"changed"}]}"#)
+        );
+        let mut drafts = Vec::new();
+        keep(&mut drafts, &thread_key("t1"), "edited words", Some(&edit));
+        assert_eq!(queued_edit_for(&drafts, "thread:t1"), Some(edit.clone()));
+        // The ref survives the persisted round trip.
+        let rows = drafts_json(&drafts);
+        assert_eq!(parse_drafts(&rows), drafts);
+        // Clearing the text forgets the edit too
+        // (v1 keep), and a malformed ref parses away
+        // without losing the text.
+        keep(&mut drafts, &thread_key("t1"), "", Some(&edit));
+        assert!(drafts.is_empty());
+        let rows = serde_json::json!([
+            { "key": "thread:t2", "text": "words",
+              "queuedEdit": { "id": "", "fingerprint": "x" } },
+        ]);
+        let drafts = parse_drafts(&rows);
+        assert_eq!(text_for(&drafts, "thread:t2"), Some("words"));
+        assert_eq!(queued_edit_for(&drafts, "thread:t2"), None);
+    }
+
+    #[test]
     fn corrupt_drafts_file_is_preserved_not_replaced() {
         let dir = std::env::temp_dir().join(format!("koko-rune-drafts-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
@@ -233,6 +352,10 @@ mod tests {
         let drafts = vec![StoredDraft {
             key: thread_key("t1"),
             text: "keep me".into(),
+            queued_edit: Some(queued_edit_ref(
+                "q1",
+                r#"{"parts":[{"type":"text","text":"later"}]}"#,
+            )),
         }];
         save_to(&path, &drafts).expect("save");
         assert_eq!(load_from_at(&path, 1_700_000_000).drafts, drafts);

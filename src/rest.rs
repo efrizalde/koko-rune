@@ -5994,11 +5994,27 @@ fn kb_dispatch(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                         .then(|| s.features.queued.last().cloned())
                         .flatten();
                     match newest {
+                        Some(item)
+                            if s.features
+                                .queued_editing
+                                .as_ref()
+                                .is_some_and(|edit| edit.id == item.id) =>
+                        {
+                            s.rest.notice = Some(
+                                "Already editing this follow-up: Enter saves it in place, Esc cancels"
+                                    .to_owned(),
+                            );
+                        }
                         Some(item) => match crate::features::queued_text(&item.message) {
                             Some(text) => {
                                 s.draft = TextEdit::new(&text);
-                                s.features.queued_editing = Some(item.id);
+                                s.features.queued_editing =
+                                    Some(crate::drafts::queued_edit_ref(&item.id, &item.message));
                                 s.send_error = None;
+                                s.rest.notice = Some(
+                                    "Editing queued follow-up: Enter saves it in place, Esc cancels"
+                                        .to_owned(),
+                                );
                             }
                             None => {
                                 s.features.queue_error = Some(
@@ -6142,6 +6158,25 @@ pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             }
             return true;
         }
+    }
+    // Queued-edit cancel (v1 composer Escape):
+    // the lock clears, the text stays as a draft.
+    // Home composer only, plain Escape.
+    if ev.key == Key::Escape
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.shift
+        && s.features.queued_editing.is_some()
+        && s.rest.page == Page::Home
+        && s.rest.dialog.is_none()
+        && !s.rest.palette_open
+        && !s.settings.open
+        && !s.rest.term_focused
+    {
+        s.features.queued_editing = None;
+        s.rest.notice = Some("Edit cancelled, the text stays as a draft".to_owned());
+        return true;
     }
     if ev.is_command('n') && ev.mods.shift && !ev.mods.alt {
         // v1 Cmd/Ctrl+Shift+N: quick capture anywhere.
@@ -16175,7 +16210,10 @@ mod tests {
         s.features.queued_thread = crate::current_thread_id(&s);
         assert!(key(&mut s, &cmd_shift('e'), &mut tx));
         assert_eq!(s.draft.text, "newest");
-        assert_eq!(s.features.queued_editing.as_deref(), Some("q2"));
+        assert_eq!(
+            s.features.queued_editing.as_ref().map(|e| e.id.as_str()),
+            Some("q2")
+        );
         let send_oldest = KeyEvent {
             key: Key::Enter,
             mods: Mods {
