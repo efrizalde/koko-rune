@@ -68,7 +68,24 @@ Surface-opacity scale over 55/70, cap 1).
   attached/flat add+send in the editor row, permission
   in the tab below; legacy add/send/permission in the
   footer below the editor.
-- Gate + CI numbers recorded below after push.
+- CI 52071891245 (`7db7d31`) linux green: fmt +
+  clippy `-D warnings` + test (both new tests) +
+  gates + snaps incl. the 4 new scenes; windows in
+  progress at record. Local ohmyrust audit 0 errors
+  (101 warnings, pre-existing classes; the first
+  `composer_fill` bool-param warning was refactored to
+  the `ComposerUnderlay` enum).
+- Δ8 no-regression vs reference-7d6028d from the lane
+  snaps, exact r48 reproduction: onboarding
+  96.9614 / 96.2300 (31,893 / 39,570 bad px),
+  settings-appearance 96.1908 / 96.0640
+  (39,981 / 41,312), composer-draft 97.9948 /
+  97.7819. Surfaces stand: onboarding 96.5950,
+  appearance 96.1250.
+- Eye-checked lane `composer-legacy` +
+  `composer-flat-dark` snaps: legacy is one card with
+  footer controls inside, flat all-corner pill over a
+  plain footer, no tab slab.
 
 Owed: Settings Composer-style preview cards (v1
 `settings/ComposerStyle.tsx` three shape cards; ours
